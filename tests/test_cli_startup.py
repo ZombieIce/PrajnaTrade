@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -143,4 +145,77 @@ def test_cli_helper_auto_falls_back_for_threads_and_custom_pythonpath(
     custom_env["PYTHONPATH"] = f"{tmp_path}:{custom_env['PYTHONPATH']}"
     inspected = ok(agent_cli("project", "status", "--project", str(project), env=custom_env))
     assert inspected["project_id"] == initialized["project_id"]
+
+
+@pytest.mark.parametrize("agent", [False, True], ids=["operator", "agent"])
+def test_cli_helper_uses_current_checkout_and_allows_explicit_upgrade(
+    tmp_path: Path, agent: bool
+) -> None:
+    checkout_a, checkout_b = (tmp_path / name for name in ("a", "b"))
+    for checkout, version in ((checkout_a, "A"), (checkout_b, "B")):
+        package = checkout / "src" / "prajnatrade"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "cli.py").write_text(
+            "import json, os\n"
+            "def main(args=None):\n"
+            f"    print(json.dumps({{'checkout': '{version}', "
+            "'sentinel': os.environ.get('SENTINEL'), 'pid': os.getpid()}))\n"
+            "def agent_main(args=None):\n"
+            "    return main(args)\n",
+            encoding="utf-8",
+        )
+        (package / "__main__.py").write_text(
+            "from .cli import main\nmain()\n", encoding="utf-8"
+        )
+    (checkout_a / "tests").mkdir()
+    shutil.copyfile(Path(__file__).with_name("cli_helpers.py"), checkout_a / "tests" / "cli_helpers.py")
+
+    harness = """
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from cli_helpers import cli, cli_env
+agent = sys.argv[2] == "True"
+def run(**kwargs):
+    result = cli("probe", agent=agent, **kwargs)
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout)
+default = run()
+plain = run(use_subprocess=True)
+inherited = os.environ.copy()
+inherited["SENTINEL"] = "business"
+override = run(env=inherited, use_subprocess=True)
+assert inherited["PYTHONPATH"] == os.environ["PYTHONPATH"]
+partial = run(env={"SENTINEL": "partial"}, use_subprocess=True)
+explicit = cli_env()
+explicit["PYTHONPATH"] = os.pathsep.join((sys.argv[3], explicit["PYTHONPATH"]))
+upgrade = run(env=explicit)
+after = run()
+print(json.dumps({"default": default, "plain": plain, "override": override, "partial": partial,
+                  "upgrade": upgrade, "after": after, "pid": os.getpid()}))
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join((str(checkout_b / "src"), str(checkout_a / "src")))
+    env.pop("PRAJNATRADE_TEST_CLI_SUBPROCESS", None)
+    result = subprocess.run(
+        [sys.executable, "-c", harness, str(checkout_a / "tests"), str(agent), str(checkout_b / "src")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    assert observed["default"]["checkout"] == "A"
+    assert observed["default"]["pid"] == observed["pid"]
+    assert observed["plain"]["checkout"] == "A"
+    assert observed["plain"]["pid"] != observed["pid"]
+    assert observed["override"]["checkout"] == "A"
+    assert observed["override"]["sentinel"] == "business"
+    assert observed["override"]["pid"] != observed["pid"]
+    assert observed["partial"]["checkout"] == "A"
+    assert observed["partial"]["sentinel"] == "partial"
+    assert observed["partial"]["pid"] != observed["pid"]
+    assert observed["upgrade"]["checkout"] == "B"
+    assert observed["upgrade"]["pid"] != observed["pid"]
+    assert observed["after"]["checkout"] == "A"
+    assert observed["after"]["pid"] == observed["pid"]
 
