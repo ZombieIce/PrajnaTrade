@@ -89,8 +89,9 @@ def _run_in_process(
     env: dict[str, str] | None,
     cwd: Path | None,
 ) -> subprocess.CompletedProcess[str]:
-    if str(SRC_PATH) not in sys.path:
-        sys.path.insert(0, str(SRC_PATH))
+    if str(SRC_PATH) in sys.path:
+        sys.path.remove(str(SRC_PATH))
+    sys.path.insert(0, str(SRC_PATH))
     from prajnatrade.cli import agent_main, main
 
     argv = [os.fspath(arg) for arg in args]
@@ -168,14 +169,25 @@ def cli(
     when called from a non-main thread (e.g. concurrent ``ThreadPoolExecutor``
     tests), or when ``env`` overrides ``PYTHONPATH`` (e.g. runtime-upgrade
     fingerprint tests).  ``timeout`` applies in subprocess mode (default 60s).
+
+    A subprocess environment without ``PYTHONPATH``, or with the unchanged
+    parent value, gets this checkout's ``src`` prepended. To select a different
+    checkout deliberately, supply a changed ``PYTHONPATH``, for example by
+    prepending its ``src`` to the path returned by ``cli_env()``.
     """
     if _requires_subprocess(use_subprocess=use_subprocess, env=env):
         command = AGENT_COMMAND if agent else (sys.executable, "-m", "prajnatrade")
+        child_env = env.copy() if env else cli_env()
+        if "PYTHONPATH" not in child_env or child_env["PYTHONPATH"] == os.environ.get("PYTHONPATH"):
+            parent_path = child_env.get("PYTHONPATH")
+            child_env["PYTHONPATH"] = (
+                os.pathsep.join((str(SRC_PATH), parent_path)) if parent_path else str(SRC_PATH)
+            )
         return subprocess.run(
             [*command, *args],
             capture_output=True,
             text=True,
-            env=env or cli_env(),
+            env=child_env,
             cwd=cwd,
             timeout=timeout,
             check=False,
