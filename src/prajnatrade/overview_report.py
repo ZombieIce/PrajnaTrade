@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade import operator_report, shadow
+from prajnatrade.report_io import write_text_atomic
 
 _DISCOVERY_METRICS = (
     "total_return",
@@ -260,14 +261,12 @@ def write_overview(
     document = assemble_overview(reports, shadow_comparison)
     encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
     destination = Path(output)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(encoded, encoding="utf-8")
+    write_text_atomic(destination, encoded)
     if html is not None:
         from prajnatrade.operator_html import render_overview_html
 
         html_path = Path(html)
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(render_overview_html(document), encoding="utf-8")
+        write_text_atomic(html_path, render_overview_html(document))
     return {
         "schema_version": 1,
         "status": "written",

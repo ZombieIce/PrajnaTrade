@@ -78,6 +78,10 @@ bindings, frozen close and action-adjusted carry-forward valuation, read-only
 databases and the agent disclosure boundary. Its schema-3
 fixture is synthetic data labelled `real` to exercise the real-schema rules;
 it is not real-market evidence.
+It also protects the unchanged legacy-v1 JSON, compact-v1 omissions and
+recomputable source hashes, deterministic path-free handoff, in-memory build
+without full-document serialization, atomic output failure behavior, and
+controlled HTML's `0600`/no-symlink boundary.
 
 `tests/test_experiment_cli.py` also checks that the exact report-only
 experiment source revision accepts the previous declared-history runtime,
