@@ -239,9 +239,10 @@ def _reject_local_plugin(
         raise _reject("PLUGIN_NOT_ALLOWED_IN_PROTECTED_EVAL", "run", "stop", message)
 
 
-def _store(path: str | Path) -> Path:
+def _store(path: str | Path, *, read_only: bool = False) -> Path:
     resolved = snapshot._store_path(Path(path))
-    resolved.mkdir(parents=True, exist_ok=True)
+    if not read_only:
+        resolved.mkdir(parents=True, exist_ok=True)
     return resolved
 
 
@@ -263,9 +264,9 @@ def _file_once(path: Path, record: dict) -> dict:
     return record
 
 
-def evaluation_store(path: str | Path) -> Path:
-    """Resolve a trusted evaluation store outside the repository."""
-    return _store(path)
+def evaluation_store(path: str | Path, *, read_only: bool = False) -> Path:
+    """Resolve a trusted evaluation store, optionally without creating it."""
+    return _store(path, read_only=read_only)
 
 
 def write_trusted_record_once(path: Path, value: dict[str, Any]) -> dict[str, Any]:

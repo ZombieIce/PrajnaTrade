@@ -70,6 +70,19 @@ the diff. The module and test entry points are in
 
 ## Research Loop and Evidence Loop tests (#43)
 
+`tests/test_operator_report_cli.py` exercises the operator-only single-release
+handoff on offline synthetic fixtures, including committed-day order and account
+reconciliation, pending and unfilled orders, an independently verified
+historical preview, partial batches, trailing reuse, missing or tampered
+bindings, frozen close and action-adjusted carry-forward valuation, read-only
+databases and the agent disclosure boundary. Its schema-3
+fixture is synthetic data labelled `real` to exercise the real-schema rules;
+it is not real-market evidence.
+
+`tests/test_experiment_cli.py` also checks that the exact report-only
+experiment source revision accepts the previous declared-history runtime,
+while a subsequent source change invalidates that compatibility.
+
 `tests/test_research_loop_cli.py` covers the round contract, locked versions and
 Lightweight Validation; `tests/test_version_review_cli.py` covers approve/return/
 end, manual simulated-tracking admission and platform-fix revalidation;

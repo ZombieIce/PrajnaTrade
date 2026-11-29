@@ -947,16 +947,22 @@ def _canonical(value: object) -> str:
 class Ledger:
     """The per-version Shadow Live ledger; days are keyed by version and session."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.directory = Path(path)
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.database = self.directory / "shadow.sqlite"
-        self.connection = sqlite3.connect(
-            self.database, isolation_level=None, timeout=30.0
-        )
+        if read_only:
+            from prajnatrade.read_only import connect
+
+            self.connection = connect(self.database)
+        else:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.connection = sqlite3.connect(
+                self.database, isolation_level=None, timeout=30.0
+            )
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout = 30000")
-        self.connection.executescript(_SCHEMA)
+        if not read_only:
+            self.connection.executescript(_SCHEMA)
 
     def close(self) -> None:
         self.connection.close()
@@ -1583,7 +1589,7 @@ def write_report(
         }
         for day in days
     ]
-    summary = _report_summary(entries, progress)
+    summary = report_summary(entries, progress)
     scope = days[0]["result"]["scope"] if days else REPORT_SCOPE
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -1828,7 +1834,73 @@ def _lot_order_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _report_summary(
+def report_valuation(
+    frozen: dict[str, Any], result: dict[str, Any], carry_state: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Reconcile a committed day's holdings against frozen valuation evidence."""
+    date = frozen["date"]
+    raw = frozen["session"]["raw_bars"]
+    prior = frozen["previous"]
+    shares = {symbol: float(result["positions"][symbol]["quantity"]) for symbol in ETF_SYMBOLS}
+    policy = valuation_policy_version(frozen["execution"]["execution_rules"])
+    data_kind = frozen.get("data_kind", DATA_KIND)
+    schema = frozen.get("feed_schema_version")
+    if policy == STRICT_CLOSE_VALUATION:
+        for symbol, quantity in shares.items():
+            position = result["positions"][symbol]
+            row = raw.get(symbol)
+            if quantity > _EPSILON:
+                if not _valid_close(row, _session_close(date), data_kind=data_kind, schema_version=schema):
+                    raise ValueError(f"{symbol} has no valid frozen close on {date}.")
+                if position["close"] != row["close"] or not math.isclose(
+                    position["market_value"], quantity * row["close"], rel_tol=1e-9, abs_tol=1e-6
+                ):
+                    raise ValueError(f"{symbol} valuation differs from the frozen close on {date}.")
+            elif position["market_value"] != 0:
+                raise ValueError(f"{symbol} has market value without a holding on {date}.")
+        return None
+    if policy != CARRY_FORWARD_SUSPENDED_VALUATION:
+        raise ValueError(f"Unsupported frozen valuation policy {policy!r}.")
+    initial = {symbol: CarryState().to_dict() for symbol in ETF_SYMBOLS}
+    trusted_prior = initial if carry_state is None else carry_state
+    if prior.get("carry_states") != trusted_prior:
+        raise ValueError(f"Carry-forward state differs from the prior verified day on {date}.")
+    states = {symbol: CarryState.from_dict(trusted_prior[symbol]) for symbol in ETF_SYMBOLS}
+    actions = {symbol: [] for symbol in ETF_SYMBOLS}
+    for action in frozen["session"]["corporate_actions"]:
+        if prior["positions"].get(action["symbol"], 0) > _EPSILON:
+            if not available_by(action, _session_open(date)) or not _terms_valid(action):
+                raise ValueError(f"Unverified corporate action valuation terms on {date}.")
+            actions[action["symbol"]].append(action)
+    for entries in actions.values():
+        if len(entries) > 1:
+            sequences = [action.get("sequence") for action in entries]
+            if (any(isinstance(seq, bool) or not isinstance(seq, int) or seq < 1
+                    for seq in sequences) or len(set(sequences)) != len(sequences)):
+                raise ValueError(f"Ambiguous corporate action valuation order on {date}.")
+            entries.sort(key=lambda action: action["sequence"])
+        elif entries and "sequence" in entries[0]:
+            seq = entries[0]["sequence"]
+            if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+                raise ValueError(f"Invalid corporate action valuation order on {date}.")
+    valued, gaps = value_carry_forward_session(
+        date, raw, shares, result["cash"], result["dividends"]["receivables"],
+        {symbol: [] for symbol in ETF_SYMBOLS}, states, actions,
+        data_kind=data_kind, schema_version=schema,
+    )
+    if gaps or valued["nav"] is None:
+        raise ValueError(f"No valid frozen valuation mark on {date}: {gaps}.")
+    state = {symbol: value.to_dict() for symbol, value in states.items()}
+    if (result["positions"] != valued["holdings"]
+            or result.get("valuation_policy") != policy
+            or result.get("valuation_basis") != valued["valuation_basis"]
+            or result.get("carried_forward_symbols") != valued["carried_forward_symbols"]
+            or result.get("valuation_state") != state):
+        raise ValueError(f"Carry-forward valuation differs from frozen evidence on {date}.")
+    return state
+
+
+def report_summary(
     entries: list[dict[str, Any]], progress: dict[str, Any] | None
 ) -> dict[str, Any]:
     first = entries[0]["result"] if entries else None

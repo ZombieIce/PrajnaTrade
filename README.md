@@ -2442,6 +2442,48 @@ tampered artifact fails explicitly (`RELEASE_NOT_FOUND` /
 `RELEASE_INTEGRITY_FAILED`); there is no fallback to the workspace, the
 project, another version or "latest".
 
+#### Single-release operator handoff
+
+For an approved `manual_tracking` release with an existing formal ledger,
+write a deterministic operator-only JSON report:
+
+```sh
+prajnatrade release report --project /research/project --store /trusted/evaluations \
+  --ledger /trusted/formal-ledger --release-id <release_id> \
+  --output /handoff/report.json --markdown /handoff/report.md \
+  --preview-ledger /trusted/independent-historical-ledger
+```
+
+`--markdown` and `--preview-ledger` are optional. The preview must be an
+independent ledger for the same release, with dates before enablement; its
+verified days, fills and NAV never count as formal Shadow results. The command
+does not run strategies or read sealed snapshots. Inputs are read-only and
+outputs must be outside their directories. SQLite inputs must exist and have
+no pending WAL or rollback journal; quiesce writers and checkpoint them
+separately before reporting. An old schema is never migrated. Missing committed
+days or order evidence are reported as `REPORT_EVIDENCE_MISSING`; corrupt or
+conflicting evidence is reported as `REPORT_BINDING_MISMATCH`. No fill or NAV
+is interpolated.
+
+For committed days, `shadow.days` contains the verified daily records and
+commit timestamps. `shadow.orders` joins each signal-day order and its durable
+persistence evidence to its next-session terminal execution and fill, or
+`pending_next_day` when that session is not yet committed. Account balances,
+positions, fees and NAV are reconciled against the recorded prior account and
+fills. Held positions are valued from the frozen day's confirmed close or, when
+the frozen policy permits it, an evidence-backed carry-forward mark from prior
+verified days, adjusted for frozen corporate actions. A missing or inconsistent
+mark is rejected. The Markdown handoff summarizes the same order and account evidence.
+Zero-day output remains unchanged.
+
+The report includes the selected project's recorded Discovery receipt, the
+verified release and approval chain, and only the already-published Validation
+projection, not trusted Validation curves. Reuse disclosure is a recorded
+round disclosure outside the kickoff hash. A trailing Validation allowance use
+is distinct from a protected query debit, and partial-fill batches are also
+included in unfilled-batch counts; those categories must not be added together.
+Synthetic or replay evidence is not real forward performance.
+
 #### 3. Lifecycle events at pre-registered signal dates
 
 ```sh
