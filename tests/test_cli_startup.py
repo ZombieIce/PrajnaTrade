@@ -122,7 +122,24 @@ def test_in_process_cli_captures_exit_codes_stderr_env_and_cwd(
     env = cli_env(PRAJNATRADE_TEST_SENTINEL="temporary-value")
     _ = ok(agent_cli("project", "status", "--project", str(rel_project), env=env))
     assert "PRAJNATRADE_TEST_SENTINEL" not in __import__("os").environ
-    assert str(src_path()) in sys.path
+
+
+@pytest.mark.parametrize("entries", [0, 2])
+@pytest.mark.parametrize("invalid_cwd", [False, True])
+def test_in_process_cli_restores_sys_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries: int, invalid_cwd: bool,
+) -> None:
+    original = [entry for entry in sys.path if entry != str(src_path())]
+    original[1:1] = [str(src_path())] * entries
+    monkeypatch.setattr(sys, "path", original)
+    before = sys.path.copy()
+
+    if invalid_cwd:
+        with pytest.raises(FileNotFoundError):
+            cli("--help", cwd=tmp_path / "missing")
+    else:
+        assert cli("--help").returncode == 0
+    assert sys.path == before
 
 
 def test_cli_helper_auto_falls_back_for_threads_and_custom_pythonpath(

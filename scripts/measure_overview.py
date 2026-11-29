@@ -109,7 +109,7 @@ def _synthetic_report(index: int) -> dict:
     }
 
 
-def measure(count: int) -> dict:
+def measure(count: int, *, live: bool) -> dict:
     reports = [_synthetic_report(index) for index in range(count)]
     receipt_sizes = [
         len(json.dumps(report, sort_keys=True, allow_nan=False).encode("utf-8"))
@@ -124,44 +124,57 @@ def measure(count: int) -> dict:
         "common_interval": {"start": None, "end": None, "sessions": 0},
         "per_version": {},
     }
-    tracemalloc.start()
-    started = time.perf_counter()
+    if live:
+        tracemalloc.start()
+        started = time.perf_counter()
     document = assemble_overview(reports, comparison)
     html = render_overview_html(document)
     encoded = json.dumps(document, sort_keys=True, allow_nan=False).encode("utf-8")
-    elapsed = time.perf_counter() - started
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    return {
+    result = {
         "inputs": count,
         "days_per_release": SESSION_COUNT,
         "receipt_bytes_each": receipt_sizes[0],
         "input_bytes_total": sum(receipt_sizes),
-        "generation_seconds": round(elapsed, 6),
-        "peak_traced_memory_bytes": peak,
         "json_output_bytes": len(encoded),
         "html_output_bytes": len(html.encode("utf-8")),
     }
+    if live:
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        result.update(
+            generation_seconds=round(elapsed, 6),
+            peak_traced_memory_bytes=peak,
+        )
+    return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--measure", action="store_true", help="record host-specific measurements")
     args = parser.parse_args()
+    manifest_path = Path(__file__).resolve().parents[1] / "docs/acceptance/issue-97-overview-measurement.json"
+    if args.measure and args.output.resolve() == manifest_path:
+        parser.error("Live measurements must not overwrite the deterministic manifest.")
     result = {
         "schema_version": 1,
         "measurement": "synthetic multi-release overview assembly and HTML render",
         "conditions": {
-            "python": platform.python_version(),
-            "platform": platform.platform(),
             "clock": "time.perf_counter",
             "peak_memory": "tracemalloc peak for assembly, JSON encoding and HTML rendering",
             "inputs_prepared_before_timing": True,
             "input_shape": "250 committed synthetic sessions with five positions each and 250-point candidate/baseline Discovery curves per release",
             "command": "PYTHONPATH=src python scripts/measure_overview.py --output docs/acceptance/issue-97-overview-measurement.json",
         },
-        "results": [measure(count) for count in (1, 5, 10)],
+        "results": [measure(count, live=args.measure) for count in (1, 5, 10)],
     }
+    if args.measure:
+        result["conditions"].update(
+            python=platform.python_version(),
+            platform=platform.platform(),
+            command="PYTHONPATH=src python scripts/measure_overview.py --measure --output overview-live.json",
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(
         json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n",

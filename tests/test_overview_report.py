@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from prajnatrade.overview_report import compare_discovery
+from prajnatrade.operator_html import render_overview_html
+from prajnatrade.overview_report import assemble_overview, compare_discovery
 
 
 def discovery_report(
@@ -114,3 +115,26 @@ def test_discovery_comparison_rejects_a_baseline_with_a_different_interval() -> 
     assert compared[0]["candidate_delta"] is None
     assert compared[0]["baseline_delta"] is None
     assert compared[0]["candidate_vs_baseline"] is None
+
+
+def test_overview_reconciles_close_accounts_with_receivables() -> None:
+    reports = [discovery_report("release-a"), discovery_report("release-b")]
+    for report in reports:
+        report["release"].update(state="enabled", enabled_signal_date="2024-01-02")
+        report["approval"] = {}
+    reports[0]["shadow"] = {
+        "days": [{"date": "2024-01-02", "result": {
+            "cash": 100, "market_value": 880, "dividend_receivables": 20, "nav": 1000,
+            "positions": {"ETF": {"market_value": 880}},
+        }}],
+    }
+    reports[1]["shadow"] = {
+        "days": [{"date": "2024-01-03", "result": {
+            "cash": 970, "market_value": 0, "nav": 1000, "positions": {},
+        }}],
+    }
+    overview = assemble_overview(reports, {"per_version": {}})
+    html = render_overview_html(overview)
+    assert "<th>Cash</th><th>Market value</th><th>Dividend receivables</th><th>NAV</th>" in html
+    assert "<td>100</td><td>880</td><td>20</td><td>1000</td><td>ETF</td>" in html
+    assert "<td>970</td><td>0</td><td>n/a</td><td>1000</td>" in html
