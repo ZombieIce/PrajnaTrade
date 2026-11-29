@@ -165,6 +165,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     release_report.add_argument("--output", required=True, type=Path)
     release_report.add_argument("--preview-ledger", type=Path)
     release_report.add_argument("--markdown", type=Path)
+    release_report.add_argument("--html", type=Path)
+    release_report.add_argument("--controlled-validation-curves", action="store_true")
 
     release_status_parser = release_commands.add_parser(
         "status", help="show the artifact fingerprints, admission and lifecycle timeline"
@@ -1480,6 +1482,7 @@ def _release_command(args: argparse.Namespace) -> int:
             result = write_report(
                 args.project, args.store, args.ledger, args.release_id,
                 args.output, preview_ledger=args.preview_ledger, markdown=args.markdown,
+                html=args.html, controlled_validation_curves=args.controlled_validation_curves,
             )
         elif args.release_command == "status":
             result = release.status(args.store, args.release_id, args.as_of)
