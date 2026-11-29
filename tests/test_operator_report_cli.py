@@ -341,6 +341,32 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
         "shadow", "compare", "--ledger", str(ledger), "--data", str(data),
         "--versions", f"{first_release},{second_release}",
     ]
+    comparison_output = ledger / "comparison.json"
+    comparison_response = cli(*compare_args, "--output", str(comparison_output))
+    assert comparison_response.returncode == 0, comparison_response.stdout
+    assert json.loads(comparison_output.read_text())["comparable"] is True
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+
+    feed_before = data.read_bytes()
+    rejected_feed_output = cli(*compare_args, "--output", str(data))
+    assert rejected_feed_output.returncode != 0
+    assert data.read_bytes() == feed_before
+
+    linked_ledger = tmp_path / "linked-shadow.sqlite"
+    linked_ledger.hardlink_to(ledger / "shadow.sqlite")
+    linked_before = linked_ledger.read_bytes()
+    rejected_linked_output = cli(*compare_args, "--output", str(linked_ledger))
+    assert rejected_linked_output.returncode != 0
+    assert linked_ledger.read_bytes() == linked_before
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+
+    linked_feed = tmp_path / "linked-feed.json"
+    linked_feed.hardlink_to(data)
+    linked_feed_before = linked_feed.read_bytes()
+    rejected_linked_feed_output = cli(*compare_args, "--output", str(linked_feed))
+    assert rejected_linked_feed_output.returncode != 0
+    assert linked_feed.read_bytes() == linked_feed_before
+
     ledger.chmod(0o555)
     try:
         assert ok(cli(*compare_args))["comparable"] is True
