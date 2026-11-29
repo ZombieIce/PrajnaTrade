@@ -6,10 +6,14 @@ from pathlib import Path
 
 import pytest
 from cli_helpers import agent_cli, cli, digest, ok, write_json
-from test_formal_validation_cli import (
-    add_version, formal_scenario, legacy_scenario, validate_current, validate_version_id,
-)
 from test_actual_open_cli import day_at, make_confirmed_suspension, schema_v3_fixture
+from test_formal_validation_cli import (
+    add_version,
+    formal_scenario,
+    legacy_scenario,
+    validate_current,
+    validate_version_id,
+)
 from test_research_loop_cli import trending_snapshot
 from test_validation_feedback_cli import add_split_round, lock_and_read
 from test_version_review_cli import approve_version, calendar_file, observation_input
