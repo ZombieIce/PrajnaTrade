@@ -247,7 +247,7 @@ def render_overview_html(overview: dict) -> str:
     for report in overview["releases"]:
         release_info = report["release"]
         approval = report["approval"]
-        shadow = report["shadow"]
+        shadow = {**report["shadow"], **report.get("overview_shadow", {})}
         pending = [
             item for item in shadow.get("orders", [])
             if item.get("status") == "pending_next_day"
@@ -270,10 +270,15 @@ def render_overview_html(overview: dict) -> str:
             ]),
             "<h3>Discovery and its same-cost baseline</h3>",
         ])
-        discovery = report["discovery"]["discovery"]
+        discovery_info = report["discovery"]
+        discovery = discovery_info.get("candidate") or discovery_info.get("discovery") or {}
+        baseline = (
+            discovery_info.get("baseline") if "candidate" in discovery_info
+            else (discovery.get("baseline_comparison") or {}).get("baseline")
+        )
         for label, run in (
             ("Candidate", discovery),
-            ("Baseline", (discovery.get("baseline_comparison") or {}).get("baseline")),
+            ("Baseline", baseline),
         ):
             run = run or {}
             parts.extend([

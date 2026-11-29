@@ -22,9 +22,8 @@ _DISCOVERY_METRICS = (
 
 
 def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
-    run = report["discovery"]["discovery"]
+    run, baseline = _discovery_runs(report)
     execution = report.get("execution") or {}
-    baseline = (run.get("baseline_comparison") or {}).get("baseline")
     return {
         "scope": report.get("scope"),
         "snapshot_id": run.get("snapshot_id"),
@@ -41,6 +40,14 @@ def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
             baseline.get("end_date") if isinstance(baseline, dict) else None,
         ],
     }
+
+
+def _discovery_runs(report: dict[str, Any]) -> tuple[dict, dict | None]:
+    discovery = report["discovery"]
+    if "candidate" in discovery:
+        return discovery["candidate"] or {}, discovery.get("baseline")
+    run = discovery["discovery"]
+    return run, (run.get("baseline_comparison") or {}).get("baseline")
 
 
 def _mismatch(left: dict[str, Any], right: dict[str, Any]) -> str | None:
@@ -113,17 +120,13 @@ def compare_discovery(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
     entries = []
     for left, right in itertools.combinations(reports, 2):
         left_id, right_id = left["release"]["release_id"], right["release"]["release_id"]
-        left_run = left["discovery"]["discovery"]
-        right_run = right["discovery"]["discovery"]
+        left_run, left_base = _discovery_runs(left)
+        right_run, right_base = _discovery_runs(right)
         reason = _mismatch(_comparison_basis(left), _comparison_basis(right))
         left_candidate = _run_summary(left_run)
         right_candidate = _run_summary(right_run)
-        left_baseline = _run_summary(
-            (left_run.get("baseline_comparison") or {}).get("baseline")
-        )
-        right_baseline = _run_summary(
-            (right_run.get("baseline_comparison") or {}).get("baseline")
-        )
+        left_baseline = _run_summary(left_base)
+        right_baseline = _run_summary(right_base)
         entries.append({
             "versions": [left_id, right_id],
             "comparable": reason is None,
@@ -171,12 +174,13 @@ def assemble_overview(
 
 
 def _shadow_coverage(report: dict[str, Any]) -> dict[str, Any]:
-    days = report["shadow"].get("days", [])
+    details = report.get("overview_shadow", report["shadow"])
+    days = details.get("days", [])
     return {
         "sessions": len(days),
         "first_committed_date": days[0]["date"] if days else None,
         "last_committed_date": days[-1]["date"] if days else None,
-        "progress": report["shadow"].get("progress"),
+        "progress": details.get("progress"),
     }
 
 
@@ -195,8 +199,8 @@ def write_overview(
         requested = [item.strip() for item in release_ids.split(",")]
     else:
         requested = [item.strip() for item in release_ids if isinstance(item, str)]
-    if len(requested) < 2 or any(not item for item in requested):
-        raise ValueError("A multi-release overview needs at least two release IDs.")
+    if not requested or any(not item for item in requested):
+        raise ValueError("An overview needs at least one release ID.")
     if len(set(requested)) != len(requested):
         raise ValueError("Each selected release may be requested only once.")
 
@@ -214,7 +218,8 @@ def write_overview(
     reports = [
         operator_report.build_report(
             project_path, store_path, ledger_path, release_id,
-            ledger_history=histories[release_id],
+            ledger_history=histories[release_id], format_version="compact-v1",
+            overview_details=True,
         )
         for release_id in requested
     ]

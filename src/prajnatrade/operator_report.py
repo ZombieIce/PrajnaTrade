@@ -282,7 +282,7 @@ def _compact_run(run: dict | None) -> dict | None:
     return result
 
 
-def _compact_report(report: dict) -> dict:
+def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
     """Project the legacy audit document to the explicit, path-free compact form."""
     discovery = report["discovery"]
     run = discovery["discovery"]
@@ -463,6 +463,54 @@ def _compact_report(report: dict) -> dict:
                 "canonicalization": fingerprint_canonicalization,
                 "sha256": day["result_hash"],
             })
+    if overview_details:
+        compact["overview_shadow"] = {
+            "progress": shadow_report.get("progress"),
+            "days": [
+                {
+                    "date": day["date"],
+                    "result": {
+                        **{
+                            key: day["result"].get(key)
+                            for key in ("nav", "cash", "market_value", "dividend_receivables")
+                        },
+                        "positions": {
+                            symbol: {
+                                **{
+                                    key: position.get(key)
+                                    for key in (
+                                        "quantity", "close", "valuation_price",
+                                        "valuation_basis", "market_value",
+                                    )
+                                },
+                                "carry_forward": {
+                                    "source_close_date": (
+                                        position.get("carry_forward") or {}
+                                    ).get("source_close_date"),
+                                },
+                            }
+                            for symbol, position in (day["result"].get("positions") or {}).items()
+                        },
+                        "signal": {
+                            key: (day["result"].get("signal") or {}).get(key)
+                            for key in ("execution_date", "target_weights")
+                        },
+                    },
+                }
+                for day in days
+            ],
+            "orders": [
+                {
+                    "order_id": order.get("order_id"),
+                    "signal_date": order.get("signal_date"),
+                    "status": order.get("status"),
+                    "intended": {
+                        "execution_date": (order.get("intended") or {}).get("execution_date")
+                    },
+                }
+                for order in shadow_report.get("orders", [])
+            ],
+        }
     return compact
 
 
@@ -472,6 +520,7 @@ def _build_report(
     html: Path | None = None, controlled_validation_curves: bool = False,
     ledger_history: shadow.LedgerHistory | None = None,
     format_version: str = "legacy-v1",
+    overview_details: bool = False,
 ) -> dict:
     if format_version not in {"legacy-v1", "compact-v1"}:
         raise ValueError(f"Unsupported operator report format: {format_version}")
@@ -605,7 +654,7 @@ def _build_report(
         if output is None:
             if markdown or html or controlled_validation_curves:
                 raise ValueError("Document-only reports cannot request output formats.")
-            return report
+            return _compact_report(report, overview_details=overview_details) if format_version == "compact-v1" else report
         output.parent.mkdir(parents=True, exist_ok=True)
         document = _compact_report(report) if format_version == "compact-v1" else report
         encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -639,11 +688,14 @@ def build_report(
     project: Path, store: Path, ledger: Path, release_id: str, *,
     preview_ledger: Path | None = None,
     ledger_history: shadow.LedgerHistory | None = None,
+    format_version: str = "legacy-v1",
+    overview_details: bool = False,
 ) -> dict:
     """Build verified single-release handoff data without writing output."""
     return _build_report(
         project, store, ledger, release_id, preview_ledger=preview_ledger,
-        ledger_history=ledger_history,
+        ledger_history=ledger_history, format_version=format_version,
+        overview_details=overview_details,
     )
 
 

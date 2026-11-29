@@ -2515,7 +2515,7 @@ Synthetic or replay evidence is not real forward performance.
 
 #### Multi-release operator overview
 
-Select exact approved tracking releases explicitly; the overview is a read-only
+Select one or more exact approved tracking releases explicitly; the overview is a read-only
 projection of their recorded Discovery receipts, frozen review conditions,
 lifecycle events, pending orders and committed Shadow ledgers:
 
@@ -2538,8 +2538,18 @@ computed only when snapshot, partition, scoring dates, data scope, costs and
 execution rules match; mismatches name the reason and retain each candidate's
 own cost-matched baseline without deriving a cross-version delta. No strategy
 is re-run, no ledger or allowance is changed, and missing paths are not created.
-The HTML contains inline SVG only, excludes trusted Validation daily curves and
-does not embed local paths or external resources.
+Each release is consumed as a versioned `compact-v1` projection; overview-only
+Shadow close-account details are separate from that projection. Discovery
+decision records, verbose signals and strategy source are omitted. JSON and
+HTML are individually atomically replaced, and handoff sources are logical
+names rather than local paths. The HTML contains inline SVG only, excludes
+trusted Validation daily curves and external resources.
+
+The offline large-receipt CLI benchmark, fixture definition, reproduction
+command and measured baseline are in
+[`docs/acceptance/issue-102-overview-baseline.md`](docs/acceptance/issue-102-overview-baseline.md).
+It exercises actual CLI startup and writes, unlike the older renderer-only
+measurement below.
 
 The report aggregation/HTML measurement uses same-size synthetic receipts.
 Regenerate the deterministic input/output size manifest from the repository

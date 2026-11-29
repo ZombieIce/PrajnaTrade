@@ -508,6 +508,10 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
     report = json.loads(first_json)
     assert report["release_ids"] == sorted([first_release, second_approval["tracking"]["release_id"]])
     assert len(report["releases"]) == 2
+    assert all(item["format_version"] == "compact-v1" for item in report["releases"])
+    assert str(tmp_path).encode() not in first_json
+    assert all("discovery" not in item["discovery"] for item in report["releases"])
+    assert all("source" not in item["discovery"]["strategy"] for item in report["releases"])
     assert report["discovery_comparisons"][0]["comparable"] is True
     days_by_release = {
         item["release"]["release_id"]: item["shadow"]["committed_days"]
@@ -519,6 +523,7 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
     assert str(tmp_path).encode() not in first_html
     assert b"Trusted Validation daily curves" not in first_html
     assert b"<svg" in first_html
+    assert b"<td>100000.000000</td>" in first_html
     ok(cli(*overview_args))
     assert output.read_bytes() == first_json
     assert html.read_bytes() == first_html
@@ -554,7 +559,7 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
         comparison = comparable["shadow_comparison"]["per_version"][
             report["release"]["release_id"]
         ]
-        assert comparison["starting_nav"] == report["shadow"]["days"][0]["result"]["nav"]
+        assert comparison["starting_nav"] == report["overview_shadow"]["days"][0]["result"]["nav"]
 
     compare_args = [
         "shadow", "compare", "--ledger", str(ledger), "--data", str(data),
@@ -685,6 +690,52 @@ def test_multi_release_overview_does_not_create_a_missing_ledger(approved_report
     assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
     assert not missing_ledger.exists()
     assert not output.exists()
+
+
+def test_overview_accepts_one_release(approved_report, tmp_path: Path) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    output = tmp_path / "single-overview.json"
+    ok(cli(
+        "release", "overview", "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", args[args.index("--ledger") + 1],
+        "--data", str(tmp_path / "unused-feed.json"),
+        "--release-id", release_id, "--output", str(output),
+    ))
+    report = json.loads(output.read_text())
+    assert report["release_ids"] == [release_id]
+    assert report["releases"][0]["format_version"] == "compact-v1"
+    assert report["discovery_comparisons"] == []
+
+
+@pytest.mark.parametrize("failed_output", ["json", "html"])
+def test_overview_atomic_replace_failure_preserves_existing_file(
+    approved_report, tmp_path: Path, monkeypatch, failed_output: str,
+) -> None:
+    from prajnatrade import overview_report, report_io
+
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    output, html = tmp_path / "atomic-overview.json", tmp_path / "atomic-overview.html"
+    target = output if failed_output == "json" else html
+    target.write_text("previous document")
+    original_replace = report_io.os.replace
+
+    def fail_replace(source, destination):
+        if Path(destination) == target:
+            raise OSError("simulated atomic replace failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(report_io.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        overview_report.write_overview(
+            scenario["project"], scenario["store"],
+            Path(args[args.index("--ledger") + 1]), tmp_path / "unused-feed.json",
+            [release_id], output, html=html,
+        )
+    assert target.read_text() == "previous document"
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
 
 
 def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[str]]:
