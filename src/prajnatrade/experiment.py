@@ -22,6 +22,7 @@ from prajnatrade.container_executor import (
     executor_from_config,
 )
 from prajnatrade.discovery_summary import summarize_discovery_quarters
+from prajnatrade.runtime_compat import experiment_runtime_source
 from prajnatrade.snapshot import (
     discovery_split as snapshot_discovery_split,
 )
@@ -53,6 +54,24 @@ from prajnatrade.trading_status import (
 def _fingerprint(value: object) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def report_discovery_evidence(
+    connection: sqlite3.Connection, project_id: str, campaign_id: str, submission: dict
+) -> tuple[sqlite3.Row, dict]:
+    """Verify and return the selected recorded Discovery receipt and campaign."""
+    campaign = _campaign(connection, campaign_id)
+    if _fingerprint(json.loads(campaign["evaluation_json"])) != campaign["evaluation_hash"]:
+        raise ValueError("Campaign evaluation fingerprint differs.")
+    subject, attempt = _candidate_body(
+        connection, project_id, campaign_id, submission["experiment_submission_id"]
+    )
+    if (attempt["experiment_id"] != submission["experiment_id"]
+            or _evaluation_subject(subject, attempt)["candidate_hash"] != submission["experiment_hash"]):
+        raise ValueError("Selected Discovery experiment differs from the locked version.")
+    discovery = _receipt(project_id, connection, campaign, attempt)
+    discovery.pop("budget", None)
+    return campaign, discovery
 
 
 def _runtime_components(
@@ -116,6 +135,7 @@ def runtime_identity(
     execution_rules: Mapping[str, Any] | None = None,
     history_policy: Mapping[str, Any] | None = None,
     decision_policy: Mapping[str, Any] | None = None,
+    compatible_with: str | None = None,
 ) -> str:
     """Fingerprint the accounting dependencies and optional strategy executor.
 
@@ -129,6 +149,12 @@ def runtime_identity(
         history_policy=history_policy,
         decision_policy=decision_policy,
     )
+    if compatible_with is not None and "experiment.py" in dependencies:
+        compatible = experiment_runtime_source(dependencies["experiment.py"])
+        if compatible != dependencies["experiment.py"] and compatible_with == _fingerprint({
+            **dependencies, "experiment.py": compatible,
+        }):
+            return compatible_with
     if (
         history_policy is None
         and decision_policy is None
@@ -157,6 +183,12 @@ def runtime_matches(
     )
     if stored == _fingerprint(dependencies):
         return True
+    if "experiment.py" in dependencies:
+        compatible = experiment_runtime_source(dependencies["experiment.py"])
+        if compatible != dependencies["experiment.py"] and stored == _fingerprint({
+            **dependencies, "experiment.py": compatible,
+        }):
+            return True
     if (
         history_policy is not None
         or decision_policy is not None

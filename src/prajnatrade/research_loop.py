@@ -98,6 +98,7 @@ from prajnatrade.experiment import (
     campaign_experiment_history,
     evaluation_subject,
     project_status,
+    report_discovery_evidence,
     runtime_identity,
     signal_window_sessions,
 )
@@ -1095,6 +1096,7 @@ def _current_runtime(campaign: Mapping[str, Any]) -> str:
         evaluation.get("strategy_executor", {"kind": "none"}),
         execution_rules=evaluation["execution_rules"],
         history_policy=evaluation.get("history_policy"),
+        compatible_with=evaluation.get("runtime"),
     )
 
 
@@ -4298,6 +4300,134 @@ def feedback(
             (feedback_id,),
         ).fetchone()
         return _feedback_result(_verify_feedback(json.loads(stored["feedback_json"])), reused=False)
+
+
+def report_tracking_evidence(
+    store: Path, connection: sqlite3.Connection, artifact: dict[str, Any]
+) -> dict[str, Any]:
+    """Verify the project and trusted evidence chain for an operator handoff."""
+    def missing(message: str) -> release.ReleaseRejection:
+        return release.ReleaseRejection("REPORT_EVIDENCE_MISSING", "report", "inspect", message)
+
+    def mismatch(message: str) -> release.ReleaseRejection:
+        return release.ReleaseRejection("REPORT_BINDING_MISMATCH", "report", "inspect", message)
+
+    def row(sql: str, values: tuple, label: str):
+        found = connection.execute(sql, values).fetchone()
+        if found is None:
+            raise missing(f"Missing {label}.")
+        return found
+
+    binding = artifact["binding"]
+    round_id, version_id = artifact["round_id"], artifact["candidate_hash"]
+    validation_id = artifact["validation_id"]
+    validation_path = _validation_path(store, validation_id)
+    if not validation_path.is_file():
+        raise missing("The bound Validation receipt is missing.")
+    receipt = verify_tracking_binding(store, validation_id, version_id, binding["receipt_hash"])
+    round_path = _round_path(store, round_id)
+    trusted_round = _load_round_file(round_path, round_id)
+    decision_id = artifact["decision"]["decision_id"]
+    decision_path = _review_path(store, decision_id)
+    decision = _verify_decision(json.loads(decision_path.read_text()))
+    if (
+        decision["decision_id"] != decision_id
+        or decision["decision"] != "approve"
+        or decision["round_id"] != round_id
+        or decision["version_id"] != version_id
+        or any(artifact["tracking"].get(k) != v for k, v in decision["tracking"].items())
+    ):
+        raise mismatch("Approval decision does not bind this release.")
+    if (
+        decision["observation"] != artifact["observation"]
+        or decision["calendar"] != artifact["admission"]["calendar"]
+        or any(binding.get(k) != v for k, v in decision["binding"].items())
+        or any(artifact["decision"].get(k) != decision[k]
+               for k in ("decision_id", "reviewer", "reason", "decided_at"))
+    ):
+        raise mismatch("Approval record differs from the release.")
+
+    project_id = row("SELECT project_id FROM project", (), "project identity")[0]
+    record = _project_round(connection, round_id)
+    if record != trusted_round or project_id != artifact["project_id"]:
+        raise mismatch("Project and trusted round identities differ.")
+    if (record["kickoff_hash"] != binding["kickoff_hash"]
+            or record["campaign_id"] != artifact["campaign_id"]
+            or receipt.get("round_id") != round_id):
+        raise mismatch("Release, round and Validation identities differ.")
+    submission = _submission(connection, round_id, version_id)
+    locked = submission["locked"]
+    if _tracking_artifact(record, submission, receipt, decision) != artifact:
+        raise mismatch("Release differs from its approval and locked evidence.")
+    expected_version = _version_identity(
+        record, submission["strategy_fingerprint"], submission["experiment_hash"],
+        locked["snapshot_hash"], locked["evaluation_hash"], locked["execution_rules"],
+        locked["base_costs"], locked["protocol_hash"],
+    )
+    if expected_version != version_id:
+        raise mismatch("Locked version fingerprint differs.")
+    if any(binding.get(k) != submission.get(k) for k in (
+        "submission_id", "experiment_id", "experiment_hash", "strategy_fingerprint"
+    )):
+        raise mismatch("Release and locked experiment identities differ.")
+    if any(binding.get(k) != locked.get(k) for k in (
+        "snapshot_id", "snapshot_hash", "evaluation_hash", "protocol_hash"
+    )):
+        raise mismatch("Release and locked evidence fingerprints differ.")
+
+    campaign, discovery = report_discovery_evidence(
+        connection, project_id, record["campaign_id"], submission
+    )
+    if (
+        _locked_strategy(discovery) != locked["strategy"]
+        or discovery["fingerprints"]["strategy_and_parameters"] != submission["strategy_fingerprint"]
+        or locked["protocol_hash"] != _protocol_hash(record["kickoff"])
+        or locked["evaluation_hash"] != campaign["evaluation_hash"]
+        or locked["snapshot_hash"] != campaign["snapshot_hash"]
+    ):
+        raise mismatch("Discovery strategy or frozen campaign differs from the version.")
+    published = row(
+        "SELECT receipt_json FROM research_loop_validations WHERE validation_id = ? AND version_id = ?",
+        (validation_id, version_id), "published Validation receipt",
+    )[0]
+    if json.loads(published) != _published(receipt):
+        raise mismatch("Published and trusted Validation receipts differ.")
+    review_copy = row(
+        "SELECT review_json FROM research_loop_reviews WHERE decision_id = ? AND version_id = ?",
+        (decision_id, version_id), "project approval record",
+    )[0]
+    if json.loads(review_copy) != decision:
+        raise mismatch("Project and trusted approval records differ.")
+    use = None
+    if receipt.get("usage") is not None:
+        use = _validation_use_for_version(connection, round_id, version_id)
+        if (use is None or use["validation_id"] != validation_id
+                or _formal_usage(use) != receipt["usage"]
+                or use["use_id"] != _hash({k: v for k, v in use.items() if k != "use_id"})):
+            raise mismatch("Validation use does not match the receipt.")
+    precheck = receipt.get("discovery_precheck")
+    if precheck and precheck.get("quarterly_summary_hash") != _hash(discovery["quarterly_summary"]):
+        raise mismatch("Discovery summary differs from Validation evidence.")
+    if precheck:
+        result = discovery["discovery"]
+        quarterly = discovery["quarterly_summary"]
+        baseline = result["baseline_comparison"]["baseline"]
+        recomputed = summarize_discovery_quarters(result, baseline, identity=quarterly["identity"])
+        legacy = dict(recomputed)
+        legacy.pop("signal_pauses", None)
+        legacy_matches = (
+            "signal_pauses" not in quarterly
+            and all(summarize_signal_pauses(run)["paused_signal_days"] == 0
+                    for run in (result, baseline))
+            and legacy == quarterly
+        )
+        if recomputed != quarterly and not legacy_matches:
+            raise mismatch("Discovery receipt differs from its recorded summary.")
+    return {
+        "receipt": receipt, "published": _published(receipt), "round": record,
+        "submission": submission, "decision": decision, "discovery": discovery, "use": use,
+        "validation_path": validation_path, "round_path": round_path, "decision_path": decision_path,
+    }
 
 
 def load_tracking_receipt(store: str | Path, validation_id: str) -> dict[str, Any]:
