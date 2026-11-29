@@ -167,6 +167,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     release_report.add_argument("--markdown", type=Path)
     release_report.add_argument("--html", type=Path)
     release_report.add_argument("--controlled-validation-curves", action="store_true")
+    release_report.add_argument(
+        "--format", choices=("legacy-v1", "compact-v1"), default="legacy-v1",
+        help="JSON document format (legacy-v1 preserves the original audit schema)",
+    )
     release_overview = release_commands.add_parser(
         "overview", help="write a read-only comparison of selected release versions"
     )
@@ -1496,6 +1500,7 @@ def _release_command(args: argparse.Namespace) -> int:
                 args.project, args.store, args.ledger, args.release_id,
                 args.output, preview_ledger=args.preview_ledger, markdown=args.markdown,
                 html=args.html, controlled_validation_curves=args.controlled_validation_curves,
+                format_version=args.format,
             )
         elif args.release_command == "overview":
             from prajnatrade.overview_report import write_overview

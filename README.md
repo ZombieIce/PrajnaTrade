@@ -2454,6 +2454,17 @@ prajnatrade release report --project /research/project --store /trusted/evaluati
   --preview-ledger /trusted/independent-historical-ledger
 ```
 
+The default `--format legacy-v1` preserves the original full audit JSON
+contract. Opt into `--format compact-v1` for the separately versioned,
+path-free review projection: it keeps metrics, quarterly summaries, NAV curves,
+trades, pauses and source fingerprints while omitting daily signals, complete
+baseline payloads and strategy source. Each fingerprint labels its byte
+coverage (`database_record` or `normalized_object_bytes`); normalized-object
+references include a JSON Pointer and canonicalization rule for independent
+SHA-256 recomputation. JSON, Markdown and ordinary HTML outputs use synced
+temporary files and atomic replacement. Controlled Validation HTML remains
+`0600` and refuses symbolic-link targets.
+
 `--markdown` and `--preview-ledger` are optional. The preview must be an
 independent ledger for the same release, with dates before enablement; its
 verified days, fills and NAV never count as formal Shadow results. The command
