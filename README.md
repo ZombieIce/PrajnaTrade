@@ -2459,8 +2459,10 @@ independent ledger for the same release, with dates before enablement; its
 verified days, fills and NAV never count as formal Shadow results. The command
 does not run strategies or read sealed snapshots. Inputs are read-only and
 outputs must be outside their directories. SQLite inputs must exist and have
-no pending WAL or rollback journal; quiesce writers and checkpoint them
-separately before reporting. An old schema is never migrated. Missing committed
+no pending WAL or rollback journal. Quiesce writers throughout reporting:
+an active writer must finish, a non-empty WAL must be checkpointed, and a
+rollback journal must be recovered by SQLite before retrying. These checks do
+not prevent a new writer from starting. An old schema is never migrated. Missing committed
 days or order evidence are reported as `REPORT_EVIDENCE_MISSING`; corrupt or
 conflicting evidence is reported as `REPORT_BINDING_MISMATCH`. No fill or NAV
 is interpolated.
@@ -2516,7 +2518,8 @@ prajnatrade release overview --project /research/project \
 
 Each selected release is verified independently, so a paused release or a
 release with no committed days does not hide another release's details. The
-common Shadow comparison uses `shadow compare`'s longest common consecutive
+common Shadow comparison uses the same verified ledger batch as the individual
+reports and `shadow compare`'s longest common consecutive
 committed range and closing-NAV rebase; versions without history remain listed
 with their coverage and an explicit exclusion reason. Discovery comparisons
 pair candidates and their stored same-cost baselines. Candidate deltas are
@@ -3111,6 +3114,9 @@ history in one ledger. It never runs a strategy, never fills an order, never
 creates a ledger and never reads a backtest result: it selects the committed
 rows of the requested versions and computes a small, deterministic report. It
 is operator-only — `prajnatrade-agent` has no `shadow` command at all.
+It uses the same strict read-only SQLite checks as the operator report; stop
+writers throughout the read and resolve any WAL or rollback journal first.
+Comparison output must be outside the ledger and must not overwrite the feed.
 
 **Common interval.** Only dates committed for **every** requested version are
 candidates. They are split into maximal runs of *consecutive* sessions in the

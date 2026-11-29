@@ -2200,6 +2200,13 @@ def compare(
     versions must share the chosen run; a version with too little common
     history is never silently dropped.
     """
+    if output is not None:
+        destination = Path(output).resolve()
+        ledger_root = Path(ledger).resolve()
+        if (destination == ledger_root or destination.is_relative_to(ledger_root)
+                or destination == Path(data).resolve()
+                or (destination.exists() and destination.stat().st_nlink > 1)):
+            raise ValueError("Comparison output must be outside the input ledger and feed.")
     feed = load_feed(data)
     requested = _comparison_versions(versions)
     path = Path(ledger)
@@ -2211,11 +2218,37 @@ def compare(
             f"The Shadow Live ledger {path} does not exist; a comparison only "
             "reads committed rows and never creates or re-runs a ledger.",
         )
-    database = Ledger(path)
+    database = Ledger(path, read_only=True)
+    try:
+        database.connection.execute("BEGIN")
+        histories = {
+            version_id: (list(database.iter_days(version_id)), database.get_progress(version_id))
+            for version_id in requested
+        }
+    finally:
+        database.close()
+    document = compare_histories(feed, requested, histories)
+    if output is not None:
+        destination = Path(output)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+    return document
+
+
+def compare_histories(
+    feed: Feed,
+    requested: list[str],
+    histories: dict[str, tuple[list[dict[str, Any]], dict[str, Any] | None]],
+) -> dict[str, Any]:
+    """Compare already verified committed histories without reopening the ledger."""
     coverage: dict[str, dict[str, dict[str, Any]]] = {}
     for version_id in requested:
-        days = {day["date"]: day for day in database.iter_days(version_id)}
-        if not days and database.get_progress(version_id) is None:
+        history, progress = histories[version_id]
+        days = {day["date"]: day for day in history}
+        if not days and progress is None:
             raise _reject(
                 "VERSION_NOT_FOUND",
                 "compare",
@@ -2299,13 +2332,6 @@ def compare(
         },
         "per_version": per_version,
     }
-    if output is not None:
-        destination = Path(output)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(
-            json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
     return document
 
 
