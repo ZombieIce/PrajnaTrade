@@ -1,0 +1,45 @@
+{
+  "conditions": {
+    "clock": "time.perf_counter",
+    "command": "PYTHONPATH=src python scripts/measure_overview.py --output docs/acceptance/issue-97-overview-measurement.json",
+    "input_shape": "250 committed synthetic sessions with five positions each and 250-point candidate/baseline Discovery curves per release",
+    "inputs_prepared_before_timing": true,
+    "peak_memory": "tracemalloc peak for assembly, JSON encoding and HTML rendering",
+    "platform": "macOS-26.7.3-arm64-arm-64bit-Mach-O",
+    "python": "3.15.2"
+  },
+  "measurement": "synthetic multi-release overview assembly and HTML render",
+  "results": [
+    {
+      "days_per_release": 250,
+      "generation_seconds": 0.051503,
+      "html_output_bytes": 328032,
+      "input_bytes_total": 261691,
+      "inputs": 1,
+      "json_output_bytes": 262106,
+      "peak_traced_memory_bytes": 1266229,
+      "receipt_bytes_each": 261691
+    },
+    {
+      "days_per_release": 250,
+      "generation_seconds": 0.248252,
+      "html_output_bytes": 1664229,
+      "input_bytes_total": 1308455,
+      "inputs": 5,
+      "json_output_bytes": 1337438,
+      "peak_traced_memory_bytes": 6075650,
+      "receipt_bytes_each": 261691
+    },
+    {
+      "days_per_release": 250,
+      "generation_seconds": 0.5068,
+      "html_output_bytes": 3399509,
+      "input_bytes_total": 2616910,
+      "inputs": 10,
+      "json_output_bytes": 2745258,
+      "peak_traced_memory_bytes": 12544250,
+      "receipt_bytes_each": 261691
+    }
+  ],
+  "schema_version": 1
+}

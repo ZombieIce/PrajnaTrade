@@ -2500,6 +2500,48 @@ is distinct from a protected query debit, and partial-fill batches are also
 included in unfilled-batch counts; those categories must not be added together.
 Synthetic or replay evidence is not real forward performance.
 
+#### Multi-release operator overview
+
+Select exact approved tracking releases explicitly; the overview is a read-only
+projection of their recorded Discovery receipts, frozen review conditions,
+lifecycle events, pending orders and committed Shadow ledgers:
+
+```sh
+prajnatrade release overview --project /research/project \
+  --store /trusted/evaluations --ledger /trusted/formal-ledger \
+  --data /trusted/shadow-feed.json \
+  --release-id <release-a> --release-id <release-b> \
+  --output /handoff/overview.json --html /handoff/overview.html
+```
+
+Each selected release is verified independently, so a paused release or a
+release with no committed days does not hide another release's details. The
+common Shadow comparison uses `shadow compare`'s longest common consecutive
+committed range and closing-NAV rebase; versions without history remain listed
+with their coverage and an explicit exclusion reason. Discovery comparisons
+pair candidates and their stored same-cost baselines. Candidate deltas are
+computed only when snapshot, partition, scoring dates, data scope, costs and
+execution rules match; mismatches name the reason and retain each candidate's
+own cost-matched baseline without deriving a cross-version delta. No strategy
+is re-run, no ledger or allowance is changed, and missing paths are not created.
+The HTML contains inline SVG only, excludes trusted Validation daily curves and
+does not embed local paths or external resources.
+
+The report aggregation/HTML measurement is reproducible with same-size
+synthetic receipts. Re-run it from the repository root and commit the refreshed
+measurement record when changing this rendering path:
+
+```sh
+PYTHONPATH=src python scripts/measure_overview.py \
+  --output docs/acceptance/issue-97-overview-measurement.json
+```
+
+It measures 1, 5 and 10 prepared 250-session receipts and records exact input
+bytes, JSON/HTML output bytes, wall time and peak traced memory. Input generation
+is outside the timed interval; assembly, JSON encoding and inline HTML rendering
+are inside it. The recorded timings are local synthetic measurements, not
+production capacity claims.
+
 #### 3. Lifecycle events at pre-registered signal dates
 
 ```sh

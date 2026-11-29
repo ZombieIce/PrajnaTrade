@@ -218,3 +218,164 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
         "</body></html>\n",
     ])
     return "".join(parts)
+
+
+def render_overview_html(overview: dict) -> str:
+    """Render a self-contained, read-only view of selected release reports."""
+    parts = [
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
+        "<title>PrajnaTrade multi-release overview</title>",
+        "<style>body{font:16px sans-serif;max-width:1200px;margin:auto;padding:1em}"
+        "table{border-collapse:collapse;width:100%}td,th{border:1px solid #bbb;padding:.3em}"
+        "svg{width:100%;height:auto}section{border-top:1px solid #888;padding-top:1em}"
+        "dt{font-weight:bold}dd{margin-bottom:.5em}</style>",
+        "</head><body><h1>Read-only multi-release overview</h1>",
+        "<p>All evidence is read from the selected committed records. No strategy "
+        "is run and no missing session is interpolated.</p>",
+        "<h2>Selected release status</h2>",
+        _table(
+            ["Release", "State", "Enabled signal date", "Committed days", "Last committed"],
+            [[
+                report["release"]["release_id"],
+                report["release"]["state"],
+                report["release"]["enabled_signal_date"],
+                report["shadow"].get("committed_days", 0),
+                report["shadow"].get("last_committed_date"),
+            ] for report in overview["releases"]],
+        ),
+    ]
+    for report in overview["releases"]:
+        release_info = report["release"]
+        approval = report["approval"]
+        shadow = report["shadow"]
+        pending = [
+            item for item in shadow.get("orders", [])
+            if item.get("status") == "pending_next_day"
+        ]
+        parts.extend([
+            "<section><h2>Release " + html.escape(release_info["release_id"]) + "</h2>",
+            _definition_list([
+                ("Current state", release_info.get("state")),
+                ("Enabled signal date", release_info.get("enabled_signal_date")),
+                ("Approved by", approval.get("reviewer")),
+                ("Approval reason", approval.get("reason")),
+                ("Frozen review conditions", (approval.get("observation") or {}).get("review_conditions")),
+                ("Committed days", shadow.get("committed_days", 0)),
+                ("Pending next-session orders", len(pending)),
+            ]),
+            "<h3>Lifecycle events</h3>",
+            _table(["Action", "Effective signal date", "Reason"], [
+                [event.get("action"), event.get("effective_signal_date"), event.get("reason")]
+                for event in release_info.get("timeline", [])
+            ]),
+            "<h3>Discovery and its same-cost baseline</h3>",
+        ])
+        discovery = report["discovery"]["discovery"]
+        for label, run in (
+            ("Candidate", discovery),
+            ("Baseline", (discovery.get("baseline_comparison") or {}).get("baseline")),
+        ):
+            run = run or {}
+            parts.extend([
+                "<h4>" + html.escape(label) + "</h4>",
+                _definition_list([
+                    ("Interval", f"{run.get('start_date')} – {run.get('end_date')}"),
+                    ("Snapshot", run.get("snapshot_id", discovery.get("snapshot_id"))),
+                    ("Initial cash", report["execution"].get("initial_cash")),
+                    ("Transaction cost bps", report["execution"].get("transaction_cost_bps")),
+                    ("Slippage bps", report["execution"].get("slippage_bps")),
+                    ("Official metrics", run.get("metrics")),
+                ]),
+                _series(run.get("equity_curve", []), f"{label} Discovery NAV"),
+            ])
+        shadow_rows = []
+        for day in shadow.get("days", []):
+            result = day["result"]
+            nav = result.get("nav")
+            targets = ((result.get("signal") or {}).get("target_weights") or {})
+            positions = result.get("positions") or {}
+            for symbol, position in sorted(positions.items()):
+                market_value = position.get("market_value")
+                actual_weight = (
+                    market_value / nav
+                    if isinstance(market_value, (int, float))
+                    and isinstance(nav, (int, float))
+                    and nav != 0
+                    else None
+                )
+                carry = position.get("carry_forward") or {}
+                shadow_rows.append([
+                    day["date"], (result.get("signal") or {}).get("execution_date"),
+                    result.get("cash"), nav, symbol,
+                    position.get("quantity"), position.get("close"),
+                    position.get("valuation_price"), position.get("valuation_basis"),
+                    carry.get("source_close_date"), actual_weight, targets.get(symbol),
+                ])
+            if not positions:
+                shadow_rows.append([
+                    day["date"], (result.get("signal") or {}).get("execution_date"),
+                    result.get("cash"), nav,
+                ] + [None] * 8)
+        parts.extend([
+            "<h3>Shadow committed NAV</h3>",
+            _series([
+                {"date": day["date"], "nav": day["result"].get("nav")}
+                for day in shadow.get("days", [])
+            ], f"{release_info['release_id']} Shadow NAV"),
+            "<h3>Shadow close account and next-session target</h3>",
+            "<p>Actual close weight is market value divided by closing NAV; target "
+            "weight applies on its displayed next-session execution date.</p>",
+            _table([
+                "Date", "Target execution date", "Cash", "NAV", "Symbol", "Shares", "Close",
+                "Valuation price", "Valuation basis", "Carry source date",
+                "Actual close weight", "Next-session target weight",
+            ], shadow_rows),
+            "<h3>Pending orders</h3>",
+            _table(["Order", "Signal date", "Execution date", "Status"], [[
+                item["order_id"], item["signal_date"],
+                item["intended"].get("execution_date"), item["status"],
+            ] for item in pending]),
+            "</section>",
+        ])
+    parts.extend([
+        "<h2>Discovery comparisons</h2>",
+        _table(["Versions", "Comparable", "Reason", "Cost bases", "Candidate delta", "Baseline delta"], [[
+            ", ".join(item["versions"]),
+            item["comparable"],
+            item.get("reason"),
+            item.get("costs"),
+            item.get("candidate_delta"),
+            item.get("baseline_delta"),
+        ] for item in overview["discovery_comparisons"]]),
+        "<h3>Candidate versus its matching baseline</h3>",
+        _table(["Release", "Candidate metrics", "Same-cost baseline metrics", "Candidate minus baseline"], [
+            [
+                version_id,
+                comparison["per_version"][version_id]["candidate"],
+                comparison["per_version"][version_id]["baseline"],
+                comparison["candidate_vs_baseline"][version_id],
+            ]
+            for comparison in overview["discovery_comparisons"]
+            if comparison["comparable"]
+            for version_id in comparison["versions"]
+        ]),
+        "<h2>Common committed Shadow comparison</h2>",
+        _definition_list([
+            ("Comparable", overview["shadow_comparison"].get("comparable")),
+            ("Reason", overview["shadow_comparison"].get("reason")),
+            ("Common interval", overview["shadow_comparison"].get("common_interval")),
+        ]),
+        _table(["Release", "Included", "Coverage", "Return", "Max drawdown"], [[
+            version_id,
+            entry.get("included"),
+            entry.get("committed_coverage"),
+            entry.get("cumulative_return"),
+            entry.get("max_drawdown"),
+        ] for version_id, entry in sorted(
+            overview["shadow_comparison"].get("per_version", {}).items()
+        )]),
+        "<p>Discovery and Shadow charts are inline SVG. No external resources or "
+        "trusted Validation daily curves are included.</p>",
+        "</body></html>\n",
+    ])
+    return "".join(parts)
