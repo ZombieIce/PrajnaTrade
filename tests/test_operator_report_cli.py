@@ -210,6 +210,74 @@ def test_discovery_source_fingerprint_covers_non_ascii_original_receipt(
     )
 
 
+def test_approval_source_fingerprint_covers_non_ascii_trusted_record(
+    approved_report,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    full_report = operator_report.build_report(
+        scenario["project"], scenario["store"],
+        Path(args[args.index("--ledger") + 1]),
+        args[args.index("--release-id") + 1],
+    )
+    approval_record = dict(full_report["approval"])
+    approval_record["reason"] = "审批理由—原始记录"
+    approval_record["decision_id"] = digest({
+        key: value for key, value in approval_record.items() if key != "decision_id"
+    })
+    full_report["approval"] = approval_record
+    compact = operator_report._compact_report(full_report)
+    reference = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "approval_record"
+    )
+    encoded = json.dumps(
+        full_report["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    assert reference["covers"] == "normalized_object_bytes"
+    assert reference["record_id"] == full_report["approval"]["decision_id"]
+    assert reference["record_field"] == "decision_record"
+    assert reference["canonicalization"] == (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=false; allow_nan=false"
+    )
+    assert reference["sha256"] == hashlib.sha256(encoded).hexdigest()
+    projection = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "approval_projection"
+    )
+    assert projection["covers"] == "normalized_object_bytes"
+    assert projection["json_pointer"] == "/approval"
+    projection_bytes = json.dumps(
+        compact["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert projection["sha256"] == hashlib.sha256(projection_bytes).hexdigest()
+
+
+def test_compact_report_rejects_tampered_trusted_approval_record(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads(
+        (scenario["store"] / "releases" / release_id / "artifact.json").read_text()
+    )
+    decision_id = artifact["decision"]["decision_id"]
+    path = scenario["store"] / "research-loop-reviews" / f"{decision_id}.json"
+    decision = json.loads(path.read_text(encoding="utf-8"))
+    decision["reason"] += " tampered"
+    path.chmod(0o600)
+    path.write_text(json.dumps(decision), encoding="utf-8")
+
+    failed = cli(*args, "--output", str(tmp_path / "tampered-compact.json"), "--format", "compact-v1")
+
+    assert json.loads(failed.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not (tmp_path / "tampered-compact.json").exists()
+
+
 def _walk_strings(value):
     if isinstance(value, str):
         yield value

@@ -281,6 +281,57 @@ def _compact_run(run: dict | None) -> dict | None:
     return result
 
 
+def _compact_overview_shadow(shadow_report: dict) -> dict:
+    days = shadow_report.get("days", [])
+    return {
+        "progress": shadow_report.get("progress"),
+        "days": [
+            {
+                "date": day["date"],
+                "result": {
+                    **{
+                        key: day["result"].get(key)
+                        for key in ("nav", "cash", "market_value", "dividend_receivables")
+                    },
+                    "positions": {
+                        symbol: {
+                            **{
+                                key: position.get(key)
+                                for key in (
+                                    "quantity", "close", "valuation_price",
+                                    "valuation_basis", "market_value",
+                                )
+                            },
+                            "carry_forward": {
+                                "source_close_date": (
+                                    position.get("carry_forward") or {}
+                                ).get("source_close_date"),
+                            },
+                        }
+                        for symbol, position in (day["result"].get("positions") or {}).items()
+                    },
+                    "signal": {
+                        key: (day["result"].get("signal") or {}).get(key)
+                        for key in ("execution_date", "target_weights")
+                    },
+                },
+            }
+            for day in days
+        ],
+        "orders": [
+            {
+                "order_id": order.get("order_id"),
+                "signal_date": order.get("signal_date"),
+                "status": order.get("status"),
+                "intended": {
+                    "execution_date": (order.get("intended") or {}).get("execution_date")
+                },
+            }
+            for order in shadow_report.get("orders", [])
+        ],
+    }
+
+
 def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
     """Project the legacy audit document to the explicit, path-free compact form."""
     discovery = report["discovery"]
@@ -421,7 +472,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
     for source, pointer in (
         ("release_record", "/release"),
         ("validation_receipt", "/validation"),
-        ("approval_record", "/approval"),
+        ("approval_projection", "/approval"),
         ("formal_shadow_summary", "/shadow"),
     ):
         fingerprint(source, pointer)
@@ -456,6 +507,19 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "sha256": report["validation"]["receipt_hash"],
         },
     ])
+    approval_record = report["approval"]
+    approval_bytes = json.dumps(
+        approval_record, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    compact["source_fingerprints"].append({
+        "source": "approval_record",
+        "covers": "normalized_object_bytes",
+        "record_id": approval_record["decision_id"],
+        "record_field": "decision_record",
+        "canonicalization": receipt_canonicalization,
+        "sha256": hashlib.sha256(approval_bytes).hexdigest(),
+    })
     partition_hash = run.get("partition_content_hash")
     if partition_hash:
         compact["source_fingerprints"].append({
@@ -481,53 +545,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
                 "sha256": day["result_hash"],
             })
     if overview_details:
-        compact["overview_shadow"] = {
-            "progress": shadow_report.get("progress"),
-            "days": [
-                {
-                    "date": day["date"],
-                    "result": {
-                        **{
-                            key: day["result"].get(key)
-                            for key in ("nav", "cash", "market_value", "dividend_receivables")
-                        },
-                        "positions": {
-                            symbol: {
-                                **{
-                                    key: position.get(key)
-                                    for key in (
-                                        "quantity", "close", "valuation_price",
-                                        "valuation_basis", "market_value",
-                                    )
-                                },
-                                "carry_forward": {
-                                    "source_close_date": (
-                                        position.get("carry_forward") or {}
-                                    ).get("source_close_date"),
-                                },
-                            }
-                            for symbol, position in (day["result"].get("positions") or {}).items()
-                        },
-                        "signal": {
-                            key: (day["result"].get("signal") or {}).get(key)
-                            for key in ("execution_date", "target_weights")
-                        },
-                    },
-                }
-                for day in days
-            ],
-            "orders": [
-                {
-                    "order_id": order.get("order_id"),
-                    "signal_date": order.get("signal_date"),
-                    "status": order.get("status"),
-                    "intended": {
-                        "execution_date": (order.get("intended") or {}).get("execution_date")
-                    },
-                }
-                for order in shadow_report.get("orders", [])
-            ],
-        }
+        compact["overview_shadow"] = _compact_overview_shadow(shadow_report)
     return compact
 
 
