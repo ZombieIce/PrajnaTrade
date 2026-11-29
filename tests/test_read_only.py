@@ -67,7 +67,7 @@ def test_read_only_rechecks_writer_after_establishing_snapshot(
         setup.execute("INSERT INTO days VALUES ('2024-01-01')")
 
     writer = sqlite3.connect(path)
-    original_probe = read_only._active_writer
+    original_probe = read_only.active_writer
     probes = 0
 
     def start_writer_between_probe_and_open(database: Path) -> bool:
@@ -78,7 +78,7 @@ def test_read_only_rechecks_writer_after_establishing_snapshot(
             writer.execute("INSERT INTO days VALUES ('2024-01-02')")
         return original_probe(database)
 
-    monkeypatch.setattr(read_only, "_active_writer", start_writer_between_probe_and_open)
+    monkeypatch.setattr(read_only, "active_writer", start_writer_between_probe_and_open)
     try:
         with pytest.raises(ValueError, match="active writer"):
             connect(path)

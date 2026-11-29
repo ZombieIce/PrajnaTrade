@@ -193,7 +193,7 @@ def test_discovery_source_fingerprint_covers_non_ascii_original_receipt(
         args[args.index("--release-id") + 1],
     )
     full_report["discovery"]["hypothesis"] = "策略策略—原始收据"
-    compact = operator_report._compact_report(full_report)
+    compact = operator_report.compact_report(full_report)
     reference = next(
         item for item in compact["source_fingerprints"]
         if item["source"] == "discovery_record"
@@ -227,7 +227,7 @@ def test_approval_source_fingerprint_covers_non_ascii_trusted_record(
         key: value for key, value in approval_record.items() if key != "decision_id"
     })
     full_report["approval"] = approval_record
-    compact = operator_report._compact_report(full_report)
+    compact = operator_report.compact_report(full_report)
     reference = next(
         item for item in compact["source_fingerprints"]
         if item["source"] == "approval_record"

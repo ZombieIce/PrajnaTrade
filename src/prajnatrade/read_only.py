@@ -17,7 +17,7 @@ def _validate_logs(path: Path) -> None:
         )
 
 
-def _active_writer(path: Path) -> bool:
+def active_writer(path: Path) -> bool:
     # SQLite's RESERVED byte is process-scoped; a separate process also detects
     # writers in the caller's own process without disturbing their locks.
     probe = """
@@ -50,7 +50,7 @@ def connect(path: Path) -> sqlite3.Connection:
     path = path.resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Required database is missing: {path}")
-    if _active_writer(path):
+    if active_writer(path):
         raise ValueError(f"Database has an active writer; stop it and retry reporting: {path}")
     _validate_logs(path)
     connection = sqlite3.connect(
@@ -60,7 +60,7 @@ def connect(path: Path) -> sqlite3.Connection:
     try:
         connection.execute("BEGIN")
         connection.execute("SELECT count(*) FROM sqlite_schema").fetchone()
-        if _active_writer(path):
+        if active_writer(path):
             raise ValueError(
                 f"Database has an active writer; stop it and retry reporting: {path}"
             )

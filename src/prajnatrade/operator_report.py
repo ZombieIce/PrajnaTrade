@@ -332,7 +332,7 @@ def _compact_overview_shadow(shadow_report: dict) -> dict:
     }
 
 
-def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
+def compact_report(report: dict, *, overview_details: bool = False) -> dict:
     """Project the legacy audit document to the explicit, path-free compact form."""
     discovery = report["discovery"]
     run = discovery["discovery"]
@@ -688,9 +688,9 @@ def _build_report(
         if output is None:
             if markdown or html or controlled_validation_curves:
                 raise ValueError("Document-only reports cannot request output formats.")
-            return _compact_report(report, overview_details=overview_details) if format_version == "compact-v1" else report
+            return compact_report(report, overview_details=overview_details) if format_version == "compact-v1" else report
         output.parent.mkdir(parents=True, exist_ok=True)
-        document = _compact_report(report) if format_version == "compact-v1" else report
+        document = compact_report(report) if format_version == "compact-v1" else report
         encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
         write_text_atomic(output, encoded)
         if markdown:
