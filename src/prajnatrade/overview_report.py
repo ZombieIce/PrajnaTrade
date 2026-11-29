@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade import operator_report, shadow
+from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.report_io import write_text_atomic
 
 _DISCOVERY_METRICS = (
@@ -22,7 +23,7 @@ _DISCOVERY_METRICS = (
 
 
 def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
-    run, baseline = _discovery_runs(report)
+    run, baseline = discovery_runs(report["discovery"])
     execution = report.get("execution") or {}
     return {
         "scope": report.get("scope"),
@@ -40,14 +41,6 @@ def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
             baseline.get("end_date") if isinstance(baseline, dict) else None,
         ],
     }
-
-
-def _discovery_runs(report: dict[str, Any]) -> tuple[dict, dict | None]:
-    discovery = report["discovery"]
-    if "candidate" in discovery:
-        return discovery["candidate"] or {}, discovery.get("baseline")
-    run = discovery["discovery"]
-    return run, (run.get("baseline_comparison") or {}).get("baseline")
 
 
 def _mismatch(left: dict[str, Any], right: dict[str, Any]) -> str | None:
@@ -120,8 +113,8 @@ def compare_discovery(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
     entries = []
     for left, right in itertools.combinations(reports, 2):
         left_id, right_id = left["release"]["release_id"], right["release"]["release_id"]
-        left_run, left_base = _discovery_runs(left)
-        right_run, right_base = _discovery_runs(right)
+        left_run, left_base = discovery_runs(left["discovery"])
+        right_run, right_base = discovery_runs(right["discovery"])
         reason = _mismatch(_comparison_basis(left), _comparison_basis(right))
         left_candidate = _run_summary(left_run)
         right_candidate = _run_summary(right_run)

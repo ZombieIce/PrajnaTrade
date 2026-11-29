@@ -3,6 +3,7 @@
 import html
 import math
 
+from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _svg_plot, _table
 
 METRIC_KEYS = (
@@ -271,11 +272,7 @@ def render_overview_html(overview: dict) -> str:
             "<h3>Discovery and its same-cost baseline</h3>",
         ])
         discovery_info = report["discovery"]
-        discovery = discovery_info.get("candidate") or discovery_info.get("discovery") or {}
-        baseline = (
-            discovery_info.get("baseline") if "candidate" in discovery_info
-            else (discovery.get("baseline_comparison") or {}).get("baseline")
-        )
+        discovery, baseline = discovery_runs(discovery_info)
         for label, run in (
             ("Candidate", discovery),
             ("Baseline", baseline),

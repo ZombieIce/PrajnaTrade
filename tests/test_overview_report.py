@@ -79,6 +79,31 @@ def test_discovery_comparison_uses_each_version_cost_matched_baseline() -> None:
     assert stressed_comparison["per_version"]["release-c"]["baseline"]["total_return"] == -0.02
 
 
+def test_overview_projects_legacy_and_compact_discovery_shapes() -> None:
+    legacy = discovery_report("release-a")
+    compact = discovery_report(
+        "release-b", candidate_return=0.12, baseline_return=0.06
+    )
+    run = compact["discovery"]["discovery"]
+    baseline = run["baseline_comparison"]["baseline"]
+    compact["discovery"] = {"candidate": run, "baseline": baseline}
+    for report in (legacy, compact):
+        report["release"].update(state="enabled", enabled_signal_date="2024-01-02")
+        report["approval"] = {}
+        report["shadow"] = {"days": [], "committed_days": 0}
+
+    overview = assemble_overview([legacy, compact], {"per_version": {}})
+    comparison = overview["discovery_comparisons"][0]
+    rendered = render_overview_html(overview)
+
+    assert comparison["comparable"] is True
+    assert comparison["per_version"]["release-a"]["baseline"]["total_return"] == 0.05
+    assert comparison["per_version"]["release-b"]["candidate"]["total_return"] == 0.12
+    assert comparison["per_version"]["release-b"]["baseline"]["total_return"] == 0.06
+    assert "0.12" in rendered
+    assert "0.06" in rendered
+
+
 def test_discovery_comparison_explains_snapshot_scoring_and_cost_mismatches() -> None:
     base = discovery_report("release-a")
     different_snapshot = discovery_report("release-b", snapshot="snapshot-b")
