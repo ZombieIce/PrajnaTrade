@@ -2442,6 +2442,37 @@ tampered artifact fails explicitly (`RELEASE_NOT_FOUND` /
 `RELEASE_INTEGRITY_FAILED`); there is no fallback to the workspace, the
 project, another version or "latest".
 
+#### Zero-day operator handoff
+
+For an approved `manual_tracking` release with an existing formal ledger and no
+committed days, write a deterministic operator-only JSON report:
+
+```sh
+prajnatrade release report --project /research/project --store /trusted/evaluations \
+  --ledger /trusted/formal-ledger --release-id <release_id> \
+  --output /handoff/report.json --markdown /handoff/report.md \
+  --preview-ledger /trusted/independent-historical-ledger
+```
+
+`--markdown` and `--preview-ledger` are optional. The preview must be an
+independent ledger for the same release, with dates before enablement; its
+verified days, fills and NAV never count as formal Shadow results. The command
+does not run strategies or read sealed snapshots. Inputs are read-only and
+outputs must be outside their directories. SQLite inputs must exist and have
+no pending WAL or rollback journal; quiesce writers and checkpoint them
+separately before reporting. An old schema is never migrated. Missing evidence,
+binding failures and a nonzero
+formal ledger are refused, not reported as zero days. Committed-day reporting
+is not included in this zero-day command.
+
+The report includes the selected project's recorded Discovery receipt, the
+verified release and approval chain, and only the already-published Validation
+projection, not trusted Validation curves. Reuse disclosure is a recorded
+round disclosure outside the kickoff hash. A trailing Validation allowance use
+is distinct from a protected query debit, and partial-fill batches are also
+included in unfilled-batch counts; those categories must not be added together.
+Synthetic or replay evidence is not real forward performance.
+
 #### 3. Lifecycle events at pre-registered signal dates
 
 ```sh

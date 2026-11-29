@@ -947,16 +947,22 @@ def _canonical(value: object) -> str:
 class Ledger:
     """The per-version Shadow Live ledger; days are keyed by version and session."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, read_only: bool = False) -> None:
         self.directory = Path(path)
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.database = self.directory / "shadow.sqlite"
-        self.connection = sqlite3.connect(
-            self.database, isolation_level=None, timeout=30.0
-        )
+        if read_only:
+            from prajnatrade.read_only import connect
+
+            self.connection = connect(self.database)
+        else:
+            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.connection = sqlite3.connect(
+                self.database, isolation_level=None, timeout=30.0
+            )
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA busy_timeout = 30000")
-        self.connection.executescript(_SCHEMA)
+        if not read_only:
+            self.connection.executescript(_SCHEMA)
 
     def close(self) -> None:
         self.connection.close()

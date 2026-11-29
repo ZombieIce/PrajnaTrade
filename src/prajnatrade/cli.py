@@ -155,6 +155,17 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     release_fetch.add_argument("--store", required=True, type=Path)
     release_fetch.add_argument("--release-id", required=True)
 
+    release_report = release_commands.add_parser(
+        "report", help="write a read-only zero-day operator handoff"
+    )
+    release_report.add_argument("--project", required=True, type=Path)
+    release_report.add_argument("--store", required=True, type=Path)
+    release_report.add_argument("--ledger", required=True, type=Path)
+    release_report.add_argument("--release-id", required=True)
+    release_report.add_argument("--output", required=True, type=Path)
+    release_report.add_argument("--preview-ledger", type=Path)
+    release_report.add_argument("--markdown", type=Path)
+
     release_status_parser = release_commands.add_parser(
         "status", help="show the artifact fingerprints, admission and lifecycle timeline"
     )
@@ -1463,6 +1474,13 @@ def _release_command(args: argparse.Namespace) -> int:
             }
         elif args.release_command == "fetch":
             result = release.fetch(args.store, args.release_id)
+        elif args.release_command == "report":
+            from prajnatrade.operator_report import write_report
+
+            result = write_report(
+                args.project, args.store, args.ledger, args.release_id,
+                args.output, preview_ledger=args.preview_ledger, markdown=args.markdown,
+            )
         elif args.release_command == "status":
             result = release.status(args.store, args.release_id, args.as_of)
         elif args.release_command == "disposition":
