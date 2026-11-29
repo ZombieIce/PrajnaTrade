@@ -1,0 +1,37 @@
+{
+  "conditions": {
+    "clock": "time.perf_counter",
+    "command": "PYTHONPATH=src python scripts/measure_overview.py --output docs/acceptance/issue-97-overview-measurement.json",
+    "input_shape": "250 committed synthetic sessions with five positions each and 250-point candidate/baseline Discovery curves per release",
+    "inputs_prepared_before_timing": true,
+    "peak_memory": "tracemalloc peak for assembly, JSON encoding and HTML rendering"
+  },
+  "measurement": "synthetic multi-release overview assembly and HTML render",
+  "results": [
+    {
+      "days_per_release": 250,
+      "html_output_bytes": 384473,
+      "input_bytes_total": 261691,
+      "inputs": 1,
+      "json_output_bytes": 262106,
+      "receipt_bytes_each": 261691
+    },
+    {
+      "days_per_release": 250,
+      "html_output_bytes": 1946434,
+      "input_bytes_total": 1308455,
+      "inputs": 5,
+      "json_output_bytes": 1337438,
+      "receipt_bytes_each": 261691
+    },
+    {
+      "days_per_release": 250,
+      "html_output_bytes": 3963919,
+      "input_bytes_total": 2616910,
+      "inputs": 10,
+      "json_output_bytes": 2745258,
+      "receipt_bytes_each": 261691
+    }
+  ],
+  "schema_version": 1
+}

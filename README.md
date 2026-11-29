@@ -2465,6 +2465,22 @@ days or order evidence are reported as `REPORT_EVIDENCE_MISSING`; corrupt or
 conflicting evidence is reported as `REPORT_BINDING_MISMATCH`. No fill or NAV
 is interpolated.
 
+Add `--html /handoff/review.html` for a deterministic, self-contained offline
+review alongside the JSON. It presents Discovery and its same-cost benchmark,
+published Validation, frozen approval conditions, and reconciled formal Shadow
+days. The independent historical preview is separate. Daily close weights are
+market value divided by closing NAV; target weights apply on the next execution
+session. Drawdown charts are derived from the first displayed NAV, not official
+full-period metrics; valuation gaps break NAV lines and make subsequent derived
+drawdown unavailable. Missing older fields are shown as `n/a`.
+
+The HTML normally excludes Validation daily detail. An operator may explicitly
+add `--controlled-validation-curves` with `--html` to render daily curves from
+the bound, integrity-verified terminal receipt. The controlled HTML is written
+with mode `0600`; keep it in a private operator location. This option does not
+add curves to JSON, Markdown, research output, or a shared cache. All output
+paths must be distinct and outside the input locations.
+
 For committed days, `shadow.days` contains the verified daily records and
 commit timestamps. `shadow.orders` joins each signal-day order and its durable
 persistence evidence to its next-session terminal execution and fill, or
@@ -2483,6 +2499,56 @@ round disclosure outside the kickoff hash. A trailing Validation allowance use
 is distinct from a protected query debit, and partial-fill batches are also
 included in unfilled-batch counts; those categories must not be added together.
 Synthetic or replay evidence is not real forward performance.
+
+#### Multi-release operator overview
+
+Select exact approved tracking releases explicitly; the overview is a read-only
+projection of their recorded Discovery receipts, frozen review conditions,
+lifecycle events, pending orders and committed Shadow ledgers:
+
+```sh
+prajnatrade release overview --project /research/project \
+  --store /trusted/evaluations --ledger /trusted/formal-ledger \
+  --data /trusted/shadow-feed.json \
+  --release-id <release-a> --release-id <release-b> \
+  --output /handoff/overview.json --html /handoff/overview.html
+```
+
+Each selected release is verified independently, so a paused release or a
+release with no committed days does not hide another release's details. The
+common Shadow comparison uses `shadow compare`'s longest common consecutive
+committed range and closing-NAV rebase; versions without history remain listed
+with their coverage and an explicit exclusion reason. Discovery comparisons
+pair candidates and their stored same-cost baselines. Candidate deltas are
+computed only when snapshot, partition, scoring dates, data scope, costs and
+execution rules match; mismatches name the reason and retain each candidate's
+own cost-matched baseline without deriving a cross-version delta. No strategy
+is re-run, no ledger or allowance is changed, and missing paths are not created.
+The HTML contains inline SVG only, excludes trusted Validation daily curves and
+does not embed local paths or external resources.
+
+The report aggregation/HTML measurement uses same-size synthetic receipts.
+Regenerate the deterministic input/output size manifest from the repository
+root when changing this rendering path:
+
+```sh
+PYTHONPATH=src python scripts/measure_overview.py \
+  --output docs/acceptance/issue-97-overview-measurement.json
+```
+
+Collect a separate local observation (do not commit the generated live JSON):
+
+```sh
+PYTHONPATH=src python scripts/measure_overview.py --measure --output overview-live.json
+```
+
+Both modes process 1, 5 and 10 prepared 250-session receipts and record exact
+input and JSON/HTML output sizes. Live mode additionally records Python,
+platform, wall time and peak traced memory. Input generation is outside the
+timed interval; assembly, JSON encoding and inline HTML rendering are inside
+it. A manually recorded observation is in
+`docs/acceptance/issue-97-overview-observation.md`; timings are local synthetic
+measurements, not production capacity claims.
 
 #### 3. Lifecycle events at pre-registered signal dates
 

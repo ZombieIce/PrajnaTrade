@@ -71,6 +71,76 @@ def test_approved_release_zero_day_report(approved_report) -> None:
     assert output.read_bytes() == first
 
 
+def test_offline_html_zero_day_is_deterministic(approved_report, tmp_path: Path) -> None:
+    scenario, args, _, receipt = approved_report
+    html = tmp_path / "report.html"
+    ok(cli(*args, "--html", str(html)))
+    first = html.read_text()
+    assert "<svg" in first
+    assert "zero committed days" in first
+    assert receipt["receipt_hash"] in first
+    assert str(tmp_path) not in first
+    assert "Trusted Validation daily curves" not in first
+    assert "daily_account" not in first
+    second = tmp_path / "second.html"
+    ok(cli(*args, "--html", str(second)))
+    assert second.read_text() == first
+    assert scenario["experiment"]["experiment_id"] in first
+
+
+def test_controlled_validation_curves_require_verified_bound_receipt(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, output, receipt = approved_report
+    html = tmp_path / "controlled.html"
+    html.write_text("existing output")
+    html.chmod(0o644)
+    ok(cli(*args, "--html", str(html), "--controlled-validation-curves"))
+    text = html.read_text()
+    assert "Trusted Validation daily curves" in text
+    assert html.stat().st_mode & 0o777 == 0o600
+    path = scenario["store"] / "research-loop-validations" / f"{receipt['validation_id']}.json"
+    trusted = json.loads(path.read_text())
+    assert trusted["curves"]["candidate"][0]["date"] in text
+    assert "curves" not in json.loads(output.read_text())["validation"]
+    assert agent_cli("release", "report").returncode != 0
+    assert cli(*args, "--controlled-validation-curves").returncode != 0
+    content = path.read_text().replace('"outcome":"passed"', '"outcome":"failed"')
+    path.unlink()
+    path.write_text(content)
+    html.unlink()
+    failed = cli(*args, "--html", str(html), "--controlled-validation-curves")
+    assert json.loads(failed.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not html.exists()
+
+
+def test_html_gaps_break_curve_and_omit_unrelated_decisions(approved_report) -> None:
+    from prajnatrade.operator_html import render_html
+
+    _, args, output, _ = approved_report
+    ok(cli(*args))
+    report = json.loads(output.read_text())
+    run = report["discovery"]["discovery"]
+    run["equity_curve"] = [
+        {"date": "2024-01-01", "nav": 100.0},
+        {"date": "2024-01-02", "nav": None},
+        {"date": "2024-01-03", "nav": 120.0},
+    ]
+    run["signals"] = [{"details": "UNRELATED_DECISION_SENTINEL"}]
+    report["discovery"]["strategy"]["source"] = "UNRELATED_STRATEGY_SOURCE_SENTINEL"
+    report["approval"]["observation"]["unrelated"] = "UNRELATED_OBSERVATION_SENTINEL"
+    text = render_html(report)
+    graph = text.split('aria-label="Discovery Candidate NAV">', 1)[1].split("</svg>", 1)[0]
+    assert graph.count("<polyline") == 2
+    assert "2024-01-02" in text
+    assert "after a valuation gap it is unavailable" in text
+    assert "UNRELATED_DECISION_SENTINEL" not in text
+    assert "UNRELATED_STRATEGY_SOURCE_SENTINEL" not in text
+    assert "UNRELATED_OBSERVATION_SENTINEL" not in text
+    run["equity_curve"] = [{"date": "1999-01-01", "nav": None}]
+    assert "1999-01-01" in render_html(report)
+
+
 def test_independent_preview_does_not_change_formal_counts(approved_report, tmp_path: Path) -> None:
     _, args, output, _ = approved_report
     release_id = args[args.index("--release-id") + 1]
@@ -108,6 +178,12 @@ def test_independent_preview_does_not_change_formal_counts(approved_report, tmp_
     assert report["historical_preview"]["summary"]["ending_nav"] == 110.0
     assert report["historical_preview"]["scopes"] == ["synthetic"]
     assert "zero committed days" in markdown.read_text()
+    html = tmp_path / "preview.html"
+    ok(cli(*args, "--preview-ledger", str(preview), "--html", str(html)))
+    content = html.read_text()
+    assert "Independent historical preview" in content
+    assert "110.000000" in content
+    assert str(tmp_path) not in content
 
 
 def test_missing_and_tampered_evidence_are_distinct_and_read_only(approved_report, tmp_path: Path) -> None:
@@ -160,6 +236,145 @@ def test_missing_or_changed_trusted_receipt_is_not_zero_days(approved_report) ->
     assert not output.exists()
 
 
+def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    first_release = args[args.index("--release-id") + 1]
+    second = add_version(scenario, submission_id="overview-v2")
+    second_id = second["version"]["version_id"]
+    receipt = ok(validate_version_id(scenario, second_id))
+    assert receipt["outcome"] == "passed"
+    calendar, _ = calendar_file(tmp_path)
+    second_approval = ok(approve_version(
+        scenario["project"], scenario["store"], scenario["opened"]["round_id"],
+        second_id, calendar, write_json(tmp_path / "overview-observation.json", observation_input()),
+    ))
+    enabled = json.loads(
+        (scenario["store"] / "releases" / first_release / "artifact.json").read_text()
+    )["tracking"]["enabled_signal_date"]
+    enabled_date = date.fromisoformat(enabled)
+    shadow_sessions = [
+        enabled,
+        (enabled_date + timedelta(days=1)).isoformat(),
+        (enabled_date + timedelta(days=2)).isoformat(),
+    ]
+    data = write_json(
+        tmp_path / "overview-feed.json",
+        shadow_feed(shadow_sessions),
+    )
+    ledger = Path(args[args.index("--ledger") + 1])
+    ok(shadow_update(
+        ledger, scenario["store"], data, enabled,
+        release_ids=(first_release,), at_close=True,
+    ))
+    output = tmp_path / "overview.json"
+    html = tmp_path / "overview.html"
+    overview_args = [
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(ledger),
+        "--data", str(data),
+        "--release-id", first_release,
+        "--release-id", second_approval["tracking"]["release_id"],
+        "--output", str(output),
+        "--html", str(html),
+    ]
+
+    before_project = (scenario["project"] / ".prajnatrade" / "project.sqlite").read_bytes()
+    before_ledger = Path(ledger, "shadow.sqlite").read_bytes()
+    ok(cli(*overview_args))
+    first_json, first_html = output.read_bytes(), html.read_bytes()
+    report = json.loads(first_json)
+    assert report["release_ids"] == sorted([first_release, second_approval["tracking"]["release_id"]])
+    assert len(report["releases"]) == 2
+    assert report["discovery_comparisons"][0]["comparable"] is True
+    days_by_release = {
+        item["release"]["release_id"]: item["shadow"]["committed_days"]
+        for item in report["releases"]
+    }
+    assert days_by_release[first_release] == 1
+    assert days_by_release[second_approval["tracking"]["release_id"]] == 0
+    assert report["shadow_comparison"]["reason"] == "INSUFFICIENT_TRACKING_HISTORY"
+    assert str(tmp_path).encode() not in first_html
+    assert b"Trusted Validation daily curves" not in first_html
+    assert b"<svg" in first_html
+    ok(cli(*overview_args))
+    assert output.read_bytes() == first_json
+    assert html.read_bytes() == first_html
+    assert (scenario["project"] / ".prajnatrade" / "project.sqlite").read_bytes() == before_project
+    assert Path(args[args.index("--ledger") + 1], "shadow.sqlite").read_bytes() == before_ledger
+
+    second_release = second_approval["tracking"]["release_id"]
+    ok(shadow_update(
+        ledger, scenario["store"], data, enabled,
+        release_ids=(second_release,), at_close=True,
+    ))
+    next_session = shadow_sessions[1]
+    ok(shadow_update(
+        ledger, scenario["store"], data, next_session,
+        release_ids=(first_release, second_release), at_close=True,
+    ))
+    ok(cli(*overview_args))
+    comparable = json.loads(output.read_text())
+    assert comparable["shadow_comparison"]["comparable"] is True
+    assert comparable["shadow_comparison"]["common_interval"] == {
+        "start": enabled,
+        "end": next_session,
+        "sessions": 2,
+    }
+    for report in comparable["releases"]:
+        comparison = comparable["shadow_comparison"]["per_version"][
+            report["release"]["release_id"]
+        ]
+        assert comparison["starting_nav"] == report["shadow"]["days"][0]["result"]["nav"]
+
+
+def test_multi_release_overview_rejects_duplicate_ids_without_creating_output(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    missing_ledger = tmp_path / "not-created-ledger"
+    output = tmp_path / "overview.json"
+    failed = cli(
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(missing_ledger),
+        "--data", str(tmp_path / "not-read-feed.json"),
+        "--release-id", release_id,
+        "--release-id", release_id,
+        "--output", str(output),
+    )
+    assert failed.returncode == 2
+    assert "only once" in failed.stderr
+    assert not output.exists()
+    assert not missing_ledger.exists()
+
+
+def test_multi_release_overview_does_not_create_a_missing_ledger(approved_report, tmp_path: Path) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    missing_ledger = tmp_path / "missing-overview-ledger"
+    output = tmp_path / "missing-overview.json"
+    result = cli(
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(missing_ledger),
+        "--data", str(tmp_path / "feed-not-opened.json"),
+        "--release-id", release_id,
+        "--release-id", "f" * 64,
+        "--output", str(output),
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
+    assert not missing_ledger.exists()
+    assert not output.exists()
+
+
 def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[str]]:
     scenario, args, _, _ = approved_report
     ledger = Path(args[args.index("--ledger") + 1])
@@ -171,6 +386,39 @@ def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[st
     ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
     ok(shadow_update(ledger, scenario["store"], feed, sessions[31], at_close=True))
     return ledger, release_id, sessions
+
+
+def test_offline_html_reconciles_formal_days_and_next_session_weights(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+        day["signal"]["unrelated_decision"] = "UNRELATED_LEDGER_DECISION_SENTINEL"
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(day), digest(day), release_id, sessions[31]),
+        )
+    roots = [scenario["project"], scenario["store"], ledger]
+    before = {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
+    html = tmp_path / "report.html"
+    ok(cli(*args, "--html", str(html)))
+    text = html.read_text()
+    assert "2 committed days" in text
+    assert sessions[31] in text and sessions[32] in text
+    assert "99950.024988" in text
+    assert "Close actual weight" in text
+    assert "Next-session target weight" in text
+    assert "Dividend receivables" in text
+    assert "Execution fills" in text
+    assert "49.975012" in text
+    assert "Drawdown" in text
+    assert "UNRELATED_LEDGER_DECISION_SENTINEL" not in text
+    assert before == {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
 
 
 @pytest.mark.parametrize("forged_close", [20.0, None])
@@ -251,6 +499,17 @@ def test_report_reconciles_confirmed_suspension_against_prior_close(approved_rep
     assert position["valuation_basis"] == "carried_forward_prior_close"
     assert position["valuation_price"] == pytest.approx(9.8)
     assert position["close"] is None
+    html = tmp_path / "suspension.html"
+    ok(cli(*args, "--html", str(html)))
+    content = html.read_text()
+    assert "carried_forward_prior_close" in content
+    assert sessions[32] in content
+    assert "Dividend receivables" in content
+    assert sessions[31] in content
+    assert "source_close_price" in content
+    assert "97951.024488" in content
+    assert "1999.000500" in content
+    assert "99950.024988" in content
     with sqlite3.connect(ledger / "shadow.sqlite") as db:
         day = json.loads(db.execute(
             "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
