@@ -80,6 +80,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -2183,6 +2184,12 @@ def _coverage_entry(
     }
 
 
+@dataclass(frozen=True)
+class LedgerHistory:
+    days: list[dict[str, Any]]
+    progress: dict[str, Any] | None
+
+
 def compare(
     ledger: str | Path,
     data: str | Path,
@@ -2203,10 +2210,17 @@ def compare(
     if output is not None:
         destination = Path(output).resolve()
         ledger_root = Path(ledger).resolve()
-        if (destination == ledger_root or destination.is_relative_to(ledger_root)
-                or destination == Path(data).resolve()
-                or (destination.exists() and destination.stat().st_nlink > 1)):
-            raise ValueError("Comparison output must be outside the input ledger and feed.")
+        input_paths = (Path(ledger) / "shadow.sqlite", Path(data))
+        if destination == ledger_root or any(
+            destination == input_path.resolve()
+            or (
+                destination.exists()
+                and input_path.exists()
+                and destination.samefile(input_path)
+            )
+            for input_path in input_paths
+        ):
+            raise ValueError("Comparison output must not overwrite an input ledger or feed.")
     feed = load_feed(data)
     requested = _comparison_versions(versions)
     path = Path(ledger)
@@ -2222,7 +2236,10 @@ def compare(
     try:
         database.connection.execute("BEGIN")
         histories = {
-            version_id: (list(database.iter_days(version_id)), database.get_progress(version_id))
+            version_id: LedgerHistory(
+                days=list(database.iter_days(version_id)),
+                progress=database.get_progress(version_id),
+            )
             for version_id in requested
         }
     finally:
@@ -2241,13 +2258,14 @@ def compare(
 def compare_histories(
     feed: Feed,
     requested: list[str],
-    histories: dict[str, tuple[list[dict[str, Any]], dict[str, Any] | None]],
+    histories: dict[str, LedgerHistory],
 ) -> dict[str, Any]:
     """Compare already verified committed histories without reopening the ledger."""
     coverage: dict[str, dict[str, dict[str, Any]]] = {}
     for version_id in requested:
-        history, progress = histories[version_id]
-        days = {day["date"]: day for day in history}
+        history = histories[version_id]
+        days = {day["date"]: day for day in history.days}
+        progress = history.progress
         if not days and progress is None:
             raise _reject(
                 "VERSION_NOT_FOUND",
