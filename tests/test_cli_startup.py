@@ -148,18 +148,21 @@ def test_cli_helper_auto_falls_back_for_threads_and_custom_pythonpath(
 
 
 @pytest.mark.parametrize("agent", [False, True], ids=["operator", "agent"])
+@pytest.mark.parametrize("preload", [False, True], ids=["uncached", "cached-b"])
 def test_cli_helper_uses_current_checkout_and_allows_explicit_upgrade(
-    tmp_path: Path, agent: bool
+    tmp_path: Path, agent: bool, preload: bool
 ) -> None:
     checkout_a, checkout_b = (tmp_path / name for name in ("a", "b"))
     for checkout, version in ((checkout_a, "A"), (checkout_b, "B")):
         package = checkout / "src" / "prajnatrade"
         package.mkdir(parents=True)
         (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "version.py").write_text(f"VERSION = '{version}'\n", encoding="utf-8")
         (package / "cli.py").write_text(
             "import json, os\n"
+            "from .version import VERSION\n"
             "def main(args=None):\n"
-            f"    print(json.dumps({{'checkout': '{version}', "
+            "    print(json.dumps({'checkout': VERSION, "
             "'sentinel': os.environ.get('SENTINEL'), 'pid': os.getpid()}))\n"
             "def agent_main(args=None):\n"
             "    return main(args)\n",
@@ -175,6 +178,10 @@ def test_cli_helper_uses_current_checkout_and_allows_explicit_upgrade(
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
 from cli_helpers import cli, cli_env
+cached_cli = None
+if sys.argv[4] == "True":
+    import prajnatrade.cli as cached_cli
+    assert cached_cli.VERSION == "B"
 agent = sys.argv[2] == "True"
 def run(**kwargs):
     result = cli("probe", agent=agent, **kwargs)
@@ -182,6 +189,8 @@ def run(**kwargs):
         raise RuntimeError(result.stderr)
     return json.loads(result.stdout)
 default = run()
+if cached_cli is not None:
+    assert sys.modules["prajnatrade.cli"] is cached_cli
 plain = run(use_subprocess=True)
 inherited = os.environ.copy()
 inherited["SENTINEL"] = "business"
@@ -192,6 +201,8 @@ explicit = cli_env()
 explicit["PYTHONPATH"] = os.pathsep.join((sys.argv[3], explicit["PYTHONPATH"]))
 upgrade = run(env=explicit)
 after = run()
+if cached_cli is not None:
+    assert sys.modules["prajnatrade.cli"] is cached_cli
 print(json.dumps({"default": default, "plain": plain, "override": override, "partial": partial,
                   "upgrade": upgrade, "after": after, "pid": os.getpid()}))
 """
@@ -199,7 +210,8 @@ print(json.dumps({"default": default, "plain": plain, "override": override, "par
     env["PYTHONPATH"] = os.pathsep.join((str(checkout_b / "src"), str(checkout_a / "src")))
     env.pop("PRAJNATRADE_TEST_CLI_SUBPROCESS", None)
     result = subprocess.run(
-        [sys.executable, "-c", harness, str(checkout_a / "tests"), str(agent), str(checkout_b / "src")],
+        [sys.executable, "-c", harness, str(checkout_a / "tests"), str(agent),
+         str(checkout_b / "src"), str(preload)],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr

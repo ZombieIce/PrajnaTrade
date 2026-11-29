@@ -83,6 +83,33 @@ def cli_env(
     return env
 
 
+@contextlib.contextmanager
+def _checkout_modules():
+    cached = {
+        name: module for name, module in sys.modules.copy().items()
+        if name == "prajnatrade" or name.startswith("prajnatrade.")
+    }
+    package_path = (SRC_PATH / "prajnatrade").resolve()
+    if all(
+        (filename := getattr(module, "__file__", None))
+        and Path(filename).resolve().is_relative_to(package_path)
+        for module in cached.values()
+    ):
+        yield
+        return
+
+    # Keep the caller's package graph intact, including its module identities.
+    for name in cached:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        for name in list(sys.modules):
+            if name == "prajnatrade" or name.startswith("prajnatrade."):
+                del sys.modules[name]
+        sys.modules.update(cached)
+
+
 def _run_in_process(
     *args: str,
     agent: bool,
@@ -169,6 +196,8 @@ def cli(
     when called from a non-main thread (e.g. concurrent ``ThreadPoolExecutor``
     tests), or when ``env`` overrides ``PYTHONPATH`` (e.g. runtime-upgrade
     fingerprint tests).  ``timeout`` applies in subprocess mode (default 60s).
+    A cached package from another checkout is isolated for the in-process call
+    and restored afterward.
 
     A subprocess environment without ``PYTHONPATH``, or with the unchanged
     parent value, gets this checkout's ``src`` prepended. To select a different
@@ -192,7 +221,8 @@ def cli(
             timeout=timeout,
             check=False,
         )
-    return _run_in_process(*args, agent=agent, env=env, cwd=cwd)
+    with _checkout_modules():
+        return _run_in_process(*args, agent=agent, env=env, cwd=cwd)
 
 
 def agent_cli(
