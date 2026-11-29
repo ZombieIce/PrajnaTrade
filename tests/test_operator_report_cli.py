@@ -181,7 +181,7 @@ def test_compact_v1_report_is_versioned_redacted_and_reproducible(
     }
 
 
-def test_discovery_source_fingerprint_covers_non_ascii_original_receipt(
+def test_discovery_source_fingerprint_covers_escaped_non_ascii_receipt(
     approved_report,
 ) -> None:
     from prajnatrade import operator_report
@@ -210,7 +210,7 @@ def test_discovery_source_fingerprint_covers_non_ascii_original_receipt(
     )
 
 
-def test_approval_source_fingerprint_covers_non_ascii_trusted_record(
+def test_approval_fingerprints_keep_source_and_projection_unicode_rules(
     approved_report,
 ) -> None:
     from prajnatrade import operator_report
@@ -236,6 +236,13 @@ def test_approval_source_fingerprint_covers_non_ascii_trusted_record(
         full_report["approval"], sort_keys=True, separators=(",", ":"),
         ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")
+    escaped_record = json.dumps(
+        full_report["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert "审批理由—原始记录".encode() in encoded
+    assert b"\\u5ba1" in escaped_record
+    assert encoded != escaped_record
     assert reference["covers"] == "normalized_object_bytes"
     assert reference["record_id"] == full_report["approval"]["decision_id"]
     assert reference["record_field"] == "decision_record"
@@ -254,6 +261,7 @@ def test_approval_source_fingerprint_covers_non_ascii_trusted_record(
         compact["approval"], sort_keys=True, separators=(",", ":"),
         ensure_ascii=True, allow_nan=False,
     ).encode("utf-8")
+    assert b"\\u5ba1" in projection_bytes
     assert projection["sha256"] == hashlib.sha256(projection_bytes).hexdigest()
 
 

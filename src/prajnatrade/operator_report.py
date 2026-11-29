@@ -14,6 +14,14 @@ from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
 
 
+def _canonical_json_sha256(value: object, *, ensure_ascii: bool) -> str:
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=ensure_ascii, allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _missing(message: str) -> release.ReleaseRejection:
     return release.ReleaseRejection("REPORT_EVIDENCE_MISSING", "report", "inspect", message)
 
@@ -458,15 +466,12 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
         value = compact
         for part in pointer.strip("/").split("/"):
             value = value[part]
-        encoded = json.dumps(
-            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
-        )
         compact["source_fingerprints"].append({
             "source": source,
             "covers": "normalized_object_bytes",
             "json_pointer": pointer,
             "canonicalization": normalized_canonicalization,
-            "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            "sha256": _canonical_json_sha256(value, ensure_ascii=True),
         })
 
     for source, pointer in (
@@ -477,16 +482,13 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
     ):
         fingerprint(source, pointer)
 
-    discovery_bytes = json.dumps(
-        discovery, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
-    ).encode("utf-8")
     compact["source_fingerprints"].append({
         "source": "discovery_record",
         "covers": "normalized_object_bytes",
         "record_id": discovery.get("experiment_id"),
         "record_field": "discovery_receipt",
         "canonicalization": normalized_canonicalization,
-        "sha256": hashlib.sha256(discovery_bytes).hexdigest(),
+        "sha256": _canonical_json_sha256(discovery, ensure_ascii=True),
     })
 
     compact["source_fingerprints"].extend([
@@ -508,17 +510,13 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
         },
     ])
     approval_record = report["approval"]
-    approval_bytes = json.dumps(
-        approval_record, sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, allow_nan=False,
-    ).encode("utf-8")
     compact["source_fingerprints"].append({
         "source": "approval_record",
         "covers": "normalized_object_bytes",
         "record_id": approval_record["decision_id"],
         "record_field": "decision_record",
         "canonicalization": receipt_canonicalization,
-        "sha256": hashlib.sha256(approval_bytes).hexdigest(),
+        "sha256": _canonical_json_sha256(approval_record, ensure_ascii=False),
     })
     partition_hash = run.get("partition_content_hash")
     if partition_hash:
