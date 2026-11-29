@@ -122,6 +122,10 @@ interval and both full histories from the verified ledger reports. The test
 runs in fast mode. The [evidence index](../acceptance/issue-35-synthetic.md)
 lists the replay command and retained artifacts.
 
+`tests/test_operator_report_cli.py` also covers legacy-ledger read-only overview
+and comparison, including a commit between report construction and comparison.
+`tests/test_read_only.py` checks active writers, WAL and rollback diagnostics.
+
 ## Authorized full-history tests (#61)
 
 `tests/test_full_history_cli.py` drives the public `snapshot seal --full-history`,

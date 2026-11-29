@@ -22,32 +22,45 @@ def _mismatch(message: str) -> release.ReleaseRejection:
     return release.ReleaseRejection("REPORT_BINDING_MISMATCH", "report", "inspect", message)
 
 
-def _ledger(path: Path, release_id: str) -> tuple[list[dict], dict | None]:
+def _ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.LedgerHistory]:
     database = shadow.Ledger(path, read_only=True)
     try:
         database.connection.execute("BEGIN")
-        try:
-            days = list(database.iter_days(release_id))
-        except shadow.ShadowRejection as error:
-            if "has no frozen input snapshot" in str(error):
-                raise _missing(str(error)) from error
-            raise
-        progress = database.get_progress(release_id)
-        for day in days:
-            day["frozen"] = database.verified_input(release_id, day["date"])["input"]
-        if days and progress is None:
-            raise _missing("Shadow progress is missing for the committed days.")
-        if progress is not None and progress["release_id"] != release_id:
-            raise _mismatch("Shadow progress does not match the release and committed days.")
-        if progress is not None and progress["last_committed_date"] != (days[-1]["date"] if days else None):
-            if progress["last_committed_date"] and progress["last_committed_date"] not in {
-                day["date"] for day in days
-            }:
-                raise _missing("Shadow progress points to a missing committed day.")
-            raise _mismatch("Shadow progress does not match the committed days.")
-        return days, progress
+        histories: dict[str, shadow.LedgerHistory] = {}
+        for release_id in release_ids:
+            try:
+                days = list(database.iter_days(release_id))
+            except shadow.ShadowRejection as error:
+                if "has no frozen input snapshot" in str(error):
+                    raise _missing(str(error)) from error
+                raise
+            progress = database.get_progress(release_id)
+            for day in days:
+                day["frozen"] = database.verified_input(release_id, day["date"])["input"]
+            if days and progress is None:
+                raise _missing("Shadow progress is missing for the committed days.")
+            if progress is not None and progress["release_id"] != release_id:
+                raise _mismatch("Shadow progress does not match the release and committed days.")
+            if progress is not None and progress["last_committed_date"] != (days[-1]["date"] if days else None):
+                if progress["last_committed_date"] and progress["last_committed_date"] not in {
+                    day["date"] for day in days
+                }:
+                    raise _missing("Shadow progress points to a missing committed day.")
+                raise _mismatch("Shadow progress does not match the committed days.")
+            histories[release_id] = shadow.LedgerHistory(days=days, progress=progress)
+        return histories
     finally:
         database.close()
+
+
+def read_ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.LedgerHistory]:
+    """Read and verify the selected releases in one read-only transaction."""
+    try:
+        return _ledger_batch(path, release_ids)
+    except (FileNotFoundError, sqlite3.Error) as error:
+        raise _missing(f"Required database evidence is unavailable: {error}") from error
+    except (shadow.ShadowRejection, ValueError, KeyError, TypeError) as error:
+        raise _mismatch(str(error)) from error
 
 
 def _close(actual: float, expected: float, label: str) -> None:
@@ -262,6 +275,7 @@ def _build_report(
     project: Path, store: Path, ledger: Path, release_id: str, output: Path | None = None, *,
     preview_ledger: Path | None = None, markdown: Path | None = None,
     html: Path | None = None, controlled_validation_curves: bool = False,
+    ledger_history: shadow.LedgerHistory | None = None,
 ) -> dict:
     inputs = [project, store, ledger] + ([preview_ledger] if preview_ledger else [])
     destinations = ([output] if output else []) + ([markdown] if markdown else []) + ([html] if html else [])
@@ -300,7 +314,12 @@ def _build_report(
         ):
             raise _mismatch("Release enablement event is missing or inconsistent.")
 
-        days, progress = _ledger(ledger, release_id)
+        history = (
+            ledger_history
+            if ledger_history is not None
+            else _ledger_batch(ledger, [release_id])[release_id]
+        )
+        days, progress = history.days, history.progress
         shadow_report = (
             _formal_shadow(days, progress, artifact) if days else
             {"status": "zero_days", "committed_days": 0, "fills": 0,
@@ -313,7 +332,8 @@ def _build_report(
             if (preview_ledger.resolve() == ledger.resolve()
                     or (preview_db.is_file() and preview_db.samefile(formal_db))):
                 raise ValueError("Preview ledger must be independent of the formal ledger.")
-            preview_days, preview_progress = _ledger(preview_ledger, release_id)
+            preview_history = _ledger_batch(preview_ledger, [release_id])[release_id]
+            preview_days, preview_progress = preview_history.days, preview_history.progress
             if any(day["date"] >= artifact["tracking"]["enabled_signal_date"]
                    for day in preview_days):
                 raise ValueError("Preview days must precede the release enablement date.")
@@ -420,10 +440,12 @@ def _build_report(
 def build_report(
     project: Path, store: Path, ledger: Path, release_id: str, *,
     preview_ledger: Path | None = None,
+    ledger_history: shadow.LedgerHistory | None = None,
 ) -> dict:
     """Build verified single-release handoff data without writing output."""
     return _build_report(
-        project, store, ledger, release_id, preview_ledger=preview_ledger
+        project, store, ledger, release_id, preview_ledger=preview_ledger,
+        ledger_history=ledger_history,
     )
 
 

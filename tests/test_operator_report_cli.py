@@ -237,7 +237,7 @@ def test_missing_or_changed_trusted_receipt_is_not_zero_days(approved_report) ->
 
 
 def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
-    approved_report, tmp_path: Path,
+    approved_report, tmp_path: Path, monkeypatch,
 ) -> None:
     scenario, args, _, _ = approved_report
     first_release = args[args.index("--release-id") + 1]
@@ -316,7 +316,14 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
         ledger, scenario["store"], data, next_session,
         release_ids=(first_release, second_release), at_close=True,
     ))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        db.execute("DROP TABLE state_migrations")
+    before_legacy = (ledger / "shadow.sqlite").read_bytes()
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        before_schema = db.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+        before_days = db.execute("SELECT * FROM days ORDER BY version_id, date").fetchall()
     ok(cli(*overview_args))
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
     comparable = json.loads(output.read_text())
     assert comparable["shadow_comparison"]["comparable"] is True
     assert comparable["shadow_comparison"]["common_interval"] == {
@@ -329,6 +336,92 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
             report["release"]["release_id"]
         ]
         assert comparison["starting_nav"] == report["shadow"]["days"][0]["result"]["nav"]
+
+    compare_args = [
+        "shadow", "compare", "--ledger", str(ledger), "--data", str(data),
+        "--versions", f"{first_release},{second_release}",
+    ]
+    comparison_output = ledger / "comparison.json"
+    comparison_response = cli(*compare_args, "--output", str(comparison_output))
+    assert comparison_response.returncode == 0, comparison_response.stdout
+    assert json.loads(comparison_output.read_text())["comparable"] is True
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+
+    feed_before = data.read_bytes()
+    rejected_feed_output = cli(*compare_args, "--output", str(data))
+    assert rejected_feed_output.returncode != 0
+    assert data.read_bytes() == feed_before
+
+    linked_ledger = tmp_path / "linked-shadow.sqlite"
+    linked_ledger.hardlink_to(ledger / "shadow.sqlite")
+    linked_before = linked_ledger.read_bytes()
+    rejected_linked_output = cli(*compare_args, "--output", str(linked_ledger))
+    assert rejected_linked_output.returncode != 0
+    assert linked_ledger.read_bytes() == linked_before
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+
+    linked_feed = tmp_path / "linked-feed.json"
+    linked_feed.hardlink_to(data)
+    linked_feed_before = linked_feed.read_bytes()
+    rejected_linked_feed_output = cli(*compare_args, "--output", str(linked_feed))
+    assert rejected_linked_feed_output.returncode != 0
+    assert linked_feed.read_bytes() == linked_feed_before
+
+    ledger.chmod(0o555)
+    try:
+        assert ok(cli(*compare_args))["comparable"] is True
+        assert cli(*compare_args, "--output", str(ledger / "shadow.sqlite")).returncode != 0
+        assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+        short_feed = write_json(tmp_path / "short-feed.json", shadow_feed([enabled]))
+        rejected_compare = compare_args.copy()
+        rejected_compare[rejected_compare.index(str(data))] = str(short_feed)
+        assert json.loads(cli(*rejected_compare).stdout)["error"]["code"] == "FEED_CALENDAR_MISMATCH"
+        rejected_overview = overview_args.copy()
+        rejected_overview[rejected_overview.index(str(data))] = str(short_feed)
+        assert json.loads(cli(*rejected_overview).stdout)["error"]["code"] == "FEED_CALENDAR_MISMATCH"
+    finally:
+        ledger.chmod(0o755)
+    assert (ledger / "shadow.sqlite").read_bytes() == before_legacy
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        assert db.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == before_schema
+        assert db.execute("SELECT * FROM days ORDER BY version_id, date").fetchall() == before_days
+
+    from prajnatrade import operator_report, overview_report
+
+    original_build = operator_report.build_report
+    original_iter = Ledger.iter_days
+    reads = []
+    built = []
+    writing = False
+
+    def count_reads(self, version_id=None):
+        if not writing:
+            reads.append(version_id)
+        yield from original_iter(self, version_id)
+
+    def commit_after_reports(*args, **kwargs):
+        nonlocal writing
+        report = original_build(*args, **kwargs)
+        built.append(report)
+        if len(built) == 2:
+            writing = True
+            ok(shadow_update(
+                ledger, scenario["store"], data, shadow_sessions[2],
+                release_ids=(first_release, second_release), at_close=True,
+            ))
+            writing = False
+        return report
+
+    monkeypatch.setattr(Ledger, "iter_days", count_reads)
+    monkeypatch.setattr(operator_report, "build_report", commit_after_reports)
+    overview_report.write_overview(
+        scenario["project"], scenario["store"], ledger, data,
+        [first_release, second_release], output, html=html,
+    )
+    concurrent = json.loads(output.read_text())
+    assert sorted(reads) == sorted([first_release, second_release])
+    assert concurrent["shadow_comparison"]["common_interval"]["end"] == next_session
+    assert all(item["shadow"]["committed_days"] == 2 for item in concurrent["releases"])
 
 
 def test_multi_release_overview_rejects_duplicate_ids_without_creating_output(

@@ -209,9 +209,11 @@ def write_overview(
     if len({destination.resolve() for destination in destinations}) != len(destinations):
         raise ValueError("Overview outputs must be distinct.")
 
+    histories = operator_report.read_ledger_batch(ledger_path, requested)
     reports = [
         operator_report.build_report(
-            project_path, store_path, ledger_path, release_id
+            project_path, store_path, ledger_path, release_id,
+            ledger_history=histories[release_id],
         )
         for release_id in requested
     ]
@@ -224,8 +226,8 @@ def write_overview(
         if item["sessions"] or item["progress"] is not None
     ]
     if len(committed) >= 2:
-        shadow_comparison = shadow.compare(
-            ledger_path, data_path, committed
+        shadow_comparison = shadow.compare_histories(
+            shadow.load_feed(data_path), committed, histories
         )
         shadow_comparison["requested_versions"] = sorted(coverage)
         shadow_comparison.setdefault("per_version", {}).update({
