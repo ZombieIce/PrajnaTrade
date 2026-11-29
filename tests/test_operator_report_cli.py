@@ -21,13 +21,14 @@ from test_validation_feedback_cli import add_split_round, lock_and_read
 from test_version_review_cli import approve_version, calendar_file, observation_input
 
 from prajnatrade.data import ETF_SYMBOLS
+from prajnatrade.release import pause
 from prajnatrade.shadow import Ledger
 from prajnatrade.snapshot_baseline import ACTUAL_OPEN_LOT_RULES
 
 
 @pytest.fixture
-def approved_report(tmp_path: Path) -> tuple[dict, list[str], Path, dict]:
-    scenario = formal_scenario(tmp_path)
+def approved_report(tmp_path: Path, request) -> tuple[dict, list[str], Path, dict]:
+    scenario = formal_scenario(tmp_path, valuation_policy=getattr(request, "param", None))
     receipt = ok(validate_current(scenario))
     assert receipt["outcome"] == "passed"
     calendar, _ = calendar_file(tmp_path)
@@ -159,8 +160,8 @@ def test_missing_or_changed_trusted_receipt_is_not_zero_days(approved_report) ->
     assert not output.exists()
 
 
-def test_committed_orders_are_reconciled_in_operator_report(approved_report, tmp_path: Path) -> None:
-    scenario, args, output, _ = approved_report
+def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[str]]:
+    scenario, args, _, _ = approved_report
     ledger = Path(args[args.index("--ledger") + 1])
     release_id = args[args.index("--release-id") + 1]
     artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
@@ -169,6 +170,107 @@ def test_committed_orders_are_reconciled_in_operator_report(approved_report, tmp
     feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
     ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
     ok(shadow_update(ledger, scenario["store"], feed, sessions[31], at_close=True))
+    return ledger, release_id, sessions
+
+
+@pytest.mark.parametrize("forged_close", [20.0, None])
+def test_forged_position_valuation_is_rejected(approved_report, tmp_path: Path, forged_close) -> None:
+    _, args, output, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+        position = next(p for p in day["positions"].values() if p["quantity"] > 0)
+        position["close"] = forged_close
+        position["market_value"] = position["quantity"] * 20.0
+        day["market_value"] = sum(p["market_value"] for p in day["positions"].values())
+        day["nav"] = day["cash"] + day["market_value"] + day["dividend_receivables"]
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(day), digest(day), release_id, sessions[31]),
+        )
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not output.exists()
+
+
+def test_missing_frozen_close_is_not_invented(approved_report, tmp_path: Path) -> None:
+    _, args, output, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+        frozen = json.loads(db.execute(
+            "SELECT input_json FROM input_snapshots WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+        symbol = next(symbol for symbol, position in day["positions"].items() if position["quantity"] > 0)
+        frozen["session"]["raw_bars"][symbol]["close"] = None
+        day["input_hash"] = digest(frozen)
+        db.execute(
+            "UPDATE input_snapshots SET input_json = ?, input_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(frozen), digest(frozen), release_id, sessions[31]),
+        )
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(day), digest(day), release_id, sessions[31]),
+        )
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("approved_report", ["carry-forward-suspended-v1"], indirect=True)
+def test_report_reconciles_confirmed_suspension_against_prior_close(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+    symbol = next(symbol for symbol, position in day["positions"].items() if position["quantity"] > 0)
+    feed = shadow_feed(
+        sessions,
+        raw_overrides={(sessions[32], symbol): {
+            "trading_status": "suspended", "open": None, "high": None, "low": None,
+            "close": None, "volume": None,
+        }},
+        actions=[{"date": sessions[32], "symbol": symbol, "type": "cash_dividend",
+                  "cash_per_share": 0.2, "pay_date": sessions[33], "action_id": "dividend"}],
+    )
+    feed_path = write_json(tmp_path / "suspended-feed.json", feed)
+    pause(scenario["store"], release_id, sessions[32], "Pause during suspension")
+    ok(shadow_update(ledger, scenario["store"], feed_path, sessions[32], at_close=True))
+    ok(cli(*args))
+    position = json.loads(output.read_text())["shadow"]["days"][2]["result"]["positions"][symbol]
+    assert position["valuation_basis"] == "carried_forward_prior_close"
+    assert position["valuation_price"] == pytest.approx(9.8)
+    assert position["close"] is None
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[32]),
+        ).fetchone()[0])
+        position = day["positions"][symbol]
+        position["valuation_price"] = 20.0
+        position["market_value"] = position["quantity"] * 20.0
+        day["market_value"] = sum(p["market_value"] for p in day["positions"].values())
+        day["nav"] = day["cash"] + day["market_value"] + day["dividend_receivables"]
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(day), digest(day), release_id, sessions[32]),
+        )
+    assert json.loads(cli(*args).stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+
+
+def test_committed_orders_are_reconciled_in_operator_report(approved_report, tmp_path: Path) -> None:
+    _, args, output, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
     preview = tmp_path / "preview"
     preview_db = Ledger(preview)
     historical_date = "2024-01-02"
@@ -279,14 +381,7 @@ def test_missing_intermediate_committed_day_is_reported(approved_report, tmp_pat
 
 def test_forged_account_and_cross_release_rows(approved_report, tmp_path: Path) -> None:
     scenario, args, output, _ = approved_report
-    ledger = Path(args[args.index("--ledger") + 1])
-    release_id = args[args.index("--release-id") + 1]
-    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
-    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
-    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
-    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
-    for session in sessions[30:32]:
-        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
     with sqlite3.connect(ledger / "shadow.sqlite") as db:
         db.execute("INSERT INTO days VALUES (?, ?, ?, ?, ?, ?)",
                    ("other-release", sessions[31], "not-json", "invalid", "time", "committed"))

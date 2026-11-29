@@ -74,7 +74,8 @@ the diff. The module and test entry points are in
 handoff on offline synthetic fixtures, including committed-day order and account
 reconciliation, pending and unfilled orders, an independently verified
 historical preview, partial batches, trailing reuse, missing or tampered
-bindings, read-only databases and the agent disclosure boundary. Its schema-3
+bindings, frozen close and action-adjusted carry-forward valuation, read-only
+databases and the agent disclosure boundary. Its schema-3
 fixture is synthetic data labelled `real` to exercise the real-schema rules;
 it is not real-market evidence.
 

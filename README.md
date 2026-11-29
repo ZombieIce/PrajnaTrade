@@ -2470,7 +2470,10 @@ commit timestamps. `shadow.orders` joins each signal-day order and its durable
 persistence evidence to its next-session terminal execution and fill, or
 `pending_next_day` when that session is not yet committed. Account balances,
 positions, fees and NAV are reconciled against the recorded prior account and
-fills. The Markdown handoff summarizes the same order and account evidence.
+fills. Held positions are valued from the frozen day's confirmed close or, when
+the frozen policy permits it, an evidence-backed carry-forward mark from prior
+verified days, adjusted for frozen corporate actions. A missing or inconsistent
+mark is rejected. The Markdown handoff summarizes the same order and account evidence.
 Zero-day output remains unchanged.
 
 The report includes the selected project's recorded Discovery receipt, the

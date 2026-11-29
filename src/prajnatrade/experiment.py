@@ -55,6 +55,24 @@ def _fingerprint(value: object) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def report_discovery_evidence(
+    connection: sqlite3.Connection, project_id: str, campaign_id: str, submission: dict
+) -> tuple[sqlite3.Row, dict]:
+    """Verify and return the selected recorded Discovery receipt and campaign."""
+    campaign = _campaign(connection, campaign_id)
+    if _fingerprint(json.loads(campaign["evaluation_json"])) != campaign["evaluation_hash"]:
+        raise ValueError("Campaign evaluation fingerprint differs.")
+    subject, attempt = _candidate_body(
+        connection, project_id, campaign_id, submission["experiment_submission_id"]
+    )
+    if (attempt["experiment_id"] != submission["experiment_id"]
+            or _evaluation_subject(subject, attempt)["candidate_hash"] != submission["experiment_hash"]):
+        raise ValueError("Selected Discovery experiment differs from the locked version.")
+    discovery = _receipt(project_id, connection, campaign, attempt)
+    discovery.pop("budget", None)
+    return campaign, discovery
+
+
 def _runtime_components(
     strategy_executor: dict[str, Any] | None = None,
     *,

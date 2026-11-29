@@ -268,6 +268,11 @@ def evaluation_store(path: str | Path) -> Path:
     return _store(path)
 
 
+def read_only_evaluation_store(path: str | Path) -> Path:
+    """Resolve a trusted evaluation store without creating it."""
+    return snapshot._store_path(Path(path))
+
+
 def write_trusted_record_once(path: Path, value: dict[str, Any]) -> dict[str, Any]:
     """Write an immutable document to a trusted store."""
     return _file_once(path, value)
