@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from test_formal_validation_cli import (
     validate_version_id,
 )
 from test_research_loop_cli import trending_snapshot
+from test_shadow_cli import shadow_feed, shadow_update
 from test_validation_feedback_cli import add_split_round, lock_and_read
 from test_version_review_cli import approve_version, calendar_file, observation_input
 
@@ -157,30 +159,191 @@ def test_missing_or_changed_trusted_receipt_is_not_zero_days(approved_report) ->
     assert not output.exists()
 
 
-def test_nonzero_formal_ledger_is_not_a_zero_day_report(approved_report) -> None:
-    _, args, output, _ = approved_report
+def test_committed_orders_are_reconciled_in_operator_report(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
     ledger = Path(args[args.index("--ledger") + 1])
     release_id = args[args.index("--release-id") + 1]
-    database = Ledger(ledger)
-    day = "2024-01-02"
-    frozen = {"version_id": release_id, "date": day}
-    result = {"version_id": release_id, "date": day, "status": "committed",
-              "input_hash": digest(frozen)}
-    database.connection.execute(
-        "INSERT INTO input_snapshots VALUES (?, ?, ?, ?, ?)",
-        (release_id, day, json.dumps(frozen), digest(frozen), day),
-    )
-    database.connection.execute(
-        "INSERT INTO days VALUES (?, ?, ?, ?, ?, ?)",
-        (release_id, day, json.dumps(result), digest(result), day, "committed"),
-    )
-    database.connection.execute(
-        "INSERT INTO progress VALUES (?, ?, ?, ?, ?)",
-        (release_id, release_id, day, day, "enabled"),
-    )
-    database.close()
-    failure = cli(*args)
-    assert json.loads(failure.stdout)["error"]["code"] == "REPORT_NONZERO_DAYS"
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[31], at_close=True))
+    preview = tmp_path / "preview"
+    preview_db = Ledger(preview)
+    historical_date = "2024-01-02"
+    frozen = {"version_id": release_id, "date": historical_date}
+    historical = {
+        "version_id": release_id, "date": historical_date, "status": "committed",
+        "scope": "synthetic", "input_hash": digest(frozen), "execution": {"initial_cash": 100.0},
+        "nav": 110.0, "cash": 10.0, "fees": {"total": 0.0}, "slippage": {"total": 0.0},
+        "dividends": {"cash_total": 0.0}, "fills": [{"symbol": "synthetic"}],
+        "orders": [], "anomalies": [],
+    }
+    preview_db.connection.execute("INSERT INTO input_snapshots VALUES (?, ?, ?, ?, ?)",
+                                  (release_id, historical_date, json.dumps(frozen),
+                                   digest(frozen), historical_date))
+    preview_db.connection.execute("INSERT INTO days VALUES (?, ?, ?, ?, ?, ?)",
+                                  (release_id, historical_date, json.dumps(historical),
+                                   digest(historical), historical_date, "committed"))
+    preview_db.connection.execute("INSERT INTO progress VALUES (?, ?, ?, ?, ?)",
+                                  (release_id, release_id, historical_date, historical_date, "enabled"))
+    preview_db.close()
+    markdown = tmp_path / "handoff.md"
+    ok(cli(*args, "--markdown", str(markdown), "--preview-ledger", str(preview)))
+    report = json.loads(output.read_text())
+    assert report["shadow"]["committed_days"] == 2
+    assert report["shadow"]["last_committed_date"] == sessions[31]
+    assert report["historical_preview"]["summary"]["fills"] == 1
+    assert report["shadow"]["fills"] == 1
+    orders = report["shadow"]["orders"]
+    assert orders
+    assert all(o["signal_date"] == sessions[30] for o in orders)
+    assert all(o["execution"]["date"] == sessions[31] for o in orders)
+    assert all(o["persistence"]["committed_at"] for o in orders)
+    assert any(o["execution"]["status"] == "filled" for o in orders)
+    fill = orders[0]["execution"]["fill"]
+    assert fill["quantity"] == pytest.approx(9995.002498750626)
+    assert fill["fee"] == pytest.approx(49.97501249375313)
+    account = report["shadow"]["days"][1]["result"]
+    assert account["cash"] == pytest.approx(0)
+    assert account["positions"][fill["symbol"]]["quantity"] == pytest.approx(fill["quantity"])
+    assert account["nav"] == pytest.approx(99950.02498750626)
+    assert sessions[31] in markdown.read_text()
+
+
+def test_pending_and_unfilled_orders_do_not_invent_fills(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    overrides = {(sessions[31], symbol): {"open": None} for symbol in ETF_SYMBOLS}
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions, raw_overrides=overrides))
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
+    ok(cli(*args))
+    pending = json.loads(output.read_text())["shadow"]
+    assert pending["orders"][0]["status"] == "pending_next_day"
+    assert pending["orders"][0]["execution"] is None
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[31], at_close=True))
+    ok(cli(*args))
+    report = json.loads(output.read_text())["shadow"]
+    assert report["fills"] == 0
+    assert report["orders"][0]["status"] == "missing_open"
+    assert report["orders"][0]["execution"]["reason"]
+    assert report["days"][1]["result"]["cash"] == 100000.0
+    assert report["ending_nav"] == 100000.0
+
+
+def test_missing_terminal_order_and_corrupt_day_are_rejected(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    for session in sessions[30:32]:
+        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute("SELECT result_json FROM days WHERE date = ?", (sessions[31],)).fetchone()[0])
+        day["orders"] = []
+        db.execute("UPDATE days SET result_json = ?, result_hash = ? WHERE date = ?",
+                   (json.dumps(day), digest(day), sessions[31]))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        db.execute("UPDATE days SET result_hash = 'corrupt' WHERE date = ?", (sessions[31],))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not output.exists()
+
+
+def test_missing_intermediate_committed_day_is_reported(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 5)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    for session in sessions[30:33]:
+        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        db.execute("DELETE FROM days WHERE date = ?", (sessions[31],))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
+    assert not output.exists()
+
+
+def test_forged_account_and_cross_release_rows(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    for session in sessions[30:32]:
+        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        db.execute("INSERT INTO days VALUES (?, ?, ?, ?, ?, ?)",
+                   ("other-release", sessions[31], "not-json", "invalid", "time", "committed"))
+    sources = [scenario["project"], scenario["store"], ledger]
+    before = {str(p): p.read_bytes() for root in sources for p in root.rglob("*") if p.is_file()}
+    ok(cli(*args))
+    first = output.read_bytes()
+    ok(cli(*args))
+    assert output.read_bytes() == first
+    assert before == {str(p): p.read_bytes() for root in sources for p in root.rglob("*") if p.is_file()}
+    assert json.loads(first)["shadow"]["committed_days"] == 2
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute("SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+                                    (release_id, sessions[31])).fetchone()[0])
+        day["positions"][ETF_SYMBOLS[0]]["quantity"] += 1
+        db.execute("UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+                   (json.dumps(day), digest(day), release_id, sessions[31]))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+
+
+def test_execution_quantity_must_match_frozen_order(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    for session in sessions[30:32]:
+        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute("SELECT result_json FROM days WHERE date = ?", (sessions[31],)).fetchone()[0])
+        day["orders"][0]["quantity"] += 1
+        db.execute("UPDATE days SET result_json = ?, result_hash = ? WHERE date = ?",
+                   (json.dumps(day), digest(day), sessions[31]))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not output.exists()
+
+
+def test_missing_persisted_opportunity_order_is_not_silently_dropped(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions))
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute("SELECT result_json FROM days WHERE date = ?", (sessions[30],)).fetchone()[0])
+        day["next_orders"] = []
+        db.execute("UPDATE days SET result_json = ?, result_hash = ? WHERE date = ?",
+                   (json.dumps(day), digest(day), sessions[30]))
+    result = cli(*args)
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
     assert not output.exists()
 
 
@@ -195,7 +358,7 @@ def test_missing_day_with_progress_is_not_zero_days(approved_report) -> None:
     )
     database.close()
     failure = cli(*args)
-    assert json.loads(failure.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert json.loads(failure.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
     assert not output.exists()
 
 

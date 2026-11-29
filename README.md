@@ -2442,10 +2442,10 @@ tampered artifact fails explicitly (`RELEASE_NOT_FOUND` /
 `RELEASE_INTEGRITY_FAILED`); there is no fallback to the workspace, the
 project, another version or "latest".
 
-#### Zero-day operator handoff
+#### Single-release operator handoff
 
-For an approved `manual_tracking` release with an existing formal ledger and no
-committed days, write a deterministic operator-only JSON report:
+For an approved `manual_tracking` release with an existing formal ledger,
+write a deterministic operator-only JSON report:
 
 ```sh
 prajnatrade release report --project /research/project --store /trusted/evaluations \
@@ -2460,10 +2460,18 @@ verified days, fills and NAV never count as formal Shadow results. The command
 does not run strategies or read sealed snapshots. Inputs are read-only and
 outputs must be outside their directories. SQLite inputs must exist and have
 no pending WAL or rollback journal; quiesce writers and checkpoint them
-separately before reporting. An old schema is never migrated. Missing evidence,
-binding failures and a nonzero
-formal ledger are refused, not reported as zero days. Committed-day reporting
-is not included in this zero-day command.
+separately before reporting. An old schema is never migrated. Missing committed
+days or order evidence are reported as `REPORT_EVIDENCE_MISSING`; corrupt or
+conflicting evidence is reported as `REPORT_BINDING_MISMATCH`. No fill or NAV
+is interpolated.
+
+For committed days, `shadow.days` contains the verified daily records and
+commit timestamps. `shadow.orders` joins each signal-day order and its durable
+persistence evidence to its next-session terminal execution and fill, or
+`pending_next_day` when that session is not yet committed. Account balances,
+positions, fees and NAV are reconciled against the recorded prior account and
+fills. The Markdown handoff summarizes the same order and account evidence.
+Zero-day output remains unchanged.
 
 The report includes the selected project's recorded Discovery receipt, the
 verified release and approval chain, and only the already-published Validation
