@@ -2,7 +2,9 @@
 
 import json
 import math
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -245,15 +247,30 @@ def _destination(path: Path, inputs: list[Path]) -> None:
             raise ValueError("Report outputs must be outside all input locations.")
 
 
+def _write_controlled(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Controlled report output must be a regular, unlinked file.")
+        os.fchmod(file.fileno(), 0o600)
+        file.truncate(0)
+        file.write(text)
+
+
 def write_report(
     project: Path, store: Path, ledger: Path, release_id: str, output: Path, *,
     preview_ledger: Path | None = None, markdown: Path | None = None,
+    html: Path | None = None, controlled_validation_curves: bool = False,
 ) -> dict:
     inputs = [project, store, ledger] + ([preview_ledger] if preview_ledger else [])
-    for destination in [output] + ([markdown] if markdown else []):
+    destinations = [output] + ([markdown] if markdown else []) + ([html] if html else [])
+    for destination in destinations:
         _destination(destination, inputs)
-    if markdown and output.resolve() == markdown.resolve():
-        raise ValueError("JSON and Markdown outputs must be distinct.")
+    if len({destination.resolve() for destination in destinations}) != len(destinations):
+        raise ValueError("Report outputs must be distinct.")
+    if controlled_validation_curves and not html:
+        raise ValueError("Controlled Validation curves require an HTML output.")
     if not store.is_dir():
         raise _missing(f"Missing trusted store: {store}")
     try:
@@ -363,11 +380,21 @@ def write_report(
         )
         report["handoff"] = text
         encoded = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        if html:
+            from prajnatrade.operator_html import render_html
+
+            html_text = render_html(report, receipt if controlled_validation_curves else None)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(encoded, encoding="utf-8")
         if markdown:
             markdown.parent.mkdir(parents=True, exist_ok=True)
             markdown.write_text(text, encoding="utf-8")
+        if html:
+            html.parent.mkdir(parents=True, exist_ok=True)
+            if controlled_validation_curves:
+                _write_controlled(html, html_text)
+            else:
+                html.write_text(html_text, encoding="utf-8")
         return {"schema_version": 1, "status": "written", "output": str(output),
                 "release_id": release_id, "committed_days": len(days)}
     except FileNotFoundError as error:

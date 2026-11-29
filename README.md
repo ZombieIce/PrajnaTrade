@@ -2465,6 +2465,22 @@ days or order evidence are reported as `REPORT_EVIDENCE_MISSING`; corrupt or
 conflicting evidence is reported as `REPORT_BINDING_MISMATCH`. No fill or NAV
 is interpolated.
 
+Add `--html /handoff/review.html` for a deterministic, self-contained offline
+review alongside the JSON. It presents Discovery and its same-cost benchmark,
+published Validation, frozen approval conditions, and reconciled formal Shadow
+days. The independent historical preview is separate. Daily close weights are
+market value divided by closing NAV; target weights apply on the next execution
+session. Drawdown charts are derived from the first displayed NAV, not official
+full-period metrics; valuation gaps break NAV lines and make subsequent derived
+drawdown unavailable. Missing older fields are shown as `n/a`.
+
+The HTML normally excludes Validation daily detail. An operator may explicitly
+add `--controlled-validation-curves` with `--html` to render daily curves from
+the bound, integrity-verified terminal receipt. The controlled HTML is written
+with mode `0600`; keep it in a private operator location. This option does not
+add curves to JSON, Markdown, research output, or a shared cache. All output
+paths must be distinct and outside the input locations.
+
 For committed days, `shadow.days` contains the verified daily records and
 commit timestamps. `shadow.orders` joins each signal-day order and its durable
 persistence evidence to its next-session terminal execution and fill, or
