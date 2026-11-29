@@ -1096,6 +1096,7 @@ def _current_runtime(campaign: Mapping[str, Any]) -> str:
         evaluation.get("strategy_executor", {"kind": "none"}),
         execution_rules=evaluation["execution_rules"],
         history_policy=evaluation.get("history_policy"),
+        compatible_with=evaluation.get("runtime"),
     )
 
 

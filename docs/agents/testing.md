@@ -79,6 +79,10 @@ databases and the agent disclosure boundary. Its schema-3
 fixture is synthetic data labelled `real` to exercise the real-schema rules;
 it is not real-market evidence.
 
+`tests/test_experiment_cli.py` also checks that the exact report-only
+experiment source revision accepts the previous declared-history runtime,
+while a subsequent source change invalidates that compatibility.
+
 `tests/test_research_loop_cli.py` covers the round contract, locked versions and
 Lightweight Validation; `tests/test_version_review_cli.py` covers approve/return/
 end, manual simulated-tracking admission and platform-fix revalidation;

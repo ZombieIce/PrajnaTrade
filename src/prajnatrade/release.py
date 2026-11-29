@@ -1546,7 +1546,7 @@ def _verify_enablement(artifact: dict[str, Any], timeline: list[dict[str, Any]])
 
 def fetch(store: str | Path, release_id: str, *, read_only: bool = False) -> dict[str, Any]:
     """Fetch one release artifact by exact ID and verify its content address."""
-    eval_store = protected_eval.read_only_evaluation_store(store) if read_only else _store(store)
+    eval_store = protected_eval.evaluation_store(store, read_only=True) if read_only else _store(store)
     path = _artifact_location(eval_store, release_id)
     artifact = _verified_artifact(path, release_id)
     return {
@@ -2987,7 +2987,7 @@ def status(
     store: str | Path, release_id: str, as_of: str | None = None, *, read_only: bool = False
 ) -> dict[str, Any]:
     """Operator view: artifact fingerprints, approval, admission and timeline."""
-    eval_store = protected_eval.read_only_evaluation_store(store) if read_only else _store(store)
+    eval_store = protected_eval.evaluation_store(store, read_only=True) if read_only else _store(store)
     path = _artifact_location(eval_store, release_id)
     if not path.is_file() and _load_rejection(eval_store, release_id) is not None:
         return _rejection_status(eval_store, release_id, as_of)

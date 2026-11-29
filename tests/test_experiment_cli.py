@@ -1,3 +1,4 @@
+import hashlib
 import json
 import signal
 import subprocess
@@ -147,6 +148,39 @@ def test_actual_open_runtime_identity_binds_the_halt_rules(monkeypatch: pytest.M
     for frozen, rules in zip(legacy_identities, legacy_rules, strict=True):
         assert runtime_identity(execution_rules=rules) == frozen
         assert runtime_matches(frozen, execution_rules=rules)
+
+
+def test_report_only_changes_preserve_declared_history_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment_path = Path(__file__).resolve().parents[1] / "src/prajnatrade/experiment.py"
+    original = experiment_path.read_bytes()
+    baseline_source = b"synthetic stand-in for the pre-report experiment source"
+    old_sha256 = hashlib.sha256
+    old_read = Path.read_bytes
+
+    class BaselineHash:
+        def hexdigest(self) -> str:
+            return "877e75e115cf41a5705dd84a3662d2a7c384b80b73fac8077d8bd2a6e915f918"
+
+    def baseline_hash(data=b"", **kwargs):
+        return BaselineHash() if data == baseline_source else old_sha256(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "sha256", baseline_hash)
+    monkeypatch.setattr(
+        Path, "read_bytes",
+        lambda path: baseline_source if path == experiment_path else old_read(path),
+    )
+    policy = {"scoring_start": "2024-01-04"}
+    prior = runtime_identity(history_policy=policy)
+    monkeypatch.setattr(Path, "read_bytes", old_read)
+    assert runtime_identity(history_policy=policy) != prior
+    assert runtime_matches(prior, history_policy=policy)
+    assert runtime_identity(history_policy=policy, compatible_with=prior) == prior
+    monkeypatch.setattr(
+        Path, "read_bytes",
+        lambda path: original + b"\n# modified runtime" if path == experiment_path else old_read(path),
+    )
+    assert not runtime_matches(prior, history_policy=policy)
+    assert runtime_identity(history_policy=policy, compatible_with=prior) != prior
 
 
 def test_actual_open_campaign_freezes_the_matching_runtime(tmp_path: Path) -> None:
