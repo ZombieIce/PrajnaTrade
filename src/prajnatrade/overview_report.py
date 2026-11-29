@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade import operator_report, shadow
+from prajnatrade.discovery_projection import discovery_runs
+from prajnatrade.report_io import write_text_atomic
 
 _DISCOVERY_METRICS = (
     "total_return",
@@ -21,9 +23,8 @@ _DISCOVERY_METRICS = (
 
 
 def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
-    run = report["discovery"]["discovery"]
+    run, baseline = discovery_runs(report["discovery"])
     execution = report.get("execution") or {}
-    baseline = (run.get("baseline_comparison") or {}).get("baseline")
     return {
         "scope": report.get("scope"),
         "snapshot_id": run.get("snapshot_id"),
@@ -112,17 +113,13 @@ def compare_discovery(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
     entries = []
     for left, right in itertools.combinations(reports, 2):
         left_id, right_id = left["release"]["release_id"], right["release"]["release_id"]
-        left_run = left["discovery"]["discovery"]
-        right_run = right["discovery"]["discovery"]
+        left_run, left_base = discovery_runs(left["discovery"])
+        right_run, right_base = discovery_runs(right["discovery"])
         reason = _mismatch(_comparison_basis(left), _comparison_basis(right))
         left_candidate = _run_summary(left_run)
         right_candidate = _run_summary(right_run)
-        left_baseline = _run_summary(
-            (left_run.get("baseline_comparison") or {}).get("baseline")
-        )
-        right_baseline = _run_summary(
-            (right_run.get("baseline_comparison") or {}).get("baseline")
-        )
+        left_baseline = _run_summary(left_base)
+        right_baseline = _run_summary(right_base)
         entries.append({
             "versions": [left_id, right_id],
             "comparable": reason is None,
@@ -170,12 +167,13 @@ def assemble_overview(
 
 
 def _shadow_coverage(report: dict[str, Any]) -> dict[str, Any]:
-    days = report["shadow"].get("days", [])
+    details = report.get("overview_shadow", report["shadow"])
+    days = details.get("days", [])
     return {
         "sessions": len(days),
         "first_committed_date": days[0]["date"] if days else None,
         "last_committed_date": days[-1]["date"] if days else None,
-        "progress": report["shadow"].get("progress"),
+        "progress": details.get("progress"),
     }
 
 
@@ -194,8 +192,8 @@ def write_overview(
         requested = [item.strip() for item in release_ids.split(",")]
     else:
         requested = [item.strip() for item in release_ids if isinstance(item, str)]
-    if len(requested) < 2 or any(not item for item in requested):
-        raise ValueError("A multi-release overview needs at least two release IDs.")
+    if not requested or any(not item for item in requested):
+        raise ValueError("An overview needs at least one release ID.")
     if len(set(requested)) != len(requested):
         raise ValueError("Each selected release may be requested only once.")
 
@@ -213,7 +211,8 @@ def write_overview(
     reports = [
         operator_report.build_report(
             project_path, store_path, ledger_path, release_id,
-            ledger_history=histories[release_id],
+            ledger_history=histories[release_id], format_version="compact-v1",
+            overview_details=True,
         )
         for release_id in requested
     ]
@@ -260,14 +259,12 @@ def write_overview(
     document = assemble_overview(reports, shadow_comparison)
     encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
     destination = Path(output)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(encoded, encoding="utf-8")
+    write_text_atomic(destination, encoded)
     if html is not None:
         from prajnatrade.operator_html import render_overview_html
 
         html_path = Path(html)
-        html_path.parent.mkdir(parents=True, exist_ok=True)
-        html_path.write_text(render_overview_html(document), encoding="utf-8")
+        write_text_atomic(html_path, render_overview_html(document))
     return {
         "schema_version": 1,
         "status": "written",

@@ -3,6 +3,7 @@
 import html
 import math
 
+from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _svg_plot, _table
 
 METRIC_KEYS = (
@@ -247,7 +248,7 @@ def render_overview_html(overview: dict) -> str:
     for report in overview["releases"]:
         release_info = report["release"]
         approval = report["approval"]
-        shadow = report["shadow"]
+        shadow = {**report["shadow"], **report.get("overview_shadow", {})}
         pending = [
             item for item in shadow.get("orders", [])
             if item.get("status") == "pending_next_day"
@@ -270,10 +271,11 @@ def render_overview_html(overview: dict) -> str:
             ]),
             "<h3>Discovery and its same-cost baseline</h3>",
         ])
-        discovery = report["discovery"]["discovery"]
+        discovery_info = report["discovery"]
+        discovery, baseline = discovery_runs(discovery_info)
         for label, run in (
             ("Candidate", discovery),
-            ("Baseline", (discovery.get("baseline_comparison") or {}).get("baseline")),
+            ("Baseline", baseline),
         ):
             run = run or {}
             parts.extend([

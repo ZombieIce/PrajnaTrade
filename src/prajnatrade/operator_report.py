@@ -1,10 +1,9 @@
 """Operator-only, read-only handoff for one approved tracking release."""
 
+import hashlib
 import json
 import math
-import os
 import sqlite3
-import stat
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +11,15 @@ from pathlib import Path
 from prajnatrade import release, research_loop, shadow
 from prajnatrade.decision_window import normalize_decision_policy
 from prajnatrade.read_only import connect
+from prajnatrade.report_io import write_text_atomic
+
+
+def _canonical_json_sha256(value: object, *, ensure_ascii: bool) -> str:
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=ensure_ascii, allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _missing(message: str) -> release.ReleaseRejection:
@@ -25,7 +33,6 @@ def _mismatch(message: str) -> release.ReleaseRejection:
 def _ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.LedgerHistory]:
     database = shadow.Ledger(path, read_only=True)
     try:
-        database.connection.execute("BEGIN")
         histories: dict[str, shadow.LedgerHistory] = {}
         for release_id in release_ids:
             try:
@@ -261,14 +268,283 @@ def validate_destinations(path: Path, inputs: list[Path]) -> None:
 
 
 def _write_controlled(path: Path, text: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Controlled report output must be a regular, unlinked file.")
-        os.fchmod(file.fileno(), 0o600)
-        file.truncate(0)
-        file.write(text)
+    write_text_atomic(
+        path, text, mode=0o600, reject_symlink=True, require_unlinked=True,
+    )
+
+
+_COMPACT_RUN_FIELDS = (
+    "snapshot_id", "partition_content_hash", "start_date", "end_date",
+    "metrics", "valuation_summary",
+)
+
+
+def _compact_run(run: dict | None) -> dict | None:
+    if not isinstance(run, dict):
+        return None
+    result = {key: run[key] for key in _COMPACT_RUN_FIELDS if key in run}
+    for key in ("equity_curve", "fills"):
+        if key in run:
+            result[key] = run[key]
+    return result
+
+
+def _compact_overview_shadow(shadow_report: dict) -> dict:
+    days = shadow_report.get("days", [])
+    return {
+        "progress": shadow_report.get("progress"),
+        "days": [
+            {
+                "date": day["date"],
+                "result": {
+                    **{
+                        key: day["result"].get(key)
+                        for key in ("nav", "cash", "market_value", "dividend_receivables")
+                    },
+                    "positions": {
+                        symbol: {
+                            **{
+                                key: position.get(key)
+                                for key in (
+                                    "quantity", "close", "valuation_price",
+                                    "valuation_basis", "market_value",
+                                )
+                            },
+                            "carry_forward": {
+                                "source_close_date": (
+                                    position.get("carry_forward") or {}
+                                ).get("source_close_date"),
+                            },
+                        }
+                        for symbol, position in (day["result"].get("positions") or {}).items()
+                    },
+                    "signal": {
+                        key: (day["result"].get("signal") or {}).get(key)
+                        for key in ("execution_date", "target_weights")
+                    },
+                },
+            }
+            for day in days
+        ],
+        "orders": [
+            {
+                "order_id": order.get("order_id"),
+                "signal_date": order.get("signal_date"),
+                "status": order.get("status"),
+                "intended": {
+                    "execution_date": (order.get("intended") or {}).get("execution_date")
+                },
+            }
+            for order in shadow_report.get("orders", [])
+        ],
+    }
+
+
+def compact_report(report: dict, *, overview_details: bool = False) -> dict:
+    """Project the legacy audit document to the explicit, path-free compact form."""
+    discovery = report["discovery"]
+    run = discovery["discovery"]
+    baseline = (run.get("baseline_comparison") or {}).get("baseline")
+    strategy = discovery.get("strategy") or {}
+    shadow_report = report["shadow"]
+    days = shadow_report.get("days", [])
+    trades = [
+        {
+            "date": day["date"],
+            **{
+                key: fill.get(key)
+                for key in (
+                    "order_id", "symbol", "side", "quantity", "price", "fee",
+                    "slippage",
+                )
+            },
+        }
+        for day in days
+        for fill in day["result"].get("fills", [])
+    ]
+    pauses = []
+    for day in days:
+        result = day["result"]
+        if isinstance(result.get("signal_pause"), dict):
+            pauses.append({"date": day["date"], **result["signal_pause"]})
+        elif result.get("release_state_at_signal_point") == "paused":
+            pauses.append({
+                "date": day["date"],
+                "kind": "release_pause",
+                "state": "paused",
+            })
+    shadow_curve = [
+        {"date": day["date"], "nav": day["result"].get("nav")}
+        for day in days
+    ]
+    compact = {
+        "format_version": "compact-v1",
+        "kind": "operator_compact_report",
+        "scope": report.get("scope"),
+        "release": {
+            key: report["release"].get(key)
+            for key in (
+                "release_id", "artifact_hash", "state", "enabled_signal_date",
+                "timeline",
+            )
+        },
+        "discovery": {
+            "experiment_id": discovery.get("experiment_id"),
+            "hypothesis": discovery.get("hypothesis"),
+            "strategy": {
+                key: strategy.get(key) for key in ("family", "parameters")
+                if key in strategy
+            },
+            "candidate": _compact_run(run),
+            "baseline": _compact_run(baseline),
+            "quarterly_summary": discovery.get("quarterly_summary"),
+        },
+        "execution": {
+            key: report["execution"].get(key)
+            for key in (
+                "initial_cash", "transaction_cost_bps", "slippage_bps",
+                "signal_window_sessions", "execution_rules", "decision_policy",
+            )
+            if key in report["execution"]
+        },
+        "validation": {
+            key: report["validation"].get(key)
+            for key in (
+                "receipt_hash", "outcome", "reason", "scoring", "metrics",
+                "checks", "signal_pauses", "usage", "query_debited",
+            )
+            if key in report["validation"]
+        },
+        "approval": {
+            key: report["approval"].get(key)
+            for key in ("decision", "reviewer", "reason", "decided_at", "observation")
+            if key in report["approval"]
+        },
+        "shadow": {
+            "status": shadow_report.get("status"),
+            "committed_days": shadow_report.get("committed_days", 0),
+            "last_committed_date": shadow_report.get("last_committed_date"),
+            "fills": shadow_report.get("fills", 0),
+            "ending_nav": shadow_report.get("ending_nav"),
+            "equity_curve": shadow_curve,
+            "trades": trades,
+            "pauses": pauses,
+            "orders": [
+                {
+                    key: order.get(key)
+                    for key in ("order_id", "signal_date", "status")
+                }
+                for order in shadow_report.get("orders", [])
+            ],
+        },
+        "historical_preview": (
+            {
+                key: report["historical_preview"].get(key)
+                for key in ("classification", "scopes", "summary")
+            }
+            if report.get("historical_preview") is not None else None
+        ),
+        "sources": {
+            "release": "trusted_release_artifact",
+            "discovery": "project_discovery_record",
+            "validation": "trusted_validation_receipt",
+            "approval": "trusted_approval_record",
+            "shadow": "formal_shadow_ledger",
+        },
+        "source_fingerprints": [],
+    }
+    normalized_canonicalization = (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=true; allow_nan=false"
+    )
+    receipt_canonicalization = (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=false; allow_nan=false"
+    )
+
+    def fingerprint(source: str, pointer: str) -> None:
+        value = compact
+        for part in pointer.strip("/").split("/"):
+            value = value[part]
+        compact["source_fingerprints"].append({
+            "source": source,
+            "covers": "normalized_object_bytes",
+            "json_pointer": pointer,
+            "canonicalization": normalized_canonicalization,
+            "sha256": _canonical_json_sha256(value, ensure_ascii=True),
+        })
+
+    for source, pointer in (
+        ("release_record", "/release"),
+        ("validation_receipt", "/validation"),
+        ("approval_projection", "/approval"),
+        ("formal_shadow_summary", "/shadow"),
+    ):
+        fingerprint(source, pointer)
+
+    compact["source_fingerprints"].append({
+        "source": "discovery_record",
+        "covers": "normalized_object_bytes",
+        "record_id": discovery.get("experiment_id"),
+        "record_field": "discovery_receipt",
+        "canonicalization": normalized_canonicalization,
+        "sha256": _canonical_json_sha256(discovery, ensure_ascii=True),
+    })
+
+    compact["source_fingerprints"].extend([
+        {
+            "source": "trusted_release_artifact",
+            "covers": "normalized_object_bytes",
+            "record_id": report["release"]["release_id"],
+            "record_field": "artifact_without_artifact_hash",
+            "canonicalization": receipt_canonicalization,
+            "sha256": report["release"]["artifact_hash"],
+        },
+        {
+            "source": "trusted_validation_receipt",
+            "covers": "normalized_object_bytes",
+            "record_id": report["validation"].get("validation_id"),
+            "record_field": "receipt_without_receipt_hash",
+            "canonicalization": receipt_canonicalization,
+            "sha256": report["validation"]["receipt_hash"],
+        },
+    ])
+    approval_record = report["approval"]
+    compact["source_fingerprints"].append({
+        "source": "approval_record",
+        "covers": "normalized_object_bytes",
+        "record_id": approval_record["decision_id"],
+        "record_field": "decision_record",
+        "canonicalization": receipt_canonicalization,
+        "sha256": _canonical_json_sha256(approval_record, ensure_ascii=False),
+    })
+    partition_hash = run.get("partition_content_hash")
+    if partition_hash:
+        compact["source_fingerprints"].append({
+            "source": "sealed_snapshot_partition",
+            "covers": "normalized_object_bytes",
+            "record_id": run.get("snapshot_id"),
+            "record_field": "partition_content_hash",
+            "canonicalization": receipt_canonicalization,
+            "sha256": partition_hash,
+        })
+
+    for day in days:
+        if day.get("result_hash"):
+            compact["source_fingerprints"].append({
+                "source": "formal_shadow_ledger.days.result_json",
+                "covers": "database_record",
+                "record_field": "result_json",
+                "record_id": {
+                    "release_id": report["release"]["release_id"],
+                    "date": day["date"],
+                },
+                "canonicalization": receipt_canonicalization,
+                "sha256": day["result_hash"],
+            })
+    if overview_details:
+        compact["overview_shadow"] = _compact_overview_shadow(shadow_report)
+    return compact
 
 
 def _build_report(
@@ -276,7 +552,11 @@ def _build_report(
     preview_ledger: Path | None = None, markdown: Path | None = None,
     html: Path | None = None, controlled_validation_curves: bool = False,
     ledger_history: shadow.LedgerHistory | None = None,
+    format_version: str = "legacy-v1",
+    overview_details: bool = False,
 ) -> dict:
+    if format_version not in {"legacy-v1", "compact-v1"}:
+        raise ValueError(f"Unsupported operator report format: {format_version}")
     inputs = [project, store, ledger] + ([preview_ledger] if preview_ledger else [])
     destinations = ([output] if output else []) + ([markdown] if markdown else []) + ([html] if html else [])
     for destination in destinations:
@@ -301,7 +581,6 @@ def _build_report(
         lifecycle = release.status(store, release_id, read_only=True)
         validation_id = artifact["validation_id"]
         with closing(connect(project / ".prajnatrade" / "project.sqlite")) as db:
-            db.execute("BEGIN")
             evidence = research_loop.report_tracking_evidence(store, db, artifact)
         receipt, decision = evidence["receipt"], evidence["decision"]
         record, submission = evidence["round"], evidence["submission"]
@@ -400,7 +679,6 @@ def _build_report(
             "See the JSON evidence for frozen rules, observation conditions and provenance.\n"
         )
         report["handoff"] = text
-        encoded = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         if html:
             from prajnatrade.operator_html import render_html
 
@@ -408,20 +686,21 @@ def _build_report(
         if output is None:
             if markdown or html or controlled_validation_curves:
                 raise ValueError("Document-only reports cannot request output formats.")
-            return report
+            return compact_report(report, overview_details=overview_details) if format_version == "compact-v1" else report
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(encoded, encoding="utf-8")
+        document = compact_report(report) if format_version == "compact-v1" else report
+        encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        write_text_atomic(output, encoded)
         if markdown:
-            markdown.parent.mkdir(parents=True, exist_ok=True)
-            markdown.write_text(text, encoding="utf-8")
+            write_text_atomic(markdown, text)
         if html:
-            html.parent.mkdir(parents=True, exist_ok=True)
             if controlled_validation_curves:
                 _write_controlled(html, html_text)
             else:
-                html.write_text(html_text, encoding="utf-8")
+                write_text_atomic(html, html_text)
         return {"schema_version": 1, "status": "written", "output": str(output),
-                "release_id": release_id, "committed_days": len(days)}
+                "release_id": release_id, "committed_days": len(days),
+                **({"format_version": format_version} if format_version != "legacy-v1" else {})}
     except FileNotFoundError as error:
         raise _missing(str(error)) from error
     except shadow.ShadowRejection as error:
@@ -441,11 +720,14 @@ def build_report(
     project: Path, store: Path, ledger: Path, release_id: str, *,
     preview_ledger: Path | None = None,
     ledger_history: shadow.LedgerHistory | None = None,
+    format_version: str = "legacy-v1",
+    overview_details: bool = False,
 ) -> dict:
     """Build verified single-release handoff data without writing output."""
     return _build_report(
         project, store, ledger, release_id, preview_ledger=preview_ledger,
-        ledger_history=ledger_history,
+        ledger_history=ledger_history, format_version=format_version,
+        overview_details=overview_details,
     )
 
 
@@ -453,6 +735,7 @@ def write_report(
     project: Path, store: Path, ledger: Path, release_id: str, output: Path, *,
     preview_ledger: Path | None = None, markdown: Path | None = None,
     html: Path | None = None, controlled_validation_curves: bool = False,
+    format_version: str = "legacy-v1",
 ) -> dict:
     """Write a verified single-release operator handoff."""
     return _build_report(
@@ -461,4 +744,5 @@ def write_report(
         markdown=markdown,
         html=html,
         controlled_validation_curves=controlled_validation_curves,
+        format_version=format_version,
     )

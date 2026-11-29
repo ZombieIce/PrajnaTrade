@@ -1,5 +1,6 @@
 """Synthetic public CLI acceptance for a zero-day operator handoff."""
 
+import hashlib
 import json
 import sqlite3
 from datetime import date, timedelta
@@ -71,6 +72,372 @@ def test_approved_release_zero_day_report(approved_report) -> None:
     assert output.read_bytes() == first
 
 
+def test_compact_v1_report_is_versioned_redacted_and_reproducible(
+    approved_report, tmp_path: Path,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    inputs = [
+        scenario["project"], scenario["store"],
+        Path(args[args.index("--ledger") + 1]),
+    ]
+    full_report = operator_report.build_report(
+        scenario["project"], scenario["store"], inputs[2],
+        args[args.index("--release-id") + 1],
+    )
+    before = {
+        path: path.read_bytes()
+        for root in inputs for path in root.rglob("*") if path.is_file()
+    }
+    output = tmp_path / "compact.json"
+
+    ok(cli(*args, "--output", str(output), "--format", "compact-v1"))
+
+    encoded = output.read_bytes()
+    compact = json.loads(encoded)
+    assert compact["format_version"] == "compact-v1"
+    assert "signals" not in compact["discovery"]
+    assert "source" not in compact["discovery"].get("strategy", {})
+    assert compact["sources"]  # Logical source names, never machine paths.
+    assert not [
+        value for value in _walk_strings(compact)
+        if value.startswith("/") and value not in {
+            "/release", "/discovery", "/validation", "/approval", "/shadow",
+        }
+    ]
+    assert compact["source_fingerprints"]
+    for reference in compact["source_fingerprints"]:
+        assert reference["sha256"]
+        assert reference["covers"] in {
+            "database_record", "cli_export_file", "normalized_object_bytes",
+        }
+    normalized = next(
+        item for item in compact["source_fingerprints"]
+        if item["covers"] == "normalized_object_bytes"
+    )
+    value = compact
+    for segment in normalized["json_pointer"].strip("/").split("/"):
+        value = value[segment]
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    assert normalized["sha256"] == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    assert normalized["canonicalization"] == (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=true; allow_nan=false"
+    )
+    discovery_reference = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "discovery_record"
+    )
+    discovery_bytes = json.dumps(
+        full_report["discovery"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert discovery_reference["covers"] == "normalized_object_bytes"
+    assert discovery_reference["record_field"] == "discovery_receipt"
+    assert discovery_reference["canonicalization"] == (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=true; allow_nan=false"
+    )
+    assert discovery_reference["sha256"] == hashlib.sha256(discovery_bytes).hexdigest()
+    references = {
+        item["source"]: item["sha256"] for item in compact["source_fingerprints"]
+    }
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads(
+        (scenario["store"] / "releases" / release_id / "artifact.json").read_text()
+    )
+    assert references["trusted_release_artifact"] == digest({
+        key: value for key, value in artifact.items() if key != "artifact_hash"
+    })
+    receipt = json.loads(
+        (scenario["store"] / "research-loop-validations" /
+         f"{artifact['validation_id']}.json").read_text()
+    )
+    assert references["trusted_validation_receipt"] == digest({
+        key: value for key, value in receipt.items() if key != "receipt_hash"
+    })
+    for source in ("trusted_release_artifact", "trusted_validation_receipt"):
+        reference = next(
+            item for item in compact["source_fingerprints"] if item["source"] == source
+        )
+        assert reference["canonicalization"] == (
+            "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+            "ensure_ascii=false; allow_nan=false"
+        )
+    assert all(
+        item["covers"] in {
+            "database_record", "cli_export_file", "normalized_object_bytes",
+        }
+        for item in compact["source_fingerprints"]
+    )
+
+    second = tmp_path / "compact-second.json"
+    ok(cli(*args, "--output", str(second), "--format", "compact-v1"))
+    assert second.read_bytes() == encoded
+    assert before == {
+        path: path.read_bytes()
+        for root in inputs for path in root.rglob("*") if path.is_file()
+    }
+
+
+def test_discovery_source_fingerprint_covers_escaped_non_ascii_receipt(
+    approved_report,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    full_report = operator_report.build_report(
+        scenario["project"], scenario["store"],
+        Path(args[args.index("--ledger") + 1]),
+        args[args.index("--release-id") + 1],
+    )
+    full_report["discovery"]["hypothesis"] = "策略策略—原始收据"
+    compact = operator_report.compact_report(full_report)
+    reference = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "discovery_record"
+    )
+    expected = json.dumps(
+        full_report["discovery"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert b"\\u7b56" in expected
+    assert reference["sha256"] == hashlib.sha256(expected).hexdigest()
+    assert reference["canonicalization"] == (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=true; allow_nan=false"
+    )
+
+
+def test_approval_fingerprints_keep_source_and_projection_unicode_rules(
+    approved_report,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    full_report = operator_report.build_report(
+        scenario["project"], scenario["store"],
+        Path(args[args.index("--ledger") + 1]),
+        args[args.index("--release-id") + 1],
+    )
+    approval_record = dict(full_report["approval"])
+    approval_record["reason"] = "审批理由—原始记录"
+    approval_record["decision_id"] = digest({
+        key: value for key, value in approval_record.items() if key != "decision_id"
+    })
+    full_report["approval"] = approval_record
+    compact = operator_report.compact_report(full_report)
+    reference = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "approval_record"
+    )
+    encoded = json.dumps(
+        full_report["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False,
+    ).encode("utf-8")
+    escaped_record = json.dumps(
+        full_report["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert "审批理由—原始记录".encode() in encoded
+    assert b"\\u5ba1" in escaped_record
+    assert encoded != escaped_record
+    assert reference["covers"] == "normalized_object_bytes"
+    assert reference["record_id"] == full_report["approval"]["decision_id"]
+    assert reference["record_field"] == "decision_record"
+    assert reference["canonicalization"] == (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=false; allow_nan=false"
+    )
+    assert reference["sha256"] == hashlib.sha256(encoded).hexdigest()
+    projection = next(
+        item for item in compact["source_fingerprints"]
+        if item["source"] == "approval_projection"
+    )
+    assert projection["covers"] == "normalized_object_bytes"
+    assert projection["json_pointer"] == "/approval"
+    projection_bytes = json.dumps(
+        compact["approval"], sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    assert b"\\u5ba1" in projection_bytes
+    assert projection["sha256"] == hashlib.sha256(projection_bytes).hexdigest()
+
+
+def test_compact_report_rejects_tampered_trusted_approval_record(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads(
+        (scenario["store"] / "releases" / release_id / "artifact.json").read_text()
+    )
+    decision_id = artifact["decision"]["decision_id"]
+    path = scenario["store"] / "research-loop-reviews" / f"{decision_id}.json"
+    decision = json.loads(path.read_text(encoding="utf-8"))
+    decision["reason"] += " tampered"
+    path.chmod(0o600)
+    path.write_text(json.dumps(decision), encoding="utf-8")
+
+    failed = cli(*args, "--output", str(tmp_path / "tampered-compact.json"), "--format", "compact-v1")
+
+    assert json.loads(failed.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
+    assert not (tmp_path / "tampered-compact.json").exists()
+
+
+def _walk_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for nested in value.values():
+            yield from _walk_strings(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _walk_strings(nested)
+
+
+def test_in_memory_report_skips_serializing_the_complete_document(
+    approved_report, monkeypatch,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    original_dumps = json.dumps
+
+    def reject_full_report(value, *dump_args, **dump_kwargs):
+        if isinstance(value, dict) and {"sources", "shadow", "handoff"} <= value.keys():
+            raise AssertionError("an in-memory report must not serialize the full document")
+        return original_dumps(value, *dump_args, **dump_kwargs)
+
+    monkeypatch.setattr(operator_report.json, "dumps", reject_full_report)
+    document = operator_report.build_report(
+        scenario["project"], scenario["store"],
+        Path(args[args.index("--ledger") + 1]),
+        args[args.index("--release-id") + 1],
+    )
+    assert document["kind"] == "zero_day_operator_report"
+
+
+def test_report_write_failure_keeps_previous_json_and_removes_staging_file(
+    approved_report, tmp_path: Path, monkeypatch,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    output = tmp_path / "atomic.json"
+    output.write_text("previous report", encoding="utf-8")
+    _fail_atomic_replace(output, monkeypatch)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        operator_report.write_report(
+            scenario["project"], scenario["store"],
+            Path(args[args.index("--ledger") + 1]),
+            args[args.index("--release-id") + 1], output,
+        )
+    assert output.read_text(encoding="utf-8") == "previous report"
+    assert sorted(path.name for path in tmp_path.glob(".atomic.json.*.tmp")) == []
+
+
+def _fail_atomic_replace(target: Path, monkeypatch) -> None:
+    from prajnatrade import report_io
+
+    original_replace = report_io.os.replace
+
+    def fail_replace(source, destination):
+        if Path(destination) == target:
+            raise OSError("simulated atomic replace failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(report_io.os, "replace", fail_replace)
+
+
+@pytest.mark.parametrize("kind", ["markdown", "html"])
+def test_document_write_failure_keeps_previous_file(
+    approved_report, tmp_path: Path, monkeypatch, kind: str,
+) -> None:
+    from prajnatrade import operator_report
+
+    scenario, args, _, _ = approved_report
+    target = tmp_path / f"atomic.{kind}"
+    target.write_text("previous document", encoding="utf-8")
+    output = tmp_path / f"report-{kind}.json"
+    _fail_atomic_replace(target, monkeypatch)
+    options = {"markdown": target} if kind == "markdown" else {"html": target}
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        operator_report.write_report(
+            scenario["project"], scenario["store"],
+            Path(args[args.index("--ledger") + 1]),
+            args[args.index("--release-id") + 1], output, **options,
+        )
+    assert target.read_text(encoding="utf-8") == "previous document"
+    assert sorted(path.name for path in tmp_path.glob(f".atomic.{kind}.*.tmp")) == []
+
+
+def test_compact_committed_report_preserves_trade_pause_and_record_hash_evidence(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    pause(scenario["store"], release_id, sessions[32], "Synthetic operator pause")
+    ok(shadow_update(
+        ledger, scenario["store"], tmp_path / "feed.json", sessions[32], at_close=True,
+    ))
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        encoded_result = db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[32]),
+        ).fetchone()[0]
+        result = json.loads(encoded_result)
+        result["audit_label"] = "策略—非 ASCII"
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? "
+            "WHERE version_id = ? AND date = ?",
+            (json.dumps(result), digest(result), release_id, sessions[32]),
+        )
+    output = tmp_path / "committed-compact.json"
+    ok(cli(*args, "--output", str(output), "--format", "compact-v1"))
+
+    compact = json.loads(output.read_text(encoding="utf-8"))
+    assert len(compact["shadow"]["equity_curve"]) == 3
+    assert compact["shadow"]["trades"]
+    assert compact["shadow"]["pauses"]
+    assert "days" not in compact["shadow"]
+    assert "signals" not in compact["discovery"]
+    assert "baseline_comparison" not in compact["discovery"]["candidate"]
+
+    references = {
+        item["record_id"]["date"]: item["sha256"]
+        for item in compact["source_fingerprints"]
+        if item["covers"] == "database_record"
+    }
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        rows = db.execute(
+            "SELECT date, result_json, result_hash FROM days WHERE version_id = ?",
+            (release_id,),
+        ).fetchall()
+    assert set(references) == {row[0] for row in rows}
+    for day, encoded_result, stored_hash in rows:
+        canonical = json.dumps(
+            json.loads(encoded_result), sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        )
+        recomputed = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        assert references[day] == stored_hash == recomputed
+        reference = next(
+            item for item in compact["source_fingerprints"]
+            if isinstance(item.get("record_id"), dict)
+            and item["record_id"].get("date") == day
+        )
+        assert reference["canonicalization"] == (
+            "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+            "ensure_ascii=false; allow_nan=false"
+        )
+    assert json.loads(next(
+        encoded for day, encoded, _ in rows if day == sessions[32]
+    ))["audit_label"] == "策略—非 ASCII"
+    assert str(tmp_path).encode() not in output.read_bytes()
+
+
 def test_offline_html_zero_day_is_deterministic(approved_report, tmp_path: Path) -> None:
     scenario, args, _, receipt = approved_report
     html = tmp_path / "report.html"
@@ -105,6 +472,16 @@ def test_controlled_validation_curves_require_verified_bound_receipt(
     assert "curves" not in json.loads(output.read_text())["validation"]
     assert agent_cli("release", "report").returncode != 0
     assert cli(*args, "--controlled-validation-curves").returncode != 0
+    sentinel = tmp_path / "do-not-overwrite.html"
+    sentinel.write_text("outside target", encoding="utf-8")
+    linked_html = tmp_path / "controlled-link.html"
+    linked_html.symlink_to(sentinel)
+    rejected_link = cli(
+        *args, "--html", str(linked_html), "--controlled-validation-curves",
+    )
+    assert rejected_link.returncode != 0
+    assert linked_html.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == "outside target"
     content = path.read_text().replace('"outcome":"passed"', '"outcome":"failed"')
     path.unlink()
     path.write_text(content)
@@ -289,6 +666,10 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
     report = json.loads(first_json)
     assert report["release_ids"] == sorted([first_release, second_approval["tracking"]["release_id"]])
     assert len(report["releases"]) == 2
+    assert all(item["format_version"] == "compact-v1" for item in report["releases"])
+    assert str(tmp_path).encode() not in first_json
+    assert all("discovery" not in item["discovery"] for item in report["releases"])
+    assert all("source" not in item["discovery"]["strategy"] for item in report["releases"])
     assert report["discovery_comparisons"][0]["comparable"] is True
     days_by_release = {
         item["release"]["release_id"]: item["shadow"]["committed_days"]
@@ -300,6 +681,7 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
     assert str(tmp_path).encode() not in first_html
     assert b"Trusted Validation daily curves" not in first_html
     assert b"<svg" in first_html
+    assert b"<td>100000.000000</td>" in first_html
     ok(cli(*overview_args))
     assert output.read_bytes() == first_json
     assert html.read_bytes() == first_html
@@ -335,7 +717,7 @@ def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
         comparison = comparable["shadow_comparison"]["per_version"][
             report["release"]["release_id"]
         ]
-        assert comparison["starting_nav"] == report["shadow"]["days"][0]["result"]["nav"]
+        assert comparison["starting_nav"] == report["overview_shadow"]["days"][0]["result"]["nav"]
 
     compare_args = [
         "shadow", "compare", "--ledger", str(ledger), "--data", str(data),
@@ -466,6 +848,45 @@ def test_multi_release_overview_does_not_create_a_missing_ledger(approved_report
     assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
     assert not missing_ledger.exists()
     assert not output.exists()
+
+
+def test_overview_accepts_one_release(approved_report, tmp_path: Path) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    output = tmp_path / "single-overview.json"
+    ok(cli(
+        "release", "overview", "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", args[args.index("--ledger") + 1],
+        "--data", str(tmp_path / "unused-feed.json"),
+        "--release-id", release_id, "--output", str(output),
+    ))
+    report = json.loads(output.read_text())
+    assert report["release_ids"] == [release_id]
+    assert report["releases"][0]["format_version"] == "compact-v1"
+    assert report["discovery_comparisons"] == []
+
+
+@pytest.mark.parametrize("failed_output", ["json", "html"])
+def test_overview_atomic_replace_failure_preserves_existing_file(
+    approved_report, tmp_path: Path, monkeypatch, failed_output: str,
+) -> None:
+    from prajnatrade import overview_report
+
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    output, html = tmp_path / "atomic-overview.json", tmp_path / "atomic-overview.html"
+    target = output if failed_output == "json" else html
+    target.write_text("previous document")
+    _fail_atomic_replace(target, monkeypatch)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        overview_report.write_overview(
+            scenario["project"], scenario["store"],
+            Path(args[args.index("--ledger") + 1]), tmp_path / "unused-feed.json",
+            [release_id], output, html=html,
+        )
+    assert target.read_text() == "previous document"
+    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))
 
 
 def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[str]]:
