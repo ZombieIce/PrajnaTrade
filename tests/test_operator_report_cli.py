@@ -236,6 +236,145 @@ def test_missing_or_changed_trusted_receipt_is_not_zero_days(approved_report) ->
     assert not output.exists()
 
 
+def test_multi_release_overview_is_deterministic_and_keeps_releases_independent(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    first_release = args[args.index("--release-id") + 1]
+    second = add_version(scenario, submission_id="overview-v2")
+    second_id = second["version"]["version_id"]
+    receipt = ok(validate_version_id(scenario, second_id))
+    assert receipt["outcome"] == "passed"
+    calendar, _ = calendar_file(tmp_path)
+    second_approval = ok(approve_version(
+        scenario["project"], scenario["store"], scenario["opened"]["round_id"],
+        second_id, calendar, write_json(tmp_path / "overview-observation.json", observation_input()),
+    ))
+    enabled = json.loads(
+        (scenario["store"] / "releases" / first_release / "artifact.json").read_text()
+    )["tracking"]["enabled_signal_date"]
+    enabled_date = date.fromisoformat(enabled)
+    shadow_sessions = [
+        enabled,
+        (enabled_date + timedelta(days=1)).isoformat(),
+        (enabled_date + timedelta(days=2)).isoformat(),
+    ]
+    data = write_json(
+        tmp_path / "overview-feed.json",
+        shadow_feed(shadow_sessions),
+    )
+    ledger = Path(args[args.index("--ledger") + 1])
+    ok(shadow_update(
+        ledger, scenario["store"], data, enabled,
+        release_ids=(first_release,), at_close=True,
+    ))
+    output = tmp_path / "overview.json"
+    html = tmp_path / "overview.html"
+    overview_args = [
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(ledger),
+        "--data", str(data),
+        "--release-id", first_release,
+        "--release-id", second_approval["tracking"]["release_id"],
+        "--output", str(output),
+        "--html", str(html),
+    ]
+
+    before_project = (scenario["project"] / ".prajnatrade" / "project.sqlite").read_bytes()
+    before_ledger = Path(ledger, "shadow.sqlite").read_bytes()
+    ok(cli(*overview_args))
+    first_json, first_html = output.read_bytes(), html.read_bytes()
+    report = json.loads(first_json)
+    assert report["release_ids"] == sorted([first_release, second_approval["tracking"]["release_id"]])
+    assert len(report["releases"]) == 2
+    assert report["discovery_comparisons"][0]["comparable"] is True
+    days_by_release = {
+        item["release"]["release_id"]: item["shadow"]["committed_days"]
+        for item in report["releases"]
+    }
+    assert days_by_release[first_release] == 1
+    assert days_by_release[second_approval["tracking"]["release_id"]] == 0
+    assert report["shadow_comparison"]["reason"] == "INSUFFICIENT_TRACKING_HISTORY"
+    assert str(tmp_path).encode() not in first_html
+    assert b"Trusted Validation daily curves" not in first_html
+    assert b"<svg" in first_html
+    ok(cli(*overview_args))
+    assert output.read_bytes() == first_json
+    assert html.read_bytes() == first_html
+    assert (scenario["project"] / ".prajnatrade" / "project.sqlite").read_bytes() == before_project
+    assert Path(args[args.index("--ledger") + 1], "shadow.sqlite").read_bytes() == before_ledger
+
+    second_release = second_approval["tracking"]["release_id"]
+    ok(shadow_update(
+        ledger, scenario["store"], data, enabled,
+        release_ids=(second_release,), at_close=True,
+    ))
+    next_session = shadow_sessions[1]
+    ok(shadow_update(
+        ledger, scenario["store"], data, next_session,
+        release_ids=(first_release, second_release), at_close=True,
+    ))
+    ok(cli(*overview_args))
+    comparable = json.loads(output.read_text())
+    assert comparable["shadow_comparison"]["comparable"] is True
+    assert comparable["shadow_comparison"]["common_interval"] == {
+        "start": enabled,
+        "end": next_session,
+        "sessions": 2,
+    }
+    for report in comparable["releases"]:
+        comparison = comparable["shadow_comparison"]["per_version"][
+            report["release"]["release_id"]
+        ]
+        assert comparison["starting_nav"] == report["shadow"]["days"][0]["result"]["nav"]
+
+
+def test_multi_release_overview_rejects_duplicate_ids_without_creating_output(
+    approved_report, tmp_path: Path,
+) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    missing_ledger = tmp_path / "not-created-ledger"
+    output = tmp_path / "overview.json"
+    failed = cli(
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(missing_ledger),
+        "--data", str(tmp_path / "not-read-feed.json"),
+        "--release-id", release_id,
+        "--release-id", release_id,
+        "--output", str(output),
+    )
+    assert failed.returncode == 2
+    assert "only once" in failed.stderr
+    assert not output.exists()
+    assert not missing_ledger.exists()
+
+
+def test_multi_release_overview_does_not_create_a_missing_ledger(approved_report, tmp_path: Path) -> None:
+    scenario, args, _, _ = approved_report
+    release_id = args[args.index("--release-id") + 1]
+    missing_ledger = tmp_path / "missing-overview-ledger"
+    output = tmp_path / "missing-overview.json"
+    result = cli(
+        "release", "overview",
+        "--project", str(scenario["project"]),
+        "--store", str(scenario["store"]),
+        "--ledger", str(missing_ledger),
+        "--data", str(tmp_path / "feed-not-opened.json"),
+        "--release-id", release_id,
+        "--release-id", "f" * 64,
+        "--output", str(output),
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
+    assert not missing_ledger.exists()
+    assert not output.exists()
+
+
 def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[str]]:
     scenario, args, _, _ = approved_report
     ledger = Path(args[args.index("--ledger") + 1])

@@ -1,0 +1,116 @@
+from __future__ import annotations
+
+from prajnatrade.overview_report import compare_discovery
+
+
+def discovery_report(
+    release_id: str,
+    *,
+    snapshot: str = "snapshot-a",
+    scoring: tuple[str, str] = ("2024-01-02", "2024-01-05"),
+    costs: tuple[float, float, float] = (1000.0, 5.0, 10.0),
+    candidate_return: float = 0.1,
+    baseline_return: float = 0.05,
+) -> dict:
+    initial_cash, transaction_cost_bps, slippage_bps = costs
+    discovery = {
+        "snapshot_id": snapshot,
+        "partition_content_hash": "partition-a",
+        "start_date": scoring[0],
+        "end_date": scoring[1],
+        "metrics": {
+            "total_return": candidate_return,
+            "max_drawdown": -0.02,
+            "ending_equity": initial_cash * (1 + candidate_return),
+        },
+        "baseline_comparison": {
+            "baseline": {
+                "start_date": scoring[0],
+                "end_date": scoring[1],
+                "metrics": {
+                    "total_return": baseline_return,
+                    "max_drawdown": -0.01,
+                    "ending_equity": initial_cash * (1 + baseline_return),
+                },
+            }
+        },
+    }
+    return {
+        "release": {"release_id": release_id},
+        "discovery": {"discovery": discovery},
+        "execution": {
+            "initial_cash": initial_cash,
+            "transaction_cost_bps": transaction_cost_bps,
+            "slippage_bps": slippage_bps,
+            "execution_rules": {"version": "next-open-v1"},
+        },
+    }
+
+
+def test_discovery_comparison_uses_each_version_cost_matched_baseline() -> None:
+    base = discovery_report("release-a", costs=(1000, 5, 10))
+    same_cost = discovery_report(
+        "release-b",
+        costs=(1000, 5, 10),
+        candidate_return=0.12,
+        baseline_return=0.06,
+    )
+    stressed = discovery_report(
+        "release-c", costs=(1000, 25, 30), candidate_return=-0.04, baseline_return=-0.02
+    )
+
+    compared = compare_discovery([base, same_cost, stressed])
+
+    matching = next(item for item in compared if item["versions"] == ["release-a", "release-b"])
+    stressed_comparison = next(
+        item for item in compared if item["versions"] == ["release-a", "release-c"]
+    )
+    assert matching["comparable"] is True
+    assert matching["costs"]["release-a"]["transaction_cost_bps"] == 5.0
+    assert matching["costs"]["release-a"]["slippage_bps"] == 10.0
+    assert matching["costs"]["release-b"] == matching["costs"]["release-a"]
+    assert matching["per_version"]["release-a"]["candidate"]["total_return"] == 0.1
+    assert matching["per_version"]["release-a"]["baseline"]["total_return"] == 0.05
+    assert matching["per_version"]["release-b"]["candidate"]["total_return"] == 0.12
+    assert matching["per_version"]["release-b"]["baseline"]["total_return"] == 0.06
+    assert stressed_comparison["comparable"] is False
+    assert stressed_comparison["reason"] == "COST_MISMATCH"
+    assert stressed_comparison["per_version"]["release-c"]["baseline"]["total_return"] == -0.02
+
+
+def test_discovery_comparison_explains_snapshot_scoring_and_cost_mismatches() -> None:
+    base = discovery_report("release-a")
+    different_snapshot = discovery_report("release-b", snapshot="snapshot-b")
+    different_scoring = discovery_report(
+        "release-c", scoring=("2024-01-03", "2024-01-05")
+    )
+    different_cost = discovery_report("release-d", costs=(1000, 20, 10))
+
+    compared = compare_discovery(
+        [base, different_snapshot, different_scoring, different_cost]
+    )
+
+    reasons = {
+        tuple(item["versions"]): item["reason"]
+        for item in compared if not item["comparable"]
+    }
+    assert reasons[("release-a", "release-b")] == "SNAPSHOT_MISMATCH"
+    assert reasons[("release-a", "release-c")] == "SCORING_INTERVAL_MISMATCH"
+    assert reasons[("release-a", "release-d")] == "COST_MISMATCH"
+    assert all(item["candidate_delta"] is None for item in compared)
+
+
+def test_discovery_comparison_rejects_a_baseline_with_a_different_interval() -> None:
+    base = discovery_report("release-a")
+    invalid = discovery_report("release-b")
+    invalid["discovery"]["discovery"]["baseline_comparison"]["baseline"]["start_date"] = (
+        "2024-01-03"
+    )
+
+    compared = compare_discovery([base, invalid])
+
+    assert compared[0]["comparable"] is False
+    assert compared[0]["reason"] == "BASELINE_MISMATCH"
+    assert compared[0]["candidate_delta"] is None
+    assert compared[0]["baseline_delta"] is None
+    assert compared[0]["candidate_vs_baseline"] is None

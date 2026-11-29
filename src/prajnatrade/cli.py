@@ -167,6 +167,19 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     release_report.add_argument("--markdown", type=Path)
     release_report.add_argument("--html", type=Path)
     release_report.add_argument("--controlled-validation-curves", action="store_true")
+    release_overview = release_commands.add_parser(
+        "overview", help="write a read-only comparison of selected release versions"
+    )
+    release_overview.add_argument("--project", required=True, type=Path)
+    release_overview.add_argument("--store", required=True, type=Path)
+    release_overview.add_argument("--ledger", required=True, type=Path)
+    release_overview.add_argument("--data", required=True, type=Path)
+    release_overview.add_argument(
+        "--release-id", required=True, action="append", dest="release_ids",
+        help="release to include (repeat for each selected release)",
+    )
+    release_overview.add_argument("--output", required=True, type=Path)
+    release_overview.add_argument("--html", type=Path)
 
     release_status_parser = release_commands.add_parser(
         "status", help="show the artifact fingerprints, admission and lifecycle timeline"
@@ -1457,7 +1470,7 @@ def _evaluation_command(args: argparse.Namespace, *, agent_only: bool) -> int:
 
 
 def _release_command(args: argparse.Namespace) -> int:
-    from prajnatrade import release
+    from prajnatrade import release, shadow
 
     try:
         if args.release_command == "approve":
@@ -1484,6 +1497,13 @@ def _release_command(args: argparse.Namespace) -> int:
                 args.output, preview_ledger=args.preview_ledger, markdown=args.markdown,
                 html=args.html, controlled_validation_curves=args.controlled_validation_curves,
             )
+        elif args.release_command == "overview":
+            from prajnatrade.overview_report import write_overview
+
+            result = write_overview(
+                args.project, args.store, args.ledger, args.data,
+                args.release_ids, args.output, html=args.html,
+            )
         elif args.release_command == "status":
             result = release.status(args.store, args.release_id, args.as_of)
         elif args.release_command == "disposition":
@@ -1508,6 +1528,15 @@ def _release_command(args: argparse.Namespace) -> int:
                 args.reason,
             )
     except release.ReleaseRejection as error:
+        result = {
+            "schema_version": 1,
+            "status": "rejected",
+            "error": error.details,
+            **error.context,
+        }
+        print(json.dumps(result, sort_keys=True, allow_nan=False))
+        return 2
+    except shadow.ShadowRejection as error:
         result = {
             "schema_version": 1,
             "status": "rejected",

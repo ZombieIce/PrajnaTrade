@@ -237,7 +237,7 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
     }
 
 
-def _destination(path: Path, inputs: list[Path]) -> None:
+def validate_destinations(path: Path, inputs: list[Path]) -> None:
     target = path.resolve()
     if target.exists() and target.stat().st_nlink > 1:
         raise ValueError("Report outputs cannot be hard-linked files.")
@@ -258,15 +258,15 @@ def _write_controlled(path: Path, text: str) -> None:
         file.write(text)
 
 
-def write_report(
-    project: Path, store: Path, ledger: Path, release_id: str, output: Path, *,
+def _build_report(
+    project: Path, store: Path, ledger: Path, release_id: str, output: Path | None = None, *,
     preview_ledger: Path | None = None, markdown: Path | None = None,
     html: Path | None = None, controlled_validation_curves: bool = False,
 ) -> dict:
     inputs = [project, store, ledger] + ([preview_ledger] if preview_ledger else [])
-    destinations = [output] + ([markdown] if markdown else []) + ([html] if html else [])
+    destinations = ([output] if output else []) + ([markdown] if markdown else []) + ([html] if html else [])
     for destination in destinations:
-        _destination(destination, inputs)
+        validate_destinations(destination, inputs)
     if len({destination.resolve() for destination in destinations}) != len(destinations):
         raise ValueError("Report outputs must be distinct.")
     if controlled_validation_curves and not html:
@@ -336,7 +336,8 @@ def write_report(
                         "round": str(evidence["round_path"])},
             "release": {"release_id": release_id, "artifact_hash": artifact["artifact_hash"],
                         "state": lifecycle["current_state"], "admission": artifact["admission"],
-                        "enabled_signal_date": artifact["tracking"]["enabled_signal_date"]},
+                        "enabled_signal_date": artifact["tracking"]["enabled_signal_date"],
+                        "timeline": lifecycle["timeline"]},
             "discovery": discovery, "locked_version": submission,
             "frozen_round": record, "execution": artifact["execution"],
             "validation": evidence["published"],
@@ -384,6 +385,10 @@ def write_report(
             from prajnatrade.operator_html import render_html
 
             html_text = render_html(report, receipt if controlled_validation_curves else None)
+        if output is None:
+            if markdown or html or controlled_validation_curves:
+                raise ValueError("Document-only reports cannot request output formats.")
+            return report
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(encoded, encoding="utf-8")
         if markdown:
@@ -410,3 +415,28 @@ def write_report(
         raise _missing(f"Required database evidence is unavailable: {error}") from error
     except ValueError as error:
         raise _mismatch(str(error)) from error
+
+
+def build_report(
+    project: Path, store: Path, ledger: Path, release_id: str, *,
+    preview_ledger: Path | None = None,
+) -> dict:
+    """Build verified single-release handoff data without writing output."""
+    return _build_report(
+        project, store, ledger, release_id, preview_ledger=preview_ledger
+    )
+
+
+def write_report(
+    project: Path, store: Path, ledger: Path, release_id: str, output: Path, *,
+    preview_ledger: Path | None = None, markdown: Path | None = None,
+    html: Path | None = None, controlled_validation_curves: bool = False,
+) -> dict:
+    """Write a verified single-release operator handoff."""
+    return _build_report(
+        project, store, ledger, release_id, output,
+        preview_ledger=preview_ledger,
+        markdown=markdown,
+        html=html,
+        controlled_validation_curves=controlled_validation_curves,
+    )
