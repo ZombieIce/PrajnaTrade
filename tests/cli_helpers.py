@@ -116,9 +116,6 @@ def _run_in_process(
     env: dict[str, str] | None,
     cwd: Path | None,
 ) -> subprocess.CompletedProcess[str]:
-    if str(SRC_PATH) in sys.path:
-        sys.path.remove(str(SRC_PATH))
-    sys.path.insert(0, str(SRC_PATH))
     from prajnatrade.cli import agent_main, main
 
     argv = [os.fspath(arg) for arg in args]
@@ -221,8 +218,15 @@ def cli(
             timeout=timeout,
             check=False,
         )
-    with _checkout_modules():
-        return _run_in_process(*args, agent=agent, env=env, cwd=cwd)
+    original_path = sys.path
+    original_entries = original_path[:]
+    try:
+        sys.path.insert(0, str(SRC_PATH))
+        with _checkout_modules():
+            return _run_in_process(*args, agent=agent, env=env, cwd=cwd)
+    finally:
+        original_path[:] = original_entries
+        sys.path = original_path
 
 
 def agent_cli(

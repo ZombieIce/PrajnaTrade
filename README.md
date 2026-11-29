@@ -2527,20 +2527,28 @@ is re-run, no ledger or allowance is changed, and missing paths are not created.
 The HTML contains inline SVG only, excludes trusted Validation daily curves and
 does not embed local paths or external resources.
 
-The report aggregation/HTML measurement is reproducible with same-size
-synthetic receipts. Re-run it from the repository root and commit the refreshed
-measurement record when changing this rendering path:
+The report aggregation/HTML measurement uses same-size synthetic receipts.
+Regenerate the deterministic input/output size manifest from the repository
+root when changing this rendering path:
 
 ```sh
 PYTHONPATH=src python scripts/measure_overview.py \
   --output docs/acceptance/issue-97-overview-measurement.json
 ```
 
-It measures 1, 5 and 10 prepared 250-session receipts and records exact input
-bytes, JSON/HTML output bytes, wall time and peak traced memory. Input generation
-is outside the timed interval; assembly, JSON encoding and inline HTML rendering
-are inside it. The recorded timings are local synthetic measurements, not
-production capacity claims.
+Collect a separate local observation (do not commit the generated live JSON):
+
+```sh
+PYTHONPATH=src python scripts/measure_overview.py --measure --output overview-live.json
+```
+
+Both modes process 1, 5 and 10 prepared 250-session receipts and record exact
+input and JSON/HTML output sizes. Live mode additionally records Python,
+platform, wall time and peak traced memory. Input generation is outside the
+timed interval; assembly, JSON encoding and inline HTML rendering are inside
+it. A manually recorded observation is in
+`docs/acceptance/issue-97-overview-observation.md`; timings are local synthetic
+measurements, not production capacity claims.
 
 #### 3. Lifecycle events at pre-registered signal dates
 

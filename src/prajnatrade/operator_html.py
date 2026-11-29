@@ -306,16 +306,18 @@ def render_overview_html(overview: dict) -> str:
                 carry = position.get("carry_forward") or {}
                 shadow_rows.append([
                     day["date"], (result.get("signal") or {}).get("execution_date"),
-                    result.get("cash"), nav, symbol,
+                    result.get("cash"), result.get("market_value"),
+                    result.get("dividend_receivables"), nav, symbol,
                     position.get("quantity"), position.get("close"),
                     position.get("valuation_price"), position.get("valuation_basis"),
-                    carry.get("source_close_date"), actual_weight, targets.get(symbol),
+                    carry.get("source_close_date"), market_value, actual_weight, targets.get(symbol),
                 ])
             if not positions:
                 shadow_rows.append([
                     day["date"], (result.get("signal") or {}).get("execution_date"),
-                    result.get("cash"), nav,
-                ] + [None] * 8)
+                    result.get("cash"), result.get("market_value"),
+                    result.get("dividend_receivables"), nav,
+                ] + [None] * 9)
         parts.extend([
             "<h3>Shadow committed NAV</h3>",
             _series([
@@ -324,11 +326,14 @@ def render_overview_html(overview: dict) -> str:
             ], f"{release_info['release_id']} Shadow NAV"),
             "<h3>Shadow close account and next-session target</h3>",
             "<p>Actual close weight is market value divided by closing NAV; target "
-            "weight applies on its displayed next-session execution date.</p>",
+            "weight applies on its displayed next-session execution date. "
+            "Cash, total market value and dividend receivables reconcile to closing NAV; "
+            "n/a means the value was not recorded.</p>",
             _table([
-                "Date", "Target execution date", "Cash", "NAV", "Symbol", "Shares", "Close",
+                "Date", "Target execution date", "Cash", "Market value",
+                "Dividend receivables", "NAV", "Symbol", "Shares", "Close",
                 "Valuation price", "Valuation basis", "Carry source date",
-                "Actual close weight", "Next-session target weight",
+                "Close market value", "Actual close weight", "Next-session target weight",
             ], shadow_rows),
             "<h3>Pending orders</h3>",
             _table(["Order", "Signal date", "Execution date", "Status"], [[
