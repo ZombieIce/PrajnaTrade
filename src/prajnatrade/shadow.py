@@ -2234,7 +2234,6 @@ def compare(
         )
     database = Ledger(path, read_only=True)
     try:
-        database.connection.execute("BEGIN")
         histories = {
             version_id: LedgerHistory(
                 days=list(database.iter_days(version_id)),

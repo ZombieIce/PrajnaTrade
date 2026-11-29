@@ -23,6 +23,16 @@ JSON below 10,000,000 bytes, and hashes every project, trusted store and
 ledger file before and after each pair of invocations. Thus database bytes,
 schema, committed ledger, and Validation allowance are unchanged.
 
+The checked-in table below is a **captured measurement record**, not a
+generated or rendered artifact: these host conditions and measured wall
+seconds, byte counts, and peak RSS are the observations required by issue #102,
+and are intentionally specific to this run. They are not regeneration targets
+or reproducibility claims. The benchmark script writes its fresh measurements
+only to the caller-selected `--output` JSON file and writes fixture/CLI outputs
+under the caller-selected work directory; it does not edit this Markdown
+record. Determinism applies to repeated CLI outputs from the same unchanged
+fixture, not to the captured host measurements.
+
 Measured on macOS 26.7.3 arm64, Apple M1 (8 logical CPUs, 16 GiB RAM),
 Python 3.15.2:
 

@@ -25,7 +25,6 @@ def _mismatch(message: str) -> release.ReleaseRejection:
 def _ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.LedgerHistory]:
     database = shadow.Ledger(path, read_only=True)
     try:
-        database.connection.execute("BEGIN")
         histories: dict[str, shadow.LedgerHistory] = {}
         for release_id in release_ids:
             try:
@@ -395,31 +394,49 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
         },
         "source_fingerprints": [],
     }
-    fingerprint_canonicalization = (
-        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); allow_nan=false"
+    normalized_canonicalization = (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=true; allow_nan=false"
+    )
+    receipt_canonicalization = (
+        "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
+        "ensure_ascii=false; allow_nan=false"
     )
 
     def fingerprint(source: str, pointer: str) -> None:
         value = compact
         for part in pointer.strip("/").split("/"):
             value = value[part]
-        encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+        )
         compact["source_fingerprints"].append({
             "source": source,
             "covers": "normalized_object_bytes",
             "json_pointer": pointer,
-            "canonicalization": fingerprint_canonicalization,
+            "canonicalization": normalized_canonicalization,
             "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
         })
 
     for source, pointer in (
         ("release_record", "/release"),
-        ("discovery_record", "/discovery"),
         ("validation_receipt", "/validation"),
         ("approval_record", "/approval"),
         ("formal_shadow_summary", "/shadow"),
     ):
         fingerprint(source, pointer)
+
+    discovery_bytes = json.dumps(
+        discovery, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    ).encode("utf-8")
+    compact["source_fingerprints"].append({
+        "source": "discovery_record",
+        "covers": "normalized_object_bytes",
+        "record_id": discovery.get("experiment_id"),
+        "record_field": "discovery_receipt",
+        "canonicalization": normalized_canonicalization,
+        "sha256": hashlib.sha256(discovery_bytes).hexdigest(),
+    })
 
     compact["source_fingerprints"].extend([
         {
@@ -427,7 +444,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "covers": "normalized_object_bytes",
             "record_id": report["release"]["release_id"],
             "record_field": "artifact_without_artifact_hash",
-            "canonicalization": fingerprint_canonicalization,
+            "canonicalization": receipt_canonicalization,
             "sha256": report["release"]["artifact_hash"],
         },
         {
@@ -435,7 +452,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "covers": "normalized_object_bytes",
             "record_id": report["validation"].get("validation_id"),
             "record_field": "receipt_without_receipt_hash",
-            "canonicalization": fingerprint_canonicalization,
+            "canonicalization": receipt_canonicalization,
             "sha256": report["validation"]["receipt_hash"],
         },
     ])
@@ -446,7 +463,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "covers": "normalized_object_bytes",
             "record_id": run.get("snapshot_id"),
             "record_field": "partition_content_hash",
-            "canonicalization": fingerprint_canonicalization,
+            "canonicalization": receipt_canonicalization,
             "sha256": partition_hash,
         })
 
@@ -460,7 +477,7 @@ def _compact_report(report: dict, *, overview_details: bool = False) -> dict:
                     "release_id": report["release"]["release_id"],
                     "date": day["date"],
                 },
-                "canonicalization": fingerprint_canonicalization,
+                "canonicalization": receipt_canonicalization,
                 "sha256": day["result_hash"],
             })
     if overview_details:
@@ -548,7 +565,6 @@ def _build_report(
         lifecycle = release.status(store, release_id, read_only=True)
         validation_id = artifact["validation_id"]
         with closing(connect(project / ".prajnatrade" / "project.sqlite")) as db:
-            db.execute("BEGIN")
             evidence = research_loop.report_tracking_evidence(store, db, artifact)
         receipt, decision = evidence["receipt"], evidence["decision"]
         record, submission = evidence["round"], evidence["submission"]
