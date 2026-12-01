@@ -84,26 +84,40 @@ def _vs_baseline_text(entry: dict, comparison: dict, version_id: str) -> str:
     return "; ".join(parts) or "n/a"
 
 
+def _shadow_positions(result: dict) -> list[tuple]:
+    positions = result.get("positions") or {}
+    targets = (result.get("signal") or {}).get("target_weights") or {}
+    nav = result.get("nav")
+    rows = []
+    for symbol in sorted(set(positions) | set(targets)):
+        position = positions.get(symbol) or {}
+        carry = position.get("carry_forward") or {}
+        market = position.get("market_value")
+        weight = (
+            market / nav
+            if isinstance(market, (int, float))
+            and isinstance(nav, (int, float))
+            and nav != 0
+            else None
+        )
+        rows.append((symbol, position, carry, market, weight, targets.get(symbol)))
+    return rows
+
+
 def _shadow_days(days: list[dict]) -> str:
     parts = []
     for day in days:
         result = day["result"]
         nav = result.get("nav")
         signal = result.get("signal") or {}
-        targets = signal.get("target_weights") or {}
         rows = []
-        positions = result.get("positions") or {}
-        for symbol in sorted(set(positions) | set(targets)):
-            position = positions.get(symbol) or {}
-            market = position.get("market_value")
-            weight = market / nav if market is not None and nav else None
-            carry = position.get("carry_forward") or {}
+        for symbol, position, carry, market, weight, target in _shadow_positions(result):
             rows.append([
                 symbol, position.get("quantity"), position.get("close"),
                 position.get("valuation_price"), position.get("valuation_basis"),
                 carry.get("source_close_date"), carry.get("source_close_price"),
                 (carry.get("source_close_evidence") or {}).get("availability_evidence"),
-                market, weight, targets.get(symbol),
+                market, weight, target,
             ])
         parts.extend([
             f"<h3>Close {html.escape(day['date'])}</h3>",
@@ -251,6 +265,9 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
     """Render a self-contained, read-only view of selected release reports."""
     interval = overview["shadow_comparison"].get("common_interval") or {}
     start, end = interval.get("start"), interval.get("end")
+    scopes = overview.get("scope")
+    if isinstance(scopes, list):
+        scopes = ", ".join(str(scope) if scope else "unknown" for scope in scopes)
     shadow_series = []
     management_rows = []
     display_flags = {}
@@ -291,6 +308,7 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
         "</head><body><h1>Read-only multi-release overview</h1>",
         "<p>All evidence is read from the selected committed records. No strategy "
         "is run and no missing session is interpolated.</p>",
+        _definition_list([("Overview evidence scope", scopes or "unknown")]),
         '<nav><a href="#shadow-live">Shadow Live</a><a href="#discovery-comparisons">'
         "Discovery comparisons</a></nav>",
         '<h2 id="shadow-live">Shadow Live multi-strategy management</h2>',
@@ -328,6 +346,8 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
             + '" data-state="' + html.escape(str(release_info.get("state") or ""), quote=True)
             + '"><h2>Release ' + html.escape(release_info["release_id"]) + "</h2>",
             _definition_list([
+                ("Evidence scope", report.get("scope") or "unknown"),
+                ("Data kind", report.get("data_kind") or "unknown"),
                 ("Current state", release_info.get("state")),
                 ("Enabled signal date", release_info.get("enabled_signal_date")),
                 ("Approved by", approval.get("reviewer")),
@@ -378,28 +398,17 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
         for day in shadow.get("days", []):
             result = day["result"]
             nav = result.get("nav")
-            targets = ((result.get("signal") or {}).get("target_weights") or {})
-            positions = result.get("positions") or {}
-            for symbol in sorted(set(positions) | set(targets)):
-                position = positions.get(symbol) or {}
-                market_value = position.get("market_value")
-                actual_weight = (
-                    market_value / nav
-                    if isinstance(market_value, (int, float))
-                    and isinstance(nav, (int, float))
-                    and nav != 0
-                    else None
-                )
-                carry = position.get("carry_forward") or {}
+            positions = _shadow_positions(result)
+            for symbol, position, carry, market_value, actual_weight, target in positions:
                 shadow_rows.append([
                     day["date"], (result.get("signal") or {}).get("execution_date"),
                     result.get("cash"), result.get("market_value"),
                     result.get("dividend_receivables"), nav, symbol,
                     position.get("quantity"), position.get("close"),
                     position.get("valuation_price"), position.get("valuation_basis"),
-                    carry.get("source_close_date"), market_value, actual_weight, targets.get(symbol),
+                    carry.get("source_close_date"), market_value, actual_weight, target,
                 ])
-            if not positions and not targets:
+            if not positions:
                 shadow_rows.append([
                     day["date"], (result.get("signal") or {}).get("execution_date"),
                     result.get("cash"), result.get("market_value"),
