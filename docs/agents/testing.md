@@ -87,8 +87,11 @@ serialization, atomic output failure behavior, and controlled HTML's
 `tests/test_discovery_compare.py` exercises the shared comparison seam with
 synthetic experiment and release subjects: independent same-cost excesses,
 legacy evidence disclosures, baseline identity conflicts, frozen calendars
-and metric-specific valuation coverage. `tests/test_overview_report.py` checks
-the release-overview integration and suppresses conflicting excess in HTML.
+and metric-specific valuation coverage. Unequal valued dates alone do not
+invalidate endpoint return or ending equity; different Sharpe return windows
+limit Sharpe excess and strict ranking, while turnover uses traded notional
+over initial cash rather than NAV coverage. `tests/test_overview_report.py`
+checks the release-overview integration and suppresses conflicting excess in HTML.
 
 `tests/test_preapproval_compare_cli.py` drives the operator-only pre-approval
 comparison on synthetic Campaigns and recorded experiments. It checks strict
