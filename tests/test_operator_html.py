@@ -79,6 +79,23 @@ def test_release_report_shows_summary_and_collapses_precision_and_audit() -> Non
     assert "https://" not in rendered and "http://" not in rendered
 
 
+def test_release_summary_does_not_substitute_previous_valuation_for_missing_close() -> None:
+    report = synthetic_report("release-a")
+    report["shadow"] = {
+        "committed_days": 2,
+        "days": [
+            {"date": "2024-01-02", "result": {"nav": 1234.56}},
+            {"date": "2024-01-03", "result": {"nav": None}},
+        ],
+    }
+
+    summary = render_html(report).split("<details>", 1)[0]
+    assert "2024-01-03" in summary and "2 / 20 sessions" in summary
+    assert "Closing NAV" in summary and "Unavailable" in summary
+    assert "1,234.56" not in summary and "Not yet recorded" not in summary
+    assert "Anomaly evidence unavailable" in summary and "Pending order evidence unavailable" in summary
+
+
 def test_overview_displays_cost_mismatched_individual_baselines_and_management() -> None:
     reports = [synthetic_report("release-a"), synthetic_report("release-b")]
     overview = {
