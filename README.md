@@ -2544,6 +2544,8 @@ own cost-matched baseline without deriving a cross-version delta. No strategy
 is re-run, no ledger or allowance is changed, and missing paths are not created.
 The Shadow Live section overlays the common committed interval and provides
 local status and release filters; without JavaScript all details remain visible.
+Halt and anomaly hints are dated to the latest committed day, not the current
+wall-clock day; incomplete or unavailable evidence is identified explicitly.
 Each release is consumed as a versioned `compact-v1` projection; overview-only
 Shadow close-account details are separate from that projection. Discovery
 decision records, verbose signals and strategy source are omitted. JSON and

@@ -3,6 +3,7 @@
 import html
 import math
 
+from prajnatrade.data import ETF_SYMBOLS
 from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _table
 from prajnatrade.report_html_components import (
@@ -246,12 +247,13 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
     return "".join(parts)
 
 
-def render_overview_html(overview: dict) -> str:
+def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str, str]] | None = None) -> str:
     """Render a self-contained, read-only view of selected release reports."""
     interval = overview["shadow_comparison"].get("common_interval") or {}
     start, end = interval.get("start"), interval.get("end")
     shadow_series = []
     management_rows = []
+    display_flags = {}
     for report in overview["releases"]:
         release_info = report["release"]
         shadow = {**report["shadow"], **report.get("overview_shadow", {})}
@@ -261,11 +263,18 @@ def render_overview_html(overview: dict) -> str:
         cash_ratio = percent(cash / nav) if (isinstance(cash, (int, float))
                                              and isinstance(nav, (int, float)) and nav) else "n/a"
         pending = sum(item.get("status") == "pending_next_day" for item in shadow.get("orders", []))
-        pauses = report["shadow"].get("pauses") or []
-        flags = (latest.get("anomalies") or latest.get("signal_pause")
-                 or (pauses[-1] if pauses else None)
-                 or (latest.get("status") if latest.get("status") == "committed_with_anomalies" else None)
-                 or "n/a")
+        date = days[-1]["date"] if days else None
+        flags = (f"{date}: current-day halt/anomaly evidence unavailable" if date
+                 else "no committed days; halt/anomaly evidence unavailable")
+        for pause in report["shadow"].get("pauses") or []:
+            if pause.get("date") != date:
+                continue
+            for entry in (pause.get("evidence") or []) + (pause.get("confirmed_no_trade") or []):
+                if (isinstance(entry, dict) and entry.get("symbol") in ETF_SYMBOLS
+                        and entry.get("trading_status") in ("partial_halt", "suspended")):
+                    flags += f"; {entry['symbol']}: {entry['trading_status']} (signal pause)"
+        flags = (shadow_annotations or {}).get(release_info["release_id"], {}).get(date, flags)
+        display_flags[release_info["release_id"]] = flags
         family = (report["discovery"].get("strategy") or {}).get("family")
         management_rows.append([
             family, release_info["release_id"], release_info.get("state"),
@@ -325,6 +334,7 @@ def render_overview_html(overview: dict) -> str:
                 ("Approval reason", approval.get("reason")),
                 ("Committed days", shadow.get("committed_days", 0)),
                 ("Pending next-session orders", len(pending)),
+                ("Latest committed-day halt / anomaly evidence", display_flags[release_info["release_id"]]),
             ]),
             details("Frozen review conditions", _definition_list([
                 ("Frozen review conditions", (approval.get("observation") or {}).get("review_conditions")),
@@ -412,6 +422,12 @@ def render_overview_html(overview: dict) -> str:
                 "Valuation price", "Valuation basis", "Carry source date",
                 "Close market value", "Actual close weight", "Next-session target weight",
             ], shadow_rows),
+            details("Committed-day halt and anomaly evidence", _table(["Date", "Evidence"], [
+                [day["date"], (shadow_annotations or {}).get(release_info["release_id"], {}).get(
+                    day["date"], "current-day halt/anomaly evidence unavailable"
+                )]
+                for day in shadow.get("days", [])
+            ])),
             "<h3>Pending orders</h3>",
             _table(["Order", "Signal date", "Execution date", "Status"], [[
                 item["order_id"], item["signal_date"],
