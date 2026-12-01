@@ -149,8 +149,10 @@ def percent(value) -> str:
 
 
 def metric_comparison(candidate: dict | None, candidate_points: list[dict],
-                      baseline: dict | None, baseline_points: list[dict]) -> str:
-    candidate, baseline = candidate or {}, baseline or {}
+                      baseline: dict | None, baseline_points: list[dict], *,
+                      allow_difference: bool = True) -> str:
+    candidate = candidate if isinstance(candidate, dict) else {}
+    baseline = baseline if isinstance(baseline, dict) else {}
     rows = []
     for key in ("total_return", "max_drawdown", "sharpe", "turnover", "fees_paid",
                 "slippage_paid", "ending_equity", "fills", "orders_filled", "orders_unfilled",
@@ -165,7 +167,8 @@ def metric_comparison(candidate: dict | None, candidate_points: list[dict],
             return f"{value:.2f}" if isinstance(value, float) else str(value)
         first, second = candidate.get(key), baseline.get(key)
         delta = (f"{(first - second) * 100:+.2f} pp"
-                 if key in ("total_return", "max_drawdown") and _number(first) and _number(second)
+                 if allow_difference and key in ("total_return", "max_drawdown")
+                 and _number(first) and _number(second)
                  else "n/a")
         rows.append([key, display(first, key), display(second, key), delta])
     first_annual, first_calmar = derived(candidate, candidate_points)

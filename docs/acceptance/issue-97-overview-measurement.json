@@ -10,7 +10,7 @@
   "results": [
     {
       "days_per_release": 250,
-      "html_output_bytes": 442857,
+      "html_output_bytes": 443037,
       "input_bytes_total": 261691,
       "inputs": 1,
       "json_output_bytes": 262106,
@@ -18,18 +18,18 @@
     },
     {
       "days_per_release": 250,
-      "html_output_bytes": 2226690,
+      "html_output_bytes": 2230117,
       "input_bytes_total": 1308455,
       "inputs": 5,
-      "json_output_bytes": 1337438,
+      "json_output_bytes": 1347278,
       "receipt_bytes_each": 261691
     },
     {
       "days_per_release": 250,
-      "html_output_bytes": 4517330,
+      "html_output_bytes": 4530337,
       "input_bytes_total": 2616910,
       "inputs": 10,
-      "json_output_bytes": 2745258,
+      "json_output_bytes": 2789538,
       "receipt_bytes_each": 261691
     }
   ],
