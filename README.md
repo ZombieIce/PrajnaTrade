@@ -2486,6 +2486,10 @@ market value divided by closing NAV; target weights apply on the next execution
 session. Drawdown charts are derived from the first displayed NAV, not official
 full-period metrics; valuation gaps break NAV lines and make subsequent derived
 drawdown unavailable. Missing older fields are shown as `n/a`.
+The dark terminal view overlays candidates and their same-cost baselines;
+daily values and audit metadata are collapsed but retain six-decimal precision.
+Annualized return (252 sessions) and Calmar are display-derived, not stored
+official metrics, and are unavailable when coverage or drawdown is insufficient.
 
 The HTML normally excludes Validation daily detail. An operator may explicitly
 add `--controlled-validation-curves` with `--html` to render daily curves from
@@ -2538,6 +2542,10 @@ computed only when snapshot, partition, scoring dates, data scope, costs and
 execution rules match; mismatches name the reason and retain each candidate's
 own cost-matched baseline without deriving a cross-version delta. No strategy
 is re-run, no ledger or allowance is changed, and missing paths are not created.
+The Shadow Live section overlays the common committed interval and provides
+local status and release filters; without JavaScript all details remain visible.
+Halt and anomaly hints are dated to the latest committed day, not the current
+wall-clock day; incomplete or unavailable evidence is identified explicitly.
 Each release is consumed as a versioned `compact-v1` projection; overview-only
 Shadow close-account details are separate from that projection. Discovery
 decision records, verbose signals and strategy source are omitted. JSON and

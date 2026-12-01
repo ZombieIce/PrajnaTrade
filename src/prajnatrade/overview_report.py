@@ -177,6 +177,56 @@ def _shadow_coverage(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _html_shadow_annotations(histories: dict[str, shadow.LedgerHistory]) -> dict[str, dict[str, str]]:
+    """Extract only display-safe, date-bound hints from already verified histories."""
+    known_anomalies = {
+        "corporate_action_terms_unavailable", "signal_window_incomplete",
+        "SIGNAL_PAUSED_UNTRUSTED_OBSERVATION", "cash_deficit",
+    }
+    annotations = {}
+    for release_id, history in histories.items():
+        dates = {}
+        for day in history.days:
+            frozen = day.get("frozen") or {}
+            bars = (frozen.get("session") or {}).get("raw_bars")
+            messages = []
+            if isinstance(bars, dict):
+                for symbol in sorted(shadow.ETF_SYMBOLS):
+                    row = bars.get(symbol)
+                    if isinstance(row, dict) and row.get("trading_status") in ("partial_halt", "suspended"):
+                        messages.append(f"{symbol}: {row['trading_status']}")
+                complete = all(
+                    isinstance(bars.get(symbol), dict)
+                    and bars[symbol].get("trading_status") in ("trading", "partial_halt", "suspended")
+                    for symbol in shadow.ETF_SYMBOLS
+                )
+                if not complete:
+                    messages.append("halt status evidence incomplete")
+                elif not messages:
+                    messages.append("no halts recorded in frozen bars")
+            else:
+                messages.append("halt status evidence unavailable")
+            result = day.get("result") or {}
+            anomalies = result.get("anomalies")
+            if isinstance(anomalies, list):
+                codes = set()
+                for item in anomalies:
+                    code = item.get("code") if isinstance(item, dict) else None
+                    codes.add(code if isinstance(code, str) and code in known_anomalies else "other recorded anomaly")
+                messages.extend(sorted(codes))
+                if not codes and result.get("status") == "committed":
+                    messages.append("no recorded anomalies")
+            else:
+                messages.append("anomaly evidence unavailable")
+            if result.get("status") == "committed_with_anomalies":
+                messages.append("committed_with_anomalies")
+            elif result.get("status") != "committed":
+                messages.append("commit status unavailable")
+            dates[day["date"]] = f"{day['date']}: " + "; ".join(messages)
+        annotations[release_id] = dates
+    return annotations
+
+
 def write_overview(
     project: str | Path,
     store: str | Path,
@@ -264,7 +314,7 @@ def write_overview(
         from prajnatrade.operator_html import render_overview_html
 
         html_path = Path(html)
-        write_text_atomic(html_path, render_overview_html(document))
+        write_text_atomic(html_path, render_overview_html(document, _html_shadow_annotations(histories)))
     return {
         "schema_version": 1,
         "status": "written",

@@ -507,8 +507,9 @@ def test_html_gaps_break_curve_and_omit_unrelated_decisions(approved_report) -> 
     report["discovery"]["strategy"]["source"] = "UNRELATED_STRATEGY_SOURCE_SENTINEL"
     report["approval"]["observation"]["unrelated"] = "UNRELATED_OBSERVATION_SENTINEL"
     text = render_html(report)
-    graph = text.split('aria-label="Discovery Candidate NAV">', 1)[1].split("</svg>", 1)[0]
-    assert graph.count("<polyline") == 2
+    graph = text.split('aria-label="Discovery NAV">', 1)[1].split("</svg>", 1)[0]
+    assert graph.count('data-series="Candidate"') == 2
+    assert 'data-series="Baseline"' in graph
     assert "2024-01-02" in text
     assert "after a valuation gap it is unavailable" in text
     assert "UNRELATED_DECISION_SENTINEL" not in text
