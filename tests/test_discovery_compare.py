@@ -153,21 +153,60 @@ def test_one_conflicting_baseline_does_not_hide_the_other_versions_excess(
     assert any("partner" in warning.lower() for warning in valid_entry["basis_warnings"])
 
 
-def test_equal_gap_counts_do_not_hide_different_valuation_dates() -> None:
-    invalid = discovery_subject({"experiment_id": "invalid"})
+@pytest.mark.parametrize("evidence", ["curve", "valid_dates"])
+def test_different_valuation_dates_preserve_metrics_with_sufficient_coverage(
+    evidence: str,
+) -> None:
+    subject = discovery_subject({"experiment_id": "subject"})
     valid = discovery_subject({"experiment_id": "valid"})
-    invalid["candidate"]["equity_curve"][0]["nav"] = None
-    invalid["baseline"]["equity_curve"][1]["nav"] = None
-    for run in (invalid["candidate"], invalid["baseline"]):
+    subject["candidate"]["equity_curve"][0]["nav"] = None
+    subject["baseline"]["equity_curve"][1]["nav"] = None
+    for run in (subject["candidate"], subject["baseline"]):
         run["metrics"].update(valuation_gaps=1, valued_sessions=2, max_drawdown=None)
+        if evidence == "valid_dates":
+            run["valid_valuation_dates"] = [
+                point["date"] for point in run.pop("equity_curve") if point["nav"] is not None
+            ]
 
-    comparison = compare_discovery([invalid, valid])[0]
-    entry = comparison["per_version"]["invalid"]
+    comparison = compare_discovery([subject, valid])[0]
+    entry = comparison["per_version"]["subject"]
 
-    assert comparison["reason"] == "BASELINE_MISMATCH"
+    assert comparison["comparable"] is True
+    assert entry["baseline_status"] == "verified"
+    assert entry["vs_baseline"]["total_return"] == pytest.approx(0.05)
+    assert entry["vs_baseline"]["ending_equity"] == pytest.approx(50.0)
+    assert "max_drawdown" not in entry["vs_baseline"]
+
+
+@pytest.mark.parametrize(
+    ("dimension", "warning"),
+    [
+        ("snapshot_id", "snapshot_id"),
+        ("partition_content_hash", "partition_content_hash"),
+        ("interval", "interval"),
+        ("valuation_dates", "valuation_dates"),
+    ],
+)
+def test_different_valuation_dates_do_not_hide_explicit_conflicts(
+    dimension: str, warning: str,
+) -> None:
+    subject = discovery_subject({"experiment_id": "invalid"})
+    subject["candidate"]["equity_curve"][0]["nav"] = None
+    subject["baseline"]["equity_curve"][1]["nav"] = None
+    for run in (subject["candidate"], subject["baseline"]):
+        run["metrics"].update(valuation_gaps=1, valued_sessions=2, max_drawdown=None)
+    if dimension == "interval":
+        subject["baseline"]["start_date"] = "2024-01-03"
+    elif dimension == "valuation_dates":
+        subject["baseline"]["valid_valuation_dates"] = ["2024-01-03", "2024-01-04"]
+    else:
+        subject["baseline"][dimension] = "different"
+
+    entry = assess_discovery(subject)
+
     assert entry["baseline_status"] == "conflict"
     assert entry["vs_baseline"] is None
-    assert any("valuation_dates" in warning for warning in entry["basis_warnings"])
+    assert any(warning in message for message in entry["basis_warnings"])
 
 
 @pytest.mark.parametrize("evidence", ["curve", "valid_dates"])
@@ -302,6 +341,96 @@ def test_sharpe_excess_requires_two_adjacent_valued_returns() -> None:
     assert any("sharpe" in warning for warning in entry["basis_warnings"])
 
 
+@pytest.mark.parametrize("evidence", ["curve", "valid_dates", "dates_without_calendar"])
+def test_different_sharpe_return_windows_limit_only_the_sharpe_excess(
+    evidence: str,
+) -> None:
+    subject = discovery_subject({"experiment_id": "different-windows"})
+    dates = [f"2024-01-0{day}" for day in range(2, 8)]
+    subject["interval"] = [dates[0], dates[-1]]
+    subject["calendar"] = dates
+    for run, missing in ((subject["candidate"], 3), (subject["baseline"], 1)):
+        run["start_date"], run["end_date"] = dates[0], dates[-1]
+        run["equity_curve"] = [
+            {"date": day, "nav": None if index == missing else 1000.0 + index * 10}
+            for index, day in enumerate(dates)
+        ]
+        run["metrics"].update(
+            sessions=6, valued_sessions=5, valuation_gaps=1, max_drawdown=None,
+            sharpe=1.2, turnover=0.4,
+        )
+        run["equity_curve"][-1]["nav"] = run["metrics"]["ending_equity"]
+        if evidence != "curve":
+            run["valid_valuation_dates"] = [
+                point["date"] for point in run.pop("equity_curve") if point["nav"] is not None
+            ]
+    if evidence == "dates_without_calendar":
+        subject.pop("calendar")
+    subject["baseline"]["metrics"]["turnover"] = 0.3
+
+    entry = assess_discovery(subject)
+
+    assert entry["baseline_status"] == "limited_evidence"
+    assert "sharpe coverage" in entry["unverified_dimensions"]
+    assert any("sharpe coverage" in warning for warning in entry["basis_warnings"])
+    assert entry["strict_ranking_eligible"] is False
+    assert entry["vs_baseline"]["total_return"] == pytest.approx(0.05)
+    assert entry["vs_baseline"]["ending_equity"] == pytest.approx(50.0)
+    assert entry["vs_baseline"]["turnover"] == pytest.approx(0.1)
+    assert "sharpe" not in entry["vs_baseline"]
+
+
+def test_missing_baseline_sharpe_with_different_windows_limits_strict_ranking() -> None:
+    subject = discovery_subject({"experiment_id": "missing-baseline-sharpe"})
+    subject["candidate"]["metrics"]["sharpe"] = 1.2
+    subject["baseline"]["equity_curve"][1]["nav"] = None
+    subject["baseline"]["metrics"].update(
+        valued_sessions=2, valuation_gaps=1, max_drawdown=None,
+    )
+
+    entry = assess_discovery(subject)
+
+    assert entry["baseline_status"] == "limited_evidence"
+    assert "sharpe coverage" in entry["unverified_dimensions"]
+    assert entry["strict_ranking_eligible"] is False
+    assert entry["vs_baseline"]["total_return"] == pytest.approx(0.05)
+    assert "sharpe" not in entry["vs_baseline"]
+
+
+@pytest.mark.parametrize("frozen_calendar", [True, False])
+def test_different_valuation_dates_with_same_sharpe_windows_remain_comparable(
+    frozen_calendar: bool,
+) -> None:
+    subject = discovery_subject({"experiment_id": "same-windows"})
+    dates = [f"2024-01-0{day}" for day in range(2, 10)]
+    subject["interval"] = [dates[0], dates[-1]]
+    if frozen_calendar:
+        subject["calendar"] = dates
+    else:
+        subject.pop("calendar")
+    for run, missing in (
+        (subject["candidate"], {3, 5, 6}),
+        (subject["baseline"], {3, 4, 5, 6}),
+    ):
+        run["start_date"], run["end_date"] = dates[0], dates[-1]
+        run["equity_curve"] = [
+            {"date": day, "nav": None if index in missing else 1000.0 + index * 10}
+            for index, day in enumerate(dates)
+        ]
+        run["equity_curve"][-1]["nav"] = run["metrics"]["ending_equity"]
+        run["metrics"].update(
+            sessions=8, valued_sessions=8 - len(missing), valuation_gaps=len(missing),
+            max_drawdown=None, sharpe=1.2,
+        )
+    subject["baseline"]["metrics"]["sharpe"] = 0.9
+
+    entry = assess_discovery(subject)
+
+    assert entry["baseline_status"] == ("verified" if frozen_calendar else "limited_evidence")
+    assert "sharpe coverage" not in entry["unverified_dimensions"]
+    assert entry["vs_baseline"]["sharpe"] == pytest.approx(0.3)
+
+
 def test_different_frozen_calendars_block_cross_version_deltas() -> None:
     first = discovery_subject({"experiment_id": "first"})
     second = discovery_subject({"experiment_id": "second"})
@@ -339,6 +468,24 @@ def test_frozen_calendar_rejects_contradictory_date_metadata(problem: str) -> No
     assert entry["baseline_status"] == "conflict"
     assert entry["vs_baseline"] is None
     assert any("calendar" in warning for warning in entry["basis_warnings"])
+
+
+@pytest.mark.parametrize("outside_date", ["2024-01-01", "2024-01-05"])
+def test_valuation_date_outside_frozen_interval_conflicts_without_calendar(
+    outside_date: str,
+) -> None:
+    subject = discovery_subject({"experiment_id": "invalid"})
+    subject.pop("calendar")
+    subject["candidate"].pop("equity_curve")
+    subject["candidate"]["valid_valuation_dates"] = [
+        "2024-01-02", "2024-01-04", outside_date,
+    ]
+
+    entry = assess_discovery(subject)
+
+    assert entry["baseline_status"] == "conflict"
+    assert entry["vs_baseline"] is None
+    assert any("interval" in warning for warning in entry["basis_warnings"])
 
 
 def test_known_drawdown_gap_is_a_conflict_even_when_calendar_is_missing() -> None:

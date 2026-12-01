@@ -401,9 +401,12 @@ def _per_version(
         dates is not None and not dates <= set(calendar_dates) for dates in valuation_dates
     ):
         conflicts.append("calendar")
-    # Gap counts are per holding, not per session; compare actual valued dates.
-    if all(dates is not None for dates in valuation_dates) and valuation_dates[0] != valuation_dates[1]:
-        conflicts.append("valuation_dates")
+    start, end = basis["interval"]
+    if any(
+        (_is_date(start) and day < start) or (_is_date(end) and day > end)
+        for dates in valuation_dates if dates is not None for day in dates
+    ):
+        conflicts.append("interval")
     for label, item, dates in zip(
         ("candidate", "baseline"), (run, baseline), valuation_dates, strict=True,
     ):
@@ -444,6 +447,38 @@ def _per_version(
             ) < 2
         ):
             conflicts.append("sharpe coverage")
+    # Sharpe uses adjacent returns; turnover uses traded notional and initial cash.
+    sharpe_limited = False
+    if (
+        candidate_summary is not None
+        and baseline_summary is not None
+        and any(
+            _finite_number(summary.get("sharpe"))
+            for summary in (candidate_summary, baseline_summary)
+        )
+        and all(dates is not None for dates in valuation_dates)
+    ):
+        sessions = calendar_dates
+        if sessions is None:
+            curves = [item.get("equity_curve") for item in (run, baseline)]
+            if all(isinstance(curve, list) and curve for curve in curves):
+                curve_sessions = [[point["date"] for point in curve] for curve in curves]
+                if curve_sessions[0] == curve_sessions[1]:
+                    sessions = curve_sessions[0]
+        if sessions is None:
+            sharpe_limited = valuation_dates[0] != valuation_dates[1]
+        else:
+            windows = [
+                {
+                    (left, right)
+                    for left, right in zip(sessions, sessions[1:], strict=False)
+                    if left in dates and right in dates
+                }
+                for dates in valuation_dates
+            ]
+            sharpe_limited = windows[0] != windows[1]
+        if sharpe_limited:
+            unverified.append("sharpe coverage")
     if not all(basis["interval"]) or not all(basis["baseline_interval"]):
         unverified.append("interval")
 
@@ -481,6 +516,8 @@ def _per_version(
         )
         else None
     )
+    if excess is not None and sharpe_limited:
+        excess.pop("sharpe", None)
     ranking_eligible = status == "verified" and any(
         metric in (excess or {}) for metric in _RANKING_METRICS
     )
