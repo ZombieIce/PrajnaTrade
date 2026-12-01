@@ -27,10 +27,18 @@ COLORS = ("#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6")
 
 
 def _number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
-def chart(label: str, series: list[tuple[str, list[dict]]], *, drawdown: bool = False) -> str:
+def chart(
+    label: str, series: list[tuple[str, list[dict]]], *,
+    drawdown: bool = False, wrap_legends: bool = False,
+) -> str:
     """Plot all dates on one axis, breaking each line at missing or invalid values."""
     dates = sorted({str(p["date"]) for _, points in series for p in points if p.get("date")})
     values = []
@@ -51,7 +59,11 @@ def chart(label: str, series: list[tuple[str, list[dict]]], *, drawdown: bool = 
 
     def y(v):
         return bottom - (bottom - top) * (v - low) / (high - low)
-    pieces = [f'<svg viewBox="0 0 800 260" role="img" aria-label="{html.escape(label, quote=True)}">']
+    longest_name = max((len(name) for name, _ in maps), default=0)
+    legend_columns = 1 if longest_name > 45 else 2 if longest_name > 20 else 4
+    legend_rows = max(1, (len(maps) + legend_columns - 1) // legend_columns)
+    height = 260 + (legend_rows - 1) * 20 if wrap_legends else 260
+    pieces = [f'<svg viewBox="0 0 800 {height}" role="img" aria-label="{html.escape(label, quote=True)}">']
     for index in range(5):
         value = low + (high - low) * index / 4
         ypos = y(value)
@@ -61,7 +73,11 @@ def chart(label: str, series: list[tuple[str, list[dict]]], *, drawdown: bool = 
     for index in sorted({0, (len(dates) - 1) // 2, len(dates) - 1}):
         pieces.append(f'<text x="{x(index):.1f}" y="218" text-anchor="middle">{html.escape(dates[index])}</text>')
     for idx, (name, mapped) in enumerate(maps):
-        color = "#fb7185" if drawdown and idx == 0 else COLORS[idx % len(COLORS)]
+        colors = (
+            (*COLORS, "#fb923c", "#22d3ee", "#a3e635", "#c084fc", "#f87171")
+            if wrap_legends else COLORS
+        )
+        color = "#fb7185" if drawdown and idx == 0 and not wrap_legends else colors[idx % len(colors)]
         dash = ' stroke-dasharray="6 4"' if "baseline" in name.lower() or "benchmark" in name.lower() else ""
         segment = []
         valid_points = []
@@ -82,13 +98,19 @@ def chart(label: str, series: list[tuple[str, list[dict]]], *, drawdown: bool = 
                 segment.append(f"{x(i):.1f},{y(value):.1f}")
                 valid_points.append((i, value))
         flush(segment, name, color, dash)
-        pieces.append(f'<text class="legend" x="{left + idx * 150}" y="245" '
-                      f'style="fill:{color}">{html.escape(name)}</text>')
+        legend_x = (
+            left + (idx % legend_columns) * (660 // legend_columns)
+            if wrap_legends else left + idx * 150
+        )
+        legend_y = 245 + (idx // legend_columns) * 20 if wrap_legends else 245
+        legend = f"{name} (unavailable)" if wrap_legends and not valid_points else name
+        pieces.append(f'<text class="legend" x="{legend_x}" y="{legend_y}" '
+                      f'style="fill:{color}">{html.escape(legend)}</text>')
         if valid_points:
             i, value = valid_points[-1]
             text = f"{value * 100:.2f}%" if drawdown else f"{value:,.2f}"
             pieces.append(f'<text x="{x(i) + 5:.1f}" y="{y(value):.1f}">{text}</text>')
-        else:
+        elif not wrap_legends:
             pieces.append(f'<text x="{left + idx * 150}" y="258">unavailable</text>')
     pieces.append("</svg>")
     if len(values) == 1:
@@ -96,8 +118,8 @@ def chart(label: str, series: list[tuple[str, list[dict]]], *, drawdown: bool = 
     return "".join(pieces)
 
 
-def drawdown_points(points: list[dict]) -> list[dict]:
-    peak = None
+def drawdown_points(points: list[dict], *, initial_peak: float | None = None) -> list[dict]:
+    peak = initial_peak if _number(initial_peak) and initial_peak > 0 else None
     gap = False
     rows = []
     for point in points:
@@ -114,6 +136,11 @@ def drawdown_points(points: list[dict]) -> list[dict]:
 
 def details(label: str, content: str) -> str:
     return f"<details><summary>{html.escape(label)}</summary>{content}</details>"
+
+
+def table(headers: list[str], rows: list[list]) -> str:
+    """Render a compact, escaped comparison table."""
+    return _table(headers, rows)
 
 
 def daily_details(label: str, series: list[tuple[str, list[dict]]]) -> str:
@@ -149,8 +176,10 @@ def percent(value) -> str:
 
 
 def metric_comparison(candidate: dict | None, candidate_points: list[dict],
-                      baseline: dict | None, baseline_points: list[dict]) -> str:
-    candidate, baseline = candidate or {}, baseline or {}
+                      baseline: dict | None, baseline_points: list[dict], *,
+                      allow_difference: bool = True) -> str:
+    candidate = candidate if isinstance(candidate, dict) else {}
+    baseline = baseline if isinstance(baseline, dict) else {}
     rows = []
     for key in ("total_return", "max_drawdown", "sharpe", "turnover", "fees_paid",
                 "slippage_paid", "ending_equity", "fills", "orders_filled", "orders_unfilled",
@@ -165,7 +194,8 @@ def metric_comparison(candidate: dict | None, candidate_points: list[dict],
             return f"{value:.2f}" if isinstance(value, float) else str(value)
         first, second = candidate.get(key), baseline.get(key)
         delta = (f"{(first - second) * 100:+.2f} pp"
-                 if key in ("total_return", "max_drawdown") and _number(first) and _number(second)
+                 if allow_difference and key in ("total_return", "max_drawdown")
+                 and _number(first) and _number(second)
                  else "n/a")
         rows.append([key, display(first, key), display(second, key), delta])
     first_annual, first_calmar = derived(candidate, candidate_points)

@@ -601,6 +601,79 @@ Resume on a completed or terminally failed experiment returns its existing
 receipt. A runtime fingerprint change fails execution rather than changing the
 Campaign.
 
+#### Operator pre-approval Discovery comparison (#108)
+
+Before approving a release, an operator can compare at least two distinct,
+successful experiments from the same project, including across Campaigns:
+
+```sh
+prajnatrade experiment compare --project ./strategy-A \
+  --experiment-id <base-experiment-id> --experiment-id <stress-experiment-id> \
+  --output ./discovery-comparison.json --html ./discovery-comparison.html
+```
+
+This command is not available to `prajnatrade-agent`. It reads only the project
+database, never runs a strategy, opens a protected partition or consumes a
+Validation use. The database must have the required tables and no active writer
+or non-empty WAL/rollback journal; reporting never creates or migrates tables.
+JSON and optional offline HTML destinations must be distinct, outside the
+project, and not symbolic or hard links.
+
+##### Optional Research Loop Validation comparison (#109)
+
+An operator may optionally add a read-only Research Loop Validation comparison
+by passing `--round-id <round-id> --store <trusted-store>` together; passing
+only one is rejected:
+
+```sh
+prajnatrade experiment compare --project ./strategy-A \
+  --experiment-id <base-experiment-id> --experiment-id <stress-experiment-id> \
+  --round-id <round-id> --store ./trusted \
+  --output ./validation-comparison.json --html ./validation-comparison.html
+```
+
+The report distinguishes `not_applicable`, `not_validated` and `validated`
+without ranking a winner. It shows the round's trailing interval, automatic
+and manual use counts, reuse disclosure, hard-condition measurements and
+candidate-versus-benchmark metrics. A revalidated version identifies its current
+`validation_id`, reason and evidence snapshot. Existing trusted receipts and
+their project bindings are verified; missing or changed evidence is rejected
+with `VALIDATION_EVIDENCE_ERROR`. This option does not run Validation, change
+the project or trusted store, consume quota, or export Validation daily curves.
+When Validation is included, outputs must also stay outside the trusted store.
+
+The report records the Campaign evaluation hash and project/Campaign membership
+checks independently of any project-local frozen Candidate or locked Research
+Loop submission cross-check. Those optional records bind identity and frozen
+configuration, **not the historical Discovery result contents**. The report's
+normalized request/result SHA-256 values describe what was read at report time;
+they do not prove that the database was previously unchanged.
+
+`cost_groups` keep differing frozen bases and baseline records separate.
+Each group ranks observed return, absolute maximum drawdown (smaller is better),
+Sharpe and same-cost excess return; ties and unavailable metrics are explicit.
+The HTML overlays candidates and their same-cost baseline only within each
+group, with gap-aware NAV/drawdown curves, official metrics and labelled
+derived annualized return/Calmar. It makes no candidate recommendation.
+
+`stress_comparisons` designate the componentwise lower fee/slippage group as
+base and the higher group as stress. Crossing cost changes have no automatic
+base/stress designation. A strict pair also requires identical non-cost frozen
+basis, runtime, normalized parameters and history requirements, a verified
+baseline, and the original frozen plugin ID or Python source hash and parameter
+schema where applicable. Container Python pairs require both a valid frozen
+source hash and a recorded schema object; a missing schema cannot pair even
+with another missing schema. Missing identities, limited evidence, duplicate
+matches, ties and missing metrics are disclosed; a flip is true only for a
+strict reversal between two strictly paired strategies. Cross-cost naked deltas
+remain unavailable, while each valid `vs_baseline` uses its own same-cost
+benchmark.
+
+Rendering completes before either output is written. Each file is replaced
+atomically, but the two files are not a joint transaction: if the HTML write
+fails after JSON publication, the error names the already-published JSON.
+The compact outputs omit decision records, strategy source and host paths.
+
 Success does not automatically create a Candidate. The operator must explicitly
 freeze one successful experiment with its research conclusion:
 
@@ -2540,8 +2613,15 @@ with their coverage and an explicit exclusion reason. Discovery comparisons
 pair candidates and their stored same-cost baselines. Candidate deltas are
 computed only when snapshot, partition, scoring dates, data scope, costs and
 execution rules match; mismatches name the reason and retain each candidate's
-own cost-matched baseline without deriving a cross-version delta. No strategy
-is re-run, no ledger or allowance is changed, and missing paths are not created.
+own cost-matched baseline without deriving a cross-version delta. Each
+`per_version[id].vs_baseline` is assessed independently: `baseline_status` is
+`verified`, `limited_evidence` or `conflict`. Limited evidence identifies
+`unverified_dimensions` and is ineligible for strict ranking; a conflict
+suppresses that version's excess. `basis_warnings` explain missing evidence and
+cross-version cost or partner-baseline mismatches. The legacy
+`candidate_vs_baseline` stays null whenever the pair is not comparable.
+No strategy is re-run, no ledger or allowance is changed, and missing paths are
+not created.
 The Shadow Live section overlays the common committed interval and provides
 local status and release filters; without JavaScript all details remain visible.
 Halt and anomaly hints are dated to the latest committed day, not the current
@@ -2552,6 +2632,39 @@ decision records, verbose signals and strategy source are omitted. JSON and
 HTML are individually atomically replaced, and handoff sources are logical
 names rather than local paths. The HTML contains inline SVG only, excludes
 trusted Validation daily curves and external resources.
+
+#### Shared Discovery comparison API
+
+`prajnatrade.discovery_compare.assess_discovery(subject)` assesses one
+candidate and baseline; `compare_discovery(subjects)` returns pairwise
+comparisons in input order. Subject IDs must be unique. A canonical subject is
+a dictionary with `subject_id` (or `experiment_id` / `release_id`), optional
+`subject_kind`, `scope` (or `data_kind`), `costs` (`initial_cash`,
+`transaction_cost_bps`, `slippage_bps`), `execution_rules`, and `candidate`
+and `baseline` runs. The frozen `snapshot_id`, `partition_content_hash` and
+`interval` (a two-date list or `start_date` / `end_date` object) may also be
+specified at subject level and must agree with the runs. Existing release
+reports and experiment receipts can be passed directly; experiment receipts
+need their frozen execution context supplied as `execution` or `costs` and
+`execution_rules`.
+
+For verified coverage, supply the frozen `calendar` as ordered ISO dates,
+snapshot rows with a `date` field, or an operator calendar object with
+`sessions`. Runs provide one `equity_curve` point per scoring session (`date`
+and positive `nav`, or `null` for a gap), or an explicit
+`valid_valuation_dates` list. Calendar dates outside the scoring interval are
+ignored. Run-level calendars are checked for conflicts,
+but do not replace the subject's frozen calendar for verification. Both runs
+must agree on valid valuation dates; counts of `valuation_gaps` may differ
+because gaps are per holding, not per session. Ending equity and total return
+require the ending date, maximum drawdown requires the complete valued path,
+and Sharpe requires at least two adjacent valued returns. Missing legacy
+evidence is disclosed rather than invented; explicit conflicting evidence is
+rejected. If interval, costs or execution rules are absent, individual
+recorded metrics remain visible but same-basis excess is unavailable. A caller
+making a strict ranking decision must also check `strict_ranking_eligible` and
+the particular metric's availability; cross-version ranking also requires the
+pair to be comparable.
 
 The offline large-receipt CLI benchmark, fixture definition, reproduction
 command and measured baseline are in
