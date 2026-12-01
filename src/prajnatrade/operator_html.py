@@ -4,77 +4,83 @@ import html
 import math
 
 from prajnatrade.discovery_projection import discovery_runs
-from prajnatrade.evaluation_report import _definition_list, _svg_plot, _table
-
-METRIC_KEYS = (
-    "total_return", "ending_equity", "max_drawdown", "sharpe", "fees_paid",
-    "slippage_paid", "fills", "orders_filled", "orders_unfilled", "turnover",
-    "sessions", "valued_sessions", "valuation_gaps", "signal_gaps",
+from prajnatrade.evaluation_report import _definition_list, _table
+from prajnatrade.report_html_components import (
+    STYLE,
+    chart,
+    daily_details,
+    derived,
+    details,
+    drawdown_points,
+    metric_comparison,
+    percent,
+    stats,
 )
 
 
-def _metrics(metrics: dict | None) -> str:
-    metrics = metrics or {}
-    return _table(["Official metric", "Value"], [[key, metrics.get(key)] for key in METRIC_KEYS])
-
-
 def _series(points: list[dict], label: str) -> str:
-    navs = [p.get("nav") for p in points]
-    valid = [float(v) for v in navs if isinstance(v, (int, float)) and math.isfinite(v)]
-    dates = _table(["Trading session", "Value"], [[p.get("date"), p.get("nav")] for p in points])
-    if not valid:
-        return f"<p>{html.escape(label)} unavailable: no valued sessions.</p>{dates}"
-    if len(valid) == len(points) and len(valid) >= 2:
-        return _svg_plot([(p.get("date"), p["nav"]) for p in points], "#2665a8", label) + dates
-    low, high = min(valid), max(valid)
-    segments: list[list[str]] = []
-    current: list[str] = []
-    for index, value in enumerate(navs):
-        if not isinstance(value, (int, float)) or not math.isfinite(value):
-            if current:
-                segments.append(current)
-                current = []
-            continue
-        x = 12 + 676 * index / max(1, len(navs) - 1)
-        y = 168 - 156 * (value - low) / (high - low or 1)
-        current.append(f"{x:.1f},{y:.1f}")
-    if current:
-        segments.append(current)
-    lines = "".join(
-        f'<polyline points="{" ".join(segment)}" fill="none" stroke="#2665a8" stroke-width="2.5"/>'
-        + "".join(f'<circle cx="{point.split(",")[0]}" cy="{point.split(",")[1]}" r="3" />'
-                  for point in segment)
-        for segment in segments
-    )
-    return (
-        f'<svg viewBox="0 0 700 180" role="img" aria-label="{html.escape(label)} NAV">'
-        f"{lines}</svg>{dates}"
-    )
+    series = [(label, points)]
+    return chart(label, series) + daily_details(f"{label} daily values", series)
 
 
 def _drawdown(points: list[dict], label: str) -> str:
-    peak = None
-    gap = False
-    rows = []
-    for point in points:
-        nav = point.get("nav")
-        if not isinstance(nav, (float, int)) or not math.isfinite(nav):
-            gap = True
-            value = None
-        elif gap or nav <= 0:
-            gap = True
-            value = None
-        else:
-            peak = max(peak or nav, nav)
-            value = nav / peak - 1
-        rows.append({"date": point.get("date"), "nav": value})
+    rows = drawdown_points(points)
     return (
         "<p>Drawdown is NAV / running peak - 1, starting at the first displayed session; "
         "after a valuation gap it is unavailable because the peak is unknown; "
         "non-positive NAV also makes it unavailable. "
         "This is a derived series, not an official full-period metric.</p>"
-        + _series(rows, f"{label} Drawdown")
+        + chart(f"{label} Drawdown", [(label, rows)], drawdown=True)
+        + daily_details(f"{label} daily drawdown", [(label, rows)])
     )
+
+
+def _overlay(label: str, series: list[tuple[str, list[dict]]]) -> str:
+    drawdowns = [(name, drawdown_points(points)) for name, points in series]
+    return (
+        chart(f"{label} NAV", series)
+        + chart(f"{label} Drawdown", drawdowns, drawdown=True)
+        + "<p>Drawdown is derived from the displayed running peak; after a valuation gap "
+          "it is unavailable because the peak is unknown.</p>"
+        + daily_details(f"{label} daily NAV", series)
+        + daily_details(f"{label} daily drawdown", drawdowns)
+    )
+
+
+def _summary_metrics(label: str, metrics: dict | None, points: list[dict]) -> list[tuple[str, str]]:
+    metrics = metrics or {}
+    annual, calmar = derived(metrics, points)
+    sharpe = metrics.get("sharpe")
+    return [
+        (f"{label} return", percent(metrics.get("total_return"))),
+        (f"{label} Sharpe", str(sharpe) if sharpe is not None else "n/a"),
+        (f"{label} annualized (derived)", percent(annual)),
+        (f"{label} Calmar (derived)", f"{calmar:.2f}" if calmar is not None else "n/a"),
+        (f"{label} turnover", percent(metrics.get("turnover"))),
+    ]
+
+
+def _vs_baseline_text(entry: dict, comparison: dict, version_id: str) -> str:
+    delta = entry.get("vs_baseline")
+    if delta is None:
+        delta = (comparison.get("candidate_vs_baseline") or {}).get(version_id)
+    if delta is None:
+        candidate, baseline = entry.get("candidate") or {}, entry.get("baseline") or {}
+        delta = {}
+        for key in ("total_return", "max_drawdown"):
+            first, second = candidate.get(key), baseline.get(key)
+            if (isinstance(first, (int, float)) and not isinstance(first, bool)
+                    and isinstance(second, (int, float)) and not isinstance(second, bool)
+                    and math.isfinite(first) and math.isfinite(second)):
+                delta[key] = first - second
+    if not isinstance(delta, dict):
+        return "n/a"
+    parts = []
+    for key, value in delta.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            parts.append(f"{key}: {value * 100:+.2f} pp" if key in (
+                "total_return", "max_drawdown") else f"{key}: {value:.6f}")
+    return "; ".join(parts) or "n/a"
 
 
 def _shadow_days(days: list[dict]) -> str:
@@ -85,7 +91,9 @@ def _shadow_days(days: list[dict]) -> str:
         signal = result.get("signal") or {}
         targets = signal.get("target_weights") or {}
         rows = []
-        for symbol, position in sorted(result.get("positions", {}).items()):
+        positions = result.get("positions") or {}
+        for symbol in sorted(set(positions) | set(targets)):
+            position = positions.get(symbol) or {}
             market = position.get("market_value")
             weight = market / nav if market is not None and nav else None
             carry = position.get("carry_forward") or {}
@@ -127,48 +135,64 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
     validation = report["validation"]
     approval = report["approval"]
     shadow = report["shadow"]
+    candidate_points = run.get("equity_curve", [])
+    baseline_points = baseline.get("equity_curve", [])
+    curves = (trusted_receipt or {}).get("curves") or {}
+    validation_metrics = validation.get("metrics") or {}
+    days = shadow.get("days", [])
+    anomalies = [d for d in days if d["result"].get("status") == "committed_with_anomalies"
+                 or d["result"].get("anomalies")]
     parts = [
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<title>PrajnaTrade release review</title>",
-        "<style>body{font:16px sans-serif;max-width:1100px;margin:auto;padding:1em}"
-        "table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:.3em}"
-        "svg{width:100%;height:auto}dt{font-weight:bold}dd{margin-bottom:.5em}</style>",
+        STYLE,
         "</head><body><h1>Release review</h1>",
+        ('<p class="warning">Controlled operator output: Trusted Validation curves; '
+         'protect this confidential file (mode 0600).</p>' if trusted_receipt is not None else ""),
+        stats([
+            ("Release", str(report["release"]["release_id"])),
+            ("State", str(report["release"]["state"])),
+            ("Approval", str(approval.get("decision") or "n/a")),
+            ("Enabled signal date", str(report["release"]["enabled_signal_date"])),
+            ("Validation outcome", str(validation.get("outcome") or "n/a")),
+            ("Shadow progress", f"{shadow['committed_days']} / "
+             f"{(approval.get('observation') or {}).get('observation_sessions', 'n/a')} sessions"),
+            ("Shadow anomalies", str(len(anomalies))),
+        ] + _summary_metrics("Discovery", run.get("metrics"), candidate_points)
+          + _summary_metrics("Validation", validation_metrics.get("candidate"),
+                             curves.get("candidate") or [])),
+        '<nav><a href="#discovery">Discovery</a><a href="#validation">Validation</a>'
+        '<a href="#approval">Approval</a><a href="#shadow">Shadow</a></nav>',
+        details("Audit metadata and frozen parameters",
         _definition_list([
-            ("Release", report["release"]["release_id"]),
-            ("State", report["release"]["state"]),
             ("Evidence scope", report.get("scope")),
-            ("Enabled signal date", report["release"]["enabled_signal_date"]),
+            ("Release artifact hash", report["release"].get("artifact_hash")),
             ("Discovery experiment", discovery["experiment_id"]),
             ("Hypothesis", discovery.get("hypothesis")),
             ("Strategy family", (discovery.get("strategy") or {}).get("family")),
             ("Parameters", discovery.get("parameters")),
-        ]),
-        "<h2>Discovery candidate and same-cost baseline</h2>",
+            ("Candidate snapshot", run.get("snapshot_id")),
+            ("Candidate partition content hash", run.get("partition_content_hash")),
+            ("Candidate interval", f"{run.get('start_date')} – {run.get('end_date')}"),
+            ("Baseline snapshot", baseline.get("snapshot_id")),
+            ("Baseline partition content hash", baseline.get("partition_content_hash")),
+            ("Baseline interval", f"{baseline.get('start_date')} – {baseline.get('end_date')}"),
+            ("Validation receipt hash", validation.get("receipt_hash")),
+        ])),
+        '<h2 id="discovery">Discovery candidate and same-cost baseline</h2>',
+        metric_comparison(run.get("metrics"), candidate_points,
+                          baseline.get("metrics"), baseline_points),
+        _overlay("Discovery", [("Candidate", candidate_points), ("Baseline", baseline_points)]),
     ]
-    for label, result in (("Candidate", run), ("Baseline", baseline)):
-        parts.extend([
-            f"<h3>{label}</h3>",
-            _definition_list([
-                ("Interval start", result.get("start_date")),
-                ("Interval end", result.get("end_date")),
-                ("Snapshot", result.get("snapshot_id")),
-                ("Partition content hash", result.get("partition_content_hash")),
-            ]),
-            _metrics(result.get("metrics")),
-            _series(result.get("equity_curve", []), f"Discovery {label}"),
-            _drawdown(result.get("equity_curve", []), f"Discovery {label}"),
-        ])
     parts.extend([
-        "<h2>Published Validation</h2>",
+        '<h2 id="validation">Published Validation</h2>',
         _definition_list([(label, validation.get(key)) for label, key in (
-            ("Receipt hash", "receipt_hash"), ("Outcome", "outcome"),
+            ("Outcome", "outcome"),
             ("Reason", "reason"), ("Scoring interval", "scoring"),
         )]),
-        "<h3>Official Validation metrics — candidate</h3>",
-        _metrics((validation.get("metrics") or {}).get("candidate")),
-        "<h3>Official Validation metrics — benchmark</h3>",
-        _metrics((validation.get("metrics") or {}).get("benchmark")),
+        "<h3>Official Validation metrics and derived display metrics</h3>",
+        metric_comparison(validation_metrics.get("candidate"), curves.get("candidate") or [],
+                          validation_metrics.get("benchmark"), curves.get("benchmark") or []),
         "<h3>Validation hard conditions</h3>",
         _table(["Condition", "Metric", "Operator", "Threshold", "Observed", "Status"], [
             [condition.get(key) for key in ("id", "metric", "operator", "value", "observed", "status")]
@@ -177,26 +201,24 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
     ])
     if trusted_receipt is not None:
         parts.append("<h3>Trusted Validation daily curves (controlled operator output)</h3>")
-        curves = trusted_receipt.get("curves") or {}
-        for side in ("candidate", "benchmark"):
-            points = curves.get(side) or []
-            parts.append(f"<h4>{side.title()}</h4>")
-            parts.append(_series(points, f"Validation {side}"))
-            parts.append(_drawdown(points, f"Validation {side}"))
+        parts.append(_overlay("Validation", [(side.title(), curves.get(side) or [])
+                                              for side in ("candidate", "benchmark")]))
     parts.extend([
-        "<h2>Approval and frozen observation</h2>",
+        '<h2 id="approval">Approval and frozen observation</h2>',
         _definition_list([
             ("Reviewer", approval.get("reviewer")), ("Reason", approval.get("reason")),
             ("Observation sessions", (approval.get("observation") or {}).get("observation_sessions")),
             ("Minimum opportunities", (approval.get("observation") or {}).get("minimum_opportunities")),
+        ]),
+        details("Frozen approval and execution parameters", _definition_list([
             ("Review conditions", (approval.get("observation") or {}).get("review_conditions")),
             ("Accepted risks", (approval.get("observation") or {}).get("accepted_risks")),
             ("Observation reason", (approval.get("observation") or {}).get("observation_reason")),
             ("Transaction cost bps", report["execution"].get("transaction_cost_bps")),
             ("Slippage bps", report["execution"].get("slippage_bps")),
             ("Execution rules", report["execution"].get("execution_rules")),
-        ]),
-        "<h2>Formal Shadow</h2>",
+        ])),
+        '<h2 id="shadow">Formal Shadow</h2>',
         f"<p>{shadow['committed_days']} committed days"
         + ("; zero committed days" if not shadow["committed_days"] else "") + "</p>",
         "<p>Close actual weight is market value divided by closing NAV; "
@@ -206,7 +228,10 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
                  for d in shadow.get("days", [])], "Shadow"),
         _drawdown([{"date": d["date"], "nav": d["result"].get("nav")}
                    for d in shadow.get("days", [])], "Shadow"),
-        _shadow_days(shadow.get("days", [])),
+        details("Shadow close accounts and audit hashes",
+                _shadow_days(days) + _table(["Date", "Result hash"], [
+                    [day.get("date"), day.get("result_hash")] for day in days
+                ])),
         "<h2>Independent historical preview</h2>",
         "<p>Not supplied.</p>" if report["historical_preview"] is None
         else _definition_list([
@@ -223,28 +248,63 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
 
 def render_overview_html(overview: dict) -> str:
     """Render a self-contained, read-only view of selected release reports."""
+    interval = overview["shadow_comparison"].get("common_interval") or {}
+    start, end = interval.get("start"), interval.get("end")
+    shadow_series = []
+    management_rows = []
+    for report in overview["releases"]:
+        release_info = report["release"]
+        shadow = {**report["shadow"], **report.get("overview_shadow", {})}
+        days = shadow.get("days", [])
+        latest = days[-1]["result"] if days else {}
+        nav, cash = latest.get("nav"), latest.get("cash")
+        cash_ratio = percent(cash / nav) if (isinstance(cash, (int, float))
+                                             and isinstance(nav, (int, float)) and nav) else "n/a"
+        pending = sum(item.get("status") == "pending_next_day" for item in shadow.get("orders", []))
+        pauses = report["shadow"].get("pauses") or []
+        flags = (latest.get("anomalies") or latest.get("signal_pause")
+                 or (pauses[-1] if pauses else None)
+                 or (latest.get("status") if latest.get("status") == "committed_with_anomalies" else None)
+                 or "n/a")
+        family = (report["discovery"].get("strategy") or {}).get("family")
+        management_rows.append([
+            family, release_info["release_id"], release_info.get("state"),
+            release_info.get("enabled_signal_date"), shadow.get("progress"),
+            shadow.get("committed_days", 0), nav, cash_ratio, pending, flags,
+        ])
+        points = [{"date": day["date"], "nav": day["result"].get("nav")}
+                  for day in days if start and end and start <= day["date"] <= end]
+        shadow_series.append((release_info["release_id"], points))
     parts = [
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
         "<title>PrajnaTrade multi-release overview</title>",
-        "<style>body{font:16px sans-serif;max-width:1200px;margin:auto;padding:1em}"
-        "table{border-collapse:collapse;width:100%}td,th{border:1px solid #bbb;padding:.3em}"
-        "svg{width:100%;height:auto}section{border-top:1px solid #888;padding-top:1em}"
-        "dt{font-weight:bold}dd{margin-bottom:.5em}</style>",
+        STYLE,
         "</head><body><h1>Read-only multi-release overview</h1>",
         "<p>All evidence is read from the selected committed records. No strategy "
         "is run and no missing session is interpolated.</p>",
-        "<h2>Selected release status</h2>",
+        '<nav><a href="#shadow-live">Shadow Live</a><a href="#discovery-comparisons">'
+        "Discovery comparisons</a></nav>",
+        '<h2 id="shadow-live">Shadow Live multi-strategy management</h2>',
+        '<p>Common committed interval; missing valuations are never interpolated.</p>',
+        _overlay("Common Shadow", shadow_series),
+        "<h3>Managed strategies</h3>",
         _table(
-            ["Release", "State", "Enabled signal date", "Committed days", "Last committed"],
-            [[
-                report["release"]["release_id"],
-                report["release"]["state"],
-                report["release"]["enabled_signal_date"],
-                report["shadow"].get("committed_days", 0),
-                report["shadow"].get("last_committed_date"),
-            ] for report in overview["releases"]],
-        ),
+            ["Strategy", "Release", "State", "Enabled signal date", "Observation progress", "Committed days",
+             "Latest NAV", "Cash ratio", "Pending orders", "Halt / anomalies"],
+            management_rows,
+        ).replace("<table>", '<table id="management">', 1),
+        '<label>Filter status <select id="state-filter"><option value="">All</option>',
     ]
+    for state in sorted({str(r["release"].get("state") or "") for r in overview["releases"]}):
+        parts.append(f'<option value="{html.escape(state, quote=True)}">{html.escape(state)}</option>')
+    parts.append('</select></label> <label>Select strategy <select id="release-filter">'
+                 '<option value="">All</option>')
+    for report in overview["releases"]:
+        release_id = report["release"]["release_id"]
+        parts.append(f'<option value="{html.escape(release_id, quote=True)}">'
+                     f'{html.escape(release_id)}</option>')
+    parts.append('</select></label><noscript>Filters require JavaScript; all strategy details '
+                 'remain visible.</noscript>')
     for report in overview["releases"]:
         release_info = report["release"]
         approval = report["approval"]
@@ -254,16 +314,22 @@ def render_overview_html(overview: dict) -> str:
             if item.get("status") == "pending_next_day"
         ]
         parts.extend([
-            "<section><h2>Release " + html.escape(release_info["release_id"]) + "</h2>",
+            '<section class="release-detail" data-release="'
+            + html.escape(release_info["release_id"], quote=True)
+            + '" data-state="' + html.escape(str(release_info.get("state") or ""), quote=True)
+            + '"><h2>Release ' + html.escape(release_info["release_id"]) + "</h2>",
             _definition_list([
                 ("Current state", release_info.get("state")),
                 ("Enabled signal date", release_info.get("enabled_signal_date")),
                 ("Approved by", approval.get("reviewer")),
                 ("Approval reason", approval.get("reason")),
-                ("Frozen review conditions", (approval.get("observation") or {}).get("review_conditions")),
                 ("Committed days", shadow.get("committed_days", 0)),
                 ("Pending next-session orders", len(pending)),
             ]),
+            details("Frozen review conditions", _definition_list([
+                ("Frozen review conditions", (approval.get("observation") or {}).get("review_conditions")),
+                ("Release artifact hash", release_info.get("artifact_hash")),
+            ])),
             "<h3>Lifecycle events</h3>",
             _table(["Action", "Effective signal date", "Reason"], [
                 [event.get("action"), event.get("effective_signal_date"), event.get("reason")]
@@ -273,6 +339,15 @@ def render_overview_html(overview: dict) -> str:
         ])
         discovery_info = report["discovery"]
         discovery, baseline = discovery_runs(discovery_info)
+        discovery, baseline = discovery or {}, baseline or {}
+        parts.extend([
+            metric_comparison(discovery.get("metrics"), discovery.get("equity_curve", []),
+                              baseline.get("metrics"), baseline.get("equity_curve", [])),
+            _overlay("Discovery " + release_info["release_id"], [
+                ("Candidate", discovery.get("equity_curve", [])),
+                ("Baseline", baseline.get("equity_curve", [])),
+            ]),
+        ])
         for label, run in (
             ("Candidate", discovery),
             ("Baseline", baseline),
@@ -280,15 +355,14 @@ def render_overview_html(overview: dict) -> str:
             run = run or {}
             parts.extend([
                 "<h4>" + html.escape(label) + "</h4>",
-                _definition_list([
+                details(f"{label} audit metadata", _definition_list([
                     ("Interval", f"{run.get('start_date')} – {run.get('end_date')}"),
                     ("Snapshot", run.get("snapshot_id", discovery.get("snapshot_id"))),
                     ("Initial cash", report["execution"].get("initial_cash")),
                     ("Transaction cost bps", report["execution"].get("transaction_cost_bps")),
                     ("Slippage bps", report["execution"].get("slippage_bps")),
                     ("Official metrics", run.get("metrics")),
-                ]),
-                _series(run.get("equity_curve", []), f"{label} Discovery NAV"),
+                ])),
             ])
         shadow_rows = []
         for day in shadow.get("days", []):
@@ -296,7 +370,8 @@ def render_overview_html(overview: dict) -> str:
             nav = result.get("nav")
             targets = ((result.get("signal") or {}).get("target_weights") or {})
             positions = result.get("positions") or {}
-            for symbol, position in sorted(positions.items()):
+            for symbol in sorted(set(positions) | set(targets)):
+                position = positions.get(symbol) or {}
                 market_value = position.get("market_value")
                 actual_weight = (
                     market_value / nav
@@ -314,7 +389,7 @@ def render_overview_html(overview: dict) -> str:
                     position.get("valuation_price"), position.get("valuation_basis"),
                     carry.get("source_close_date"), market_value, actual_weight, targets.get(symbol),
                 ])
-            if not positions:
+            if not positions and not targets:
                 shadow_rows.append([
                     day["date"], (result.get("signal") or {}).get("execution_date"),
                     result.get("cash"), result.get("market_value"),
@@ -345,7 +420,7 @@ def render_overview_html(overview: dict) -> str:
             "</section>",
         ])
     parts.extend([
-        "<h2>Discovery comparisons</h2>",
+        '<h2 id="discovery-comparisons">Discovery comparisons</h2>',
         _table(["Versions", "Comparable", "Reason", "Cost bases", "Candidate delta", "Baseline delta"], [[
             ", ".join(item["versions"]),
             item["comparable"],
@@ -358,13 +433,13 @@ def render_overview_html(overview: dict) -> str:
         _table(["Release", "Candidate metrics", "Same-cost baseline metrics", "Candidate minus baseline"], [
             [
                 version_id,
-                comparison["per_version"][version_id]["candidate"],
-                comparison["per_version"][version_id]["baseline"],
-                comparison["candidate_vs_baseline"][version_id],
+                entry.get("candidate"),
+                entry.get("baseline"),
+                _vs_baseline_text(entry, comparison, version_id),
             ]
             for comparison in overview["discovery_comparisons"]
-            if comparison["comparable"]
             for version_id in comparison["versions"]
+            if (entry := comparison.get("per_version", {}).get(version_id)) is not None
         ]),
         "<h2>Common committed Shadow comparison</h2>",
         _definition_list([
@@ -383,6 +458,13 @@ def render_overview_html(overview: dict) -> str:
         )]),
         "<p>Discovery and Shadow charts are inline SVG. No external resources or "
         "trusted Validation daily curves are included.</p>",
-        "</body></html>\n",
+        "<script>"
+        "const s=document.getElementById('state-filter'),r=document.getElementById('release-filter');"
+        "function filter(){const rows=document.querySelectorAll('#management tbody tr');"
+        "document.querySelectorAll('.release-detail').forEach((e,i)=>{"
+        "e.hidden=!!((s.value&&e.dataset.state!==s.value)||(r.value&&e.dataset.release!==r.value));"
+        "if(rows[i])rows[i].hidden=e.hidden;});}"
+        "s.addEventListener('change',filter);r.addEventListener('change',filter);"
+        "</script></body></html>\n",
     ])
     return "".join(parts)
