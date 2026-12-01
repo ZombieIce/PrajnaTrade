@@ -90,6 +90,21 @@ legacy evidence disclosures, baseline identity conflicts, frozen calendars
 and metric-specific valuation coverage. `tests/test_overview_report.py` checks
 the release-overview integration and suppresses conflicting excess in HTML.
 
+`tests/test_preapproval_compare_cli.py` drives the operator-only pre-approval
+comparison on synthetic Campaigns and recorded experiments. It checks strict
+plugin/Python identity and runtime pairing, frozen basis and baseline conflicts,
+absolute-drawdown rankings, reversals, ties, missing metrics and duplicate
+matches; agent access, active SQLite logs, missing tables, output aliases and
+partial atomic publication; frozen Candidate/Research Loop cross-checks and
+path/source redaction; and offline cost-isolated, gap-aware HTML. Its large
+receipt case measures the complete real CLI process peak RSS and JSON/HTML byte
+counts for two versus four large decision-record inputs, asserts bounded memory,
+and hashes `project.sqlite` before and after. Run it alone with:
+
+```bash
+scripts/test.sh tests/test_preapproval_compare_cli.py -q -s
+```
+
 `tests/test_large_overview_measurement.py` builds offline large synthetic
 Discovery receipts and runs the real overview CLI for 1, 5 and 10 releases.
 It checks repeatability, input immutability, the JSON size bound and process
