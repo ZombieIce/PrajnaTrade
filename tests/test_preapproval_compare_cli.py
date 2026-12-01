@@ -1528,6 +1528,82 @@ def test_container_python_pairing_binds_source_and_parameter_schema(
     assert source not in output.read_text()
 
 
+@pytest.mark.parametrize("missing_identity", ["schema", "null_schema", "nonobject_schema", "source_hash"])
+def test_container_python_without_frozen_identity_cannot_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_identity: str,
+) -> None:
+    from prajnatrade import experiment
+
+    project = tmp_path / "project"
+    snapshot, store = tmp_path / "snapshot.json", tmp_path / "snapshot-store"
+    snapshot_file(snapshot)
+    ok(cli("project", "init", "--project", str(project)))
+    sealed = ok(cli("snapshot", "seal", "--input", str(snapshot), "--store", str(store)))
+    executor = FakeExecutor()
+    monkeypatch.setattr(experiment, "executor_from_config", lambda config: executor)
+    ids = []
+    for label, fee, slippage in (("base", 5, 0), ("stress", 20, 10)):
+        campaign = experiment.campaign_create(
+            project, store, sealed["snapshot_id"], 1, 30, 100_000, fee, slippage,
+            strategy_executor="container", strategy_image="fake/issue27:test", executor=executor,
+        )
+        strategy = {"family": "python", "source": "def strategy(history, state):\n    return {}\n"}
+        if missing_identity == "source_hash":
+            strategy["parameter_schema"] = {
+                "parameters": {}, "constraints": [], "no_tunable_parameters": True,
+            }
+        request = write_json(tmp_path / f"{label}.json", {
+            "schema_version": 1, "campaign_id": campaign["campaign_id"], "submission_id": label,
+            "hypothesis": "Synthetic container strategy.",
+            "strategy": strategy,
+            "parameters": {},
+        })
+        receipt = ok(cli("experiment", "submit", "--project", str(project), "--input", str(request)))
+        assert receipt["status"] == "succeeded"
+        ids.append(receipt["experiment_id"])
+
+    if missing_identity != "schema":
+        database = project / ".prajnatrade" / "project.sqlite"
+        with sqlite3.connect(database) as db:
+            for experiment_id in ids:
+                row = db.execute(
+                    "SELECT request_json, result_json FROM experiments WHERE experiment_id = ?",
+                    (experiment_id,),
+                ).fetchone()
+                request, result = map(json.loads, row)
+                if missing_identity == "source_hash":
+                    del request["strategy"]["source_sha256"]
+                else:
+                    schema = None if missing_identity == "null_schema" else []
+                    request["strategy"]["parameter_schema"] = schema
+                    identity = {
+                        "family": "python", "parameters": request["parameters"],
+                        "source_sha256": request["strategy"]["source_sha256"],
+                        "parameter_schema": schema,
+                    }
+                    fingerprint = hashlib.sha256(json.dumps(
+                        {"strategy": identity, "runtime": result["fingerprints"]["runtime_dependencies"]},
+                        sort_keys=True, separators=(",", ":"), allow_nan=False,
+                    ).encode()).hexdigest()
+                    result["fingerprints"]["strategy_and_parameters"] = fingerprint
+                    result["quarterly_summary"]["identity"]["fingerprints"]["strategy_and_parameters"] = fingerprint
+                db.execute(
+                    "UPDATE experiments SET request_json = ?, result_json = ? WHERE experiment_id = ?",
+                    (json.dumps(request), json.dumps(result), experiment_id),
+                )
+
+    executor.failure = AssertionError("reporting must not run a strategy")
+    output = tmp_path / "missing-schema.json"
+    ok(cli(*compare_args(project, ids, output)))
+    report = json.loads(output.read_text())
+    comparison = report["stress_comparisons"][0]
+    assert comparison["strict_pairs"] == []
+    assert comparison["pairing_issues"] == [
+        {"experiment_id": experiment_id, "reason": "MISSING_FROZEN_PYTHON_IDENTITY"}
+        for experiment_id in sorted(ids)
+    ]
+
+
 def test_embedded_baseline_must_not_conflict_with_frozen_campaign_baseline(
     cost_scenario: tuple[Path, dict[str, dict[str, str]]], tmp_path: Path,
 ) -> None:

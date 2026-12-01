@@ -202,6 +202,8 @@ def _strategy_identity(
             reason = reason or "MISSING_FROZEN_PYTHON_IDENTITY"
         elif isinstance(source, str) and hashlib.sha256(source.encode()).hexdigest() != source_hash:
             reason = reason or "FROZEN_PYTHON_IDENTITY_CONFLICT"
+        if not isinstance(strategy.get("parameter_schema"), dict):
+            reason = reason or "MISSING_FROZEN_PYTHON_IDENTITY"
         identity["source_sha256"] = source_hash
         identity["parameter_schema"] = strategy.get("parameter_schema")
         identity["parameter_schema_present"] = "parameter_schema" in strategy

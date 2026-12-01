@@ -661,7 +661,9 @@ base and the higher group as stress. Crossing cost changes have no automatic
 base/stress designation. A strict pair also requires identical non-cost frozen
 basis, runtime, normalized parameters and history requirements, a verified
 baseline, and the original frozen plugin ID or Python source hash and parameter
-schema where applicable. Missing identities, limited evidence, duplicate
+schema where applicable. Container Python pairs require both a valid frozen
+source hash and a recorded schema object; a missing schema cannot pair even
+with another missing schema. Missing identities, limited evidence, duplicate
 matches, ties and missing metrics are disclosed; a flip is true only for a
 strict reversal between two strictly paired strategies. Cross-cost naked deltas
 remain unavailable, while each valid `vs_baseline` uses its own same-cost
