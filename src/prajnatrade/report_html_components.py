@@ -177,7 +177,7 @@ def percent(value) -> str:
 
 def metric_comparison(candidate: dict | None, candidate_points: list[dict],
                       baseline: dict | None, baseline_points: list[dict], *,
-                      allow_difference: bool = True) -> str:
+                      allow_difference: bool = True, preserve_sharpe_precision: bool = False) -> str:
     candidate = candidate if isinstance(candidate, dict) else {}
     baseline = baseline if isinstance(baseline, dict) else {}
     rows = []
@@ -191,6 +191,8 @@ def metric_comparison(candidate: dict | None, candidate_points: list[dict],
                 return percent(value)
             if key in ("fees_paid", "slippage_paid", "ending_equity"):
                 return f"¥{value:,.2f}"
+            if key == "sharpe" and preserve_sharpe_precision:
+                return str(value)
             return f"{value:.2f}" if isinstance(value, float) else str(value)
         first, second = candidate.get(key), baseline.get(key)
         delta = (f"{(first - second) * 100:+.2f} pp"

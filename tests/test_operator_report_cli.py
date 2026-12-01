@@ -959,6 +959,35 @@ def test_offline_html_reconciles_formal_days_and_next_session_weights(
     assert before == {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
 
 
+def test_html_keeps_dated_corporate_action_anomaly_without_raw_id(approved_report, tmp_path: Path) -> None:
+    scenario, args, output, _ = approved_report
+    ledger = Path(args[args.index("--ledger") + 1])
+    release_id = args[args.index("--release-id") + 1]
+    artifact = json.loads((scenario["store"] / "releases" / release_id / "artifact.json").read_text())
+    enabled = date.fromisoformat(artifact["tracking"]["enabled_signal_date"])
+    sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
+    symbol = sorted(ETF_SYMBOLS)[-1]
+    action_id = "/operator/private/actions/reference.json"
+    feed = write_json(tmp_path / "feed.json", shadow_feed(sessions, actions=[{
+        "type": "cash_dividend", "symbol": symbol, "date": sessions[31], "action_id": action_id,
+    }]))
+    for session in sessions[30:32]:
+        ok(shadow_update(ledger, scenario["store"], feed, session, at_close=True))
+
+    html = tmp_path / "report.html"
+    ok(cli(*args, "--html", str(html)))
+    text = html.read_text()
+    day = json.loads(output.read_text())["shadow"]["days"][-1]
+    assert day["date"] == sessions[31]
+    assert {
+        "action_id": action_id, "code": "corporate_action_terms_unavailable",
+        "held": False, "symbol": symbol,
+    } in day["result"]["anomalies"]
+    historical_day = text.split(f"<h3>Close {sessions[31]}</h3>", 1)[1].split("<h3>", 1)[0]
+    assert f"<td>corporate_action_terms_unavailable</td><td>{symbol}</td>" in historical_day
+    assert action_id not in text
+
+
 @pytest.mark.parametrize("forged_close", [20.0, None])
 def test_forged_position_valuation_is_rejected(approved_report, tmp_path: Path, forged_close) -> None:
     _, args, output, _ = approved_report

@@ -79,6 +79,21 @@ def test_release_report_shows_summary_and_collapses_precision_and_audit() -> Non
     assert "https://" not in rendered and "http://" not in rendered
 
 
+def test_release_discloses_recorded_discovery_and_validation_sharpe() -> None:
+    report = synthetic_report("release-a")
+    discovery = report["discovery"]["discovery"]
+    discovery["metrics"] = {**discovery["metrics"], "sharpe": 1.234567891}
+    report["validation"]["metrics"] = {"candidate": {"sharpe": -0.987654321}}
+
+    rendered = render_html(report)
+    discovery_section = rendered.split("<summary>Discovery candidate and same-cost baseline</summary>", 1)[1]
+    discovery_metrics = discovery_section.split("</table>", 1)[0]
+    validation_section = rendered.split("<summary>Published Validation</summary>", 1)[1]
+    validation_metrics = validation_section.split("</table>", 1)[0]
+    assert "<td>sharpe</td><td>1.234567891</td>" in discovery_metrics
+    assert "<td>sharpe</td><td>-0.987654321</td>" in validation_metrics
+
+
 def test_release_summary_does_not_substitute_previous_valuation_for_missing_close() -> None:
     report = synthetic_report("release-a")
     report["shadow"] = {
