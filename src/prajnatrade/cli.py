@@ -60,6 +60,14 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         lookup.add_argument("--project", required=True, type=Path)
         lookup.add_argument("--campaign-id", required=True)
         lookup.add_argument("--submission-id", required=True)
+    if not agent_only:
+        compare = experiment_commands.add_parser(
+            "compare", help="compare recorded Discovery experiments before approval"
+        )
+        compare.add_argument("--project", required=True, type=Path)
+        compare.add_argument("--experiment-id", action="append", default=[])
+        compare.add_argument("--output", required=True, type=Path)
+        compare.add_argument("--html", type=Path)
 
     evaluation = commands.add_parser(
         "evaluation",
@@ -817,6 +825,40 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
     if args.command == "acceptance":
         return _acceptance_command(args)
     if args.command == "experiment":
+        if args.experiment_command == "compare":
+            if (
+                len(args.experiment_id) < 2
+                or any(not item.strip() for item in args.experiment_id)
+                or len(set(args.experiment_id)) != len(args.experiment_id)
+            ):
+                print(json.dumps({
+                    "schema_version": 1,
+                    "status": "rejected",
+                    "error": {
+                        "code": "INVALID_EXPERIMENT_SELECTION",
+                        "phase": "admission",
+                        "next_action": "correct",
+                        "message": "Select at least two distinct experiment IDs.",
+                    },
+                }, sort_keys=True))
+                return 2
+            from prajnatrade.preapproval_compare import write_preapproval_comparison
+
+            try:
+                result = write_preapproval_comparison(
+                    args.project, args.experiment_id, args.output, html=args.html,
+                )
+            except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as error:
+                result = {
+                    "schema_version": 1,
+                    "status": "rejected",
+                    "error": {
+                        "code": "COMPARISON_ERROR", "phase": "comparison",
+                        "next_action": "inspect", "message": str(error),
+                    },
+                }
+            print(json.dumps(result, sort_keys=True, allow_nan=False))
+            return 2 if result["status"] == "rejected" else 0
         from prajnatrade.experiment import (
             ProtocolError,
             error_context,

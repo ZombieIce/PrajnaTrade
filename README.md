@@ -601,6 +601,54 @@ Resume on a completed or terminally failed experiment returns its existing
 receipt. A runtime fingerprint change fails execution rather than changing the
 Campaign.
 
+#### Operator pre-approval Discovery comparison (#108)
+
+Before approving a release, an operator can compare at least two distinct,
+successful experiments from the same project, including across Campaigns:
+
+```sh
+prajnatrade experiment compare --project ./strategy-A \
+  --experiment-id <base-experiment-id> --experiment-id <stress-experiment-id> \
+  --output ./discovery-comparison.json --html ./discovery-comparison.html
+```
+
+This command is not available to `prajnatrade-agent`. It reads only the project
+database, never runs a strategy, opens a protected partition or consumes a
+Validation use. The database must have the required tables and no active writer
+or non-empty WAL/rollback journal; reporting never creates or migrates tables.
+JSON and optional offline HTML destinations must be distinct, outside the
+project, and not symbolic or hard links.
+
+The report records the Campaign evaluation hash and project/Campaign membership
+checks independently of any project-local frozen Candidate or locked Research
+Loop submission cross-check. Those optional records bind identity and frozen
+configuration, **not the historical Discovery result contents**. The report's
+normalized request/result SHA-256 values describe what was read at report time;
+they do not prove that the database was previously unchanged.
+
+`cost_groups` keep differing frozen bases and baseline records separate.
+Each group ranks observed return, absolute maximum drawdown (smaller is better),
+Sharpe and same-cost excess return; ties and unavailable metrics are explicit.
+The HTML overlays candidates and their same-cost baseline only within each
+group, with gap-aware NAV/drawdown curves, official metrics and labelled
+derived annualized return/Calmar. It makes no candidate recommendation.
+
+`stress_comparisons` designate the componentwise lower fee/slippage group as
+base and the higher group as stress. Crossing cost changes have no automatic
+base/stress designation. A strict pair also requires identical non-cost frozen
+basis, runtime, normalized parameters and history requirements, a verified
+baseline, and the original frozen plugin ID or Python source hash and parameter
+schema where applicable. Missing identities, limited evidence, duplicate
+matches, ties and missing metrics are disclosed; a flip is true only for a
+strict reversal between two strictly paired strategies. Cross-cost naked deltas
+remain unavailable, while each valid `vs_baseline` uses its own same-cost
+benchmark.
+
+Rendering completes before either output is written. Each file is replaced
+atomically, but the two files are not a joint transaction: if the HTML write
+fails after JSON publication, the error names the already-published JSON.
+The compact outputs omit decision records, strategy source and host paths.
+
 Success does not automatically create a Candidate. The operator must explicitly
 freeze one successful experiment with its research conclusion:
 
