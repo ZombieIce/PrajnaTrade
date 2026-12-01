@@ -13,11 +13,11 @@ Both screenshots use the same approved simulated-tracking release and Shadow Liv
 
 **Before · `771dd97`**
 
-![Baseline first viewport with research summaries and Discovery metrics](issue-112/before.png)
+![Synthetic baseline first viewport with research summaries and Discovery metrics](issue-112/synthetic-before.png)
 
 **After · Issue #112**
 
-![Updated first viewport with the latest Shadow Live close and items needing attention](issue-112/after.png)
+![Synthetic updated first viewport with the latest Shadow Live close and items needing attention](issue-112/synthetic-after.png)
 
 ## Reproduce
 
@@ -35,11 +35,11 @@ render_report() {
     --ledger "$fixture/ledger" --release-id "$(cat "$fixture/release-id")" \
     --output "$work/$2.json" --html "$work/$2.html"
 }
-render_report "$work/src" before
-render_report src after
-cmp "$work/before.json" "$work/after.json"
+render_report "$work/src" synthetic-before
+render_report src synthetic-after
+cmp "$work/synthetic-before.json" "$work/synthetic-after.json"
 
-for revision in before after; do
+for revision in synthetic-before synthetic-after; do
   "$CHROME" --headless --no-first-run --disable-background-networking \
     --force-device-scale-factor=1 --window-size=1280,800 \
     --user-data-dir="$work/chrome-$revision" \

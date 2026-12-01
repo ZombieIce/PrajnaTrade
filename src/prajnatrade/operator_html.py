@@ -127,7 +127,7 @@ def _shadow_issues(result: dict) -> list[list]:
     rows = [
         [
             anomaly.get("code") or "recorded_anomaly", anomaly.get("symbol"),
-            anomaly.get("reason"), anomaly.get("action_id"),
+            anomaly.get("reason"), None,
         ]
         for anomaly in result.get("anomalies") or []
     ]
@@ -180,7 +180,7 @@ def _shadow_days(days: list[dict]) -> str:
         if issues or result.get("status") == "committed_with_anomalies":
             parts.extend([
                 "<h4>Recorded anomalies</h4>",
-                _table(["Code or order status", "Symbol", "Reason", "Action or order"], issues)
+                _table(["Code or order status", "Symbol", "Reason", "Order ID"], issues)
                 if issues else "<p>Anomaly details unavailable.</p>",
             ])
     return "".join(parts)
@@ -300,7 +300,8 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
         )]),
         "<h3>Official Validation metrics and derived display metrics</h3>",
         metric_comparison(validation_metrics.get("candidate"), curves.get("candidate") or [],
-                          validation_metrics.get("benchmark"), curves.get("benchmark") or []),
+                          validation_metrics.get("benchmark"), curves.get("benchmark") or [],
+                          preserve_sharpe_precision=True),
         "<h3>Validation hard conditions</h3>",
         _table(["Condition", "Metric", "Operator", "Threshold", "Observed", "Status"], [
             [condition.get(key) for key in ("id", "metric", "operator", "value", "observed", "status")]
@@ -386,7 +387,8 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
         ),
         _release_details(
             "Discovery candidate and same-cost baseline",
-            metric_comparison(run.get("metrics"), candidate_points, baseline.get("metrics"), baseline_points)
+            metric_comparison(run.get("metrics"), candidate_points, baseline.get("metrics"), baseline_points,
+                              preserve_sharpe_precision=True)
             + _overlay("Discovery", [("Candidate", candidate_points), ("Baseline", baseline_points)]),
         ),
         _release_details("Published Validation", "".join(validation_content)),
