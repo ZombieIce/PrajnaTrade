@@ -68,6 +68,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         compare.add_argument("--experiment-id", action="append", default=[])
         compare.add_argument("--output", required=True, type=Path)
         compare.add_argument("--html", type=Path)
+        compare.add_argument("--round-id")
+        compare.add_argument("--store", type=Path)
 
     evaluation = commands.add_parser(
         "evaluation",
@@ -826,6 +828,19 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
         return _acceptance_command(args)
     if args.command == "experiment":
         if args.experiment_command == "compare":
+            if (args.round_id is None) != (args.store is None):
+                result = {
+                    "schema_version": 1,
+                    "status": "rejected",
+                    "error": {
+                        "code": "INVALID_VALIDATION_COMPARISON_OPTIONS",
+                        "phase": "admission",
+                        "next_action": "correct",
+                        "message": "Pass --round-id and --store together to include Validation evidence.",
+                    },
+                }
+                print(json.dumps(result, sort_keys=True))
+                return 2
             if (
                 len(args.experiment_id) < 2
                 or any(not item.strip() for item in args.experiment_id)
@@ -842,12 +857,32 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                     },
                 }, sort_keys=True))
                 return 2
-            from prajnatrade.preapproval_compare import write_preapproval_comparison
+            from prajnatrade.preapproval_compare import (
+                ValidationEvidenceError,
+                write_preapproval_comparison,
+            )
 
             try:
                 result = write_preapproval_comparison(
-                    args.project, args.experiment_id, args.output, html=args.html,
+                    args.project,
+                    args.experiment_id,
+                    args.output,
+                    html=args.html,
+                    round_id=args.round_id,
+                    store=args.store,
                 )
+            except ValidationEvidenceError as error:
+                result = {
+                    "schema_version": 1,
+                    "status": "rejected",
+                    "error": {
+                        "code": "VALIDATION_EVIDENCE_ERROR",
+                        "kind": "evidence_error",
+                        "phase": "validation_evidence",
+                        "next_action": "inspect",
+                        "message": str(error),
+                    },
+                }
             except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError) as error:
                 result = {
                     "schema_version": 1,

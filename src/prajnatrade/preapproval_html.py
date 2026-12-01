@@ -134,6 +134,170 @@ def _group_panel(group: dict, by_id: dict[str, dict]) -> str:
     ])
 
 
+def _validation_value(value: object) -> str:
+    if not _number(value):
+        return "n/a"
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:.2f}"
+
+
+def _validation_percent_pair(metrics: dict, field: str) -> str:
+    candidate = metrics.get("candidate") or {}
+    benchmark = metrics.get("benchmark") or {}
+    return f"{percent(candidate.get(field))} / {percent(benchmark.get(field))}"
+
+
+def _validation_decimal_pair(metrics: dict, field: str) -> str:
+    candidate = metrics.get("candidate") or {}
+    benchmark = metrics.get("benchmark") or {}
+    return f"{_validation_value(candidate.get(field))} / {_validation_value(benchmark.get(field))}"
+
+
+def _validation_panel(comparison: dict) -> str:
+    round_info = comparison["round"]
+    usage = round_info["usage"]
+    reuse = round_info["reuse_disclosure"]
+    interval = round_info.get("validation_interval")
+    interval_text = (
+        f"{interval.get('start') or 'n/a'}–{interval.get('end') or 'n/a'}"
+        if isinstance(interval, dict)
+        else "n/a"
+    )
+    round_row = [
+        [
+            round_info["round_id"],
+            round_info["campaign_id"],
+            interval_text,
+            (
+                f"automatic {usage['automatic_used']} / manual {usage['manual_used']} / "
+                f"total {usage['total_used']} (limit {usage['auto_limit'] if usage['auto_limit'] is not None else 'n/a'})"
+            ),
+            reuse["previous_round_count"],
+            reuse["feedback_reference_count"],
+        ]
+    ]
+    rows = []
+    for item in comparison["experiments"]:
+        metrics = item.get("metrics") or {}
+        derived_values = item.get("derived_reference") or {}
+        annualized = derived_values.get("annualized_return") or {}
+        calmar = derived_values.get("calmar_ratio") or {}
+        candidate = metrics.get("candidate") or {}
+        benchmark = metrics.get("benchmark") or {}
+        excess = metrics.get("excess_total_return_pp")
+        excess_text = f"{excess:+.2f} pp" if _number(excess) else "n/a"
+        fill_summary = (
+            "candidate "
+            f"{_validation_value(candidate.get('fills'))} / "
+            f"{_validation_value(candidate.get('orders_partially_filled'))} / "
+            f"{_validation_value(candidate.get('shortfall_lots'))}; benchmark "
+            f"{_validation_value(benchmark.get('fills'))} / "
+            f"{_validation_value(benchmark.get('orders_partially_filled'))} / "
+            f"{_validation_value(benchmark.get('shortfall_lots'))}"
+        )
+        gap_summary = (
+            f"{_validation_value(candidate.get('signal_gaps'))} / "
+            f"{_validation_value(candidate.get('valuation_gaps'))}; "
+            f"{_validation_value(benchmark.get('signal_gaps'))} / "
+            f"{_validation_value(benchmark.get('valuation_gaps'))}"
+        )
+        conditions = (
+            "; ".join(
+                (
+                    f"{condition.get('id')}: {condition.get('metric')} "
+                    f"{condition.get('operator')} {condition.get('threshold')} / "
+                    f"{condition.get('measured')} / {condition.get('result')}"
+                )
+                for condition in item.get("hard_conditions", [])
+            )
+            or "n/a"
+        )
+        revalidation = item.get("revalidation") or {}
+        source = revalidation.get("evidence_source") or {}
+        source_text = (
+            f"{revalidation.get('status', 'n/a')}; "
+            f"validation {revalidation.get('current_validation_id') or 'n/a'}; "
+            f"revalidation {revalidation.get('revalidation_id') or 'n/a'}; "
+            f"reason {revalidation.get('reason') or 'n/a'}; "
+            f"snapshot {source.get('snapshot_id') or 'n/a'}"
+        )
+        state_detail = item.get("outcome") if item["status"] == "validated" else item.get("phase")
+        rows.append(
+            [
+                item["experiment_id"],
+                f"{item['status']} / {state_detail or 'n/a'}",
+                item.get("validation_id") or "n/a",
+                _validation_percent_pair(metrics, "total_return"),
+                excess_text,
+                _validation_percent_pair(metrics, "max_drawdown"),
+                _validation_decimal_pair(metrics, "sharpe"),
+                _validation_percent_pair(metrics, "turnover"),
+                _validation_decimal_pair(metrics, "fees_paid"),
+                fill_summary,
+                gap_summary,
+                (
+                    f"{percent(annualized.get('candidate'))} / "
+                    f"{percent(annualized.get('benchmark'))}"
+                ),
+                (
+                    f"{_validation_value(calmar.get('candidate'))} / "
+                    f"{_validation_value(calmar.get('benchmark'))}"
+                ),
+                conditions,
+                source_text,
+                item.get("message") or "",
+            ]
+        )
+    return "".join(
+        [
+            "<section>",
+            "<h2>Validation comparison</h2>",
+            "<p>Existing read-only receipts only; no Validation is run, no quota is "
+            "consumed, and no Validation daily curves are exported. No automatic "
+            "candidate recommendation is made.</p>",
+            "<h3>Round and allowance</h3>",
+            table(
+                [
+                    "Round",
+                    "Campaign",
+                    "Trailing interval",
+                    "Validation usage",
+                    "Prior rounds",
+                    "Feedback references",
+                ],
+                round_row,
+            ),
+            "<h3>Candidate vs benchmark</h3>",
+            "<p>Annualized return and Calmar Ratio are derived reference metrics; "
+            "n/a means the required complete evidence is unavailable. Paired values "
+            "are candidate / same-interval benchmark.</p>",
+            table(
+                [
+                    "Experiment",
+                    "Status",
+                    "Current validation_id",
+                    "Net return",
+                    "Excess return",
+                    "Max drawdown",
+                    "Sharpe",
+                    "Turnover",
+                    "Fees",
+                    "Fills / partial / shortfall lots",
+                    "Signal / valuation gaps",
+                    "Annualized return (derived)",
+                    "Calmar Ratio (derived)",
+                    "Hard conditions (threshold / measured / result)",
+                    "Revalidation source",
+                    "Applicability",
+                ],
+                rows,
+            ),
+            "</section>",
+        ]
+    )
+
+
 def render_preapproval_html(document: dict) -> str:
     """Render isolated cost-group charts and objective rankings without network assets."""
     groups = document["cost_groups"]
@@ -201,6 +365,10 @@ def render_preapproval_html(document: dict) -> str:
         table(["Base cost", "Stress cost", "Experiment", "Reason"], issue_rows),
         "<h3>Excluded group comparisons</h3>",
         table(["Cost group", "Cost group", "Reason", "Differing basis"], excluded_rows),
+        *(
+            [_validation_panel(document["validation_comparison"])]
+            if "validation_comparison" in document else []
+        ),
         """<script>
 (()=>{const buttons=[...document.querySelectorAll("[data-cost-target]")];
 const panels=[...document.querySelectorAll("[data-cost-group]")];
