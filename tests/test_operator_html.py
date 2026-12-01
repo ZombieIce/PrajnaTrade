@@ -103,6 +103,33 @@ def test_overview_displays_cost_mismatched_individual_baselines_and_management()
     assert "+2.00 pp" in legacy and "-2.00 pp" in legacy
 
 
+def test_overview_labels_recorded_scope_and_data_kind_without_guessing() -> None:
+    synthetic = synthetic_report("release-a")
+    synthetic.update(scope="synthetic-replay", data_kind="synthetic")
+    replay = synthetic_report("release-b")
+    replay.update(scope="historical-replay<script>", data_kind="real<replay>")
+    missing = synthetic_report("release-c")
+    overview = {
+        "scope": ["synthetic-replay", "historical-replay<script>", None],
+        "releases": [synthetic, replay, missing], "discovery_comparisons": [],
+        "shadow_comparison": {"per_version": {}},
+    }
+
+    rendered = render_overview_html(overview)
+    header = rendered.split('<nav>', 1)[0]
+    assert "synthetic-replay" in header and "historical-replay&lt;script&gt;" in header
+    assert "unknown" in header
+    details = rendered.split('<section class="release-detail"')[1:]
+    assert "<dt>Evidence scope</dt><dd>synthetic-replay</dd>" in details[0]
+    assert "<dt>Data kind</dt><dd>synthetic</dd>" in details[0]
+    assert "<dt>Evidence scope</dt><dd>historical-replay&lt;script&gt;</dd>" in details[1]
+    assert "<dt>Data kind</dt><dd>real&lt;replay&gt;</dd>" in details[1]
+    assert "<dt>Evidence scope</dt><dd>unknown</dd>" in details[2]
+    assert "<dt>Data kind</dt><dd>unknown</dd>" in details[2]
+    del overview["scope"]
+    assert "<dt>Overview evidence scope</dt><dd>unknown</dd>" in render_overview_html(overview)
+
+
 def test_chart_handles_empty_and_single_valued_series() -> None:
     assert "unavailable" in chart("Empty", [("Candidate", [])])
     output = chart("One", [("Candidate", [{"date": "2024-01-02", "nav": 100}])])
@@ -125,6 +152,40 @@ def test_shadow_management_shows_target_only_position_and_partial_halt() -> None
     rendered = render_overview_html(overview)
     assert "partial_halt" in rendered
     assert "ETF" in rendered and "0.500000" in rendered
+
+
+def test_release_and_overview_show_same_shadow_position_projection() -> None:
+    report = synthetic_report("release-a")
+    report["shadow"] = {
+        "committed_days": 2,
+        "days": [
+            {"date": "2024-01-02", "result": {
+                "nav": 1000, "positions": {
+                    "HELD": {"quantity": 3, "close": None, "valuation_price": 10.0,
+                             "valuation_basis": "carry", "market_value": 300.0,
+                             "carry_forward": {"source_close_date": "2024-01-01"}},
+                },
+                "signal": {"target_weights": {"HELD": 0.4, "TARGET": 0.6}},
+            }},
+            {"date": "2024-01-03", "result": {
+                "nav": 0, "positions": {"HELD": {"market_value": 0.0}},
+            }},
+        ],
+    }
+    overview = {"releases": [report], "discovery_comparisons": [],
+                "shadow_comparison": {"per_version": {}}}
+
+    single = render_html(report)
+    multi = render_overview_html(overview)
+    held = ("<td>HELD</td><td>3</td><td>n/a</td><td>10.000000</td>"
+            "<td>carry</td><td>2024-01-01</td>")
+    weights = "<td>300.000000</td><td>0.300000</td><td>0.400000</td>"
+    target = ("<td>TARGET</td><td>n/a</td><td>n/a</td><td>n/a</td>"
+              "<td>n/a</td><td>n/a</td>")
+    for rendered in (single, multi):
+        assert held in rendered and weights in rendered and target in rendered
+        assert "<td>0.000000</td><td>n/a</td><td>n/a</td>" in rendered
+        assert "<td>0.600000</td>" in rendered
 
 
 def test_overview_distinguishes_stale_and_missing_current_day_evidence() -> None:
