@@ -444,7 +444,17 @@ def test_offline_html_zero_day_is_deterministic(approved_report, tmp_path: Path)
     ok(cli(*args, "--html", str(html)))
     first = html.read_text()
     assert "<svg" in first
-    assert "zero committed days" in first
+    summary = first.split("<details>", 1)[0]
+    assert "Latest booked date" in summary and "Not yet recorded" in summary
+    assert "Observation progress" in summary and "0 / 20 sessions" in summary
+    assert "Closing NAV" in summary
+    assert "No Shadow days recorded yet." in summary
+    assert "No recorded anomalies" not in summary
+    for label in (
+        "Shadow close accounts and audit hashes", "Discovery candidate and same-cost baseline",
+        "Published Validation", "Approval and frozen observation", "Audit metadata and frozen parameters",
+    ):
+        assert f"<details><summary>{label}</summary>" in first
     assert receipt["receipt_hash"] in first
     assert str(tmp_path) not in first
     assert "Trusted Validation daily curves" not in first
@@ -464,6 +474,7 @@ def test_controlled_validation_curves_require_verified_bound_receipt(
     html.chmod(0o644)
     ok(cli(*args, "--html", str(html), "--controlled-validation-curves"))
     text = html.read_text()
+    assert "Controlled operator output" in text.split("<details>", 1)[0]
     assert "Trusted Validation daily curves" in text
     assert html.stat().st_mode & 0o777 == 0o600
     path = scenario["store"] / "research-loop-validations" / f"{receipt['validation_id']}.json"
@@ -906,7 +917,7 @@ def commit_two_days(approved_report, tmp_path: Path) -> tuple[Path, str, list[st
 def test_offline_html_reconciles_formal_days_and_next_session_weights(
     approved_report, tmp_path: Path,
 ) -> None:
-    scenario, args, _, _ = approved_report
+    scenario, args, output, _ = approved_report
     ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
     with sqlite3.connect(ledger / "shadow.sqlite") as db:
         day = json.loads(db.execute(
@@ -923,7 +934,19 @@ def test_offline_html_reconciles_formal_days_and_next_session_weights(
     html = tmp_path / "report.html"
     ok(cli(*args, "--html", str(html)))
     text = html.read_text()
-    assert "2 committed days" in text
+    report = json.loads(output.read_text())
+    latest = report["shadow"]["days"][-1]
+    summary = text.split("<details>", 1)[0]
+    assert latest["date"] == sessions[31]
+    assert sessions[31] in summary and "2 / 20 sessions" in summary
+    assert f"¥{latest['result']['nav']:,.2f}" in summary
+    assert "No recorded anomalies" in summary and "No pending orders" in summary
+    assert "Discovery return" not in summary
+    positions = text.split("<summary>Latest closing positions</summary>", 1)[1].split("</details>", 1)[0]
+    held = next(p for p in latest["result"]["positions"].values() if p["quantity"] > 0)
+    assert f"{held['quantity']:.6f}" in positions
+    history = text.split("<summary>Shadow close accounts and audit hashes</summary>", 1)[1]
+    assert str(latest["result"]["nav"]) in history and latest["result_hash"] in history
     assert sessions[31] in text and sessions[32] in text
     assert "99950.024988" in text
     assert "Close actual weight" in text
@@ -1097,19 +1120,37 @@ def test_pending_and_unfilled_orders_do_not_invent_fills(approved_report, tmp_pa
     sessions = [(enabled + timedelta(days=i)).isoformat() for i in range(-30, 4)]
     overrides = {(sessions[31], symbol): {"open": None} for symbol in ETF_SYMBOLS}
     feed = write_json(tmp_path / "feed.json", shadow_feed(sessions, raw_overrides=overrides))
+    html = tmp_path / "orders.html"
     ok(shadow_update(ledger, scenario["store"], feed, sessions[30], at_close=True))
-    ok(cli(*args))
+    ok(cli(*args, "--html", str(html)))
     pending = json.loads(output.read_text())["shadow"]
     assert pending["orders"][0]["status"] == "pending_next_day"
     assert pending["orders"][0]["execution"] is None
+    text = html.read_text()
+    assert "1 pending order" in text.split("<details>", 1)[0]
+    orders = text.split("<summary>Pending orders</summary>", 1)[1].split("</details>", 1)[0]
+    assert pending["orders"][0]["order_id"] in orders
+    assert sessions[30] in orders and sessions[31] in orders
     ok(shadow_update(ledger, scenario["store"], feed, sessions[31], at_close=True))
-    ok(cli(*args))
+    ok(cli(*args, "--html", str(html)))
     report = json.loads(output.read_text())["shadow"]
     assert report["fills"] == 0
     assert report["orders"][0]["status"] == "missing_open"
     assert report["orders"][0]["execution"]["reason"]
     assert report["days"][1]["result"]["cash"] == 100000.0
     assert report["ending_nav"] == 100000.0
+    summary = html.read_text().split("<details>", 1)[0]
+    assert "Missing open" in summary
+    assert report["orders"][0]["order_id"] not in summary
+
+    ok(shadow_update(ledger, scenario["store"], feed, sessions[32], at_close=True))
+    ok(cli(*args, "--html", str(html)))
+    text = html.read_text()
+    summary = text.split("<details>", 1)[0]
+    assert sessions[32] in summary and "No recorded anomalies" in summary
+    assert "Missing open" not in summary and sessions[31] not in summary
+    anomalous_day = text.split(f"<h3>Close {sessions[31]}</h3>", 1)[1].split("<h3>", 1)[0]
+    assert "missing_open" in anomalous_day and report["orders"][0]["order_id"] in anomalous_day
 
 
 def test_missing_terminal_order_and_corrupt_day_are_rejected(approved_report, tmp_path: Path) -> None:
