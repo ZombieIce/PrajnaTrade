@@ -4,6 +4,7 @@ import html
 import math
 
 from prajnatrade.data import ETF_SYMBOLS
+from prajnatrade.discovery_compare import assess_discovery
 from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _table
 from prajnatrade.report_html_components import (
@@ -63,6 +64,8 @@ def _summary_metrics(label: str, metrics: dict | None, points: list[dict]) -> li
 
 def _vs_baseline_text(entry: dict, comparison: dict, version_id: str) -> str:
     delta = entry.get("vs_baseline")
+    if "vs_baseline" in entry and delta is None:
+        return "n/a"
     if delta is None:
         delta = (comparison.get("candidate_vs_baseline") or {}).get(version_id)
     if delta is None:
@@ -370,9 +373,15 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
         discovery_info = report["discovery"]
         discovery, baseline = discovery_runs(discovery_info)
         discovery, baseline = discovery or {}, baseline or {}
+        assessment = assess_discovery(report)
         parts.extend([
+            _definition_list([
+                ("Baseline status", assessment["baseline_status"]),
+                ("Basis warnings", "; ".join(assessment["basis_warnings"])),
+            ]),
             metric_comparison(discovery.get("metrics"), discovery.get("equity_curve", []),
-                              baseline.get("metrics"), baseline.get("equity_curve", [])),
+                              baseline.get("metrics"), baseline.get("equity_curve", []),
+                              allow_difference=assessment["vs_baseline"] is not None),
             _overlay("Discovery " + release_info["release_id"], [
                 ("Candidate", discovery.get("equity_curve", [])),
                 ("Baseline", baseline.get("equity_curve", [])),
@@ -455,12 +464,17 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
             item.get("baseline_delta"),
         ] for item in overview["discovery_comparisons"]]),
         "<h3>Candidate versus its matching baseline</h3>",
-        _table(["Release", "Candidate metrics", "Same-cost baseline metrics", "Candidate minus baseline"], [
+        _table([
+            "Release", "Candidate metrics", "Same-cost baseline metrics",
+            "Candidate minus baseline", "Baseline status", "Basis warnings",
+        ], [
             [
                 version_id,
                 entry.get("candidate"),
                 entry.get("baseline"),
                 _vs_baseline_text(entry, comparison, version_id),
+                entry.get("baseline_status"),
+                "; ".join(entry.get("basis_warnings") or []),
             ]
             for comparison in overview["discovery_comparisons"]
             for version_id in comparison["versions"]

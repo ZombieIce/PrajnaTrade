@@ -1,153 +1,16 @@
 """Read-only, multi-release operator overview."""
 
-import itertools
 import json
-import math
 from pathlib import Path
 from typing import Any
 
-from prajnatrade import operator_report, shadow
-from prajnatrade.discovery_projection import discovery_runs
+from prajnatrade import discovery_compare, operator_report, shadow
 from prajnatrade.report_io import write_text_atomic
-
-_DISCOVERY_METRICS = (
-    "total_return",
-    "ending_equity",
-    "max_drawdown",
-    "fees_paid",
-    "slippage_paid",
-    "sessions",
-    "valued_sessions",
-    "valuation_gaps",
-)
-
-
-def _comparison_basis(report: dict[str, Any]) -> dict[str, Any]:
-    run, baseline = discovery_runs(report["discovery"])
-    execution = report.get("execution") or {}
-    return {
-        "scope": report.get("scope"),
-        "snapshot_id": run.get("snapshot_id"),
-        "partition_content_hash": run.get("partition_content_hash"),
-        "interval": [run.get("start_date"), run.get("end_date")],
-        "costs": {
-            "initial_cash": execution.get("initial_cash"),
-            "transaction_cost_bps": execution.get("transaction_cost_bps"),
-            "slippage_bps": execution.get("slippage_bps"),
-        },
-        "execution_rules": execution.get("execution_rules"),
-        "baseline_interval": [
-            baseline.get("start_date") if isinstance(baseline, dict) else None,
-            baseline.get("end_date") if isinstance(baseline, dict) else None,
-        ],
-    }
-
-
-def _mismatch(left: dict[str, Any], right: dict[str, Any]) -> str | None:
-    if (
-        not left["snapshot_id"]
-        or not left["partition_content_hash"]
-        or not left["interval"][0]
-        or not left["interval"][1]
-        or not left["costs"]["initial_cash"]
-        or left["costs"]["transaction_cost_bps"] is None
-        or left["costs"]["slippage_bps"] is None
-        or left["execution_rules"] is None
-        or not right["snapshot_id"]
-        or not right["partition_content_hash"]
-        or not right["interval"][0]
-        or not right["interval"][1]
-        or not right["costs"]["initial_cash"]
-        or right["costs"]["transaction_cost_bps"] is None
-        or right["costs"]["slippage_bps"] is None
-        or right["execution_rules"] is None
-    ):
-        return "DISCOVERY_BASIS_UNAVAILABLE"
-    if left["scope"] != right["scope"]:
-        return "DATA_SCOPE_MISMATCH"
-    if left["snapshot_id"] != right["snapshot_id"]:
-        return "SNAPSHOT_MISMATCH"
-    if left["partition_content_hash"] != right["partition_content_hash"]:
-        return "PARTITION_MISMATCH"
-    if left["interval"] != right["interval"]:
-        return "SCORING_INTERVAL_MISMATCH"
-    if left["costs"] != right["costs"]:
-        return "COST_MISMATCH"
-    if left["execution_rules"] != right["execution_rules"]:
-        return "EXECUTION_RULE_MISMATCH"
-    if left["baseline_interval"] != left["interval"] or right["baseline_interval"] != right["interval"]:
-        return "BASELINE_MISMATCH"
-    return None
-
-
-def _run_summary(run: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(run, dict):
-        return None
-    metrics = run.get("metrics")
-    if not isinstance(metrics, dict):
-        return None
-    return {key: metrics.get(key) for key in _DISCOVERY_METRICS}
-
-
-def _difference(left: dict[str, Any] | None, right: dict[str, Any] | None) -> dict[str, float] | None:
-    if left is None or right is None:
-        return None
-    differences: dict[str, float] = {}
-    for key in _DISCOVERY_METRICS:
-        first, second = left.get(key), right.get(key)
-        if (
-            isinstance(first, bool)
-            or isinstance(second, bool)
-            or not isinstance(first, (int, float))
-            or not isinstance(second, (int, float))
-            or not math.isfinite(first)
-            or not math.isfinite(second)
-        ):
-            continue
-        differences[key] = float(first) - float(second)
-    return differences
 
 
 def compare_discovery(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compare selected candidate records only when their frozen basis matches."""
-    entries = []
-    for left, right in itertools.combinations(reports, 2):
-        left_id, right_id = left["release"]["release_id"], right["release"]["release_id"]
-        left_run, left_base = discovery_runs(left["discovery"])
-        right_run, right_base = discovery_runs(right["discovery"])
-        reason = _mismatch(_comparison_basis(left), _comparison_basis(right))
-        left_candidate = _run_summary(left_run)
-        right_candidate = _run_summary(right_run)
-        left_baseline = _run_summary(left_base)
-        right_baseline = _run_summary(right_base)
-        entries.append({
-            "versions": [left_id, right_id],
-            "comparable": reason is None,
-            "reason": reason,
-            "basis": _comparison_basis(left) if reason is None else None,
-            "costs": {
-                left_id: _comparison_basis(left)["costs"],
-                right_id: _comparison_basis(right)["costs"],
-            },
-            "per_version": {
-                left_id: {"candidate": left_candidate, "baseline": left_baseline},
-                right_id: {"candidate": right_candidate, "baseline": right_baseline},
-            },
-            "candidate_delta": (
-                _difference(left_candidate, right_candidate) if reason is None else None
-            ),
-            "baseline_delta": (
-                _difference(left_baseline, right_baseline) if reason is None else None
-            ),
-            "candidate_vs_baseline": (
-                {
-                    left_id: _difference(left_candidate, left_baseline),
-                    right_id: _difference(right_candidate, right_baseline),
-                }
-                if reason is None else None
-            ),
-        })
-    return entries
+    return discovery_compare.compare_discovery(reports)
 
 
 def assemble_overview(

@@ -2540,8 +2540,15 @@ with their coverage and an explicit exclusion reason. Discovery comparisons
 pair candidates and their stored same-cost baselines. Candidate deltas are
 computed only when snapshot, partition, scoring dates, data scope, costs and
 execution rules match; mismatches name the reason and retain each candidate's
-own cost-matched baseline without deriving a cross-version delta. No strategy
-is re-run, no ledger or allowance is changed, and missing paths are not created.
+own cost-matched baseline without deriving a cross-version delta. Each
+`per_version[id].vs_baseline` is assessed independently: `baseline_status` is
+`verified`, `limited_evidence` or `conflict`. Limited evidence identifies
+`unverified_dimensions` and is ineligible for strict ranking; a conflict
+suppresses that version's excess. `basis_warnings` explain missing evidence and
+cross-version cost or partner-baseline mismatches. The legacy
+`candidate_vs_baseline` stays null whenever the pair is not comparable.
+No strategy is re-run, no ledger or allowance is changed, and missing paths are
+not created.
 The Shadow Live section overlays the common committed interval and provides
 local status and release filters; without JavaScript all details remain visible.
 Halt and anomaly hints are dated to the latest committed day, not the current
@@ -2552,6 +2559,39 @@ decision records, verbose signals and strategy source are omitted. JSON and
 HTML are individually atomically replaced, and handoff sources are logical
 names rather than local paths. The HTML contains inline SVG only, excludes
 trusted Validation daily curves and external resources.
+
+#### Shared Discovery comparison API
+
+`prajnatrade.discovery_compare.assess_discovery(subject)` assesses one
+candidate and baseline; `compare_discovery(subjects)` returns pairwise
+comparisons in input order. Subject IDs must be unique. A canonical subject is
+a dictionary with `subject_id` (or `experiment_id` / `release_id`), optional
+`subject_kind`, `scope` (or `data_kind`), `costs` (`initial_cash`,
+`transaction_cost_bps`, `slippage_bps`), `execution_rules`, and `candidate`
+and `baseline` runs. The frozen `snapshot_id`, `partition_content_hash` and
+`interval` (a two-date list or `start_date` / `end_date` object) may also be
+specified at subject level and must agree with the runs. Existing release
+reports and experiment receipts can be passed directly; experiment receipts
+need their frozen execution context supplied as `execution` or `costs` and
+`execution_rules`.
+
+For verified coverage, supply the frozen `calendar` as ordered ISO dates,
+snapshot rows with a `date` field, or an operator calendar object with
+`sessions`. Runs provide one `equity_curve` point per scoring session (`date`
+and positive `nav`, or `null` for a gap), or an explicit
+`valid_valuation_dates` list. Calendar dates outside the scoring interval are
+ignored. Run-level calendars are checked for conflicts,
+but do not replace the subject's frozen calendar for verification. Both runs
+must agree on valid valuation dates; counts of `valuation_gaps` may differ
+because gaps are per holding, not per session. Ending equity and total return
+require the ending date, maximum drawdown requires the complete valued path,
+and Sharpe requires at least two adjacent valued returns. Missing legacy
+evidence is disclosed rather than invented; explicit conflicting evidence is
+rejected. If interval, costs or execution rules are absent, individual
+recorded metrics remain visible but same-basis excess is unavailable. A caller
+making a strict ranking decision must also check `strict_ranking_eligible` and
+the particular metric's availability; cross-version ranking also requires the
+pair to be comparable.
 
 The offline large-receipt CLI benchmark, fixture definition, reproduction
 command and measured baseline are in

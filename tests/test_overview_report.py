@@ -144,6 +144,47 @@ def test_discovery_comparison_rejects_a_baseline_with_a_different_interval() -> 
     assert compared[0]["candidate_vs_baseline"] is None
 
 
+def test_overview_never_displays_a_conflicting_baseline_as_excess() -> None:
+    valid = discovery_report("release-a", candidate_return=0.1, baseline_return=0.05)
+    invalid = discovery_report("release-b", candidate_return=0.2, baseline_return=0.05)
+    invalid["discovery"]["discovery"]["baseline_comparison"]["baseline"]["snapshot_id"] = (
+        "different-snapshot"
+    )
+    for report in (valid, invalid):
+        report["release"].update(state="enabled", enabled_signal_date="2024-01-02")
+        report["approval"] = {}
+        report["shadow"] = {"days": [], "committed_days": 0}
+
+    overview = assemble_overview([valid, invalid], {"per_version": {}})
+    rendered = render_overview_html(overview)
+
+    assert overview["discovery_comparisons"][0]["reason"] == "BASELINE_MISMATCH"
+    assert "+5.00 pp" in rendered
+    assert "+15.00 pp" not in rendered
+    assert "conflict" in rendered
+    assert "snapshot_id" in rendered
+    single = render_overview_html(assemble_overview([invalid], {"per_version": {}}))
+    assert "+15.00 pp" not in single
+    assert "conflict" in single and "snapshot_id" in single
+
+
+def test_malformed_baseline_metrics_do_not_hide_another_release_in_html() -> None:
+    valid = discovery_report("release-a", candidate_return=0.1, baseline_return=0.05)
+    invalid = discovery_report("release-b")
+    invalid["discovery"]["discovery"]["baseline_comparison"]["baseline"]["metrics"] = "malformed"
+    for report in (valid, invalid):
+        report["release"].update(state="enabled", enabled_signal_date="2024-01-02")
+        report["approval"] = {}
+        report["shadow"] = {"days": [], "committed_days": 0}
+
+    overview = assemble_overview([valid, invalid], {"per_version": {}})
+    rendered = render_overview_html(overview)
+
+    assert overview["discovery_comparisons"][0]["reason"] == "BASELINE_MISMATCH"
+    assert "+5.00 pp" in rendered
+    assert "conflict" in rendered and "baseline.metrics" in rendered
+
+
 def test_overview_reconciles_close_accounts_with_receivables() -> None:
     reports = [discovery_report("release-a"), discovery_report("release-b")]
     for report in reports:

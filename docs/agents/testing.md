@@ -84,6 +84,12 @@ deterministic path-free handoff, in-memory build without full-document
 serialization, atomic output failure behavior, and controlled HTML's
 `0600`/no-symlink boundary.
 
+`tests/test_discovery_compare.py` exercises the shared comparison seam with
+synthetic experiment and release subjects: independent same-cost excesses,
+legacy evidence disclosures, baseline identity conflicts, frozen calendars
+and metric-specific valuation coverage. `tests/test_overview_report.py` checks
+the release-overview integration and suppresses conflicting excess in HTML.
+
 `tests/test_large_overview_measurement.py` builds offline large synthetic
 Discovery receipts and runs the real overview CLI for 1, 5 and 10 releases.
 It checks repeatability, input immutability, the JSON size bound and process
