@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html.parser import HTMLParser
+
 from prajnatrade.operator_html import render_overview_html
 from prajnatrade.overview_report import assemble_overview, compare_discovery
 
@@ -160,6 +162,40 @@ def test_overview_reconciles_close_accounts_with_receivables() -> None:
     }
     overview = assemble_overview(reports, {"per_version": {}})
     html = render_overview_html(overview)
-    assert "<th>Cash</th><th>Market value</th><th>Dividend receivables</th><th>NAV</th>" in html
-    assert "<td>100</td><td>880</td><td>20</td><td>1000</td><td>ETF</td>" in html
-    assert "<td>970</td><td>0</td><td>n/a</td><td>1000</td>" in html
+    class Rows(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rows = []
+            self.row = None
+            self.cell = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "tr":
+                self.row = []
+            elif tag in ("td", "th") and self.row is not None:
+                self.cell = ""
+
+        def handle_data(self, data):
+            if self.cell is not None:
+                self.cell += data
+
+        def handle_endtag(self, tag):
+            if tag in ("td", "th") and self.cell is not None:
+                self.row.append(self.cell)
+                self.cell = None
+            elif tag == "tr" and self.row is not None:
+                self.rows.append(self.row)
+                self.row = None
+
+    parser = Rows()
+    parser.feed(html)
+    headers = next(row for row in parser.rows if "Dividend receivables" in row)
+    records = [dict(zip(headers, row, strict=True)) for row in parser.rows
+               if len(row) == len(headers) and row != headers]
+    assert any(all(row.get(k) == v for k, v in {
+        "Cash": "100", "Market value": "880", "Dividend receivables": "20",
+        "NAV": "1000", "Symbol": "ETF",
+    }.items()) for row in records)
+    assert any(all(row.get(k) == v for k, v in {
+        "Cash": "970", "Market value": "0", "Dividend receivables": "n/a", "NAV": "1000",
+    }.items()) for row in records)
