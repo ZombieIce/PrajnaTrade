@@ -619,6 +619,29 @@ or non-empty WAL/rollback journal; reporting never creates or migrates tables.
 JSON and optional offline HTML destinations must be distinct, outside the
 project, and not symbolic or hard links.
 
+##### Optional Research Loop Validation comparison (#109)
+
+An operator may optionally add a read-only Research Loop Validation comparison
+by passing `--round-id <round-id> --store <trusted-store>` together; passing
+only one is rejected:
+
+```sh
+prajnatrade experiment compare --project ./strategy-A \
+  --experiment-id <base-experiment-id> --experiment-id <stress-experiment-id> \
+  --round-id <round-id> --store ./trusted \
+  --output ./validation-comparison.json --html ./validation-comparison.html
+```
+
+The report distinguishes `not_applicable`, `not_validated` and `validated`
+without ranking a winner. It shows the round's trailing interval, automatic
+and manual use counts, reuse disclosure, hard-condition measurements and
+candidate-versus-benchmark metrics. A revalidated version identifies its current
+`validation_id`, reason and evidence snapshot. Existing trusted receipts and
+their project bindings are verified; missing or changed evidence is rejected
+with `VALIDATION_EVIDENCE_ERROR`. This option does not run Validation, change
+the project or trusted store, consume quota, or export Validation daily curves.
+When Validation is included, outputs must also stay outside the trusted store.
+
 The report records the Campaign evaluation hash and project/Campaign membership
 checks independently of any project-local frozen Candidate or locked Research
 Loop submission cross-check. Those optional records bind identity and frozen

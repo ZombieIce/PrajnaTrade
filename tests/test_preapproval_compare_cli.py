@@ -12,7 +12,18 @@ import pytest
 from cli_helpers import agent_cli, cli, cli_env, ok, write_json
 from test_experiment_cli import campaign_options, snapshot_file
 from test_experiment_python import FakeExecutor
-from test_formal_validation_cli import add_version, formal_scenario, legacy_scenario
+from test_formal_validation_cli import (
+    add_version,
+    corrected_successor,
+    formal_revalidation_scenario,
+    formal_scenario,
+    legacy_scenario,
+    revalidate_version,
+    validate_current,
+    validate_version_id,
+)
+from test_validation_admission_cli import admission_input, admit
+from test_validation_feedback_cli import same_project_rounds
 
 
 @pytest.fixture
@@ -126,6 +137,550 @@ def test_compare_is_operator_only_and_requires_distinct_experiments(
     assert json.loads(result.stdout)["status"] == "rejected"
     assert not output.exists()
     assert not project.exists()
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("--round-id", "a" * 64), ("--store", "trusted-store")],
+)
+def test_validation_comparison_options_must_be_paired(
+    tmp_path: Path,
+    option: str,
+    value: str,
+) -> None:
+    project = tmp_path / "project"
+    output = tmp_path / "comparison.json"
+    args = compare_args(project, ["first", "second"], output) + [option, value]
+
+    result = cli(*args)
+
+    assert result.returncode == 2
+    response = json.loads(result.stdout)
+    assert response["status"] == "rejected"
+    assert response["error"]["code"] == "INVALID_VALIDATION_COMPARISON_OPTIONS"
+    assert not output.exists()
+    assert not project.exists()
+
+
+def test_validation_comparison_reports_three_states_and_stays_read_only(
+    tmp_path: Path,
+) -> None:
+    scenario = formal_scenario(
+        tmp_path,
+        hard_conditions=[
+            {
+                "id": "minimum-return",
+                "metric": "net_return",
+                "operator": ">=",
+                "value": -1,
+            }
+        ],
+    )
+    validated = ok(validate_current(scenario))
+    pending = add_version(scenario)
+
+    other_snapshot = tmp_path / "other-campaign-snapshot.json"
+    snapshot_file(other_snapshot)
+    other_campaign = ok(
+        cli(
+            *campaign_options(scenario["project"], other_snapshot),
+            "--transaction-cost-bps",
+            "20",
+            "--slippage-bps",
+            "10",
+        )
+    )
+    other_request = write_json(
+        tmp_path / "other-campaign-experiment.json",
+        {
+            "schema_version": 1,
+            "campaign_id": other_campaign["campaign_id"],
+            "submission_id": "other-campaign",
+            "hypothesis": "This experiment belongs to another Campaign.",
+            "strategy": {"family": "equal_weight"},
+            "parameters": {},
+        },
+    )
+    other_experiment = ok(
+        cli(
+            "experiment",
+            "submit",
+            "--project",
+            str(scenario["project"]),
+            "--input",
+            str(other_request),
+        )
+    )
+
+    project = scenario["project"]
+    database = project / ".prajnatrade" / "project.sqlite"
+    output, html = tmp_path / "validation.json", tmp_path / "validation.html"
+    selected = [
+        scenario["experiment"]["experiment_id"],
+        pending["experiment"]["experiment_id"],
+        other_experiment["experiment_id"],
+    ]
+    args = compare_args(project, selected, output) + [
+        "--round-id",
+        scenario["opened"]["round_id"],
+        "--store",
+        str(scenario["store"]),
+        "--html",
+        str(html),
+    ]
+    database_before = hashlib.sha256(database.read_bytes()).hexdigest()
+    store_before = {
+        path.relative_to(scenario["store"]): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in scenario["store"].rglob("*")
+        if path.is_file()
+    }
+
+    ok(cli(*args))
+
+    report_bytes = output.read_bytes()
+    report = json.loads(report_bytes)
+    comparison = report["validation_comparison"]
+    by_id = {item["experiment_id"]: item for item in comparison["experiments"]}
+    assert comparison["round"]["round_id"] == scenario["opened"]["round_id"]
+    assert comparison["round"]["campaign_id"] == scenario["campaign"]["campaign_id"]
+    assert (
+        comparison["round"]["validation_interval"]["start"]
+        == scenario["split"]["trailing"]["start"]
+    )
+    assert comparison["round"]["validation_interval"]["end"] == scenario["split"]["trailing"]["end"]
+    assert comparison["round"]["usage"]["automatic_used"] == 1
+    assert comparison["round"]["usage"]["manual_used"] == 0
+    assert comparison["round"]["reuse_disclosure"] == {
+        "previous_round_count": 0,
+        "feedback_reference_count": 0,
+        "overlapping": False,
+    }
+    current = by_id[scenario["experiment"]["experiment_id"]]
+    assert current["status"] == "validated"
+    assert current["validation_id"] == validated["validation_id"]
+    assert current["outcome"] == "passed"
+    assert (
+        current["metrics"]["candidate"]["total_return"]
+        == (validated["metrics"]["candidate"]["total_return"])
+    )
+    assert (
+        current["metrics"]["benchmark"]["total_return"]
+        == (validated["metrics"]["benchmark"]["total_return"])
+    )
+    for side in ("candidate", "benchmark"):
+        expected_metrics = validated["metrics"][side]
+        for field in (
+            "total_return",
+            "ending_equity",
+            "max_drawdown",
+            "sharpe",
+            "turnover",
+            "fees_paid",
+            "slippage_paid",
+            "fills",
+            "orders_filled",
+            "orders_unfilled",
+            "orders_partially_filled",
+            "shortfall_lots",
+            "signal_gaps",
+            "valuation_gaps",
+            "sessions",
+            "valued_sessions",
+        ):
+            assert field in current["metrics"][side]
+            assert current["metrics"][side][field] == expected_metrics.get(field)
+    assert current["metrics"]["excess_total_return_pp"] == pytest.approx(
+        (
+            validated["metrics"]["candidate"]["total_return"]
+            - validated["metrics"]["benchmark"]["total_return"]
+        )
+        * 100
+    )
+    assert current["hard_conditions"] == [
+        {
+            "id": "minimum-return",
+            "metric": "net_return",
+            "operator": ">=",
+            "threshold": -1,
+            "measured": validated["metrics"]["candidate"]["total_return"],
+            "result": "met",
+        }
+    ]
+    assert current["derived_reference"]["annualized_return"]["candidate"] is not None
+    assert current["derived_reference"]["calmar_ratio"]["candidate"] is not None
+    assert by_id[pending["experiment"]["experiment_id"]]["status"] == "not_validated"
+    assert by_id[pending["experiment"]["experiment_id"]]["phase"] == "not_run"
+    not_applicable = by_id[other_experiment["experiment_id"]]
+    assert not_applicable["status"] == "not_applicable"
+    assert "another Campaign" in not_applicable["message"]
+    assert not any(key in report for key in ("winner", "recommendation", "top_candidates"))
+    assert "curves" not in json.dumps(comparison)
+    assert "equity_curve" not in json.dumps(comparison)
+    page = html.read_text(encoding="utf-8")
+    assert "Validation comparison" in page
+    assert "minimum-return" in page
+    assert "Candidate vs benchmark" in page
+    assert "Validation curve" not in page
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == database_before
+    store_after = {
+        path.relative_to(scenario["store"]): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in scenario["store"].rglob("*")
+        if path.is_file()
+    }
+    assert store_after == store_before
+    with sqlite3.connect(database) as db:
+        assert (
+            db.execute(
+                "SELECT COUNT(*) FROM research_loop_validation_uses WHERE round_id = ?",
+                (scenario["opened"]["round_id"],),
+            ).fetchone()[0]
+            == 1
+        )
+    assert b'"curves"' not in report_bytes
+
+
+def test_validation_comparison_summarizes_automatic_and_manual_usage(
+    tmp_path: Path,
+) -> None:
+    scenario = formal_scenario(tmp_path, limit=1)
+    ok(validate_current(scenario))
+    manual = add_version(scenario)
+    admission = write_json(tmp_path / "manual-admission.json", admission_input())
+    ok(
+        admit(
+            scenario["project"],
+            scenario["store"],
+            scenario["opened"]["round_id"],
+            manual["version"]["version_id"],
+            admission,
+        )
+    )
+    manual_validation = ok(validate_version_id(scenario, manual["version"]["version_id"]))
+    output = tmp_path / "usage-comparison.json"
+    ok(
+        cli(
+            *compare_args(
+                scenario["project"],
+                [
+                    scenario["experiment"]["experiment_id"],
+                    manual["experiment"]["experiment_id"],
+                ],
+                output,
+            )
+            + [
+                "--round-id",
+                scenario["opened"]["round_id"],
+                "--store",
+                str(scenario["store"]),
+            ]
+        )
+    )
+
+    comparison = json.loads(output.read_text(encoding="utf-8"))["validation_comparison"]
+    assert comparison["round"]["usage"] == {
+        "auto_limit": 1,
+        "automatic_used": 1,
+        "manual_used": 1,
+        "total_used": 2,
+        "remaining": 0,
+    }
+    manual_item = next(
+        item
+        for item in comparison["experiments"]
+        if item["experiment_id"] == manual["experiment"]["experiment_id"]
+    )
+    assert manual_item["status"] == "validated"
+    assert manual_item["validation_id"] == manual_validation["validation_id"]
+
+
+def test_validation_comparison_summarizes_prior_round_and_feedback_reuse(
+    tmp_path: Path,
+) -> None:
+    fixture = same_project_rounds(tmp_path)
+    request = write_json(
+        tmp_path / "reuse-current-experiment.json",
+        {
+            "schema_version": 1,
+            "campaign_id": fixture["second_campaign"]["campaign_id"],
+            "submission_id": "current",
+            "hypothesis": "Review this experiment beside the prior round's reused evidence.",
+            "strategy": {"family": "equal_weight"},
+            "parameters": {},
+        },
+    )
+    current = ok(
+        cli(
+            "experiment",
+            "submit",
+            "--project",
+            str(fixture["project"]),
+            "--input",
+            str(request),
+        )
+    )
+    output = tmp_path / "reuse-comparison.json"
+    ok(
+        cli(
+            *compare_args(
+                fixture["project"],
+                [fixture["experiment"]["experiment_id"], current["experiment_id"]],
+                output,
+            )
+            + [
+                "--round-id",
+                fixture["second_opened"]["round_id"],
+                "--store",
+                str(fixture["second_store"]),
+            ]
+        )
+    )
+
+    comparison = json.loads(output.read_text(encoding="utf-8"))["validation_comparison"]
+    assert comparison["round"]["reuse_disclosure"] == {
+        "previous_round_count": 1,
+        "feedback_reference_count": 1,
+        "overlapping": True,
+    }
+
+
+def test_validation_comparison_discloses_the_revalidated_current_evidence(
+    tmp_path: Path,
+) -> None:
+    scenario = formal_revalidation_scenario(tmp_path)
+    fixture = scenario["fixture"]
+    successor = corrected_successor(
+        tmp_path,
+        scenario["snapshots"],
+        scenario["campaign"]["snapshot_id"],
+        ex_date=fixture["trailing_ex_date"],
+        old_amount=fixture["trailing_amount"],
+        new_amount=0.18,
+        tag="validation-comparison",
+    )
+    prior = scenario["prior"]
+    current = ok(revalidate_version(scenario, successor))
+    second_request = write_json(
+        tmp_path / "revalidation-second-experiment.json",
+        {
+            "schema_version": 1,
+            "campaign_id": scenario["campaign"]["campaign_id"],
+            "submission_id": "second",
+            "hypothesis": "This same-Campaign experiment has no Validation submission.",
+            "strategy": {"family": "equal_weight"},
+            "parameters": {},
+        },
+    )
+    second = ok(
+        cli(
+            "experiment",
+            "submit",
+            "--project",
+            str(scenario["project"]),
+            "--input",
+            str(second_request),
+        )
+    )
+    output, html = tmp_path / "revalidation.json", tmp_path / "revalidation.html"
+    args = compare_args(
+        scenario["project"],
+        [
+            scenario["experiment"]["experiment_id"],
+            second["experiment_id"],
+        ],
+        output,
+    ) + [
+        "--round-id",
+        scenario["opened"]["round_id"],
+        "--store",
+        str(scenario["store"]),
+        "--html",
+        str(html),
+    ]
+
+    ok(cli(*args))
+
+    report_bytes = output.read_bytes()
+    report = json.loads(report_bytes)
+    comparison = report["validation_comparison"]
+    current_item = next(
+        item
+        for item in comparison["experiments"]
+        if item["experiment_id"] == scenario["experiment"]["experiment_id"]
+    )
+    trusted = json.loads(
+        (
+            scenario["store"] / "research-loop-validations" / f"{current['validation_id']}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert current_item["validation_id"] == current["validation_id"]
+    assert current_item["revalidation"]["status"] == "revalidated"
+    assert current_item["revalidation"]["current_validation_id"] == current["validation_id"]
+    assert current_item["revalidation"]["prior_validation_id"] == prior["validation_id"]
+    assert current_item["revalidation"]["revalidation_id"] == current["revalidation_id"]
+    assert current_item["revalidation"]["reason"] == (
+        "The official trailing cash dividend was corrected."
+    )
+    assert current_item["revalidation"]["evidence_source"]["snapshot_id"] == successor
+    assert (
+        current_item["revalidation"]["evidence_source"]["previous_snapshot_id"]
+        == (scenario["campaign"]["snapshot_id"])
+    )
+    assert (
+        current_item["metrics"]["candidate"]["total_return"]
+        == (trusted["metrics"]["candidate"]["total_return"])
+    )
+    assert current_item["validation_interval"]["start"] == scenario["split"]["trailing"]["start"]
+    assert "original_validation" not in current_item
+    assert "recomputed_validation" not in current_item
+    unsubmitted = next(
+        item
+        for item in comparison["experiments"]
+        if item["experiment_id"] == second["experiment_id"]
+    )
+    assert unsubmitted["status"] == "not_validated"
+    assert unsubmitted["phase"] == "no_locked_submission"
+    assert unsubmitted["validation_state"] == "not_submitted"
+    assert "curves" not in json.dumps(comparison)
+    page = html.read_text(encoding="utf-8")
+    assert current["validation_id"] in page
+    assert current["revalidation_id"] in page
+    assert "The official trailing cash dividend was corrected." in page
+    assert successor in page
+    assert b'"curves"' not in report_bytes
+
+
+def test_validation_comparison_outputs_cannot_modify_the_trusted_store(
+    tmp_path: Path,
+) -> None:
+    scenario = formal_scenario(tmp_path)
+    output = scenario["store"] / "comparison.json"
+    result = cli(
+        *compare_args(scenario["project"], ["first", "second"], output),
+        "--round-id",
+        scenario["opened"]["round_id"],
+        "--store",
+        str(scenario["store"]),
+    )
+
+    response = json.loads(result.stdout)
+    assert result.returncode == 2
+    assert response["status"] == "rejected"
+    assert "trusted input stores" in response["error"]["message"]
+    assert not output.exists()
+
+
+def test_validation_comparison_keeps_legacy_rounds_unbudgeted(
+    tmp_path: Path,
+) -> None:
+    scenario = legacy_scenario(tmp_path)
+    validated = ok(validate_current(scenario))
+    pending = add_version(scenario)
+    output = tmp_path / "legacy-validation.json"
+    args = compare_args(
+        scenario["project"],
+        [
+            scenario["experiment"]["experiment_id"],
+            pending["experiment"]["experiment_id"],
+        ],
+        output,
+    ) + [
+        "--round-id",
+        scenario["opened"]["round_id"],
+        "--store",
+        str(scenario["store"]),
+    ]
+
+    ok(cli(*args))
+
+    comparison = json.loads(output.read_text(encoding="utf-8"))["validation_comparison"]
+    assert comparison["round"]["validation_interval"] is None
+    assert comparison["round"]["usage"] == {
+        "auto_limit": None,
+        "automatic_used": 0,
+        "manual_used": 0,
+        "total_used": 0,
+        "remaining": None,
+    }
+    current = next(
+        item
+        for item in comparison["experiments"]
+        if item["experiment_id"] == scenario["experiment"]["experiment_id"]
+    )
+    assert current["validation_id"] == validated["validation_id"]
+    assert current["status"] == "validated"
+    assert current["query_debited"] is False
+    assert "equity_curve" not in json.dumps(comparison)
+
+
+@pytest.mark.parametrize("tamper", ["missing", "changed"])
+def test_untrusted_validation_receipts_are_rejected_without_publishing(
+    tmp_path: Path,
+    tamper: str,
+) -> None:
+    scenario = formal_scenario(tmp_path)
+    validated = ok(validate_current(scenario))
+    pending = add_version(scenario)
+    receipt_path = (
+        scenario["store"] / "research-loop-validations" / f"{validated['validation_id']}.json"
+    )
+    if tamper == "missing":
+        receipt_path.unlink()
+    else:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["metrics"]["candidate"]["total_return"] += 0.01
+        receipt_path.chmod(0o600)
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    output, html = tmp_path / "evidence-error.json", tmp_path / "evidence-error.html"
+    output.write_text("previous JSON", encoding="utf-8")
+    html.write_text("previous HTML", encoding="utf-8")
+    args = compare_args(
+        scenario["project"],
+        [
+            scenario["experiment"]["experiment_id"],
+            pending["experiment"]["experiment_id"],
+        ],
+        output,
+    ) + [
+        "--round-id",
+        scenario["opened"]["round_id"],
+        "--store",
+        str(scenario["store"]),
+        "--html",
+        str(html),
+    ]
+    database = scenario["project"] / ".prajnatrade" / "project.sqlite"
+    database_before = hashlib.sha256(database.read_bytes()).hexdigest()
+    store_before = {
+        path.relative_to(scenario["store"]): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in scenario["store"].rglob("*")
+        if path.is_file()
+    }
+
+    rejected = cli(*args)
+
+    response = json.loads(rejected.stdout)
+    assert rejected.returncode == 2
+    assert response["status"] == "rejected"
+    assert response["error"]["code"] == "VALIDATION_EVIDENCE_ERROR"
+    assert response["error"]["kind"] == "evidence_error"
+    assert output.read_text(encoding="utf-8") == "previous JSON"
+    assert html.read_text(encoding="utf-8") == "previous HTML"
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == database_before
+    store_after = {
+        path.relative_to(scenario["store"]): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in scenario["store"].rglob("*")
+        if path.is_file()
+    }
+    assert store_after == store_before
+    with sqlite3.connect(database) as db:
+        assert (
+            db.execute(
+                "SELECT COUNT(*) FROM research_loop_validation_uses WHERE round_id = ?",
+                (scenario["opened"]["round_id"],),
+            ).fetchone()[0]
+            == 1
+        )
 
 
 def test_successful_experiments_publish_compact_read_only_evidence(

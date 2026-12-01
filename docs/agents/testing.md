@@ -96,7 +96,11 @@ plugin/Python identity and runtime pairing, frozen basis and baseline conflicts,
 absolute-drawdown rankings, reversals, ties, missing metrics and duplicate
 matches; agent access, active SQLite logs, missing tables, output aliases and
 partial atomic publication; frozen Candidate/Research Loop cross-checks and
-path/source redaction; and offline cost-isolated, gap-aware HTML. Its large
+path/source redaction; and offline cost-isolated, gap-aware HTML. Its optional
+Validation comparison checks paired flags, `not_applicable`/`not_validated`/
+`validated` states, current revalidation evidence, trusted-receipt tamper
+rejection, quota/database/store immutability and omission of Validation curves.
+Its large
 receipt case measures the complete real CLI process peak RSS and JSON/HTML byte
 counts for two versus four large decision-record inputs, asserts bounded memory,
 and hashes `project.sqlite` before and after. Run it alone with:
