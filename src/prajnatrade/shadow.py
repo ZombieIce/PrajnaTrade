@@ -43,6 +43,7 @@ time (``persisted_before_deadline``).  Historical catch-up therefore records
 Fault injection (documented, no effect when unset)::
 
     PRAJNATRADE_TEST_FAILPOINT=shadow_after_fills
+    PRAJNATRADE_TEST_FAILPOINT=shadow_after_compute_before_commit
     PRAJNATRADE_TEST_FAILPOINT=shadow_after_commit_before_report
 
 Ledger layout (outside Git and outside the research project)::
@@ -109,6 +110,7 @@ from prajnatrade.lot_execution import (
     normalize_lot_sizes,
 )
 from prajnatrade.snapshot_baseline import (
+    PluginProgress,
     _valid_price,
     available_by,
     is_executable_open,
@@ -154,7 +156,11 @@ ORDER_STATUSES = (
     "insufficient_cash",
     "insufficient_shares",
 )
-FAILPOINTS = ("shadow_after_fills", "shadow_after_commit_before_report")
+FAILPOINTS = (
+    "shadow_after_fills",
+    "shadow_after_compute_before_commit",
+    "shadow_after_commit_before_report",
+)
 SCOPE_PAUSE_SCOPES = ("feed", "execution", "ledger", "version")
 _FEED_BLOCK_CODES = frozenset(
     {
@@ -3247,6 +3253,7 @@ def _process_session(
         if frozen_now or error.code == "missing_close":
             database.delete_input(release_id, session, input_hash)
         raise
+    _failpoint("shadow_after_compute_before_commit")
     result, committed_at = database.commit_day(
         version_id=release_id,
         release_id=release_id,
@@ -4152,6 +4159,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     )
     scheduled_month_idx = scheduled_monthly_session(dec_policy_init)
     prior_st = dict(prior.get("strategy_state") or {}) if stateful_active else {}
+    plugin_progress = PluginProgress(prior_st)
     rebalance_anchor_date: str | None = prior_st.get("rebalance_anchor_date")
     last_filled_target: dict[str, float] | None = prior_st.get("last_filled_target")
     last_monthly_filled_target: dict[str, float] | None = prior_st.get("last_monthly_filled_target")
@@ -4579,6 +4587,13 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 purpose=att_purpose,
             )
 
+    if (
+        stateful_active
+        and previous_order_attempted is not None
+        and previous_order_attempted.get("date") == session
+    ):
+        plugin_progress.record(previous_order_attempted, fills)
+
     _failpoint("shadow_after_fills")
 
     # (c) pay-date transfer from receivable to cash; NAV does not jump because
@@ -4804,7 +4819,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                         evidence_callback=invocations.append,
                         plugin_registry=execution.get("plugin_registry"),
                     )
+                    plugin_progress.context(strategy_state_ctx)
                     raw_output = strategy(pd.DataFrame(history_rows), strategy_state_ctx)
+                    plugin_progress.accept(raw_output)
                 except IsolationError as error:
                     raise _Blocked(
                         "strategy_isolation_failed", f"The frozen container strategy failed: {error}",
@@ -4974,7 +4991,11 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     )
                 else:
                     state_arg = {"cash": cash, "shares": dict(shares), "equity": nav}
+                if stateful_active:
+                    plugin_progress.context(state_arg)
                 weights = strategy(pd.DataFrame(history_rows), state_arg)
+                if stateful_active:
+                    plugin_progress.accept(weights)
             except IsolationError as error:
                 raise _Blocked(
                     "strategy_isolation_failed", f"The frozen container strategy failed: {error}",
@@ -5148,6 +5169,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     "monthly_signal_cycle": monthly_signal_cycle,
                     "active_deferral": active_deferral,
                     "monthly_deferrals": monthly_deferrals,
+                    **plugin_progress.persisted(),
                 },
                 **({"signal_meta": signal_meta} if signal_meta is not None else {}),
             }

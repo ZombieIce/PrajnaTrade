@@ -53,6 +53,14 @@ real-market verification. Run these fast tests with:
 scripts/test.sh tests/test_dividend_facts.py tests/test_snapshot_cli.py tests/test_real_snapshot.py -q
 ```
 
+## Plugin progress and Shadow recovery (#121)
+
+`tests/test_plugin_progress.py` exercises actual partial and unfilled lot
+settlements, isolated plugin state, replay, independent versions, and Shadow
+interruptions after computing a day and after committing it. These tests use
+synthetic ETF fixtures; stock-pool acceptance depends on the stock execution
+paths being integrated.
+
 ## Isolation tests
 
 Some tests exercise the real macOS `sandbox_init` boundary (isolation,

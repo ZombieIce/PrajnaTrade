@@ -17,9 +17,11 @@ never retries automatically.
 
 from __future__ import annotations
 
+import json
 import math
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import datetime, time
 from pathlib import Path
 from typing import Any
@@ -93,6 +95,56 @@ from prajnatrade.valuation import CarryState, value_carry_forward_session
 _CN_TZ = CN_TZ  # backward-compatible private alias
 _TARGET_WEIGHTS = {symbol: 1.0 / len(ETF_SYMBOLS) for symbol in ETF_SYMBOLS}
 _EPSILON = 1e-12
+
+
+class PluginProgress:
+    """Isolate plugin-owned JSON state and undelivered execution feedback."""
+
+    def __init__(self, persisted: Mapping[str, Any] | None = None) -> None:
+        persisted = persisted or {}
+        self.enabled = "plugin_state" in persisted
+        self.state = deepcopy(persisted.get("plugin_state", {}))
+        self.settlements = deepcopy(persisted.get("plugin_settlements", []))
+
+    def context(self, state: dict[str, Any]) -> None:
+        state["plugin_state"] = deepcopy(self.state)
+        state["settlements"] = deepcopy(self.settlements)
+
+    def record(self, attempt: Mapping[str, Any], fills: Sequence[Mapping[str, Any]]) -> None:
+        self.settlements.append(deepcopy({"attempt": dict(attempt), "fills": list(fills)}))
+
+    def accept(self, output: Any) -> None:
+        if isinstance(output, Mapping) and "plugin_state" in output:
+            value = output["plugin_state"]
+            if not isinstance(value, dict):
+                raise ValueError("plugin_state must be a JSON object.")
+
+            def validate(item: Any) -> None:
+                if isinstance(item, dict):
+                    if not all(isinstance(key, str) for key in item):
+                        raise ValueError("plugin_state keys must be strings.")
+                    for child in item.values():
+                        validate(child)
+                elif isinstance(item, list):
+                    for child in item:
+                        validate(child)
+                elif item is not None and type(item) not in (str, bool, int, float):
+                    raise ValueError("plugin_state must contain only JSON values.")
+
+            validate(value)
+            self.state = json.loads(json.dumps(value, allow_nan=False))
+            self.enabled = True
+            self.settlements = []
+        elif not self.enabled:
+            self.settlements = []
+
+    def persisted(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {}
+        return {
+            "plugin_state": deepcopy(self.state),
+            "plugin_settlements": deepcopy(self.settlements),
+        }
 
 
 def run_discovery_strategy(
@@ -292,6 +344,7 @@ def run_partition_strategy(
     monthly_signal_cycle: str | None = None
     active_deferral: dict[str, Any] | None = None
     monthly_deferrals: list[dict[str, Any]] = []
+    plugin_progress = PluginProgress()
 
     for day_index, day in enumerate(sessions):
         if monthly_deferral_enabled:
@@ -356,7 +409,11 @@ def run_partition_strategy(
                 state["dividend_facts"] = dividend_facts_for_decision(
                     data.get("dividend_facts", []), facts_cutoff
                 )
+                if stateful_active:
+                    plugin_progress.context(state)
                 weights = strategy(history, state)
+                if stateful_active:
+                    plugin_progress.accept(weights)
                 if weights is not None:
                     if stateful_active:
                         parsed_out = parse_strategy_output(weights, signal_date=day)
@@ -525,6 +582,8 @@ def run_partition_strategy(
             fees_paid += costs["fees"]
             slippage_paid += costs["slippage"]
             order_attempts.append(attempt)
+            if stateful_active:
+                plugin_progress.record(attempt, day_fills)
             if positive_order:
                 positive_attempts.append(attempt)
             if stateful_active:
@@ -729,7 +788,9 @@ def run_partition_strategy(
             state["dividend_facts"] = dividend_facts_for_decision(
                 data.get("dividend_facts", []), obs_result["signal_cutoff"]
             )
+            plugin_progress.context(state)
             raw_output = strategy(pd.DataFrame(history_rows), state)
+            plugin_progress.accept(raw_output)
             parsed_output = parse_strategy_output(raw_output, signal_date=day)
             if parsed_output is None:
                 if monthly_deferral_enabled:
@@ -871,7 +932,11 @@ def run_partition_strategy(
         state["dividend_facts"] = dividend_facts_for_decision(
             data.get("dividend_facts", []), cutoff
         )
+        if stateful_active:
+            plugin_progress.context(state)
         weights = strategy(pd.DataFrame(history_rows), state)
+        if stateful_active:
+            plugin_progress.accept(weights)
         if weights is not None:
             if stateful_active:
                 parsed_out = parse_strategy_output(weights, signal_date=day)
@@ -959,6 +1024,7 @@ def run_partition_strategy(
                 "last_filled_target": last_filled_target,
                 "last_monthly_filled_target": last_monthly_filled_target,
                 "previous_order_attempted": previous_order_attempted,
+                **plugin_progress.persisted(),
             },
             "rebalance_anchors": rebalance_anchors,
             "monthly_deferrals": monthly_deferrals,
