@@ -116,6 +116,12 @@ from prajnatrade.lot_execution import (
     stock_execution_policy,
     validate_stock_price_limits,
 )
+from prajnatrade.opening_account import (
+    load_opening_account,
+    opening_stock_balances,
+    verify_opening_account,
+)
+from prajnatrade.protected_eval import evaluation_store
 from prajnatrade.snapshot_baseline import (
     PluginProgress,
     _valid_price,
@@ -946,6 +952,12 @@ CREATE TABLE IF NOT EXISTS progress (
   last_committed_date TEXT,
   state TEXT
 );
+CREATE TABLE IF NOT EXISTS opening_account_bindings (
+  version_id TEXT PRIMARY KEY,
+  artifact_hash TEXT NOT NULL,
+  opening_account_id TEXT NOT NULL,
+  account_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS schedule_notifications (
   scope TEXT NOT NULL,
   release_id TEXT NOT NULL,
@@ -1085,6 +1097,50 @@ class Ledger:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def opening_account(self, version_id: str, artifact_hash: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT artifact_hash, opening_account_id, account_json "
+            "FROM opening_account_bindings WHERE version_id = ?", (version_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["artifact_hash"] != artifact_hash:
+            raise _integrity("The opening account is bound to another release artifact.")
+        try:
+            return verify_opening_account(json.loads(row["account_json"]), row["opening_account_id"])
+        except ValueError as error:
+            raise _integrity(str(error)) from error
+
+    def bind_opening_account(self, version_id: str, artifact_hash: str, account: dict) -> None:
+        self._begin()
+        try:
+            existing = self.opening_account(version_id, artifact_hash)
+            if existing is not None:
+                if existing != account:
+                    raise _reject(
+                        "OPENING_ACCOUNT_ALREADY_BOUND", "open", "inspect",
+                        "This version already has a different frozen opening account in this ledger.",
+                    )
+            elif self.connection.execute(
+                "SELECT 1 FROM input_snapshots WHERE version_id = ? "
+                "UNION ALL SELECT 1 FROM progress WHERE version_id = ? LIMIT 1",
+                (version_id, version_id),
+            ).fetchone() is not None:
+                raise _reject(
+                    "OPENING_ALREADY_STARTED", "open", "inspect",
+                    "Cannot bind an opening account after this version has started in this ledger.",
+                )
+            else:
+                self.connection.execute(
+                    "INSERT INTO opening_account_bindings "
+                    "(version_id, artifact_hash, opening_account_id, account_json) VALUES (?, ?, ?, ?)",
+                    (version_id, artifact_hash, account["opening_account_id"], _canonical(account)),
+                )
+            self.connection.execute("COMMIT")
+        except BaseException:
+            self._rollback()
+            raise
+
     def get_day_row(self, version_id: str, session: str) -> dict[str, Any] | None:
         row = self.connection.execute(
             "SELECT version_id, date, result_json, result_hash, committed_at, status "
@@ -1177,6 +1233,14 @@ class Ledger:
         """Freeze one complete input snapshot before computing; never overwrite."""
         self._begin()
         try:
+            binding = self.connection.execute(
+                "SELECT opening_account_id FROM opening_account_bindings WHERE version_id = ?",
+                (version_id,),
+            ).fetchone()
+            if body.get("opening_account_id") != (binding[0] if binding is not None else None):
+                raise _Blocked(
+                    "FROZEN_INPUT_CHANGED", "An opening account was bound concurrently; retry the update.",
+                )
             existing = self.connection.execute(
                 "SELECT input_hash FROM input_snapshots WHERE version_id = ? AND date = ?",
                 (version_id, session),
@@ -1428,6 +1492,42 @@ def first_uncommitted_signal_date(
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
+
+
+def open_account(
+    ledger: Path, store: Path, release_id: str, opening_account_id: str,
+) -> dict[str, Any]:
+    """Bind a frozen account to an already approved stock release in this ledger."""
+    try:
+        artifact = release.fetch(store, release_id, read_only=True)["artifact"]
+        if artifact.get("workflow") != release.TRACKING_WORKFLOW:
+            raise ValueError("Opening accounts require an approved manual tracking release.")
+        account = load_opening_account(store, opening_account_id)
+        start = account["start_date"]
+        rules = artifact["execution"]["execution_rules"]
+        universe = rules.get("stock_universe") if isinstance(rules, Mapping) else None
+        if (
+            not isinstance(universe, Mapping)
+            or universe.get("stock_pool") != account["stock_pool"]
+            or artifact["scope"] != account["scope"]
+        ):
+            raise ValueError("The opening account scope and stock pool must match the release.")
+        if (
+            start not in artifact["admission"]["calendar"]["sessions"]
+            or release.state_at(store, release_id, start) != "enabled"
+        ):
+            raise ValueError("The opening date must be an enabled session in the approved calendar.")
+    except release.ReleaseRejection as error:
+        raise _reject(error.details["code"], "open", "inspect", error.details["message"]) from error
+    database = Ledger(evaluation_store(ledger, read_only=True))
+    try:
+        database.bind_opening_account(release_id, artifact["artifact_hash"], account)
+    finally:
+        database.close()
+    return {
+        "status": "opened", "scope": account["scope"], "release_id": release_id,
+        "opening_account_id": opening_account_id, "start_date": start,
+    }
 
 
 def update(
@@ -1966,6 +2066,8 @@ def report_summary(
     first = entries[0]["result"] if entries else None
     last = entries[-1]["result"] if entries else None
     initial_cash = first["execution"]["initial_cash"] if first else None
+    uses_opening = first is not None and "opening_account_id" in first
+    return_base = first["nav"] if uses_opening else initial_cash
     ending_nav = last["nav"] if last else None
     corrections = [
         {"date": entry["date"], **correction}
@@ -1984,10 +2086,11 @@ def report_summary(
         "last_committed_date": entries[-1]["date"] if entries else None,
         "progress": progress,
         "initial_cash": initial_cash,
+        **({"return_base_nav": return_base, "return_base_date": first["date"]} if uses_opening else {}),
         "ending_nav": ending_nav,
         "total_return": (
-            ending_nav / initial_cash - 1.0
-            if ending_nav is not None and initial_cash
+            ending_nav / return_base - 1.0
+            if ending_nav is not None and return_base
             else None
         ),
         "fees_total": last["fees"]["total"] if last else 0.0,
@@ -2968,6 +3071,9 @@ def _run_version(
     execution = _execution_settings(artifact, plugin_registry=plugin_registry)
     if execution.get("stock_pool") != feed.stock_pool:
         raise _Blocked("FEED_POOL_MISMATCH", "The Shadow feed stock pool must match the release.")
+    account = database.opening_account(release_id, artifact["artifact_hash"])
+    if account is not None:
+        execution.update(initial_cash=account["cash"], opening_account=account)
     try:
         states = {
             session: release.state_at(store, release_id, session)
@@ -3008,14 +3114,24 @@ def _run_version(
     if artifact.get("workflow") == release.RESEARCH_HOLDOUT:
         _check_authorized_sessions(artifact, feed, target, target_state, progress)
     if progress is None:
-        start_index = next(
-            (
-                index
-                for index, session in enumerate(feed.sessions)
-                if states[session] != "published"
-            ),
-            None,
-        )
+        if account is None:
+            start_index = next(
+                (index for index, session in enumerate(feed.sessions) if states[session] != "published"),
+                None,
+            )
+        else:
+            start = account["start_date"]
+            if target < start:
+                return _version_entry(
+                    release_id, "not_started", target_date=target, reason_code="OPENING_AFTER_TARGET",
+                    reason=f"The frozen opening account starts on {start}.",
+                )
+            if start not in feed.index:
+                raise _Blocked(
+                    "FEED_CALENDAR_MISMATCH",
+                    f"The frozen opening date {start} is missing from the Shadow calendar.",
+                )
+            start_index = feed.index[start]
         if start_index is None:
             return _version_entry(
                 release_id,
@@ -3172,7 +3288,11 @@ def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
     initial = float(execution["initial_cash"])
     init_pos = execution.get("initial_positions") or {}
     symbols = _execution_symbols(execution)
-    stock_lots = StockLots(symbols) if "stock_pool" in execution else None
+    positions = {symbol: float(init_pos.get(symbol, 0.0)) for symbol in symbols}
+    persisted = None
+    if (account := execution.get("opening_account")) is not None:
+        positions, persisted = opening_stock_balances(account)
+    stock_lots = StockLots(symbols, persisted) if "stock_pool" in execution else None
     stateful_active = (
         execution.get("decision_policy") is not None
         or execution.get("execution_rule_version") == ACTUAL_OPEN_LOT_RULES
@@ -3180,7 +3300,7 @@ def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
     return {
         "date": None,
         "cash": initial,
-        "positions": {symbol: float(init_pos.get(symbol, 0.0)) for symbol in symbols},
+        "positions": positions,
         **(stock_lots.evidence() if stock_lots is not None else {}),
         "receivables": [],
         "booked_dividends": [],
@@ -3189,7 +3309,7 @@ def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
         "slippage_total": 0.0,
         "dividend_entitled_total": 0.0,
         "dividend_cash_total": 0.0,
-        "nav": initial,
+        "nav": None if account is not None else initial,
         "next_orders": [],
         "signal_target": None,
         "start_date": None,
@@ -3328,6 +3448,10 @@ def _process_session(
                 if row["type"] == "cash_dividend" and available_by(row, cutoff)
             ],
         }
+        if (account := execution.get("opening_account")) is not None:
+            stock_income_input.update(
+                opening_date=account["start_date"], opening_entitlements=account["record_entitlements"],
+            )
     built, blockers, _ = _build_input(
         feed,
         artifact,
@@ -3698,6 +3822,11 @@ def _build_input(
             "snapshot_id": artifact.get("snapshot_id"),
         },
         "artifact_hash": artifact["artifact_hash"],
+        **(
+            {"opening_account_id": account["opening_account_id"],
+             **({"opening_account": account} if prior["date"] is None else {})}
+            if (account := execution.get("opening_account")) is not None else {}
+        ),
         "execution": {
             "strategy": execution["strategy"],
             "parameters": execution["parameters"],
@@ -4007,6 +4136,8 @@ def _stock_close_dividends(
         [row for row in body["previous"]["booked_dividends"] if "event_id" in row],
         {**session["record_closes"], body["date"]: shares},
         session["stock_cash_actions"],
+        opening_date=session.get("opening_date"),
+        opening_entitlements=session.get("opening_entitlements", ()),
     )
 
 
@@ -5338,6 +5469,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
         },
         **decision_extra,
         "previous": {"date": prior["date"], "nav": prior["nav"]},
+        **({key: body[key] for key in ("opening_account_id", "opening_account") if key in body}),
         "corporate_actions": applied,
         "dividends": stock_dividends or {
             "entitlements": [

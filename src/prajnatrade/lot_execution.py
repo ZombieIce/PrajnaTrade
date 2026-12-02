@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import date
 from typing import Any
 
@@ -91,7 +92,7 @@ class StockLots:
                 for symbol in self._lots
             },
             "acquisition_lots": {
-                symbol: [dict(lot) for lot in lots] for symbol, lots in self._lots.items()
+                symbol: deepcopy(lots) for symbol, lots in self._lots.items()
             },
         }
 
@@ -100,13 +101,15 @@ class StockLots:
             lot["quantity"] for lot in self._lots[symbol] if lot["position_purpose"] == purpose
         )
 
-    def sale_availability(self, symbol: str, purpose: str, day: str) -> tuple[float, float]:
-        sellable, locked = [], []
+    def sale_availability(self, symbol: str, purpose: str, day: str) -> tuple[float, float, float]:
+        """Return sellable, T+1-locked and acquisition-date-unknown quantities."""
+        sellable, locked, unknown = [], [], []
         for lot in self._lots[symbol]:
             if lot["position_purpose"] == purpose:
-                quantities = sellable if lot["acquired_on"] < day else locked
+                acquired = lot["acquired_on"]
+                quantities = unknown if acquired is None else sellable if acquired < day else locked
                 quantities.append(lot["quantity"])
-        return math.fsum(sellable), math.fsum(locked)
+        return math.fsum(sellable), math.fsum(locked), math.fsum(unknown)
 
     def adjust_for_share_actions(
         self, before: Mapping[str, float], after: Mapping[str, float],
@@ -119,6 +122,8 @@ class StockLots:
             ratio = after[symbol] / before[symbol]
             for lot in lots:
                 lot["quantity"] *= ratio
+                if lot.get("cost_per_share") is not None:
+                    lot["cost_per_share"] /= ratio
 
     def check_balances(self, shares: Mapping[str, float]) -> None:
         for symbol, lots in self._lots.items():
@@ -140,11 +145,14 @@ class StockLots:
             for lot in lots:
                 if quantity <= _EPSILON:
                     break
-                if lot["position_purpose"] != purpose or lot["acquired_on"] >= fill["date"]:
+                acquired = lot["acquired_on"]
+                if lot["position_purpose"] != purpose or acquired is None or acquired >= fill["date"]:
                     continue
                 taken = min(lot["quantity"], quantity)
                 items.append({
-                    "lot_id": lot["lot_id"], "acquired_on": lot["acquired_on"], "quantity": taken,
+                    "lot_id": lot["lot_id"], "acquired_on": acquired, "quantity": taken,
+                    **{key: deepcopy(lot[key])
+                       for key in ("cost_per_share", "evidence", "status", "pending_fields") if key in lot},
                 })
                 quantity -= taken
                 lot["quantity"] -= taken
@@ -515,7 +523,7 @@ def match_open_lot_day(
 
     sell_targets = dict(sell_quantities)
     price_limits: dict[str, Mapping[str, Any]] = {}
-    availability: dict[str, tuple[float, float]] = {}
+    availability: dict[str, tuple[float, float, float]] = {}
     limit_blocked: set[str] = set()
     if stock_lots is not None:
         for symbol in required:
@@ -524,7 +532,7 @@ def match_open_lot_day(
             if row is not None and "price_limits" in row:
                 price_limits[symbol] = row["price_limits"]
         for symbol, requested in requested_sells.items():
-            available, locked = availability[symbol]
+            available, locked, unknown = availability[symbol]
             lot_unit = lots_map[symbol]
             rounded = math.floor((requested + _EPSILON) / lot_unit) * lot_unit
             if requested + _EPSILON >= available:
@@ -534,11 +542,12 @@ def match_open_lot_day(
             else:
                 sell_targets[symbol] = sell_quantities[symbol] = rounded
             if requested > available + _EPSILON:
-                unfilled_reasons[symbol] = (
-                    "purpose_quantity_limit"
-                    if requested > available + locked + _EPSILON
-                    else "t_plus_one_quantity_limit"
-                )
+                if requested > available + locked + unknown + _EPSILON:
+                    unfilled_reasons[symbol] = "purpose_quantity_limit"
+                elif requested > available + locked + _EPSILON:
+                    unfilled_reasons[symbol] = "opening_acquisition_date_unverified"
+                else:
+                    unfilled_reasons[symbol] = "t_plus_one_quantity_limit"
             elif sell_quantities[symbol] + _EPSILON < requested:
                 unfilled_reasons.setdefault(symbol, "lot_rounding_residual")
         for symbol, limits in price_limits.items():
@@ -731,8 +740,8 @@ def match_open_lot_day(
             "status": order_status,
         }
         if stock_lots is not None:
-            available, locked = availability[symbol]
-            sellable_after, locked_after = stock_lots.sale_availability(symbol, purposes[symbol], day)
+            available, locked, unknown = availability[symbol]
+            sellable_after, locked_after, unknown_after = stock_lots.sale_availability(symbol, purposes[symbol], day)
             row = raw_bars.get((day, symbol)) or {}
             price_evidence = {
                 "raw_open": open_price,
@@ -763,6 +772,11 @@ def match_open_lot_day(
                 unfilled_amount=remainder,
                 remainder_reason=reason or ("lot_rounding_residual" if has_remainder else None),
             )
+            if unknown or unknown_after:
+                order.update(
+                    unverified_acquisition_quantity_before=unknown,
+                    unverified_acquisition_quantity_after=unknown_after,
+                )
             if selected_cost_policy is not None:
                 order.update(
                     cost_policy_id=selected_cost_policy["policy_id"],
