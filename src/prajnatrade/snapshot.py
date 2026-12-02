@@ -841,6 +841,10 @@ def _prepare(
                     or (low is not None and any(low > price for price in prices))
                     or (high is not None and low is not None and high < low)):
                     raise ValueError("Invalid raw_bars OHLC values.")
+                if stock_pool is not None and "price_limits" in row:
+                    from prajnatrade.lot_execution import validate_stock_price_limits
+
+                    validate_stock_price_limits(row)
                 if is_real:
                     _real_raw_bar(
                         row, schema_version=schema_version,

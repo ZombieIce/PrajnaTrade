@@ -110,6 +110,8 @@ from prajnatrade.lot_execution import (
     StockLots,
     match_open_lot_day,
     normalize_lot_sizes,
+    stock_execution_policy,
+    validate_stock_price_limits,
 )
 from prajnatrade.snapshot_baseline import (
     PluginProgress,
@@ -391,6 +393,8 @@ class Feed:
                 or (high is not None and low is not None and high < low)
             ):
                 raise ValueError(f"Invalid OHLC values in raw_bars for {session} {symbol}.")
+            if self.stock_pool is not None:
+                validate_stock_price_limits(row)
             if is_real:
                 _real_raw_timestamps(row)
             elif is_v3:
@@ -2768,6 +2772,8 @@ def _execution_settings(
                     or normalize_lot_sizes(exec_block["lot_sizes"], symbols=tuple(stock_lots)) != stock_lots
                 ):
                     raise ValueError("Execution symbol order and lots must match the frozen stock pool.")
+                if exec_block.get("stock_execution", stock_execution_policy()) != stock_execution_policy():
+                    raise ValueError("Unsupported frozen stock execution policy.")
             except ValueError as error:
                 raise _Blocked("RELEASE_INVALID", str(error)) from error
             lot_extra.update(lot_sizes=stock_lots, symbol_order=list(stock_lots), stock_pool=stock_pool)
@@ -3391,6 +3397,14 @@ def _build_input(
             )
         )
     }
+    if "stock_pool" in execution:
+        buy_symbols = {
+            symbol for symbol in buy_symbols
+            if is_executable_open(
+                raw.get(symbol), open_cutoff, data_kind=feed.data_kind,
+                execution_rule_version=rule_version,
+            )
+        }
     blockers: list[tuple[str, str]] = []
     anomalies: list[dict[str, Any]] = []
     if feed.data_kind == "real":
@@ -4393,7 +4407,12 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 lot_order = lot_order_by_symbol.get(sym)
                 if lot_order is not None:
                     base_record["lot_execution"] = lot_order
-                if sym in fill_by_symbol:
+                if stock_lots is not None and lot_order is not None:
+                    base_record["status"] = lot_order["status"]
+                    base_record["reason"] = lot_order["remainder_reason"]
+                    if (matched := fill_by_symbol.get(sym)) is not None:
+                        base_record.update(side=matched["side"], quantity=matched["quantity"], fill=matched)
+                elif sym in fill_by_symbol:
                     matched = fill_by_symbol[sym]
                     base_record["side"] = matched["side"]
                     base_record["quantity"] = matched["quantity"]
