@@ -10,6 +10,7 @@ from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from prajnatrade.lot_execution import normalize_purpose_orders
 from prajnatrade.trading_status import (
     CASH,
     ETF_SYMBOLS,
@@ -539,6 +540,18 @@ def parse_strategy_output(
     """Parse plain-weight or structured strategy output into a canonical target record."""
     if raw_result is None:
         return None
+    if isinstance(raw_result, Mapping) and "purpose_orders" in raw_result:
+        if symbols == ETF_SYMBOLS:
+            raise ValueError("purpose_orders require an explicit stock pool.")
+        if set(raw_result) - {"purpose_orders", "plugin_state"}:
+            raise ValueError("purpose_orders cannot be combined with target weights or other orders.")
+        return {
+            "weights": {**dict.fromkeys(symbols, 0.0), CASH: 1.0},
+            "purpose": "rebalance",
+            "cycle": signal_date[:7],
+            "fixed_amounts": None,
+            "purpose_orders": normalize_purpose_orders(raw_result["purpose_orders"], symbols),
+        }
     if isinstance(raw_result, Mapping) and "weights" in raw_result:
         raw_weights = raw_result.get("weights")
         if raw_weights is None:
@@ -586,6 +599,17 @@ def parse_strategy_output(
         "purpose": "rebalance",
         "cycle": signal_date[:7],
         "fixed_amounts": None,
+    }
+
+
+def strategy_intent_fields(parsed: Mapping[str, Any]) -> dict[str, Any]:
+    """Render a signal's actual instructions, not its scheduling defaults."""
+    if "purpose_orders" in parsed:
+        return {"purpose_orders": parsed["purpose_orders"]}
+    fixed_amounts = parsed["fixed_amounts"]
+    return {
+        "target_weights": parsed["weights"],
+        **({"fixed_amounts": fixed_amounts} if fixed_amounts else {}),
     }
 
 

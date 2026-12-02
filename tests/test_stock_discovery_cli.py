@@ -6,6 +6,170 @@ from pathlib import Path
 import pytest
 from cli_helpers import cli, ok, write_json
 from test_protected_eval_cli import synthetic_snapshot
+from test_shadow_cli import report_days
+from test_shadow_feed_v3_valuation_cli import build_manual_tracking_release
+
+from prajnatrade.plugins import load_plugin_registry
+from prajnatrade.strategies import normalize_strategy_spec
+
+
+def test_purpose_stock_orders_reconcile_discovery_and_shadow(tmp_path: Path) -> None:
+    symbol = "600001"
+    payload = synthetic_snapshot()
+    for kind in ("calendar", "raw_bars", "derived"):
+        payload[kind] = [
+            {**row, "date": row["date"].replace("2024", "2099"),
+             **({"symbol": symbol} if kind != "calendar" else {})}
+            for row in payload[kind] if kind == "calendar" or row["symbol"] == "511260"
+        ]
+    for row in payload["raw_bars"]:
+        row.update(open=10.0, high=10.0, low=10.0, close=10.0)
+    for source in payload["sources"].values():
+        for field in ("coverage_start", "coverage_end"):
+            source[field] = source[field].replace("2024", "2099")
+    sessions = [row["date"] for row in payload["calendar"]]
+    payload.update(
+        stock_pool={
+            "version": "purpose-account-v1", "execution_policy": "actual-open-lot-v1",
+            "securities": [{"symbol": symbol, "exchange": "SSE", "lot_size": 100}],
+        },
+        raw_price_basis="unadjusted", corporate_actions=[],
+        symbol_coverage={symbol: {"start": sessions[0], "end": sessions[-1]}},
+    )
+    snapshots = tmp_path / "snapshots"
+    sid = ok(cli("snapshot", "seal", "--store", str(snapshots), "--input",
+                 str(write_json(tmp_path / "stock.json", payload))))["snapshot_id"]
+    project = ("--project", str(tmp_path / "project"))
+    ok(cli("project", "init", *project))
+    plugin = tmp_path / "purpose.py"
+    plugin.write_text(
+        "def make(parameters):\n"
+        "    def strategy(history, state):\n"
+        "        orders = {\n"
+        "            '2099-01-01': ('core', 'buy', 9005),\n"
+        "            '2099-01-02': ('swing', 'buy', 1001),\n"
+        "            '2099-01-03': ('swing', 'sell', 3000),\n"
+        "        }\n"
+        "        order = orders.get(state['signal_date'])\n"
+        "        if state['signal_date'] == '2099-01-01':\n"
+        "            assert state['cash'] == 20000 and state['shares']['600001'] == 0\n"
+        "        if order:\n"
+        "            purpose, side, amount = order\n"
+        "            if side == 'sell':\n"
+        "                assert state['purpose_positions']['600001'] == {'core': 900, 'swing': 100}\n"
+        "            return {'purpose_orders': {'600001': dict(purpose=purpose, side=side, amount=amount)}}\n"
+        "        if state['signal_date'] == '2099-01-04':\n"
+        "            assert state['settlements'][-1]['attempt']['lot_orders'][0]['unfilled_quantity'] == 200\n"
+        "        return None\n"
+        "    return strategy\n",
+        encoding="utf-8",
+    )
+    config = write_json(tmp_path / "plugins.json", {
+        "plugins": [{"family": "purpose", "entrypoint": "purpose.py:make"}],
+    })
+    ok(cli("plugin", "register", *project, "--plugin-config", str(config)))
+    campaign = ok(cli(
+        "campaign", "create", *project, "--store", str(snapshots), "--snapshot-id", sid,
+        "--attempts", "1", "--max-seconds", "30", "--initial-cash", "20000",
+        "--transaction-cost-bps", "5",
+    ))
+    request = write_json(tmp_path / "experiment.json", {
+        "schema_version": 1, "campaign_id": campaign["campaign_id"], "submission_id": "purpose",
+        "hypothesis": "Sell only the acquired swing shares", "strategy": {"family": "purpose"},
+        "parameters": {},
+    })
+    receipt = ok(cli("experiment", "submit", *project, "--input", str(request), agent=True))
+    assert receipt["status"] == "succeeded", receipt.get("error")
+    discovery = receipt["discovery"]
+    store = tmp_path / "release"
+    strategy = normalize_strategy_spec(
+        {"family": "purpose", "parameters": {}},
+        plugin_registry=load_plugin_registry(plugin_config=config),
+    )
+    release_id = build_manual_tracking_release(
+        store, sessions[:5], strategy=strategy, rules=campaign["execution_rules"],
+        initial_cash=20000, transaction_cost_bps=5, signal_window_sessions=1, snapshot_id=sid,
+    )["release_id"]
+    feed, ledger, report = (tmp_path / name for name in ("feed.json", "ledger", "shadow.json"))
+    ok(cli("shadow", "export-feed", "--store", str(snapshots), "--snapshot-id", sid,
+           "--through-date", sessions[4], "--output", str(feed)))
+    shadow_update = (
+        "shadow", "update", "--store", str(store), "--ledger", str(ledger),
+        "--corrections-store", str(snapshots),
+        "--plugin-config", str(config), "--release-id", release_id,
+    )
+    incompatible_feed = json.loads(feed.read_text())
+    incompatible_feed["stock_pool"]["securities"][0]["lot_size"] = 200
+    incompatible = cli(
+        *shadow_update, "--date", sessions[0], "--data",
+        str(write_json(tmp_path / "incompatible-feed.json", incompatible_feed)),
+    )
+    assert incompatible.returncode == 2
+    assert json.loads(incompatible.stdout)["versions"][0]["reason_code"] == "FEED_POOL_MISMATCH"
+    shadow_update += ("--data", str(feed))
+    for day in sessions[:4]:
+        updated = ok(cli(*shadow_update, "--date", day))["versions"][0]
+        assert updated["committed_date"] == day, updated
+    update_delta = updated["unfilled_orders"][0]["lot_execution"]
+    reread = ok(cli(*shadow_update, "--date", sessions[3]))["versions"][0]
+    assert reread["result_hash"] == updated["result_hash"]
+    shadow = {item["date"]: item["result"] for item in report_days(ledger, release_id, report)}
+    historical = {item["date"]: item for item in discovery["equity_curve"]}
+    fills = discovery["fills"]
+    assert [(f["date"], f["side"], f["position_purpose"], f["quantity"], f["fee"]) for f in fills] == [
+        (sessions[1], "buy", "core", 900, 4.5),
+        (sessions[2], "buy", "swing", 100, 0.5),
+        (sessions[3], "sell", "swing", 100, 0.5),
+    ]
+    core, swing = (fill["acquisition_lots"][0]["lot_id"] for fill in fills[:2])
+    assert fills[2]["acquisition_lots"] == [{
+        "lot_id": swing, "acquired_on": sessions[2], "quantity": 100,
+    }]
+    assert len({core, swing}) == 2
+    expected = [(900, 0, 10995.5), (900, 100, 9995.0), (900, 0, 10994.5)]
+    for fill, attempt, (core_qty, swing_qty, cash) in zip(
+        fills, discovery["order_attempts"], expected, strict=True,
+    ):
+        day = fill["date"]
+        record = shadow[day]
+        assert [{k: v for k, v in f.items() if k != "order_id"} for f in record["fills"]] == [fill]
+        assert record["settlement_attempt"] == attempt
+        assert record["lot_orders"] == attempt["lot_orders"]
+        assert record["fees"] == historical[day]["fees"]
+        assert record["fees"]["day"] == fill["fee"]
+        assert record["cash"] == historical[day]["cash"] == cash
+        assert record["nav"] == historical[day]["nav"]
+        assert record["purpose_positions"] == historical[day]["purpose_positions"] == {
+            symbol: {"core": core_qty, "swing": swing_qty},
+        }
+        assert record["acquisition_lots"] == historical[day]["acquisition_lots"]
+        assert record["positions"][symbol]["quantity"] == historical[day]["holdings"][symbol][
+            "quantity"
+        ] == core_qty + swing_qty
+    last = shadow[sessions[3]]
+    assert last["acquisition_lots"] == {
+        symbol: [{"lot_id": core, "acquired_on": sessions[1], "position_purpose": "core", "quantity": 900}],
+    }
+    sell = last["lot_orders"][0]
+    assert sell == update_delta
+    assert sell["target_executable_quantity"] == 300
+    assert sell["actual_filled_quantity"] == 100
+    assert sell["unfilled_quantity"] == 200 and sell["unfilled_amount"] == 2000
+    assert sell["reason"] == last["orders"][0]["reason"] == "purpose_quantity_limit"
+    assert last["orders"][0]["status"] == "partially_filled"
+    assert last["batch_complete"] is False
+    assert last["fees"]["total"] == discovery["metrics"]["fees_paid"] == 5.5
+    print(json.dumps({
+        "experiment_id": receipt["experiment_id"], "release_id": release_id,
+        "shadow_report": str(report), "discovery_receipt": str(write_json(tmp_path / "receipt.json", receipt)),
+        "reconciled": [
+            {
+                "fill": fill, "order": attempt["lot_orders"][0], "cash": historical[fill["date"]]["cash"],
+                "positions": historical[fill["date"]]["purpose_positions"],
+            }
+            for fill, attempt in zip(fills, discovery["order_attempts"], strict=True)
+        ],
+    }))
 
 
 def stock_snapshot() -> dict:

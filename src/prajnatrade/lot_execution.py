@@ -17,6 +17,100 @@ from prajnatrade.trading_status import (
 DEFAULT_LOT_SIZE = 100
 _EPSILON = 1e-12
 _CASH_TOLERANCE = 1e-12
+POSITION_PURPOSES = ("core", "swing")
+
+
+def normalize_purpose_orders(
+    orders: object, symbols: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(orders, Mapping) or not orders:
+        raise ValueError("purpose_orders must be a nonempty mapping of symbol to order.")
+    normalized = {}
+    for symbol, order in orders.items():
+        if symbol not in symbols:
+            raise ValueError(f"purpose_orders symbol {symbol!r} is outside the pool.")
+        if not isinstance(order, Mapping) or set(order) != {"purpose", "side", "amount"}:
+            raise ValueError("A purpose order requires purpose, side and amount.")
+        if order["purpose"] not in POSITION_PURPOSES or order["side"] not in ("buy", "sell"):
+            raise ValueError("A purpose order requires core or swing and buy or sell.")
+        amount = order["amount"]
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount <= 0:
+            raise ValueError("A purpose order amount must be finite and positive.")
+        normalized[symbol] = {**order, "amount": float(amount)}
+    return normalized
+
+
+class StockLots:
+    """Trusted FIFO acquisition ledger. The purposes partition actual shares."""
+
+    def __init__(
+        self, symbols: Sequence[str], persisted: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._lots = {
+            symbol: [dict(lot) for lot in (persisted or {}).get(symbol, [])]
+            for symbol in symbols
+        }
+
+    def evidence(self) -> dict[str, Any]:
+        return {
+            "purpose_positions": {
+                symbol: {purpose: self.quantity(symbol, purpose) for purpose in POSITION_PURPOSES}
+                for symbol in self._lots
+            },
+            "acquisition_lots": {
+                symbol: [dict(lot) for lot in lots] for symbol, lots in self._lots.items()
+            },
+        }
+
+    def quantity(self, symbol: str, purpose: str) -> float:
+        return math.fsum(
+            lot["quantity"] for lot in self._lots[symbol] if lot["position_purpose"] == purpose
+        )
+
+    def adjust_for_share_actions(
+        self, before: Mapping[str, float], after: Mapping[str, float],
+    ) -> None:
+        """Mirror quantity adjustments already applied by the stage's action engine."""
+        self.check_balances(before)
+        for symbol, lots in self._lots.items():
+            if before[symbol] == after[symbol]:
+                continue
+            ratio = after[symbol] / before[symbol]
+            for lot in lots:
+                lot["quantity"] *= ratio
+
+    def check_balances(self, shares: Mapping[str, float]) -> None:
+        for symbol, lots in self._lots.items():
+            total = math.fsum(lot["quantity"] for lot in lots)
+            if not math.isclose(shares[symbol], total, rel_tol=_EPSILON, abs_tol=_EPSILON):
+                raise ValueError(f"{symbol} shares do not reconcile to actual acquisition lots.")
+
+    def record(self, fill: dict[str, Any], purpose: str) -> None:
+        symbol = fill["symbol"]
+        lots = self._lots[symbol]
+        quantity = fill["quantity"]
+        items = []
+        if fill["side"] == "buy":
+            day = fill["date"]
+            item = {"lot_id": f"{symbol}:{day}:{purpose}", "acquired_on": day, "quantity": quantity}
+            lots.append({**item, "position_purpose": purpose})
+            items.append(item)
+        else:
+            for lot in lots:
+                if quantity <= _EPSILON:
+                    break
+                if lot["position_purpose"] != purpose:
+                    continue
+                taken = min(lot["quantity"], quantity)
+                items.append({
+                    "lot_id": lot["lot_id"], "acquired_on": lot["acquired_on"], "quantity": taken,
+                })
+                quantity -= taken
+                lot["quantity"] -= taken
+            if quantity > _EPSILON:
+                raise ValueError("Sale exceeds actual acquisition lots for its purpose.")
+            self._lots[symbol] = [lot for lot in lots if lot["quantity"] > _EPSILON]
+        fill.update(position_purpose=purpose, acquisition_lots=items)
 
 
 def normalize_lot_sizes(
@@ -237,14 +331,17 @@ def match_open_lot_day(
     symbol_order: Sequence[str] = ETF_SYMBOLS,
     fixed_amounts: Mapping[str, float] | None = None,
     cost_policy: Mapping[str, Any] | None = None,
+    stock_lots: StockLots | None = None,
+    purpose_orders: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, float], dict[str, float]]:
-    """Match pre-open target weights / fixed amounts at actual open with whole-lot rounding.
+    """Match target weights or amount instructions at actual open with whole-lot rounding.
 
     Sells execute first in ``symbol_order``; only realized net sell proceeds add to
     available cash. When any held symbol lacks an executable open, portfolio open
     equity is unknown: explicit full exits (``w_s == 0``) and explicit fixed-amount
     instructions still execute, while weight-dependent orders are unfilled with
-    ``equity_basis_unknown``. Remaining buy demands are scaled proportionally if
+    ``equity_basis_unknown``. A stock sale can consume only its own purpose's
+    acquisition lots. Remaining buy demands are scaled proportionally if
     they exceed available cash, then floored to whole lots without overspending.
     """
     ordered_symbols = tuple(symbol_order)
@@ -259,15 +356,21 @@ def match_open_lot_day(
         if amount is not None and float(amount) > _EPSILON
     }
     new_shares = {symbol: float(shares.get(symbol, 0.0)) for symbol in ordered_symbols}
+    purpose_orders = purpose_orders or {}
+    if purpose_orders and stock_lots is None:
+        raise ValueError("purpose_orders require a stock lot account.")
+    purposes = {symbol: purpose_orders.get(symbol, {}).get("purpose", "core") for symbol in ordered_symbols}
     current_cash = float(cash)
     starting_cash = current_cash
 
     required = [
         symbol
         for symbol in ordered_symbols
-        if weights.get(symbol, 0.0) > _EPSILON
-        or new_shares[symbol] > _EPSILON
-        or symbol in fixed_map
+        if symbol in purpose_orders
+    ] if purpose_orders else [
+        symbol
+        for symbol in ordered_symbols
+        if weights.get(symbol, 0.0) > _EPSILON or new_shares[symbol] > _EPSILON or symbol in fixed_map
     ]
     unfilled_reasons: dict[str, str] = {
         symbol: classify_unfilled_reason(raw_bars.get((day, symbol)))
@@ -291,10 +394,25 @@ def match_open_lot_day(
     buy_demands: dict[str, float] = {}
     target_amounts: dict[str, float] = {}
     target_sides: dict[str, str] = {}
+    requested_sells: dict[str, float] = {}
     for symbol in ordered_symbols:
         if symbol not in required:
             continue
         open_price = open_prices.get(symbol)
+        if purpose_orders:
+            order = purpose_orders[symbol]
+            amount = target_amounts[symbol] = order["amount"]
+            side = target_sides[symbol] = order["side"]
+            if open_price is not None:
+                if side == "buy":
+                    buy_demands[symbol] = amount
+                else:
+                    requested_sells[symbol] = amount / open_price
+                    sell_quantities[symbol] = (
+                        math.floor((requested_sells[symbol] + _EPSILON) / lots_map[symbol])
+                        * lots_map[symbol]
+                    )
+            continue
         if open_price is None:
             if symbol in fixed_map:
                 target_amounts[symbol] = fixed_map[symbol]
@@ -340,6 +458,17 @@ def match_open_lot_day(
             buy_demands[symbol] = delta
             target_amounts[symbol] = delta
             target_sides[symbol] = "buy"
+
+    sell_targets = dict(sell_quantities)
+    if stock_lots is not None:
+        for symbol, target in sell_targets.items():
+            available = stock_lots.quantity(symbol, purposes[symbol])
+            if available + _EPSILON < target:
+                unfilled_reasons[symbol] = "purpose_quantity_limit"
+                sell_quantities[symbol] = available
+        for symbol, requested in requested_sells.items():
+            if sell_targets[symbol] + _EPSILON < requested:
+                unfilled_reasons.setdefault(symbol, "lot_rounding_residual")
 
     day_fills: list[dict[str, Any]] = []
     costs = {"notional": 0.0, "fees": 0.0, "slippage": 0.0}
@@ -442,6 +571,10 @@ def match_open_lot_day(
     if -_CASH_TOLERANCE < current_cash < 0.0:
         current_cash = 0.0
 
+    if stock_lots is not None:
+        for fill in day_fills:
+            stock_lots.record(fill, purposes[fill["symbol"]])
+        stock_lots.check_balances(new_shares)
     fills_by_symbol = {fill["symbol"]: fill for fill in day_fills}
     traded = set(fills_by_symbol)
     lot_orders: list[dict[str, Any]] = []
@@ -451,7 +584,7 @@ def match_open_lot_day(
         open_price = open_prices.get(symbol)
         planned_side = target_sides.get(symbol)
         if open_price is None:
-            if planned_side == "sell":
+            if planned_side == "sell" and symbol not in purpose_orders:
                 target_quantity = float(new_shares[symbol])
                 executable_lots = target_quantity / lot_unit
             else:
@@ -462,8 +595,8 @@ def match_open_lot_day(
             executable_lots = target_lots[symbol]
             target_quantity = float(executable_lots * lot_unit)
             target_amount = target_amounts.get(symbol)
-        elif symbol in sell_quantities:
-            target_quantity = float(sell_quantities[symbol])
+        elif symbol in sell_targets:
+            target_quantity = float(sell_targets[symbol])
             executable_lots = target_quantity / lot_unit
             target_amount = target_amounts.get(symbol)
         elif symbol in unfilled_reasons:
@@ -510,6 +643,15 @@ def match_open_lot_day(
             "reason": reason,
             "status": order_status,
         }
+        if stock_lots is not None:
+            order["position_purpose"] = purposes[symbol]
+        if symbol in purpose_orders and planned_side == "sell":
+            requested = requested_sells.get(symbol)
+            order.update(
+                requested_quantity=requested,
+                unfilled_quantity=max(0.0, requested - actual_quantity) if requested is not None else None,
+                unfilled_amount=max(0.0, target_amount - actual_quantity * (open_price or 0.0)),
+            )
         lot_orders.append(order)
         if reason is not None:
             unfilled.append(

@@ -46,13 +46,36 @@ The January 3 sale adds 400 × 13 − 2.60, leaving 10,395.00 cash,
 5.00 total fees, and zero shares of both stocks.
 
 `tests/test_legacy_etf_artifacts_cli.py` is an opt-in cross-revision check:
-point `PRAJNATRADE_TEST_LEGACY_ETF_SRC` at the `src` directory from `bcf337f`
-or its integration parent `c5c0517`, then run
+point `PRAJNATRADE_TEST_LEGACY_ETF_SRC` at the `src` directory from `2bd3dcf`,
+`bcf337f`, or its integration parent `c5c0517`, then run
 `scripts/test.sh tests/test_legacy_etf_artifacts_cli.py -qs`. The test writes
 the initial snapshot, Campaign, local plugin identity, Validation receipt and
 first Shadow day with the historical CLI. It then verifies exact Discovery
 replay, formal revalidation eligibility and an appended Shadow day with the
 current CLI, without rewriting the existing ETF evidence.
+
+## Purpose-specific stock execution across Discovery and Shadow (#116)
+
+Run the offline public-CLI reconciliation:
+
+```bash
+PYTHONPATH=src PRAJNATRADE_TEST_CLI_SUBPROCESS=1 python -m pytest -qs \
+  tests/test_stock_discovery_cli.py -k purpose_stock_orders
+```
+
+Starting with 20,000 cash and a 10.00 unadjusted open, both stages record:
+
+| Execution session | Order and acquired/consumed lot | Core | Swing | Fee | Closing cash |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2099-01-02 | Buy 900 core; create `600001:2099-01-02:core` | 900 | 0 | 4.50 | 10,995.50 |
+| 2099-01-03 | Buy 100 swing; create `600001:2099-01-03:swing` | 900 | 100 | 0.50 | 9,995.00 |
+| 2099-01-04 | Request 300 swing; sell 100 from `600001:2099-01-03:swing` | 900 | 0 | 0.50 | 10,994.50 |
+
+The sale leaves 200 shares (2,000.00 gross) unfilled with
+`purpose_quantity_limit`; the original core lot is unchanged. The test
+prints both receipt locations and the reconciled fills and day records, checks
+total fees of 5.50, and confirms that a repeat Shadow update does not replace
+the committed day.
 
 ## Point-in-time dividend disclosures (#118)
 

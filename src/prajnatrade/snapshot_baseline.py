@@ -47,9 +47,11 @@ from prajnatrade.decision_window import (
     parse_strategy_output,
     scheduled_monthly_session,
     select_common_observations,
+    strategy_intent_fields,
 )
 from prajnatrade.dividend_facts import for_decision as dividend_facts_for_decision
 from prajnatrade.lot_execution import (
+    StockLots,
     classify_unfilled_reason,
     match_open_lot_day,
 )
@@ -324,6 +326,7 @@ def run_partition_strategy(
 
     actions = _index_actions(data["corporate_actions"])
     shares = {symbol: 0.0 for symbol in symbols}
+    stock_lots = StockLots(symbols) if stock_pool is not None else None
     cash = float(initial_cash)
     receivables: list[dict[str, Any]] = []
     unresolved_actions: dict[str, list[dict[str, str]]] = {
@@ -433,6 +436,8 @@ def run_partition_strategy(
                 )
                 if stateful_active:
                     plugin_progress.context(state)
+                if stock_lots is not None:
+                    state.update(stock_lots.evidence())
                 weights = strategy(history, state)
                 if stateful_active:
                     plugin_progress.accept(weights)
@@ -445,14 +450,9 @@ def run_partition_strategy(
                                 "date": day,
                                 "decision_date": day,
                                 "execution_date": day,
-                                "target_weights": normalized,
+                                **strategy_intent_fields(parsed_out),
                                 "purpose": parsed_out["purpose"],
                                 "cycle": parsed_out["cycle"],
-                                **(
-                                    {"fixed_amounts": parsed_out["fixed_amounts"]}
-                                    if parsed_out["fixed_amounts"]
-                                    else {}
-                                ),
                                 "total_return_values": (
                                     observation_values[observation_days[-1]]
                                     if observation_days
@@ -496,6 +496,7 @@ def run_partition_strategy(
         applied_actions_today: dict[str, list[dict[str, Any]]] = {
             symbol: [] for symbol in symbols
         }
+        before_actions = shares.copy() if stock_lots is not None else {}
         _apply_actions(
             day,
             actions.get(day, []),
@@ -513,7 +514,10 @@ def run_partition_strategy(
                 cash += item["amount"]
                 receivables.remove(item)
 
-        positive_order = pending is not None and _has_position(pending[1], symbols)
+        if stock_lots is not None:
+            stock_lots.adjust_for_share_actions(before_actions, shares)
+        day_fee = 0.0
+        positive_order = pending is not None and _opens_position(pending[0], symbols)
         if pending is not None:
             signal, weights = pending
             pending = None
@@ -547,6 +551,8 @@ def run_partition_strategy(
                     symbol_order=symbol_order or symbols,
                     fixed_amounts=signal.get("fixed_amounts"),
                     cost_policy=trading_cost_policy,
+                    stock_lots=stock_lots,
+                    purpose_orders=signal.get("purpose_orders"),
                 )
             elif execution_rule_version == ACTUAL_OPEN_RULES:
                 # Every required symbol matches on its own: one missing open no
@@ -601,7 +607,8 @@ def run_partition_strategy(
                             "evidence_id": open_source["evidence_id"],
                         }
             fills.extend(day_fills)
-            fees_paid += costs["fees"]
+            day_fee = costs["fees"]
+            fees_paid += day_fee
             slippage_paid += costs["slippage"]
             order_attempts.append(attempt)
             if stateful_active:
@@ -613,7 +620,7 @@ def run_partition_strategy(
                     bool(attempt.get("batch_complete"))
                     if execution_rule_version == ACTUAL_OPEN_LOT_RULES
                     else attempt.get("status") == "filled"
-                )
+                ) and "purpose_orders" not in signal
                 purpose = str(signal.get("purpose", "rebalance"))
                 (
                     rebalance_anchor_date,
@@ -627,7 +634,7 @@ def run_partition_strategy(
                     attempt=attempt,
                     batch_ok=batch_ok,
                     signal_date=signal["date"],
-                    target_weights=signal["target_weights"],
+                    target_weights=weights,
                     purpose=purpose,
                 )
                 if batch_ok:
@@ -672,6 +679,9 @@ def run_partition_strategy(
                 schema_version=resolved_schema_version,
                 symbols=symbols,
             )
+        if stock_lots is not None:
+            nav_point.update(stock_lots.evidence())
+            nav_point["fees"] = {"day": day_fee, "total": fees_paid}
         equity_curve.append(nav_point)
         valuation_gaps.extend(gaps)
 
@@ -814,6 +824,8 @@ def run_partition_strategy(
                 data.get("dividend_facts", []), obs_result["signal_cutoff"]
             )
             plugin_progress.context(state)
+            if stock_lots is not None:
+                state.update(stock_lots.evidence())
             raw_output = strategy(pd.DataFrame(history_rows), state)
             plugin_progress.accept(raw_output)
             parsed_output = parse_strategy_output(raw_output, signal_date=day, symbols=symbols)
@@ -841,7 +853,6 @@ def run_partition_strategy(
             normalized = parsed_output["weights"]
             purpose = parsed_output["purpose"]
             cycle = parsed_output["cycle"]
-            fixed_amounts = parsed_output["fixed_amounts"]
             if purpose == "monthly":
                 monthly_signal_cycle = day[:7]
             deferral_fields, active_deferral, monthly_deferrals = consume_monthly_deferral(
@@ -861,10 +872,9 @@ def run_partition_strategy(
             signal = {
                 "date": day,
                 "execution_date": next_session_day,
-                "target_weights": normalized,
+                **strategy_intent_fields(parsed_output),
                 "purpose": purpose,
                 "cycle": cycle,
-                **({"fixed_amounts": fixed_amounts} if fixed_amounts else {}),
                 **deferral_fields,
                 "total_return_values": obs_result["latest_values"],
                 "window": list(obs_days),
@@ -960,6 +970,8 @@ def run_partition_strategy(
         )
         if stateful_active:
             plugin_progress.context(state)
+        if stock_lots is not None:
+            state.update(stock_lots.evidence())
         weights = strategy(pd.DataFrame(history_rows), state)
         if stateful_active:
             plugin_progress.accept(weights)
@@ -971,14 +983,9 @@ def run_partition_strategy(
                     signal = {
                         "date": day,
                         "execution_date": sessions[day_index + 1],
-                        "target_weights": normalized,
+                        **strategy_intent_fields(parsed_out),
                         "purpose": parsed_out["purpose"],
                         "cycle": parsed_out["cycle"],
-                        **(
-                            {"fixed_amounts": parsed_out["fixed_amounts"]}
-                            if parsed_out["fixed_amounts"]
-                            else {}
-                        ),
                         "total_return_values": latest_values,
                         "window": list(window_days),
                     }
@@ -1170,6 +1177,12 @@ def _has_position(
     return any(weights_or_shares[symbol] > _EPSILON for symbol in symbols)
 
 
+def _opens_position(signal: Mapping[str, Any], symbols: Sequence[str]) -> bool:
+    if "purpose_orders" in signal:
+        return any(order["side"] == "buy" for order in signal["purpose_orders"].values())
+    return _has_position(signal["target_weights"], symbols)
+
+
 def _position_evidence(
     signals: list[dict[str, Any]],
     fills: list[dict[str, Any]],
@@ -1180,19 +1193,22 @@ def _position_evidence(
     execution_rule_version: str = NEXT_OPEN_RULES,
     symbols: Sequence[str] = ETF_SYMBOLS,
 ) -> dict[str, Any]:
-    positive = [signal for signal in signals if _has_position(signal["target_weights"], symbols)]
+    positive = [signal for signal in signals if _opens_position(signal, symbols)]
+    cash_targets = sum(
+        "target_weights" in signal and not _opens_position(signal, symbols) for signal in signals
+    )
     if invested_sessions:
         state = "initial_position_established"
     elif positive:
         state = "initial_position_not_established"
-    elif signals or ready_cash:
+    elif cash_targets or ready_cash:
         state = "intentional_cash"
     else:
         state = "no_position_signal"
     evidence = {
         "state": state,
         "positive_target_signals": len(positive),
-        "cash_target_signals": len(signals) - len(positive),
+        "cash_target_signals": cash_targets,
         "invested_sessions": invested_sessions,
         "first_position_signal_date": positive[0]["date"] if positive else None,
         "first_fill_date": fills[0]["date"] if fills else None,

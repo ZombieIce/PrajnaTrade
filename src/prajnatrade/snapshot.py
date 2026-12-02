@@ -692,6 +692,37 @@ def _read_json(path: Path) -> object:
         return json.load(file)
 
 
+def stock_pool_lots(stock_pool: object) -> dict[str, int]:
+    """Validate stock pool identity and return lot sizes in frozen security order."""
+    if not isinstance(stock_pool, dict) or set(stock_pool) != {
+        "version", "securities", "execution_policy"
+    }:
+        raise ValueError("stock_pool requires an explicit synthetic stock pool.")
+    if not isinstance(stock_pool["version"], str) or not stock_pool["version"].strip():
+        raise ValueError("stock_pool requires a version.")
+    if stock_pool["execution_policy"] != "actual-open-lot-v1":
+        raise ValueError("Unsupported stock_pool execution policy.")
+    securities = stock_pool["securities"]
+    if not isinstance(securities, list) or not securities:
+        raise ValueError("stock_pool requires securities.")
+    lots = {}
+    for security in securities:
+        if not isinstance(security, dict) or set(security) != {"symbol", "exchange", "lot_size"}:
+            raise ValueError("Invalid stock_pool security identity.")
+        if (
+            not isinstance(security["symbol"], str)
+            or not re.fullmatch(r"[0-9]{6}", security["symbol"])
+            or security["exchange"] not in ("SSE", "SZSE")
+            or type(security["lot_size"]) is not int
+            or security["lot_size"] <= 0
+        ):
+            raise ValueError("Invalid stock_pool security identity or lot size.")
+        if security["symbol"] in lots:
+            raise ValueError("Duplicate stock_pool symbol.")
+        lots[security["symbol"]] = security["lot_size"]
+    return lots
+
+
 def _prepare(
     data: object, *, authorized_history: dict[str, object] | None = None,
 ) -> tuple[dict, dict[str, dict]]:
@@ -700,35 +731,11 @@ def _prepare(
     stock_pool = data.get("stock_pool")
     symbols = ETF_SYMBOLS
     if "stock_pool" in data:
-        if is_real or not isinstance(stock_pool, dict) or set(stock_pool) != {
-            "version", "securities", "execution_policy"
-        }:
+        if is_real:
             raise ValueError("stock_pool requires an explicit synthetic stock pool.")
         if data.get("raw_price_basis") != "unadjusted":
             raise ValueError("Synthetic stock snapshots require unadjusted raw prices.")
-        if not isinstance(stock_pool["version"], str) or not stock_pool["version"].strip():
-            raise ValueError("stock_pool requires a version.")
-        if stock_pool["execution_policy"] != "actual-open-lot-v1":
-            raise ValueError("Unsupported stock_pool execution policy.")
-        securities = stock_pool["securities"]
-        if not isinstance(securities, list) or not securities:
-            raise ValueError("stock_pool requires securities.")
-        for security in securities:
-            if not isinstance(security, dict) or set(security) != {
-                "symbol", "exchange", "lot_size"
-            }:
-                raise ValueError("Invalid stock_pool security identity.")
-            if (
-                not isinstance(security["symbol"], str)
-                or not re.fullmatch(r"[0-9]{6}", security["symbol"])
-                or security["exchange"] not in ("SSE", "SZSE")
-                or type(security["lot_size"]) is not int
-                or security["lot_size"] <= 0
-            ):
-                raise ValueError("Invalid stock_pool security identity or lot size.")
-        symbols = tuple(security["symbol"] for security in securities)
-        if len(set(symbols)) != len(symbols):
-            raise ValueError("Duplicate stock_pool symbol.")
+        symbols = tuple(stock_pool_lots(stock_pool))
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
         raise ValueError("Sources must describe calendar, raw_bars, corporate_actions and derived.")

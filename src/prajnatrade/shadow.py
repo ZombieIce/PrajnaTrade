@@ -101,11 +101,13 @@ from prajnatrade.decision_window import (
     initial_strategy_state,
     maybe_trigger_monthly_deferral,
     scheduled_monthly_session,
+    strategy_intent_fields,
 )
 from prajnatrade.experiment import runtime_matches
 from prajnatrade.isolation import IsolationError
 from prajnatrade.lot_execution import (
     ACTUAL_OPEN_LOT_RULES,
+    StockLots,
     match_open_lot_day,
     normalize_lot_sizes,
 )
@@ -317,16 +319,23 @@ class Feed:
             snapshot.REAL_STATUSES if (is_real or is_v3) else TRADING_STATUSES
         )
         symbols = payload.get("symbols")
+        self.stock_pool = payload.get("stock_pool")
+        self.symbols = tuple(ETF_SYMBOLS)
+        if "stock_pool" in payload:
+            if is_real or payload.get("raw_price_basis") != "unadjusted":
+                raise ValueError("A stock Shadow feed requires synthetic unadjusted raw prices.")
+            self.symbols = tuple(snapshot.stock_pool_lots(self.stock_pool))
         if (
             not isinstance(symbols, list)
-            or len(symbols) != len(ETF_SYMBOLS)
-            or set(symbols) != set(ETF_SYMBOLS)
             or any(not isinstance(symbol, str) for symbol in symbols)
+            or len(symbols) != len(self.symbols)
+            or set(symbols) != set(self.symbols)
         ):
+            if self.stock_pool is not None:
+                raise ValueError("The Shadow feed symbols must match its stock pool.")
             raise ValueError(
                 "The Shadow Live feed must declare exactly the five ETF symbols."
             )
-        self.symbols = tuple(ETF_SYMBOLS)
 
         calendar = payload.get("calendar")
         if not isinstance(calendar, list) or not calendar:
@@ -357,7 +366,7 @@ class Feed:
             if not isinstance(row, dict):
                 raise ValueError("raw_bars rows must be objects.")
             session = _row_date(row, session_set, "raw_bars")
-            symbol = _row_symbol(row, "raw_bars")
+            symbol = _row_symbol(row, "raw_bars", self.symbols)
             _evidence(row, f"raw_bars {session} {symbol}")
             if row.get("trading_status") not in trading_statuses:
                 raise ValueError(
@@ -401,7 +410,7 @@ class Feed:
             if not isinstance(row, dict):
                 raise ValueError("derived rows must be objects.")
             session = _row_date(row, session_set, "derived")
-            symbol = _row_symbol(row, "derived")
+            symbol = _row_symbol(row, "derived", self.symbols)
             _evidence(row, f"derived {session} {symbol}")
             if "value" not in row:
                 raise ValueError(
@@ -423,7 +432,7 @@ class Feed:
             if not isinstance(raw_action, dict):
                 raise ValueError("corporate_actions rows must be objects.")
             session = _row_date(raw_action, session_set, "corporate_actions")
-            symbol = _row_symbol(raw_action, "corporate_actions")
+            symbol = _row_symbol(raw_action, "corporate_actions", self.symbols)
             kind = raw_action.get("type")
             if kind not in ACTIONS:
                 raise ValueError(f"Invalid corporate action type for {session} {symbol}.")
@@ -507,9 +516,9 @@ def _row_date(row: dict, sessions: set[str], kind: str) -> str:
     return session
 
 
-def _row_symbol(row: dict, kind: str) -> str:
+def _row_symbol(row: dict, kind: str, symbols: Sequence[str]) -> str:
     symbol = row.get("symbol")
-    if symbol not in ETF_SYMBOLS:
+    if symbol not in symbols:
         raise ValueError(f"Invalid symbol in {kind}.")
     return symbol
 
@@ -746,17 +755,19 @@ def export_daily_feed_from_payload(
         for row in payload.get("corporate_actions", [])
         if str(row.get("date")) <= cutoff_date
     ]
+    default_symbols = snapshot.stock_pool_lots(payload["stock_pool"]) if "stock_pool" in payload else ETF_SYMBOLS
     exported: dict[str, Any] = {
         "schema_version": payload.get("schema_version"),
         "data_kind": payload.get("data_kind"),
-        "symbols": list(payload.get("symbols", ETF_SYMBOLS)),
+        "symbols": list(payload.get("symbols", default_symbols)),
         "calendar": calendar,
         "raw_bars": raw_bars,
         "derived": derived,
         "corporate_actions": corporate_actions,
     }
-    if "raw_price_basis" in payload:
-        exported["raw_price_basis"] = payload["raw_price_basis"]
+    for key in ("raw_price_basis", "stock_pool"):
+        if key in payload:
+            exported[key] = payload[key]
     if "derivation" in payload:
         exported["derivation"] = dict(payload["derivation"])
     if "sources" in payload:
@@ -810,6 +821,8 @@ def build_daily_feed_from_snapshot(
         if envelope["schema_version"] >= 2:
             payload.setdefault("raw_price_basis", "unadjusted")
         manifest = snapshot.manifest(Path(snapshot_store), snapshot_id)
+        if "stock_pool" in manifest:
+            payload.update({key: manifest[key] for key in ("stock_pool", "symbols", "raw_price_basis")})
         if "evidence" in manifest and "evidence" not in payload:
             payload["evidence"] = manifest["evidence"]
     else:
@@ -1653,9 +1666,12 @@ def _opportunity_evidence(results: list[dict[str, Any]]) -> dict[str, Any]:
     with no fill at all (the state that is distinct from ``metrics_not_ready``).
     """
     order_status: dict[str, str] = {}
+    partially_filled: set[str] = set()
     for result in results:
         for order in result.get("orders", ()):
             order_status[order["order_id"]] = order["status"]
+            if order["status"] == "partially_filled":
+                partially_filled.add(order["order_id"])
     ordered = sorted(results, key=lambda result: result["date"])
     records: list[dict[str, Any]] = []
     for result in ordered:
@@ -1685,6 +1701,7 @@ def _opportunity_evidence(results: list[dict[str, Any]]) -> dict[str, Any]:
                     "unresolved": unresolved,
                     "intent_without_fill": bool(
                         order_ids and not filled and not unresolved and unfilled
+                        and not partially_filled.intersection(order_ids)
                     ),
                 }
             )
@@ -1848,7 +1865,13 @@ def report_valuation(
     date = frozen["date"]
     raw = frozen["session"]["raw_bars"]
     prior = frozen["previous"]
-    shares = {symbol: float(result["positions"][symbol]["quantity"]) for symbol in ETF_SYMBOLS}
+    symbols = tuple(raw) if "acquisition_lots" in result else ETF_SYMBOLS
+    shares = {symbol: float(result["positions"][symbol]["quantity"]) for symbol in symbols}
+    if "acquisition_lots" in result:
+        lots = StockLots(symbols, result["acquisition_lots"])
+        lots.check_balances(shares)
+        if lots.evidence()["purpose_positions"] != result["purpose_positions"]:
+            raise ValueError(f"Stock purposes differ from actual acquisition lots on {date}.")
     policy = valuation_policy_version(frozen["execution"]["execution_rules"])
     data_kind = frozen.get("data_kind", DATA_KIND)
     schema = frozen.get("feed_schema_version")
@@ -2713,14 +2736,44 @@ def _execution_settings(
             f"The release artifact declares unsupported execution rules {rule_version!r}.",
         )
     lot_extra: dict[str, Any] = {}
+    stock_pool = None
+    if isinstance(exec_rules_obj, Mapping) and "stock_universe" in exec_rules_obj:
+        universe = exec_rules_obj["stock_universe"]
+        try:
+            stock_pool = universe["stock_pool"]
+            stock_lots = snapshot.stock_pool_lots(stock_pool)
+            if (
+                artifact["scope"] != "synthetic"
+                or "plugin_registry" not in runtime
+                or rule_version != stock_pool["execution_policy"]
+                or val_policy != STRICT_CLOSE_VALUATION
+                or universe["raw_price_basis"] != "unadjusted"
+                or execution.get("initial_positions")
+            ):
+                raise ValueError("Stock Shadow requires a synthetic, cash-start plugin release.")
+        except (KeyError, AttributeError, TypeError, ValueError) as error:
+            raise _Blocked("RELEASE_INVALID", f"Invalid stock Shadow execution settings: {error}") from error
     if rule_version == ACTUAL_OPEN_LOT_RULES:
         exec_block = (
             exec_rules_obj.get("execution", {})
             if isinstance(exec_rules_obj, Mapping)
             else {}
         )
-        lot_extra["lot_sizes"] = normalize_lot_sizes(exec_block.get("lot_sizes"))
-        lot_extra["symbol_order"] = list(exec_block.get("symbol_order", ETF_SYMBOLS))
+        if stock_pool is not None:
+            try:
+                if (
+                    not isinstance(exec_block, Mapping)
+                    or exec_block.get("symbol_order") != list(stock_lots)
+                    or exec_block.get("lot_sizes") != stock_lots
+                    or normalize_lot_sizes(exec_block["lot_sizes"], symbols=tuple(stock_lots)) != stock_lots
+                ):
+                    raise ValueError("Execution symbol order and lots must match the frozen stock pool.")
+            except ValueError as error:
+                raise _Blocked("RELEASE_INVALID", str(error)) from error
+            lot_extra.update(lot_sizes=stock_lots, symbol_order=list(stock_lots), stock_pool=stock_pool)
+        else:
+            lot_extra["lot_sizes"] = normalize_lot_sizes(exec_block.get("lot_sizes"))
+            lot_extra["symbol_order"] = list(exec_block.get("symbol_order", ETF_SYMBOLS))
         if exec_block.get("trading_cost_policy") is not None:
             from prajnatrade.lot_execution import normalize_trading_cost_policy
 
@@ -2806,6 +2859,8 @@ def _apply_clean_start_migration(
     ).fetchone()
     if mig_row is None or mig_row[0] != "clean_start":
         return execution, prior, start_index, None
+    if "stock_pool" in execution:
+        raise _Blocked("RELEASE_INVALID", "Stock Shadow doesn't support clean-start migration.")
     new_start = mig_row[1]
     if last_committed is not None and (new_start is None or last_committed >= new_start):
         return execution, prior, start_index, None
@@ -2879,6 +2934,8 @@ def _run_version(
             f"This release requires a {artifact['scope']} Shadow Live feed.",
         )
     execution = _execution_settings(artifact, plugin_registry=plugin_registry)
+    if execution.get("stock_pool") != feed.stock_pool:
+        raise _Blocked("FEED_POOL_MISMATCH", "The Shadow feed stock pool must match the release.")
     try:
         states = {
             session: release.state_at(store, release_id, session)
@@ -3048,6 +3105,8 @@ def _committed_entry(
             "quantity": order.get("quantity"),
             "status": order["status"],
             "reason": order["reason"],
+            **({"lot_execution": order["lot_execution"]}
+               if "purpose_order" in order and "lot_execution" in order else {}),
         }
         for order in result["orders"]
         if order["status"] not in ("filled", "no_trade_required")
@@ -3073,9 +3132,15 @@ def _initial_strategy_state() -> dict[str, Any]:
     return initial_strategy_state()
 
 
+def _execution_symbols(execution: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(execution["symbol_order"]) if "stock_pool" in execution else ETF_SYMBOLS
+
+
 def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
     initial = float(execution["initial_cash"])
     init_pos = execution.get("initial_positions") or {}
+    symbols = _execution_symbols(execution)
+    stock_lots = StockLots(symbols) if "stock_pool" in execution else None
     stateful_active = (
         execution.get("decision_policy") is not None
         or execution.get("execution_rule_version") == ACTUAL_OPEN_LOT_RULES
@@ -3083,7 +3148,8 @@ def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
     return {
         "date": None,
         "cash": initial,
-        "positions": {symbol: float(init_pos.get(symbol, 0.0)) for symbol in ETF_SYMBOLS},
+        "positions": {symbol: float(init_pos.get(symbol, 0.0)) for symbol in symbols},
+        **(stock_lots.evidence() if stock_lots is not None else {}),
         "receivables": [],
         "booked_dividends": [],
         "deficit_revision_ids": [],
@@ -3145,8 +3211,10 @@ def _prior_from_result(
         "cash": float(result["cash"]),
         "positions": {
             symbol: float(result["positions"][symbol]["quantity"])
-            for symbol in ETF_SYMBOLS
+            for symbol in (result["positions"] if "acquisition_lots" in result else ETF_SYMBOLS)
         },
+        **({key: result[key] for key in ("purpose_positions", "acquisition_lots")}
+           if "acquisition_lots" in result else {}),
         "receivables": [dict(item) for item in result["dividends"]["receivables"]],
         "booked_dividends": [
             dict(item) for item in result["dividends"].get("booked", [])
@@ -3163,7 +3231,8 @@ def _prior_from_result(
         # The last signal target, carried across no-signal days.  Old committed
         # rows predate this field; their same-day signal is the best fallback.
         "signal_target": result.get("signal_target")
-        or (result.get("signal") or {}).get("target_weights"),
+        or ((result.get("signal") or {}).get("target_weights")
+            if "acquisition_lots" not in result else None),
         "start_date": result["progress"]["start_date"],
         "last_committed_date": result["date"],
         "committed_at": committed_at,
@@ -3283,14 +3352,14 @@ def _build_input(
     """Assemble the complete deterministic input body and its completeness report."""
     session = feed.sessions[index]
     next_session = feed.next_session(session)
-    raw = {symbol: feed.raw.get((session, symbol)) for symbol in ETF_SYMBOLS}
+    raw = {symbol: feed.raw.get((session, symbol)) for symbol in feed.symbols}
     actions = list(feed.actions_by_date.get(session, ()))
     window_size = execution["signal_window_sessions"]
     window_sessions = list(feed.sessions[max(0, index - window_size + 1) : index + 1])
     derived_window = [
         {"session": day, "symbol": symbol, "row": feed.derived.get((day, symbol))}
         for day in window_sessions
-        for symbol in ETF_SYMBOLS
+        for symbol in feed.symbols
     ]
     open_cutoff = _session_open(session)
     close_cutoff = _session_close(session)
@@ -3304,7 +3373,7 @@ def _build_input(
     buy_symbols = {
         order["symbol"]
         for order in pending
-        if order.get("symbol") in ETF_SYMBOLS
+        if order.get("symbol") in feed.symbols
         and (
             order.get("side") == "buy"
             or (
@@ -3471,6 +3540,7 @@ def _build_input(
             reqs,
             data_kind=feed.data_kind,
             schema_version=feed.schema_version,
+            symbols=feed.symbols,
         )
         if signal_due:
             if dec_window["signal_status"] == "paused":
@@ -3875,10 +3945,14 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     slippage_rate = float(execution["slippage_bps"]) / 10_000.0
     open_cutoff = _session_open(session)
     close_cutoff = _session_close(session)
+    symbols = _execution_symbols(execution)
+    stock_lots = (
+        StockLots(symbols, prior["acquisition_lots"]) if "stock_pool" in execution else None
+    )
 
     cash = float(prior["cash"])
     shares = {
-        symbol: float(prior["positions"].get(symbol, 0.0)) for symbol in ETF_SYMBOLS
+        symbol: float(prior["positions"].get(symbol, 0.0)) for symbol in symbols
     }
     receivables = [dict(item) for item in prior["receivables"]]
     fees_total = float(prior["fees_total"])
@@ -3894,7 +3968,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     applied: list[dict[str, Any]] = []
     booked = [dict(item) for item in prior.get("booked_dividends", [])]
     applied_actions_today: dict[str, list[dict[str, Any]]] = {
-        symbol: [] for symbol in ETF_SYMBOLS
+        symbol: [] for symbol in symbols
     }
     if val_policy == CARRY_FORWARD_SUSPENDED_VALUATION:
         ordered_actions: list[dict[str, Any]] = []
@@ -4152,6 +4226,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     day_fees = 0.0
     day_slippage = 0.0
     settlement_extra: dict[str, Any] = {}
+    if stock_lots is not None:
+        stock_lots.adjust_for_share_actions(start_shares, shares)
     dec_policy_init = execution.get("decision_policy")
     stateful_active = dec_policy_init is not None or rule_version == ACTUAL_OPEN_LOT_RULES
     monthly_deferral_enabled = bool(
@@ -4213,6 +4289,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 "persisted_at": committed_at,
                 "target_weight": order.get("target_weight"),
                 **({"fixed_amount": order["fixed_amount"]} if "fixed_amount" in order else {}),
+                **({"purpose_order": order["purpose_order"]} if "purpose_order" in order else {}),
                 "date": session,
                 "status": None,
                 "reason": None,
@@ -4235,8 +4312,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 timely_orders.append((order, base_record))  # type: ignore[arg-type]
 
         if timely_orders:
-            weights_map = {symbol: 0.0 for symbol in ETF_SYMBOLS}
+            weights_map = dict.fromkeys(symbols, 0.0)
             fixed_map: dict[str, float] = {}
+            purpose_orders: dict[str, dict[str, Any]] = {}
             record_by_symbol: dict[str, dict[str, Any]] = {}
             order_by_symbol: dict[str, dict[str, Any]] = {}
             for order, base_record in timely_orders:  # type: ignore[misc]
@@ -4245,6 +4323,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 record_by_symbol[sym] = base_record
                 if order.get("order_sizing_mode") == "fixed_amount":
                     fixed_map[sym] = float(order["fixed_amount"])
+                elif order.get("order_sizing_mode") == "purpose_amount":
+                    purpose_orders[sym] = order["purpose_order"]
                 else:
                     weights_map[sym] = float(order.get("target_weight") or 0.0)
             open_prices = {
@@ -4258,7 +4338,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     )
                     else None
                 )
-                for symbol in ETF_SYMBOLS
+                for symbol in symbols
                 if (row := raw.get(symbol)) is not None
             }
             session_bars = {
@@ -4285,6 +4365,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 symbol_order=symbol_order,
                 fixed_amounts=fixed_map or None,
                 cost_policy=execution.get("trading_cost_policy"),
+                stock_lots=stock_lots,
+                purpose_orders=purpose_orders,
             )
             fill_by_symbol: dict[str, dict[str, Any]] = {}
             for fill in day_fills:
@@ -4323,6 +4405,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     )
                     if base_record["status"] == "cash_constrained":
                         base_record["reason"] = "cash_constrained"
+                    elif sym in unfilled_map:
+                        base_record["status"] = "partially_filled"
+                        base_record["reason"] = unfilled_map[sym]
                     base_record["fill"] = matched
                 elif sym in unfilled_map:
                     base_record["status"] = "unfilled"
@@ -4344,6 +4429,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 "daily_simulation_assumptions": attempt["daily_simulation_assumptions"],
                 "lot_orders": attempt.get("lot_orders", []),
             }
+            if stock_lots is not None:
+                settlement_extra["settlement_attempt"] = attempt
             if stateful_active:
                 sig_date_att = str(attempt["signal_date"])
                 target_w = sig_meta.get("weights") or weights_map
@@ -4358,7 +4445,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     last_filled_target=last_filled_target,
                     last_monthly_filled_target=last_monthly_filled_target,
                     attempt=attempt,
-                    batch_ok=bool(attempt["batch_complete"]),
+                    batch_ok=bool(attempt["batch_complete"]) and not purpose_orders,
                     signal_date=sig_date_att,
                     target_weights=target_w,
                     purpose=att_purpose,
@@ -4592,7 +4679,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
         and previous_order_attempted is not None
         and previous_order_attempted.get("date") == session
     ):
-        plugin_progress.record(previous_order_attempted, fills)
+        plugin_progress.record(settlement_extra.get("settlement_attempt", previous_order_attempted), fills)
 
     _failpoint("shadow_after_fills")
 
@@ -4707,7 +4794,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     else:
         positions = {}
         market_value = 0.0
-        for symbol in ETF_SYMBOLS:
+        for symbol in symbols:
             quantity = shares[symbol]
             row = raw.get(symbol)
             close: float | None = None
@@ -4788,6 +4875,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     shares,
                     cash,
                     receivable_total,
+                    symbols=symbols,
                 )
                 deferral_ctx = (
                     active_deferral
@@ -4811,6 +4899,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     last_monthly_filled_target=last_monthly_filled_target,
                     history_windows=dw["windows"],
                     monthly_deferral=deferral_ctx,
+                    symbols=symbols,
                 )
                 try:
                     strategy = make_strategy(
@@ -4820,6 +4909,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                         plugin_registry=execution.get("plugin_registry"),
                     )
                     plugin_progress.context(strategy_state_ctx)
+                    if stock_lots is not None:
+                        strategy_state_ctx.update(stock_lots.evidence())
                     raw_output = strategy(pd.DataFrame(history_rows), strategy_state_ctx)
                     plugin_progress.accept(raw_output)
                 except IsolationError as error:
@@ -4836,7 +4927,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                         f"The frozen strategy failed on the after-close signal input: {error}",
                     ) from error
                 try:
-                    parsed_output = parse_strategy_output(raw_output, signal_date=session)
+                    parsed_output = parse_strategy_output(raw_output, signal_date=session, symbols=symbols)
                 except ValueError as error:
                     raise _Blocked(
                         "strategy_error",
@@ -4847,6 +4938,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     purpose = parsed_output["purpose"]
                     cycle = parsed_output["cycle"]
                     fixed_amounts = parsed_output["fixed_amounts"]
+                    purpose_orders = parsed_output.get("purpose_orders")
                     if purpose == "monthly":
                         monthly_signal_cycle = session[:7]
                     deferral_fields, active_deferral, monthly_deferrals = consume_monthly_deferral(
@@ -4866,10 +4958,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     signal = {
                         "date": session,
                         "execution_date": next_session,
-                        "target_weights": normalized,
+                        **strategy_intent_fields(parsed_output),
                         "purpose": purpose,
                         "cycle": cycle,
-                        **({"fixed_amounts": fixed_amounts} if fixed_amounts else {}),
                         **deferral_fields,
                         "total_return_values": dw["latest_values"],
                         "window": list(obs_dates),
@@ -4885,6 +4976,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                             normalized,
                             shares,
                             fixed_amounts=fixed_amounts,
+                            purpose_orders=purpose_orders,
                             symbol_order=execution.get("symbol_order", ETF_SYMBOLS),
                         )
                     else:
@@ -4897,7 +4989,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                             fee_rate,
                             slippage_rate,
                         )
-                    target_changed = _target_changed(prior.get("signal_target"), normalized)
+                    target_changed = bool(purpose_orders) or _target_changed(
+                        prior.get("signal_target"), normalized, symbols=symbols,
+                    )
                     if not next_orders and not target_changed:
                         signal["opportunity"] = {
                             "due": False,
@@ -4976,6 +5070,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                         shares,
                         cash,
                         receivable_total,
+                        symbols=symbols,
                     )
                     state_arg = build_strategy_state(
                         signal_date=session,
@@ -4988,11 +5083,14 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                         previous_order_attempted=previous_order_attempted,
                         last_filled_target=last_filled_target,
                         last_monthly_filled_target=last_monthly_filled_target,
+                        symbols=symbols,
                     )
                 else:
                     state_arg = {"cash": cash, "shares": dict(shares), "equity": nav}
                 if stateful_active:
                     plugin_progress.context(state_arg)
+                if stock_lots is not None:
+                    state_arg.update(stock_lots.evidence())
                 weights = strategy(pd.DataFrame(history_rows), state_arg)
                 if stateful_active:
                     plugin_progress.accept(weights)
@@ -5011,11 +5109,12 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 ) from error
             if weights is not None:
                 fixed_amounts = None
+                purpose_orders = None
                 purpose = "rebalance"
                 cycle = session[:7]
                 try:
                     if stateful_active:
-                        parsed_out = parse_strategy_output(weights, signal_date=session)
+                        parsed_out = parse_strategy_output(weights, signal_date=session, symbols=symbols)
                         if parsed_out is None:
                             normalized = None
                         else:
@@ -5023,6 +5122,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                             purpose = parsed_out["purpose"]
                             cycle = parsed_out["cycle"]
                             fixed_amounts = parsed_out["fixed_amounts"]
+                            purpose_orders = parsed_out.get("purpose_orders")
                     else:
                         normalized = _validate_weights(weights)
                 except ValueError as error:
@@ -5041,9 +5141,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     signal = {
                         "date": session,
                         "execution_date": next_session,
-                        "target_weights": normalized,
+                        **(strategy_intent_fields(parsed_out) if stateful_active else {"target_weights": normalized}),
                         **({"purpose": purpose, "cycle": cycle} if stateful_active else {}),
-                        **({"fixed_amounts": fixed_amounts} if fixed_amounts else {}),
                         "total_return_values": latest_values,
                         "window": list(window["sessions"]),
                     }
@@ -5053,6 +5152,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                             normalized,
                             shares,
                             fixed_amounts=fixed_amounts,
+                            purpose_orders=purpose_orders,
                             symbol_order=execution.get("symbol_order", ETF_SYMBOLS),
                         )
                     else:
@@ -5065,7 +5165,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                             fee_rate,
                             slippage_rate,
                         )
-                    target_changed = _target_changed(prior.get("signal_target"), normalized)
+                    target_changed = bool(purpose_orders) or _target_changed(
+                        prior.get("signal_target"), normalized, symbols=symbols,
+                    )
                     if not next_orders and not target_changed:
                         # The target required no order and did not change: record the
                         # reason in the signal diagnostics, never an opportunity.
@@ -5150,6 +5252,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
         "fills": fills,
         "cash": cash,
         "positions": positions,
+        **(stock_lots.evidence() if stock_lots is not None else {}),
         "market_value": market_value,
         "dividend_receivables": receivable_total,
         "nav": nav,
@@ -5177,7 +5280,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
             else {}
         ),
         "signal_target": (
-            normalized if signal is not None else prior.get("signal_target")
+            normalized if signal is not None and "purpose_orders" not in signal
+            else prior.get("signal_target")
         ),
         "opportunities": opportunities,
         **({"strategy_execution_evidence": invocations} if invocations else {}),
@@ -5194,6 +5298,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
 
 def _target_changed(
     previous: Mapping[str, float] | None, current: Mapping[str, float],
+    *, symbols: Sequence[str] = ETF_SYMBOLS,
 ) -> bool:
     """Whether a signal is a real target change rather than price drift.
 
@@ -5203,10 +5308,10 @@ def _target_changed(
     counts; an initial all-cash target is not an opportunity to trade.
     """
     if previous is None:
-        return any(float(current.get(symbol, 0.0)) > _EPSILON for symbol in ETF_SYMBOLS)
+        return any(float(current.get(symbol, 0.0)) > _EPSILON for symbol in symbols)
     return any(
         abs(float(current.get(asset, 0.0)) - float(previous.get(asset, 0.0))) > 1e-12
-        for asset in (*ETF_SYMBOLS, CASH)
+        for asset in (*symbols, CASH)
     )
 
 
@@ -5319,6 +5424,7 @@ def _next_open_lot_orders(
     shares: dict[str, float],
     *,
     fixed_amounts: Mapping[str, float] | None = None,
+    purpose_orders: Mapping[str, Mapping[str, Any]] | None = None,
     symbol_order: Sequence[str] = ETF_SYMBOLS,
 ) -> list[dict[str, Any]]:
     """Freeze pre-open target-weight / fixed-amount instructions without close sizing."""
@@ -5339,6 +5445,26 @@ def _next_open_lot_orders(
     }
     orders: list[dict[str, Any]] = []
     for symbol in symbol_order:
+        if purpose_orders:
+            if symbol not in purpose_orders:
+                continue
+            order = purpose_orders[symbol]
+            identity = {
+                "version_id": body["version_id"],
+                "signal_date": session,
+                "symbol": symbol,
+                "order_sizing_mode": "purpose_amount",
+                "side": order["side"],
+                "purpose_order": dict(order),
+            }
+            orders.append({
+                **identity,
+                "order_id": "ord-" + _hash(identity)[:32],
+                "execution_date": next_session,
+                "submitted_at": submitted_at,
+                "deadline": deadline.isoformat(),
+            })
+            continue
         weight = float(weights.get(symbol, 0.0))
         held = float(shares.get(symbol, 0.0))
         if symbol in fixed_map:

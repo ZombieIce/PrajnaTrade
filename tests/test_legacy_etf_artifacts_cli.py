@@ -1,4 +1,4 @@
-"""Verify public CLI compatibility using artifacts written by a pre-stock checkout."""
+"""Verify public CLI compatibility using ETF artifacts from a historical checkout."""
 
 import json
 import os
@@ -14,10 +14,10 @@ from test_version_review_cli import observation_input
 
 
 @pytest.mark.parametrize("formal", [False, True], ids=("discovery-replay", "formal-and-shadow"))
-def test_pre_stock_etf_artifacts_continue_on_current_cli(tmp_path: Path, formal: bool) -> None:
+def test_historical_etf_artifacts_continue_on_current_cli(tmp_path: Path, formal: bool) -> None:
     legacy_src = os.environ.get("PRAJNATRADE_TEST_LEGACY_ETF_SRC")
     if not legacy_src:
-        pytest.skip("Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from bcf337f or c5c0517.")
+        pytest.skip("Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.")
     old_cli = partial(cli, env=cli_env(PYTHONPATH=legacy_src), use_subprocess=True)
     new_cli = partial(cli, use_subprocess=True)
 
