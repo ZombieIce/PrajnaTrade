@@ -437,11 +437,24 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     candidate_lookup.add_argument("--project", required=True, type=Path)
     candidate_lookup.add_argument("--candidate-id", required=True)
 
-    data = commands.add_parser("data", help="inspect and validate local datasets")
+    data = commands.add_parser("data", help="replay, verify, and export local datasets")
     data_commands = data.add_subparsers(dest="data_command", required=True)
     validate = data_commands.add_parser("validate", help="validate CSV or Parquet bars")
     _add_data_arguments(validate)
     validate.add_argument("--calendar", type=Path, help="CSV of expected trading dates")
+
+    sync_data = data_commands.add_parser("sync", help="archive offline evidence and publish a Parquet build")
+    sync_data.add_argument("--data-root", required=True, type=Path)
+    sync_data.add_argument("--input", required=True, type=Path)
+    for action, help_text in (
+        ("verify", "verify archived evidence and a Parquet build"),
+        ("export-snapshot", "export a verified build in the Snapshot JSON format"),
+    ):
+        replay_action = data_commands.add_parser(action, help=help_text)
+        replay_action.add_argument("--data-root", required=True, type=Path)
+        replay_action.add_argument("--build-id", help="pin this build instead of the current one")
+        if action == "export-snapshot":
+            replay_action.add_argument("--output", required=True, type=Path)
 
     snapshots = commands.add_parser("snapshot", help="seal and inspect shared snapshots")
     snapshot_commands = snapshots.add_subparsers(dest="snapshot_command", required=True)
@@ -1264,6 +1277,17 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
             return 0
 
         if args.command == "data":
+            if args.data_command != "validate":
+                from prajnatrade import local_data
+
+                if args.data_command == "sync":
+                    result = local_data.sync(args.data_root, args.input)
+                elif args.data_command == "verify":
+                    result = local_data.verify(args.data_root, args.build_id)
+                else:
+                    result = local_data.export_snapshot(args.data_root, args.output, args.build_id)
+                print(json.dumps(result, sort_keys=True, allow_nan=False))
+                return 0
             from prajnatrade.data import load_bars, validate_calendar
 
             dataset = load_bars(args.data, args.price_basis)
