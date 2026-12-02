@@ -977,7 +977,9 @@ source observations were available by that signal's frozen cutoff. Each
 observation preserves its source currency and amount unit, with an additional
 `amount_per_share` normalized in that same currency; no FX conversion is
 inferred. `conflict_fields` and per-observation `missing_fields` keep
-disagreements and incomplete notices visible to the plugin.
+disagreements and incomplete notices visible to the plugin. Normalized amount
+conflicts are checked within each known currency; reporting a different
+currency does not hide a disagreement between two sources in the same currency.
 
 With `actual-open-lot-v1` or an after-close decision policy, a local plugin receives
 `state["plugin_state"]` (initially `{}`) and `state["settlements"]`. Each

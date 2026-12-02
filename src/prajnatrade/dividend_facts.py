@@ -68,14 +68,19 @@ def _observation(fact: dict[str, Any]) -> dict[str, Any]:
 
 
 def _conflicts(observations: list[dict[str, Any]]) -> list[str]:
+    amounts_by_currency: dict[str, set[float]] = {}
+    for row in observations:
+        currency, amount = row.get("currency"), row["amount_per_share"]
+        if currency is not None and amount is not None:
+            amounts_by_currency.setdefault(currency, set()).add(amount)
+
     conflicts = []
     for field in _CONFLICT_FIELDS:
-        values = {row[field] for row in observations if row.get(field) is not None}
         if field == "amount_per_share":
-            currencies = {row["currency"] for row in observations if row.get("currency")}
-            if len(currencies) > 1:
-                continue
-        if len(values) > 1:
+            conflicting = any(len(amounts) > 1 for amounts in amounts_by_currency.values())
+        else:
+            conflicting = len({row[field] for row in observations if row.get(field) is not None}) > 1
+        if conflicting:
             conflicts.append(field)
     return conflicts
 
