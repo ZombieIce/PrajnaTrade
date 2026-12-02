@@ -51,6 +51,7 @@ STATUS_EVIDENCE_KINDS = (
     "resumption_notice",
     "trading_status_notice",
 )
+STOCK_EXECUTION_PRECHECK = "sealed-market-execution-v1"
 EXECUTION_EVIDENCE_CLASSIFICATION_VERSION = 2
 EXECUTION_EVIDENCE_POLICY = {
     "classification_version": EXECUTION_EVIDENCE_CLASSIFICATION_VERSION,
@@ -755,6 +756,11 @@ def _prepare(
         if data.get("raw_price_basis") != "unadjusted":
             raise ValueError("Stock snapshots require unadjusted raw prices.")
         symbols = tuple(stock_pool_lots(stock_pool))
+    precheck = data.get("stock_execution_precheck")
+    if "stock_execution_precheck" in data and (
+        stock_pool is None or schema_version != 3 or precheck != STOCK_EXECUTION_PRECHECK
+    ):
+        raise ValueError("Stock execution precheck requires a supported schema-3 stock policy.")
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
         raise ValueError("Sources must describe calendar, raw_bars, corporate_actions and derived.")
@@ -1067,6 +1073,8 @@ def _prepare(
     if stock_pool is not None:
         manifest["stock_pool"] = stock_pool
         manifest["raw_price_basis"] = "unadjusted"
+        if precheck is not None:
+            manifest["stock_execution_precheck"] = precheck
     if records[DIVIDEND_FACTS]:
         manifest["content_hashes"][DIVIDEND_FACTS] = _hash([
             row for row in records[DIVIDEND_FACTS] if row["date"] <= end
