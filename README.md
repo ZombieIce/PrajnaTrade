@@ -119,7 +119,20 @@ an `execution_policy` of `actual-open-lot-v1`, and a `securities` array of
 `symbol`, `exchange` (`SSE` or `SZSE`), and positive integer `lot_size` objects.
 They must declare `raw_price_basis: "unadjusted"` and coverage for exactly
 those symbols. The sealed manifest fingerprints the pool and its coverage.
-Stock Campaigns and Discovery execution are not yet supported.
+`campaign create` takes the execution rule and lot sizes from that manifest
+and rejects conflicting rules and lot overrides. Register a local strategy
+with `plugin register`, submit it with `experiment submit`, and retrieve the
+receipt with `experiment status`. The same pool is used for the Campaign's
+equal-weight comparator, strategy history and output, matching, and simulated
+account. The receipt includes sealed coverage and price basis, lot attempts
+and fills, and daily cash and per-symbol holdings. An output naming an
+out-of-pool stock fails rather than silently dropping the symbol.
+
+This path is synthetic, cash-start Discovery only, using strict-close
+valuation. It reuses the actual-open lot matcher and its daily simulation
+assumptions, not a complete A-share market-rule model. Stock purposes and lots
+of acquired holdings, formal Validation, and Shadow are not enabled here.
+ETF snapshots and existing receipts retain their original identities.
 
 #### Authorized full-history rounds (#61)
 

@@ -473,12 +473,13 @@ def build_strategy_state(
     last_monthly_filled_target: Mapping[str, float] | None = None,
     history_windows: Mapping[str, Sequence[str]] | None = None,
     monthly_deferral: Mapping[str, Any] | None = None,
+    symbols: Sequence[str] = ETF_SYMBOLS,
 ) -> dict[str, Any]:
     """Build the canonical point-in-time strategy state dict shared across stages."""
     month_session, week_start = _month_session_and_week_start(signal_date, sessions)
     state: dict[str, Any] = {
         "cash": float(cash),
-        "shares": {symbol: float(shares.get(symbol, 0.0)) for symbol in ETF_SYMBOLS},
+        "shares": {symbol: float(shares.get(symbol, 0.0)) for symbol in symbols},
         "equity": float(equity) if equity is not None else None,
         "signal_date": signal_date,
         "month_session": month_session,
@@ -501,14 +502,20 @@ def build_strategy_state(
     return state
 
 
-def _validate_target_weights(weights: Mapping[str, Any]) -> dict[str, float]:
+def _validate_target_weights(
+    weights: Mapping[str, Any], symbols: Sequence[str] = ETF_SYMBOLS,
+) -> dict[str, float]:
     if not isinstance(weights, Mapping):
         raise ValueError("Strategy must return a mapping of asset weights or None.")
-    unknown = sorted(set(weights) - set((*ETF_SYMBOLS, CASH)))
+    unknown = set(weights) - {*symbols, CASH}
     if unknown:
-        raise ValueError(f"Strategy returned unsupported assets: {', '.join(unknown)}.")
+        if symbols != ETF_SYMBOLS:
+            raise ValueError(
+                f"Strategy returned symbols outside the pool: {', '.join(sorted(map(str, unknown)))}."
+            )
+        raise ValueError(f"Strategy returned unsupported assets: {', '.join(sorted(unknown))}.")
     normalized: dict[str, float] = {}
-    for symbol in (*ETF_SYMBOLS, CASH):
+    for symbol in (*symbols, CASH):
         raw = weights.get(symbol, 0.0)
         try:
             weight = float(raw)
@@ -518,7 +525,8 @@ def _validate_target_weights(weights: Mapping[str, Any]) -> dict[str, float]:
             raise ValueError(f"Weight for {symbol} must be finite and between 0 and 1.")
         normalized[symbol] = weight
     if not math.isclose(sum(normalized.values()), 1.0, rel_tol=0.0, abs_tol=1e-8):
-        raise ValueError("ETF and CASH weights must sum to 1.")
+        asset_kind = "ETF" if symbols == ETF_SYMBOLS else "Stock"
+        raise ValueError(f"{asset_kind} and CASH weights must sum to 1.")
     return normalized
 
 
@@ -526,6 +534,7 @@ def parse_strategy_output(
     raw_result: Any,
     *,
     signal_date: str,
+    symbols: Sequence[str] = ETF_SYMBOLS,
 ) -> dict[str, Any] | None:
     """Parse plain-weight or structured strategy output into a canonical target record."""
     if raw_result is None:
@@ -534,7 +543,7 @@ def parse_strategy_output(
         raw_weights = raw_result.get("weights")
         if raw_weights is None:
             return None
-        normalized = _validate_target_weights(raw_weights)
+        normalized = _validate_target_weights(raw_weights, symbols)
         purpose = str(raw_result.get("purpose", "rebalance"))
         if purpose not in STRATEGY_PURPOSES:
             raise ValueError(
@@ -548,9 +557,16 @@ def parse_strategy_output(
         if raw_fixed is not None:
             if not isinstance(raw_fixed, Mapping):
                 raise ValueError("fixed_amounts must be a mapping of symbol to non-negative float.")
-            unknown_fixed = sorted(set(raw_fixed) - set(ETF_SYMBOLS))
+            unknown_fixed = set(raw_fixed) - set(symbols)
             if unknown_fixed:
-                raise ValueError(f"Unsupported fixed_amounts symbols: {', '.join(unknown_fixed)}.")
+                if symbols != ETF_SYMBOLS:
+                    raise ValueError(
+                        "fixed_amounts symbols outside the pool: "
+                        f"{', '.join(sorted(map(str, unknown_fixed)))}."
+                    )
+                raise ValueError(
+                    f"Unsupported fixed_amounts symbols: {', '.join(sorted(unknown_fixed))}."
+                )
             fixed_amounts = {}
             for sym, val in raw_fixed.items():
                 amount = float(val)
@@ -564,7 +580,7 @@ def parse_strategy_output(
             "cycle": cycle if cycle is not None else signal_date[:7],
             "fixed_amounts": fixed_amounts or None,
         }
-    normalized = _validate_target_weights(raw_result)
+    normalized = _validate_target_weights(raw_result, symbols)
     return {
         "weights": normalized,
         "purpose": "rebalance",

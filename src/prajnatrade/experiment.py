@@ -22,7 +22,11 @@ from prajnatrade.container_executor import (
     executor_from_config,
 )
 from prajnatrade.discovery_summary import summarize_discovery_quarters
-from prajnatrade.runtime_compat import PROGRESS_EXPERIMENT, experiment_runtime_source
+from prajnatrade.runtime_compat import (
+    PROGRESS_EXPERIMENT,
+    experiment_runtime_source,
+    pre_stock_dependencies,
+)
 from prajnatrade.snapshot import (
     discovery_split as snapshot_discovery_split,
 )
@@ -101,7 +105,7 @@ def _runtime_components(
         files += ("valuation.py",)
     if history_policy is not None:
         files += ("experiment.py",)
-    if decision_policy is not None:
+    if decision_policy is not None or (execution_rules or {}).get("stock_universe") is not None:
         files += ("decision_window.py",)
     executor = dict(strategy_executor) if strategy_executor is not None else {"kind": "none"}
     return {
@@ -153,6 +157,26 @@ def _pre_progress_dependencies(
     return previous
 
 
+def _compatible_runtime_dependencies(
+    dependencies: dict[str, str],
+    execution_rules: Mapping[str, Any] | None,
+    decision_policy: Mapping[str, Any] | None,
+):
+    pre_stock = pre_stock_dependencies(dependencies, execution_rules)
+    for current in (dependencies, *pre_stock):
+        if current is not dependencies:
+            yield current
+        previous = _pre_progress_dependencies(current, execution_rules, decision_policy)
+        if previous is not None:
+            yield previous
+        for variant in (current, previous):
+            if variant is None or "experiment.py" not in variant:
+                continue
+            compatible = experiment_runtime_source(variant["experiment.py"])
+            if compatible != variant["experiment.py"]:
+                yield {**variant, "experiment.py": compatible}
+
+
 def runtime_identity(
     strategy_executor: dict[str, Any] | None = None,
     *,
@@ -173,20 +197,11 @@ def runtime_identity(
         history_policy=history_policy,
         decision_policy=decision_policy,
     )
-    previous = _pre_progress_dependencies(dependencies, execution_rules, decision_policy)
-    if compatible_with is not None and previous is not None:
-        if compatible_with == _fingerprint(previous):
-            return compatible_with
-        if "experiment.py" in previous and compatible_with == _fingerprint({
-            **previous, "experiment.py": experiment_runtime_source(previous["experiment.py"]),
-        }):
-            return compatible_with
-    if compatible_with is not None and "experiment.py" in dependencies:
-        compatible = experiment_runtime_source(dependencies["experiment.py"])
-        if compatible != dependencies["experiment.py"] and compatible_with == _fingerprint({
-            **dependencies, "experiment.py": compatible,
-        }):
-            return compatible_with
+    if compatible_with is not None and any(
+        compatible_with == _fingerprint(variant)
+        for variant in _compatible_runtime_dependencies(dependencies, execution_rules, decision_policy)
+    ):
+        return compatible_with
     if (
         history_policy is None
         and decision_policy is None
@@ -215,20 +230,11 @@ def runtime_matches(
     )
     if stored == _fingerprint(dependencies):
         return True
-    previous = _pre_progress_dependencies(dependencies, execution_rules, decision_policy)
-    if previous is not None:
-        if stored == _fingerprint(previous):
-            return True
-        if "experiment.py" in previous and stored == _fingerprint({
-            **previous, "experiment.py": experiment_runtime_source(previous["experiment.py"]),
-        }):
-            return True
-    if "experiment.py" in dependencies:
-        compatible = experiment_runtime_source(dependencies["experiment.py"])
-        if compatible != dependencies["experiment.py"] and stored == _fingerprint({
-            **dependencies, "experiment.py": compatible,
-        }):
-            return True
+    if any(
+        stored == _fingerprint(variant)
+        for variant in _compatible_runtime_dependencies(dependencies, execution_rules, decision_policy)
+    ):
+        return True
     if (
         history_policy is not None
         or decision_policy is not None
@@ -287,6 +293,7 @@ def _execution_policy(
     valuation_policy: str = STRICT_CLOSE_VALUATION,
     lot_sizes: Mapping[str, int] | None = None,
     trading_cost_policy: Mapping[str, Any] | None = None,
+    symbols: tuple[str, ...] = ETF_SYMBOLS,
 ) -> dict[str, Any]:
     if version not in EXECUTION_RULE_VERSIONS:
         raise ValueError(f"Unknown execution rules version: {version!r}.")
@@ -335,8 +342,8 @@ def _execution_policy(
             order="sells_before_buys",
             matching="per_symbol_whole_lot",
             sizing="pre_open_frozen_target_weights",
-            lot_sizes=normalize_lot_sizes(lot_sizes),
-            symbol_order=list(ETF_SYMBOLS),
+            lot_sizes=normalize_lot_sizes(lot_sizes, symbols=symbols),
+            symbol_order=list(symbols),
             daily_simulation_assumptions={"late_resume_sell_funds_same_day_buy": True},
         )
         if trading_cost_policy is not None:
@@ -631,7 +638,7 @@ def campaign_create(
     project: Path, store: Path, snapshot_id: str, attempts: int, max_seconds: float,
     initial_cash: float, transaction_cost_bps: float, slippage_bps: float,
     as_of: str | None = None, *,
-    execution_rules: str = NEXT_OPEN_RULES,
+    execution_rules: str | None = None,
     valuation_policy: str = STRICT_CLOSE_VALUATION,
     decision_policy: str | None = None,
     signal_cutoff: str | None = None,
@@ -649,19 +656,6 @@ def campaign_create(
     project_id = project_status(project)["project_id"]
     if attempts <= 0 or not math.isfinite(max_seconds) or max_seconds <= 0:
         raise ValueError("Attempts and execution seconds must be positive.")
-    if lot_size is not None and lot_sizes is not None:
-        raise ValueError("Specify either --lot-size or --lot-sizes, not both.")
-    resolved_lot_sizes = (
-        {symbol: lot_size for symbol in ETF_SYMBOLS}
-        if lot_size is not None
-        else lot_sizes
-    )
-    execution_policy = _execution_policy(
-        execution_rules,
-        valuation_policy=valuation_policy,
-        lot_sizes=resolved_lot_sizes,
-        trading_cost_policy=trading_cost_policy,
-    )
     normalized_decision_policy: dict[str, Any] | None = None
     if decision_policy is not None:
         from prajnatrade.decision_window import normalize_decision_policy
@@ -695,8 +689,34 @@ def campaign_create(
     data = receipt["data"]
     data_kind = receipt["data_kind"]
     metadata = snapshot_manifest(store, snapshot_id)
-    if "stock_pool" in metadata:
-        raise ValueError("Stock pool Campaign execution is not yet supported.")
+    stock_pool = metadata.get("stock_pool")
+    symbols = ETF_SYMBOLS
+    stock_universe = None
+    if stock_pool is not None:
+        if execution_rules not in (None, stock_pool["execution_policy"]):
+            raise ValueError("Execution rules must match the frozen stock pool policy.")
+        if lot_size is not None or lot_sizes is not None:
+            raise ValueError("Campaign lot overrides cannot replace frozen stock pool lots.")
+        if valuation_policy != STRICT_CLOSE_VALUATION:
+            raise ValueError("Stock pool Discovery currently requires strict-close valuation.")
+        execution_rules = stock_pool["execution_policy"]
+        lot_sizes = {item["symbol"]: item["lot_size"] for item in stock_pool["securities"]}
+        symbols = tuple(lot_sizes)
+        stock_universe = {
+            key: metadata[key] for key in ("stock_pool", "symbol_coverage", "raw_price_basis")
+        }
+    execution_rules = execution_rules if execution_rules is not None else NEXT_OPEN_RULES
+    if lot_size is not None and lot_sizes is not None:
+        raise ValueError("Specify either --lot-size or --lot-sizes, not both.")
+    execution_policy = _execution_policy(
+        execution_rules,
+        valuation_policy=valuation_policy,
+        lot_sizes={symbol: lot_size for symbol in symbols} if lot_size is not None else lot_sizes,
+        trading_cost_policy=trading_cost_policy,
+        symbols=symbols,
+    )
+    if stock_universe is not None:
+        execution_policy["stock_universe"] = stock_universe
     authorized_history = metadata.get("authorized_history")
     if authorized_history is not None:
         if as_of is not None:
@@ -800,6 +820,7 @@ def campaign_create(
         lot_sizes=execution_policy["execution"].get("lot_sizes"),
         symbol_order=execution_policy["execution"].get("symbol_order"),
         trading_cost_policy=execution_policy["execution"].get("trading_cost_policy"),
+        stock_pool=stock_pool,
         **baseline_options,
     )
     campaign_id = str(uuid.uuid4())
@@ -1440,6 +1461,9 @@ def _run_attempt(
             raise ValueError("Evaluation fingerprint mismatch.")
         executor_config = _executor_config(config)
         rules = config["execution_rules"]
+        stock_universe = rules.get("stock_universe")
+        if stock_universe is not None and "plugin" not in request["strategy"]:
+            raise ValueError("Stock pool Discovery requires a registered local strategy plugin.")
         policy = config.get("history_policy")
         decision_policy = config.get("decision_policy")
         if not runtime_matches(
@@ -1501,8 +1525,11 @@ def _run_attempt(
             lot_sizes=rules.get("execution", {}).get("lot_sizes"),
             symbol_order=rules.get("execution", {}).get("symbol_order"),
             trading_cost_policy=rules.get("execution", {}).get("trading_cost_policy"),
+            stock_pool=stock_universe["stock_pool"] if stock_universe is not None else None,
             **history_options,
         )
+        if stock_universe is not None:
+            discovery.update(stock_universe)
         benchmark = json.loads(campaign["baseline_json"])
         baseline_return = benchmark["metrics"]["total_return"]
         result_return = discovery["metrics"]["total_return"]
