@@ -40,6 +40,12 @@ _PURPOSE_RUNTIME = {
     "snapshot_baseline.py": "62e09ced62b0750cd1ba43a8c98222292d08b4142d5269cccdf4b7a4ab5832d3",
     "lot_execution.py": "23e1f999fdf549574710fabe7eea976b26b9a1fd6624094084b42e1f52efb6b1",
 }
+# These exact revisions add stock-only sell eligibility and price limits.
+_STOCK_CONSTRAINT_RUNTIME = {
+    "experiment.py": "0f5645acfd6a40e508133923ddfb72fc0c170420dca195b5ff8550623dd1ef56",
+    "lot_execution.py": "44f4d0326e0bbef78296a1eae97b2ba81774de9294d39f31f3b57c1963ff0a9c",
+    "snapshot.py": "9a6fac3040c8b46d9a1084247a191630ee218dc137b6f99742a81c61d37fbb33",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -68,7 +74,11 @@ def etf_runtime_dependencies(
     if "stock_universe" in (execution_rules or {}):
         return dependencies
     return {
-        name: _BEFORE_PURPOSE_RUNTIME[name] if _PURPOSE_RUNTIME.get(name) == digest else digest
+        name: (
+            _BEFORE_PURPOSE_RUNTIME[name]
+            if digest in (_PURPOSE_RUNTIME.get(name), _STOCK_CONSTRAINT_RUNTIME.get(name))
+            else digest
+        )
         for name, digest in dependencies.items()
     }
 

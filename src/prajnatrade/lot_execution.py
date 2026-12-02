@@ -20,6 +20,39 @@ _CASH_TOLERANCE = 1e-12
 POSITION_PURPOSES = ("core", "swing")
 
 
+def stock_execution_policy() -> dict[str, str]:
+    return {
+        "version": "stock-open-constraints-v1",
+        "sell_eligibility": "acquired_before_execution_session",
+        "sell_odd_lot": "entire_sellable_purpose_balance",
+        "limit_queue": "no_fill_at_own_side_limit",
+        "slippage": "bounded_by_declared_price_limits",
+        "undeclared_price_limits": "no_band_applied",
+    }
+
+
+def validate_stock_price_limits(row: Mapping[str, Any]) -> None:
+    if "price_limits" not in row:
+        return
+    limits = row["price_limits"]
+    if not isinstance(limits, dict) or set(limits) != {"lower", "upper", "evidence"}:
+        raise ValueError("Stock price_limits require lower, upper and evidence.")
+    lower, upper = limits["lower"], limits["upper"]
+    if (
+        any(type(price) not in (int, float) or not math.isfinite(price) or price <= 0
+            for price in (lower, upper))
+        or lower >= upper
+        or not isinstance(limits["evidence"], str)
+        or not limits["evidence"].strip()
+    ):
+        raise ValueError("Stock price_limits require positive ordered prices and evidence.")
+    if any(
+        price is not None and not lower <= price <= upper
+        for price in (row["open"], row["high"], row["low"], row["close"])
+    ):
+        raise ValueError("Stock OHLC must lie inside the evidenced price_limits.")
+
+
 def normalize_purpose_orders(
     orders: object, symbols: Sequence[str],
 ) -> dict[str, dict[str, Any]]:
@@ -67,6 +100,14 @@ class StockLots:
             lot["quantity"] for lot in self._lots[symbol] if lot["position_purpose"] == purpose
         )
 
+    def sale_availability(self, symbol: str, purpose: str, day: str) -> tuple[float, float]:
+        sellable, locked = [], []
+        for lot in self._lots[symbol]:
+            if lot["position_purpose"] == purpose:
+                quantities = sellable if lot["acquired_on"] < day else locked
+                quantities.append(lot["quantity"])
+        return math.fsum(sellable), math.fsum(locked)
+
     def adjust_for_share_actions(
         self, before: Mapping[str, float], after: Mapping[str, float],
     ) -> None:
@@ -99,7 +140,7 @@ class StockLots:
             for lot in lots:
                 if quantity <= _EPSILON:
                     break
-                if lot["position_purpose"] != purpose:
+                if lot["position_purpose"] != purpose or lot["acquired_on"] >= fill["date"]:
                     continue
                 taken = min(lot["quantity"], quantity)
                 items.append({
@@ -108,7 +149,7 @@ class StockLots:
                 quantity -= taken
                 lot["quantity"] -= taken
             if quantity > _EPSILON:
-                raise ValueError("Sale exceeds actual acquisition lots for its purpose.")
+                raise ValueError("Sale exceeds sellable acquisition lots for its purpose.")
             self._lots[symbol] = [lot for lot in lots if lot["quantity"] > _EPSILON]
         fill.update(position_purpose=purpose, acquisition_lots=items)
 
@@ -288,6 +329,15 @@ def _is_late_resume_bar(row: Mapping[str, Any] | None) -> bool:
     return isinstance(row, Mapping) and row.get("trading_status") == "partial_halt"
 
 
+def _bounded_fill_price(
+    raw_open: float, slippage: float, limits: Mapping[str, Any] | None,
+) -> float:
+    price = raw_open * (1.0 + slippage)
+    if limits is not None:
+        price = min(limits["upper"], max(limits["lower"], price))
+    return price
+
+
 def _make_fill(
     day: str,
     symbol: str,
@@ -439,6 +489,8 @@ def match_open_lot_day(
                 sell_quantities[symbol] = held_qty
                 target_amounts[symbol] = held_qty * float(open_price)
                 target_sides[symbol] = "sell"
+                if stock_lots is not None:
+                    requested_sells[symbol] = held_qty
             continue
         if equity_unknown or open_equity is None:
             unfilled_reasons.setdefault(symbol, "equity_basis_unknown")
@@ -450,25 +502,56 @@ def match_open_lot_day(
             lot_unit = lots_map[symbol]
             lots_to_sell = math.floor((abs(delta) / float(open_price) + _EPSILON) / lot_unit)
             sell_qty = min(held_qty, float(lots_to_sell * lot_unit))
-            if sell_qty > _EPSILON:
+            if sell_qty > _EPSILON or stock_lots is not None:
                 sell_quantities[symbol] = sell_qty
                 target_amounts[symbol] = abs(delta)
                 target_sides[symbol] = "sell"
+                if stock_lots is not None:
+                    requested_sells[symbol] = abs(delta) / float(open_price)
         elif delta > _EPSILON:
             buy_demands[symbol] = delta
             target_amounts[symbol] = delta
             target_sides[symbol] = "buy"
 
     sell_targets = dict(sell_quantities)
+    price_limits: dict[str, Mapping[str, Any]] = {}
+    availability: dict[str, tuple[float, float]] = {}
+    limit_blocked: set[str] = set()
     if stock_lots is not None:
-        for symbol, target in sell_targets.items():
-            available = stock_lots.quantity(symbol, purposes[symbol])
-            if available + _EPSILON < target:
-                unfilled_reasons[symbol] = "purpose_quantity_limit"
-                sell_quantities[symbol] = available
+        for symbol in required:
+            availability[symbol] = stock_lots.sale_availability(symbol, purposes[symbol], day)
+            row = raw_bars.get((day, symbol))
+            if row is not None and "price_limits" in row:
+                price_limits[symbol] = row["price_limits"]
         for symbol, requested in requested_sells.items():
-            if sell_targets[symbol] + _EPSILON < requested:
+            available, locked = availability[symbol]
+            lot_unit = lots_map[symbol]
+            rounded = math.floor((requested + _EPSILON) / lot_unit) * lot_unit
+            if requested + _EPSILON >= available:
+                # The odd remainder may leave only with the entire sellable balance.
+                sell_targets[symbol] = max(rounded, available)
+                sell_quantities[symbol] = available
+            else:
+                sell_targets[symbol] = sell_quantities[symbol] = rounded
+            if requested > available + _EPSILON:
+                unfilled_reasons[symbol] = (
+                    "purpose_quantity_limit"
+                    if requested > available + locked + _EPSILON
+                    else "t_plus_one_quantity_limit"
+                )
+            elif sell_quantities[symbol] + _EPSILON < requested:
                 unfilled_reasons.setdefault(symbol, "lot_rounding_residual")
+        for symbol, limits in price_limits.items():
+            opening = open_prices.get(symbol)
+            if opening is None:
+                continue
+            side = target_sides.get(symbol)
+            if side == "buy" and opening == limits["upper"]:
+                unfilled_reasons[symbol] = "limit_up_queue_unproven"
+                limit_blocked.add(symbol)
+            elif side == "sell" and opening == limits["lower"]:
+                unfilled_reasons[symbol] = "limit_down_queue_unproven"
+                limit_blocked.add(symbol)
 
     day_fills: list[dict[str, Any]] = []
     costs = {"notional": 0.0, "fees": 0.0, "slippage": 0.0}
@@ -479,10 +562,10 @@ def match_open_lot_day(
 
     for symbol in ordered_symbols:
         sell_qty = sell_quantities.get(symbol, 0.0)
-        if sell_qty <= _EPSILON:
+        if sell_qty <= _EPSILON or symbol in limit_blocked:
             continue
         raw_open = float(open_prices[symbol])  # type: ignore[arg-type]
-        fill_price = raw_open * (1.0 - slippage_rate)
+        fill_price = _bounded_fill_price(raw_open, -slippage_rate, price_limits.get(symbol))
         notional = sell_qty * raw_open
         cost_details = _fill_costs(
             sell_qty * fill_price, "sell", fee_rate, selected_cost_policy,
@@ -509,7 +592,7 @@ def match_open_lot_day(
             late_resume_sell_symbols.append(symbol)
 
     available_cash = max(0.0, current_cash)
-    total_demand = math.fsum(buy_demands.values())
+    total_demand = math.fsum(demand for symbol, demand in buy_demands.items() if symbol not in limit_blocked)
     allocation_scaled = total_demand > available_cash + _CASH_TOLERANCE
     scale = (
         available_cash / total_demand
@@ -526,10 +609,12 @@ def match_open_lot_day(
             continue
         raw_open = float(open_prices[symbol])  # type: ignore[arg-type]
         lot_unit = lots_map[symbol]
-        fill_price = raw_open * (1.0 + slippage_rate)
+        fill_price = _bounded_fill_price(raw_open, slippage_rate, price_limits.get(symbol))
         target_lots[symbol] = _affordable_lots(
             demand, lot_unit, fill_price, fee_rate, selected_cost_policy,
         )
+        if symbol in limit_blocked:
+            continue
         allocated = demand * scale
         lots = _affordable_lots(
             min(allocated, current_cash), lot_unit, fill_price, fee_rate,
@@ -617,8 +702,10 @@ def match_open_lot_day(
             else None
         )
         reason = unfilled_reasons.get(symbol)
-        if shortfall_lots is not None and shortfall_lots > _EPSILON:
+        if symbol not in limit_blocked and shortfall_lots is not None and shortfall_lots > _EPSILON:
             reason = "cash_constrained" if planned_side == "buy" else reason
+        if stock_lots is not None and symbol in target_lots and not target_lots[symbol] and reason is None:
+            reason = "lot_rounding_residual"
         order_status = (
             "unfilled"
             if reason is not None
@@ -631,7 +718,7 @@ def match_open_lot_day(
             "side": planned_side,
             "target_amount": target_amount,
             "allocated_amount": (
-                float(buy_demands[symbol] * scale)
+                float(buy_demands[symbol] * (0.0 if symbol in limit_blocked else scale))
                 if symbol in buy_demands
                 else target_amount
             ),
@@ -644,14 +731,45 @@ def match_open_lot_day(
             "status": order_status,
         }
         if stock_lots is not None:
-            order["position_purpose"] = purposes[symbol]
-        if symbol in purpose_orders and planned_side == "sell":
-            requested = requested_sells.get(symbol)
+            available, locked = availability[symbol]
+            sellable_after, locked_after = stock_lots.sale_availability(symbol, purposes[symbol], day)
+            row = raw_bars.get((day, symbol)) or {}
+            price_evidence = {
+                "raw_open": open_price,
+                "price_basis": "unadjusted_open" if open_price is not None else None,
+                "trading_status": row.get("trading_status"),
+                "availability_evidence": row.get("open_availability_evidence", row.get("availability_evidence")),
+                "price_limits": dict(price_limits[symbol]) if symbol in price_limits else None,
+            }
+            if isinstance(row.get("open_source"), Mapping):
+                price_evidence["open_source"] = dict(row["open_source"])
+            if row.get("status_evidence_id") is not None:
+                price_evidence["status_evidence_id"] = row["status_evidence_id"]
+            requested = requested_sells.get(symbol) if planned_side == "sell" else target_quantity
+            matched_amount = actual_quantity * (open_price or 0.0)
+            if planned_side == "buy" and fill is not None:
+                matched_amount = actual_quantity * fill["price"] + fill["fee"]
+            remainder = max(0.0, target_amount - matched_amount) if target_amount is not None else None
+            has_remainder = remainder is not None and remainder > _CASH_TOLERANCE
             order.update(
+                position_purpose=purposes[symbol],
+                price_evidence=price_evidence,
+                sellable_quantity_before=available,
+                t_plus_one_locked_quantity_before=locked,
+                sellable_quantity_after=sellable_after,
+                t_plus_one_locked_quantity_after=locked_after,
                 requested_quantity=requested,
                 unfilled_quantity=max(0.0, requested - actual_quantity) if requested is not None else None,
-                unfilled_amount=max(0.0, target_amount - actual_quantity * (open_price or 0.0)),
+                unfilled_amount=remainder,
+                remainder_reason=reason or ("lot_rounding_residual" if has_remainder else None),
             )
+            if selected_cost_policy is not None:
+                order.update(
+                    cost_policy_id=selected_cost_policy["policy_id"],
+                    cost_policy_effective_from=selected_cost_policy["effective_from"],
+                )
+            if actual_quantity > _EPSILON and (reason is not None or has_remainder):
+                order["status"] = "partially_filled"
         lot_orders.append(order)
         if reason is not None:
             unfilled.append(
@@ -668,6 +786,9 @@ def match_open_lot_day(
         order["reason"] == "cash_constrained" for order in lot_orders
     )
     batch_complete = not unfilled
+    amount_order_partial = bool(purpose_orders) and any(
+        order["status"] == "partially_filled" for order in lot_orders
+    )
     if cash_constrained:
         residual_reason: str | None = "cash_constrained"
     elif lot_rounding_residual > _EPSILON:
@@ -694,7 +815,7 @@ def match_open_lot_day(
         "attempts": 1,
         "status": (
             "filled"
-            if not unfilled
+            if batch_complete and not amount_order_partial
             else "partially_filled"
             if day_fills
             else "not_filled"
@@ -710,6 +831,8 @@ def match_open_lot_day(
         "residual_reason": residual_reason,
         "daily_simulation_assumptions": assumptions,
     }
+    if stock_lots is not None:
+        attempt["stock_execution"] = stock_execution_policy()
     return attempt, day_fills, current_cash, new_shares, costs
 
 
