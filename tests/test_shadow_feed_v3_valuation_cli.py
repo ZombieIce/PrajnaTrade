@@ -184,13 +184,17 @@ def build_manual_tracking_release(
     initial_cash: float = 1000.0,
     trading_cost_policy: dict | None = None,
     strategy: dict | None = None,
+    rules: dict | None = None,
+    transaction_cost_bps: float = 0.0,
+    signal_window_sessions: int = 3,
+    snapshot_id: str = "a" * 64,
 ) -> dict:
     """Create and enable a synthetic manual_tracking release for Shadow tests."""
     strategy = strategy or {
         "family": "momentum",
         "parameters": {"lookback": 2, "top_k": 1, "cash_if_negative": False},
     }
-    execution_rules_obj = {
+    execution_rules_obj = rules or {
         "version": execution_rules,
         "valuation": {"version": valuation_policy},
     }
@@ -245,7 +249,7 @@ def build_manual_tracking_release(
         "validation_id": validation_id,
         "plan_id": validation_id,
         "plan_hash": validation_id,
-        "snapshot_id": "a" * 64,
+        "snapshot_id": snapshot_id,
         "binding": {
             "version_id": version_id,
             "validation_id": validation_id,
@@ -258,9 +262,9 @@ def build_manual_tracking_release(
             "strategy_family": strategy["family"],
             "parameters": strategy["parameters"],
             "initial_cash": initial_cash,
-            "transaction_cost_bps": 0.0,
+            "transaction_cost_bps": transaction_cost_bps,
             "slippage_bps": 0.0,
-            "signal_window_sessions": 3,
+            "signal_window_sessions": signal_window_sessions,
             "execution_rules": execution_rules_obj,
         },
         "initial_cash": initial_cash,

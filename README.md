@@ -128,11 +128,29 @@ account. The receipt includes sealed coverage and price basis, lot attempts
 and fills, and daily cash and per-symbol holdings. An output naming an
 out-of-pool stock fails rather than silently dropping the symbol.
 
-This path is synthetic, cash-start Discovery only, using strict-close
-valuation. It reuses the actual-open lot matcher and its daily simulation
-assumptions, not a complete A-share market-rule model. Stock purposes and lots
-of acquired holdings, formal Validation, and Shadow are not enabled here.
-ETF snapshots and existing receipts retain their original identities.
+Synthetic Discovery and Shadow share the same cash-start stock account and
+actual-open lot matcher with strict-close valuation. A local plugin can return
+an explicit amount instruction instead of target weights:
+
+```python
+return {"purpose_orders": {"600001": {"purpose": "swing", "side": "sell", "amount": 3000}}}
+```
+
+Use `core` or `swing`, with at most one instruction per symbol per decision.
+A buy amount is a cash budget including fees; a sell amount is gross at the
+unadjusted open, before costs. The matcher rounds to the lot size and sells
+only lots acquired for the requested purpose, oldest first. A constrained sell
+reports the actual fill, the consumed lots, and the unfilled quantity and
+amount with `purpose_quantity_limit`. Unspecified symbols are left alone.
+Legacy stock weight and fixed-amount fills use `core`. The plugin can read
+`purpose_positions` and `acquisition_lots`, which also appear in both day ledgers.
+
+Use `shadow export-feed` on the sealed snapshot and `shadow update` with a
+trusted synthetic tracking release bound to the same frozen stock pool,
+matching execution rules and local plugin registry. Shadow still freezes
+orders and commits its own days; reports preserve a partial fill's reason.
+Formal stock Validation, imported opening positions, and additional A-share
+restrictions or tax rules are not enabled here. ETF identities are unchanged.
 
 #### Authorized full-history rounds (#61)
 

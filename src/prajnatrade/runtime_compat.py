@@ -27,6 +27,19 @@ _STOCK_RUNTIME = {
     "decision_window.py": "4b6e074b6c5e09cb986e1207ac8635ee2a9b4feef609b34ed074f20ec62b4f63",
     "snapshot_baseline.py": "e1eeb9f15bb2a6d85ec6748bf2f282e124a502ec8fff57e697dc5a7e6ad55fb2",
 }
+_BEFORE_PURPOSE_RUNTIME = {
+    **_STOCK_RUNTIME,
+    "lot_execution.py": "107b28bcfeef1fe90b7c0b0aee273972e4e297abab5c4947b8e7790ba73d3a90",
+}
+# The purpose ledger is stock-only. Keep ETF fingerprints from 2bd3dcf
+# byte-identical for these exact source transitions (including the matcher).
+_PURPOSE_RUNTIME = {
+    "snapshot.py": "fb49db962b150119abfdf1c2c64048ff940f05400535465b7c22ce61dd17c3b8",
+    "experiment.py": "78f95bddab6353abb7586044d5ceb5b608c7239790a6abb86e5bf7bd654b7bd9",
+    "decision_window.py": "60ffa9eababfb56da98468107b5a7a234531afccfcdb8a5deeb9a07fcb050245",
+    "snapshot_baseline.py": "62e09ced62b0750cd1ba43a8c98222292d08b4142d5269cccdf4b7a4ab5832d3",
+    "lot_execution.py": "23e1f999fdf549574710fabe7eea976b26b9a1fd6624094084b42e1f52efb6b1",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -44,17 +57,35 @@ def experiment_runtime_source(source_hash: str) -> str:
     return _PRE_REPORT_EXPERIMENT if source_hash in _COMPATIBLE_EXPERIMENTS else source_hash
 
 
+def _source_hash(name: str) -> str:
+    return hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+
+
+def etf_runtime_dependencies(
+    dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Keep the immediate predecessor's identity without accepting source drift."""
+    if "stock_universe" in (execution_rules or {}):
+        return dependencies
+    return {
+        name: _BEFORE_PURPOSE_RUNTIME[name] if _PURPOSE_RUNTIME.get(name) == digest else digest
+        for name, digest in dependencies.items()
+    }
+
+
 def pre_stock_dependencies(
     dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
 ) -> tuple[dict[str, str], ...]:
     """Reconstruct verified predecessor ETF fingerprints without bypassing drift."""
     if "stock_universe" in (execution_rules or {}):
         return ()
+    missing = etf_runtime_dependencies(
+        {name: _source_hash(name) for name in _STOCK_RUNTIME if name not in dependencies},
+        execution_rules,
+    )
+    actual_sources = {**missing, **dependencies}
     for name, digest in _STOCK_RUNTIME.items():
-        actual = dependencies.get(name)
-        if actual is None:
-            actual = hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-        if actual != digest:
+        if actual_sources[name] != digest:
             return ()
     return tuple(
         {name: previous.get(name, digest) for name, digest in dependencies.items()}

@@ -24,6 +24,7 @@ from prajnatrade.container_executor import (
 from prajnatrade.discovery_summary import summarize_discovery_quarters
 from prajnatrade.runtime_compat import (
     PROGRESS_EXPERIMENT,
+    etf_runtime_dependencies,
     experiment_runtime_source,
     pre_stock_dependencies,
 )
@@ -108,7 +109,7 @@ def _runtime_components(
     if decision_policy is not None or (execution_rules or {}).get("stock_universe") is not None:
         files += ("decision_window.py",)
     executor = dict(strategy_executor) if strategy_executor is not None else {"kind": "none"}
-    return {
+    dependencies = {
         **{
             name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
             for name in files
@@ -120,6 +121,7 @@ def _runtime_components(
         "pyarrow": version("pyarrow"),
         "python": platform.python_version(),
     }
+    return etf_runtime_dependencies(dependencies, execution_rules)
 
 
 # The declared-history engine adds a separate path. Bind exact source revisions
