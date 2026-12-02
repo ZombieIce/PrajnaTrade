@@ -14,6 +14,10 @@ _CENT = Decimal("0.01")
 _EPSILON = 1e-8
 
 
+class CashFlowShortfall(ValueError):
+    """A frozen cash transfer exceeds spendable cash."""
+
+
 def tax_enabled(stock_pool: Mapping | None) -> bool:
     return stock_pool is not None and stock_pool.get("dividend_tax_policy") == DIVIDEND_TAX_POLICY
 
@@ -54,7 +58,7 @@ def cash_flow_day(rows: list, prior: Mapping, cash: float) -> tuple[float, dict]
     inflow = math.fsum(row["amount"] for row in rows if row["direction"] == "inflow")
     outflow = math.fsum(row["amount"] for row in rows if row["direction"] == "outflow")
     if outflow and outflow > cash + inflow + _EPSILON:
-        raise ValueError("External cash outflow exceeds available opening cash.")
+        raise CashFlowShortfall("External cash outflow exceeds available opening cash.")
     total_in = math.fsum((prior.get("cumulative_inflow", 0), inflow))
     total_out = math.fsum((prior.get("cumulative_outflow", 0), outflow))
     net = inflow - outflow
@@ -66,7 +70,7 @@ def cash_flow_day(rows: list, prior: Mapping, cash: float) -> tuple[float, dict]
     }
 
 
-def investment_day(nav: float | None, previous_nav: float | None, opening_nav: float,
+def investment_day(nav: float | None, previous_nav: float | None, opening_nav: float | None,
                    flows: Mapping, previous: Mapping) -> dict:
     capital = None if previous_nav is None else previous_nav + flows["net"]
     prior_index = previous.get("wealth_index", 1.0)
@@ -77,7 +81,9 @@ def investment_day(nav: float | None, previous_nav: float | None, opening_nav: f
             index = prior_index * (1 + period_return)
     return {
         "opening_nav": opening_nav,
-        "cumulative_pnl": None if nav is None else nav - opening_nav - flows["cumulative_net"],
+        "cumulative_pnl": (
+            None if nav is None or opening_nav is None else nav - opening_nav - flows["cumulative_net"]
+        ),
         "daily_return": period_return, "wealth_index": index,
     }
 

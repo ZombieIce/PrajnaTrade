@@ -361,6 +361,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     create.add_argument("--attempts", required=True, type=int)
     create.add_argument("--max-seconds", required=True, type=float)
     create.add_argument("--initial-cash", type=float, default=100_000.0)
+    create.add_argument(
+        "--validation-opening-account-id",
+        help="use this frozen stock account from the round's trusted store at the trailing start",
+    )
     create.add_argument("--transaction-cost-bps", type=float, default=5.0)
     create.add_argument("--slippage-bps", type=float, default=0.0)
     create.add_argument(
@@ -1048,6 +1052,7 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 strategy_image=args.strategy_image,
                 discovery_warmup_sessions=args.discovery_warmup_sessions,
                 discovery_split=args.discovery_split,
+                validation_opening_account_id=args.validation_opening_account_id,
             )
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0

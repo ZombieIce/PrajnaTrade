@@ -173,6 +173,38 @@ Strict-close valuation still requires a usable close for a held stock. Formal
 stock Validation and dividend or other tax rules are outside this execution
 example. ETF identities are unchanged.
 
+#### Compare a locked stock strategy against Dividend Baseline V1 (#123)
+
+Seal the complete synthetic study range with `snapshot seal --full-history`,
+its authorized dates and authorization ID. Create a Campaign with
+`--discovery-split 70/30 --discovery-warmup-sessions N`; Discovery uses only
+the leading slice. The Campaign freezes **Dividend Baseline V1**: submit an
+equal-weight allocation at the first ready decision, then hold and retain
+dividend cash. The content-addressed recipe includes the ordered stock pool.
+
+On `round open`, use the snapshot's authorization ID. Run `round validate`
+as operator with the frozen candidate's approved `--plugin-config` (or
+`--plugin`); the project plugin registry alone cannot authorize trailing
+execution. Both sides start anew on the first trailing session with the same
+stock pool, account, and execution, fee and dividend tax policies. Disclosed
+development observations may warm features, but not account balances, orders
+or private plugin progress. No trailing session is set aside for warm-up.
+
+By default both sides start with the Campaign's synthetic cash. To use
+evidenced holdings or dividend rights, first freeze an account using
+`shadow freeze-opening` in the round's trusted store, then pass
+`--validation-opening-account-id` at Campaign creation. Its date must be the
+first trailing session and its pool must match exactly. Opening equity uses
+the prior disclosed close and eligible opening receivables; this account
+does not become the independent Shadow opening account.
+
+The receipt shows both sides' return, drawdown and evidence coverage, with
+candidate-minus-baseline deltas. A feature omission that did not prevent
+evaluation is disclosure-only. Gaps that compromise fills, cash or scoring
+name the affected side and reason, withhold deltas, and count as a trailing
+use with `insufficient_evidence`. The same quota, replay, prior-use disclosure
+and human approval rules apply as for other formal rounds.
+
 #### Open an approved synthetic stock Shadow account (#122)
 
 Use the trusted store outside Git. Once the version is approved for simulated
