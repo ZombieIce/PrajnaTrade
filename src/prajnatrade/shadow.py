@@ -2715,6 +2715,18 @@ def _execution_settings(
         )
         lot_extra["lot_sizes"] = normalize_lot_sizes(exec_block.get("lot_sizes"))
         lot_extra["symbol_order"] = list(exec_block.get("symbol_order", ETF_SYMBOLS))
+        if exec_block.get("trading_cost_policy") is not None:
+            from prajnatrade.lot_execution import normalize_trading_cost_policy
+
+            try:
+                lot_extra["trading_cost_policy"] = normalize_trading_cost_policy(
+                    exec_block["trading_cost_policy"]
+                )
+            except ValueError as error:
+                raise _Blocked(
+                    "RELEASE_INVALID",
+                    f"The release artifact's trading cost policy is invalid: {error}",
+                ) from error
     return {
         "strategy": identity,
         **runtime,
@@ -4264,6 +4276,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 lot_sizes=execution.get("lot_sizes"),
                 symbol_order=symbol_order,
                 fixed_amounts=fixed_map or None,
+                cost_policy=execution.get("trading_cost_policy"),
             )
             fill_by_symbol: dict[str, dict[str, Any]] = {}
             for fill in day_fills:

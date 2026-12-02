@@ -63,6 +63,13 @@ private reuse (`snapshot._read_json` and friends) is legacy, not precedent.
 | [`validation.py`](../../src/prajnatrade/validation.py) (legacy) | Legacy candidate validation/holdout import, plus the shared robustness plan used by protected evaluation. | `freeze_candidate`, `validate_candidate`, `run_holdout`, `make_robustness_plan` |
 | [`research.py`](../../src/prajnatrade/research.py), [`report.py`](../../src/prajnatrade/report.py), [`providers.py`](../../src/prajnatrade/providers.py), [`store.py`](../../src/prajnatrade/store.py) (legacy) | Pre-MVP campaign loop, HTML campaign report, LLM provider contracts and legacy SQLite schema. `providers.py` serves the legacy autonomous `research` loop and provider tests; the new experiment protocol expects the external agent to propose, so it has no provider dependency. | `start_campaign`/`resume_campaign`/`campaign_status`, `write_campaign_report`, `ResearchProvider`/`MockProvider`/`OpenAICompatibleProvider`, `SQLiteStore` |
 
+For `actual-open-lot-v1`, a Campaign can freeze a date-effective cost schedule
+inside `execution_rules.execution.trading_cost_policy`. The shared
+`lot_execution.match_open_lot_day` selects the policy by fill date and is used
+by both historical accounting and Shadow; fill records carry the applicable
+policy ID and fee/tax breakdown. With no schedule, the legacy flat-bps behavior
+is unchanged.
+
 ## Stores and trust boundaries
 
 | Store | Layout | Written by | Read by |

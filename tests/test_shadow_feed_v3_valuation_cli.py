@@ -182,6 +182,7 @@ def build_manual_tracking_release(
     valuation_policy: str = CARRY_FORWARD_SUSPENDED_VALUATION,
     execution_rules: str = ACTUAL_OPEN_RULES,
     initial_cash: float = 1000.0,
+    trading_cost_policy: dict | None = None,
 ) -> dict:
     """Create and enable a synthetic manual_tracking release for Shadow tests."""
     strategy = {
@@ -192,6 +193,10 @@ def build_manual_tracking_release(
         "version": execution_rules,
         "valuation": {"version": valuation_policy},
     }
+    if trading_cost_policy is not None:
+        execution_rules_obj.setdefault("execution", {})[
+            "trading_cost_policy"
+        ] = trading_cost_policy
     calendar = {
         "schema_version": 1,
         "data_kind": "synthetic",

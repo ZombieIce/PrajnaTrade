@@ -7,6 +7,7 @@ from prajnatrade.lot_execution import (
     DEFAULT_LOT_SIZE,
     match_open_lot_day,
     normalize_lot_sizes,
+    normalize_trading_cost_policy,
 )
 from prajnatrade.trading_status import ETF_SYMBOLS
 
@@ -92,6 +93,98 @@ def test_match_open_lot_day_distinguishes_lot_rounding_residual_from_cash_constr
     assert attempt["basket_complete"] is True
     assert attempt["lot_rounding_residual"] == pytest.approx(50.0)
     assert attempt["residual_reason"] == "lot_rounding_residual"
+
+
+def test_dated_trading_cost_policy_switches_by_fill_date_and_leaves_legacy_costs_unchanged() -> None:
+    policy = normalize_trading_cost_policy(
+        {
+            "version": "dated-trading-cost-v1",
+            "schedule": [
+                {
+                    "effective_from": "2026-01-01",
+                    "policy_id": "synthetic-old",
+                    "commission_rate": 0.001,
+                    "minimum_commission": 5.0,
+                    "buy_tax_rate": 0.0,
+                    "sell_tax_rate": 0.01,
+                    "transfer_fee_rate": 0.0,
+                },
+                {
+                    "effective_from": "2026-03-01",
+                    "policy_id": "synthetic-new",
+                    "commission_rate": 0.002,
+                    "minimum_commission": 0.0,
+                    "buy_tax_rate": 0.0,
+                    "sell_tax_rate": 0.02,
+                    "transfer_fee_rate": 0.0,
+                },
+            ],
+        }
+    )
+    symbol = ETF_SYMBOLS[0]
+    lot_sizes = normalize_lot_sizes()
+
+    def settle(
+        day: str, *, shares: dict[str, float], cash: float,
+        fixed_amount: float | None = None,
+    ) -> tuple[dict, list[dict], float, dict[str, float]]:
+        bars = {(day, item): _bar(day, item) for item in ETF_SYMBOLS}
+        attempt, fills, ending_cash, ending_shares, _ = match_open_lot_day(
+            day,
+            {"date": day},
+            {item: 0.0 for item in ETF_SYMBOLS},
+            {item: 10.0 for item in ETF_SYMBOLS},
+            bars,
+            cash,
+            shares,
+            fee_rate=0.0,
+            slippage_rate=0.0,
+            lot_sizes=lot_sizes,
+            fixed_amounts={symbol: fixed_amount} if fixed_amount is not None else None,
+            cost_policy=policy,
+        )
+        return attempt, fills, ending_cash, ending_shares
+
+    _, bought, cash_after_buy, shares_after_buy = settle(
+        "2026-02-02", shares={item: 0.0 for item in ETF_SYMBOLS},
+        cash=10_000.0, fixed_amount=1_050.0,
+    )
+    assert bought[0]["quantity"] == 100.0
+    assert bought[0]["commission"] == pytest.approx(5.0)
+    assert bought[0]["tax"] == pytest.approx(0.0)
+    assert bought[0]["fee"] == pytest.approx(5.0)
+    assert bought[0]["cost_policy_id"] == "synthetic-old"
+    assert cash_after_buy == pytest.approx(8_995.0)
+
+    _, sold, cash_after_sell, shares_after_sell = settle(
+        "2026-03-02", shares=shares_after_buy,
+        cash=cash_after_buy,
+    )
+    assert sold[0]["side"] == "sell"
+    assert sold[0]["commission"] == pytest.approx(2.0)
+    assert sold[0]["tax"] == pytest.approx(20.0)
+    assert sold[0]["fee"] == pytest.approx(22.0)
+    assert sold[0]["cost_policy_id"] == "synthetic-new"
+    assert cash_after_sell == pytest.approx(9_973.0)
+    assert shares_after_sell[symbol] == 0.0
+
+    day = "2026-02-02"
+    legacy_attempt, legacy_fills, legacy_cash, _, _ = match_open_lot_day(
+        day,
+        {"date": day},
+        {item: 0.0 for item in ETF_SYMBOLS},
+        {item: 10.0 for item in ETF_SYMBOLS},
+        {(day, item): _bar(day, item) for item in ETF_SYMBOLS},
+        10_000.0,
+        {item: 0.0 for item in ETF_SYMBOLS},
+        fee_rate=0.001,
+        slippage_rate=0.0,
+        lot_sizes=lot_sizes,
+        fixed_amounts={symbol: 1_050.0},
+    )
+    assert legacy_attempt["status"] == "filled"
+    assert legacy_fills[0]["fee"] == pytest.approx(1.0)
+    assert legacy_cash == pytest.approx(8_999.0)
 
 
 def test_match_open_lot_day_proportional_allocation_and_fee_cap() -> None:
@@ -506,6 +599,7 @@ def test_match_open_lot_day_discloses_late_resume_sell_funding_same_day_buy() ->
 def test_discovery_and_formal_validation_freeze_lot_rules_and_size_at_actual_open(
     tmp_path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import json
     from pathlib import Path
 
     from cli_helpers import agent_cli, cli, ok, write_json
@@ -541,6 +635,29 @@ def test_discovery_and_formal_validation_freeze_lot_rules_and_size_at_actual_ope
     sealed = seal_v3(tmp_path, payload, store="lot-store", name="lot-gap")
     project = tmp_path / "lot-project"
     ok(cli("project", "init", "--project", str(project)))
+    trading_cost_policy = {
+        "version": "dated-trading-cost-v1",
+        "schedule": [
+            {
+                "effective_from": payload["calendar"][0]["date"],
+                "policy_id": "synthetic-policy-one",
+                "commission_rate": 0.0,
+                "minimum_commission": 0.0,
+                "buy_tax_rate": 0.0,
+                "sell_tax_rate": 0.0,
+                "transfer_fee_rate": 0.0,
+            },
+            {
+                "effective_from": payload["calendar"][8]["date"],
+                "policy_id": "synthetic-policy-two",
+                "commission_rate": 0.0,
+                "minimum_commission": 0.0,
+                "buy_tax_rate": 0.0,
+                "sell_tax_rate": 0.0,
+                "transfer_fee_rate": 0.0,
+            },
+        ],
+    }
 
     campaign = create_campaign(
         project,
@@ -550,6 +667,8 @@ def test_discovery_and_formal_validation_freeze_lot_rules_and_size_at_actual_ope
         ACTUAL_OPEN_LOT_RULES,
         "--lot-size",
         "100",
+        "--trading-cost-policy",
+        json.dumps(trading_cost_policy),
         "--initial-cash",
         "100000",
         "--transaction-cost-bps",
@@ -565,6 +684,7 @@ def test_discovery_and_formal_validation_freeze_lot_rules_and_size_at_actual_ope
     assert rules["version"] == ACTUAL_OPEN_LOT_RULES
     assert rules["execution"]["lot_sizes"] == {symbol: 100 for symbol in ETF_SYMBOLS}
     assert rules["execution"]["symbol_order"] == list(ETF_SYMBOLS)
+    assert rules["execution"]["trading_cost_policy"] == trading_cost_policy
 
     # Discovery candidate & benchmark: equal_weight matches benchmark exactly,
     # 100,000 / 5 = 20,000 per ETF at open=12.0 -> floor(20000 / 1200) = 16 lots = 1600 shares
@@ -581,6 +701,7 @@ def test_discovery_and_formal_validation_freeze_lot_rules_and_size_at_actual_ope
     for fill in sub["discovery"]["fills"]:
         assert fill["raw_open"] == 12.0
         assert fill["quantity"] == 1600.0
+        assert fill["cost_policy_id"] == "synthetic-policy-one"
     # 5 * 1600 * 12 = 96,000 invested, 4,000 cash residual, close=10 -> NAV = 4000 + 8000*10 = 84000
     assert sub["discovery"]["metrics"]["ending_equity"] == pytest.approx(84_000.0)
     assert sub["discovery"]["return_delta"] == pytest.approx(0.0)
@@ -666,6 +787,29 @@ def test_shadow_live_freezes_pre_open_weights_and_reconciles_with_discovery(tmp_
     for row in payload["calendar"]:
         row["date"] = date_map[row["date"]]
     sessions = [row["date"] for row in payload["calendar"]]
+    trading_cost_policy = {
+        "version": "dated-trading-cost-v1",
+        "schedule": [
+            {
+                "effective_from": sessions[0],
+                "policy_id": "synthetic-commission",
+                "commission_rate": 0.001,
+                "minimum_commission": 5.0,
+                "buy_tax_rate": 0.0,
+                "sell_tax_rate": 0.01,
+                "transfer_fee_rate": 0.0,
+            },
+            {
+                "effective_from": sessions[4],
+                "policy_id": "synthetic-tax-change",
+                "commission_rate": 0.001,
+                "minimum_commission": 5.0,
+                "buy_tax_rate": 0.0,
+                "sell_tax_rate": 0.02,
+                "transfer_fee_rate": 0.0,
+            },
+        ],
+    }
     for row in payload["raw_bars"]:
         row["date"] = date_map[row["date"]]
         row["open"] = 12.0
@@ -694,6 +838,7 @@ def test_shadow_live_freezes_pre_open_weights_and_reconciles_with_discovery(tmp_
         valuation_policy=STRICT_CLOSE_VALUATION,
         execution_rules=ACTUAL_OPEN_LOT_RULES,
         initial_cash=100_000.0,
+        trading_cost_policy=trading_cost_policy,
     )
     release_id = reg["release_id"]
 
@@ -747,8 +892,10 @@ def test_shadow_live_freezes_pre_open_weights_and_reconciles_with_discovery(tmp_
     assert day3["fills"][0]["symbol"] == "511260"
     assert day3["fills"][0]["raw_open"] == 12.0
     assert day3["fills"][0]["quantity"] == 8300.0
-    assert day3["cash"] == pytest.approx(400.0)
-    assert day3["nav"] == pytest.approx(83_400.0)  # 400 + 8300 * 10
+    assert day3["fills"][0]["commission"] == pytest.approx(99.6)
+    assert day3["fills"][0]["cost_policy_id"] == "synthetic-commission"
+    assert day3["cash"] == pytest.approx(300.4)
+    assert day3["nav"] == pytest.approx(83_300.4)  # cash + 8300 * close=10
     assert day3["batch_complete"] is True
     assert day3["cash_constrained"] is False
     lot_order = next(
@@ -784,11 +931,15 @@ def test_shadow_live_freezes_pre_open_weights_and_reconciles_with_discovery(tmp_
         slippage_bps=0.0,
         execution_rule_version=ACTUAL_OPEN_LOT_RULES,
         lot_sizes={s: 100 for s in ETF_SYMBOLS},
+        trading_cost_policy=trading_cost_policy,
     )
     assert disc["fills"][0]["date"] == day3["fills"][0]["date"]
     assert disc["fills"][0]["symbol"] == day3["fills"][0]["symbol"]
     assert disc["fills"][0]["quantity"] == day3["fills"][0]["quantity"]
     assert disc["fills"][0]["raw_open"] == day3["fills"][0]["raw_open"]
+    assert disc["fills"][0]["fee"] == day3["fills"][0]["fee"]
+    assert disc["fills"][0]["cost_policy_id"] == day3["fills"][0]["cost_policy_id"]
+    assert disc["equity_curve"][3]["cash"] == pytest.approx(day3["cash"])
     assert disc["equity_curve"][3]["nav"] == pytest.approx(day3["nav"])
     discovery_order = next(
         order
