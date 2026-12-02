@@ -137,9 +137,9 @@ It checks repeatability, input immutability, the JSON size bound and process
 RSS/timing measurement. Fixture shape, limits and a measured baseline are in
 `docs/acceptance/issue-102-overview-baseline.md`.
 
-`tests/test_experiment_cli.py` also checks that the exact report-only
-experiment source revision accepts the previous declared-history runtime,
-while a subsequent source change invalidates that compatibility.
+`tests/test_experiment_cli.py` also checks that the exact report and cost-policy
+experiment source revisions accept the previous declared-history runtime,
+while changes to either the source or another runtime dependency invalidate it.
 
 `tests/test_research_loop_cli.py` covers the round contract, locked versions and
 Lightweight Validation; `tests/test_version_review_cli.py` covers approve/return/
