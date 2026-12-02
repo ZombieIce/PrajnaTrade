@@ -114,6 +114,13 @@ any process with the trusted operator's filesystem permissions can bypass them.
 Protect the store with a separately enforced deployment boundary before using
 untrusted agents; this ticket does not verify that boundary.
 
+Synthetic inputs may explicitly declare a `stock_pool` with a nonempty `version`,
+an `execution_policy` of `actual-open-lot-v1`, and a `securities` array of
+`symbol`, `exchange` (`SSE` or `SZSE`), and positive integer `lot_size` objects.
+They must declare `raw_price_basis: "unadjusted"` and coverage for exactly
+those symbols. The sealed manifest fingerprints the pool and its coverage.
+Stock Campaigns and Discovery execution are not yet supported.
+
 #### Authorized full-history rounds (#61)
 
 For a research round whose denominator is the complete authorized

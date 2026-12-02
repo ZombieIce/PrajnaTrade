@@ -695,6 +695,8 @@ def campaign_create(
     data = receipt["data"]
     data_kind = receipt["data_kind"]
     metadata = snapshot_manifest(store, snapshot_id)
+    if "stock_pool" in metadata:
+        raise ValueError("Stock pool Campaign execution is not yet supported.")
     authorized_history = metadata.get("authorized_history")
     if authorized_history is not None:
         if as_of is not None:
