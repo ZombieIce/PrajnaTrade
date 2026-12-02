@@ -30,9 +30,9 @@ trade at CNY 10 and CNY 5, in lots of 100, with a 10 bps fee.
 Session 5 cash is `1,990 + (1,000 − 1) − (500 + 0.50) + (1,000 − 20)`.
 The 20 tax attaches to the actual 100-share swing lot; tax on 900 held core
 shares is pending. The plugin reduces its outstanding sale amount by the
-actual CNY 1,000 fill, leaving CNY 2,000. Dividend Baseline V1 buys 500 shares
-once, retains its CNY 500 dividend and ends at NAV 12,495. Both formal runs
-use the same frozen opening account, pool and policies.
+actual CNY 1,000 fill, leaving CNY 2,000. The synthetic Dividend Baseline V1
+stand-in buys 500 shares once, retains its CNY 500 dividend and ends at NAV
+12,495. Both formal runs use the same frozen opening account, pool and policies.
 
 The authorized history splits into 14 development and six trailing sessions.
 Discovery uses the first development date for warmup and deliberately ends

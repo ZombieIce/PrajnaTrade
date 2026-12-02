@@ -2461,11 +2461,16 @@ def _formal_partition_mismatch(
     content = receipt["data"]
     if require_trailing:
         try:
-            snapshot.verify_discovery_split(split, content=content)
+            snapshot.verify_discovery_split(
+                split, content=content, decision_policy=evaluation.get("decision_policy"),
+            )
         except ValueError as error:
             return f"The frozen Discovery split does not reproduce: {error}"
     development = split["development"]
-    sliced = snapshot.partition_slice(content, development["start"], development["end"])
+    sliced = snapshot.partition_slice(
+        content, development["start"], development["end"],
+        development_only=True, decision_policy=evaluation.get("decision_policy"),
+    )
     if sliced != development:
         return "The frozen development slice does not reproduce from the sealed payload."
     trailing = snapshot.partition_slice(
@@ -2642,6 +2647,7 @@ def _formal_runs(
         from prajnatrade.stock_validation import run_dividend_baseline
 
         benchmark_options["baseline"] = evaluation["dividend_baseline"]
+        benchmark_options["plugin_registry"] = plugin_registry
         benchmark_runner = run_dividend_baseline
     else:
         benchmark_options.pop("prior_history")
@@ -2808,6 +2814,7 @@ def _formal_receipt(
 
         checks["stock_evidence"] = comparison_evidence(
             candidate, benchmark, runs["data"], runs["opening_account"],
+            decision_policy=submission["locked"].get("decision_policy"),
         )
     if signal_pauses is not None:
         checks["signal_pauses"] = {
@@ -3588,6 +3595,13 @@ def _verify_locked_plugin(
     verify_plugin_identity(strategy["plugin"], plugin_registry)
 
 
+def _verify_stock_comparator(evaluation, plugin_registry):
+    from prajnatrade.stock_validation import verify_dividend_baseline
+
+    pool = evaluation["execution_rules"]["stock_universe"]["stock_pool"]
+    verify_dividend_baseline(evaluation["dividend_baseline"], pool, plugin_registry)
+
+
 def validate(
     project: Path,
     store: Path,
@@ -3710,6 +3724,8 @@ def validate(
                     opening_account = comparison_opening(campaign["evaluation"], trusted)
                 try:
                     _verify_locked_plugin(submission, plugin_registry)
+                    if stock_comparison:
+                        _verify_stock_comparator(campaign["evaluation"], plugin_registry)
                 except PluginError as error:
                     raise ProtocolError(
                         error.code, "validation", "correct", error.message,
@@ -5715,7 +5731,8 @@ def _formal_revalidation_receipt(
         )
     development = split["development"]
     sliced = snapshot.partition_slice(
-        receipt["data"], development["start"], development["end"]
+        receipt["data"], development["start"], development["end"],
+        development_only=True, decision_policy=evaluation.get("decision_policy"),
     )
     if sliced != development:
         raise _rejected(
@@ -6012,8 +6029,16 @@ def revalidate(
             _require_revalidation_eligible(submission, prior, campaign, plugin_registry)
             opening_account = None
             if stock_comparison:
+                from prajnatrade.plugins import PluginError
                 from prajnatrade.stock_validation import comparison_opening
 
+                try:
+                    _verify_stock_comparator(campaign["evaluation"], plugin_registry)
+                except PluginError as error:
+                    raise ProtocolError(
+                        "REVALIDATION_INELIGIBLE", "revalidation", "correct",
+                        f"{error.code}: {error.message}",
+                    ) from error
                 opening_account = comparison_opening(campaign["evaluation"], trusted)
             locked_snapshot_id = submission["locked"]["snapshot_id"]
             corrected_evidence = _corrected_evidence(

@@ -21,7 +21,8 @@ from prajnatrade.strategies import normalize_strategy_spec
 @pytest.mark.parametrize(
     "changed_module",
     ["experiment.py", "snapshot.py", "snapshot_baseline.py", "decision_window.py",
-     "shadow.py", "stock_dividends.py", "dividend_facts.py", "stock_income.py", "opening_account.py"],
+     "shadow.py", "stock_dividends.py", "dividend_facts.py", "stock_income.py", "opening_account.py",
+     "stock_validation.py", "research_loop.py"],
 )
 def test_legacy_etf_campaign_runtime_still_matches(history_policy, changed_module, monkeypatch):
     rules = {"version": "next-open-v1"}

@@ -1,4 +1,4 @@
-"""Frozen contract for the synthetic stock comparator."""
+"""Frozen contract for formal stock comparison."""
 
 import re
 from pathlib import Path
@@ -20,12 +20,70 @@ def dividend_baseline(pool: dict[str, Any]) -> dict[str, Any]:
     return {**body, "baseline_id": canonical_hash(body)}
 
 
-def run_dividend_baseline(data, snapshot_id, partition_hash, *, baseline, stock_pool, **options):
+def freeze_dividend_baseline(pool, request, plugin_registry):
+    """Pin the operator-selected local strategy and its normalized inputs."""
+    from prajnatrade.experiment import (
+        MAX_SIGNAL_WINDOW_SESSIONS,
+        signal_window_sessions,
+        strategy_history_requirements,
+    )
+    from prajnatrade.strategies import normalize_strategy_spec
+
+    if not isinstance(request, dict) or not (
+        "family" in request and request.keys() <= {"family", "parameters", "history_requirements"}
+    ):
+        raise ValueError("Dividend Baseline strategy must declare a family and optional parameters and history.")
+    strategy = normalize_strategy_spec(request, plugin_registry=plugin_registry)
+    if "plugin" not in strategy:
+        raise ValueError("A confirmed Dividend Baseline must use a local plugin.")
+    window = signal_window_sessions(strategy)
+    if not 1 <= window <= MAX_SIGNAL_WINDOW_SESSIONS:
+        raise ValueError("Dividend Baseline lookback is outside the supported range.")
+    requirements = strategy_history_requirements({
+        **strategy, **({"history_requirements": request["history_requirements"]}
+                       if "history_requirements" in request else {}),
+    })
+    body = {
+        "name": "Dividend Baseline V1", "version": "dividend-baseline-v1",
+        "kind": "researcher_confirmed_plugin", "stock_pool_hash": canonical_hash(pool),
+        "strategy": strategy, "signal_window_sessions": window,
+        "history_requirements": requirements,
+    }
+    return {**body, "baseline_id": canonical_hash(body)}
+
+
+def verify_dividend_baseline(baseline, pool, plugin_registry):
+    """Check the frozen identity and re-approve its plugin before any trailing read."""
+    if baseline == dividend_baseline(pool):
+        return None
+    from prajnatrade.plugins import verify_plugin_identity
+
+    body = {key: value for key, value in baseline.items() if key != "baseline_id"}
+    if (
+        body.get("kind") != "researcher_confirmed_plugin"
+        or body.get("stock_pool_hash") != canonical_hash(pool)
+        or baseline.get("baseline_id") != canonical_hash(body)
+    ):
+        raise ValueError("The frozen Dividend Baseline cannot be reproduced.")
+    return verify_plugin_identity(baseline["strategy"]["plugin"], plugin_registry)
+
+
+def run_dividend_baseline(
+    data, snapshot_id, partition_hash, *, baseline, stock_pool, plugin_registry=None, **options,
+):
     """Run the exact V1 recipe with a fresh strategy instance for each replay."""
     from prajnatrade.snapshot_baseline import run_discovery_strategy
 
-    if baseline != dividend_baseline(stock_pool):
-        raise ValueError("The frozen Dividend Baseline cannot be reproduced.")
+    entry = verify_dividend_baseline(baseline, stock_pool, plugin_registry)
+    if entry is not None:
+        from prajnatrade.plugins import make_plugin_strategy
+
+        strategy = make_plugin_strategy(entry, baseline["strategy"]["parameters"])
+        return run_discovery_strategy(
+            data, snapshot_id, partition_hash, strategy, stock_pool=stock_pool,
+            signal_window_sessions=baseline["signal_window_sessions"],
+            **{**options, "history_requirements": baseline["history_requirements"]},
+        )
     submitted = False
 
     def buy_and_hold(_history, state):
@@ -79,11 +137,11 @@ def comparison_opening(evaluation, store: Path):
     return account
 
 
-def comparison_evidence(candidate, benchmark, data, opening_account):
+def comparison_evidence(candidate, benchmark, data, opening_account, *, decision_policy=None):
     """Classify gaps by their actual use in each run; publish no account ledger."""
     from prajnatrade.dividend_facts import for_decision
     from prajnatrade.snapshot_baseline import available_by
-    from prajnatrade.stock_dividends import dividend_close
+    from prajnatrade.stock_dividends import dividend_cutoff
 
     blocking, disclosures, coverage = [], [], {}
     proofs = {(row["symbol"], row["event_id"]): row for row in opening_account["record_entitlements"]}
@@ -171,7 +229,7 @@ def comparison_evidence(candidate, benchmark, data, opening_account):
         # A proposal only affects features; implementation/corrections can affect the account.
         facts = data.get("dividend_facts", [])
         verified = {(row["symbol"], row["event_id"], row["stage"]) for row in
-                    for_decision(facts, dividend_close(run["end_date"]))}
+                    for_decision(facts, dividend_cutoff(run["end_date"], decision_policy))}
         for row in facts:
             if row["date"] > run["end_date"] or (row["available_at"] and row["availability_evidence"]):
                 continue
@@ -187,7 +245,7 @@ def comparison_evidence(candidate, benchmark, data, opening_account):
             if (
                 row["type"] == "cash_dividend"
                 and run["start_date"] <= row["date"] <= run["end_date"]
-                and not available_by(row, dividend_close(row["date"]))
+                and not available_by(row, dividend_cutoff(row["date"], decision_policy))
                 and (row["symbol"], row.get("event_id"), "implementation") not in verified
                 and held_on_record(row)
             ):

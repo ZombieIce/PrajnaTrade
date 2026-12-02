@@ -175,22 +175,36 @@ example. ETF identities are unchanged.
 
 #### Compare a locked stock strategy against Dividend Baseline V1 (#123)
 
-Seal the complete synthetic study range with `snapshot seal --full-history`,
-its authorized dates and authorization ID. Create a Campaign with
-`--discovery-split 70/30 --discovery-warmup-sessions N`; Discovery uses only
-the leading slice. The Campaign freezes **Dividend Baseline V1**: submit an
-equal-weight allocation at the first ready decision, then hold and retain
-dividend cash. The content-addressed recipe includes the ordered stock pool.
+Seal the complete study range with `snapshot seal --full-history`, its
+authorized dates and authorization ID. Real stock input is supplied and
+verified locally by the operator: use the schema-3 real archive and evidence
+format with `stock_pool`, matching symbol coverage and unadjusted bars. Sealing
+does not download data or certify the underlying sources. Use an outside-Git
+snapshot store. The ordinary seal still protects its separate Validation and
+Final Holdout partitions.
+
+Create a Campaign with `--discovery-split 70/30 --discovery-warmup-sessions N`.
+Development includes only dividend facts with evidence available by the frozen
+cutoff on its final session; trailing-only facts do not change its fingerprint.
+To pin the researcher-confirmed **Dividend Baseline V1**, pass
+`--dividend-baseline-strategy baseline.json --plugin-config plugins.json`.
+The JSON declares `family` and optional `parameters` and `history_requirements`.
+The Campaign freezes the normalized parameters, local plugin content and
+dependency identity, history requirements, and ordered stock pool. An explicit
+baseline is required for a real stock split. Synthetic Campaigns without one
+use a stand-in that submits equal weights once, holds and retains dividend
+cash; this does not confirm a research strategy or validate real market data.
 
 On `round open`, use the snapshot's authorization ID. Run `round validate`
-as operator with the frozen candidate's approved `--plugin-config` (or
-`--plugin`); the project plugin registry alone cannot authorize trailing
+as operator with approved configuration for the frozen candidate and any pinned
+baseline (`--plugin-config` or `--plugin`); the project registry alone cannot authorize trailing
 execution. Both sides start anew on the first trailing session with the same
 stock pool, account, and execution, fee and dividend tax policies. Disclosed
 development observations may warm features, but not account balances, orders
 or private plugin progress. No trailing session is set aside for warm-up.
+Settlement and formal cash-evidence checks use the same frozen decision cutoff.
 
-By default both sides start with the Campaign's synthetic cash. To use
+By default both sides start with the Campaign's modeled cash balance. To use
 evidenced holdings or dividend rights, first freeze an account using
 `shadow freeze-opening` in the round's trusted store, then pass
 `--validation-opening-account-id` at Campaign creation. Its date must be the
@@ -265,6 +279,12 @@ the separately computed close balances. There is no prior NAV; the summary
 rebases at the first closing NAV (excluding same-day net external flows when
 the stock income policy is enabled) rather than treating imported shares or
 receivables as investment gains. The first day has no measured investment return.
+For simulated dividend withholding, dated opening lots must reconcile the
+independently evidenced record-date quantity. Unreconciled lots leave the tax
+pending in both historical replay and Shadow. For stock accounts with committed
+flow-adjusted returns, `shadow compare` uses that performance for return and
+drawdown over the common interval and each version's full history, rather than
+treating deposits or withdrawals as investment movement.
 
 #### Authorized full-history rounds (#61)
 

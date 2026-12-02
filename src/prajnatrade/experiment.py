@@ -659,6 +659,9 @@ def campaign_create(
     discovery_warmup_sessions: int | None = None,
     discovery_split: str | None = None,
     validation_opening_account_id: str | None = None,
+    dividend_baseline_strategy: dict[str, Any] | None = None,
+    plugin_config: Path | None = None,
+    plugin_specs: list[str] | tuple[str, ...] = (),
 ) -> dict[str, object]:
     project_id = project_status(project)["project_id"]
     if attempts <= 0 or not math.isfinite(max_seconds) or max_seconds <= 0:
@@ -699,6 +702,8 @@ def campaign_create(
     stock_pool = metadata.get("stock_pool")
     if validation_opening_account_id is not None and (stock_pool is None or split_ratio is None):
         raise ValueError("A Validation opening account requires a stock pool Campaign with a 70/30 split.")
+    if dividend_baseline_strategy is not None and (stock_pool is None or split_ratio is None):
+        raise ValueError("A Dividend Baseline strategy requires a stock pool Campaign with a 70/30 split.")
     symbols = ETF_SYMBOLS
     stock_universe = None
     if stock_pool is not None:
@@ -754,13 +759,17 @@ def campaign_create(
             raise ValueError("The sealed Discovery partition does not match its authorized range.")
     split_descriptor = (
         snapshot_discovery_split(
-            data, development=split_ratio[0], as_of=receipt.get("as_of")
+            data, development=split_ratio[0], as_of=receipt.get("as_of"),
+            decision_policy=normalized_decision_policy,
         )
         if split_ratio is not None else None
     )
     if split_descriptor is not None:
         development = split_descriptor["development"]
-        data = slice_content(data, development["start"], development["end"])
+        data = slice_content(
+            data, development["start"], development["end"],
+            development_only=True, decision_policy=normalized_decision_policy,
+        )
         sliced = partition_slice(data, development["start"], development["end"])
         if sliced != development:
             raise ValueError("The development Discovery slice does not reproduce.")
@@ -824,11 +833,25 @@ def campaign_create(
     if stock_pool is not None and split_descriptor is not None:
         from prajnatrade.stock_validation import (
             dividend_baseline,
+            freeze_dividend_baseline,
             opening_binding,
             run_dividend_baseline,
         )
 
-        evaluation["dividend_baseline"] = dividend_baseline(stock_pool)
+        if dividend_baseline_strategy is None:
+            if data_kind == "real":
+                raise ValueError("A real stock split requires a researcher-confirmed Dividend Baseline strategy.")
+            evaluation["dividend_baseline"] = dividend_baseline(stock_pool)
+        else:
+            from prajnatrade.plugins import load_plugin_registry
+
+            registry = load_plugin_registry(plugin_config=plugin_config, plugin_specs=plugin_specs)
+            evaluation["dividend_baseline"] = freeze_dividend_baseline(
+                stock_pool, dividend_baseline_strategy, registry,
+            )
+            if history_policy is not None:
+                baseline_options.update(_history_options(history_policy, prior_history, []))
+            baseline_options["plugin_registry"] = registry
         evaluation["validation_opening_account"] = opening_binding(
             stock_pool, split_descriptor["trailing"]["start"], initial_cash, validation_opening_account_id,
         )

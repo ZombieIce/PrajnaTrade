@@ -99,7 +99,6 @@ from prajnatrade.decision_window import (
     close_expired_deferral,
     close_month_end_deferral,
     consume_monthly_deferral,
-    decision_cutoff,
     initial_strategy_state,
     maybe_trigger_monthly_deferral,
     scheduled_monthly_session,
@@ -118,6 +117,7 @@ from prajnatrade.lot_execution import (
 )
 from prajnatrade.opening_account import (
     load_opening_account,
+    opening_record_lots,
     opening_stock_balances,
     verify_opening_account,
 )
@@ -128,7 +128,7 @@ from prajnatrade.snapshot_baseline import (
     available_by,
     is_executable_open,
 )
-from prajnatrade.stock_dividends import dividend_close, record_dates, settle_stock_dividends
+from prajnatrade.stock_dividends import dividend_cutoff, record_dates, settle_stock_dividends
 from prajnatrade.stock_income import (
     EXTERNAL_CASH_FLOWS,
     cash_flow_day,
@@ -2257,6 +2257,24 @@ def _max_drawdown(navs: list[float]) -> float:
     return worst
 
 
+def _investment_comparison(results: list[dict[str, Any]]) -> dict[str, float | None]:
+    """Rebase committed flow-adjusted returns to the start of the selected run."""
+    wealth = [1.0]
+    strategy_wealth = 1.0
+    for previous, result in zip(results[:-1], results[1:], strict=True):
+        daily_return = result.get("investment", {}).get("daily_return")
+        if daily_return is None:
+            return {"cumulative_return": None, "max_drawdown": None, "strategy_return": None}
+        wealth.append(wealth[-1] * (1 + daily_return))
+        capital = previous["nav"] + result[EXTERNAL_CASH_FLOWS]["net"]
+        strategy_wealth *= 1 + daily_return - result.get("correction_impact", 0.0) / capital
+    return {
+        "cumulative_return": wealth[-1] - 1,
+        "max_drawdown": _max_drawdown(wealth),
+        "strategy_return": strategy_wealth - 1,
+    }
+
+
 def _comparison_metrics(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Run metrics for one version, computed only from its committed day rows."""
     start_nav = results[0]["nav"]
@@ -2309,11 +2327,19 @@ def _comparison_metrics(results: list[dict[str, Any]]) -> dict[str, Any]:
         if order["status"] not in ("filled", "no_trade_required")
     ]
     opportunities = _opportunity_evidence(results)
+    performance = (
+        _investment_comparison(results)
+        if any("investment" in result for result in results)
+        else {
+            "cumulative_return": float(end_nav) / float(start_nav) - 1.0,
+            "max_drawdown": _max_drawdown(navs),
+            "strategy_return": (float(end_nav) - correction_impact) / float(start_nav) - 1.0,
+        }
+    )
     return {
         "starting_nav": float(start_nav),
         "ending_nav": float(end_nav),
-        "cumulative_return": float(end_nav) / float(start_nav) - 1.0,
-        "max_drawdown": _max_drawdown(navs),
+        **performance,
         "fees_paid": fees_paid,
         "dividends_paid": dividends_paid,
         "unfilled_order_count": len(unfilled_orders),
@@ -2323,9 +2349,6 @@ def _comparison_metrics(results: list[dict[str, Any]]) -> dict[str, Any]:
         "cash_deficits": cash_deficits,
         "cash_deficit_total": math.fsum(
             float(deficit["amount"]) for deficit in cash_deficits
-        ),
-        "strategy_return": (
-            (float(end_nav) - correction_impact) / float(start_nav) - 1.0
         ),
         "due_opportunities": opportunities["due_opportunities"],
         "filled_opportunities": opportunities["filled_opportunities"],
@@ -2350,23 +2373,30 @@ def _full_history_entry(days: dict[str, dict[str, Any]]) -> dict[str, Any]:
     correction_impact = math.fsum(
         float(result.get("correction_impact", 0.0)) for result in results
     )
+    performance = (
+        _investment_comparison(results)
+        if any("investment" in result for result in results)
+        else {
+            "cumulative_return": (
+                ending_nav / first_nav - 1.0
+                if ending_nav is not None and first_nav is not None and first_nav > 0 else None
+            ),
+            "strategy_return": (
+                (ending_nav - correction_impact) / first_nav - 1.0
+                if ending_nav is not None and first_nav is not None and first_nav > 0 else None
+            ),
+            "max_drawdown": _max_drawdown(navs) if len(navs) > 1 else 0.0,
+        }
+    )
     return {
         "sessions": len(dates),
         "first_committed_date": dates[0] if dates else None,
         "last_committed_date": dates[-1] if dates else None,
         "starting_nav": first_nav,
         "ending_nav": ending_nav,
-        "total_return": (
-            ending_nav / first_nav - 1.0
-            if ending_nav is not None and first_nav is not None and first_nav > 0
-            else None
-        ),
-        "strategy_return": (
-            (ending_nav - correction_impact) / first_nav - 1.0
-            if ending_nav is not None and first_nav is not None and first_nav > 0
-            else None
-        ),
-        "max_drawdown": _max_drawdown(navs) if len(navs) > 1 else 0.0,
+        "total_return": performance["cumulative_return"],
+        "strategy_return": performance["strategy_return"],
+        "max_drawdown": performance["max_drawdown"],
         "correction_impact": correction_impact,
         "fees_paid": math.fsum(
             float(result["fees"]["day"]) for result in results
@@ -3493,11 +3523,15 @@ def _process_session(
     stock_income_input = {}
     if feed.stock_pool is not None:
         policy = execution.get("decision_policy")
-        cutoff = decision_cutoff(session, policy) if policy else dividend_close(session)
+        cutoff = dividend_cutoff(session, policy)
         facts = dividend_facts_for_decision(feed.dividend_facts, cutoff)
         record_closes = {}
         record_lots = {}
         income_enabled = tax_enabled(feed.stock_pool)
+        account = execution.get("opening_account")
+        if income_enabled and account is not None:
+            _, imported_lots = opening_stock_balances(account)
+            record_lots = opening_record_lots(account, imported_lots)
         for date in sorted(record_dates(facts, session)):
             historical = database.verified_day(release_id, date)
             if historical is not None:
@@ -3519,7 +3553,7 @@ def _process_session(
                 tax_record_lots=record_lots,
                 external_cash_flows=feed.external_cash_flows.get(session, []),
             )
-        if (account := execution.get("opening_account")) is not None:
+        if account is not None:
             stock_income_input.update(
                 opening_date=account["start_date"], opening_entitlements=account["record_entitlements"],
             )
