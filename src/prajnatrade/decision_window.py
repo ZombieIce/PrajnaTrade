@@ -6,6 +6,7 @@ import math
 import re
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from datetime import date, datetime, time
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -478,6 +479,10 @@ def build_strategy_state(
 ) -> dict[str, Any]:
     """Build the canonical point-in-time strategy state dict shared across stages."""
     month_session, week_start = _month_session_and_week_start(signal_date, sessions)
+    previous_attempt = dict(previous_order_attempted) if previous_order_attempted is not None else None
+    if symbols != ETF_SYMBOLS:
+        # Stock attempts share nested lot evidence with the trusted day record.
+        previous_attempt = deepcopy(previous_attempt)
     state: dict[str, Any] = {
         "cash": float(cash),
         "shares": {symbol: float(shares.get(symbol, 0.0)) for symbol in symbols},
@@ -486,7 +491,7 @@ def build_strategy_state(
         "month_session": month_session,
         "week_start": week_start,
         "rebalance_anchor_date": rebalance_anchor_date,
-        "previous_order_attempted": dict(previous_order_attempted) if previous_order_attempted is not None else None,
+        "previous_order_attempted": previous_attempt,
         "last_filled_target": dict(last_filled_target) if last_filled_target is not None else None,
         "last_monthly_filled_target": (
             dict(last_monthly_filled_target) if last_monthly_filled_target is not None else None
