@@ -53,6 +53,9 @@ the initial snapshot, Campaign, local plugin identity, Validation receipt and
 first Shadow day with the historical CLI. It then verifies exact Discovery
 replay, formal revalidation eligibility and an appended Shadow day with the
 current CLI, without rewriting the existing ETF evidence.
+`tests/test_plugin_progress.py` also checks that changing any guarded stock
+source breaks ETF compatibility, with lot matching checked for lot-enabled
+campaigns.
 
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 

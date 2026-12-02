@@ -720,7 +720,10 @@ def campaign_create(
         symbols=symbols,
     )
     if stock_universe is not None:
+        from prajnatrade.lot_execution import stock_execution_policy
+
         execution_policy["stock_universe"] = stock_universe
+        execution_policy["execution"]["stock_execution"] = stock_execution_policy()
     authorized_history = metadata.get("authorized_history")
     if authorized_history is not None:
         if as_of is not None:

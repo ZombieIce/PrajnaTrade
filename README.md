@@ -138,10 +138,30 @@ return {"purpose_orders": {"600001": {"purpose": "swing", "side": "sell", "amoun
 
 Use `core` or `swing`, with at most one instruction per symbol per decision.
 A buy amount is a cash budget including fees; a sell amount is gross at the
-unadjusted open, before costs. The matcher rounds to the lot size and sells
-only lots acquired for the requested purpose, oldest first. A constrained sell
-reports the actual fill, the consumed lots, and the unfilled quantity and
-amount with `purpose_quantity_limit`. Unspecified symbols are left alone.
+unadjusted open, before costs. Buys round down to whole lots, including the
+minimum commission in the affordability check. Sells consume only lots of the
+requested purpose acquired before the execution session (T+1), oldest first.
+A sell may include an odd lot when the amount covers the entire sellable
+balance for that purpose. Unspecified symbols are left alone.
+
+The Campaign freezes `execution.stock_execution`, including how it treats
+price-limit queues. A synthetic raw bar can declare
+`"price_limits": {"lower": 9.0, "upper": 11.0, "evidence": "source reference"}`.
+Omitting the field means no band is applied in the synthetic simulation. At a
+declared upper-limit open a buy does not fill; at a lower-limit open a sell
+does not fill. The day's later range or volume does not establish a fill at
+the open. Opposite-side orders may fill, with any simulated slippage bounded
+by the band. Confirmed no trade and missing bars have separate reasons and
+neither gets an invented open.
+
+Both CLI receipts show the intended amount, open and limit evidence, actual
+fill, sellable and T+1-locked quantities, and remaining amount and quantity.
+Buy remainders subtract the cash debit (including fees); sell remainders
+subtract gross value at the raw open. `--trading-cost-policy` freezes a dated
+schedule of commission, minimum commission, side-specific transaction tax,
+and transfer fees. Its entry is selected by execution date, and the order and
+fill identify that entry.
+
 Legacy stock weight and fixed-amount fills use `core`. The plugin can read
 `purpose_positions` and `acquisition_lots`, which also appear in both day ledgers.
 
@@ -149,8 +169,9 @@ Use `shadow export-feed` on the sealed snapshot and `shadow update` with a
 trusted synthetic tracking release bound to the same frozen stock pool,
 matching execution rules and local plugin registry. Shadow still freezes
 orders and commits its own days; reports preserve a partial fill's reason.
-Formal stock Validation, imported opening positions, and additional A-share
-restrictions or tax rules are not enabled here. ETF identities are unchanged.
+Strict-close valuation still requires a usable close for a held stock. Formal
+stock Validation, imported opening positions, and dividend or other tax rules
+are outside this execution example. ETF identities are unchanged.
 
 #### Authorized full-history rounds (#61)
 

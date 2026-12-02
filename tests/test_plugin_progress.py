@@ -18,7 +18,11 @@ from prajnatrade.strategies import normalize_strategy_spec
 
 
 @pytest.mark.parametrize("history_policy", [None, {"scoring_start": "2024-01-04"}])
-@pytest.mark.parametrize("changed_module", ["snapshot_baseline.py", "decision_window.py"])
+@pytest.mark.parametrize(
+    "changed_module",
+    ["experiment.py", "snapshot.py", "snapshot_baseline.py", "decision_window.py",
+     "shadow.py", "stock_dividends.py", "dividend_facts.py"],
+)
 def test_legacy_etf_campaign_runtime_still_matches(history_policy, changed_module, monkeypatch):
     rules = {"version": "next-open-v1"}
     dependencies = experiment._runtime_components(
@@ -51,6 +55,27 @@ def test_legacy_etf_campaign_runtime_still_matches(history_policy, changed_modul
     assert not experiment.runtime_matches(
         previous_runtime, execution_rules=rules, history_policy=history_policy
     )
+    assert experiment.runtime_identity(
+        execution_rules=rules, history_policy=history_policy, compatible_with=previous_runtime
+    ) != previous_runtime
+
+
+def test_legacy_etf_lot_runtime_rejects_lot_source_drift(monkeypatch):
+    rules = {"version": ACTUAL_OPEN_LOT_RULES}
+    dependencies = experiment._runtime_components(execution_rules=rules)
+    dependencies["lot_execution.py"] = (
+        "107b28bcfeef1fe90b7c0b0aee273972e4e297abab5c4947b8e7790ba73d3a90"
+    )
+    previous_runtime = experiment._fingerprint(dependencies)
+    assert experiment.runtime_matches(previous_runtime, execution_rules=rules)
+    old_read = Path.read_bytes
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda path: old_read(path) + b"\n# changed" if path.name == "lot_execution.py"
+        else old_read(path),
+    )
+    assert not experiment.runtime_matches(previous_runtime, execution_rules=rules)
 
 
 def test_old_stateful_runtime_does_not_claim_compatibility():
