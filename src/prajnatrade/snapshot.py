@@ -11,6 +11,11 @@ import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from prajnatrade.stock_income import (
+    DIVIDEND_TAX_POLICY,
+    EXTERNAL_CASH_FLOWS,
+    normalize_cash_flows,
+)
 from prajnatrade.trading_status import (
     ETF_SYMBOLS,
     confirmed_no_trade_shape,
@@ -694,10 +699,16 @@ def _read_json(path: Path) -> object:
 
 def stock_pool_lots(stock_pool: object) -> dict[str, int]:
     """Validate stock pool identity and return lot sizes in frozen security order."""
-    if not isinstance(stock_pool, dict) or set(stock_pool) != {
-        "version", "securities", "execution_policy"
-    }:
+    required = {"version", "securities", "execution_policy"}
+    if not isinstance(stock_pool, dict) or not (
+        required <= set(stock_pool) <= required | {"dividend_tax_policy"}
+    ):
         raise ValueError("stock_pool requires an explicit synthetic stock pool.")
+    if (
+        "dividend_tax_policy" in stock_pool
+        and stock_pool["dividend_tax_policy"] != DIVIDEND_TAX_POLICY
+    ):
+        raise ValueError("Unsupported stock_pool dividend tax policy.")
     if not isinstance(stock_pool["version"], str) or not stock_pool["version"].strip():
         raise ValueError("stock_pool requires a version.")
     if stock_pool["execution_policy"] != "actual-open-lot-v1":
@@ -971,6 +982,10 @@ def _prepare(
         start, end = authorized_start, authorized_end
     if len(sessions) < 5:
         raise ValueError("At least five common trading sessions are required.")
+    cash_flows = (
+        normalize_cash_flows(data[EXTERNAL_CASH_FLOWS], sessions, stock_pool)
+        if EXTERNAL_CASH_FLOWS in data else []
+    )
     gaps = {
         kind: [
             {"date": day, "symbol": symbol}
@@ -1012,6 +1027,9 @@ def _prepare(
                 row for row in records[DIVIDEND_FACTS]
                 if row["date"] <= days[-1]
             ]
+        partition_flows = [row for row in cash_flows if row["date"] in day_set]
+        if partition_flows:
+            content[EXTERNAL_CASH_FLOWS] = partition_flows
         partitions[name] = content
         descriptions.append({
             "name": name, "start": days[0], "end": days[-1], "sessions": len(days),
@@ -1450,14 +1468,15 @@ _SPLIT_SEGMENT_FIELDS = frozenset({"start", "end", "sessions", "content_hash"})
 
 
 def _split_content(content: object) -> dict[str, list[dict]]:
-    """Validate sealed Discovery rows, including optional point-in-time dividend facts."""
-    allowed = set(KINDS) | {DIVIDEND_FACTS}
-    if not isinstance(content, dict) or set(content) not in (set(KINDS), allowed):
+    """Validate sealed Discovery rows and optional stock account evidence."""
+    if not isinstance(content, dict) or not (
+        set(KINDS) <= set(content) <= set(KINDS) | {DIVIDEND_FACTS, EXTERNAL_CASH_FLOWS}
+    ):
         raise ValueError(
             "Discovery content must contain calendar, raw_bars, corporate_actions "
-            "and derived, with optional dividend_facts."
+            "and derived, with optional dividend_facts and external_cash_flows."
         )
-    for kind in (*KINDS, *((DIVIDEND_FACTS,) if DIVIDEND_FACTS in content else ())):
+    for kind in content:
         rows = content[kind]
         if not isinstance(rows, list):
             raise ValueError(f"Discovery content {kind} must be an array.")
@@ -1516,6 +1535,12 @@ def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]
             row for row in rows[DIVIDEND_FACTS]
             if _date(row.get("date")) <= end
         ]
+    flows = [
+        row for row in rows.get(EXTERNAL_CASH_FLOWS, [])
+        if start <= _date(row.get("date")) <= end
+    ]
+    if flows:
+        result[EXTERNAL_CASH_FLOWS] = flows
     return result
 
 

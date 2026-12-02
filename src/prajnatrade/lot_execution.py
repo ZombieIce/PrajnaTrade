@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
@@ -383,6 +383,7 @@ def match_open_lot_day(
     cost_policy: Mapping[str, Any] | None = None,
     stock_lots: StockLots | None = None,
     purpose_orders: Mapping[str, Mapping[str, Any]] | None = None,
+    sale_withholding: Callable[[dict, Sequence[dict]], float] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, float], dict[str, float]]:
     """Match target weights or amount instructions at actual open with whole-lot rounding.
 
@@ -582,6 +583,12 @@ def match_open_lot_day(
                 slippage_cost, cost_details if selected_cost_policy is not None else None,
             )
         )
+        if sale_withholding is not None and stock_lots is not None:
+            fill = day_fills[-1]
+            stock_lots.record(fill, purposes[symbol])
+            withheld = sale_withholding(fill, stock_lots.evidence()["acquisition_lots"][symbol])
+            fill["dividend_tax_withheld"] = withheld
+            current_cash -= withheld
         costs["notional"] += notional
         costs["fees"] += fee
         costs["slippage"] += slippage_cost
@@ -658,7 +665,8 @@ def match_open_lot_day(
 
     if stock_lots is not None:
         for fill in day_fills:
-            stock_lots.record(fill, purposes[fill["symbol"]])
+            if "acquisition_lots" not in fill:
+                stock_lots.record(fill, purposes[fill["symbol"]])
         stock_lots.check_balances(new_shares)
     fills_by_symbol = {fill["symbol"]: fill for fill in day_fills}
     traded = set(fills_by_symbol)
