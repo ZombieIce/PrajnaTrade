@@ -1593,10 +1593,13 @@ def observation_recommendation(
     previous: dict[str, float] = {}
     rebalance_sessions: list[str] = []
     for signal in run.get("signals") or []:
+        if signal.get("purpose_orders"):
+            rebalance_sessions.append(signal["date"])
+            continue
         target = {
             symbol: float(weight)
             for symbol, weight in signal["target_weights"].items()
-            if symbol in ETF_SYMBOLS and float(weight) > 1e-12
+            if symbol != "CASH" and float(weight) > 1e-12
         }
         if target != previous:
             rebalance_sessions.append(signal["date"])
@@ -2928,6 +2931,11 @@ def _formal_receipt(
             "candidate": list(candidate["equity_curve"]),
             "benchmark": list(benchmark["equity_curve"]),
         },
+        # Stock order intents are needed for the operator's day-by-day audit.
+        **({"signals": {
+            "candidate": list(candidate["signals"]),
+            "benchmark": list(benchmark["signals"]),
+        }} if "dividend_baseline" in evaluation else {}),
         "opened_protected_source": False,
         "query_debited": False,
     }

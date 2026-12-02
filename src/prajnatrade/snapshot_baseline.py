@@ -447,6 +447,9 @@ def run_partition_strategy(
     plugin_progress = PluginProgress()
 
     for day_index, day in enumerate(sessions):
+        if stock_lots is not None and plugin_progress.enabled and equity_curve:
+            # The prior close decision is complete, including on paths that skipped a signal.
+            equity_curve[-1]["plugin_state"] = deepcopy(plugin_progress.state)
         if monthly_deferral_enabled:
             active_deferral, monthly_deferrals = close_expired_deferral(
                 active_deferral, monthly_deferrals, current_cycle=day[:7]
@@ -1133,6 +1136,8 @@ def run_partition_strategy(
                 signals.append(signal)
                 pending = (signal, normalized)
 
+    if stock_lots is not None and plugin_progress.enabled and equity_curve:
+        equity_curve[-1]["plugin_state"] = deepcopy(plugin_progress.state)
     if monthly_deferral_enabled and active_deferral is not None:
         active_deferral, monthly_deferrals = close_expired_deferral(
             active_deferral, monthly_deferrals, current_cycle=""

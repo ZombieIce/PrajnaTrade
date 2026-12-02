@@ -765,3 +765,13 @@ investment P&L (`3,725 − 3,000 − 300`). The unverified dividend is still
 pending; test failpoints verify that each day, transfer, tax movement and
 plugin progress commits once. Bad inputs, overdrafts and reused transfer IDs
 are rejected without new ledger rows.
+
+## Two-stock end-to-end acceptance (#124)
+
+`tests/test_issue124_stock_golden_cli.py` uses subprocesses and a hand-calculated
+six-day ledger to reconcile Discovery, formal trailing Validation against the
+frozen Dividend Baseline V1, and manually approved Shadow tracking. It checks
+independent openings, order and lot settlement, point-in-time visibility,
+dividends and tax, private state, and commit recovery. See the [synthetic
+acceptance record](../acceptance/issue-124-synthetic.md) for the calculation,
+replay commands and scope of the result.
