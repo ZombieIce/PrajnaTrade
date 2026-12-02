@@ -108,6 +108,8 @@ def _runtime_components(
         files += ("experiment.py",)
     if decision_policy is not None or (execution_rules or {}).get("stock_universe") is not None:
         files += ("decision_window.py",)
+    if "stock_universe" in (execution_rules or {}):
+        files += ("dividend_facts.py", "stock_dividends.py")
     executor = dict(strategy_executor) if strategy_executor is not None else {"kind": "none"}
     dependencies = {
         **{

@@ -43,6 +43,7 @@ from prajnatrade.decision_window import (
     close_month_end_deferral,
     compute_prior_close_weights,
     consume_monthly_deferral,
+    decision_cutoff,
     maybe_trigger_monthly_deferral,
     parse_strategy_output,
     scheduled_monthly_session,
@@ -56,6 +57,7 @@ from prajnatrade.lot_execution import (
     match_open_lot_day,
 )
 from prajnatrade.snapshot import read_discovery
+from prajnatrade.stock_dividends import dividend_close, settle_stock_dividends
 from prajnatrade.trading_status import (
     ACTUAL_OPEN_LOT_RULES as ACTUAL_OPEN_LOT_RULES,
 )
@@ -327,6 +329,11 @@ def run_partition_strategy(
     actions = _index_actions(data["corporate_actions"])
     shares = {symbol: 0.0 for symbol in symbols}
     stock_lots = StockLots(symbols) if stock_pool is not None else None
+    stock_closes: dict[str, dict[str, float]] = {}
+    stock_dividends = (
+        settle_stock_dividends(sessions[0], [], [], {}, [])[1] if stock_lots is not None else {}
+    )
+    dividend_gaps: list[dict] = []
     cash = float(initial_cash)
     receivables: list[dict[str, Any]] = []
     unresolved_actions: dict[str, list[dict[str, str]]] = {
@@ -438,6 +445,7 @@ def run_partition_strategy(
                     plugin_progress.context(state)
                 if stock_lots is not None:
                     state.update(stock_lots.evidence())
+                    state["dividends"] = deepcopy(stock_dividends)
                 weights = strategy(history, state)
                 if stateful_active:
                     plugin_progress.accept(weights)
@@ -499,7 +507,8 @@ def run_partition_strategy(
         before_actions = shares.copy() if stock_lots is not None else {}
         _apply_actions(
             day,
-            actions.get(day, []),
+            [row for row in actions.get(day, [])
+             if stock_lots is None or row["type"] != "cash_dividend"],
             shares,
             cash,
             receivables,
@@ -509,10 +518,11 @@ def run_partition_strategy(
                 valuation_policy_version == CARRY_FORWARD_SUSPENDED_VALUATION
             ),
         )
-        for item in receivables[:]:
-            if item["pay_date"] <= day:
-                cash += item["amount"]
-                receivables.remove(item)
+        if stock_lots is None:
+            for item in receivables[:]:
+                if item["pay_date"] <= day:
+                    cash += item["amount"]
+                    receivables.remove(item)
 
         if stock_lots is not None:
             stock_lots.adjust_for_share_actions(before_actions, shares)
@@ -650,6 +660,22 @@ def run_partition_strategy(
                         }
                     )
 
+        stock_facts = []
+        if stock_lots is not None:
+            facts_cutoff = (
+                decision_cutoff(day, decision_policy) if decision_policy else dividend_close(day)
+            )
+            stock_facts = dividend_facts_for_decision(data.get("dividend_facts", []), facts_cutoff)
+            stock_closes[day] = shares.copy()
+            dividend_cash, stock_dividends = settle_stock_dividends(
+                day, stock_facts, stock_dividends.get("booked", []), stock_closes,
+                [row for row in actions.get(day, [])
+                 if row["type"] == "cash_dividend" and available_by(row, facts_cutoff)],
+            )
+            cash += dividend_cash
+            receivables = stock_dividends["receivables"]
+            dividend_gaps.extend(stock_dividends["evidence_gaps"])
+
         invested = _has_position(shares, symbols)
         invested_sessions += invested
         if ready and not invested and not positive_order:
@@ -682,6 +708,7 @@ def run_partition_strategy(
         if stock_lots is not None:
             nav_point.update(stock_lots.evidence())
             nav_point["fees"] = {"day": day_fee, "total": fees_paid}
+            nav_point["dividends"] = stock_dividends
         equity_curve.append(nav_point)
         valuation_gaps.extend(gaps)
 
@@ -820,12 +847,15 @@ def run_partition_strategy(
                 monthly_deferral=deferral_ctx,
                 symbols=symbols,
             )
-            state["dividend_facts"] = dividend_facts_for_decision(
-                data.get("dividend_facts", []), obs_result["signal_cutoff"]
+            state["dividend_facts"] = (
+                deepcopy(stock_facts) if stock_lots is not None else dividend_facts_for_decision(
+                    data.get("dividend_facts", []), obs_result["signal_cutoff"]
+                )
             )
             plugin_progress.context(state)
             if stock_lots is not None:
                 state.update(stock_lots.evidence())
+                state["dividends"] = deepcopy(stock_dividends)
             raw_output = strategy(pd.DataFrame(history_rows), state)
             plugin_progress.accept(raw_output)
             parsed_output = parse_strategy_output(raw_output, signal_date=day, symbols=symbols)
@@ -965,13 +995,16 @@ def run_partition_strategy(
                 "shares": dict(shares),
                 "equity": nav_point["nav"],
             }
-        state["dividend_facts"] = dividend_facts_for_decision(
-            data.get("dividend_facts", []), cutoff
+        state["dividend_facts"] = (
+            deepcopy(stock_facts) if stock_lots is not None else dividend_facts_for_decision(
+                data.get("dividend_facts", []), cutoff
+            )
         )
         if stateful_active:
             plugin_progress.context(state)
         if stock_lots is not None:
             state.update(stock_lots.evidence())
+            state["dividends"] = deepcopy(stock_dividends)
         weights = strategy(pd.DataFrame(history_rows), state)
         if stateful_active:
             plugin_progress.accept(weights)
@@ -1082,6 +1115,7 @@ def run_partition_strategy(
                 sessions, derived, "derived", raw_bars=raw_bars, data_kind=data_kind, symbols=symbols,
             ),
             "valuation": valuation_gaps,
+            **({"dividends": dividend_gaps} if stock_lots is not None else {}),
         },
     }
 

@@ -40,6 +40,10 @@ _PURPOSE_RUNTIME = {
     "snapshot_baseline.py": "62e09ced62b0750cd1ba43a8c98222292d08b4142d5269cccdf4b7a4ab5832d3",
     "lot_execution.py": "23e1f999fdf549574710fabe7eea976b26b9a1fd6624094084b42e1f52efb6b1",
 }
+_STOCK_DIVIDEND_RUNTIME = {
+    "snapshot_baseline.py": "4952e89fa9c4d278beeebf18ebb52bd442e4036e2a39043a14cfb962305f3d2f",
+    "experiment.py": "ef98e48e088d44e875ad16aa965fe60090b96f705ebc733969a89ca3236c8008",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -67,6 +71,10 @@ def etf_runtime_dependencies(
     """Keep the immediate predecessor's identity without accepting source drift."""
     if "stock_universe" in (execution_rules or {}):
         return dependencies
+    dependencies = {
+        name: _PURPOSE_RUNTIME[name] if _STOCK_DIVIDEND_RUNTIME.get(name) == digest else digest
+        for name, digest in dependencies.items()
+    }
     return {
         name: _BEFORE_PURPOSE_RUNTIME[name] if _PURPOSE_RUNTIME.get(name) == digest else digest
         for name, digest in dependencies.items()
