@@ -9,9 +9,24 @@ the publication date in Asia/Shanghai.
 
 Cash observations identify a six-digit `symbol`, stable `event_id` and `stage`
 (`proposal`, `implementation` or `correction`). Use the same event identity
-across sources, including issuer disclosures and vendor rows. If provided,
-`implementation_reference` preserves the source's issuer announcement
-reference. Supply the evidenced `record_date`, `ex_date`, `pay_date`,
+across sources, including issuer disclosures and vendor rows. For real
+builds the operator declares `source_role: issuer_announcement` on each
+authenticated issuer notice. Its extraction uses `implementation_reference`
+as the stable identity of the issuer implementation. Issuer corrections and
+vendor supplements cite that same reference. Real observations without a role
+are treated as vendor observations. The issuer must establish the record
+date, ex-date and gross CNY amount per A share. A vendor with a matching
+reference can fill a missing pay date and corroborate the issuer's terms.
+A linked disagreement is reported as a conflict, and an unlinked row remains
+available as a source fact. Synthetic fixtures and sealed
+historical observations with no role metadata retain the earlier behavior.
+
+Use `path` for the JSON extraction. The optional descriptor field
+`original_path` records the local PDF, HTML or other original document.
+Both files are archived by SHA-256. `data verify` checks both archived copies
+and the real Snapshot includes the original evidence hash when supplied.
+
+Supply the evidenced `record_date`, `ex_date`, `pay_date`,
 `security_class`, `currency`, `amount_unit` and original `amount`.
 Supported amount units are `per_share` and `per_10_shares`. An independently
 reported equivalent can be supplied as `cash_per_share_cny` for the gross
@@ -19,6 +34,8 @@ CNY amount per old A share. Replay uses decimal division to convert CNY
 per-ten-share figures and performs no foreign exchange conversion. A correction
 can provide only the fields it revises. Multiple sources for a correction on
 the same Shanghai publication date must agree on overlapping settlement terms.
+A vendor correction can supply a missing pay date or flag a disagreement
+with an issuer notice. The issuer supplies authoritative revisions to its own terms.
 
 Report a share adjustment with `symbol`, `event_id`, `ex_date`, positive
 `ratio` and `ratio_unit: new_shares_per_old_share`. For two new shares per old
@@ -43,7 +60,10 @@ A confirmed full-session suspension has a null derived value and retains the
 previous anchor for the next trusted close. An unverified close breaks the
 chain. An effective event without a trusted ex-date close, conflicting initial
 economic terms, multiple same-kind actions on a security day, or an unsupported
-share quantity convention reports the symbol and affected date.
+share quantity convention reports the symbol and affected date. Coverage
+reports missing or conflicted implementation terms on the effective close.
+It also reports missing or invalid payment terms, including payment evidence
+that first arrived after the applicable historical decision cutoff.
 
 The rule resolves economic terms at the Shanghai 15:00 close. After the
 ex-date, the first eligible trusted close incorporates an evidenced cash change

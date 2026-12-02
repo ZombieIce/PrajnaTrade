@@ -4,10 +4,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from itertools import combinations
 
 from prajnatrade.data_replay import Evidence, evidence_instant
 from prajnatrade.market_provider import (
     MARKET_EVIDENCE_KINDS,
+    TENCENT,
     decode_market_response,
     market_query,
     stock_code,
@@ -271,6 +273,18 @@ def _quote_candidates(observations: list[Observation]) -> list[tuple[Observation
     return [(entry, _quote(entry)) for entry in observations if entry.item.metadata["kind"] == "price_archive"]
 
 
+def _volumes_agree(left: tuple[Observation, dict], right: tuple[Observation, dict]) -> bool:
+    (left_source, left_quote), (right_source, right_quote) = left, right
+    left_volume, right_volume = left_quote["volume"], right_quote["volume"]
+    if left_volume is None or right_volume is None:
+        return False
+    # Tencent's lot report can differ from a share report by one reported lot.
+    mixed = left_source.row["volume_unit"] != right_source.row["volume_unit"]
+    tencent_lots = any(source.item.metadata["provider"] == TENCENT for source in (left_source, right_source))
+    tolerance = 100 if mixed and tencent_lots else 0
+    return abs(left_volume - right_volume) <= tolerance
+
+
 def _choose_quote(candidates: list[tuple[Observation, dict]], status: str | None) -> tuple[Observation, dict]:
     if not candidates:
         raise ValueError("missing_price_archive")
@@ -281,7 +295,7 @@ def _choose_quote(candidates: list[tuple[Observation, dict]], status: str | None
         raise ValueError("missing_positive_volume_or_daily_quote")
     if any(prices[field] != quote[field] for _, prices in candidates for field in _OHLC):
         raise ValueError("conflicting_open" if any(prices["open"] != quote["open"] for _, prices in candidates) else "conflicting_ohlc")
-    if any(prices["volume"] != quote["volume"] for entry, prices in candidates if entry.row["volume_unit"] == source.row["volume_unit"]):
+    if any(not _volumes_agree(left, right) for left, right in combinations(candidates, 2)):
         raise ValueError("conflicting_volume")
     if quote["low"] > min(quote["open"], quote["close"]) or quote["high"] < max(quote["open"], quote["close"]):
         raise ValueError("invalid_daily_ohlc_range")
@@ -478,6 +492,7 @@ def provider_snapshot_payload(manifest: dict, snapshot: dict) -> dict:
         "evidence": {"items": [{
             "id": item["id"], "kind": _STATUS_NOTICE if item["kind"] == "trading_status" else item["kind"],
             "reference": item["source"], "sha256": item["sha256"], "available_at": item["available_at"],
+            **({"original_sha256": item["original"]["sha256"]} if "original" in item else {}),
         } for item in evidence]},
         "derivation": {
             "rule_version": rule,

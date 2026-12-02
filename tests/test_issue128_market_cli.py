@@ -1,13 +1,11 @@
 """Public data replay with invented observations in market provider formats."""
 
 import json
-from functools import partial
 
-from cli_helpers import cli, ok, rejected, write_json
+from cli_helpers import ok, rejected, write_json
+from cli_helpers import subprocess_cli as run
 from test_discovery_split_cli import v2_round_input
 from test_research_loop_cli import version_input
-
-run = partial(cli, use_subprocess=True)
 
 
 def request(directory, sessions):
@@ -49,13 +47,20 @@ def test_replay_unadjusted_tencent_lots_and_dated_exchange_bands(tmp_path):
     add("listing", "security_profile", "exchange-records-v1", {
         "board": "main_board", "listing_date": "2003-01-02", "listing_type": "ipo",
     }, query)
+    add("share-volume", "price_archive", "exchange-records-v1", {
+        "price_basis": "unadjusted", "volume_unit": "shares", "records": [
+            {"date": day, "open": price, "high": price, "low": price, "close": price, "volume": volume}
+            for day, price, volume in ((sessions[1], 10.05, 12346), (sessions[3], 9.05, 100000))
+        ],
+    }, query)
     source = write_json(tmp_path / "incoming" / "sync.json", manifest)
     data = ("--data-root", str(tmp_path / "data"))
     sync = ("data", "sync", *data, "--input", str(source))
     built = ok(run(*sync))
     assert ok(run(*sync))["build_id"] == built["build_id"]
     quality = ok(run("data", "verify", *data))["quality"]
-    assert quality["gaps"] == []
+    gap, = quality["gaps"]
+    assert (gap["date"], gap["symbol"], gap["reason"]) == (sessions[3], "600001", "conflicting_volume")
     decisions = quality["price_band_decisions"]
     assert decisions[1]["rule"] == "SSE-main-board-2023"
     assert decisions[2]["rule"] == "SSE-main-board-2026"
@@ -64,6 +69,8 @@ def test_replay_unadjusted_tencent_lots_and_dated_exchange_bands(tmp_path):
     ok(run("data", "export-snapshot", *data, "--output", str(output)))
     bars = json.loads(output.read_bytes())["raw_bars"]
     assert bars[0]["volume"] == 12345
+    assert bars[1]["volume"] == 12346
+    assert bars[3]["trading_status"] == "unknown"
     assert (bars[0]["price_limits"]["lower"], bars[0]["price_limits"]["upper"]) == (9.05, 11.06)
     assert bars[2]["previous_close"] == 10.05 and bars[2]["ex_right_reference"] == 9.05
     assert (bars[2]["price_limits"]["lower"], bars[2]["price_limits"]["upper"]) == (8.15, 9.96)
@@ -138,6 +145,14 @@ def test_ipo_exemption_halts_and_contradictions_seal_through_schema_v3(tmp_path)
     assert {entry["evidence_id"] for entry in details[conflict]["conflict_sources"]} == {ids["fixture:prices"], ids["fixture:alternate"]}
     assert "open" not in details[partial_halt]
     assert_formal_market_gap(tmp_path, snapshot_store, sealed["snapshot_id"], missing, sessions[15:19])
+
+    omitted = write_json(tmp_path / "omitted.json", {
+        **payload, "raw_bars": [row for row in payload["raw_bars"] if row["date"] != missing],
+    })
+    invalid = run("snapshot", "seal", *snapshot_store, "--input", str(omitted), "--full-history",
+                  "--authorization-id", "synthetic-workflow-128", "--authorized-start", sessions[0],
+                  "--authorized-end", sessions[-1])
+    assert invalid.returncode != 0 and f"600001 {missing}" in invalid.stdout + invalid.stderr
 
 
 def assert_formal_market_gap(root, snapshot_store, snapshot_id, first_gap, affected):
