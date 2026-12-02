@@ -391,6 +391,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         help="JSON mapping of ETF symbol to positive integer lot size (only for actual-open-lot-v1)",
     )
     create.add_argument(
+        "--trading-cost-policy",
+        help="JSON date-effective fee/tax schedule (only for actual-open-lot-v1)",
+    )
+    create.add_argument(
         "--strategy-executor", choices=["none", "container"], default="none",
         help="verify generated Python in a Docker container (default: none)",
     )
@@ -1009,6 +1013,11 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
             parsed_lot_sizes = None
             if args.lot_sizes is not None:
                 parsed_lot_sizes = json.loads(args.lot_sizes)
+            parsed_trading_cost_policy = (
+                json.loads(args.trading_cost_policy)
+                if args.trading_cost_policy is not None
+                else None
+            )
             result = campaign_create(
                 args.project, args.store, args.snapshot_id, args.attempts,
                 args.max_seconds, args.initial_cash, args.transaction_cost_bps,
@@ -1021,6 +1030,7 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 monthly_deferral=True if args.monthly_deferral else None,
                 lot_size=args.lot_size,
                 lot_sizes=parsed_lot_sizes,
+                trading_cost_policy=parsed_trading_cost_policy,
                 strategy_executor=args.strategy_executor,
                 strategy_image=args.strategy_image,
                 discovery_warmup_sessions=args.discovery_warmup_sessions,

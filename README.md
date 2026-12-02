@@ -71,6 +71,25 @@ and sessions.
 
 Dataset fingerprints preserve the full precision of floating-point values.
 
+For `actual-open-lot-v1`, a Campaign may freeze a synthetic or operator-reviewed
+date-effective cost schedule. The active schedule entry is selected by fill
+date; every fill records its policy ID, commission, applicable tax, transfer
+fee, and total fee. Campaign replay and Shadow use the same matcher. Existing
+Campaigns without this option retain their original `transaction_cost_bps`
+calculation.
+
+```sh
+prajnatrade campaign create --project ./strategy-A --store ./sealed-data \
+  --snapshot-id "$SNAPSHOT" --attempts 20 --max-seconds 3600 \
+  --execution-rules actual-open-lot-v1 --lot-size 100 \
+  --trading-cost-policy \
+  '{"version":"dated-trading-cost-v1","schedule":[{"effective_from":"2026-01-01","policy_id":"synthetic-v1","commission_rate":0.0003,"minimum_commission":5.0,"buy_tax_rate":0.0,"sell_tax_rate":0.001,"transfer_fee_rate":0.0},{"effective_from":"2026-03-01","policy_id":"synthetic-v2","commission_rate":0.0002,"minimum_commission":5.0,"buy_tax_rate":0.0,"sell_tax_rate":0.0005,"transfer_fee_rate":0.0}]}'
+```
+
+The schedule must start on or before every simulated fill, use strictly
+increasing effective dates, and explicitly state each fee/tax rate. These
+example rates are synthetic and are not a statement of current market rules.
+
 ### Synthetic shared snapshots (MVP-01)
 
 `snapshot seal` accepts version-1 **synthetic** JSON by default, plus the

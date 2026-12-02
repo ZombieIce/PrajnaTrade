@@ -110,6 +110,7 @@ def run_discovery_strategy(
     valuation_policy_version: str = STRICT_CLOSE_VALUATION,
     lot_sizes: Mapping[str, int] | None = None,
     symbol_order: Sequence[str] | None = None,
+    trading_cost_policy: Mapping[str, Any] | None = None,
     history_requirements: list[dict] | None = None,
     scoring_start: str | None = None,
     prior_history: tuple[list[str], list[dict]] | None = None,
@@ -133,6 +134,7 @@ def run_discovery_strategy(
         valuation_policy_version=valuation_policy_version,
         lot_sizes=lot_sizes,
         symbol_order=symbol_order,
+        trading_cost_policy=trading_cost_policy,
         history_requirements=history_requirements,
         scoring_start=scoring_start,
         decision_policy=decision_policy,
@@ -189,6 +191,7 @@ def run_partition_strategy(
     valuation_policy_version: str = STRICT_CLOSE_VALUATION,
     lot_sizes: Mapping[str, int] | None = None,
     symbol_order: Sequence[str] | None = None,
+    trading_cost_policy: Mapping[str, Any] | None = None,
     history_requirements: list[dict] | None = None,
     scoring_start: str | None = None,
     decision_policy: Mapping[str, Any] | None = None,
@@ -464,6 +467,7 @@ def run_partition_strategy(
                     lot_sizes=lot_sizes,
                     symbol_order=symbol_order or ETF_SYMBOLS,
                     fixed_amounts=signal.get("fixed_amounts"),
+                    cost_policy=trading_cost_policy,
                 )
             elif execution_rule_version == ACTUAL_OPEN_RULES:
                 # Every required symbol matches on its own: one missing open no
@@ -1263,6 +1267,7 @@ def run_discovery_equal_weight(
     valuation_policy_version: str = STRICT_CLOSE_VALUATION,
     lot_sizes: Mapping[str, int] | None = None,
     symbol_order: Sequence[str] | None = None,
+    trading_cost_policy: Mapping[str, Any] | None = None,
     history_requirements: list[dict] | None = None,
     scoring_start: str | None = None,
     prior_history: tuple[list[str], list[dict]] | None = None,
@@ -1294,6 +1299,7 @@ def run_discovery_equal_weight(
         valuation_policy_version=valuation_policy_version,
         lot_sizes=lot_sizes,
         symbol_order=symbol_order,
+        trading_cost_policy=trading_cost_policy,
         history_requirements=history_requirements,
         scoring_start=scoring_start,
         prior_history=prior_history,
