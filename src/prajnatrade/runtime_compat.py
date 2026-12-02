@@ -31,20 +31,17 @@ _BEFORE_PURPOSE_RUNTIME = {
     **_STOCK_RUNTIME,
     "lot_execution.py": "107b28bcfeef1fe90b7c0b0aee273972e4e297abab5c4947b8e7790ba73d3a90",
 }
-# The purpose ledger is stock-only. Keep ETF fingerprints from 2bd3dcf
-# byte-identical for these exact source transitions (including the matcher).
-_PURPOSE_RUNTIME = {
-    "snapshot.py": "fb49db962b150119abfdf1c2c64048ff940f05400535465b7c22ce61dd17c3b8",
-    "experiment.py": "78f95bddab6353abb7586044d5ceb5b608c7239790a6abb86e5bf7bd654b7bd9",
-    "decision_window.py": "40087b90bb60786ef533bc2336bea9d62757669d870572b2512007d34a574e9c",
-    "snapshot_baseline.py": "62e09ced62b0750cd1ba43a8c98222292d08b4142d5269cccdf4b7a4ab5832d3",
-    "lot_execution.py": "23e1f999fdf549574710fabe7eea976b26b9a1fd6624094084b42e1f52efb6b1",
-}
-# These exact revisions add stock-only sell eligibility and price limits.
-_STOCK_CONSTRAINT_RUNTIME = {
-    "experiment.py": "0f5645acfd6a40e508133923ddfb72fc0c170420dca195b5ff8550623dd1ef56",
-    "lot_execution.py": "44f4d0326e0bbef78296a1eae97b2ba81774de9294d39f31f3b57c1963ff0a9c",
+# Purpose lots, frozen stock constraints and record-date settlement are stock-only.
+# Preserve ETF fingerprints from 2bd3dcf only for this exact integrated source.
+_MERGED_STOCK_RUNTIME = {
     "snapshot.py": "9a6fac3040c8b46d9a1084247a191630ee218dc137b6f99742a81c61d37fbb33",
+    "experiment.py": "623fdd2315b839fcd5c0a73a8d99787d2f9c6edc5756cad1f1fe13d131615290",
+    "decision_window.py": "40087b90bb60786ef533bc2336bea9d62757669d870572b2512007d34a574e9c",
+    "snapshot_baseline.py": "4952e89fa9c4d278beeebf18ebb52bd442e4036e2a39043a14cfb962305f3d2f",
+    "lot_execution.py": "44f4d0326e0bbef78296a1eae97b2ba81774de9294d39f31f3b57c1963ff0a9c",
+    "shadow.py": "03c1f8d749c8685167c5d0c67637954b49aebfc82ec8e084e3b74ba390bcf6d2",
+    "stock_dividends.py": "c60fb73b951cb04be7c82ed48e355c8d324bf37f2465985735f0b8cbe3fdcb2c",
+    "dividend_facts.py": "9f24694649e60a86b99b22209102b06174e569f68145f98b6a92c7150d005713",
 }
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
@@ -70,15 +67,17 @@ def _source_hash(name: str) -> str:
 def etf_runtime_dependencies(
     dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
 ) -> dict[str, str]:
-    """Keep the immediate predecessor's identity without accepting source drift."""
+    """Keep the predecessor's identity only for the verified ETF source tuple."""
     if "stock_universe" in (execution_rules or {}):
         return dependencies
+    for name, expected in _MERGED_STOCK_RUNTIME.items():
+        if name == "lot_execution.py" and name not in dependencies:
+            continue
+        actual = dependencies[name] if name in dependencies else _source_hash(name)
+        if actual != expected:
+            return dependencies
     return {
-        name: (
-            _BEFORE_PURPOSE_RUNTIME[name]
-            if digest in (_PURPOSE_RUNTIME.get(name), _STOCK_CONSTRAINT_RUNTIME.get(name))
-            else digest
-        )
+        name: _BEFORE_PURPOSE_RUNTIME.get(name, digest)
         for name, digest in dependencies.items()
     }
 

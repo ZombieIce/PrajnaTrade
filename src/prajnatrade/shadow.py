@@ -81,6 +81,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -98,11 +99,13 @@ from prajnatrade.decision_window import (
     close_expired_deferral,
     close_month_end_deferral,
     consume_monthly_deferral,
+    decision_cutoff,
     initial_strategy_state,
     maybe_trigger_monthly_deferral,
     scheduled_monthly_session,
     strategy_intent_fields,
 )
+from prajnatrade.dividend_facts import for_decision as dividend_facts_for_decision
 from prajnatrade.experiment import runtime_matches
 from prajnatrade.isolation import IsolationError
 from prajnatrade.lot_execution import (
@@ -119,6 +122,7 @@ from prajnatrade.snapshot_baseline import (
     available_by,
     is_executable_open,
 )
+from prajnatrade.stock_dividends import dividend_close, record_dates, settle_stock_dividends
 from prajnatrade.strategies import (
     STRATEGY_FAMILIES,
     make_strategy,
@@ -495,6 +499,14 @@ class Feed:
             )
         )
         self.actions = tuple(actions)
+        self.dividend_facts: list[dict] = []
+        if self.stock_pool is not None:
+            facts = payload.get("dividend_facts", [])
+            if not isinstance(facts, list):
+                raise ValueError("dividend_facts must be an array.")
+            self.dividend_facts = [snapshot._dividend_fact(row) for row in facts]
+            for row in self.dividend_facts:
+                _row_symbol(row, "dividend_facts", self.symbols)
         self.actions_by_date: dict[str, tuple[dict[str, Any], ...]] = {}
         for action in actions:
             self.actions_by_date.setdefault(action["date"], ())
@@ -772,6 +784,10 @@ def export_daily_feed_from_payload(
     for key in ("raw_price_basis", "stock_pool"):
         if key in payload:
             exported[key] = payload[key]
+    if "stock_pool" in payload and "dividend_facts" in payload:
+        exported["dividend_facts"] = [
+            dict(row) for row in payload["dividend_facts"] if row["date"] <= cutoff_date
+        ]
     if "derivation" in payload:
         exported["derivation"] = dict(payload["derivation"])
     if "sources" in payload:
@@ -1876,6 +1892,16 @@ def report_valuation(
         lots.check_balances(shares)
         if lots.evidence()["purpose_positions"] != result["purpose_positions"]:
             raise ValueError(f"Stock purposes differ from actual acquisition lots on {date}.")
+    if "record_closes" in frozen["session"]:
+        _, expected = _stock_close_dividends(frozen, shares)
+        if result["dividends"] != expected:
+            raise ValueError(f"Stock dividends differ from the frozen settlement evidence on {date}.")
+        receivable = math.fsum(row["amount"] for row in expected["receivables"])
+        if not (
+            math.isclose(result["dividend_receivables"], receivable)
+            and math.isclose(result["nav"], result["cash"] + result["market_value"] + receivable)
+        ):
+            raise ValueError(f"Stock dividends do not reconcile to NAV on {date}.")
     policy = valuation_policy_version(frozen["execution"]["execution_rules"])
     data_kind = frozen.get("data_kind", DATA_KIND)
     schema = frozen.get("feed_schema_version")
@@ -3282,6 +3308,26 @@ def _process_session(
     frozen_corrections = (
         frozen["input"].get("corrections") if frozen is not None else None
     )
+    stock_income_input = {}
+    if feed.stock_pool is not None:
+        policy = execution.get("decision_policy")
+        cutoff = decision_cutoff(session, policy) if policy else dividend_close(session)
+        facts = dividend_facts_for_decision(feed.dividend_facts, cutoff)
+        record_closes = {}
+        for date in sorted(record_dates(facts, session)):
+            historical = database.verified_day(release_id, date)
+            if historical is not None:
+                record_closes[date] = {
+                    symbol: historical["result"]["positions"][symbol]["quantity"]
+                    for symbol in feed.symbols
+                }
+        stock_income_input = {
+            "dividend_facts": facts, "record_closes": record_closes,
+            "stock_cash_actions": [
+                row for row in feed.actions_by_date.get(session, ())
+                if row["type"] == "cash_dividend" and available_by(row, cutoff)
+            ],
+        }
     built, blockers, _ = _build_input(
         feed,
         artifact,
@@ -3292,6 +3338,7 @@ def _process_session(
         state,
         corrections=corrections,
         frozen_corrections=frozen_corrections,
+        stock_income_input=stock_income_input,
     )
     input_hash = _hash(built)
     if frozen is not None:
@@ -3354,12 +3401,14 @@ def _build_input(
     *,
     corrections: dict[str, Any] | None = None,
     frozen_corrections: list[dict[str, Any]] | None = None,
+    stock_income_input: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[tuple[str, str]], list[dict[str, Any]]]:
     """Assemble the complete deterministic input body and its completeness report."""
     session = feed.sessions[index]
     next_session = feed.next_session(session)
     raw = {symbol: feed.raw.get((session, symbol)) for symbol in feed.symbols}
-    actions = list(feed.actions_by_date.get(session, ()))
+    actions = [row for row in feed.actions_by_date.get(session, ())
+               if feed.stock_pool is None or row["type"] != "cash_dividend"]
     window_size = execution["signal_window_sessions"]
     window_sessions = list(feed.sessions[max(0, index - window_size + 1) : index + 1])
     derived_window = [
@@ -3442,7 +3491,9 @@ def _build_input(
     # #33: fix the applicable correction set *before* computing, deciding only
     # from the verified revisions and the already-committed ledger.  A frozen
     # input is authoritative (a crash before the commit reuses the same set).
-    if frozen_corrections is not None:
+    if feed.stock_pool is not None:
+        correction_decisions = []
+    elif frozen_corrections is not None:
         correction_decisions = [dict(item) for item in frozen_corrections]
     else:
         correction_decisions, correction_blockers = _correction_decisions(
@@ -3674,6 +3725,7 @@ def _build_input(
             "calendar": feed.calendar[session],
             "raw_bars": raw,
             "corporate_actions": actions,
+            **(stock_income_input or {}),
             "derived_window": {
                 "sessions": window_sessions,
                 "rows": derived_window,
@@ -3946,6 +3998,18 @@ def _cash_tolerance(cash: float) -> float:
     return 1e-9 * max(1.0, abs(cash))
 
 
+def _stock_close_dividends(
+    body: dict[str, Any], shares: Mapping[str, float],
+) -> tuple[float, dict[str, Any]]:
+    session = body["session"]
+    return settle_stock_dividends(
+        body["date"], session["dividend_facts"],
+        [row for row in body["previous"]["booked_dividends"] if "event_id" in row],
+        {**session["record_closes"], body["date"]: shares},
+        session["stock_cash_actions"],
+    )
+
+
 def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, Any]:
     data_kind = body.get("data_kind", DATA_KIND)
     session = body["date"]
@@ -3968,7 +4032,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     shares = {
         symbol: float(prior["positions"].get(symbol, 0.0)) for symbol in symbols
     }
-    receivables = [dict(item) for item in prior["receivables"]]
+    receivables = [dict(item) for item in prior["receivables"]] if stock_lots is None else []
     fees_total = float(prior["fees_total"])
     slippage_total = float(prior["slippage_total"])
     dividend_entitled_total = float(prior["dividend_entitled_total"])
@@ -4739,6 +4803,20 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
             if paid_entry is not None:
                 paid_entry["status"] = "paid"
 
+    stock_dividends = {}
+    stock_facts = body["session"].get("dividend_facts", [])
+    if stock_lots is not None:
+        dividend_cash, stock_dividends = _stock_close_dividends(body, shares)
+        cash += dividend_cash
+        receivables = stock_dividends["receivables"]
+        corrections_applied.extend(stock_dividends["corrections"])
+        correction_impact += math.fsum(row["amount"] for row in stock_dividends["corrections"])
+        anomalies.extend(
+            {"code": "stock_dividend_evidence_gap", "symbol": gap["symbol"],
+             "event_id": gap["event_id"], "reason": gap["reason"]}
+            for gap in stock_dividends["evidence_gaps"]
+        )
+
     # A correction can make cash negative (already-paid cash adjustment with
     # insufficient available cash).  That is recorded honestly as a
     # correction-caused deficit: no financing, no forced sale, no rewrite.
@@ -4930,6 +5008,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     plugin_progress.context(strategy_state_ctx)
                     if stock_lots is not None:
                         strategy_state_ctx.update(stock_lots.evidence())
+                        strategy_state_ctx["dividend_facts"] = deepcopy(stock_facts)
+                        strategy_state_ctx["dividends"] = deepcopy(stock_dividends)
                     raw_output = strategy(pd.DataFrame(history_rows), strategy_state_ctx)
                     plugin_progress.accept(raw_output)
                 except IsolationError as error:
@@ -5110,6 +5190,8 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                     plugin_progress.context(state_arg)
                 if stock_lots is not None:
                     state_arg.update(stock_lots.evidence())
+                    state_arg["dividend_facts"] = deepcopy(stock_facts)
+                    state_arg["dividends"] = deepcopy(stock_dividends)
                 weights = strategy(pd.DataFrame(history_rows), state_arg)
                 if stateful_active:
                     plugin_progress.accept(weights)
@@ -5257,7 +5339,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
         **decision_extra,
         "previous": {"date": prior["date"], "nav": prior["nav"]},
         "corporate_actions": applied,
-        "dividends": {
+        "dividends": stock_dividends or {
             "entitlements": [
                 item for item in applied if item.get("status") == "receivable"
             ],

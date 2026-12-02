@@ -53,6 +53,9 @@ the initial snapshot, Campaign, local plugin identity, Validation receipt and
 first Shadow day with the historical CLI. It then verifies exact Discovery
 replay, formal revalidation eligibility and an appended Shadow day with the
 current CLI, without rewriting the existing ETF evidence.
+`tests/test_plugin_progress.py` also checks that changing any guarded stock
+source breaks ETF compatibility, with lot matching checked for lot-enabled
+campaigns.
 
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 
@@ -700,3 +703,14 @@ Six fast, non-`isolation` public-CLI suites cover Spec #74 on offline synthetic 
 - The same file covers #117's frozen `dated-trading-cost-v1` schedule: minimum commission, side-specific synthetic taxes and transfer fees change at an effective date; historical replay and Shadow fills share the policy ID and fee breakdown, while unconfigured legacy fills keep the original flat basis-point calculation. Rates in fixtures are synthetic, not current-market claims.
 - `tests/test_stateful_rebalance_cli.py` (#79 / #74-E): all 8 strategy state fields and `prior_close_weights` contract across Discovery/Validation/Shadow, zero-trade satisfied target anchor updates (200 held vs 205 target @ lot=100), non-advancement on `cash_constrained`/suspended/partial fills, cross-month signal attribution, non-monthly `risk_control` isolation from `last_monthly_filled_target`, intra-month deferral recovery / whole-month `not_executed` / no auto-resend of submitted partial orders, own initial account startup (`initial_cash`/`initial_positions`) & warmup, restart/replay idempotency, and `shadow migrate-state` for both uniquely reconstructible and `STATE_NOT_UNIQUELY_RECONSTRUCTIBLE` ledgers.
 - `tests/test_issue74_e2e_synthetic_acceptance_cli.py` (#79 / #74): full public-CLI E2E synthetic acceptance reusing #35 helpers across seal → plugin register → campaign → Discovery → Formal Validation → platform-fix revalidate → manual approval → `shadow export-feed`/`update`/`report`/`compare` + replay, with exact day-by-day expected/actual reconciliation and single-mutation negative counterexamples. The [evidence index](../acceptance/issue-74-synthetic.md) documents the replay commands, daily ledger table, counterexamples and artifact keys.
+
+## Stock dividend account (#119)
+
+`tests/test_stock_dividend_account_cli.py` uses offline subprocesses to seal a
+two-stock snapshot and reconcile the Discovery equity curve against the Shadow
+report. The account buys 200 shares on record day, sells before the ex-date,
+books 400 CNY pending payment verification, then records a 100 CNY receivable
+correction. With only 200 CNY cash, the pay-day open cannot fill a 500 CNY
+order. The 500 CNY receipt funds a next-open 100-share buy; an after-cutoff
+notice later credits only its 100 CNY cash difference. Sources, unlinked cash
+actions, missing CNY evidence, NAV and same-day replay are checked explicitly.

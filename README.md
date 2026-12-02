@@ -1020,6 +1020,27 @@ disagreements and incomplete notices visible to the plugin. Normalized amount
 conflicts are checked within each known currency; reporting a different
 currency does not hide a disagreement between two sources in the same currency.
 
+For a frozen stock pool, Discovery and Shadow also expose `state["dividends"]`
+and the same dividend evidence on each daily account point. Stock settlement
+uses evidenced `implementation` and `correction` dividend facts available by the
+frozen decision cutoff (15:00 China time without a decision policy), grouped by
+`(symbol, event_id)`. Reuse the same event ID across sources and revisions.
+Proposals and copied `corporate_actions` cash rows do not credit the stock
+account; an unlinked cash row is reported as an evidence gap. ETF accounting is
+unchanged.
+
+The account takes ownership from actual closing shares on the record date, not
+from ex-date holdings or target orders. On or after the ex-date, a verified
+A-share CNY payout enters NAV as a receivable even if the shares were sold.
+An unresolved payment date is marked `pending_verification`; missing or
+conflicting terms are reported separately and unquantified amounts are excluded
+from NAV. A verified receipt moves the receivable to cash after opening-order
+settlement on the first eligible session. A plugin can then use actual `cash`
+to emit a next-open reinvestment order. A later correction retains the before
+and after evidence and adjusts only the outstanding receivable or the paid cash
+by the difference. Imported pre-start entitlement and dividend tax are not
+included in this accounting.
+
 With `actual-open-lot-v1` or an after-close decision policy, a local plugin receives
 `state["plugin_state"]` (initially `{}`) and `state["settlements"]`. Each
 settlement contains the actual `attempt` and `fills` since the last acknowledged
