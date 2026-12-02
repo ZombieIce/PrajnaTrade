@@ -180,23 +180,21 @@ def test_report_only_changes_preserve_declared_history_runtime(monkeypatch: pyte
     )
     policy = {"scoring_start": "2024-01-04"}
     prior = runtime_identity(history_policy=policy)
-    monkeypatch.setattr(Path, "read_bytes", old_read)
+
+    def read_report(path: Path) -> bytes:
+        return report_source if path == experiment_path else old_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_report)
     assert runtime_identity(history_policy=policy) != prior
     assert runtime_matches(prior, history_policy=policy)
     assert runtime_identity(history_policy=policy, compatible_with=prior) == prior
     baseline_path = experiment_path.with_name("snapshot_baseline.py")
     monkeypatch.setattr(
         Path, "read_bytes",
-        lambda path: old_read(path) + b"\n# modified runtime" if path == baseline_path else old_read(path),
+        lambda path: old_read(path) + b"\n# modified runtime" if path == baseline_path else read_report(path),
     )
     assert not runtime_matches(prior, history_policy=policy)
     assert runtime_identity(history_policy=policy, compatible_with=prior) != prior
-    monkeypatch.setattr(
-        Path, "read_bytes",
-        lambda path: report_source if path == experiment_path else old_read(path),
-    )
-    assert runtime_matches(prior, history_policy=policy)
-    assert runtime_identity(history_policy=policy, compatible_with=prior) == prior
     monkeypatch.setattr(
         Path, "read_bytes",
         lambda path: original + b"\n# modified runtime" if path == experiment_path else old_read(path),
