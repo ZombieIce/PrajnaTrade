@@ -34,6 +34,25 @@ and `ruff` runs on Linux. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 
+## Point-in-time dividend disclosures (#118)
+
+`tests/test_dividend_facts.py` checks the Discovery plugin context and the
+public `dividend_facts.for_decision` projection with offline synthetic
+observations: proposals, implementations and corrections appear only after
+their evidenced availability cutoff; source observations remain distinct;
+per-ten-share amounts normalize to per-share amounts in the original currency;
+and conflicts and missing fields are explicit. The corresponding
+`test_discovery_seals_dividend_disclosures_at_their_publication_dates` case in
+`tests/test_snapshot_cli.py` verifies immutable sealed reads across three
+decision dates and keeps the original currencies and disclosed CNY payout
+amount. `tests/test_real_snapshot.py` also seals a source-attributed fact in a
+schema-2 real-shaped fixture; its evidence is synthetic and does not claim
+real-market verification. Run these fast tests with:
+
+```bash
+scripts/test.sh tests/test_dividend_facts.py tests/test_snapshot_cli.py tests/test_real_snapshot.py -q
+```
+
 ## Isolation tests
 
 Some tests exercise the real macOS `sandbox_init` boundary (isolation,

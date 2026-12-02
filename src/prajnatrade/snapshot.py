@@ -21,6 +21,7 @@ from prajnatrade.trading_status import (
 from prajnatrade.trading_status import halt_covers_session as halt_covers_session
 
 KINDS = ("calendar", "raw_bars", "corporate_actions", "derived")
+DIVIDEND_FACTS = "dividend_facts"
 RAW_FIELDS = ("open", "high", "low", "close", "volume")
 SCHEMA_VERSION = {1: "synthetic", 2: "real", 3: "real"}
 SYNTHETIC_STATUSES = ("trading", "suspended", "unknown")
@@ -487,6 +488,39 @@ def _real_corporate_action(row: dict) -> None:
         )
 
 
+def _dividend_fact(row: object) -> dict:
+    if not isinstance(row, dict):
+        raise ValueError("Each dividend fact must be an object.")
+    _evidence(row, allow_unknown=True)
+    _date(row.get("date"))
+    symbol = row.get("symbol")
+    if not isinstance(symbol, str) or not re.fullmatch(r"\d{6}", symbol):
+        raise ValueError("A dividend fact needs a six-digit security symbol.")
+    for key in ("event_id", "stage"):
+        value = row.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"A dividend fact needs a non-empty {key}.")
+    if row["stage"] not in ("proposal", "implementation", "correction"):
+        raise ValueError("Invalid dividend fact stage.")
+    for key in ("source", "security_class", "currency", "amount_unit"):
+        value = row.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"Invalid dividend fact {key}.")
+    if row.get("amount_unit") not in (None, "per_share", "per_10_shares"):
+        raise ValueError("Unsupported dividend fact amount_unit.")
+    for key in ("amount", "cash_per_share_cny"):
+        value = row.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0
+        ):
+            raise ValueError(f"Invalid dividend fact {key}.")
+    for key in ("record_date", "ex_date", "pay_date"):
+        if row.get(key) is not None:
+            _date(row[key])
+    return row
+
+
 def _real_derived(
     rows: list[dict], raw_bars: dict[tuple[str, str], dict], *, schema_version: int,
 ) -> None:
@@ -691,6 +725,13 @@ def _prepare(
             raise ValueError("Real snapshots require unadjusted raw prices.")
 
     records: dict[str, list[dict]] = {}
+    dividend_facts = data.get(DIVIDEND_FACTS, [])
+    if not isinstance(dividend_facts, list):
+        raise ValueError("dividend_facts must be an array.")
+    records[DIVIDEND_FACTS] = sorted(
+        (_dividend_fact(row) for row in dividend_facts),
+        key=lambda row: (row["date"], row["event_id"], row["stage"], _bytes(row)),
+    )
     real_raw_bars: dict[tuple[str, str], dict] = {}
     action_sequences: dict[tuple[str, str], set[int]] = {}
     for kind in KINDS:
@@ -861,6 +902,11 @@ def _prepare(
                 kind: [row for row in records[kind] if row["date"] in prior_days]
                 for kind in ("calendar", "derived")
             }
+            if records[DIVIDEND_FACTS]:
+                prior_history[DIVIDEND_FACTS] = [
+                    row for row in records[DIVIDEND_FACTS]
+                    if row["date"] < discovery_start
+                ]
         start = discovery_start
         sessions = [day for day in sessions if day >= start]
     if authorized_history is not None:
@@ -890,6 +936,13 @@ def _prepare(
     }
     gaps["corporate_actions"] = [gap for gap in action_gaps if start <= gap["date"] <= end]
     gaps["availability"] = [gap for gap in availability_gaps if start <= gap["date"] <= end]
+    if records[DIVIDEND_FACTS]:
+        gaps["dividend_facts"] = [
+            {"date": row["date"], "symbol": row["symbol"], "event_id": row["event_id"]}
+            for row in records[DIVIDEND_FACTS]
+            if row["date"] <= end
+            and (row["available_at"] is None or row["availability_evidence"] is None)
+        ]
     if authorized_history is not None:
         groups = (sessions,)
         partition_names = ("discovery",)
@@ -907,6 +960,11 @@ def _prepare(
     for name, days in zip(partition_names, groups, strict=True):
         day_set = set(days)
         content = {kind: [row for row in records[kind] if row["date"] in day_set] for kind in KINDS}
+        if records[DIVIDEND_FACTS]:
+            content[DIVIDEND_FACTS] = [
+                row for row in records[DIVIDEND_FACTS]
+                if row["date"] <= days[-1]
+            ]
         partitions[name] = content
         descriptions.append({
             "name": name, "start": days[0], "end": days[-1], "sessions": len(days),
@@ -933,6 +991,10 @@ def _prepare(
             } for symbol in sorted(ETF_SYMBOLS)
         },
     }
+    if records[DIVIDEND_FACTS]:
+        manifest["content_hashes"][DIVIDEND_FACTS] = _hash([
+            row for row in records[DIVIDEND_FACTS] if row["date"] <= end
+        ])
     if is_real:
         manifest["raw_price_basis"] = "unadjusted"
         manifest["evidence"] = evidence
@@ -1338,19 +1400,20 @@ _SPLIT_SEGMENT_FIELDS = frozenset({"start", "end", "sessions", "content_hash"})
 
 
 def _split_content(content: object) -> dict[str, list[dict]]:
-    """Validate a sealed ``{kind: rows}`` payload and return its four kind arrays."""
-    if not isinstance(content, dict) or set(content) != set(KINDS):
+    """Validate sealed Discovery rows, including optional point-in-time dividend facts."""
+    allowed = set(KINDS) | {DIVIDEND_FACTS}
+    if not isinstance(content, dict) or set(content) not in (set(KINDS), allowed):
         raise ValueError(
             "Discovery content must contain calendar, raw_bars, corporate_actions "
-            "and derived."
+            "and derived, with optional dividend_facts."
         )
-    for kind in KINDS:
+    for kind in (*KINDS, *((DIVIDEND_FACTS,) if DIVIDEND_FACTS in content else ())):
         rows = content[kind]
         if not isinstance(rows, list):
             raise ValueError(f"Discovery content {kind} must be an array.")
         if any(not isinstance(row, dict) for row in rows):
             raise ValueError(f"Discovery content {kind} rows must be objects.")
-    return {kind: content[kind] for kind in KINDS}
+    return {kind: content[kind] for kind in content}
 
 
 def _split_sessions(content: dict[str, list[dict]]) -> list[str]:
@@ -1394,10 +1457,16 @@ def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]
     start, end = _date(start), _date(end)
     if start > end:
         raise ValueError("A partition slice starts after it ends.")
-    return {
+    result = {
         kind: [row for row in rows[kind] if start <= _date(row.get("date")) <= end]
         for kind in KINDS
     }
+    if DIVIDEND_FACTS in rows:
+        result[DIVIDEND_FACTS] = [
+            row for row in rows[DIVIDEND_FACTS]
+            if _date(row.get("date")) <= end
+        ]
+    return result
 
 
 def partition_slice(content: object, start: str, end: str) -> dict:
