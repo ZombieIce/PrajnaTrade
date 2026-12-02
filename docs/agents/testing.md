@@ -114,11 +114,27 @@ It does not exercise dividend settlement (#119).
 
 ## Plugin progress and Shadow recovery (#121)
 
-`tests/test_plugin_progress.py` exercises actual partial and unfilled lot
-settlements, isolated plugin state, replay, independent versions, and Shadow
-interruptions after computing a day and after committing it. These tests use
-synthetic ETF fixtures; the fixed-stock Discovery acceptance above checks
-the ordinary account independently.
+Run the offline stock acceptance through both public CLIs:
+
+```bash
+PRAJNATRADE_TEST_CLI_SUBPROCESS=1 scripts/test.sh tests/test_stock_progress_cli.py -qs
+```
+
+The registered plugin starts with 900 core and 100 swing shares acquired
+through actual fills. A 3,000.00 swing sell request fills 100 shares at 10.00.
+The plugin stores the remaining 2,000.00 and requests it on the next session,
+which fills nothing. Cash remains 10,994.50, fees total 5.50, and the original
+900-share core lot is untouched. Mutating the strategy context does not
+change the trusted order evidence, cash, positions, or acquisition lots.
+Two Discovery submissions produce identical results and fingerprints. A
+second tracking version independently retains a 1,000.00 remainder.
+
+The two failpoints interrupt the partial-fill day before commit and after
+commit but before reporting. Both same-day retries match the uninterrupted
+committed result and hash, with no second fill, order, or progress update.
+The test verifies this using the public `shadow report` and prints both
+tracking IDs and recovery statuses. `tests/test_plugin_progress.py` keeps
+separate regression coverage for ETF strategy progress and compatibility.
 
 ## Isolation tests
 
