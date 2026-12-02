@@ -3,20 +3,18 @@
 import hashlib
 import json
 from datetime import date, timedelta
-from functools import partial
 from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
 from cli_helpers import assert_hex, cli, digest, ok, write_json
+from cli_helpers import subprocess_cli as run
 from test_discovery_split_cli import v2_round_input
 from test_formal_validation_cli import trusted_receipt
 from test_research_loop_cli import version_input
 
 CORE, OTHER = "600001", "000001"
 START = date(2024, 6, 3)
-run = partial(cli, use_subprocess=True)
-
 
 def write_market_response(directory: Path) -> tuple[Path, list[str]]:
     dates = (START + timedelta(days=offset) for offset in range(28))
@@ -108,6 +106,31 @@ def test_operator_data_commands_archive_and_export_the_build(tmp_path: Path) -> 
     parquet = data_root / manifest["tables"]["raw_bars"]["path"]
     assert pq.ParquetFile(parquet).read(columns=["close"], use_threads=False).column("close").to_pylist().count(9) == 2
     assert hashlib.sha256(parquet.read_bytes()).hexdigest() == manifest["tables"]["raw_bars"]["sha256"]
+
+
+def test_original_announcement_bytes_are_verified_after_local_inputs_disappear(tmp_path: Path) -> None:
+    source, _ = write_market_response(tmp_path / "incoming")
+    descriptor = json.loads(source.read_bytes())
+    original = b"%PDF-1.7\n% Synthetic issuer notice\n\x00\xff"
+    original_path = source.with_name("notice.pdf")
+    original_path.write_bytes(original)
+    descriptor["evidence"][-1]["original_path"] = original_path.name
+    write_json(source, descriptor)
+    data_root = tmp_path / "data"
+    data = ("--data-root", str(data_root))
+    built = ok(cli("data", "sync", *data, "--input", str(source)))
+    verify = ("data", "verify", *data, "--build-id", built["build_id"])
+    for item in source.parent.iterdir():
+        item.unlink()
+    announcement, = [row for row in ok(cli(*verify))["evidence"] if row["kind"] == "dividend_announcement"]
+    archived = announcement["original"]
+    assert archived["sha256"] == hashlib.sha256(original).hexdigest()
+    assert archived["sha256"] != announcement["sha256"]
+    archived_path = data_root / archived["archive_path"]
+    assert archived_path.read_bytes() == original
+    archived_path.write_bytes(original + b"changed")
+    failed = cli(*verify)
+    assert failed.returncode != 0 and "original evidence" in failed.stderr + failed.stdout
 
 
 def test_two_stock_data_to_formal_validation_receipt(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from prajnatrade.data_replay import (
+    ACTION_KINDS,
     DERIVATION_RULE,
     EVIDENCE_KINDS,
     EXPORTER,
@@ -24,6 +25,7 @@ from prajnatrade.market_replay import MARKET_REPLAY_VERSION, uses_provider_marke
 from prajnatrade.report_io import write_text_atomic
 from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS
 from prajnatrade.stock_coverage import research_coverage
+from prajnatrade.stock_dividends import ISSUER_ANNOUNCEMENT, VENDOR
 
 TABLES = (*KINDS, DIVIDEND_FACTS)
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -113,6 +115,12 @@ def _archive(root: Path, raw: bytes, archive_path: str) -> None:
             staged.unlink(missing_ok=True)
 
 
+def _input_bytes(source: Path, value: object, field: str) -> bytes:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Evidence {field} must be a nonempty string.")
+    return (source.parent / value).read_bytes()
+
+
 def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence]:
     if not isinstance(descriptors, list) or not descriptors:
         raise ValueError("Sync input requires an evidence array.")
@@ -121,7 +129,7 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
         required = {"kind", "source", "available_at", "collected_at"}
         if (
             not isinstance(row, dict) or not required <= row.keys()
-            or row.keys() - required - {"path", "provider", "request"}
+            or row.keys() - required - {"path", "provider", "request", "original_path", "source_role"}
             or not all(isinstance(row[key], str) and row[key].strip() for key in required)
         ):
             raise ValueError("Evidence requires kind, source, available_at and collected_at.")
@@ -133,14 +141,18 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
             raise ValueError("Provider evidence requires a market kind, provider and request object.")
         if not market and (row["kind"] not in EVIDENCE_KINDS or "path" not in row):
             raise ValueError(f"Evidence kind {row['kind']!r} requires a supported archived response path.")
+        if "original_path" in row and row["kind"] not in ACTION_KINDS:
+            raise ValueError("original_path is supported for corporate-action announcements.")
+        if "source_role" in row and (
+            row["kind"] != "dividend_announcement" or row["source_role"] not in (ISSUER_ANNOUNCEMENT, VENDOR)
+        ):
+            raise ValueError("Dividend source_role must be issuer_announcement or vendor.")
         available = evidence_instant(row["available_at"], "available_at")
         collected = evidence_instant(row["collected_at"], "collected_at")
         if available > collected:
             raise ValueError("Evidence availability must be at or before collection.")
         if "path" in row:
-            if not isinstance(row["path"], str) or not row["path"].strip():
-                raise ValueError("Evidence path must be a nonempty string.")
-            raw = (source.parent / row["path"]).read_bytes()
+            raw = _input_bytes(source, row["path"], "path")
         else:
             raw = fetch_market_response(row["kind"], row["provider"], row["request"])
         payload = json.loads(raw)
@@ -149,9 +161,15 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
         sha = _sha256(raw)
         archive_path = _archive_path(sha)
         metadata = {
-            **{key: value for key, value in row.items() if key != "path"},
+            **{key: value for key, value in row.items() if key not in ("path", "original_path")},
             "sha256": sha, "archive_path": archive_path,
         }
+        if "original_path" in row:
+            original = _input_bytes(source, row["original_path"], "original_path")
+            original_sha = _sha256(original)
+            original_archive = _archive_path(original_sha)
+            _archive(root, original, original_archive)
+            metadata["original"] = {"sha256": original_sha, "archive_path": original_archive}
         item_id = _hash(metadata)
         if item_id in evidence:
             raise ValueError(f"Duplicate evidence {item_id}.")
@@ -227,6 +245,12 @@ def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
         }):
             raise ValueError(f"Build {build_id} has invalid raw evidence metadata.")
         _checked_bytes(root / archive_path, sha, f"raw evidence {sha}")
+        if (original := item.get("original")) is not None:
+            original_sha = original["sha256"]
+            original_path = _archive_path(original_sha)
+            if original["archive_path"] != original_path:
+                raise ValueError(f"Build {build_id} has invalid original evidence metadata.")
+            _checked_bytes(root / original_path, original_sha, f"original evidence {original_sha}")
         evidence_ids.add(item["id"])
 
     data = {}
@@ -280,7 +304,7 @@ def sync(root: Path, source: Path) -> dict:
         provider_market = uses_provider_market(evidence)
         if request["data_kind"] == "real" and not provider_market:
             raise ValueError("Real sync requires provider market evidence.")
-        rows, quality = replay(request["stock_pool"], evidence)
+        rows, quality = replay(request["stock_pool"], evidence, data_kind=request["data_kind"])
         builds = root / "builds"
         builds.mkdir(exist_ok=True)
         _fsync(root)

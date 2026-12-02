@@ -1,12 +1,19 @@
 """Normalize operator-supplied evidence into stock Snapshot records."""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from prajnatrade.dividend_facts import for_decision, normalized_amount
 from prajnatrade.snapshot import KINDS, STOCK_PIT_DERIVATION_RULE, parse_iso_date, stock_pool_lots
-from prajnatrade.stock_dividends import dividend_close, event_terms
+from prajnatrade.stock_dividends import (
+    ISSUER_ANNOUNCEMENT,
+    VENDOR,
+    dividend_close,
+    dividend_cutoff,
+    event_terms,
+)
 from prajnatrade.trading_status import CN_TZ, confirmed_no_trade_shape, halt_conflicts_with_trade
 
 EXPORTER = "snapshot-json-v1"
@@ -142,7 +149,7 @@ def _fixture_limits(reference: Decimal, evidence_id: str) -> dict:
     }
 
 
-def _dividend_observation(item: Evidence) -> dict:
+def _dividend_observation(item: Evidence, data_kind: str) -> dict:
     terms = item.payload
     symbol, event_id, stage = (terms.get(key) for key in ("symbol", "event_id", "stage"))
     if not all(isinstance(key, str) and key.strip() for key in (symbol, event_id)):
@@ -156,11 +163,15 @@ def _dividend_observation(item: Evidence) -> dict:
         "source": item.metadata["source"], "date": stamp.astimezone(CN_TZ).date().isoformat(),
         **availability,
     }
+    if (source_role := item.metadata.get("source_role")) is not None or data_kind == "real":
+        fact["source_role"] = source_role or VENDOR
     for key in ("security_class", "currency", "implementation_reference"):
         if (value := terms.get(key)) is not None:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{symbol} {event_id}: invalid {key}.")
             fact[key] = value
+    if fact.get("source_role") == ISSUER_ANNOUNCEMENT and stage != "proposal" and "implementation_reference" not in fact:
+        raise ValueError(f"{symbol} {event_id}: issuer implementation terms require implementation_reference.")
     for key in ("record_date", "ex_date", "pay_date"):
         if terms.get(key) is not None:
             fact[key] = parse_iso_date(terms[key])
@@ -203,16 +214,14 @@ def _event_provenance(rows: list[dict]) -> dict:
 
 
 def _cash_action(symbol: str, event_id: str, facts: list[dict], ex_date: str) -> dict | None:
-    for stamp in sorted({datetime.fromisoformat(row["available_at"]) for row in facts}):
-        terms, conflicts, observations = _visible_terms(facts, stamp)
+    effective_close = dividend_close(ex_date)
+    cutoffs = {max(effective_close, datetime.fromisoformat(row["available_at"])) for row in facts}
+    for cutoff in sorted(cutoffs):
+        terms, conflicts, observations = _visible_terms(facts, cutoff)
         record = terms.get("record_date")
         pay = terms.get("pay_date")
         amount = terms.get("cash_per_share")
-        if (
-            not conflicts and terms.get("ex_date") == ex_date
-            and record is not None and pay is not None and record < ex_date <= pay
-            and terms.get("security_class") == "A_share" and amount is not None
-        ):
+        if _economic_gap(terms, conflicts, ex_date) is None and _payment_gap(terms, conflicts, ex_date) is None:
             provenance = _event_provenance(observations)
             linked = ";".join(provenance["evidence_ids"])
             return {
@@ -236,32 +245,66 @@ class CashEvent:
     cash_per_share: Decimal
 
 
-def normalize_dividends(evidence: list[Evidence]) -> tuple[list[dict], list[dict], list[CashEvent]]:
-    """Keep source observations and resolve cash separately for index and account."""
-    facts = [_dividend_observation(item) for item in evidence if item.metadata["kind"] == "dividend_announcement"]
+def _dividend_events(facts: list[dict]) -> dict[tuple[str, str], list[dict]]:
     grouped = {}
     for fact in facts:
-        if fact["stage"] != "proposal":
-            grouped.setdefault((fact["symbol"], fact["event_id"]), []).append(fact)
+        grouped.setdefault((fact["symbol"], fact["event_id"]), []).append(fact)
+    return grouped
+
+
+def _reported_ex_dates(group: list[dict]) -> set[str]:
+    implementations = [row for row in group if row["stage"] == "implementation"]
+    issuer = [row for row in implementations if row.get("source_role") == ISSUER_ANNOUNCEMENT]
+    if issuer:
+        issuer_dates = {row["ex_date"] for row in issuer if "ex_date" in row}
+        if issuer_dates:
+            return issuer_dates
+        references = {row["implementation_reference"] for row in issuer}
+        linked_dates = {
+            row["ex_date"] for row in group
+            if row.get("implementation_reference") in references and "ex_date" in row and row["stage"] != "proposal"
+        }
+        if linked_dates:
+            return linked_dates
+    return {row["ex_date"] for row in implementations or group if "ex_date" in row}
+
+
+def _economic_gap(terms: dict, conflicts: list[str], ex_date: str) -> str | None:
+    if set(conflicts) - {"pay_date"}:
+        return "conflicting_dividend_terms"
+    if not terms:
+        return "implementation_evidence_missing"
+    record = terms.get("record_date")
+    if record is not None and record >= ex_date:
+        return "invalid_dividend_dates"
+    if terms.get("ex_date") != ex_date or record is None:
+        return "entitlement_dates_unverified"
+    if terms.get("security_class") != "A_share" or terms.get("cash_per_share") is None:
+        return "cash_amount_unverified"
+    return None
+
+
+def normalize_dividends(
+    evidence: list[Evidence], data_kind: str,
+) -> tuple[list[dict], list[dict], list[CashEvent]]:
+    """Keep source observations and resolve cash separately for index and account."""
+    facts = [
+        _dividend_observation(item, data_kind)
+        for item in evidence if item.metadata["kind"] == "dividend_announcement"
+    ]
     actions, ex_terms = [], []
-    for (symbol, event_id), group in sorted(grouped.items()):
-        dates = {row["ex_date"] for row in group if row["stage"] == "implementation" and "ex_date" in row}
-        if not dates:
-            continue
-        ex_date = min(dates)
-        terms, conflicts, observations = _visible_terms(group, dividend_close(ex_date))
-        if (
-            set(conflicts) - {"pay_date"} or terms.get("ex_date") != ex_date
-            or terms.get("record_date") is None or terms["record_date"] >= ex_date
-            or terms.get("security_class") != "A_share" or terms.get("cash_per_share") is None
-        ):
-            raise ValueError(f"{symbol} {ex_date}: unverified or conflicting dividend terms for {event_id}.")
-        ex_terms.append(CashEvent(
-            symbol, event_id, ex_date, terms["record_date"], observations, group,
-            Decimal(str(terms["cash_per_share"])),
-        ))
-        if (action := _cash_action(symbol, event_id, group, ex_date)) is not None:
-            actions.append(action)
+    for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
+        for ex_date in sorted(_reported_ex_dates(group)):
+            terms, conflicts, observations = _visible_terms(group, dividend_close(ex_date))
+            if _economic_gap(terms, conflicts, ex_date) is not None:
+                continue
+            ex_terms.append(CashEvent(
+                symbol, event_id, ex_date, terms["record_date"], observations, group,
+                Decimal(str(terms["cash_per_share"])),
+            ))
+            if (action := _cash_action(symbol, event_id, group, ex_date)) is not None:
+                actions.append(action)
+            break
     return facts, actions, ex_terms
 
 
@@ -310,7 +353,7 @@ class _RecognizedCash:
             return Decimal(1), []
         self.checked_at = cutoff
         terms, conflicts, observations = _visible_terms(self.event.source_facts, cutoff)
-        if set(conflicts) - {"pay_date"}:
+        if not terms or set(conflicts) - {"pay_date"}:
             return Decimal(1), []
         if (terms["record_date"], terms["ex_date"]) != (self.event.record_date, self.event.ex_date):
             raise ValueError(
@@ -404,28 +447,104 @@ def derive_stock_series(bars: list[dict], cash: list[CashEvent], shares: list[di
     return rows
 
 
-def _dividend_gaps(events: list[CashEvent]) -> list[dict]:
+def _payment_gap(terms: dict, conflicts: list[str], ex_date: str) -> str | None:
+    if "pay_date" in conflicts:
+        return "conflicting_dividend_terms"
+    pay_date = terms.get("pay_date")
+    if pay_date is None:
+        return "dividend_pay_date_unverified"
+    return "invalid_dividend_dates" if pay_date < ex_date else None
+
+
+def _dividend_gap(
+    symbol: str, event_id: str, day: str, ex_date: str, reason: str,
+    observations: list[dict], conflicts: list[str], *, economic: bool = False,
+) -> dict:
+    provenance = _event_provenance(observations)
+    return {
+        "symbol": symbol, "date": day, "event_id": event_id, "ex_date": ex_date,
+        "reason": reason, "impacts": ["valuation", "warmup"] if economic else ["valuation"],
+        "available_at": provenance["available_at"], "evidence_ids": provenance["evidence_ids"],
+        **({"conflict_fields": conflicts} if conflicts else {}),
+    }
+
+
+def _payment_day(sessions: list[str], day: str) -> str | None:
+    index = bisect_left(sessions, day)
+    return sessions[index] if index < len(sessions) else None
+
+
+def _available_session(sessions: list[str], fact: dict, decision_policy: dict | None) -> str | None:
+    day = fact["date"]
+    index = bisect_left(sessions, day)
+    if (
+        index < len(sessions) and sessions[index] == day
+        and evidence_instant(fact["available_at"], "available_at") > dividend_cutoff(day, decision_policy)
+    ):
+        index += 1
+    return sessions[index] if index < len(sessions) else None
+
+
+def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict | None = None) -> list[dict]:
+    """Qualify entitlement at the effective close and payment at historical decision cutoffs."""
     gaps = []
-    for event in events:
-        horizon = max(datetime.fromisoformat(row["available_at"]) for row in event.source_facts)
-        terms, conflicts, observations = _visible_terms(event.source_facts, horizon)
-        provenance = _event_provenance(observations)
-        location = {
-            "symbol": event.symbol, "date": event.ex_date, "event_id": event.event_id,
-            "available_at": provenance["available_at"], "evidence_ids": provenance["evidence_ids"],
-        }
-        if conflicts:
-            impacts = ["valuation"] if set(conflicts) == {"pay_date"} else ["valuation", "warmup"]
-            gaps.append({
-                **location, "reason": "conflicting_dividend_terms", "impacts": impacts,
-                "conflict_fields": conflicts,
-            })
-        elif terms.get("pay_date") is None:
-            gaps.append({**location, "reason": "dividend_pay_date_unverified", "impacts": ["valuation"]})
+    calendar = set(sessions)
+    for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
+        for ex_date in sorted(_reported_ex_dates(group) & calendar):
+            terms, conflicts, evidence = _visible_terms(group, dividend_close(ex_date))
+            if (issue := _economic_gap(terms, conflicts, ex_date)) is not None:
+                gaps.append(_dividend_gap(
+                    symbol, event_id, ex_date, ex_date, issue, evidence or group, conflicts, economic=True,
+                ))
+                continue
+
+            terms, conflicts, evidence = _visible_terms(group, dividend_cutoff(ex_date, decision_policy))
+            issue = _economic_gap(terms, conflicts, ex_date) or _payment_gap(terms, conflicts, ex_date)
+            ex_issue = issue
+            action = _cash_action(symbol, event_id, group, ex_date)
+            if issue == "dividend_pay_date_unverified" and action is not None:
+                issue, evidence = "dividend_pay_date_after_cutoff", [action]
+            if issue is not None:
+                gaps.append(_dividend_gap(symbol, event_id, ex_date, ex_date, issue, evidence, conflicts))
+
+            # A scheduled payment is assessed on the first session eligible to
+            # settle it. Later proof cannot make this historical close complete.
+            if action is not None:
+                pay_day = _payment_day(sessions, action["pay_date"])
+                if pay_day is not None and pay_day > ex_date:
+                    cutoff = dividend_cutoff(pay_day, decision_policy)
+                    terms, conflicts, evidence = _visible_terms(group, cutoff)
+                    issue = _economic_gap(terms, conflicts, ex_date) or _payment_gap(terms, conflicts, ex_date)
+                    if issue == "dividend_pay_date_unverified":
+                        issue, evidence = "dividend_pay_date_after_cutoff", [action]
+                    if issue is not None:
+                        gaps.append(_dividend_gap(
+                            symbol, event_id, pay_day, ex_date, issue, evidence or group, conflicts,
+                        ))
+
+            # Surface later disputes or invalid dates as they first become
+            # visible, even when the original payment was never verified.
+            prior_issue = ex_issue
+            subsequent_sessions = {
+                _available_session(sessions, row, decision_policy) for row in group
+            }
+            for day in sorted(day for day in subsequent_sessions if day is not None and day > ex_date):
+                cutoff = dividend_cutoff(day, decision_policy)
+                terms, conflicts, evidence = _visible_terms(group, cutoff)
+                economic_issue = _economic_gap(terms, conflicts, ex_date)
+                issue = economic_issue or _payment_gap(terms, conflicts, ex_date)
+                if issue in ("conflicting_dividend_terms", "invalid_dividend_dates") and issue != prior_issue:
+                    gap = _dividend_gap(
+                        symbol, event_id, day, ex_date, issue, evidence or group, conflicts,
+                        economic=economic_issue is not None,
+                    )
+                    if gap not in gaps:
+                        gaps.append(gap)
+                prior_issue = issue
     return gaps
 
 
-def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
+def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tuple[dict, dict]:
     from prajnatrade.market_replay import normalize_provider_market, uses_provider_market
 
     stock_pool_lots(stock_pool)
@@ -439,7 +558,7 @@ def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
             "common_range": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
             "symbol_coverage": coverage, "gaps": [],
         }
-    facts, actions, ex_terms = normalize_dividends(evidence)
+    facts, actions, ex_terms = normalize_dividends(evidence, data_kind)
     share_actions = normalize_shares(evidence)
     dates = {row["date"] for row in calendar}
     if any(row["symbol"] not in coverage for row in facts):
@@ -456,7 +575,7 @@ def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
         "calendar": calendar, "raw_bars": bars, "dividend_facts": facts,
         "corporate_actions": actions, "derived": derive_stock_series(bars, ex_terms, share_actions),
     }
-    market_quality["gaps"].extend(_dividend_gaps(ex_terms))
+    market_quality["gaps"].extend(dividend_gaps(facts, [row["date"] for row in calendar]))
     return rows, market_quality
 
 

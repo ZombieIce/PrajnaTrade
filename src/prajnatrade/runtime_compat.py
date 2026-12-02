@@ -81,6 +81,13 @@ _STOCK_MARKET_RUNTIME = {
     "snapshot.py": "b2aff7a74d1ae9adba0068ef174931184af571262821ac69fff470e4eb5f0016",
     "research_loop.py": "f862be2b57c7d5030c68727f4ae534215384aab817ed267eb61d0ed68b48d37e",
 }
+# The source-backed dividend and market precheck corrections are stock-only.
+_STOCK_EVIDENCE_RUNTIME = {
+    **_STOCK_MARKET_RUNTIME,
+    "snapshot.py": "f86ba283ad2a17aa3e4bb3250f01184cae300b56c760994ba483b1d1cc4c279a",
+    "stock_dividends.py": "4e6c51f44352a6ad2bf2a094bbe147d32c097e11a1b8f8b9b9efb60c8f6dad3f",
+    "research_loop.py": "58791463e35a66a9e1212294b2229cc06f62e4d8b2601e401a8ef77c8650898e",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -118,6 +125,7 @@ def etf_runtime_dependencies(
         for expected in (
             _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME,
             _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME, _STOCK_MARKET_RUNTIME,
+            _STOCK_EVIDENCE_RUNTIME,
         )
     ):
         return dependencies

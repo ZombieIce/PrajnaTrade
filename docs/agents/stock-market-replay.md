@@ -26,7 +26,7 @@ when extending coverage.
 
 | Provider | Evidence kind and response |
 | --- | --- |
-| `tencent-day-v1` | `price_archive`. Raw Tencent `data` maps the expected exchange-prefixed code to its unadjusted `day` array. Rows are `[date, open, close, high, low, volume, ...]`. Lot volume is multiplied by 100 and retained at the reported precision. |
+| `tencent-day-v1` | `price_archive`. Raw Tencent `data` maps the expected exchange-prefixed code to its unadjusted `day` array. Rows are `[date, open, close, high, low, volume, ...]`. Lot volume is multiplied by 100. Matching share reports supply the selected volume. Tencent lot and share reports can differ by up to 100 shares after normalization. A larger difference is an execution gap. |
 | `szse-calendar-month-v1` | `exchange_calendar`. Raw SZSE monthly `data` has one `jyrq` and `jybz` row per civil date. Each `1`-flag day is a trading session. The response applies to SZSE. |
 | `baostock-day-v1` | `price_archive`. Local response from the daily SDK query serialized unchanged as `error_code`, `fields` and `rows`. Select `date,code,open,high,low,close,volume,preclose,adjustflag,tradestatus,isST` and use `adjustflag="3"`. Volume is shares. `preclose` supplies the exchange reference. |
 | `exchange-records-v1` | Operator-archived exchange observations described below. Cite the originating record and publication evidence in the descriptor. |

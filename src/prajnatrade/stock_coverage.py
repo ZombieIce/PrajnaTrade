@@ -4,6 +4,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 
+from prajnatrade.data_replay import dividend_gaps
 from prajnatrade.decision_window import (
     AFTER_CLOSE_COMMON_POLICY,
     decision_cutoff,
@@ -18,9 +19,10 @@ _RESEARCH_IMPACTS = {
 }
 
 
-def _market_and_cash_gaps(manifest: dict) -> list[dict]:
+def _market_and_cash_gaps(manifest: dict, historical_dividends: list[dict]) -> list[dict]:
     gaps = []
-    for gap in manifest["quality"]["gaps"]:
+    market = [gap for gap in manifest["quality"]["gaps"] if gap.get("event_id") is None]
+    for gap in market + historical_dividends:
         impacts = {_RESEARCH_IMPACTS[impact] for impact in gap["impacts"]}
         if gap.get("event_id") is not None:
             impacts.add("cash")
@@ -67,7 +69,9 @@ def _observation_gaps(manifest: dict, rows: dict, policy: dict, gaps: list[dict]
     effective_actions = {_session_key(row) for row in rows["corporate_actions"]}
     # A validated ex-date can have cash terms even when payment evidence is
     # missing or disputed. Replay already verifies the ex-date economics.
-    effective_actions.update(_session_key(gap) for gap in gaps if gap.get("event_id") is not None)
+    effective_actions.update(
+        _session_key(gap) for gap in gaps if gap.get("ex_date") == gap["date"] and "feature" not in gap["impacts"]
+    )
     cutoffs = {row["date"]: decision_cutoff(row["date"], policy) for row in rows["calendar"]}
     data_kind = manifest["data_kind"]
     missing = []
@@ -137,7 +141,8 @@ def research_coverage(
     if type(warmup_sessions) is not int or warmup_sessions < 0:
         raise ValueError("Research coverage warmup sessions must be a nonnegative integer.")
     policy = normalize_decision_policy(AFTER_CLOSE_COMMON_POLICY, signal_cutoff=signal_cutoff)
-    gaps = _market_and_cash_gaps(manifest)
+    historical_dividends = dividend_gaps(rows["dividend_facts"], [row["date"] for row in rows["calendar"]], policy)
+    gaps = _market_and_cash_gaps(manifest, historical_dividends)
     gaps.extend(_observation_gaps(manifest, rows, policy, gaps))
     sources = {
         item["id"]: {field: item[field] for field in ("id", "kind", "source")}

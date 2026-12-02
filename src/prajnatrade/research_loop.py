@@ -2087,7 +2087,9 @@ def _formal_execution_evidence_gate(
         pair = (str(row.get("date")), row.get("symbol"))
         for kind in _GAP_KINDS:
             explained[kind].add(pair)
-    gaps = {} if execution_only else _trailing_gaps(metadata, start, end, explained)
+    gaps = _trailing_gaps(metadata, start, end, explained)
+    if execution_only:
+        gaps = {"raw_bars": gaps["raw_bars"]}
     unexplained = {kind: entries for kind, entries in gaps.items() if entries}
     if not blocking and not unexplained:
         return None

@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from cli_helpers import cli_env, ok, write_json
-from test_issue127_data_golden_cli import OTHER, run, write_market_response
+from cli_helpers import subprocess_cli as run
+from test_issue127_data_golden_cli import OTHER, write_market_response
 
 
 def _second_batch(path: Path, initial: dict, sessions: list[str], build_id: str) -> Path:
