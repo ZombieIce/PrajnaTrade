@@ -57,6 +57,29 @@ current CLI, without rewriting the existing ETF evidence.
 source breaks ETF compatibility, with lot matching checked for lot-enabled
 campaigns.
 
+## Frozen Shadow opening accounts (#122)
+
+Run `scripts/test.sh tests/test_shadow_opening_cli.py -q`. Every operator
+action uses a real offline CLI subprocess. The fixture seeds approved
+synthetic manual tracking releases because the stock Formal Validation
+producer is a separate ticket.
+
+The cash-only account starts with 1,234 and no shares despite 400 shares
+at the end of Discovery. Two versions reuse a frozen opening of 1,150
+shares (950 core, 200 swing). With record-date proof for 300 shares at
+2.00 per share, first-close NAV is `1,234 + 11,500 + 600 = 13,334`.
+Without proof the same holdings give 12,734, no receivable and an explicit
+evidence gap. After one version sells 200 at 10.00 and both evidenced versions
+receive 600, their cash is respectively 3,834 and 1,834; the version without
+proof still has 1,234. Retrying preserves each report and committed hash. The
+test also checks a documented zero entitlement, an acquisition date that
+cannot justify a sale and rejection of a bind after first-input freeze.
+The combined stock income case opens with 200 shares, a 600 receivable and
+a 400 deposit: first-close NAV is 4,234, but the investment base is 3,834.
+A 100 withdrawal and a 200 market gain leave 200 investment P&L and a
+return of `200 / 4,134`. Paying the dividend does not change NAV, and
+aggregate entitlement evidence alone does not establish record-date tax lots.
+
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 
 Run the offline public-CLI reconciliation:

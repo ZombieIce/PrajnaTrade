@@ -250,6 +250,20 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     shadow_commands = shadow_parser.add_subparsers(
         dest="shadow_command", required=True
     )
+    shadow_freeze = shadow_commands.add_parser(
+        "freeze-opening", help="freeze a reusable synthetic stock opening account"
+    )
+    shadow_freeze.add_argument("--store", required=True, type=Path)
+    shadow_freeze.add_argument("--snapshot-store", required=True, type=Path)
+    shadow_freeze.add_argument("--snapshot-id", required=True)
+    shadow_freeze.add_argument("--input", required=True, type=Path)
+    shadow_open = shadow_commands.add_parser(
+        "open", help="bind a frozen opening account to an approved version in this ledger"
+    )
+    shadow_open.add_argument("--store", required=True, type=Path)
+    shadow_open.add_argument("--ledger", required=True, type=Path)
+    shadow_open.add_argument("--release-id", required=True)
+    shadow_open.add_argument("--opening-account-id", required=True)
     shadow_update = shadow_commands.add_parser(
         "update",
         help="backfill and atomically commit one trading day for every tracked version",
@@ -1675,7 +1689,16 @@ def _shadow_command(args: argparse.Namespace) -> int:
             )
             print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
             return 2 if blocked else 0
-        if args.shadow_command == "compare":
+        if args.shadow_command == "freeze-opening":
+            from prajnatrade.opening_account import freeze_opening_account
+
+            result = freeze_opening_account(
+                args.store, args.snapshot_store, args.snapshot_id,
+                json.loads(args.input.read_text(encoding="utf-8")),
+            )
+        elif args.shadow_command == "open":
+            result = shadow.open_account(args.ledger, args.store, args.release_id, args.opening_account_id)
+        elif args.shadow_command == "compare":
             result = shadow.compare(
                 args.ledger, args.data, args.versions, args.output
             )

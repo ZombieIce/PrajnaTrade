@@ -128,9 +128,9 @@ account. The receipt includes sealed coverage and price basis, lot attempts
 and fills, and daily cash and per-symbol holdings. An output naming an
 out-of-pool stock fails rather than silently dropping the symbol.
 
-Synthetic Discovery and Shadow share the same cash-start stock account and
-actual-open lot matcher with strict-close valuation. A local plugin can return
-an explicit amount instruction instead of target weights:
+Synthetic Discovery and Shadow share the actual-open stock lot matcher with
+strict-close valuation. A local plugin can return an explicit amount
+instruction instead of target weights:
 
 ```python
 return {"purpose_orders": {"600001": {"purpose": "swing", "side": "sell", "amount": 3000}}}
@@ -170,8 +170,69 @@ trusted synthetic tracking release bound to the same frozen stock pool,
 matching execution rules and local plugin registry. Shadow still freezes
 orders and commits its own days; reports preserve a partial fill's reason.
 Strict-close valuation still requires a usable close for a held stock. Formal
-stock Validation, imported opening positions, and dividend or other tax rules
-are outside this execution example. ETF identities are unchanged.
+stock Validation and dividend or other tax rules are outside this execution
+example. ETF identities are unchanged.
+
+#### Open an approved synthetic stock Shadow account (#122)
+
+Use the trusted store outside Git. Once the version is approved for simulated
+tracking, bind an explicit opening account **before** its first `shadow update`
+or `shadow tick`:
+
+```bash
+prajnatrade shadow freeze-opening --store "$TRUSTED" \
+  --snapshot-store "$SNAPSHOTS" --snapshot-id "$SNAPSHOT_ID" --input "$OPENING_JSON"
+prajnatrade shadow open --store "$TRUSTED" --ledger "$LEDGER" \
+  --release-id "$RELEASE_ID" --opening-account-id "$OPENING_ACCOUNT_ID"
+```
+
+For cash only, provide `schema_version`, `scope`, `start_date`, `cash` (CNY) and
+`cash_evidence`. Example with existing shares and a dividend whose issuer
+terms are supplied separately by the Shadow feed:
+
+```json
+{
+  "schema_version": 1,
+  "scope": "synthetic",
+  "start_date": "2099-01-03",
+  "cash": 1234,
+  "cash_evidence": "opening cash statement",
+  "lots": [
+    {"symbol": "600001", "lot_id": "slip-100", "position_purpose": "core",
+     "quantity": 900, "acquired_on": "2099-01-02", "cost_per_share": 8,
+     "evidence": "trade slip 100"}
+  ],
+  "record_entitlements": [
+    {"symbol": "600001", "event_id": "annual", "record_date": "2099-01-02",
+     "quantity": 300, "evidence": "record-close custodian statement 81"}
+  ]
+}
+```
+
+The ID returned by `freeze-opening` covers the date, exact sealed stock pool
+and account evidence, not a strategy version. The starting date must be an
+enabled session in the approved calendar; the account represents balances
+before that session's open. Until that date Shadow commits no days for the
+binding. Start on or after the approved enable date, not at a historical
+experiment's ending date. The same frozen ID can initialize multiple
+versions in the **same ledger**, each with its own orders, state and cash.
+Rebinding that version to a different account or binding after the first
+daily input is frozen is rejected. Unbound legacy versions keep their
+existing startup behavior.
+
+Use `null` for unknown acquisition date or cost; the lot stays pending and
+an unknown acquisition date confers no sellability. Lot cost is per share in
+CNY and is not a market valuation. Opening-date holdings alone never establish
+pre-opening dividend ownership. Use event-specific record-date evidence,
+including an explicit zero only if documented. Verified unpaid entitlements
+enter receivables using the issuer's known per-share amount and move to cash
+on receipt. Missing proof or terms stays pending; a payment dated before
+opening is not credited again. `shadow report` exposes the full frozen
+opening account on the first day and the opening ID on later days, alongside
+the separately computed close balances. There is no prior NAV; the summary
+rebases at the first closing NAV (excluding same-day net external flows when
+the stock income policy is enabled) rather than treating imported shares or
+receivables as investment gains. The first day has no measured investment return.
 
 #### Authorized full-history rounds (#61)
 

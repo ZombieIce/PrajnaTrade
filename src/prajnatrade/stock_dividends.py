@@ -69,11 +69,15 @@ def settle_stock_dividends(
     prior_booked: list[dict],
     record_closes: Mapping[str, Mapping[str, float]],
     cash_actions: Sequence[dict],
+    *,
+    opening_date: str | None = None,
+    opening_entitlements: Sequence[dict] = (),
 ) -> tuple[float, dict[str, Any]]:
     """Return today's cash movement and complete dividend evidence for the close.
 
     Facts are already cut off at the account's signal time. Only this account's
-    actual, committed closing positions can establish record-date ownership.
+    actual, committed closing positions or event-specific opening evidence can
+    establish record-date ownership.
     """
     grouped: dict[tuple[str, str], dict[str, list[dict]]] = {}
     for group in facts:
@@ -86,6 +90,15 @@ def settle_stock_dividends(
     for key, previous in booked.items():
         _include_booked_evidence(grouped.setdefault(key, {}), previous)
     record_entitlements, entitlements, payments, corrections, gaps = [], [], [], [], []
+    opening_records = {(row["symbol"], row["event_id"]): row for row in opening_entitlements}
+    for (symbol, event_id), record in sorted(opening_records.items()):
+        if (symbol, event_id) not in grouped:
+            gaps.append({
+                "symbol": symbol, "event_id": event_id, "date": day,
+                "record_date": record["record_date"], "ex_date": None,
+                "reason": "implementation_evidence_missing", "conflict_fields": [],
+                "evidence": [], "record_date_evidence": record,
+            })
     for action in cash_actions:
         key = (action["symbol"], action.get("event_id"))
         if not grouped.get(key, {}).get("implementation"):
@@ -114,8 +127,18 @@ def settle_stock_dividends(
             reason = None
         record_date, ex_date = terms.get("record_date"), terms.get("ex_date")
         pay_date, per_share = terms.get("pay_date"), terms.get("cash_per_share")
+        pre_opening = opening_date is not None and record_date is not None and record_date < opening_date
+        if previous is None and opening_date is not None and pay_date is not None and pay_date < opening_date:
+            continue
+        proof = opening_records.get(key) if pre_opening else None
+        proof_fields = (
+            {"record_date_evidence": proof}
+            if proof is not None and proof["record_date"] == record_date else {}
+        )
         quantity = (
             previous["quantity"] if previous is not None and record_date == previous["record_date"]
+            else proof["quantity"] if proof_fields
+            else None if pre_opening
             else record_closes.get(record_date or "", {}).get(symbol)
         )
         if (
@@ -125,7 +148,12 @@ def settle_stock_dividends(
             record_entitlements.append({
                 **identity, "record_date": day, "quantity": quantity, "evidence": evidence,
             })
-        if previous is None and ex_date is not None and day < ex_date:
+        if day == opening_date and proof_fields and not set(conflicts) - {"pay_date"}:
+            record_entitlements.append({
+                **identity, "record_date": record_date, "quantity": quantity,
+                "evidence": evidence, **proof_fields,
+            })
+        if previous is None and not pre_opening and ex_date is not None and day < ex_date:
             continue
         if previous is None and quantity == 0:
             continue
@@ -147,7 +175,7 @@ def settle_stock_dividends(
             gaps.append({
                 **identity, "date": day, "record_date": record_date, "ex_date": ex_date,
                 "reason": reason or "pay_date_conflicting",
-                "conflict_fields": conflicts, "evidence": evidence,
+                "conflict_fields": conflicts, "evidence": evidence, **proof_fields,
             })
         if reason is not None:
             if previous is not None:
@@ -157,7 +185,7 @@ def settle_stock_dividends(
         updated = {
             **identity, "record_date": record_date, "ex_date": ex_date, "pay_date": pay_date,
             "quantity": quantity, "cash_per_share": per_share,
-            "amount": quantity * per_share, "evidence": evidence,
+            "amount": quantity * per_share, "evidence": evidence, **proof_fields,
             "status": "receivable" if pay_date is not None else "pending_verification",
         }
         already_paid = previous is not None and previous["status"] == "paid"
