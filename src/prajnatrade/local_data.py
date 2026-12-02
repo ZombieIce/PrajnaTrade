@@ -23,6 +23,7 @@ from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS, fetch_market_resp
 from prajnatrade.market_replay import MARKET_REPLAY_VERSION, uses_provider_market
 from prajnatrade.report_io import write_text_atomic
 from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS
+from prajnatrade.stock_coverage import research_coverage
 
 TABLES = (*KINDS, DIVIDEND_FACTS)
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -323,11 +324,16 @@ def _resolve_build(root: Path, build_id: str | None) -> tuple[dict, dict]:
     return _load_build(root, _build_path(root, build_id), build_id)
 
 
-def verify(root: Path, build_id: str | None = None) -> dict:
+def verify(
+    root: Path, build_id: str | None = None, *,
+    warmup_sessions: int = 0, signal_cutoff: str | None = None,
+) -> dict:
     """Pin and verify a build and report the archived evidence and coverage."""
-    manifest, _ = _resolve_build(_store(root), build_id)
+    manifest, rows = _resolve_build(_store(root), build_id)
     return {
-        "status": "verified", **manifest, "tables": {
+        "status": "verified", **manifest,
+        "stock_research_coverage": research_coverage(manifest, rows, warmup_sessions, signal_cutoff),
+        "tables": {
             kind: {**descriptor, "path": f"builds/{manifest['build_id']}/{kind}.parquet"}
             for kind, descriptor in manifest["tables"].items()
         },

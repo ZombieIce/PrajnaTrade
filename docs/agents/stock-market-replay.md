@@ -101,3 +101,95 @@ validate the actual ten-stock pool.
 ```bash
 scripts/test.sh tests/test_issue128_market_cli.py -q
 ```
+
+## Qualify the operator's ten-stock pool
+
+Keep the ordered list of ten approved symbols, exchanges and lot sizes in a
+single versioned `stock_pool`. Use the same pool for each sync and the
+Campaign. Acquire both exchange calendars, plus each security's listing
+record, daily unadjusted prices and volume, trading status, and exchange
+references over the intended study dates and leading warmup. Archive
+issuer implementation and correction notices, including record, ex and
+payment terms, and any share adjustments. Reconcile vendor payment terms
+against the implementation evidence. Retain the original responses,
+provenance and publication times in the owner-private acquisition directory.
+See the [dividend replay input format](stock-dividend-replay.md).
+
+Run these commands with paths outside the checkout. Set `build_id` to the ID
+returned by sync, and use the intended Campaign's warmup and Shanghai cutoff.
+
+```bash
+prajnatrade data sync --data-root "$data_root" --input "$request"
+prajnatrade data verify --data-root "$data_root" --build-id "$build_id" \
+  --warmup-sessions "$warmup" --signal-cutoff "$cutoff" > "$private_report"
+```
+
+`stock_research_coverage.symbols` lists contiguous qualifying intervals for
+each security. Compare their dates and session counts with the
+`common_research_ranges` intersection. Each `common_scoring_ranges` entry
+reserves the requested sessions at the start of its `research` range, then
+shows the remaining `scoring` dates and count. `available_prior_history`
+counts the preceding contiguous eligible sessions for the pool and for each
+stock at that scoring start. An empty scoring list means the common intervals
+were too short for that warmup. The cutoff defaults to 15:30 and the report
+warmup defaults to zero.
+
+Review `gaps` by stock and session. Each entry gives the reason, impacted
+uses, and surviving evidence IDs and source names. A late derived observation
+can affect only the feature when the raw close is timely. Missing or conflicting
+execution evidence can prevent a defensible fill. Missing payment evidence
+affects cash and evaluation. A verified price band based on an ex-right
+reference can still leave feature, cash and valuation coverage unresolved if
+the source set supplies no corresponding economic action. Confirmed
+suspensions have execution evidence for no trade and break these
+strict-close scoring ranges. Check price-band decisions separately for a
+verified restriction or no-trade result on any specific day.
+
+This report conservatively requires timely evidence on each session. Its
+available history counts contiguous observations that qualified at their
+own cutoffs. A strategy may have different lookbacks or consume only
+certain features. Reconcile uncovered dates with archived sources, and rerun
+verification on the newly published build ID after supplementing the evidence.
+If `exportable` is false, resolve the reported calendar or off-calendar
+records first. Keep this report and the build ID as the operator's coverage
+record.
+
+Select a single `research` interval with enough sessions to seal and split.
+Sealing needs at least five common sessions. The Campaign's leading 70%
+development slice must contain the requested warmup plus at least one
+scoring session. The report's `scoring` interval describes pool-wide coverage
+after warmup across the selected range. The Campaign freezes its separate
+development and trailing Validation intervals. Authorize the selected
+`research` endpoints so the seal includes the warmup dates.
+
+```bash
+prajnatrade data export-snapshot --data-root "$data_root" --build-id "$build_id" \
+  --output "$snapshot_input"
+prajnatrade snapshot seal --store "$snapshot_store" --input "$snapshot_input" \
+  --full-history --authorization-id "$authorization_id" \
+  --authorized-start "$research_start" --authorized-end "$research_end"
+```
+
+Record the export SHA-256, authorization ID, dates and sealed Snapshot ID
+alongside the report. Use the same pinned build and seal arguments for an
+identical replay after a later sync. Create the Campaign with the same warmup
+and signal cutoff, an approved local plugin registry, and the explicit
+Dividend Baseline. The report and export use no Validation allowance. The
+research CLI receives the Campaign-authorized development data and published
+research receipts. Run any untrusted research code under a separate OS
+identity or in a sandbox without the data root, build report or sealed store
+mounted.
+
+The offline acceptance fixture has two staggered synthetic listings, a late
+feature, a missing market archive record, an unexplained ex-right reference
+and unverified payment terms. It verifies the reported ranges, byte-for-byte
+pinned export and sealed identity, and a formal research run over the
+qualified subrange using both supported stock Snapshot shapes.
+
+```bash
+scripts/test.sh tests/test_issue131_stock_coverage_cli.py -q
+```
+
+Actual ten-stock qualification is a separate operator-local activity. Record
+the selected pool, source gaps and confirmed intervals only after checking the
+real archive.

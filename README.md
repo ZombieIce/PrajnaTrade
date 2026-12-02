@@ -45,7 +45,10 @@ volume in shares, and `dividend_announcement` files with gross CNY A-share
 implementation terms. The [acceptance replay](docs/acceptance/issue-127-synthetic.md)
 contains the fixture and formal accounting example. The [market evidence replay
 reference](docs/agents/stock-market-replay.md) covers provider acquisition,
-exchange calendars, dated price bands and sealable execution evidence.
+exchange calendars, dated price bands and sealable execution evidence. Its
+[ten-stock qualification workflow](docs/agents/stock-market-replay.md#qualify-the-operators-ten-stock-pool)
+shows how to pin the coverage report, choose a common interval with enough
+warmup and reseal the same build.
 
 A sync manifest can name an existing `base_build_id` and list only the new
 responses. Sync verifies the base build, keeps its stock pool and data kind,
