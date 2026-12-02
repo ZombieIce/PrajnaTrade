@@ -42,7 +42,11 @@ def test_dividend_disclosures_keep_source_terms_and_share_one_event(tmp_path: Pa
     ):
         _add_evidence(incoming, name, "dividend_announcement", {**terms, **extra}, day + "T10:00:00+08:00")
 
-    snapshot, _ = _export(incoming, tmp_path / "data", "observations")
+    root = tmp_path / "data"
+    snapshot, build_id = _export(incoming, root, "observations")
+    manifest = ok(cli("data", "verify", "--data-root", str(root), "--build-id", build_id))
+    gap, = manifest["quality"]["gaps"]
+    assert (gap["symbol"], gap["date"], gap["conflict_fields"]) == (CORE, sessions[16], ["cash_per_share"])
     facts = {row["source"]: row for row in snapshot["dividend_facts"]}
     assert len(facts) == 5
     assert {row["event_id"] for row in facts.values()} == {"synthetic-cash-1"}
@@ -109,20 +113,33 @@ def test_combined_cash_and_shares_recognize_late_correction_at_next_close(tmp_pa
 def test_formal_replay_uses_cash_and_share_terms_available_to_each_decision(tmp_path: Path) -> None:
     incoming, sessions = write_market_response(tmp_path / "incoming")
     terms = _combined_event(incoming, sessions, pay_date=sessions[17])
+    _add_evidence(incoming, "pending-implementation", "dividend_announcement", {
+        **terms, "symbol": OTHER, "event_id": "late-pay-proof", "record_date": sessions[11],
+        "ex_date": sessions[12], "pay_date": None,
+    }, sessions[10] + "T10:00:00+08:00")
     root = tmp_path / "data"
     _export(incoming, root, "original")
     _add_evidence(incoming, "correction", "dividend_announcement", {
         "symbol": CORE, "event_id": terms["event_id"], "stage": "correction",
         "security_class": "A_share", "currency": "CNY", "amount_unit": "per_share", "amount": 1.2,
     }, sessions[17] + "T15:31:00+08:00")
-    _export(incoming, root, "corrected")
+    _add_evidence(incoming, "late-pay-proof", "dividend_announcement", {
+        "symbol": OTHER, "event_id": "late-pay-proof", "stage": "correction",
+        "pay_date": sessions[19],
+    }, sessions[17] + "T15:31:00+08:00")
+    latest, _ = _export(incoming, root, "corrected")
+    late_cash, = [row for row in latest["corporate_actions"] if row["symbol"] == OTHER]
+    assert late_cash["date"] == sessions[12] and late_cash["pay_date"] == sessions[19]
 
     plugin = tmp_path / "dividend_strategies.py"
     plugin.write_text("""
 def candidate(params):
     def strategy(history, state):
         core = history.loc[history["symbol"] == "600001", "close"].iloc[-1]
-        correction = any(row["stage"] == "correction" for row in state["dividend_facts"])
+        correction = any(
+            row["stage"] == "correction" and row["symbol"] == "600001"
+            for row in state["dividend_facts"]
+        )
         assert (core > 10.1) == correction
         if not state["shares"]["600001"]:
             return {"purpose_orders": {"600001": {"purpose": "core", "side": "buy", "amount": 1000}}}
@@ -249,3 +266,17 @@ def test_stock_series_names_base_exclusion_and_bridges_confirmed_suspension(tmp_
     assert (halted["value"], halted["derivation_status"]) == (None, "confirmed_suspension")
     assert ordinary["value"] == resumed["value"] == 10
     assert halted["evidence_ids"]
+
+
+def test_unsupported_share_action_fails_with_security_and_effective_date(tmp_path: Path) -> None:
+    incoming, sessions = write_market_response(tmp_path / "incoming")
+    _add_evidence(incoming, "unsupported-adjustment", "share_adjustment_announcement", {
+        "symbol": CORE, "event_id": "unsupported", "ex_date": sessions[16],
+        "type": "rights_issue", "ratio": 2, "ratio_unit": "new_shares_per_old_share",
+    }, sessions[14] + "T10:00:00+08:00")
+    root = tmp_path / "data"
+    result = cli("data", "sync", "--data-root", str(root), "--input", str(incoming))
+    assert result.returncode == 2
+    assert f"{CORE} {sessions[16]}" in result.stderr
+    assert "Unsupported share adjustment type" in result.stderr
+    assert not (root / "current").exists()

@@ -166,10 +166,10 @@ def _dividend_observation(item: Evidence) -> dict:
             fact[key] = parse_iso_date(terms[key])
     if terms.get("amount") is not None or terms.get("amount_unit") is not None:
         fact["amount"], fact["amount_unit"] = terms.get("amount"), terms.get("amount_unit")
+        if fact["amount_unit"] not in ("per_share", "per_10_shares") or fact.get("currency") is None:
+            raise ValueError(f"{symbol} {event_id}: an original amount needs a currency and supported unit.")
         _positive(fact["amount"], "dividend amount")
         per_share = normalized_amount(fact)
-        if per_share is None or fact.get("currency") is None:
-            raise ValueError(f"{symbol} {event_id}: an original amount needs a currency and supported unit.")
         if fact.get("currency") == "CNY" and fact.get("security_class") in (None, "A_share"):
             fact["cash_per_share_cny"] = per_share
     if terms.get("cash_per_share_cny") is not None:
@@ -379,10 +379,6 @@ def derive_stock_series(bars: list[dict], cash: list[CashEvent], shares: list[di
             anchor = anchors.get(symbol)
             if anchor is None:
                 value, status = close, "base_excludes_effective_actions" if event or share_action else "base"
-                if event:
-                    inputs.extend(event.observations)
-                if share_action:
-                    inputs.append(share_action)
             else:
                 prior_close, prior_value, prior_provenance = anchor
                 inputs.append(prior_provenance)
@@ -392,10 +388,11 @@ def derive_stock_series(bars: list[dict], cash: list[CashEvent], shares: list[di
                     value *= factor
                     inputs.extend(amendment_evidence)
                 if event:
-                    inputs.extend(event.observations)
                     recognized.setdefault(symbol, []).append(_RecognizedCash(event, ratio * close, amount, cutoff))
-                if share_action:
-                    inputs.append(share_action)
+            if event:
+                inputs.extend(event.observations)
+            if share_action:
+                inputs.append(share_action)
             anchors[symbol] = close, value, _event_provenance(inputs)
         provenance = _event_provenance(inputs)
         rows.append({
@@ -412,9 +409,10 @@ def _dividend_gaps(events: list[CashEvent]) -> list[dict]:
     for event in events:
         horizon = max(datetime.fromisoformat(row["available_at"]) for row in event.source_facts)
         terms, conflicts, observations = _visible_terms(event.source_facts, horizon)
+        provenance = _event_provenance(observations)
         location = {
             "symbol": event.symbol, "date": event.ex_date, "event_id": event.event_id,
-            "evidence_ids": _event_provenance(observations)["evidence_ids"],
+            "available_at": provenance["available_at"], "evidence_ids": provenance["evidence_ids"],
         }
         if conflicts:
             impacts = ["valuation"] if set(conflicts) == {"pay_date"} else ["valuation", "warmup"]
