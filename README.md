@@ -969,7 +969,9 @@ use `"weights": null` to update progress without placing an order. Returning
 Only returned order instructions affect the trusted account. Shadow commits
 private progress with the day's ledger, independently for each version.
 This interface currently uses the existing ETF lot execution paths; isolated
-generated-Python executors still accept only plain weight outputs.
+generated-Python executors still accept only plain weight outputs. Existing
+stateful campaigns with an older runtime fingerprint fail closed rather than
+silently switching to the new context.
 
 Generated Python runs only in the supported macOS sandbox worker. Its
 preflight verifies denial of protected-file reads and writes, network access,

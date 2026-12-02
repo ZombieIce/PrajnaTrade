@@ -3,17 +3,59 @@ from __future__ import annotations
 import json
 import shutil
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from test_actual_open_cli import schema_v3_fixture
 from test_shadow_feed_v3_valuation_cli import build_manual_tracking_release
 
-from prajnatrade import shadow, snapshot
+from prajnatrade import experiment, shadow, snapshot
 from prajnatrade.data import CASH, ETF_SYMBOLS
 from prajnatrade.lot_execution import ACTUAL_OPEN_LOT_RULES
 from prajnatrade.plugins import load_plugin_registry
 from prajnatrade.snapshot_baseline import run_discovery_strategy
 from prajnatrade.strategies import normalize_strategy_spec
+
+
+@pytest.mark.parametrize("history_policy", [None, {"scoring_start": "2024-01-04"}])
+def test_legacy_etf_campaign_runtime_still_matches(history_policy, monkeypatch):
+    rules = {"version": "next-open-v1"}
+    dependencies = experiment._runtime_components(
+        execution_rules=rules, history_policy=history_policy
+    )
+    dependencies["snapshot_baseline.py"] = (
+        "2fcc21b5feb64285b487e0de3e0d0036062434b777ded86596f2e856e49c4a2f"
+    )
+    if history_policy is not None:
+        dependencies["experiment.py"] = (
+            "3d30832c2a4332bfefc67e826a493c2251d8ca16addffea10a6d77d1a4a4e337"
+        )
+    previous_runtime = experiment._fingerprint(dependencies)
+    assert experiment.runtime_matches(
+        previous_runtime, execution_rules=rules, history_policy=history_policy
+    )
+    assert experiment.runtime_identity(
+        execution_rules=rules, history_policy=history_policy, compatible_with=previous_runtime
+    ) == previous_runtime
+    old_read = Path.read_bytes
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda path: old_read(path) + b"\n# changed" if path.name == "snapshot_baseline.py"
+        else old_read(path),
+    )
+    assert not experiment.runtime_matches(
+        previous_runtime, execution_rules=rules, history_policy=history_policy
+    )
+
+
+def test_old_stateful_runtime_does_not_claim_compatibility():
+    rules = {"version": ACTUAL_OPEN_LOT_RULES}
+    dependencies = experiment._runtime_components(execution_rules=rules)
+    dependencies["snapshot_baseline.py"] = (
+        "2fcc21b5feb64285b487e0de3e0d0036062434b777ded86596f2e856e49c4a2f"
+    )
+    assert not experiment.runtime_matches(experiment._fingerprint(dependencies), execution_rules=rules)
 
 
 def test_historical_plugin_progress_uses_actual_partial_and_unfilled_orders():

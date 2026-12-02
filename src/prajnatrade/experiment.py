@@ -22,7 +22,7 @@ from prajnatrade.container_executor import (
     executor_from_config,
 )
 from prajnatrade.discovery_summary import summarize_discovery_quarters
-from prajnatrade.runtime_compat import experiment_runtime_source
+from prajnatrade.runtime_compat import PROGRESS_EXPERIMENT, experiment_runtime_source
 from prajnatrade.snapshot import (
     discovery_split as snapshot_discovery_split,
 )
@@ -127,6 +127,30 @@ _COMPATIBLE_RUNTIME_SOURCES = {
     "snapshot.py": "46bd58c44b85fd6990f4a16bc247b42e80ac5d07ca273e168ed23a78451b4554",
     "snapshot_baseline.py": "8af82f3b897e5105927828e4b116cb1642a02b4eef688c6da3b396dd19a449a2",
 }
+_PRE_PROGRESS_ACCOUNTING = "2fcc21b5feb64285b487e0de3e0d0036062434b777ded86596f2e856e49c4a2f"
+_PROGRESS_ACCOUNTING = "55656e108aefe3a45799c9640cab917b5656aeb4b546c48af7378c6425c331f8"
+_PRE_PROGRESS_EXPERIMENT = "3d30832c2a4332bfefc67e826a493c2251d8ca16addffea10a6d77d1a4a4e337"
+
+
+def _pre_progress_dependencies(
+    dependencies: dict[str, str],
+    execution_rules: Mapping[str, Any] | None,
+    decision_policy: Mapping[str, Any] | None,
+) -> dict[str, str] | None:
+    if (
+        decision_policy is not None
+        or (execution_rules or {}).get("version") == ACTUAL_OPEN_LOT_RULES
+        or dependencies["snapshot_baseline.py"] != _PROGRESS_ACCOUNTING
+        or (
+            "experiment.py" in dependencies
+            and dependencies["experiment.py"] != PROGRESS_EXPERIMENT
+        )
+    ):
+        return None
+    previous = {**dependencies, "snapshot_baseline.py": _PRE_PROGRESS_ACCOUNTING}
+    if "experiment.py" in previous:
+        previous["experiment.py"] = _PRE_PROGRESS_EXPERIMENT
+    return previous
 
 
 def runtime_identity(
@@ -149,6 +173,14 @@ def runtime_identity(
         history_policy=history_policy,
         decision_policy=decision_policy,
     )
+    previous = _pre_progress_dependencies(dependencies, execution_rules, decision_policy)
+    if compatible_with is not None and previous is not None:
+        if compatible_with == _fingerprint(previous):
+            return compatible_with
+        if "experiment.py" in previous and compatible_with == _fingerprint({
+            **previous, "experiment.py": experiment_runtime_source(previous["experiment.py"]),
+        }):
+            return compatible_with
     if compatible_with is not None and "experiment.py" in dependencies:
         compatible = experiment_runtime_source(dependencies["experiment.py"])
         if compatible != dependencies["experiment.py"] and compatible_with == _fingerprint({
@@ -183,6 +215,14 @@ def runtime_matches(
     )
     if stored == _fingerprint(dependencies):
         return True
+    previous = _pre_progress_dependencies(dependencies, execution_rules, decision_policy)
+    if previous is not None:
+        if stored == _fingerprint(previous):
+            return True
+        if "experiment.py" in previous and stored == _fingerprint({
+            **previous, "experiment.py": experiment_runtime_source(previous["experiment.py"]),
+        }):
+            return True
     if "experiment.py" in dependencies:
         compatible = experiment_runtime_source(dependencies["experiment.py"])
         if compatible != dependencies["experiment.py"] and stored == _fingerprint({
