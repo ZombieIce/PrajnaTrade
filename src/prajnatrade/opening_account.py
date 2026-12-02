@@ -191,3 +191,15 @@ def opening_stock_balances(account: dict[str, Any]) -> tuple[dict[str, float], d
             for key, value in lot.items() if key != "symbol"
         })
     return {symbol: math.fsum(lot["quantity"] for lot in rows) for symbol, rows in lots.items()}, lots
+
+
+def opening_record_lots(account: dict[str, Any], opening_lots: dict[str, list[dict]]) -> dict:
+    """Use dated opening lots only where they reconcile independent record-date proof."""
+    records: dict[str, dict] = {}
+    for record in account["record_entitlements"]:
+        day, symbol = record["record_date"], record["symbol"]
+        lots = [lot for lot in opening_lots[symbol]
+                if lot["acquired_on"] is not None and lot["acquired_on"] <= day]
+        if sum(lot["quantity"] for lot in lots) == record["quantity"]:
+            records.setdefault(day, {})[symbol] = lots
+    return records

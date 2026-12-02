@@ -44,7 +44,6 @@ from prajnatrade.decision_window import (
     close_month_end_deferral,
     compute_prior_close_weights,
     consume_monthly_deferral,
-    decision_cutoff,
     maybe_trigger_monthly_deferral,
     parse_strategy_output,
     scheduled_monthly_session,
@@ -58,7 +57,7 @@ from prajnatrade.lot_execution import (
     match_open_lot_day,
 )
 from prajnatrade.snapshot import read_discovery
-from prajnatrade.stock_dividends import dividend_close, settle_stock_dividends
+from prajnatrade.stock_dividends import dividend_cutoff, settle_stock_dividends
 from prajnatrade.stock_income import (
     EXTERNAL_CASH_FLOWS,
     CashFlowShortfall,
@@ -295,12 +294,12 @@ def run_partition_strategy(
     if stock_pool is not None:
         if (
             partition_name != "discovery"
-            or data_kind != "synthetic"
+            or data_kind not in {"synthetic", "real"}
             or execution_rule_version != ACTUAL_OPEN_LOT_RULES
             or stock_pool["execution_policy"] != execution_rule_version
             or valuation_policy_version != STRICT_CLOSE_VALUATION
         ):
-            raise ValueError("Stock pools require synthetic Discovery with actual-open lots and strict-close valuation.")
+            raise ValueError("Stock pools require Discovery with actual-open lots and strict-close valuation.")
         stock_lots = {security["symbol"]: security["lot_size"] for security in stock_pool["securities"]}
         symbols = tuple(stock_lots)
         if tuple(symbol_order or ()) != symbols or lot_sizes != stock_lots:
@@ -366,7 +365,7 @@ def run_partition_strategy(
     opening_options = {}
     opening_gaps: list[dict] = []
     if opening_account is not None:
-        from prajnatrade.opening_account import opening_stock_balances
+        from prajnatrade.opening_account import opening_record_lots, opening_stock_balances
 
         if (
             stock_pool is None or opening_account["stock_pool"] != stock_pool
@@ -392,14 +391,7 @@ def run_partition_strategy(
             booked = [row for row in stock_dividends["receivables"] if row["ex_date"] <= prior_day]
             receivables = booked
             _, stock_dividends = settle_stock_dividends(prior_day, [], booked, {}, [], **opening_options)
-            # Only use opening lots as tax evidence when their dated
-            # quantities independently reconcile the evidenced record holding.
-            for record in opening_account["record_entitlements"]:
-                day, symbol = record["record_date"], record["symbol"]
-                lots = [lot for lot in opening_lots[symbol]
-                        if lot["acquired_on"] is not None and lot["acquired_on"] <= day]
-                if sum(lot["quantity"] for lot in lots) == record["quantity"]:
-                    record_lots.setdefault(day, {})[symbol] = lots
+            record_lots = opening_record_lots(opening_account, opening_lots)
             opening_point, opening_gaps = _valuation(
                 prior_day, raw_bars, shares, cash, receivables, {symbol: [] for symbol in symbols},
                 data_kind=data_kind, schema_version=resolved_schema_version, symbols=symbols,
@@ -745,9 +737,7 @@ def run_partition_strategy(
 
         stock_facts = []
         if stock_lots is not None:
-            facts_cutoff = (
-                decision_cutoff(day, decision_policy) if decision_policy else dividend_close(day)
-            )
+            facts_cutoff = dividend_cutoff(day, decision_policy)
             stock_facts = dividend_facts_for_decision(data.get("dividend_facts", []), facts_cutoff)
             stock_closes[day] = shares.copy()
             previous_dividends = stock_dividends

@@ -16,6 +16,14 @@ def dividend_close(day: str) -> datetime:
     return datetime.combine(date.fromisoformat(day), time(15), tzinfo=CN_TZ)
 
 
+def dividend_cutoff(day: str, decision_policy: Mapping[str, Any] | None = None) -> datetime:
+    if decision_policy is None:
+        return dividend_close(day)
+    from prajnatrade.decision_window import decision_cutoff
+
+    return decision_cutoff(day, decision_policy)
+
+
 def _terms(rows: list[dict]) -> dict[str, set]:
     terms: dict[str, set] = {field: set() for field in _TERM_FIELDS}
     for row in rows:

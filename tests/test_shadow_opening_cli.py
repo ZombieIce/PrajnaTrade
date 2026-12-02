@@ -24,14 +24,20 @@ def operator(tmp_path: Path, request: pytest.FixtureRequest):
     run = partial(cli, use_subprocess=True)
     payload = json.loads(json.dumps(stock_snapshot()).replace("2024", "2099"))
     income_enabled = getattr(request, "param", False)
+    funding_only = income_enabled == "funding-only"
     for row in payload["raw_bars"]:
-        price = 11 if income_enabled and row["symbol"] == STOCK and row["date"] >= day(4) else 10
+        price = 11 if income_enabled and not funding_only and row["symbol"] == STOCK and row["date"] >= day(4) else 10
         row.update(open=price, high=price, low=price, close=price)
     if income_enabled:
         payload["stock_pool"]["dividend_tax_policy"] = "synthetic-a-share-disposal-v1"
         payload["external_cash_flows"] = [
             {"flow_id": "deposit", "date": day(3), "direction": "inflow", "amount": 400},
             {"flow_id": "withdrawal", "date": day(4), "direction": "outflow", "amount": 100},
+        ]
+    if funding_only:
+        payload["external_cash_flows"] = [
+            {"flow_id": "deposit", "date": day(4), "direction": "inflow", "amount": 400},
+            {"flow_id": "withdrawal", "date": day(5), "direction": "outflow", "amount": 800},
         ]
     payload["dividend_facts"] = [
         {
@@ -63,7 +69,7 @@ def make(params):
         if date == {day(1)!r}:
             order = dict(purpose="core", side="buy", amount=4000)
         if date == {day(3)!r} and params.get("sell"):
-            order = dict(purpose="swing", side="sell", amount=2000)
+            order = dict(purpose="swing", side="sell", amount={2200 if income_enabled else 2000})
         return (dict(purpose_orders={{{STOCK!r}: order}}, plugin_state=progress)
                 if order else dict(weights=None, plugin_state=progress))
     return strategy
@@ -185,6 +191,76 @@ def test_funded_opening_uses_first_observed_nav_excluding_same_day_flows(operato
     assert ok(update(version, 6))["versions"][0]["result_hash"] == document["days"][-1]["result_hash"]
     replayed = report(version, full=True)
     assert (replayed["days"], replayed["summary"]) == (document["days"], summary)
+
+
+@pytest.mark.parametrize("operator", [True], indirect=True, ids=["income-policy"])
+def test_imported_record_lot_withholds_on_post_opening_dividend_payment(operator, tmp_path) -> None:
+    from prajnatrade.snapshot_baseline import run_discovery_strategy
+
+    approve, freeze, bind, update, report = operator
+    lot = {
+        "symbol": STOCK, "lot_id": "known-lot", "position_purpose": "swing", "quantity": 200,
+        "acquired_on": day(1), "cost_per_share": 9, "evidence": "verified trade slip",
+    }
+    record = {
+        "symbol": STOCK, "event_id": "annual", "record_date": day(2), "quantity": 200,
+        "evidence": "verified record-close balance",
+    }
+    account = ok(freeze(lots=[lot], record_entitlements=[record]))
+    version = approve("known-lot", sell=True)
+    ok(bind(version, account["opening_account_id"]))
+    ok(update(version, 6))
+    _, sale, _, payment = [entry["result"] for entry in report(version)]
+    assert sale["fills"][0]["acquisition_lots"][0]["lot_id"] == "known-lot"
+    assert sale["dividends"]["withheld_tax_total"] == 0
+    tax, = payment["dividends"]["tax_movements"]
+    assert (tax["lot_id"], tax["disposed_on"], tax["amount"]) == ("known-lot", day(4), 80)
+    assert payment["dividends"]["pending_tax"] == []
+    assert payment["cash"] - sale["cash"] == 320
+    assert ok(update(version, 6))["versions"][0]["status"] == "already_committed"
+
+    def strategy(_history, state):
+        if state["signal_date"] == day(4):
+            return {"purpose_orders": {STOCK: {"purpose": "swing", "side": "sell", "amount": 2200}}}
+        return None
+
+    def input_through_payment(payload):
+        return {key: [row for row in payload[key] if row["date"] <= day(6)] for key in (
+            "calendar", "raw_bars", "derived", "corporate_actions", "dividend_facts", "external_cash_flows",
+        )}
+
+    historical = run_discovery_strategy(
+        input_through_payment(json.loads((tmp_path / "stock.json").read_text())),
+        "synthetic-review", "synthetic-review", strategy, signal_window_sessions=1,
+        initial_cash=1234, transaction_cost_bps=0, execution_rule_version="actual-open-lot-v1",
+        lot_sizes={STOCK: 200, "000001": 100}, symbol_order=[STOCK, "000001"],
+        stock_pool=account["stock_pool"], opening_account=account, history_requirements=[],
+        scoring_start=day(3),
+    )
+    close = historical["equity_curve"][-1]
+    assert close["dividends"]["tax_movements"] == [tax]
+    assert close["cash"] == payment["cash"]
+
+
+@pytest.mark.parametrize("operator", ["funding-only"], indirect=True)
+def test_stock_shadow_comparison_excludes_deposits_and_withdrawals(operator, tmp_path) -> None:
+    approve, freeze, bind, update, report = operator
+    account = ok(freeze())
+    versions = [approve("funding-a"), approve("funding-b")]
+    for version in versions:
+        ok(bind(version, account["opening_account_id"]))
+        ok(update(version, 5))
+        assert [row["result"]["nav"] for row in report(version)] == [1234, 1634, 834]
+    comparison = ok(cli(
+        "shadow", "compare", "--ledger", str(tmp_path / "ledger"),
+        "--data", str(tmp_path / "feed.json"), "--versions", ",".join(versions),
+        use_subprocess=True,
+    ))
+    assert comparison["comparable"]
+    for run in comparison["per_version"].values():
+        assert (run["cumulative_return"], run["strategy_return"], run["max_drawdown"]) == (0, 0, 0)
+        full = run["full_history"]
+        assert (full["total_return"], full["strategy_return"], full["max_drawdown"]) == (0, 0, 0)
 
 
 def test_record_date_proof_and_retries_are_independent_of_current_shares(operator) -> None:

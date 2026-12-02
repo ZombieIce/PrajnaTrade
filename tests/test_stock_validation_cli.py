@@ -15,7 +15,7 @@ def run(*args, **kwargs):
     return cli(*args, use_subprocess=True, **kwargs)
 
 
-def scenario(root: Path, *, gap=None, imported=False) -> dict:
+def scenario(root: Path, *, gap=None, imported=False, late_cash=False, confirmed_baseline=False) -> dict:
     payload = stock_snapshot()
     payload["stock_pool"]["dividend_tax_policy"] = "synthetic-a-share-disposal-v1"
     end = "2024-01-10"
@@ -47,10 +47,29 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
             date="2024-01-05", available_at="2024-01-05T15:00:00+08:00",
             record_date="2024-01-05", ex_date="2024-01-06", pay_date="2024-01-09",
         )
+    if late_cash:
+        payload["corporate_actions"] = [{
+            "date": "2024-01-10", "symbol": "600001", "type": "cash_dividend",
+            "event_id": "late-action", "record_date": "2024-01-09",
+            "cash_per_share": 0.5, "pay_date": "2024-01-10", "terms_evidence": "test filing",
+            "available_at": "2024-01-10T16:00:00+08:00",
+            "collected_at": "2024-01-10T16:00:00+08:00", "availability_evidence": "test filing",
+        }]
+        payload["dividend_facts"] = [{
+            "date": "2024-01-10", "symbol": "600001", "event_id": "late-action",
+            "stage": "implementation", "source": "issuer", "security_class": "A_share",
+            "currency": "CNY", "amount": 0.5, "amount_unit": "per_share",
+            "record_date": "2024-01-09", "ex_date": "2024-01-10", "pay_date": "2024-01-10",
+            "available_at": "2024-01-10T16:00:00+08:00",
+            "collected_at": "2024-01-10T16:00:00+08:00", "availability_evidence": "test filing",
+        }]
+    start = "2024-01-02" if confirmed_baseline else "2024-01-01"
+    if confirmed_baseline:
+        payload["discovery_start"] = start
     snapshot_args = ("--store", str(root / "snapshots"))
     sid = ok(run("snapshot", "seal", *snapshot_args, "--full-history",
                  "--authorization-id", "stock-operator",
-                 "--authorized-start", "2024-01-01", "--authorized-end", end, "--input",
+                 "--authorized-start", start, "--authorized-end", end, "--input",
                  str(write_json(root / "snapshot.json", payload))))["snapshot_id"]
     project = ("--project", str(root / "project"))
     trusted = ("--store", str(root / "trusted"))
@@ -60,7 +79,7 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
         "def make(params):\n"
         "    def strategy(history, state):\n"
         "        day = state['signal_date']\n"
-        "        if day == '2024-01-02':\n"
+        "        if day == '2024-01-02' or (day == '2024-01-03' and params['label'] == 'confirmed'):\n"
         "            return {'weights': {'600001': 0.9, 'CASH': 0.1}, "
         "'plugin_state': {'remaining': 123}}\n"
         "        if day == '2024-01-07':\n"
@@ -68,7 +87,8 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
         "            return {'purpose_orders': {'600001': "
         "dict(purpose='swing', side='buy', amount=9000)}}\n"
         "        if day == '2024-01-08':\n"
-        "            assert set(history['date']) == {'2024-01-07'}\n"
+        "            if params['label'] != 'late':\n"
+        "                assert set(history['date']) == {'2024-01-07'}\n"
         "            assert not state['plugin_state'] and not state['settlements']\n"
         "            assert state['previous_order_attempted'] is None\n"
         "            if params['label'] == 'imported':\n"
@@ -82,9 +102,21 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
         "    return strategy\n",
         encoding="utf-8",
     )
-    config = write_json(root / "plugins.json", {
-        "plugins": [{"family": "candidate_stock", "entrypoint": "candidate.py:make"}],
-    })
+    plugins = [{"family": "candidate_stock", "entrypoint": "candidate.py:make"}]
+    candidate_config = write_json(root / "candidate-plugin.json", {"plugins": plugins})
+    baseline_args = ()
+    if confirmed_baseline:
+        (root / "baseline.py").write_text(
+            "def make(params):\n"
+            "    return lambda history, state: {'000001': params['allocation'], 'CASH': 1 - params['allocation']}\n",
+            encoding="utf-8",
+        )
+        plugins.append({"family": "stock_baseline", "entrypoint": "baseline.py:make"})
+        baseline_args = ("--dividend-baseline-strategy", str(write_json(root / "baseline.json", {
+            "family": "stock_baseline", "parameters": {"allocation": 0.6},
+            "history_requirements": [{"id": "prices", "observations": 2, "mode": "valid_observations"}],
+        })), "--plugin-config", str(root / "plugins.json"))
+    config = write_json(root / "plugins.json", {"plugins": plugins})
     ok(run("plugin", "register", *project, "--plugin-config", str(config)))
     opening_args = ()
     account = None
@@ -108,6 +140,8 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
         "--attempts", "4", "--max-seconds", "30", "--initial-cash", "10000",
         "--transaction-cost-bps", "5", "--discovery-split", "70/30",
         "--discovery-warmup-sessions", "1", *opening_args,
+        *(("--decision-policy", "after-close-common-v1", "--signal-cutoff", "17:00") if late_cash else ()),
+        *baseline_args,
     )
     campaign = ok(run(*create_args))
     campaign_args = ("--campaign-id", campaign["campaign_id"])
@@ -122,6 +156,7 @@ def scenario(root: Path, *, gap=None, imported=False) -> dict:
         "create_args": create_args, "campaign": campaign, "snapshot_args": snapshot_args,
         "round_args": round_args, "opened": opened, "config": config, "plugin": plugin,
         "account": account,
+        "candidate_config": candidate_config,
     }
 
 
@@ -254,6 +289,51 @@ def test_formal_stock_comparison_can_open_with_evidenced_lots_and_receivables(tm
     assert replay["previous_validation_id"] == receipt["validation_id"]
     for side in ("candidate", "benchmark"):
         assert replay["recomputed_validation"][side] == receipt["runs"][side]
+
+
+def test_formal_stock_cash_evidence_uses_the_frozen_late_cutoff(tmp_path: Path):
+    s = scenario(tmp_path, late_cash=True)
+    _, version = lock(s, "late")
+    receipt = ok(validate(s, version))
+    assert receipt["checks"]["stock_evidence"]["blocking"] == []
+    assert receipt["outcome"] == "passed"
+
+
+def test_operator_pins_a_researcher_confirmed_stock_baseline_for_formal_replay(tmp_path: Path):
+    s = scenario(tmp_path, confirmed_baseline=True)
+    experiment, version = lock(s, "confirmed")
+    baseline = s["campaign"]["dividend_baseline"]
+    assert baseline["kind"] == "researcher_confirmed_plugin"
+    assert baseline["strategy"]["parameters"] == {"allocation": 0.6}
+    discovery_baseline = experiment["discovery"]["baseline_comparison"]["baseline"]
+    assert discovery_baseline["history_readiness"]["first_ready_date"] == "2024-01-03"
+    action = (
+        "round", "validate", *s["project"], *s["trusted"], *s["round_args"],
+        "--snapshot-store", s["snapshot_args"][1], *version,
+    )
+    denied = run(*action, "--plugin-config", str(s["candidate_config"]))
+    assert denied.returncode == 2
+    assert json.loads(denied.stdout)["error"]["code"] == "PLUGIN_NOT_REGISTERED"
+    source = tmp_path / "baseline.py"
+    original = source.read_text()
+    source.write_text(original + "\n# different revision\n")
+    changed = validate(s, version)
+    assert changed.returncode == 2
+    assert json.loads(changed.stdout)["error"]["code"] == "PLUGIN_CONTENT_CHANGED"
+    source.write_text(original)
+    receipt = ok(validate(s, version))
+    assert receipt["outcome"] == "passed"
+    assert receipt["allowance"]["automatic_used"] == 1
+    assert receipt["provenance"]["dividend_baseline"] == baseline
+    assert [(fill["symbol"], fill["quantity"]) for fill in receipt["runs"]["benchmark"]["fills"]] == [
+        ("000001", 400),
+    ]
+    replay = ok(run(
+        "round", "revalidate", *s["project"], *s["trusted"], *s["round_args"],
+        "--snapshot-store", s["snapshot_args"][1], *version,
+        "--plugin-config", str(s["config"]), "--reason", "Replay the pinned baseline",
+    ))
+    assert replay["recomputed_validation"]["benchmark"] == receipt["runs"]["benchmark"]
 
 
 def test_formal_round_rejects_an_opening_account_for_another_date(tmp_path: Path):

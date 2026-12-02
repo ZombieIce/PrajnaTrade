@@ -79,6 +79,18 @@ a 400 deposit: first-close NAV is 4,234, but the investment base is 3,834.
 A 100 withdrawal and a 200 market gain leave 200 investment P&L and a
 return of `200 / 4,134`. Paying the dividend does not change NAV, and
 aggregate entitlement evidence alone does not establish record-date tax lots.
+For reconciled opening lots, 200 shares sold before payment with a CNY 2
+dividend and a 20% simulated tax produce CNY 80 withholding in both
+historical replay and Shadow. A separate public Shadow comparison charges
+neither a CNY 400 deposit nor a CNY 800 withdrawal to investment performance.
+
+`tests/test_stock_snapshot.py` uses only invented values, including a real-schema
+fixture for local stock sealing and controlled formal replay. It also checks
+that a dividend published on the final development day but first available
+after the frozen cutoff does not change the development fingerprint.
+`tests/test_stock_validation_cli.py` verifies the same frozen cutoff is used for
+settlement and cash evidence and that a confirmed baseline needs its exact
+operator-configured plugin revision before formal replay can count a use.
 
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 

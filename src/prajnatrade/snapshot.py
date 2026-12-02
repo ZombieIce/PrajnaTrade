@@ -650,7 +650,9 @@ def _execution_evidence_row(row: dict) -> dict | None:
     return record
 
 
-def _execution_evidence(index: dict[tuple[str, str], dict], sessions: list[str]) -> dict:
+def _execution_evidence(
+    index: dict[tuple[str, str], dict], sessions: list[str], symbols: tuple[str, ...],
+) -> dict:
     """Bind every halted, unknown or otherwise unexecutable sealed session.
 
     The date/symbol rows let the pre-read gate classify known gaps without
@@ -659,7 +661,7 @@ def _execution_evidence(index: dict[tuple[str, str], dict], sessions: list[str])
     rows = []
     counts = {name: 0 for name in EXECUTION_CLASSIFICATIONS}
     for day in sessions:
-        for symbol in sorted(ETF_SYMBOLS):
+        for symbol in sorted(symbols):
             row = index.get((day, symbol))
             if row is None:
                 continue
@@ -703,7 +705,7 @@ def stock_pool_lots(stock_pool: object) -> dict[str, int]:
     if not isinstance(stock_pool, dict) or not (
         required <= set(stock_pool) <= required | {"dividend_tax_policy"}
     ):
-        raise ValueError("stock_pool requires an explicit synthetic stock pool.")
+        raise ValueError("stock_pool requires explicit stock metadata.")
     if (
         "dividend_tax_policy" in stock_pool
         and stock_pool["dividend_tax_policy"] != DIVIDEND_TAX_POLICY
@@ -742,10 +744,10 @@ def _prepare(
     stock_pool = data.get("stock_pool")
     symbols = ETF_SYMBOLS
     if "stock_pool" in data:
-        if is_real:
-            raise ValueError("stock_pool requires an explicit synthetic stock pool.")
+        if is_real and schema_version != 3:
+            raise ValueError("Real stock snapshots require schema version 3 execution evidence.")
         if data.get("raw_price_basis") != "unadjusted":
-            raise ValueError("Synthetic stock snapshots require unadjusted raw prices.")
+            raise ValueError("Stock snapshots require unadjusted raw prices.")
         symbols = tuple(stock_pool_lots(stock_pool))
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
@@ -1069,7 +1071,7 @@ def _prepare(
         manifest["derivation"] = derivation
         if schema_version >= 3:
             manifest["execution_evidence"] = _execution_evidence(
-                indexed["raw_bars"], sessions
+                indexed["raw_bars"], sessions, symbols
             )
     if prior_history:
         calendar = prior_history["calendar"]
@@ -1441,6 +1443,7 @@ def read_discovery(
             content,
             development["start"],
             development["end"],
+            development_only=True,
         )
     return {
         "schema_version": metadata["schema_version"],
@@ -1513,7 +1516,10 @@ def _split_segment(descriptor: object, label: str) -> dict:
     }
 
 
-def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]]:
+def slice_content(
+    content: object, start: str, end: str, *, development_only: bool = False,
+    decision_policy: dict | None = None,
+) -> dict[str, list[dict]]:
     """Copy one date range of a sealed Discovery content payload.
 
     The payload is the ``{"calendar", "raw_bars", "corporate_actions",
@@ -1530,7 +1536,14 @@ def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]
         kind: [row for row in rows[kind] if start <= _date(row.get("date")) <= end]
         for kind in KINDS
     }
-    if DIVIDEND_FACTS in rows:
+    if development_only and rows.get(DIVIDEND_FACTS):
+        from prajnatrade.dividend_facts import available_facts
+        from prajnatrade.stock_dividends import dividend_cutoff
+
+        facts = available_facts(rows[DIVIDEND_FACTS], dividend_cutoff(end, decision_policy))
+        if facts:
+            result[DIVIDEND_FACTS] = facts
+    elif not development_only and DIVIDEND_FACTS in rows:
         result[DIVIDEND_FACTS] = [
             row for row in rows[DIVIDEND_FACTS]
             if _date(row.get("date")) <= end
@@ -1544,7 +1557,10 @@ def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]
     return result
 
 
-def partition_slice(content: object, start: str, end: str) -> dict:
+def partition_slice(
+    content: object, start: str, end: str, *, development_only: bool = False,
+    decision_policy: dict | None = None,
+) -> dict:
     """Fingerprint one date range of a sealed Discovery content payload.
 
     The payload is the ``{"calendar", "raw_bars", "corporate_actions",
@@ -1555,7 +1571,9 @@ def partition_slice(content: object, start: str, end: str) -> dict:
     ``end`` are the first and last trading session actually covered, so a range
     aligned to trading sessions reproduces the requested bounds exactly.
     """
-    sliced = slice_content(content, start, end)
+    sliced = slice_content(
+        content, start, end, development_only=development_only, decision_policy=decision_policy,
+    )
     sessions = _split_sessions(sliced)
     return {
         "start": sessions[0],
@@ -1567,7 +1585,7 @@ def partition_slice(content: object, start: str, end: str) -> dict:
 
 def discovery_split(
     content: object, *, development: int = SPLIT_DEVELOPMENT_SHARE,
-    as_of: str | None = None,
+    as_of: str | None = None, decision_policy: dict | None = None,
 ) -> dict:
     """Freeze the 70/30 split of a Campaign's Discovery interval.
 
@@ -1602,14 +1620,17 @@ def discovery_split(
         "as_of": as_of,
         "partition": partition_slice(rows, sessions[0], sessions[-1]),
         "development": partition_slice(
-            rows, sessions[0], sessions[development_sessions - 1]
+            rows, sessions[0], sessions[development_sessions - 1],
+            development_only=True, decision_policy=decision_policy,
         ),
         "trailing": partition_slice(rows, sessions[development_sessions], sessions[-1]),
     }
     return {**body, "split_hash": _hash(body)}
 
 
-def verify_discovery_split(descriptor: object, content: object | None = None) -> dict:
+def verify_discovery_split(
+    descriptor: object, content: object | None = None, *, decision_policy: dict | None = None,
+) -> dict:
     """Verify a frozen split descriptor's internal consistency.
 
     Checks the fixed rule and ratio, the floor boundary, the segment ordering
@@ -1661,6 +1682,7 @@ def verify_discovery_split(descriptor: object, content: object | None = None) ->
             content,
             development=ratio["development"],
             as_of=descriptor["as_of"],
+            decision_policy=decision_policy,
         )
         if recomputed != descriptor:
             raise ValueError("The frozen Discovery split does not reproduce from the payload.")

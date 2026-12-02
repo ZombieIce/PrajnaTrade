@@ -56,6 +56,18 @@ _STOCK_DAILY_STATE_RUNTIME = {
     **_FORMAL_STOCK_RUNTIME,
     "snapshot_baseline.py": "b1c54bfa8839e081a2cf05f91ebfa4c89498f5d5676c585ad47f2c3c93ba96bb",
 }
+_STOCK_REVIEW_RUNTIME = {
+    **_STOCK_DAILY_STATE_RUNTIME,
+    "snapshot.py": "9ffc07c45f1f4ef634094ef4bbfa61aebfdbc75da687272c6b51df9a73ff70fd",
+    "experiment.py": "8b6ca0a188af55414f36564c86148adfd4e0d027dbbd3bcbd15a371cab2b006d",
+    "snapshot_baseline.py": "ae021ace6b326e104d23571f0157b13be492c1ffc21da5799a66d760e6190146",
+    "shadow.py": "3d0b58f865cc4f051832f90e265ece3850f1ecf44ed7445079ab512bc56b18df",
+    "stock_dividends.py": "049af3c861d287acf20032afdd1dc4e07b304f2a53c3b585374622b1ebec7555",
+    "dividend_facts.py": "be900cd5574aac7f4d48085d671d53617446e5bb5f38aacc5f3dbbacc0059d6d",
+    "opening_account.py": "4f90d30b63375c06f4f92f0d9e4b2b4439647fffd54775f3ee28162f5c879413",
+    "stock_validation.py": "726b064870466b04ad0002d21444bcf343347c3e390499f175691fca7094334f",
+    "research_loop.py": "fb1d17cb990a8e4020ba5fde2f9422964483ef89dfe8d8da60df5c8c7e88ff8f",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -85,12 +97,14 @@ def etf_runtime_dependencies(
         return dependencies
     actual = {
         name: dependencies[name] if name in dependencies else _source_hash(name)
-        for name in _MERGED_STOCK_RUNTIME
+        for name in _STOCK_REVIEW_RUNTIME
         if name != "lot_execution.py" or name in dependencies
     }
     if not any(
-        all(expected[name] == digest for name, digest in actual.items())
-        for expected in (_MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME)
+        all(actual.get(name, digest) == digest for name, digest in expected.items())
+        for expected in (
+            _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME, _STOCK_REVIEW_RUNTIME,
+        )
     ):
         return dependencies
     return {

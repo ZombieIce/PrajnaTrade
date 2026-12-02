@@ -365,6 +365,11 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         "--validation-opening-account-id",
         help="use this frozen stock account from the round's trusted store at the trailing start",
     )
+    create.add_argument(
+        "--dividend-baseline-strategy", type=Path,
+        help="researcher-confirmed local plugin strategy JSON for a stock 70/30 Campaign",
+    )
+    _add_plugin_flags(create)
     create.add_argument("--transaction-cost-bps", type=float, default=5.0)
     create.add_argument("--slippage-bps", type=float, default=0.0)
     create.add_argument(
@@ -1053,6 +1058,12 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 discovery_warmup_sessions=args.discovery_warmup_sessions,
                 discovery_split=args.discovery_split,
                 validation_opening_account_id=args.validation_opening_account_id,
+                dividend_baseline_strategy=(
+                    json.loads(args.dividend_baseline_strategy.read_text(encoding="utf-8"))
+                    if args.dividend_baseline_strategy is not None else None
+                ),
+                plugin_config=args.plugin_config,
+                plugin_specs=args.plugin_specs,
             )
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0

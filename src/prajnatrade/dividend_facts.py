@@ -85,14 +85,10 @@ def _conflicts(observations: list[dict[str, Any]]) -> list[str]:
     return conflicts
 
 
-def for_decision(
+def available_facts(
     facts: list[dict[str, Any]], cutoff: str | datetime
 ) -> list[dict[str, Any]]:
-    """Group only evidenced disclosures available by a strategy's decision cutoff.
-
-    Every source observation is retained.  Amounts are additionally normalized
-    to one share in their original currency; no currency conversion is inferred.
-    """
+    """Keep the original rows for evidenced disclosures available by the cutoff."""
     cutoff_at = _instant(cutoff)
     if cutoff_at is None:
         raise ValueError("The dividend-fact cutoff must be a timezone-aware instant.")
@@ -100,7 +96,7 @@ def for_decision(
         raise ValueError("Dividend facts must be an array.")
 
     local_day = cutoff_at.astimezone(CN_TZ).date()
-    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    available = []
     for fact in facts:
         if not isinstance(fact, dict):
             continue
@@ -118,6 +114,16 @@ def for_decision(
             or not evidence.strip()
         ):
             continue
+        available.append(fact)
+    return available
+
+
+def for_decision(
+    facts: list[dict[str, Any]], cutoff: str | datetime
+) -> list[dict[str, Any]]:
+    """Group available disclosures and normalize amounts to one share."""
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for fact in available_facts(facts, cutoff):
         event_id, stage = fact.get("event_id"), fact.get("stage")
         if not isinstance(event_id, str) or not event_id.strip():
             continue
