@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 from prajnatrade.decision_window import DECISION_POLICY_VERSIONS
 from prajnatrade.trading_status import (
     EXECUTION_RULE_VERSIONS,
-    NEXT_OPEN_RULES,
     STRICT_CLOSE_VALUATION,
     VALUATION_POLICY_VERSIONS,
 )
@@ -251,6 +250,20 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     shadow_commands = shadow_parser.add_subparsers(
         dest="shadow_command", required=True
     )
+    shadow_freeze = shadow_commands.add_parser(
+        "freeze-opening", help="freeze a reusable synthetic stock opening account"
+    )
+    shadow_freeze.add_argument("--store", required=True, type=Path)
+    shadow_freeze.add_argument("--snapshot-store", required=True, type=Path)
+    shadow_freeze.add_argument("--snapshot-id", required=True)
+    shadow_freeze.add_argument("--input", required=True, type=Path)
+    shadow_open = shadow_commands.add_parser(
+        "open", help="bind a frozen opening account to an approved version in this ledger"
+    )
+    shadow_open.add_argument("--store", required=True, type=Path)
+    shadow_open.add_argument("--ledger", required=True, type=Path)
+    shadow_open.add_argument("--release-id", required=True)
+    shadow_open.add_argument("--opening-account-id", required=True)
     shadow_update = shadow_commands.add_parser(
         "update",
         help="backfill and atomically commit one trading day for every tracked version",
@@ -348,6 +361,15 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     create.add_argument("--attempts", required=True, type=int)
     create.add_argument("--max-seconds", required=True, type=float)
     create.add_argument("--initial-cash", type=float, default=100_000.0)
+    create.add_argument(
+        "--validation-opening-account-id",
+        help="use this frozen stock account from the round's trusted store at the trailing start",
+    )
+    create.add_argument(
+        "--dividend-baseline-strategy", type=Path,
+        help="researcher-confirmed local plugin strategy JSON for a stock 70/30 Campaign",
+    )
+    _add_plugin_flags(create)
     create.add_argument("--transaction-cost-bps", type=float, default=5.0)
     create.add_argument("--slippage-bps", type=float, default=0.0)
     create.add_argument(
@@ -359,8 +381,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         help="freeze a leading-development split of Discovery, e.g. 70/30",
     )
     create.add_argument(
-        "--execution-rules", choices=EXECUTION_RULE_VERSIONS, default=NEXT_OPEN_RULES,
-        help="freeze platform matching rules for Discovery and protected evaluation",
+        "--execution-rules", choices=EXECUTION_RULE_VERSIONS,
+        help="freeze matching rules (default: next-open-v1 for ETFs, sealed policy for stocks)",
     )
     create.add_argument(
         "--valuation-policy", choices=VALUATION_POLICY_VERSIONS, default=STRICT_CLOSE_VALUATION,
@@ -389,6 +411,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     create.add_argument(
         "--lot-sizes",
         help="JSON mapping of ETF symbol to positive integer lot size (only for actual-open-lot-v1)",
+    )
+    create.add_argument(
+        "--trading-cost-policy",
+        help="JSON date-effective fee/tax schedule (only for actual-open-lot-v1)",
     )
     create.add_argument(
         "--strategy-executor", choices=["none", "container"], default="none",
@@ -1009,6 +1035,11 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
             parsed_lot_sizes = None
             if args.lot_sizes is not None:
                 parsed_lot_sizes = json.loads(args.lot_sizes)
+            parsed_trading_cost_policy = (
+                json.loads(args.trading_cost_policy)
+                if args.trading_cost_policy is not None
+                else None
+            )
             result = campaign_create(
                 args.project, args.store, args.snapshot_id, args.attempts,
                 args.max_seconds, args.initial_cash, args.transaction_cost_bps,
@@ -1021,10 +1052,18 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 monthly_deferral=True if args.monthly_deferral else None,
                 lot_size=args.lot_size,
                 lot_sizes=parsed_lot_sizes,
+                trading_cost_policy=parsed_trading_cost_policy,
                 strategy_executor=args.strategy_executor,
                 strategy_image=args.strategy_image,
                 discovery_warmup_sessions=args.discovery_warmup_sessions,
                 discovery_split=args.discovery_split,
+                validation_opening_account_id=args.validation_opening_account_id,
+                dividend_baseline_strategy=(
+                    json.loads(args.dividend_baseline_strategy.read_text(encoding="utf-8"))
+                    if args.dividend_baseline_strategy is not None else None
+                ),
+                plugin_config=args.plugin_config,
+                plugin_specs=args.plugin_specs,
             )
             print(json.dumps(result, sort_keys=True, allow_nan=False))
             return 0
@@ -1666,7 +1705,16 @@ def _shadow_command(args: argparse.Namespace) -> int:
             )
             print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
             return 2 if blocked else 0
-        if args.shadow_command == "compare":
+        if args.shadow_command == "freeze-opening":
+            from prajnatrade.opening_account import freeze_opening_account
+
+            result = freeze_opening_account(
+                args.store, args.snapshot_store, args.snapshot_id,
+                json.loads(args.input.read_text(encoding="utf-8")),
+            )
+        elif args.shadow_command == "open":
+            result = shadow.open_account(args.ledger, args.store, args.release_id, args.opening_account_id)
+        elif args.shadow_command == "compare":
             result = shadow.compare(
                 args.ledger, args.data, args.versions, args.output
             )

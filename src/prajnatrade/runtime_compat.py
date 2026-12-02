@@ -1,14 +1,133 @@
-"""Compatibility for exact source revisions that only add report access.
+"""Compatibility for exact source revisions preserving legacy ETF behavior.
 
-The report revision adds a read-only evidence seam and this compatibility
-check, but does not change the declared-history engine. Pin both complete
-source hashes so any later experiment.py edit disables the exception.
+The report revision adds read-only evidence access; the cost-policy revision
+adds an opt-in execution policy. The stock revision uses a separate frozen
+universe while retaining the ETF defaults. Other runtime dependencies remain
+checked; later source edits disable these exceptions.
 """
 
+import hashlib
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
 _PRE_REPORT_EXPERIMENT = "877e75e115cf41a5705dd84a3662d2a7c384b80b73fac8077d8bd2a6e915f918"
-_REPORT_EXPERIMENT = "a9d3a3ffdc971d214e978639d11e7b1e5f248c241b0bc4f8b7346be40df0bf9d"
+PROGRESS_EXPERIMENT = "d3753fb747743174495af3bf89fc5e64cc6798b929ddc39b13ad1c27e9d8a733"
+_COMPATIBLE_EXPERIMENTS = frozenset({
+    PROGRESS_EXPERIMENT,
+    "a9d3a3ffdc971d214e978639d11e7b1e5f248c241b0bc4f8b7346be40df0bf9d",
+    "3d30832c2a4332bfefc67e826a493c2251d8ca16addffea10a6d77d1a4a4e337",
+})
+
+# Exact source-only transitions for ETF runs, verified against CLI artifacts
+# from bcf337f and its integration parent c5c0517. Neither tuple admits a stock run.
+_STOCK_RUNTIME = {
+    "snapshot.py": "0a7387ffa83aa58804bf310c2a2aab378fb8c9e3c77d9544e5ff611b1a992a01",
+    "experiment.py": "3de4d42a02ac11d664bd7483b03f9a1565e462903c005e83b5ccc2b10498da69",
+    "decision_window.py": "4b6e074b6c5e09cb986e1207ac8635ee2a9b4feef609b34ed074f20ec62b4f63",
+    "snapshot_baseline.py": "e1eeb9f15bb2a6d85ec6748bf2f282e124a502ec8fff57e697dc5a7e6ad55fb2",
+}
+_BEFORE_PURPOSE_RUNTIME = {
+    **_STOCK_RUNTIME,
+    "lot_execution.py": "107b28bcfeef1fe90b7c0b0aee273972e4e297abab5c4947b8e7790ba73d3a90",
+}
+# Purpose lots, frozen stock constraints, settlement and opening accounts are stock-only.
+# Preserve ETF fingerprints from 2bd3dcf only for this exact integrated source.
+_MERGED_STOCK_RUNTIME = {
+    "snapshot.py": "c647278b25dcc223bb9dfb4f3a343e95c480b0c7566fccfa04b38ec8025c1e18",
+    "experiment.py": "19e27e45b889e5b63a661c166f60f04e8576d3ac15eda5c9de1369fb65866b8b",
+    "decision_window.py": "40087b90bb60786ef533bc2336bea9d62757669d870572b2512007d34a574e9c",
+    "snapshot_baseline.py": "f0514efe5b94397c10ddc2f1d7ce5d6a602b8b997cdc8309b9dbb9075c9bca50",
+    "lot_execution.py": "f48312eb9b6c044fa1e9d04e64ed21d64a36372dd81caef0af5d93d46e554268",
+    "shadow.py": "9beba210baafc0a87e90ebdc98c8a0cc04d718404d3404ea2df95da061af6305",
+    "stock_dividends.py": "59b53cc2f5281317c6d67588d75164ba573cc02300e34a9396e4b90a7198b105",
+    "dividend_facts.py": "9f24694649e60a86b99b22209102b06174e569f68145f98b6a92c7150d005713",
+    "stock_income.py": "fe0877ef41ef3087ce0d873c00acba73891d02dd2797d91ea73b2a0e8884fc08",
+    "opening_account.py": "26e1d3ad32e9717be006fd27bc8a162197fb79545d96df757c38eb6bc0d24980",
+}
+_FORMAL_STOCK_RUNTIME = {
+    **_MERGED_STOCK_RUNTIME,
+    "experiment.py": "2ff50633de1f818117c2c91bc138f219d9f420a2be17e249ec570bd14360528a",
+    "snapshot_baseline.py": "c5ad47d719608665492612ea6453d0c91b47a140797596069b66ad5cddc4f9dd",
+    "stock_dividends.py": "b0665427d166fba90bcef46f2d62570251a4d56e63e9996266ef03b1b8e77062",
+    "stock_income.py": "e9af41d9bb4b1cb24d544892b821416d3be68035e776de8969f117c3b1d8a03d",
+}
+_STOCK_DAILY_STATE_RUNTIME = {
+    **_FORMAL_STOCK_RUNTIME,
+    "snapshot_baseline.py": "b1c54bfa8839e081a2cf05f91ebfa4c89498f5d5676c585ad47f2c3c93ba96bb",
+}
+_STOCK_REVIEW_RUNTIME = {
+    **_STOCK_DAILY_STATE_RUNTIME,
+    "snapshot.py": "9ffc07c45f1f4ef634094ef4bbfa61aebfdbc75da687272c6b51df9a73ff70fd",
+    "experiment.py": "8b6ca0a188af55414f36564c86148adfd4e0d027dbbd3bcbd15a371cab2b006d",
+    "snapshot_baseline.py": "ae021ace6b326e104d23571f0157b13be492c1ffc21da5799a66d760e6190146",
+    "shadow.py": "3d0b58f865cc4f051832f90e265ece3850f1ecf44ed7445079ab512bc56b18df",
+    "stock_dividends.py": "049af3c861d287acf20032afdd1dc4e07b304f2a53c3b585374622b1ebec7555",
+    "dividend_facts.py": "be900cd5574aac7f4d48085d671d53617446e5bb5f38aacc5f3dbbacc0059d6d",
+    "opening_account.py": "4f90d30b63375c06f4f92f0d9e4b2b4439647fffd54775f3ee28162f5c879413",
+    "stock_validation.py": "726b064870466b04ad0002d21444bcf343347c3e390499f175691fca7094334f",
+    "research_loop.py": "fb1d17cb990a8e4020ba5fde2f9422964483ef89dfe8d8da60df5c8c7e88ff8f",
+}
+_BEFORE_STOCK_EXECUTION = {
+    "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
+    "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
+    "snapshot_baseline.py": "55656e108aefe3a45799c9640cab917b5656aeb4b546c48af7378c6425c331f8",
+}
+_BEFORE_STOCK_SNAPSHOT = {
+    **_BEFORE_STOCK_EXECUTION,
+    "snapshot.py": "ffc302de86c1cc03772329434d8261784f06d1f4300407820cd631ffae7c6034",
+    "experiment.py": PROGRESS_EXPERIMENT,
+}
 
 
 def experiment_runtime_source(source_hash: str) -> str:
-    """Preserve the engine identity only for the known report-only revision."""
-    return _PRE_REPORT_EXPERIMENT if source_hash == _REPORT_EXPERIMENT else source_hash
+    """Preserve the engine identity only for known compatible revisions."""
+    return _PRE_REPORT_EXPERIMENT if source_hash in _COMPATIBLE_EXPERIMENTS else source_hash
+
+
+def _source_hash(name: str) -> str:
+    return hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+
+
+def etf_runtime_dependencies(
+    dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Keep the predecessor's identity only for the verified ETF source tuple."""
+    if "stock_universe" in (execution_rules or {}):
+        return dependencies
+    actual = {
+        name: dependencies[name] if name in dependencies else _source_hash(name)
+        for name in _STOCK_REVIEW_RUNTIME
+        if name != "lot_execution.py" or name in dependencies
+    }
+    if not any(
+        all(actual.get(name, digest) == digest for name, digest in expected.items())
+        for expected in (
+            _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME, _STOCK_REVIEW_RUNTIME,
+        )
+    ):
+        return dependencies
+    return {
+        name: _BEFORE_PURPOSE_RUNTIME.get(name, digest)
+        for name, digest in dependencies.items()
+    }
+
+
+def pre_stock_dependencies(
+    dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
+) -> tuple[dict[str, str], ...]:
+    """Reconstruct verified predecessor ETF fingerprints without bypassing drift."""
+    if "stock_universe" in (execution_rules or {}):
+        return ()
+    missing = etf_runtime_dependencies(
+        {name: _source_hash(name) for name in _STOCK_RUNTIME if name not in dependencies},
+        execution_rules,
+    )
+    actual_sources = {**missing, **dependencies}
+    for name, digest in _STOCK_RUNTIME.items():
+        if actual_sources[name] != digest:
+            return ()
+    return tuple(
+        {name: previous.get(name, digest) for name, digest in dependencies.items()}
+        for previous in (_BEFORE_STOCK_EXECUTION, _BEFORE_STOCK_SNAPSHOT)
+    )

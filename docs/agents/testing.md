@@ -34,6 +34,158 @@ and `ruff` runs on Linux. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 
+## Fixed-stock Discovery (#115)
+
+`tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
+local plugin, and reads the persisted Discovery receipt through the CLI. Run
+with `PYTHONPATH=src PRAJNATRADE_TEST_CLI_SUBPROCESS=1 python -m pytest -qs
+tests/test_stock_discovery_cli.py` (as one command) to print the receipt IDs
+and fingerprints. Starting from 10,000 cash with 5 bps fees, the January 2
+buy costs 400 × 12 + 2.40 (two 200-share lots), leaving 5,197.60 cash.
+The January 3 sale adds 400 × 13 − 2.60, leaving 10,395.00 cash,
+5.00 total fees, and zero shares of both stocks.
+
+`tests/test_legacy_etf_artifacts_cli.py` is an opt-in cross-revision check:
+point `PRAJNATRADE_TEST_LEGACY_ETF_SRC` at the `src` directory from `2bd3dcf`,
+`bcf337f`, or its integration parent `c5c0517`, then run
+`scripts/test.sh tests/test_legacy_etf_artifacts_cli.py -qs`. The test writes
+the initial snapshot, Campaign, local plugin identity, Validation receipt and
+first Shadow day with the historical CLI. It then verifies exact Discovery
+replay, formal revalidation eligibility and an appended Shadow day with the
+current CLI, without rewriting the existing ETF evidence.
+`tests/test_plugin_progress.py` also checks that changing any guarded stock
+source breaks ETF compatibility, with lot matching checked for lot-enabled
+campaigns.
+
+## Frozen Shadow opening accounts (#122)
+
+Run `scripts/test.sh tests/test_shadow_opening_cli.py -q`. Every operator
+action uses a real offline CLI subprocess. The fixture seeds approved
+synthetic manual tracking releases because the stock Formal Validation
+producer is a separate ticket.
+
+The cash-only account starts with 1,234 and no shares despite 400 shares
+at the end of Discovery. Two versions reuse a frozen opening of 1,150
+shares (950 core, 200 swing). With record-date proof for 300 shares at
+2.00 per share, first-close NAV is `1,234 + 11,500 + 600 = 13,334`.
+Without proof the same holdings give 12,734, no receivable and an explicit
+evidence gap. After one version sells 200 at 10.00 and both evidenced versions
+receive 600, their cash is respectively 3,834 and 1,834; the version without
+proof still has 1,234. Retrying preserves each report and committed hash. The
+test also checks a documented zero entitlement, an acquisition date that
+cannot justify a sale and rejection of a bind after first-input freeze.
+The combined stock income case opens with 200 shares, a 600 receivable and
+a 400 deposit: first-close NAV is 4,234, but the investment base is 3,834.
+A 100 withdrawal and a 200 market gain leave 200 investment P&L and a
+return of `200 / 4,134`. Paying the dividend does not change NAV, and
+aggregate entitlement evidence alone does not establish record-date tax lots.
+For reconciled opening lots, 200 shares sold before payment with a CNY 2
+dividend and a 20% simulated tax produce CNY 80 withholding in both
+historical replay and Shadow. A separate public Shadow comparison charges
+neither a CNY 400 deposit nor a CNY 800 withdrawal to investment performance.
+
+`tests/test_stock_snapshot.py` uses only invented values, including a real-schema
+fixture for local stock sealing and controlled formal replay. It also checks
+that a dividend published on the final development day but first available
+after the frozen cutoff does not change the development fingerprint.
+`tests/test_stock_validation_cli.py` verifies the same frozen cutoff is used for
+settlement and cash evidence and that a confirmed baseline needs its exact
+operator-configured plugin revision before formal replay can count a use.
+
+## Purpose-specific stock execution across Discovery and Shadow (#116)
+
+Run the offline public-CLI reconciliation:
+
+```bash
+PYTHONPATH=src PRAJNATRADE_TEST_CLI_SUBPROCESS=1 python -m pytest -qs \
+  tests/test_stock_discovery_cli.py -k purpose_stock_orders
+```
+
+Starting with 20,000 cash and a 10.00 unadjusted open, both stages record:
+
+| Execution session | Order and acquired/consumed lot | Core | Swing | Fee | Closing cash |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2099-01-02 | Buy 900 core; create `600001:2099-01-02:core` | 900 | 0 | 4.50 | 10,995.50 |
+| 2099-01-03 | Buy 100 swing; create `600001:2099-01-03:swing` | 900 | 100 | 0.50 | 9,995.00 |
+| 2099-01-04 | Request 300 swing; sell 100 from `600001:2099-01-03:swing` | 900 | 0 | 0.50 | 10,994.50 |
+
+The sale leaves 200 shares (2,000.00 gross) unfilled with
+`purpose_quantity_limit`; the original core lot is unchanged. The test
+prints both receipt locations and the reconciled fills and day records, checks
+total fees of 5.50, and confirms that a repeat Shadow update does not replace
+the committed day.
+
+## Formal stock comparison (#123)
+
+`scripts/test.sh tests/test_stock_validation_cli.py -q` uses real offline
+subprocesses and trusted stores outside Git. It checks V1 identity and both
+formal opening accounts (cash-only and evidenced lots/receivables), reset
+after a Discovery order shortfall and persisted progress, first-trailing-day
+execution with prior history, hand-reconciled fees and relative metrics,
+operator-only plugin admission, quota/reuse and human review. Separate
+receipts distinguish missing execution and dividend payment evidence from a
+feature-only gap. Legacy ETF identity is covered by
+`tests/test_legacy_etf_artifacts_cli.py`.
+
+## Point-in-time dividend disclosures (#118)
+
+`tests/test_dividend_facts.py` checks the Discovery plugin context and the
+public `dividend_facts.for_decision` projection with offline synthetic
+observations: proposals, implementations and corrections appear only after
+their evidenced availability cutoff; source observations remain distinct;
+per-ten-share amounts normalize to per-share amounts in the original currency;
+and conflicts and missing fields are explicit. The corresponding
+`test_discovery_seals_dividend_disclosures_at_their_publication_dates` case in
+`tests/test_snapshot_cli.py` verifies immutable sealed reads across three
+decision dates and keeps the original currencies and disclosed CNY payout
+amount. `tests/test_real_snapshot.py` also seals a source-attributed fact in a
+schema-2 real-shaped fixture; its evidence is synthetic and does not claim
+real-market verification. Run these fast tests with:
+
+```bash
+scripts/test.sh tests/test_dividend_facts.py tests/test_snapshot_cli.py tests/test_real_snapshot.py -q
+```
+
+The public stock-path acceptance uses a frozen two-stock pool and registered
+local plugin in real CLI subprocesses:
+
+```bash
+scripts/test.sh tests/test_stock_dividends_cli.py -qs
+```
+
+The fixture freezes a 15:30 Asia/Shanghai decision cutoff. The proposal is
+first visible on January 3 and cannot supply a CNY cash yield. On January 5
+the implementation supplies CNY 0.30 per share, giving `0.30 / 13.10` even
+though the pay date is unknown. The January 8 correction arrives after the
+cutoff and first changes the yield to `0.40 / 13.10` on January 9. The older
+snapshot replays the original decisions and fingerprints. The test prints
+the experiment, Campaign, snapshot, partition and receipt file identifiers.
+It does not exercise dividend settlement (#119).
+
+## Plugin progress and Shadow recovery (#121)
+
+Run the offline stock acceptance through both public CLIs:
+
+```bash
+PRAJNATRADE_TEST_CLI_SUBPROCESS=1 scripts/test.sh tests/test_stock_progress_cli.py -qs
+```
+
+The registered plugin starts with 900 core and 100 swing shares acquired
+through actual fills. A 3,000.00 swing sell request fills 100 shares at 10.00.
+The plugin stores the remaining 2,000.00 and requests it on the next session,
+which fills nothing. Cash remains 10,994.50, fees total 5.50, and the original
+900-share core lot is untouched. Mutating the strategy context does not
+change the trusted order evidence, cash, positions, or acquisition lots.
+Two Discovery submissions produce identical results and fingerprints. A
+second tracking version independently retains a 1,000.00 remainder.
+
+The two failpoints interrupt the partial-fill day before commit and after
+commit but before reporting. Both same-day retries match the uninterrupted
+committed result and hash, with no second fill, order, or progress update.
+The test verifies this using the public `shadow report` and prints both
+tracking IDs and recovery statuses. `tests/test_plugin_progress.py` keeps
+separate regression coverage for ETF strategy progress and compatibility.
+
 ## Isolation tests
 
 Some tests exercise the real macOS `sandbox_init` boundary (isolation,
@@ -118,9 +270,9 @@ It checks repeatability, input immutability, the JSON size bound and process
 RSS/timing measurement. Fixture shape, limits and a measured baseline are in
 `docs/acceptance/issue-102-overview-baseline.md`.
 
-`tests/test_experiment_cli.py` also checks that the exact report-only
-experiment source revision accepts the previous declared-history runtime,
-while a subsequent source change invalidates that compatibility.
+`tests/test_experiment_cli.py` also checks that the exact report and cost-policy
+experiment source revisions accept the previous declared-history runtime,
+while changes to either the source or another runtime dependency invalidate it.
 
 `tests/test_research_loop_cli.py` covers the round contract, locked versions and
 Lightweight Validation; `tests/test_version_review_cli.py` covers approve/return/
@@ -595,5 +747,43 @@ Six fast, non-`isolation` public-CLI suites cover Spec #74 on offline synthetic 
 - `tests/test_shadow_feed_v3_valuation_cli.py` (#76 / #74-B): schema-3 Shadow feed validation (evidence roles, conflicts, corporate-action `sequence` sorting), no-lookahead `shadow export-feed`, and Shadow `carry-forward-suspended-v1` valuation (ex-dividend receivable/pay-date transfers, share splits, resumption without double-adjustment, and fail-closed gap/conflict/late-notice blockers).
 - `tests/test_decision_timing_observations_cli.py` (#77 / #74-C): frozen `after-close-common-v1` cutoff/timezone and `history_requirements` propagation, common-valid-close selection with whole-day suspension backfill, single-day signal pause on missing/late/conflicting data while prior orders settle independently, and pre-enablement warmup isolation.
 - `tests/test_open_lot_settlement_cli.py` (#78 / #74-D, #81-B / #83): frozen `actual-open-lot-v1` and `--lot-size`/`--lot-sizes`, pre-open `open_weight`/`fixed_amount` order freezing, open-time whole-lot matching with sells-first realized proceeds, proportional scaling, `lot_rounding_residual` vs `cash_constrained`, `equity_basis_unknown` with explicit exits & fixed-amount orders still executing, and `daily_simulation_assumptions` disclosure. Public-CLI synthetic cases reconcile pre-allocation target lots, allocated amounts, actual fills, shortfall and completion metrics for $2,050/$3,000 targets against $2,000 cash, non-zero costs across multiple symbols, zero-trade targets and a missing-open reason; Discovery, Formal Validation and Shadow expose matching order evidence, and anchors advance only for complete or zero-trade-satisfied targets.
+- The same file covers #117's frozen `dated-trading-cost-v1` schedule: minimum commission, side-specific synthetic taxes and transfer fees change at an effective date; historical replay and Shadow fills share the policy ID and fee breakdown, while unconfigured legacy fills keep the original flat basis-point calculation. Rates in fixtures are synthetic, not current-market claims.
 - `tests/test_stateful_rebalance_cli.py` (#79 / #74-E): all 8 strategy state fields and `prior_close_weights` contract across Discovery/Validation/Shadow, zero-trade satisfied target anchor updates (200 held vs 205 target @ lot=100), non-advancement on `cash_constrained`/suspended/partial fills, cross-month signal attribution, non-monthly `risk_control` isolation from `last_monthly_filled_target`, intra-month deferral recovery / whole-month `not_executed` / no auto-resend of submitted partial orders, own initial account startup (`initial_cash`/`initial_positions`) & warmup, restart/replay idempotency, and `shadow migrate-state` for both uniquely reconstructible and `STATE_NOT_UNIQUELY_RECONSTRUCTIBLE` ledgers.
 - `tests/test_issue74_e2e_synthetic_acceptance_cli.py` (#79 / #74): full public-CLI E2E synthetic acceptance reusing #35 helpers across seal → plugin register → campaign → Discovery → Formal Validation → platform-fix revalidate → manual approval → `shadow export-feed`/`update`/`report`/`compare` + replay, with exact day-by-day expected/actual reconciliation and single-mutation negative counterexamples. The [evidence index](../acceptance/issue-74-synthetic.md) documents the replay commands, daily ledger table, counterexamples and artifact keys.
+
+## Stock dividend account (#119)
+
+`tests/test_stock_dividend_account_cli.py` uses offline subprocesses to seal a
+two-stock snapshot and reconcile the Discovery equity curve against the Shadow
+report. The account buys 200 shares on record day, sells before the ex-date,
+books 400 CNY pending payment verification, then records a 100 CNY receivable
+correction. With only 200 CNY cash, the pay-day open cannot fill a 500 CNY
+order. The 500 CNY receipt funds a next-open 100-share buy; an after-cutoff
+notice later credits only its 100 CNY cash difference. Sources, unlinked cash
+actions, missing CNY evidence, NAV and same-day replay are checked explicitly.
+
+## Stock dividend tax and funding (#120)
+
+Run `scripts/test.sh tests/test_stock_income_cli.py -q` for the offline
+Discovery and Shadow CLI reconciliation. Starting with 3,000 CNY, two
+100-share purchases at 10 leave cash of 1,000. A 400 deposit and gross dividend
+of 400 bring spendable cash to 1,800. The newer (core) lot incurs 40 tax after
+three days; selling it for 1,000 and reinvesting 500 leaves 2,260 cash and 100
+shares of each security. Withdrawing 100 and selling the older (swing) lot for
+1,000, less its 20 tax after 43 days, leaves 3,140 cash and 100 reinvested
+shares. A later correction adds 100 gross and 15 tax, yielding 3,225 cash,
+3,725 NAV, 500 gross dividend, 75 withholding, and 425 net dividends and
+investment P&L (`3,725 − 3,000 − 300`). The unverified dividend is still
+pending; test failpoints verify that each day, transfer, tax movement and
+plugin progress commits once. Bad inputs, overdrafts and reused transfer IDs
+are rejected without new ledger rows.
+
+## Two-stock end-to-end acceptance (#124)
+
+`tests/test_issue124_stock_golden_cli.py` uses subprocesses and a hand-calculated
+six-day ledger to reconcile Discovery, formal trailing Validation against the
+frozen Dividend Baseline V1, and manually approved Shadow tracking. It checks
+independent openings, order and lot settlement, point-in-time visibility,
+dividends and tax, private state, and commit recovery. See the [synthetic
+acceptance record](../acceptance/issue-124-synthetic.md) for the calculation,
+replay commands and scope of the result.

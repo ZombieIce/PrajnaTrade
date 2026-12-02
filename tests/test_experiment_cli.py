@@ -154,6 +154,7 @@ def test_report_only_changes_preserve_declared_history_runtime(monkeypatch: pyte
     experiment_path = Path(__file__).resolve().parents[1] / "src/prajnatrade/experiment.py"
     original = experiment_path.read_bytes()
     baseline_source = b"synthetic stand-in for the pre-report experiment source"
+    report_source = b"synthetic stand-in for the report experiment source"
     old_sha256 = hashlib.sha256
     old_read = Path.read_bytes
 
@@ -161,8 +162,16 @@ def test_report_only_changes_preserve_declared_history_runtime(monkeypatch: pyte
         def hexdigest(self) -> str:
             return "877e75e115cf41a5705dd84a3662d2a7c384b80b73fac8077d8bd2a6e915f918"
 
+    class ReportHash:
+        def hexdigest(self) -> str:
+            return "a9d3a3ffdc971d214e978639d11e7b1e5f248c241b0bc4f8b7346be40df0bf9d"
+
     def baseline_hash(data=b"", **kwargs):
-        return BaselineHash() if data == baseline_source else old_sha256(data, **kwargs)
+        if data == baseline_source:
+            return BaselineHash()
+        if data == report_source:
+            return ReportHash()
+        return old_sha256(data, **kwargs)
 
     monkeypatch.setattr(hashlib, "sha256", baseline_hash)
     monkeypatch.setattr(
@@ -171,10 +180,21 @@ def test_report_only_changes_preserve_declared_history_runtime(monkeypatch: pyte
     )
     policy = {"scoring_start": "2024-01-04"}
     prior = runtime_identity(history_policy=policy)
-    monkeypatch.setattr(Path, "read_bytes", old_read)
+
+    def read_report(path: Path) -> bytes:
+        return report_source if path == experiment_path else old_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_report)
     assert runtime_identity(history_policy=policy) != prior
     assert runtime_matches(prior, history_policy=policy)
     assert runtime_identity(history_policy=policy, compatible_with=prior) == prior
+    baseline_path = experiment_path.with_name("snapshot_baseline.py")
+    monkeypatch.setattr(
+        Path, "read_bytes",
+        lambda path: old_read(path) + b"\n# modified runtime" if path == baseline_path else read_report(path),
+    )
+    assert not runtime_matches(prior, history_policy=policy)
+    assert runtime_identity(history_policy=policy, compatible_with=prior) != prior
     monkeypatch.setattr(
         Path, "read_bytes",
         lambda path: original + b"\n# modified runtime" if path == experiment_path else old_read(path),

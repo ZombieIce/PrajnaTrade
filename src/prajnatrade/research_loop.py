@@ -692,6 +692,10 @@ def prepare_round(
     evaluation = campaign["evaluation"]
     frozen = _frozen_scoring_policy(evaluation.get("history_policy"))
     split = evaluation.get("discovery_split")
+    if "stock_universe" in evaluation["execution_rules"] and (
+        split is None or "dividend_baseline" not in evaluation
+    ):
+        raise ValueError("Formal stock rounds require a frozen 70/30 Campaign and Dividend Baseline V1.")
     if split is None:
         if "validation_policy" in contract:
             raise ProtocolError(
@@ -707,6 +711,10 @@ def prepare_round(
             )
     if store.resolve().is_relative_to(project.resolve()):
         raise ValueError("Trusted evaluation store must be outside the research project.")
+    if "dividend_baseline" in evaluation:
+        from prajnatrade.stock_validation import comparison_opening
+
+        comparison_opening(evaluation, store)
     direction = direction_id(direction_key)
     round_id = _hash(
         {
@@ -742,6 +750,10 @@ def prepare_round(
             "initial_cash": evaluation["initial_cash"],
             "transaction_cost_bps": evaluation["transaction_cost_bps"],
             "slippage_bps": evaluation["slippage_bps"],
+            **({"dividend_baseline": evaluation["dividend_baseline"]}
+               if "dividend_baseline" in evaluation else {}),
+            **({"validation_opening_account": evaluation["validation_opening_account"]}
+               if "validation_opening_account" in evaluation else {}),
         },
         "budget": {
             "attempts": campaign["discovery_budget"]["attempts"],
@@ -815,6 +827,9 @@ def _require_campaign_binding(record: dict[str, Any], campaign: Mapping[str, Any
             record["kickoff"]["scoring_policy"]["frozen"], evaluation.get("history_policy"),
         ),
     }
+    for key in ("dividend_baseline", "validation_opening_account"):
+        if key in frozen or key in evaluation:
+            bindings[key] = (frozen.get(key), evaluation.get(key))
     split = record["kickoff"].get("research_partition")
     if split is not None:
         frozen_split = evaluation.get("discovery_split")
@@ -1096,6 +1111,7 @@ def _current_runtime(campaign: Mapping[str, Any]) -> str:
         evaluation.get("strategy_executor", {"kind": "none"}),
         execution_rules=evaluation["execution_rules"],
         history_policy=evaluation.get("history_policy"),
+        **({"decision_policy": evaluation.get("decision_policy")} if "dividend_baseline" in evaluation else {}),
         compatible_with=evaluation.get("runtime"),
     )
 
@@ -1506,9 +1522,11 @@ def _replay(
 
 def _metrics(run: Mapping[str, Any]) -> dict[str, Any]:
     metrics = dict(run["metrics"])
-    metrics["turnover"] = math.fsum(
-        float(fill["notional"]) for fill in run["fills"]
-    ) / float(run["initial_cash"])
+    basis = run.get("opening_equity", run["initial_cash"])
+    metrics["turnover"] = (
+        math.fsum(float(fill["notional"]) for fill in run["fills"]) / float(basis)
+        if basis else None
+    )
     return metrics
 
 
@@ -1575,10 +1593,13 @@ def observation_recommendation(
     previous: dict[str, float] = {}
     rebalance_sessions: list[str] = []
     for signal in run.get("signals") or []:
+        if signal.get("purpose_orders"):
+            rebalance_sessions.append(signal["date"])
+            continue
         target = {
             symbol: float(weight)
             for symbol, weight in signal["target_weights"].items()
-            if symbol in ETF_SYMBOLS and float(weight) > 1e-12
+            if symbol != "CASH" and float(weight) > 1e-12
         }
         if target != previous:
             rebalance_sessions.append(signal["date"])
@@ -2200,6 +2221,7 @@ def _formal_discovery_precheck(
         or campaign["snapshot_id"] != frozen_campaign["snapshot_id"]
         or campaign["campaign_evaluation_hash"] != frozen_campaign["campaign_evaluation_hash"]
         or campaign["evaluation"]["execution_rules"] != frozen_campaign["execution_rules"]
+        or baseline.get("dividend_baseline") != frozen_campaign.get("dividend_baseline")
     ):
         reject_binding("The Discovery summary does not match the locked version and round.")
 
@@ -2367,6 +2389,10 @@ def _formal_manifest_gate(
                       "sessions": descriptor["sessions"]},
             trailing=dict(trailing),
         )
+    if "dividend_baseline" in evaluation:
+        # Stock gaps are interpreted against the actual orders, positions and
+        # required observations of each side after the counted read.
+        return
     schema_version = metadata.get("schema_version")
     if type(schema_version) is int and schema_version >= 3:
         evidence = metadata.get("execution_evidence")
@@ -2435,11 +2461,16 @@ def _formal_partition_mismatch(
     content = receipt["data"]
     if require_trailing:
         try:
-            snapshot.verify_discovery_split(split, content=content)
+            snapshot.verify_discovery_split(
+                split, content=content, decision_policy=evaluation.get("decision_policy"),
+            )
         except ValueError as error:
             return f"The frozen Discovery split does not reproduce: {error}"
     development = split["development"]
-    sliced = snapshot.partition_slice(content, development["start"], development["end"])
+    sliced = snapshot.partition_slice(
+        content, development["start"], development["end"],
+        development_only=True, decision_policy=evaluation.get("decision_policy"),
+    )
     if sliced != development:
         return "The frozen development slice does not reproduce from the sealed payload."
     trailing = snapshot.partition_slice(
@@ -2512,6 +2543,7 @@ def _formal_runs(
     frozen_read: bool = True,
     snapshot_id: str | None = None,
     plugin_registry: Mapping[str, Mapping[str, Any]] | None = None,
+    opening_account: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score the locked candidate and benchmark on the trailing segment only."""
     split = _formal_split(record)
@@ -2571,11 +2603,22 @@ def _formal_runs(
     decision_policy = locked.get("decision_policy")
     lot_sizes = rules.get("execution", {}).get("lot_sizes")
     symbol_order = rules.get("execution", {}).get("symbol_order")
+    stock = rules.get("stock_universe")
+    stock_options = {}
+    if stock is not None:
+        if opening_account is None:
+            raise ValueError("The stock comparison requires its frozen opening account.")
+        stock_options = {
+            "stock_pool": stock["stock_pool"],
+            "trading_cost_policy": rules["execution"].get("trading_cost_policy"),
+            "opening_account": opening_account,
+        }
+    initial_cash = opening_account["cash"] if opening_account is not None else locked["base_costs"]["initial_cash"]
     options = {
         "data_kind": evaluation["data_kind"],
         "signal_window_sessions": locked["signal_window_sessions"],
         "prior_history": prior_history,
-        "initial_cash": locked["base_costs"]["initial_cash"],
+        "initial_cash": initial_cash,
         "transaction_cost_bps": locked["base_costs"]["transaction_cost_bps"],
         "slippage_bps": locked["base_costs"]["slippage_bps"],
         "execution_rule_version": rule_version,
@@ -2585,6 +2628,7 @@ def _formal_runs(
         "history_requirements": list(locked["history_requirements"] or []),
         "scoring_start": scoring_start,
         "decision_policy": decision_policy,
+        **stock_options,
     }
     strategy = _strategy_from_locked(
         locked["strategy"], locked["strategy_executor"], plugin_registry=plugin_registry,
@@ -2597,21 +2641,19 @@ def _formal_runs(
         partition_name="discovery",
         **options,
     )
-    benchmark = run_discovery_equal_weight(
-        data,
-        evaluation["snapshot_id"],
-        evaluation["partition_content_hash"],
-        data_kind=evaluation["data_kind"],
-        initial_cash=locked["base_costs"]["initial_cash"],
-        transaction_cost_bps=locked["base_costs"]["transaction_cost_bps"],
-        slippage_bps=locked["base_costs"]["slippage_bps"],
-        execution_rule_version=rule_version,
-        valuation_policy_version=valuation_version,
-        lot_sizes=lot_sizes,
-        symbol_order=symbol_order,
-        history_requirements=[],
-        scoring_start=scoring_start,
-        decision_policy=decision_policy,
+    benchmark_options = {**options, "history_requirements": []}
+    benchmark_options.pop("signal_window_sessions")
+    if stock is not None:
+        from prajnatrade.stock_validation import run_dividend_baseline
+
+        benchmark_options["baseline"] = evaluation["dividend_baseline"]
+        benchmark_options["plugin_registry"] = plugin_registry
+        benchmark_runner = run_dividend_baseline
+    else:
+        benchmark_options.pop("prior_history")
+        benchmark_runner = run_discovery_equal_weight
+    benchmark = benchmark_runner(
+        data, evaluation["snapshot_id"], evaluation["partition_content_hash"], **benchmark_options,
     )
     readiness = candidate.get("history_readiness") or {}
     warmup = {
@@ -2643,17 +2685,26 @@ def _formal_runs(
         ),
         "segment": _formal_segment_record(receipt, record, campaign),
         "warmup": warmup,
+        **({
+            "engine_runtime_identity": _current_runtime(campaign),
+            "opening_account": opening_account,
+        } if stock is not None else {}),
         "as_of": split["as_of"] if frozen_read else read_as_of,
     }
 
 
 def _formal_run_record(run: Mapping[str, Any]) -> dict[str, Any]:
     """A formal run record: the #43 record plus its frozen cash basis."""
-    return {**_run_record(run), "initial_cash": run["initial_cash"]}
+    return {
+        **_run_record(run), "initial_cash": run["initial_cash"],
+        **{key: run[key] for key in ("opening_account_id", "opening_equity") if key in run},
+    }
 
 
 def _formal_verdict(checks: Mapping[str, Any]) -> tuple[str, str | None]:
     """The formal protocol's verdict precedence (design contract §4)."""
+    if not checks.get("stock_evidence", {}).get("ok", True):
+        return "insufficient_evidence", "STOCK_COMPARISON_EVIDENCE_INSUFFICIENT"
     if any(item["status"] == "failed" for item in checks["hard_conditions"]):
         return "failed", "HARD_CONDITION_NOT_MET"
     if checks.get("signal_pauses", {}).get("limit_exceeded"):
@@ -2758,6 +2809,13 @@ def _formal_receipt(
             for condition in kickoff["hard_conditions"]
         ],
     }
+    if "dividend_baseline" in evaluation:
+        from prajnatrade.stock_validation import comparison_evidence
+
+        checks["stock_evidence"] = comparison_evidence(
+            candidate, benchmark, runs["data"], runs["opening_account"],
+            decision_policy=submission["locked"].get("decision_policy"),
+        )
     if signal_pauses is not None:
         checks["signal_pauses"] = {
             "ok": signal_pauses["status"] in {"verified", "not_applicable"},
@@ -2796,6 +2854,18 @@ def _formal_receipt(
             "version", NEXT_OPEN_RULES
         ),
         "price_basis": EXECUTION_PRICE_BASIS,
+        **({"dividend_baseline": evaluation["dividend_baseline"]}
+           if "dividend_baseline" in evaluation else {}),
+        **({
+            "validation_opening_account": evaluation["validation_opening_account"],
+            "execution_rules": submission["locked"]["execution_rules"],
+            "engine_runtime_identity": runs["engine_runtime_identity"],
+            "frozen_engine_runtime_identity": evaluation["runtime"],
+            "costs": {
+                "transaction_cost_bps": evaluation["transaction_cost_bps"],
+                "slippage_bps": evaluation["slippage_bps"],
+            },
+        } if "dividend_baseline" in evaluation else {}),
         **(
             {
                 "lot_sizes": dict(
@@ -2868,11 +2938,18 @@ def _formal_receipt(
             "candidate": list(candidate["equity_curve"]),
             "benchmark": list(benchmark["equity_curve"]),
         },
+        # Stock order intents are needed for the operator's day-by-day audit.
+        **({"signals": {
+            "candidate": list(candidate["signals"]),
+            "benchmark": list(benchmark["signals"]),
+        }} if "dividend_baseline" in evaluation else {}),
         "opened_protected_source": False,
         "query_debited": False,
     }
     if signal_pauses is not None:
         receipt["signal_pauses"] = signal_pauses
+    if "stock_evidence" in checks and outcome == "insufficient_evidence":
+        receipt["summary"]["delta"] = {"total_return": None, "max_drawdown": None}
     if discovery_precheck is not None:
         receipt["discovery_precheck"] = dict(discovery_precheck)
     if corrected is not None:
@@ -3489,15 +3566,14 @@ def _resolve_round_plugins(
     project: Path,
     plugin_config: Path | None = None,
     plugin_specs: tuple[str, ...] | list[str] = (),
+    *,
+    operator_only: bool = False,
 ) -> dict[str, dict[str, Any]]:
     from prajnatrade.experiment import load_project_plugin_registry
     from prajnatrade.plugins import load_plugin_registry
 
-    registry = load_project_plugin_registry(project)
     explicit = load_plugin_registry(plugin_config=plugin_config, plugin_specs=plugin_specs)
-    if explicit:
-        registry = {**registry, **explicit}
-    return registry
+    return explicit if operator_only else {**load_project_plugin_registry(project), **explicit}
 
 
 def _verify_locked_plugin(
@@ -3517,6 +3593,13 @@ def _verify_locked_plugin(
             f"Locked strategy {family!r} is missing its frozen plugin identity.",
         )
     verify_plugin_identity(strategy["plugin"], plugin_registry)
+
+
+def _verify_stock_comparator(evaluation, plugin_registry):
+    from prajnatrade.stock_validation import verify_dividend_baseline
+
+    pool = evaluation["execution_rules"]["stock_universe"]["stock_pool"]
+    verify_dividend_baseline(evaluation["dividend_baseline"], pool, plugin_registry)
 
 
 def validate(
@@ -3588,6 +3671,14 @@ def validate(
             runtime: str | None = None
             if use is None:
                 runtime = _current_runtime(campaign)
+                if (
+                    "dividend_baseline" in campaign["evaluation"]
+                    and runtime != campaign["evaluation"]["runtime"]
+                ):
+                    raise ProtocolError(
+                        "VALIDATION_RUNTIME_CHANGED", "validation", "inspect",
+                        "The formal stock comparison requires the Campaign's frozen accounting runtime.",
+                    )
                 validation_id = _validation_identity(record, submission, runtime)
             else:
                 validation_id = use["validation_id"]
@@ -3619,12 +3710,22 @@ def validate(
                     "runtime to resume.",
                 )
             attempts = _attempt_rows(connection, validation_id)
-            plugin_registry = _resolve_round_plugins(project, plugin_config, plugin_specs)
+            stock_comparison = "dividend_baseline" in campaign["evaluation"]
+            plugin_registry = _resolve_round_plugins(
+                project, plugin_config, plugin_specs, operator_only=stock_comparison,
+            )
+            opening_account = None
             if recovered is None:
                 from prajnatrade.plugins import PluginError
 
+                if stock_comparison:
+                    from prajnatrade.stock_validation import comparison_opening
+
+                    opening_account = comparison_opening(campaign["evaluation"], trusted)
                 try:
                     _verify_locked_plugin(submission, plugin_registry)
+                    if stock_comparison:
+                        _verify_stock_comparator(campaign["evaluation"], plugin_registry)
                 except PluginError as error:
                     raise ProtocolError(
                         error.code, "validation", "correct", error.message,
@@ -3695,6 +3796,7 @@ def validate(
                 raise ValueError("The formal Validation use was not reserved.")
             runs = _formal_runs(
                 snapshot_store, record, submission, campaign, plugin_registry=plugin_registry,
+                opening_account=opening_account,
             )
             receipt = _formal_receipt(
                 record,
@@ -5328,6 +5430,7 @@ def _discovery_evidence(
     """Find the one sealed snapshot that reproduces the frozen Discovery partition."""
     evaluation = campaign["evaluation"]
     frozen = record["kickoff"]["scoring_policy"]["frozen"]
+    stock = evaluation["execution_rules"].get("stock_universe")
     root = Path(snapshot_store)
     matches: dict[str, dict[str, Any]] = {}
     if not root.is_dir():
@@ -5346,9 +5449,12 @@ def _discovery_evidence(
             continue
         try:
             metadata = snapshot.manifest(root, name)
+            if stock is not None and any(metadata.get(key) != value for key, value in stock.items()):
+                continue
             descriptor = snapshot.partition_descriptor(metadata, "discovery")
             receipt = snapshot.read_discovery(
-                root, name, "discovery", evaluation.get("as_of")
+                root, name, "discovery", evaluation.get("as_of"),
+                include_trailing=stock is not None,
             )
         except (OSError, ValueError):
             continue
@@ -5451,6 +5557,12 @@ def _successor_evidence(
             "The corrected evidence snapshot does not keep the frozen data kind "
             "and schema version.",
         )
+    stock = evaluation["execution_rules"].get("stock_universe")
+    if stock is not None and any(metadata.get(key) != value for key, value in stock.items()):
+        raise ProtocolError(
+            "EVIDENCE_STOCK_POOL_MISMATCH", "revalidation", "inspect",
+            "The corrected evidence snapshot changed the frozen stock universe or coverage.",
+        )
     interval = (descriptor["start"], descriptor["end"], descriptor["sessions"])
     frozen_interval = (
         original_descriptor["start"],
@@ -5466,7 +5578,9 @@ def _successor_evidence(
         cutoff = evaluation.get("as_of") or _discovery_cutoff(
             root, snapshot_id, descriptor
         )
-        receipt = snapshot.read_discovery(root, snapshot_id, "discovery", cutoff)
+        receipt = snapshot.read_discovery(
+            root, snapshot_id, "discovery", cutoff, include_trailing=stock is not None,
+        )
     except (OSError, ValueError) as error:
         raise ProtocolError(
             "EVIDENCE_INTEGRITY_VIOLATION", "revalidation", "inspect",
@@ -5597,6 +5711,7 @@ def _formal_revalidation_receipt(
             evidence["snapshot_id"],
             "discovery",
             evidence.get("as_of"),
+            include_trailing="dividend_baseline" in evaluation,
         )
     except (OSError, ValueError) as error:
         raise _rejected(
@@ -5616,7 +5731,8 @@ def _formal_revalidation_receipt(
         )
     development = split["development"]
     sliced = snapshot.partition_slice(
-        receipt["data"], development["start"], development["end"]
+        receipt["data"], development["start"], development["end"],
+        development_only=True, decision_policy=evaluation.get("decision_policy"),
     )
     if sliced != development:
         raise _rejected(
@@ -5906,8 +6022,24 @@ def revalidate(
             if formal and use is None:
                 raise ValueError("The formal Validation use for this version is missing.")
             campaign = campaign_discovery(project, record["campaign_id"])
-            plugin_registry = _resolve_round_plugins(project, plugin_config, plugin_specs)
+            stock_comparison = "dividend_baseline" in campaign["evaluation"]
+            plugin_registry = _resolve_round_plugins(
+                project, plugin_config, plugin_specs, operator_only=stock_comparison,
+            )
             _require_revalidation_eligible(submission, prior, campaign, plugin_registry)
+            opening_account = None
+            if stock_comparison:
+                from prajnatrade.plugins import PluginError
+                from prajnatrade.stock_validation import comparison_opening
+
+                try:
+                    _verify_stock_comparator(campaign["evaluation"], plugin_registry)
+                except PluginError as error:
+                    raise ProtocolError(
+                        "REVALIDATION_INELIGIBLE", "revalidation", "correct",
+                        f"{error.code}: {error.message}",
+                    ) from error
+                opening_account = comparison_opening(campaign["evaluation"], trusted)
             locked_snapshot_id = submission["locked"]["snapshot_id"]
             corrected_evidence = _corrected_evidence(
                 snapshot_store,
@@ -6033,6 +6165,7 @@ def revalidate(
                 frozen_read=False,
                 snapshot_id=evidence["snapshot_id"],
                 plugin_registry=plugin_registry,
+                opening_account=opening_account,
             )
             receipt = _formal_receipt(
                 record,
@@ -6047,6 +6180,7 @@ def revalidate(
                 prior["provenance"]["snapshot_id"],
                 "discovery",
                 prior["provenance"]["as_of"],
+                include_trailing=stock_comparison,
             )
             receipt.update(
                 {

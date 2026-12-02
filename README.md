@@ -71,6 +71,25 @@ and sessions.
 
 Dataset fingerprints preserve the full precision of floating-point values.
 
+For `actual-open-lot-v1`, a Campaign may freeze a synthetic or operator-reviewed
+date-effective cost schedule. The active schedule entry is selected by fill
+date; every fill records its policy ID, commission, applicable tax, transfer
+fee, and total fee. Campaign replay and Shadow use the same matcher. Existing
+Campaigns without this option retain their original `transaction_cost_bps`
+calculation.
+
+```sh
+prajnatrade campaign create --project ./strategy-A --store ./sealed-data \
+  --snapshot-id "$SNAPSHOT" --attempts 20 --max-seconds 3600 \
+  --execution-rules actual-open-lot-v1 --lot-size 100 \
+  --trading-cost-policy \
+  '{"version":"dated-trading-cost-v1","schedule":[{"effective_from":"2026-01-01","policy_id":"synthetic-v1","commission_rate":0.0003,"minimum_commission":5.0,"buy_tax_rate":0.0,"sell_tax_rate":0.001,"transfer_fee_rate":0.0},{"effective_from":"2026-03-01","policy_id":"synthetic-v2","commission_rate":0.0002,"minimum_commission":5.0,"buy_tax_rate":0.0,"sell_tax_rate":0.0005,"transfer_fee_rate":0.0}]}'
+```
+
+The schedule must start on or before every simulated fill, use strictly
+increasing effective dates, and explicitly state each fee/tax rate. These
+example rates are synthetic and are not a statement of current market rules.
+
 ### Synthetic shared snapshots (MVP-01)
 
 `snapshot seal` accepts version-1 **synthetic** JSON by default, plus the
@@ -94,6 +113,178 @@ content's fingerprint. Those permissions and CLI checks are **not OS isolation**
 any process with the trusted operator's filesystem permissions can bypass them.
 Protect the store with a separately enforced deployment boundary before using
 untrusted agents; this ticket does not verify that boundary.
+
+Synthetic inputs may explicitly declare a `stock_pool` with a nonempty `version`,
+an `execution_policy` of `actual-open-lot-v1`, and a `securities` array of
+`symbol`, `exchange` (`SSE` or `SZSE`), and positive integer `lot_size` objects.
+They must declare `raw_price_basis: "unadjusted"` and coverage for exactly
+those symbols. The sealed manifest fingerprints the pool and its coverage.
+`campaign create` takes the execution rule and lot sizes from that manifest
+and rejects conflicting rules and lot overrides. Register a local strategy
+with `plugin register`, submit it with `experiment submit`, and retrieve the
+receipt with `experiment status`. The same pool is used for the Campaign's
+equal-weight comparator, strategy history and output, matching, and simulated
+account. The receipt includes sealed coverage and price basis, lot attempts
+and fills, and daily cash and per-symbol holdings. An output naming an
+out-of-pool stock fails rather than silently dropping the symbol.
+
+Synthetic Discovery and Shadow share the actual-open stock lot matcher with
+strict-close valuation. A local plugin can return an explicit amount
+instruction instead of target weights:
+
+```python
+return {"purpose_orders": {"600001": {"purpose": "swing", "side": "sell", "amount": 3000}}}
+```
+
+Use `core` or `swing`, with at most one instruction per symbol per decision.
+A buy amount is a cash budget including fees; a sell amount is gross at the
+unadjusted open, before costs. Buys round down to whole lots, including the
+minimum commission in the affordability check. Sells consume only lots of the
+requested purpose acquired before the execution session (T+1), oldest first.
+A sell may include an odd lot when the amount covers the entire sellable
+balance for that purpose. Unspecified symbols are left alone.
+
+The Campaign freezes `execution.stock_execution`, including how it treats
+price-limit queues. A synthetic raw bar can declare
+`"price_limits": {"lower": 9.0, "upper": 11.0, "evidence": "source reference"}`.
+Omitting the field means no band is applied in the synthetic simulation. At a
+declared upper-limit open a buy does not fill; at a lower-limit open a sell
+does not fill. The day's later range or volume does not establish a fill at
+the open. Opposite-side orders may fill, with any simulated slippage bounded
+by the band. Confirmed no trade and missing bars have separate reasons and
+neither gets an invented open.
+
+Both CLI receipts show the intended amount, open and limit evidence, actual
+fill, sellable and T+1-locked quantities, and remaining amount and quantity.
+Buy remainders subtract the cash debit (including fees); sell remainders
+subtract gross value at the raw open. `--trading-cost-policy` freezes a dated
+schedule of commission, minimum commission, side-specific transaction tax,
+and transfer fees. Its entry is selected by execution date, and the order and
+fill identify that entry.
+
+Legacy stock weight and fixed-amount fills use `core`. The plugin can read
+`purpose_positions` and `acquisition_lots`, which also appear in both day ledgers.
+
+Use `shadow export-feed` on the sealed snapshot and `shadow update` with a
+trusted synthetic tracking release bound to the same frozen stock pool,
+matching execution rules and local plugin registry. Shadow still freezes
+orders and commits its own days; reports preserve a partial fill's reason.
+Strict-close valuation still requires a usable close for a held stock. Formal
+stock Validation and dividend or other tax rules are outside this execution
+example. ETF identities are unchanged.
+
+#### Compare a locked stock strategy against Dividend Baseline V1 (#123)
+
+Seal the complete study range with `snapshot seal --full-history`, its
+authorized dates and authorization ID. Real stock input is supplied and
+verified locally by the operator: use the schema-3 real archive and evidence
+format with `stock_pool`, matching symbol coverage and unadjusted bars. Sealing
+does not download data or certify the underlying sources. Use an outside-Git
+snapshot store. The ordinary seal still protects its separate Validation and
+Final Holdout partitions.
+
+Create a Campaign with `--discovery-split 70/30 --discovery-warmup-sessions N`.
+Development includes only dividend facts with evidence available by the frozen
+cutoff on its final session; trailing-only facts do not change its fingerprint.
+To pin the researcher-confirmed **Dividend Baseline V1**, pass
+`--dividend-baseline-strategy baseline.json --plugin-config plugins.json`.
+The JSON declares `family` and optional `parameters` and `history_requirements`.
+The Campaign freezes the normalized parameters, local plugin content and
+dependency identity, history requirements, and ordered stock pool. An explicit
+baseline is required for a real stock split. Synthetic Campaigns without one
+use a stand-in that submits equal weights once, holds and retains dividend
+cash; this does not confirm a research strategy or validate real market data.
+
+On `round open`, use the snapshot's authorization ID. Run `round validate`
+as operator with approved configuration for the frozen candidate and any pinned
+baseline (`--plugin-config` or `--plugin`); the project registry alone cannot authorize trailing
+execution. Both sides start anew on the first trailing session with the same
+stock pool, account, and execution, fee and dividend tax policies. Disclosed
+development observations may warm features, but not account balances, orders
+or private plugin progress. No trailing session is set aside for warm-up.
+Settlement and formal cash-evidence checks use the same frozen decision cutoff.
+
+By default both sides start with the Campaign's modeled cash balance. To use
+evidenced holdings or dividend rights, first freeze an account using
+`shadow freeze-opening` in the round's trusted store, then pass
+`--validation-opening-account-id` at Campaign creation. Its date must be the
+first trailing session and its pool must match exactly. Opening equity uses
+the prior disclosed close and eligible opening receivables; this account
+does not become the independent Shadow opening account.
+
+The receipt shows both sides' return, drawdown and evidence coverage, with
+candidate-minus-baseline deltas. A feature omission that did not prevent
+evaluation is disclosure-only. Gaps that compromise fills, cash or scoring
+name the affected side and reason, withhold deltas, and count as a trailing
+use with `insufficient_evidence`. The same quota, replay, prior-use disclosure
+and human approval rules apply as for other formal rounds.
+
+#### Open an approved synthetic stock Shadow account (#122)
+
+Use the trusted store outside Git. Once the version is approved for simulated
+tracking, bind an explicit opening account **before** its first `shadow update`
+or `shadow tick`:
+
+```bash
+prajnatrade shadow freeze-opening --store "$TRUSTED" \
+  --snapshot-store "$SNAPSHOTS" --snapshot-id "$SNAPSHOT_ID" --input "$OPENING_JSON"
+prajnatrade shadow open --store "$TRUSTED" --ledger "$LEDGER" \
+  --release-id "$RELEASE_ID" --opening-account-id "$OPENING_ACCOUNT_ID"
+```
+
+For cash only, provide `schema_version`, `scope`, `start_date`, `cash` (CNY) and
+`cash_evidence`. Example with existing shares and a dividend whose issuer
+terms are supplied separately by the Shadow feed:
+
+```json
+{
+  "schema_version": 1,
+  "scope": "synthetic",
+  "start_date": "2099-01-03",
+  "cash": 1234,
+  "cash_evidence": "opening cash statement",
+  "lots": [
+    {"symbol": "600001", "lot_id": "slip-100", "position_purpose": "core",
+     "quantity": 900, "acquired_on": "2099-01-02", "cost_per_share": 8,
+     "evidence": "trade slip 100"}
+  ],
+  "record_entitlements": [
+    {"symbol": "600001", "event_id": "annual", "record_date": "2099-01-02",
+     "quantity": 300, "evidence": "record-close custodian statement 81"}
+  ]
+}
+```
+
+The ID returned by `freeze-opening` covers the date, exact sealed stock pool
+and account evidence, not a strategy version. The starting date must be an
+enabled session in the approved calendar; the account represents balances
+before that session's open. Until that date Shadow commits no days for the
+binding. Start on or after the approved enable date, not at a historical
+experiment's ending date. The same frozen ID can initialize multiple
+versions in the **same ledger**, each with its own orders, state and cash.
+Rebinding that version to a different account or binding after the first
+daily input is frozen is rejected. Unbound legacy versions keep their
+existing startup behavior.
+
+Use `null` for unknown acquisition date or cost; the lot stays pending and
+an unknown acquisition date confers no sellability. Lot cost is per share in
+CNY and is not a market valuation. Opening-date holdings alone never establish
+pre-opening dividend ownership. Use event-specific record-date evidence,
+including an explicit zero only if documented. Verified unpaid entitlements
+enter receivables using the issuer's known per-share amount and move to cash
+on receipt. Missing proof or terms stays pending; a payment dated before
+opening is not credited again. `shadow report` exposes the full frozen
+opening account on the first day and the opening ID on later days, alongside
+the separately computed close balances. There is no prior NAV; the summary
+rebases at the first closing NAV (excluding same-day net external flows when
+the stock income policy is enabled) rather than treating imported shares or
+receivables as investment gains. The first day has no measured investment return.
+For simulated dividend withholding, dated opening lots must reconcile the
+independently evidenced record-date quantity. Unreconciled lots leave the tax
+pending in both historical replay and Shadow. For stock accounts with committed
+flow-adjusted returns, `shadow compare` uses that performance for return and
+drawdown over the common interval and each version's full history, rather than
+treating deposits or withdrawals as investment movement.
 
 #### Authorized full-history rounds (#61)
 
@@ -140,8 +331,10 @@ authorized view. With `--as-of`, values unavailable at the cutoff remain gaps.
 
 The input object has `schema_version: 1`, `data_kind: "synthetic"`,
 `derivation_rule_version`, `sources`, `symbol_coverage`, and arrays `calendar`,
-`raw_bars`, `corporate_actions`, and `derived`. `tests/test_snapshot_cli.py`
-contains a complete generated example. Each source in `sources` has `source`,
+`raw_bars`, `corporate_actions`, and `derived`; optional `dividend_facts`
+records point-in-time event disclosures without changing the execution terms
+used by the accounting engine. `tests/test_snapshot_cli.py` contains a complete
+generated example. Each source in `sources` has `source`,
 `version`, `coverage_start`, `coverage_end`, `available_at`,
 `availability_evidence`, and `collected_at`. `symbol_coverage` maps each of
 `511260`, `518880`, `515080`, `513300`, and `159612` to an independently
@@ -162,6 +355,18 @@ actions use `type: "cash_dividend"` with
 are explicit `null` and recorded as gaps. An empty actions array means the
 source's declared coverage asserts no actions. Source-level availability and
 collection evidence are required, not inferred.
+
+Each optional `dividend_facts` record uses `date` as its publication date and
+requires `event_id`, `symbol`, and `stage` (`proposal`, `implementation`, or
+`correction`). `source`, `security_class`, `currency`, `amount`,
+`amount_unit` (`per_share` or `per_10_shares`), `record_date`, `ex_date`, and
+`pay_date` are retained when disclosed; unknown terms stay null or absent.
+`cash_per_share_cny` is a separately disclosed actual A-share payout, not an
+inferred conversion from a foreign-currency proposal. Local Discovery plugins
+receive only evidenced facts available by their signal cutoff; same-event,
+same-stage sources remain separate and disagreements/missing fields are
+explicit. The plugin's normalized `amount_per_share` keeps the source currency
+and performs no FX conversion.
 
 The common start is the latest declared symbol/source coverage start, aligned
 to the supplied calendar; the end is the last calendar session within all
@@ -919,6 +1124,75 @@ by the public CLI until their detailed results can be kept outside the research
 side. The generated source and parameters are retained with the experiment.
 Source defines `strategy(history, state)` and may use the globals
 `ETF_SYMBOLS`, `CASH`, and `parameters`.
+During Discovery, `state["dividend_facts"]` contains event/stage groups whose
+source observations were available by that signal's frozen cutoff. Each
+observation preserves its source currency and amount unit, with an additional
+`amount_per_share` normalized in that same currency; no FX conversion is
+inferred. `conflict_fields` and per-observation `missing_fields` keep
+disagreements and incomplete notices visible to the plugin. Normalized amount
+conflicts are checked within each known currency; reporting a different
+currency does not hide a disagreement between two sources in the same currency.
+
+For a frozen stock pool, Discovery and Shadow also expose `state["dividends"]`
+and the same dividend evidence on each daily account point. Stock settlement
+uses evidenced `implementation` and `correction` dividend facts available by the
+frozen decision cutoff (15:00 China time without a decision policy), grouped by
+`(symbol, event_id)`. Reuse the same event ID across sources and revisions.
+Proposals and copied `corporate_actions` cash rows do not credit the stock
+account; an unlinked cash row is reported as an evidence gap. ETF accounting is
+unchanged.
+
+The account takes ownership from actual closing shares on the record date, not
+from ex-date holdings or target orders. On or after the ex-date, a verified
+A-share CNY payout enters NAV as a receivable even if the shares were sold.
+An unresolved payment date is marked `pending_verification`; missing or
+conflicting terms are reported separately and unquantified amounts are excluded
+from NAV. A verified receipt moves the receivable to cash after opening-order
+settlement on the first eligible session. A plugin can then use actual `cash`
+to emit a next-open reinvestment order. A later correction retains the before
+and after evidence and adjusts only the outstanding receivable or the paid cash
+by the difference.
+
+Opt a synthetic pool into dividend tax and funding accounting with
+`stock_pool.dividend_tax_policy: "synthetic-a-share-disposal-v1"`. This is a
+frozen simulation policy, not real-account tax guidance. Each actual sold lot
+is matched to its record-date entitlement. The rate is 20% through the first
+calendar-month anniversary, 10% through the first calendar-year anniversary,
+and zero afterward, regardless of `core` or `swing` purpose. Anniversaries
+fall on the last valid day of the target month when necessary. Tax is rounded
+half-up to CNY cents per event and disposed lot. Withholding on a paid dividend
+reduces spendable sale proceeds before purchases; if a sale precedes payment,
+withholding waits for the receipt. Corrections show only the additional or
+refunded tax. Evidence includes gross receipts, cumulative tax withheld, net
+dividend cash, the actual lot and holding period, and pending reasons when
+payment, disposal, or the underlying evidence is missing.
+
+The operator can provide `external_cash_flows` in the synthetic snapshot or
+Shadow feed, for example
+`{"flow_id":"fund-01","date":"2099-02-11","direction":"inflow","amount":400}`.
+Use unique IDs, a covered session, `inflow` or `outflow`, and a positive CNY
+amount in cents. Transfers settle before the open; outflows cannot exceed cash
+available then. They are separate from fees, dividends and purchases.
+Reinvestment is an ordinary purchase from the single cash balance, not a
+transfer or new income. Daily investment P&L is closing NAV less opening
+account NAV and cumulative net external contributions. The stock Discovery
+metrics and Shadow report chain daily returns using prior NAV plus the day's
+net opening flow as the capital base. Stocks without the opt-in and ETF
+accounts retain their existing accounting.
+
+With `actual-open-lot-v1` or an after-close decision policy, a local plugin receives
+`state["plugin_state"]` (initially `{}`) and `state["settlements"]`. Each
+settlement contains the actual `attempt` and `fills` since the last acknowledged
+decision, including unfilled reasons. Return a structured result with a
+JSON-object `plugin_state` to persist progress and acknowledge that feedback;
+use `"weights": null` to update progress without placing an order. Returning
+`None` leaves acknowledged progress unchanged and retains pending feedback.
+Only returned order instructions affect the trusted account. Shadow commits
+private progress with the day's ledger, independently for each version.
+This interface currently uses the existing ETF lot execution paths; isolated
+generated-Python executors still accept only plain weight outputs. Existing
+stateful campaigns with an older runtime fingerprint fail closed rather than
+silently switching to the new context.
 
 Generated Python runs only in the supported macOS sandbox worker. Its
 preflight verifies denial of protected-file reads and writes, network access,

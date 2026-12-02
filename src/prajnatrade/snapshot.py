@@ -11,6 +11,11 @@ import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from prajnatrade.stock_income import (
+    DIVIDEND_TAX_POLICY,
+    EXTERNAL_CASH_FLOWS,
+    normalize_cash_flows,
+)
 from prajnatrade.trading_status import (
     ETF_SYMBOLS,
     confirmed_no_trade_shape,
@@ -21,6 +26,7 @@ from prajnatrade.trading_status import (
 from prajnatrade.trading_status import halt_covers_session as halt_covers_session
 
 KINDS = ("calendar", "raw_bars", "corporate_actions", "derived")
+DIVIDEND_FACTS = "dividend_facts"
 RAW_FIELDS = ("open", "high", "low", "close", "volume")
 SCHEMA_VERSION = {1: "synthetic", 2: "real", 3: "real"}
 SYNTHETIC_STATUSES = ("trading", "suspended", "unknown")
@@ -487,6 +493,39 @@ def _real_corporate_action(row: dict) -> None:
         )
 
 
+def _dividend_fact(row: object) -> dict:
+    if not isinstance(row, dict):
+        raise ValueError("Each dividend fact must be an object.")
+    _evidence(row, allow_unknown=True)
+    _date(row.get("date"))
+    symbol = row.get("symbol")
+    if not isinstance(symbol, str) or not re.fullmatch(r"\d{6}", symbol):
+        raise ValueError("A dividend fact needs a six-digit security symbol.")
+    for key in ("event_id", "stage"):
+        value = row.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"A dividend fact needs a non-empty {key}.")
+    if row["stage"] not in ("proposal", "implementation", "correction"):
+        raise ValueError("Invalid dividend fact stage.")
+    for key in ("source", "security_class", "currency", "amount_unit"):
+        value = row.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"Invalid dividend fact {key}.")
+    if row.get("amount_unit") not in (None, "per_share", "per_10_shares"):
+        raise ValueError("Unsupported dividend fact amount_unit.")
+    for key in ("amount", "cash_per_share_cny"):
+        value = row.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0
+        ):
+            raise ValueError(f"Invalid dividend fact {key}.")
+    for key in ("record_date", "ex_date", "pay_date"):
+        if row.get(key) is not None:
+            _date(row[key])
+    return row
+
+
 def _real_derived(
     rows: list[dict], raw_bars: dict[tuple[str, str], dict], *, schema_version: int,
 ) -> None:
@@ -611,7 +650,9 @@ def _execution_evidence_row(row: dict) -> dict | None:
     return record
 
 
-def _execution_evidence(index: dict[tuple[str, str], dict], sessions: list[str]) -> dict:
+def _execution_evidence(
+    index: dict[tuple[str, str], dict], sessions: list[str], symbols: tuple[str, ...],
+) -> dict:
     """Bind every halted, unknown or otherwise unexecutable sealed session.
 
     The date/symbol rows let the pre-read gate classify known gaps without
@@ -620,7 +661,7 @@ def _execution_evidence(index: dict[tuple[str, str], dict], sessions: list[str])
     rows = []
     counts = {name: 0 for name in EXECUTION_CLASSIFICATIONS}
     for day in sessions:
-        for symbol in sorted(ETF_SYMBOLS):
+        for symbol in sorted(symbols):
             row = index.get((day, symbol))
             if row is None:
                 continue
@@ -658,11 +699,56 @@ def _read_json(path: Path) -> object:
         return json.load(file)
 
 
+def stock_pool_lots(stock_pool: object) -> dict[str, int]:
+    """Validate stock pool identity and return lot sizes in frozen security order."""
+    required = {"version", "securities", "execution_policy"}
+    if not isinstance(stock_pool, dict) or not (
+        required <= set(stock_pool) <= required | {"dividend_tax_policy"}
+    ):
+        raise ValueError("stock_pool requires explicit stock metadata.")
+    if (
+        "dividend_tax_policy" in stock_pool
+        and stock_pool["dividend_tax_policy"] != DIVIDEND_TAX_POLICY
+    ):
+        raise ValueError("Unsupported stock_pool dividend tax policy.")
+    if not isinstance(stock_pool["version"], str) or not stock_pool["version"].strip():
+        raise ValueError("stock_pool requires a version.")
+    if stock_pool["execution_policy"] != "actual-open-lot-v1":
+        raise ValueError("Unsupported stock_pool execution policy.")
+    securities = stock_pool["securities"]
+    if not isinstance(securities, list) or not securities:
+        raise ValueError("stock_pool requires securities.")
+    lots = {}
+    for security in securities:
+        if not isinstance(security, dict) or set(security) != {"symbol", "exchange", "lot_size"}:
+            raise ValueError("Invalid stock_pool security identity.")
+        if (
+            not isinstance(security["symbol"], str)
+            or not re.fullmatch(r"[0-9]{6}", security["symbol"])
+            or security["exchange"] not in ("SSE", "SZSE")
+            or type(security["lot_size"]) is not int
+            or security["lot_size"] <= 0
+        ):
+            raise ValueError("Invalid stock_pool security identity or lot size.")
+        if security["symbol"] in lots:
+            raise ValueError("Duplicate stock_pool symbol.")
+        lots[security["symbol"]] = security["lot_size"]
+    return lots
+
+
 def _prepare(
     data: object, *, authorized_history: dict[str, object] | None = None,
 ) -> tuple[dict, dict[str, dict]]:
     schema_version, data_kind = _input_kind(data)
     is_real = data_kind == "real"
+    stock_pool = data.get("stock_pool")
+    symbols = ETF_SYMBOLS
+    if "stock_pool" in data:
+        if is_real and schema_version != 3:
+            raise ValueError("Real stock snapshots require schema version 3 execution evidence.")
+        if data.get("raw_price_basis") != "unadjusted":
+            raise ValueError("Stock snapshots require unadjusted raw prices.")
+        symbols = tuple(stock_pool_lots(stock_pool))
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
         raise ValueError("Sources must describe calendar, raw_bars, corporate_actions and derived.")
@@ -691,6 +777,17 @@ def _prepare(
             raise ValueError("Real snapshots require unadjusted raw prices.")
 
     records: dict[str, list[dict]] = {}
+    dividend_facts = data.get(DIVIDEND_FACTS, [])
+    if not isinstance(dividend_facts, list):
+        raise ValueError("dividend_facts must be an array.")
+    records[DIVIDEND_FACTS] = sorted(
+        (_dividend_fact(row) for row in dividend_facts),
+        key=lambda row: (row["date"], row["event_id"], row["stage"], _bytes(row)),
+    )
+    if stock_pool is not None and any(
+        row["symbol"] not in symbols for row in records[DIVIDEND_FACTS]
+    ):
+        raise ValueError("Invalid symbol in dividend_facts.")
     real_raw_bars: dict[tuple[str, str], dict] = {}
     action_sequences: dict[tuple[str, str], set[int]] = {}
     for kind in KINDS:
@@ -700,8 +797,8 @@ def _prepare(
         for row in rows:
             _evidence(row, allow_unknown=True)
             _date(row.get("date"))
-            if kind != "calendar" and row.get("symbol") not in ETF_SYMBOLS:
-                raise ValueError(f"Invalid symbol in {kind}.")
+            if kind != "calendar" and row.get("symbol") not in symbols:
+                raise ValueError(f"Invalid symbol in {kind}: {row.get('symbol')!r} is outside the pool.")
             if kind == "corporate_actions":
                 action_type = row.get("type")
                 if action_type not in ("cash_dividend", "share_adjustment"):
@@ -757,6 +854,10 @@ def _prepare(
                     or (low is not None and any(low > price for price in prices))
                     or (high is not None and low is not None and high < low)):
                     raise ValueError("Invalid raw_bars OHLC values.")
+                if stock_pool is not None and "price_limits" in row:
+                    from prajnatrade.lot_execution import validate_stock_price_limits
+
+                    validate_stock_price_limits(row)
                 if is_real:
                     _real_raw_bar(
                         row, schema_version=schema_version,
@@ -794,8 +895,8 @@ def _prepare(
             raise ValueError(f"Duplicate date and symbol in {kind}.")
 
     coverage = data.get("symbol_coverage")
-    if not isinstance(coverage, dict) or set(coverage) != set(ETF_SYMBOLS):
-        raise ValueError("symbol_coverage must declare coverage for all five ETFs.")
+    if not isinstance(coverage, dict) or set(coverage) != set(symbols):
+        raise ValueError("symbol_coverage must declare coverage for all pool symbols.")
     for symbol, interval in coverage.items():
         if not isinstance(interval, dict) or _date(interval.get("start")) > _date(interval.get("end")):
             raise ValueError(f"Invalid coverage for {symbol}.")
@@ -842,7 +943,7 @@ def _prepare(
                     )
                 )
             )
-            for symbol in ETF_SYMBOLS
+            for symbol in symbols
         ) and day not in incomplete_days
     ]
     if not complete:
@@ -861,6 +962,11 @@ def _prepare(
                 kind: [row for row in records[kind] if row["date"] in prior_days]
                 for kind in ("calendar", "derived")
             }
+            if records[DIVIDEND_FACTS]:
+                prior_history[DIVIDEND_FACTS] = [
+                    row for row in records[DIVIDEND_FACTS]
+                    if row["date"] < discovery_start
+                ]
         start = discovery_start
         sessions = [day for day in sessions if day >= start]
     if authorized_history is not None:
@@ -878,10 +984,14 @@ def _prepare(
         start, end = authorized_start, authorized_end
     if len(sessions) < 5:
         raise ValueError("At least five common trading sessions are required.")
+    cash_flows = (
+        normalize_cash_flows(data[EXTERNAL_CASH_FLOWS], sessions, stock_pool)
+        if EXTERNAL_CASH_FLOWS in data else []
+    )
     gaps = {
         kind: [
             {"date": day, "symbol": symbol}
-            for day in sessions for symbol in sorted(ETF_SYMBOLS)
+            for day in sessions for symbol in sorted(symbols)
             if (day, symbol) not in indexed[kind]
             or any(indexed[kind][day, symbol][field] is None for field in fields)
             or (kind == "raw_bars" and indexed[kind][day, symbol]["trading_status"] == "unknown")
@@ -890,6 +1000,13 @@ def _prepare(
     }
     gaps["corporate_actions"] = [gap for gap in action_gaps if start <= gap["date"] <= end]
     gaps["availability"] = [gap for gap in availability_gaps if start <= gap["date"] <= end]
+    if records[DIVIDEND_FACTS]:
+        gaps["dividend_facts"] = [
+            {"date": row["date"], "symbol": row["symbol"], "event_id": row["event_id"]}
+            for row in records[DIVIDEND_FACTS]
+            if row["date"] <= end
+            and (row["available_at"] is None or row["availability_evidence"] is None)
+        ]
     if authorized_history is not None:
         groups = (sessions,)
         partition_names = ("discovery",)
@@ -907,6 +1024,14 @@ def _prepare(
     for name, days in zip(partition_names, groups, strict=True):
         day_set = set(days)
         content = {kind: [row for row in records[kind] if row["date"] in day_set] for kind in KINDS}
+        if records[DIVIDEND_FACTS]:
+            content[DIVIDEND_FACTS] = [
+                row for row in records[DIVIDEND_FACTS]
+                if row["date"] <= days[-1]
+            ]
+        partition_flows = [row for row in cash_flows if row["date"] in day_set]
+        if partition_flows:
+            content[EXTERNAL_CASH_FLOWS] = partition_flows
         partitions[name] = content
         descriptions.append({
             "name": name, "start": days[0], "end": days[-1], "sessions": len(days),
@@ -914,7 +1039,7 @@ def _prepare(
         })
     manifest = {
         "schema_version": schema_version, "data_kind": data_kind,
-        "symbols": sorted(ETF_SYMBOLS),
+        "symbols": sorted(symbols),
         "sources": sources, "derivation_rule_version": rule,
         "symbol_coverage": coverage,
         "common_range": {"start": start, "end": end}, "gaps": gaps,
@@ -930,16 +1055,23 @@ def _prepare(
                     "end": max((r["date"] for r in records[kind] if r["symbol"] == symbol), default=None),
                 }
                 for kind in ("raw_bars", "derived")
-            } for symbol in sorted(ETF_SYMBOLS)
+            } for symbol in sorted(symbols)
         },
     }
+    if stock_pool is not None:
+        manifest["stock_pool"] = stock_pool
+        manifest["raw_price_basis"] = "unadjusted"
+    if records[DIVIDEND_FACTS]:
+        manifest["content_hashes"][DIVIDEND_FACTS] = _hash([
+            row for row in records[DIVIDEND_FACTS] if row["date"] <= end
+        ])
     if is_real:
         manifest["raw_price_basis"] = "unadjusted"
         manifest["evidence"] = evidence
         manifest["derivation"] = derivation
         if schema_version >= 3:
             manifest["execution_evidence"] = _execution_evidence(
-                indexed["raw_bars"], sessions
+                indexed["raw_bars"], sessions, symbols
             )
     if prior_history:
         calendar = prior_history["calendar"]
@@ -1311,6 +1443,7 @@ def read_discovery(
             content,
             development["start"],
             development["end"],
+            development_only=True,
         )
     return {
         "schema_version": metadata["schema_version"],
@@ -1338,19 +1471,21 @@ _SPLIT_SEGMENT_FIELDS = frozenset({"start", "end", "sessions", "content_hash"})
 
 
 def _split_content(content: object) -> dict[str, list[dict]]:
-    """Validate a sealed ``{kind: rows}`` payload and return its four kind arrays."""
-    if not isinstance(content, dict) or set(content) != set(KINDS):
+    """Validate sealed Discovery rows and optional stock account evidence."""
+    if not isinstance(content, dict) or not (
+        set(KINDS) <= set(content) <= set(KINDS) | {DIVIDEND_FACTS, EXTERNAL_CASH_FLOWS}
+    ):
         raise ValueError(
             "Discovery content must contain calendar, raw_bars, corporate_actions "
-            "and derived."
+            "and derived, with optional dividend_facts and external_cash_flows."
         )
-    for kind in KINDS:
+    for kind in content:
         rows = content[kind]
         if not isinstance(rows, list):
             raise ValueError(f"Discovery content {kind} must be an array.")
         if any(not isinstance(row, dict) for row in rows):
             raise ValueError(f"Discovery content {kind} rows must be objects.")
-    return {kind: content[kind] for kind in KINDS}
+    return {kind: content[kind] for kind in content}
 
 
 def _split_sessions(content: dict[str, list[dict]]) -> list[str]:
@@ -1381,7 +1516,10 @@ def _split_segment(descriptor: object, label: str) -> dict:
     }
 
 
-def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]]:
+def slice_content(
+    content: object, start: str, end: str, *, development_only: bool = False,
+    decision_policy: dict | None = None,
+) -> dict[str, list[dict]]:
     """Copy one date range of a sealed Discovery content payload.
 
     The payload is the ``{"calendar", "raw_bars", "corporate_actions",
@@ -1394,13 +1532,35 @@ def slice_content(content: object, start: str, end: str) -> dict[str, list[dict]
     start, end = _date(start), _date(end)
     if start > end:
         raise ValueError("A partition slice starts after it ends.")
-    return {
+    result = {
         kind: [row for row in rows[kind] if start <= _date(row.get("date")) <= end]
         for kind in KINDS
     }
+    if development_only and rows.get(DIVIDEND_FACTS):
+        from prajnatrade.dividend_facts import available_facts
+        from prajnatrade.stock_dividends import dividend_cutoff
+
+        facts = available_facts(rows[DIVIDEND_FACTS], dividend_cutoff(end, decision_policy))
+        if facts:
+            result[DIVIDEND_FACTS] = facts
+    elif not development_only and DIVIDEND_FACTS in rows:
+        result[DIVIDEND_FACTS] = [
+            row for row in rows[DIVIDEND_FACTS]
+            if _date(row.get("date")) <= end
+        ]
+    flows = [
+        row for row in rows.get(EXTERNAL_CASH_FLOWS, [])
+        if start <= _date(row.get("date")) <= end
+    ]
+    if flows:
+        result[EXTERNAL_CASH_FLOWS] = flows
+    return result
 
 
-def partition_slice(content: object, start: str, end: str) -> dict:
+def partition_slice(
+    content: object, start: str, end: str, *, development_only: bool = False,
+    decision_policy: dict | None = None,
+) -> dict:
     """Fingerprint one date range of a sealed Discovery content payload.
 
     The payload is the ``{"calendar", "raw_bars", "corporate_actions",
@@ -1411,7 +1571,9 @@ def partition_slice(content: object, start: str, end: str) -> dict:
     ``end`` are the first and last trading session actually covered, so a range
     aligned to trading sessions reproduces the requested bounds exactly.
     """
-    sliced = slice_content(content, start, end)
+    sliced = slice_content(
+        content, start, end, development_only=development_only, decision_policy=decision_policy,
+    )
     sessions = _split_sessions(sliced)
     return {
         "start": sessions[0],
@@ -1423,7 +1585,7 @@ def partition_slice(content: object, start: str, end: str) -> dict:
 
 def discovery_split(
     content: object, *, development: int = SPLIT_DEVELOPMENT_SHARE,
-    as_of: str | None = None,
+    as_of: str | None = None, decision_policy: dict | None = None,
 ) -> dict:
     """Freeze the 70/30 split of a Campaign's Discovery interval.
 
@@ -1458,14 +1620,17 @@ def discovery_split(
         "as_of": as_of,
         "partition": partition_slice(rows, sessions[0], sessions[-1]),
         "development": partition_slice(
-            rows, sessions[0], sessions[development_sessions - 1]
+            rows, sessions[0], sessions[development_sessions - 1],
+            development_only=True, decision_policy=decision_policy,
         ),
         "trailing": partition_slice(rows, sessions[development_sessions], sessions[-1]),
     }
     return {**body, "split_hash": _hash(body)}
 
 
-def verify_discovery_split(descriptor: object, content: object | None = None) -> dict:
+def verify_discovery_split(
+    descriptor: object, content: object | None = None, *, decision_policy: dict | None = None,
+) -> dict:
     """Verify a frozen split descriptor's internal consistency.
 
     Checks the fixed rule and ratio, the floor boundary, the segment ordering
@@ -1517,6 +1682,7 @@ def verify_discovery_split(descriptor: object, content: object | None = None) ->
             content,
             development=ratio["development"],
             as_of=descriptor["as_of"],
+            decision_policy=decision_policy,
         )
         if recomputed != descriptor:
             raise ValueError("The frozen Discovery split does not reproduce from the payload.")
