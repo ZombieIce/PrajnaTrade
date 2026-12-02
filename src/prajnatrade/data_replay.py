@@ -426,8 +426,19 @@ def _dividend_gaps(events: list[CashEvent]) -> list[dict]:
 
 
 def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
+    from prajnatrade.market_replay import normalize_provider_market, uses_provider_market
+
     stock_pool_lots(stock_pool)
-    calendar, bars, coverage = normalize_market(stock_pool, evidence)
+    if uses_provider_market(evidence):
+        calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence)
+        coverage = market_quality["symbol_coverage"]
+    else:
+        calendar, bars, coverage = normalize_market(stock_pool, evidence)
+        market_quality = {
+            "sessions": len(calendar),
+            "common_range": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
+            "symbol_coverage": coverage, "gaps": [],
+        }
     facts, actions, ex_terms = normalize_dividends(evidence)
     share_actions = normalize_shares(evidence)
     dates = {row["date"] for row in calendar}
@@ -445,36 +456,42 @@ def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
         "calendar": calendar, "raw_bars": bars, "dividend_facts": facts,
         "corporate_actions": actions, "derived": derive_stock_series(bars, ex_terms, share_actions),
     }
-    quality = {
-        "sessions": len(calendar),
-        "common_range": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
-        "symbol_coverage": coverage, "gaps": _dividend_gaps(ex_terms),
-    }
-    return rows, quality
+    market_quality["gaps"].extend(_dividend_gaps(ex_terms))
+    return rows, market_quality
 
 
 def snapshot_payload(manifest: dict, rows: dict) -> dict:
+    from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS
+    from prajnatrade.market_replay import MARKET_REPLAY_VERSION, provider_snapshot_payload
+
     if manifest["exporter_version"] != EXPORTER:
         raise ValueError(f"Unsupported build exporter {manifest['exporter_version']!r}.")
     range_ = manifest["quality"]["common_range"]
     roles = {"calendar": {"exchange_calendar"}, "raw_bars": {"price_archive"},
              "corporate_actions": ACTION_KINDS, "derived": EVIDENCE_KINDS}
+    provider_market = manifest["rules"]["replay"] == MARKET_REPLAY_VERSION
+    if provider_market:
+        roles["raw_bars"] = MARKET_EVIDENCE_KINDS
+        roles["derived"] = MARKET_EVIDENCE_KINDS | ACTION_KINDS
     sources = {}
     for kind in KINDS:
         evidence = [item for item in manifest["evidence"] if item["kind"] in roles[kind]]
         latest = evidence or manifest["evidence"]
         sources[kind] = {
-            "source": "operator-local-replay",
+            "source": "operator-local-market-replay" if provider_market else "operator-local-replay",
             "version": manifest["rules"]["replay"],
             "coverage_start": range_["start"], "coverage_end": range_["end"],
             "available_at": max((item["available_at"] for item in latest), key=lambda value: evidence_instant(value, "available_at")),
             "collected_at": max((item["collected_at"] for item in latest), key=lambda value: evidence_instant(value, "collected_at")),
-            "availability_evidence": ";".join(item["id"] for item in evidence) or "no fixture announcements",
+            "availability_evidence": ";".join(item["id"] for item in evidence) or (
+                "no supplied corporate-action evidence" if provider_market else "no fixture announcements"
+            ),
         }
-    return {
+    snapshot = {
         "schema_version": 1, "data_kind": manifest["data_kind"], "raw_price_basis": "unadjusted",
         "stock_pool": manifest["stock_pool"], "sources": sources,
         "symbol_coverage": manifest["quality"]["symbol_coverage"],
         "derivation_rule_version": manifest["rules"]["derivation"],
         **rows,
     }
+    return provider_snapshot_payload(manifest, snapshot) if provider_market else snapshot

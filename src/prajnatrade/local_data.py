@@ -19,6 +19,8 @@ from prajnatrade.data_replay import (
     replay,
     snapshot_payload,
 )
+from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS, fetch_market_response
+from prajnatrade.market_replay import MARKET_REPLAY_VERSION, uses_provider_market
 from prajnatrade.report_io import write_text_atomic
 from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS
 
@@ -115,17 +117,31 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
         raise ValueError("Sync input requires an evidence array.")
     evidence = {}
     for row in descriptors:
-        if not isinstance(row, dict) or set(row) != {
-            "kind", "source", "path", "available_at", "collected_at",
-        } or not all(isinstance(field, str) and field.strip() for field in row.values()):
-            raise ValueError("Evidence requires path, kind, source, available_at and collected_at.")
-        if row["kind"] not in EVIDENCE_KINDS:
-            raise ValueError(f"Unsupported evidence kind {row['kind']!r}.")
+        required = {"kind", "source", "available_at", "collected_at"}
+        if (
+            not isinstance(row, dict) or not required <= row.keys()
+            or row.keys() - required - {"path", "provider", "request"}
+            or not all(isinstance(row[key], str) and row[key].strip() for key in required)
+        ):
+            raise ValueError("Evidence requires kind, source, available_at and collected_at.")
+        market = "provider" in row or "request" in row
+        if market and (
+            not isinstance(row.get("provider"), str) or not row["provider"].strip()
+            or not isinstance(row.get("request"), dict) or row["kind"] not in MARKET_EVIDENCE_KINDS
+        ):
+            raise ValueError("Provider evidence requires a market kind, provider and request object.")
+        if not market and (row["kind"] not in EVIDENCE_KINDS or "path" not in row):
+            raise ValueError(f"Evidence kind {row['kind']!r} requires a supported archived response path.")
         available = evidence_instant(row["available_at"], "available_at")
         collected = evidence_instant(row["collected_at"], "collected_at")
         if available > collected:
             raise ValueError("Evidence availability must be at or before collection.")
-        raw = (source.parent / row["path"]).read_bytes()
+        if "path" in row:
+            if not isinstance(row["path"], str) or not row["path"].strip():
+                raise ValueError("Evidence path must be a nonempty string.")
+            raw = (source.parent / row["path"]).read_bytes()
+        else:
+            raw = fetch_market_response(row["kind"], row["provider"], row["request"])
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("A replay response must be a JSON object.")
@@ -255,11 +271,14 @@ def sync(root: Path, source: Path) -> dict:
         "schema_version", "data_kind", "stock_pool", "evidence",
     } or type(request["schema_version"]) is not int or request["schema_version"] != 1:
         raise ValueError("Sync needs a schema version 1 manifest with stock_pool and evidence.")
-    if request["data_kind"] != "synthetic":
-        raise ValueError("This replay adapter accepts synthetic evidence only.")
+    if request["data_kind"] not in ("synthetic", "real"):
+        raise ValueError("Sync data_kind must be synthetic or real.")
     root = _store(root, create=True)
     with _writer_lock(root):
         evidence = _sync_evidence(root, source, request)
+        provider_market = uses_provider_market(evidence)
+        if request["data_kind"] == "real" and not provider_market:
+            raise ValueError("Real sync requires provider market evidence.")
         rows, quality = replay(request["stock_pool"], evidence)
         builds = root / "builds"
         builds.mkdir(exist_ok=True)
@@ -274,7 +293,10 @@ def sync(root: Path, source: Path) -> dict:
             manifest = {
                 "schema_version": 1, "data_kind": request["data_kind"],
                 "stock_pool": request["stock_pool"], "exporter_version": EXPORTER,
-                "rules": {"replay": REPLAY_VERSION, "derivation": DERIVATION_RULE},
+                "rules": {
+                    "replay": MARKET_REPLAY_VERSION if provider_market else REPLAY_VERSION,
+                    "derivation": DERIVATION_RULE,
+                },
                 "evidence": [item.metadata for item in evidence],
                 "quality": quality, "tables": tables,
             }

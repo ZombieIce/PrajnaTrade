@@ -75,6 +75,12 @@ _STOCK_PIT_DATA_RUNTIME = {
     "stock_dividends.py": "1f885687f87c5c2ce2c1d2b08aa0d0b1dfcdef80d391355dfdfb963b20c69dcd",
     "dividend_facts.py": "c0da3b968b143aab012d701ac23f7e4998184150acc18d7a008e28a5ec8f6713",
 }
+# Provider snapshots opt in to a stock-only sealed execution precheck.
+_STOCK_MARKET_RUNTIME = {
+    **_STOCK_PIT_DATA_RUNTIME,
+    "snapshot.py": "b2aff7a74d1ae9adba0068ef174931184af571262821ac69fff470e4eb5f0016",
+    "research_loop.py": "f862be2b57c7d5030c68727f4ae534215384aab817ed267eb61d0ed68b48d37e",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -111,7 +117,7 @@ def etf_runtime_dependencies(
         all(actual.get(name, digest) == digest for name, digest in expected.items())
         for expected in (
             _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME,
-            _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME,
+            _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME, _STOCK_MARKET_RUNTIME,
         )
     ):
         return dependencies

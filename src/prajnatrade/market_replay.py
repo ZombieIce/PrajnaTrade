@@ -1,0 +1,486 @@
+"""Reconcile archived main-board market evidence before building a stock Snapshot."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+from prajnatrade.data_replay import Evidence, evidence_instant
+from prajnatrade.market_provider import (
+    MARKET_EVIDENCE_KINDS,
+    decode_market_response,
+    market_query,
+    stock_code,
+)
+from prajnatrade.snapshot import (
+    DERIVATION_METHOD,
+    STOCK_EXECUTION_PRECHECK,
+    STOCK_PIT_DERIVATION_METHOD,
+    STOCK_PIT_DERIVATION_RULE,
+    parse_iso_date,
+)
+from prajnatrade.trading_status import halt_covers_session
+
+MARKET_REPLAY_VERSION = "main-board-market-replay-v1"
+_IPO_REGISTRATION = "2023-04-10"
+_CURRENT_RULES = "2026-07-06"
+_EARLIEST_RULE = "2016-01-08"
+_TICK = Decimal("0.01")
+_DAILY_RATE = Decimal("0.10")
+_RULE_SOURCES = {
+    "SSE-main-board-legacy": "https://www.sse.com.cn/aboutus/mediacenter/hotandd/c/c_20150912_3988628.shtml",
+    "SSE-main-board-2023": "https://www.sse.com.cn/lawandrules/sselawsrules2025/repeal/rules/c/c_20250612_10824490.shtml",
+    "SSE-main-board-2026": "https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml",
+    "SZSE-main-board-legacy": "https://www.szse.cn/disclosure/notice/general/t20060515_499577.html",
+    "SZSE-main-board-2023": "https://www.szse.cn/lawrules/rule/repeal/rules/t20230217_598773.html",
+    "SZSE-main-board-2026": "https://www.szse.cn/lawrules/rule/trade/current/t20260424_620190.html",
+}
+_OHLC = ("open", "high", "low", "close")
+_QUOTE = (*_OHLC, "volume")
+_STATUS_NOTICE = "trading_status_notice"
+
+
+@dataclass(frozen=True)
+class Observation:
+    item: Evidence
+    row: dict
+
+    @property
+    def id(self) -> str:
+        return self.item.metadata["id"]
+
+
+def uses_provider_market(evidence: list[Evidence]) -> bool:
+    return any(item.metadata.get("provider") for item in evidence if item.metadata["kind"] in MARKET_EVIDENCE_KINDS)
+
+
+def _stamp(value: str) -> datetime:
+    return evidence_instant(value, "market timestamp")
+
+
+def _availability(items: list[Evidence], available: str | None) -> dict:
+    return {
+        "available_at": available,
+        "collected_at": max((item.metadata["collected_at"] for item in items), key=_stamp),
+        "availability_evidence": ";".join(sorted({item.metadata["source"] for item in items})),
+        "evidence_ids": sorted({item.metadata["id"] for item in items}),
+    }
+
+
+def _days(start: str, end: str):
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    for offset in range((last - first).days + 1):
+        yield (first + timedelta(days=offset)).isoformat()
+
+
+def _record_day(value: object, start: str, end: str) -> str:
+    day = parse_iso_date(value)
+    if not start <= day <= end:
+        raise ValueError(f"Market response date {day} is outside its requested interval {start}–{end}.")
+    return day
+
+
+def _array(payload: dict, field: str, item: Evidence) -> list:
+    records = payload.get(field)
+    if not isinstance(records, list):
+        raise ValueError(f"Market evidence {item.metadata['id']} requires a {field} array.")
+    return records
+
+
+def _source_observations(securities: dict[str, str], evidence: list[Evidence]):
+    calendars, records, profiles = defaultdict(list), defaultdict(list), defaultdict(list)
+    for item in evidence:
+        meta = item.metadata
+        kind = meta["kind"]
+        if kind not in MARKET_EVIDENCE_KINDS:
+            continue
+        if not meta.get("provider") or not isinstance(meta.get("request"), dict):
+            raise ValueError("Provider replay requires provider and request on each market evidence item.")
+        provider, request = meta["provider"], meta["request"]
+        exchange, start, end = market_query(kind, provider, request)
+        if exchange not in securities.values():
+            raise ValueError(f"Market request exchange {exchange} is outside this stock pool.")
+        payload = decode_market_response(kind, provider, request, item.payload)
+        if kind == "exchange_calendar":
+            sessions = [_record_day(day, start, end) for day in _array(payload, "sessions", item)]
+            if len(set(sessions)) != len(sessions):
+                raise ValueError(f"Duplicate {exchange} calendar date in evidence {meta['id']}.")
+            open_days = set(sessions)
+            for day in _days(start, end):
+                calendars[exchange, day].append(Observation(item, {"open": day in open_days}))
+            continue
+        symbol = request["symbol"]
+        if securities.get(symbol) != exchange:
+            raise ValueError(f"Market request security {exchange} {symbol} is outside this stock pool.")
+        if kind == "security_profile":
+            listing = parse_iso_date(payload.get("listing_date"))
+            ordinary_from = payload.get("ordinary_from")
+            if ordinary_from is not None and parse_iso_date(ordinary_from) < listing:
+                raise ValueError(f"{symbol} ordinary_from precedes its listing date.")
+            profiles[symbol].append(Observation(item, {**payload, "start": start, "end": end}))
+            continue
+        seen = set()
+        for row in _array(payload, "records", item):
+            if not isinstance(row, dict):
+                raise ValueError(f"Invalid market record for {symbol}.")
+            if row.get("symbol", symbol) != symbol or row.get("exchange", exchange) != exchange:
+                raise ValueError(f"Market row security differs from {exchange} {symbol}.")
+            day = _record_day(row.get("date"), start, end)
+            if day in seen:
+                raise ValueError(f"Duplicate market record for {symbol} on {day} in evidence {meta['id']}.")
+            seen.add(day)
+            records[symbol, day].append(Observation(item, row))
+    return calendars, records, profiles
+
+
+def _numeric(value: object, field: str, *, allow_zero: bool = False) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"Invalid market {field}.")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as error:
+        raise ValueError(f"Invalid market {field}.") from error
+    if not number.is_finite() or number < 0 or (number == 0 and not allow_zero):
+        raise ValueError(f"Invalid market {field}.")
+    return number
+
+
+def _quote(observation: Observation) -> dict:
+    values = observation.row
+    if values.get("price_basis") != "unadjusted":
+        raise ValueError("adjusted_price_archive")
+    prices = {field: _numeric(values.get(field), field) for field in _OHLC}
+    volume = _numeric(values.get("volume"), "volume", allow_zero=True)
+    unit = values.get("volume_unit")
+    if unit not in ("shares", "lots"):
+        raise ValueError("unknown_volume_unit")
+    if volume is not None:
+        volume *= 100 if unit == "lots" else 1
+        if volume != volume.to_integral_value() or volume >= 2**63:
+            raise ValueError("invalid_share_volume")
+    return {**prices, "volume": int(volume) if volume is not None else None}
+
+
+def _consensus(observations: list[Observation], field: str, *, numeric: bool = False):
+    values = [entry.row[field] for entry in observations if entry.row.get(field) not in (None, "")]
+    if numeric:
+        values = [_numeric(value, field) for value in values]
+    if values and any(value != values[0] for value in values[1:]):
+        raise ValueError(f"conflicting_{field}")
+    return values[0] if values else None
+
+
+def _rule(exchange: str, day: str) -> str:
+    version = "2026" if day >= _CURRENT_RULES else "2023" if day >= _IPO_REGISTRATION else "legacy"
+    return f"{exchange}-main-board-{version}"
+
+
+def _decision(exchange: str, day: str, observed: list[Observation], profile: list[Observation], calendar: dict) -> dict:
+    rule = _rule(exchange, day)
+    band = {"state": "unknown", "rule": rule, "rule_source": _RULE_SOURCES[rule],
+            "tick": float(_TICK), "rounding": "half_up"}
+    try:
+        board, listing, listing_type, ordinary_from = (
+            _consensus(profile, field) for field in ("board", "listing_date", "listing_type", "ordinary_from")
+        )
+        risk_warning = _consensus(observed, "risk_warning")
+        if (board is not None and board != "main_board") or risk_warning is True:
+            raise ValueError("outside_ordinary_main_board")
+        if board is None or risk_warning is not False:
+            raise ValueError("missing_ordinary_main_board_status")
+        if day < _EARLIEST_RULE or not listing or listing_type not in ("ipo", "relisting") or day < listing:
+            raise ValueError("unknown_listing_or_rule_history")
+        if listing_type == "relisting":
+            if not ordinary_from or day < ordinary_from:
+                raise ValueError("unsupported_relisting_session")
+        elif listing < _IPO_REGISTRATION:
+            if day == listing:
+                raise ValueError("legacy_ipo_opening_band_unresolved")
+        elif (exchange, listing) in calendar or not ordinary_from or day < ordinary_from:
+            session_number = _ipo_session(exchange, listing, day, calendar)
+            if session_number <= 5:
+                return {**band, "state": "unrestricted", "listing_date": listing, "listing_session": session_number}
+        reference = _consensus(observed, "price_reference", numeric=True)
+        if reference is None:
+            raise ValueError("missing_exchange_price_reference")
+        if reference % _TICK:
+            raise ValueError("off_tick_exchange_price_reference")
+        lower, upper = ((reference * multiplier).quantize(_TICK, rounding=ROUND_HALF_UP) for multiplier in (
+            1 - _DAILY_RATE, 1 + _DAILY_RATE,
+        ))
+        # The exchange uses at least one tick of movement where a rounded
+        # limit equals the reference, with a floor of one tick for the price.
+        lower = max(_TICK, min(lower, reference - _TICK))
+        upper = max(upper, reference + _TICK)
+        return {**band, "state": "bounded", "reference": float(reference), "rate": float(_DAILY_RATE),
+                "lower": float(lower), "upper": float(upper)}
+    except (ValueError, InvalidOperation) as error:
+        return {**band, "reason": str(error)}
+
+
+def _calendar_state(observations: list[Observation]) -> str:
+    states = {entry.row["open"] for entry in observations}
+    if len(states) > 1:
+        return "conflict"
+    if not states:
+        return "missing"
+    return "open" if states.pop() else "closed"
+
+
+def _ipo_session(exchange: str, listing: str, day: str, calendars: dict) -> int:
+    count = 0
+    for candidate in _days(listing, day):
+        state = _calendar_state(calendars.get((exchange, candidate), []))
+        if state not in ("open", "closed") or (candidate == listing and state != "open"):
+            raise ValueError("incomplete_ipo_calendar_history")
+        if state == "open":
+            count += 1
+        if count == 6:
+            break
+    return count
+
+
+def _status(observations: list[Observation], day: str) -> tuple[str | None, Observation | None, dict | None]:
+    notices = [entry for entry in observations if entry.item.metadata["kind"] == "trading_status" and entry.row.get("status") is not None]
+    status = _consensus(notices, "status")
+    source = notices[0] if notices else None
+    halt = _consensus(notices, "halt")
+    if status not in (None, "trading", "partial_halt", "suspended"):
+        raise ValueError("unknown_trading_status")
+    if status == "suspended" and halt is None:
+        halt = {"start": day + "T09:30:00+08:00", "end": day + "T15:00:00+08:00"}
+    if status in ("partial_halt", "suspended"):
+        if not isinstance(halt, dict) or set(halt) != {"start", "end"}:
+            raise ValueError("invalid_halt_window")
+        start, end = _stamp(halt["start"]), _stamp(halt["end"])
+        market_open, market_close = _stamp(day + "T09:30:00+08:00"), _stamp(day + "T15:00:00+08:00")
+        if not start < end or not start < market_close or not market_open < end:
+            raise ValueError("invalid_halt_window")
+        if halt_covers_session(halt, day) != (status == "suspended"):
+            raise ValueError("contradictory_halt_window")
+        if status == "partial_halt" and start > market_open:
+            raise ValueError("intraday_halt_requires_first_trade_timing")
+    elif halt is not None:
+        raise ValueError("unexpected_halt_window")
+    return status, source, halt
+
+
+def _quote_candidates(observations: list[Observation]) -> list[tuple[Observation, dict]]:
+    return [(entry, _quote(entry)) for entry in observations if entry.item.metadata["kind"] == "price_archive"]
+
+
+def _choose_quote(candidates: list[tuple[Observation, dict]], status: str | None) -> tuple[Observation, dict]:
+    if not candidates:
+        raise ValueError("missing_price_archive")
+    if any(entry.row.get("status") == "suspended" for entry, _ in candidates):
+        raise ValueError("unconfirmed_vendor_suspension" if status is None else "conflicting_trading_status")
+    source, quote = min(candidates, key=lambda candidate: (candidate[0].row["volume_unit"] != "shares", candidate[0].id))
+    if any(quote[key] is None for key in _QUOTE) or quote["volume"] <= 0:
+        raise ValueError("missing_positive_volume_or_daily_quote")
+    if any(prices[field] != quote[field] for _, prices in candidates for field in _OHLC):
+        raise ValueError("conflicting_open" if any(prices["open"] != quote["open"] for _, prices in candidates) else "conflicting_ohlc")
+    if any(prices["volume"] != quote["volume"] for entry, prices in candidates if entry.row["volume_unit"] == source.row["volume_unit"]):
+        raise ValueError("conflicting_volume")
+    if quote["low"] > min(quote["open"], quote["close"]) or quote["high"] < max(quote["open"], quote["close"]):
+        raise ValueError("invalid_daily_ohlc_range")
+    if any(quote[key] % _TICK for key in _OHLC):
+        raise ValueError("off_tick_daily_quote")
+    return source, quote
+
+
+def _quote_availability(source: Observation, day: str) -> str:
+    earliest = day + "T15:00:00+08:00"
+    archive = source.item.metadata["available_at"]
+    explicit = source.row.get("close_available_at")
+    if explicit is None and source.item.metadata["request"].get("availability_policy") == "session_close":
+        explicit = earliest
+    available = explicit if explicit is not None else archive
+    if not _stamp(earliest) <= _stamp(available) <= _stamp(archive):
+        raise ValueError("invalid_daily_quote_availability")
+    return available
+
+
+def _open_conflict(candidates: list[tuple[Observation, dict]]) -> dict:
+    entries = [
+        {"source": source.item.metadata["source"], "evidence_id": source.id, "open": float(quote["open"])}
+        for source, quote in candidates if quote["open"] is not None
+    ]
+    duplicates = {entry["source"] for entry in entries if sum(row["source"] == entry["source"] for row in entries) > 1}
+    for entry in entries:
+        if entry["source"] in duplicates:
+            entry["source"] += f" ({entry['evidence_id']})"
+    return {"open_conflict": {"sources": entries}}
+
+
+def _notice_availability(notice: Observation) -> str:
+    archive = notice.item.metadata["available_at"]
+    observed = notice.row.get("available_at", archive)
+    if _stamp(observed) > _stamp(archive):
+        raise ValueError("invalid_trading_notice_availability")
+    return observed
+
+
+def _session(symbol, day, observed, profiles, calendar_items, band, prior, calendar_state):
+    items = [entry.item for entry in [*observed, *profiles, *calendar_items]]
+    if prior is not None:
+        items.append(prior[1])
+    row = {
+        "date": day, "symbol": symbol, "trading_status": "unknown", **dict.fromkeys(_QUOTE),
+        "open_available_at": None, "close_available_at": None, **_availability(items, None),
+    }
+    candidates = []
+    try:
+        if calendar_state != "open":
+            raise ValueError(f"exchange_calendar_{calendar_state}")
+        status, notice, halt = _status(observed, day)
+        candidates = _quote_candidates(observed)
+        if status == "suspended":
+            for source, quote in candidates:
+                if any(quote[key] is not None for key in _OHLC) or quote["volume"] not in (0, None):
+                    row.update(status_evidence_id=notice.id, status_conflict={"price_evidence_id": source.id, "halt": halt})
+                    raise ValueError("whole_day_halt_conflicts_with_prices")
+            row.update(trading_status="suspended", status_evidence_id=notice.id, halt=halt,
+                       available_at=_notice_availability(notice))
+            if prior is not None:
+                row["previous_close"] = float(prior[0])
+            return row, None, prior
+        source, quote = _choose_quote(candidates, status)
+        if band["state"] == "unknown":
+            raise ValueError(band["reason"])
+        if band["state"] == "bounded" and (float(quote["low"]) < band["lower"] or float(quote["high"]) > band["upper"]):
+            raise ValueError("quote_outside_evidenced_price_band")
+        stated_prior = _consensus(observed, "previous_close", numeric=True)
+        raw_prior = prior[0] if prior is not None else stated_prior
+        if prior is not None and stated_prior is not None and stated_prior != raw_prior:
+            raise ValueError("previous_close_conflicts_with_preceding_raw_close")
+        if raw_prior is None and not (band["state"] == "unrestricted" and band["listing_session"] == 1):
+            raise ValueError("missing_raw_previous_close")
+        available = _quote_availability(source, day)
+        row.update(trading_status=status or "trading", **{key: float(quote[key]) for key in _OHLC},
+                   volume=quote["volume"], previous_close=float(raw_prior) if raw_prior is not None else None,
+                   available_at=available, open_available_at=available, close_available_at=available,
+                   open_source={"source": source.item.metadata["source"], "evidence_id": source.id})
+        if band["state"] == "bounded":
+            row["price_limits"] = {**{field: band[field] for field in ("lower", "upper")},
+                                   "evidence": f"{band['rule']}; tick=0.01; round=half_up; " + ",".join(row["evidence_ids"])}
+            if raw_prior is not None and band["reference"] != float(raw_prior):
+                row["ex_right_reference"] = band["reference"]
+        if status == "partial_halt":
+            row.update(status_evidence_id=notice.id, halt=halt)
+        return row, None, (quote["close"], source.item)
+    except (ValueError, InvalidOperation) as error:
+        if str(error) == "conflicting_open":
+            row.update(_open_conflict(candidates))
+        return row, str(error), None
+
+
+def _ranges(sessions: list[str], verified: set[str]) -> list[dict]:
+    ranges = []
+    start = end = None
+    count = 0
+    for day in [*sessions, None]:
+        if day in verified:
+            start = start or day
+            end = day
+            count += 1
+        elif start is not None:
+            ranges.append({"start": start, "end": end, "sessions": count})
+            start = end = None
+            count = 0
+    return ranges
+
+
+def _gap(symbol: str, day: str, reason: str, evidence_ids: list[str]) -> dict:
+    return {"date": day, "symbol": symbol, "reason": reason, "impacts": ["execution", "valuation", "warmup"],
+            "evidence_ids": evidence_ids}
+
+
+def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tuple[list[dict], list[dict], dict]:
+    """Align independent price, listing, status and exchange-calendar evidence."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    for symbol, exchange in securities.items():
+        stock_code(exchange, symbol)
+    calendars, observed, profiles = _source_observations(securities, evidence)
+    sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
+    if not sessions:
+        raise ValueError("Provider replay requires an evidenced exchange trading calendar.")
+    span = {"start": sessions[0], "end": sessions[-1]}
+    bars, calendar, decisions, gaps, export_blockers = [], [], [], [], []
+    verified = {symbol: set() for symbol in securities}
+    seen = {symbol: set() for symbol in securities}
+    prior = {}
+    for day in sessions:
+        day_calendar = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
+        calendar.append({"date": day, **_availability(day_calendar, max((item.metadata["available_at"] for item in day_calendar), key=_stamp))})
+        for symbol, exchange in sorted(securities.items()):
+            records = observed.get((symbol, day), [])
+            profile = [entry for entry in profiles[symbol] if entry.row["start"] <= day <= entry.row["end"]]
+            status_calendar = calendars.get((exchange, day), [])
+            if records:
+                seen[symbol].add(day)
+            band = _decision(exchange, day, records, profile, calendars)
+            row, issue, prior[symbol] = _session(
+                symbol, day, records, profile, status_calendar or [Observation(item, {}) for item in day_calendar],
+                band, prior.get(symbol), _calendar_state(status_calendar),
+            )
+            bars.append(row)
+            if issue:
+                gaps.append(_gap(symbol, day, issue, row["evidence_ids"]))
+            else:
+                verified[symbol].add(day)
+            if issue and band["state"] != "unknown":
+                band = {**{key: band[key] for key in ("rule", "rule_source", "tick", "rounding")},
+                        "state": "unknown", "reason": issue}
+            decisions.append({"date": day, "symbol": symbol, "exchange": exchange,
+                              "trading_status": row["trading_status"], **band, "evidence_ids": row["evidence_ids"]})
+    # Do not silently drop a price or status record dated outside all known
+    # sessions, or skip an interval the exchange calendars never covered.
+    session_set = set(sessions)
+    for (symbol, day), records in sorted(observed.items()):
+        if day not in session_set:
+            export_blockers.append(_gap(symbol, day, "market_record_outside_exchange_sessions", sorted(entry.id for entry in records)))
+    for day in _days(sessions[0], sessions[-1]):
+        if day not in session_set:
+            for symbol, exchange in sorted(securities.items()):
+                if (exchange, day) not in calendars:
+                    export_blockers.append(_gap(symbol, day, "exchange_calendar_interval_missing", []))
+    quality = {
+        "sessions": len(sessions), "common_range": span,
+        "symbol_coverage": {symbol: span.copy() for symbol in sorted(securities)},
+        "market_coverage": {symbol: {
+            "observed_start": min(seen[symbol], default=None), "observed_end": max(seen[symbol], default=None),
+            "verified_ranges": _ranges(sessions, verified[symbol]),
+        } for symbol in sorted(securities)},
+        "common_verified_ranges": _ranges(sessions, set.intersection(*verified.values())),
+        "price_band_decisions": decisions, "gaps": sorted([*gaps, *export_blockers], key=lambda gap: (gap["date"], gap["symbol"], gap["reason"])),
+        "market_export_blockers": export_blockers,
+    }
+    return calendar, bars, quality
+
+
+def provider_snapshot_payload(manifest: dict, snapshot: dict) -> dict:
+    """Bind the market evidence to the current Snapshot schema for its data kind."""
+    blockers = manifest["quality"]["market_export_blockers"]
+    if blockers:
+        gap = blockers[0]
+        raise ValueError(f"Cannot export {gap['symbol']} {gap['date']}: {gap['reason']}.")
+    if manifest["data_kind"] == "synthetic":
+        if any(row["trading_status"] == "partial_halt" for row in snapshot["raw_bars"]):
+            raise ValueError("The synthetic Snapshot schema cannot seal partial-halt execution evidence.")
+        return snapshot
+    evidence = manifest["evidence"]
+    rule = manifest["rules"]["derivation"]
+    return {
+        **snapshot, "schema_version": 3, "stock_execution_precheck": STOCK_EXECUTION_PRECHECK,
+        "evidence": {"items": [{
+            "id": item["id"], "kind": _STATUS_NOTICE if item["kind"] == "trading_status" else item["kind"],
+            "reference": item["source"], "sha256": item["sha256"], "available_at": item["available_at"],
+        } for item in evidence]},
+        "derivation": {
+            "rule_version": rule,
+            "method": STOCK_PIT_DERIVATION_METHOD if rule == STOCK_PIT_DERIVATION_RULE else DERIVATION_METHOD,
+            "evidence": [item["id"] for item in evidence],
+        },
+    }
