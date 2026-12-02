@@ -96,6 +96,22 @@ real-market verification. Run these fast tests with:
 scripts/test.sh tests/test_dividend_facts.py tests/test_snapshot_cli.py tests/test_real_snapshot.py -q
 ```
 
+The public stock-path acceptance uses a frozen two-stock pool and registered
+local plugin in real CLI subprocesses:
+
+```bash
+scripts/test.sh tests/test_stock_dividends_cli.py -qs
+```
+
+The fixture freezes a 15:30 Asia/Shanghai decision cutoff. The proposal is
+first visible on January 3 and cannot supply a CNY cash yield. On January 5
+the implementation supplies CNY 0.30 per share, giving `0.30 / 13.10` even
+though the pay date is unknown. The January 8 correction arrives after the
+cutoff and first changes the yield to `0.40 / 13.10` on January 9. The older
+snapshot replays the original decisions and fingerprints. The test prints
+the experiment, Campaign, snapshot, partition and receipt file identifiers.
+It does not exercise dividend settlement (#119).
+
 ## Plugin progress and Shadow recovery (#121)
 
 `tests/test_plugin_progress.py` exercises actual partial and unfilled lot

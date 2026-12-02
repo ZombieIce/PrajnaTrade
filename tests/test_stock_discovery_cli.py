@@ -172,7 +172,8 @@ def test_purpose_stock_orders_reconcile_discovery_and_shadow(tmp_path: Path) -> 
     }))
 
 
-def test_frozen_two_stock_pool_reconciles_regular_discovery_trades(tmp_path: Path) -> None:
+def stock_snapshot() -> dict:
+    """Two synthetic stocks using the same frozen prices and lots in CLI acceptance."""
     first, second = "600001", "000001"
     payload = synthetic_snapshot()
     mapping = {"511260": first, "518880": second}
@@ -204,6 +205,13 @@ def test_frozen_two_stock_pool_reconciles_regular_discovery_trades(tmp_path: Pat
     for row in payload["derived"]:
         if row["symbol"] == first:
             row["value"] = opens_and_closes.get(row["date"], (13.1, 13.1))[1]
+    return payload
+
+
+def test_frozen_two_stock_pool_reconciles_regular_discovery_trades(tmp_path: Path) -> None:
+    first, second = "600001", "000001"
+    payload = stock_snapshot()
+    pool, coverage = payload["stock_pool"], payload["symbol_coverage"]
     store = tmp_path / "snapshots"
     source = write_json(tmp_path / "stock-input.json", payload)
     snapshot_args = ("--store", str(store), "--input", str(source))
