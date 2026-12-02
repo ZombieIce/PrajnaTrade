@@ -1038,8 +1038,34 @@ from NAV. A verified receipt moves the receivable to cash after opening-order
 settlement on the first eligible session. A plugin can then use actual `cash`
 to emit a next-open reinvestment order. A later correction retains the before
 and after evidence and adjusts only the outstanding receivable or the paid cash
-by the difference. Imported pre-start entitlement and dividend tax are not
-included in this accounting.
+by the difference.
+
+Opt a synthetic pool into dividend tax and funding accounting with
+`stock_pool.dividend_tax_policy: "synthetic-a-share-disposal-v1"`. This is a
+frozen simulation policy, not real-account tax guidance. Each actual sold lot
+is matched to its record-date entitlement. The rate is 20% through the first
+calendar-month anniversary, 10% through the first calendar-year anniversary,
+and zero afterward, regardless of `core` or `swing` purpose. Anniversaries
+fall on the last valid day of the target month when necessary. Tax is rounded
+half-up to CNY cents per event and disposed lot. Withholding on a paid dividend
+reduces spendable sale proceeds before purchases; if a sale precedes payment,
+withholding waits for the receipt. Corrections show only the additional or
+refunded tax. Evidence includes gross receipts, cumulative tax withheld, net
+dividend cash, the actual lot and holding period, and pending reasons when
+payment, disposal, or the underlying evidence is missing.
+
+The operator can provide `external_cash_flows` in the synthetic snapshot or
+Shadow feed, for example
+`{"flow_id":"fund-01","date":"2099-02-11","direction":"inflow","amount":400}`.
+Use unique IDs, a covered session, `inflow` or `outflow`, and a positive CNY
+amount in cents. Transfers settle before the open; outflows cannot exceed cash
+available then. They are separate from fees, dividends and purchases.
+Reinvestment is an ordinary purchase from the single cash balance, not a
+transfer or new income. Daily investment P&L is closing NAV less opening
+account NAV and cumulative net external contributions. The stock Discovery
+metrics and Shadow report chain daily returns using prior NAV plus the day's
+net opening flow as the capital base. Stocks without the opt-in and ETF
+accounts retain their existing accounting.
 
 With `actual-open-lot-v1` or an after-close decision policy, a local plugin receives
 `state["plugin_state"]` (initially `{}`) and `state["settlements"]`. Each

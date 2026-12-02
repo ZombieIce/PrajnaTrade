@@ -714,3 +714,19 @@ correction. With only 200 CNY cash, the pay-day open cannot fill a 500 CNY
 order. The 500 CNY receipt funds a next-open 100-share buy; an after-cutoff
 notice later credits only its 100 CNY cash difference. Sources, unlinked cash
 actions, missing CNY evidence, NAV and same-day replay are checked explicitly.
+
+## Stock dividend tax and funding (#120)
+
+Run `scripts/test.sh tests/test_stock_income_cli.py -q` for the offline
+Discovery and Shadow CLI reconciliation. Starting with 3,000 CNY, two
+100-share purchases at 10 leave cash of 1,000. A 400 deposit and gross dividend
+of 400 bring spendable cash to 1,800. The newer (core) lot incurs 40 tax after
+three days; selling it for 1,000 and reinvesting 500 leaves 2,260 cash and 100
+shares of each security. Withdrawing 100 and selling the older (swing) lot for
+1,000, less its 20 tax after 43 days, leaves 3,140 cash and 100 reinvested
+shares. A later correction adds 100 gross and 15 tax, yielding 3,225 cash,
+3,725 NAV, 500 gross dividend, 75 withholding, and 425 net dividends and
+investment P&L (`3,725 − 3,000 − 300`). The unverified dividend is still
+pending; test failpoints verify that each day, transfer, tax movement and
+plugin progress commits once. Bad inputs, overdrafts and reused transfer IDs
+are rejected without new ledger rows.

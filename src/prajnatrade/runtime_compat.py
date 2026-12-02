@@ -31,17 +31,18 @@ _BEFORE_PURPOSE_RUNTIME = {
     **_STOCK_RUNTIME,
     "lot_execution.py": "107b28bcfeef1fe90b7c0b0aee273972e4e297abab5c4947b8e7790ba73d3a90",
 }
-# Purpose lots, frozen stock constraints and record-date settlement are stock-only.
+# Purpose lots, frozen stock constraints and stock income settlement are stock-only.
 # Preserve ETF fingerprints from 2bd3dcf only for this exact integrated source.
 _MERGED_STOCK_RUNTIME = {
-    "snapshot.py": "9a6fac3040c8b46d9a1084247a191630ee218dc137b6f99742a81c61d37fbb33",
-    "experiment.py": "623fdd2315b839fcd5c0a73a8d99787d2f9c6edc5756cad1f1fe13d131615290",
+    "snapshot.py": "c647278b25dcc223bb9dfb4f3a343e95c480b0c7566fccfa04b38ec8025c1e18",
+    "experiment.py": "19e27e45b889e5b63a661c166f60f04e8576d3ac15eda5c9de1369fb65866b8b",
     "decision_window.py": "40087b90bb60786ef533bc2336bea9d62757669d870572b2512007d34a574e9c",
-    "snapshot_baseline.py": "4952e89fa9c4d278beeebf18ebb52bd442e4036e2a39043a14cfb962305f3d2f",
-    "lot_execution.py": "44f4d0326e0bbef78296a1eae97b2ba81774de9294d39f31f3b57c1963ff0a9c",
-    "shadow.py": "03c1f8d749c8685167c5d0c67637954b49aebfc82ec8e084e3b74ba390bcf6d2",
+    "snapshot_baseline.py": "f0514efe5b94397c10ddc2f1d7ce5d6a602b8b997cdc8309b9dbb9075c9bca50",
+    "lot_execution.py": "2fc3b7235a45014232dba3403a04f212921a1f03160c5abbd5cbcfc5ce8220b4",
+    "shadow.py": "e71c0b263f5e46ab1c24a159a4fc8387182852049bef10ee9fc7e7771750fa44",
     "stock_dividends.py": "c60fb73b951cb04be7c82ed48e355c8d324bf37f2465985735f0b8cbe3fdcb2c",
     "dividend_facts.py": "9f24694649e60a86b99b22209102b06174e569f68145f98b6a92c7150d005713",
+    "stock_income.py": "fe0877ef41ef3087ce0d873c00acba73891d02dd2797d91ea73b2a0e8884fc08",
 }
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",

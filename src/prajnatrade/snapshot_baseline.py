@@ -23,6 +23,7 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import datetime, time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,14 @@ from prajnatrade.lot_execution import (
 )
 from prajnatrade.snapshot import read_discovery
 from prajnatrade.stock_dividends import dividend_close, settle_stock_dividends
+from prajnatrade.stock_income import (
+    EXTERNAL_CASH_FLOWS,
+    cash_flow_day,
+    investment_day,
+    reserve_sale_tax,
+    settle_dividend_tax,
+    tax_enabled,
+)
 from prajnatrade.trading_status import (
     ACTUAL_OPEN_LOT_RULES as ACTUAL_OPEN_LOT_RULES,
 )
@@ -330,6 +339,14 @@ def run_partition_strategy(
     shares = {symbol: 0.0 for symbol in symbols}
     stock_lots = StockLots(symbols) if stock_pool is not None else None
     stock_closes: dict[str, dict[str, float]] = {}
+    income_enabled = tax_enabled(stock_pool)
+    record_lots: dict[str, dict] = {}
+    account_flows: dict = {}
+    investment: dict = {}
+    flows_by_day: dict[str, list] = {}
+    if income_enabled:
+        for flow in data.get(EXTERNAL_CASH_FLOWS, []):
+            flows_by_day.setdefault(flow["date"], []).append(flow)
     stock_dividends = (
         settle_stock_dividends(sessions[0], [], [], {}, [])[1] if stock_lots is not None else {}
     )
@@ -504,6 +521,8 @@ def run_partition_strategy(
         applied_actions_today: dict[str, list[dict[str, Any]]] = {
             symbol: [] for symbol in symbols
         }
+        if income_enabled:
+            cash, account_flows = cash_flow_day(flows_by_day.get(day, []), account_flows, cash)
         before_actions = shares.copy() if stock_lots is not None else {}
         _apply_actions(
             day,
@@ -527,6 +546,7 @@ def run_partition_strategy(
         if stock_lots is not None:
             stock_lots.adjust_for_share_actions(before_actions, shares)
         day_fee = 0.0
+        day_fills = []
         positive_order = pending is not None and _opens_position(pending[0], symbols)
         if pending is not None:
             signal, weights = pending
@@ -563,6 +583,8 @@ def run_partition_strategy(
                     cost_policy=trading_cost_policy,
                     stock_lots=stock_lots,
                     purpose_orders=signal.get("purpose_orders"),
+                    sale_withholding=partial(reserve_sale_tax, stock_dividends)
+                    if income_enabled else None,
                 )
             elif execution_rule_version == ACTUAL_OPEN_RULES:
                 # Every required symbol matches on its own: one missing open no
@@ -667,11 +689,21 @@ def run_partition_strategy(
             )
             stock_facts = dividend_facts_for_decision(data.get("dividend_facts", []), facts_cutoff)
             stock_closes[day] = shares.copy()
+            previous_dividends = stock_dividends
             dividend_cash, stock_dividends = settle_stock_dividends(
                 day, stock_facts, stock_dividends.get("booked", []), stock_closes,
                 [row for row in actions.get(day, [])
                  if row["type"] == "cash_dividend" and available_by(row, facts_cutoff)],
             )
+            if income_enabled:
+                record_lots[day] = stock_lots.evidence()["acquisition_lots"]
+                withheld, stock_dividends = settle_dividend_tax(
+                    day, stock_dividends, previous_dividends, record_lots,
+                    day_fills, record_lots[day],
+                )
+                dividend_cash += math.fsum(
+                    fill.get("dividend_tax_withheld", 0) for fill in day_fills
+                ) - withheld
             cash += dividend_cash
             receivables = stock_dividends["receivables"]
             dividend_gaps.extend(stock_dividends["evidence_gaps"])
@@ -709,6 +741,12 @@ def run_partition_strategy(
             nav_point.update(stock_lots.evidence())
             nav_point["fees"] = {"day": day_fee, "total": fees_paid}
             nav_point["dividends"] = stock_dividends
+        if income_enabled:
+            investment = investment_day(
+                nav_point["nav"], equity_curve[-1]["nav"] if equity_curve else initial_cash,
+                initial_cash, account_flows, investment,
+            )
+            nav_point.update(external_cash_flows=account_flows, investment=investment)
         equity_curve.append(nav_point)
         valuation_gaps.extend(gaps)
 
@@ -1284,26 +1322,36 @@ def _metrics(
 ) -> dict[str, Any]:
     """Partition metrics; unavailable values are ``None`` rather than fabricated."""
     ending_equity = equity_curve[-1]["nav"] if equity_curve else None
-    total_return = ending_equity / initial_cash - 1.0 if ending_equity is not None else None
+    investment = equity_curve[-1].get("investment") if equity_curve else None
     max_drawdown = None
     sharpe = None
-    nav_by_date = {point["date"]: point["nav"] for point in equity_curve}
-    adjacent_returns = [
-        float(nav_by_date[right]) / float(nav_by_date[left]) - 1.0
-        for left, right in zip(sessions, sessions[1:], strict=False)
-        if nav_by_date.get(left) is not None and nav_by_date.get(right) is not None
-    ]
+    if investment is not None:
+        wealth = investment["wealth_index"]
+        total_return = None if wealth is None else wealth - 1
+        opening = 1.0
+        curve = [point["investment"]["wealth_index"] for point in equity_curve]
+        adjacent_returns = [
+            point["investment"]["daily_return"] for point in equity_curve
+            if point["investment"]["daily_return"] is not None
+        ]
+    else:
+        total_return = ending_equity / initial_cash - 1.0 if ending_equity is not None else None
+        opening = initial_cash
+        curve = [point["nav"] for point in equity_curve]
+        nav_by_date = {point["date"]: point["nav"] for point in equity_curve}
+        adjacent_returns = [
+            float(nav_by_date[right]) / float(nav_by_date[left]) - 1.0
+            for left, right in zip(sessions, sessions[1:], strict=False)
+            if nav_by_date.get(left) is not None and nav_by_date.get(right) is not None
+        ]
     if len(adjacent_returns) >= 2:
         returns = np.asarray(adjacent_returns, dtype=float)
         std = float(np.std(returns, ddof=1))
         if std > 0:
             sharpe = float(np.mean(returns) / std * math.sqrt(252.0))
-    complete_curve = (
-        len(equity_curve) == len(sessions)
-        and all(point["nav"] is not None for point in equity_curve)
-    )
+    complete_curve = len(curve) == len(sessions) and all(point is not None for point in curve)
     if complete_curve:
-        valued = [initial_cash, *(float(point["nav"]) for point in equity_curve)]
+        valued = [opening, *(float(point) for point in curve)]
         drawdowns = np.asarray(valued) / np.maximum.accumulate(np.asarray(valued)) - 1.0
         max_drawdown = float(np.min(drawdowns))
     metrics = {
@@ -1325,6 +1373,15 @@ def _metrics(
         "signal_gaps": len(signal_gaps),
         "valuation_gaps": len(valuation_gaps),
     }
+    if investment is not None:
+        last = equity_curve[-1]
+        metrics.update(
+            investment_pnl=investment["cumulative_pnl"],
+            external_cash_flow_net=last["external_cash_flows"]["cumulative_net"],
+            net_dividends=last["dividends"]["net_cash_total"],
+            dividends_withheld_tax=last["dividends"]["withheld_tax_total"],
+            dividends_pending_tax=last["dividends"]["pending_tax_total"],
+        )
     if execution_rule_version in (ACTUAL_OPEN_RULES, ACTUAL_OPEN_LOT_RULES):
         # A partial attempt still counts as unfilled above; this additive count
         # records the baskets that matched some symbols but not all of them.

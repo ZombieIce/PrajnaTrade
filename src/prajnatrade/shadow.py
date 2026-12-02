@@ -123,6 +123,15 @@ from prajnatrade.snapshot_baseline import (
     is_executable_open,
 )
 from prajnatrade.stock_dividends import dividend_close, record_dates, settle_stock_dividends
+from prajnatrade.stock_income import (
+    EXTERNAL_CASH_FLOWS,
+    cash_flow_day,
+    investment_day,
+    normalize_cash_flows,
+    reserve_sale_tax,
+    settle_dividend_tax,
+    tax_enabled,
+)
 from prajnatrade.strategies import (
     STRATEGY_FAMILIES,
     make_strategy,
@@ -363,6 +372,10 @@ class Feed:
         self.sessions = tuple(sessions)
         self.index = {session: index for index, session in enumerate(sessions)}
         session_set = set(sessions)
+        self.external_cash_flows: dict[str, list] = {}
+        if EXTERNAL_CASH_FLOWS in payload:
+            for flow in normalize_cash_flows(payload[EXTERNAL_CASH_FLOWS], sessions, self.stock_pool):
+                self.external_cash_flows.setdefault(flow["date"], []).append(flow)
 
         raw_rows = payload.get("raw_bars")
         if not isinstance(raw_rows, list) or not raw_rows:
@@ -787,6 +800,10 @@ def export_daily_feed_from_payload(
     if "stock_pool" in payload and "dividend_facts" in payload:
         exported["dividend_facts"] = [
             dict(row) for row in payload["dividend_facts"] if row["date"] <= cutoff_date
+        ]
+    if EXTERNAL_CASH_FLOWS in payload:
+        exported[EXTERNAL_CASH_FLOWS] = [
+            dict(row) for row in payload[EXTERNAL_CASH_FLOWS] if row["date"] <= cutoff_date
         ]
     if "derivation" in payload:
         exported["derivation"] = dict(payload["derivation"])
@@ -1893,9 +1910,28 @@ def report_valuation(
         if lots.evidence()["purpose_positions"] != result["purpose_positions"]:
             raise ValueError(f"Stock purposes differ from actual acquisition lots on {date}.")
     if "record_closes" in frozen["session"]:
-        _, expected = _stock_close_dividends(frozen, shares)
+        dividend_cash, expected = _stock_close_dividends(
+            frozen, shares, result["fills"], result["acquisition_lots"],
+        )
         if result["dividends"] != expected:
             raise ValueError(f"Stock dividends differ from the frozen settlement evidence on {date}.")
+        if EXTERNAL_CASH_FLOWS in frozen["session"]:
+            opening_cash, expected_flows = cash_flow_day(
+                frozen["session"][EXTERNAL_CASH_FLOWS], prior.get(EXTERNAL_CASH_FLOWS, {}), prior["cash"],
+            )
+            investment = _stock_investment_day(frozen, result["nav"], expected_flows)
+            trade_cash = math.fsum(
+                (1 if fill["side"] == "sell" else -1) * fill["quantity"] * fill["price"]
+                - fill["fee"] - fill.get("dividend_tax_withheld", 0.0)
+                for fill in result["fills"]
+            )
+            if not (
+                result[EXTERNAL_CASH_FLOWS] == expected_flows
+                and result["investment"] == investment
+                and math.isclose(result["cash"], opening_cash + trade_cash + dividend_cash,
+                                 abs_tol=1e-8)
+            ):
+                raise ValueError(f"Stock cash or investment result does not reconcile on {date}.")
         receivable = math.fsum(row["amount"] for row in expected["receivables"])
         if not (
             math.isclose(result["dividend_receivables"], receivable)
@@ -1978,6 +2014,21 @@ def report_summary(
         if entry["result"].get("cash_deficit")
     ]
     opportunities = _opportunity_evidence([entry["result"] for entry in entries])
+    income = {}
+    if last and EXTERNAL_CASH_FLOWS in last:
+        wealth = last["investment"]["wealth_index"]
+        flows = last[EXTERNAL_CASH_FLOWS]
+        income = {
+            "total_return": None if wealth is None else wealth - 1,
+            "investment_pnl": last["investment"]["cumulative_pnl"],
+            "external_cash_inflow_total": flows["cumulative_inflow"],
+            "external_cash_outflow_total": flows["cumulative_outflow"],
+            "external_cash_flow_net": flows["cumulative_net"],
+            "dividends_gross_cash_total": last["dividends"]["gross_cash_total"],
+            "dividends_withheld_tax_total": last["dividends"]["withheld_tax_total"],
+            "dividends_pending_tax_total": last["dividends"]["pending_tax_total"],
+            "dividends_net_cash_total": last["dividends"]["net_cash_total"],
+        }
     return {
         "days": len(entries),
         "first_committed_date": entries[0]["date"] if entries else None,
@@ -2014,6 +2065,7 @@ def report_summary(
         "intent_without_fill": opportunities["intent_without_fill"],
         "metrics_not_ready": opportunities["metrics_not_ready"],
         **_lot_order_summary([entry["result"] for entry in entries]),
+        **income,
     }
 
 
@@ -3251,6 +3303,13 @@ def _prior_from_result(
         "booked_dividends": [
             dict(item) for item in result["dividends"].get("booked", [])
         ],
+        **({
+            EXTERNAL_CASH_FLOWS: result[EXTERNAL_CASH_FLOWS],
+            "investment": result["investment"],
+            "stock_tax": {
+                key: value for key, value in result["dividends"].items() if key.startswith("tax_")
+            },
+        } if EXTERNAL_CASH_FLOWS in result else {}),
         "deficit_revision_ids": list(
             (result.get("cash_deficit") or {}).get("revision_ids", [])
         ),
@@ -3314,6 +3373,8 @@ def _process_session(
         cutoff = decision_cutoff(session, policy) if policy else dividend_close(session)
         facts = dividend_facts_for_decision(feed.dividend_facts, cutoff)
         record_closes = {}
+        record_lots = {}
+        income_enabled = tax_enabled(feed.stock_pool)
         for date in sorted(record_dates(facts, session)):
             historical = database.verified_day(release_id, date)
             if historical is not None:
@@ -3321,6 +3382,8 @@ def _process_session(
                     symbol: historical["result"]["positions"][symbol]["quantity"]
                     for symbol in feed.symbols
                 }
+                if income_enabled:
+                    record_lots[date] = historical["result"]["acquisition_lots"]
         stock_income_input = {
             "dividend_facts": facts, "record_closes": record_closes,
             "stock_cash_actions": [
@@ -3328,6 +3391,11 @@ def _process_session(
                 if row["type"] == "cash_dividend" and available_by(row, cutoff)
             ],
         }
+        if income_enabled:
+            stock_income_input.update(
+                tax_record_lots=record_lots,
+                external_cash_flows=feed.external_cash_flows.get(session, []),
+            )
     built, blockers, _ = _build_input(
         feed,
         artifact,
@@ -4000,13 +4068,29 @@ def _cash_tolerance(cash: float) -> float:
 
 def _stock_close_dividends(
     body: dict[str, Any], shares: Mapping[str, float],
+    fills: Sequence[dict], closing_lots: Mapping,
 ) -> tuple[float, dict[str, Any]]:
     session = body["session"]
-    return settle_stock_dividends(
+    cash, evidence = settle_stock_dividends(
         body["date"], session["dividend_facts"],
         [row for row in body["previous"]["booked_dividends"] if "event_id" in row],
         {**session["record_closes"], body["date"]: shares},
         session["stock_cash_actions"],
+    )
+    if EXTERNAL_CASH_FLOWS in session:
+        withheld, evidence = settle_dividend_tax(
+            body["date"], evidence, body["previous"].get("stock_tax", {}),
+            {**session["tax_record_lots"], body["date"]: closing_lots}, fills, closing_lots,
+        )
+        cash += math.fsum(fill.get("dividend_tax_withheld", 0) for fill in fills) - withheld
+    return cash, evidence
+
+
+def _stock_investment_day(body: dict, nav: float, flows: dict) -> dict:
+    prior = body["previous"]
+    investment = prior.get("investment", {})
+    return investment_day(
+        nav, prior["nav"], investment.get("opening_nav", prior["nav"]), flows, investment,
     )
 
 
@@ -4029,6 +4113,15 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     )
 
     cash = float(prior["cash"])
+    account_flows = {}
+    income_enabled = EXTERNAL_CASH_FLOWS in body["session"]
+    if income_enabled:
+        try:
+            cash, account_flows = cash_flow_day(
+                body["session"][EXTERNAL_CASH_FLOWS], prior.get(EXTERNAL_CASH_FLOWS, {}), cash,
+            )
+        except ValueError as error:
+            raise _Blocked("INVALID_EXTERNAL_CASH_FLOW", str(error)) from error
     shares = {
         symbol: float(prior["positions"].get(symbol, 0.0)) for symbol in symbols
     }
@@ -4445,6 +4538,12 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
                 cost_policy=execution.get("trading_cost_policy"),
                 stock_lots=stock_lots,
                 purpose_orders=purpose_orders,
+                sale_withholding=(
+                    lambda fill, remaining: reserve_sale_tax(
+                        {**prior.get("stock_tax", {}), "booked": prior["booked_dividends"]},
+                        fill, remaining,
+                    )
+                ) if income_enabled else None,
             )
             fill_by_symbol: dict[str, dict[str, Any]] = {}
             for fill in day_fills:
@@ -4806,7 +4905,9 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     stock_dividends = {}
     stock_facts = body["session"].get("dividend_facts", [])
     if stock_lots is not None:
-        dividend_cash, stock_dividends = _stock_close_dividends(body, shares)
+        dividend_cash, stock_dividends = _stock_close_dividends(
+            body, shares, fills, stock_lots.evidence()["acquisition_lots"],
+        )
         cash += dividend_cash
         receivables = stock_dividends["receivables"]
         corrections_applied.extend(stock_dividends["corrections"])
@@ -5357,6 +5458,10 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
         "market_value": market_value,
         "dividend_receivables": receivable_total,
         "nav": nav,
+        **({
+            EXTERNAL_CASH_FLOWS: account_flows,
+            "investment": _stock_investment_day(body, nav, account_flows),
+        } if income_enabled else {}),
         **valuation_extra,
         **settlement_extra,
         "fees": {"day": day_fees, "total": fees_total},
