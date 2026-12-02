@@ -150,7 +150,7 @@ available history counts contiguous observations that qualified at their
 own cutoffs. A strategy may have different lookbacks or consume only
 certain features. Reconcile uncovered dates with archived sources, and rerun
 verification on the newly published build ID after supplementing the evidence.
-If `exportable` is false, resolve the reported calendar or off-calendar
+If `calendar_export_blocked` is true, resolve the reported calendar or off-calendar
 records first. Keep this report and the build ID as the operator's coverage
 record.
 

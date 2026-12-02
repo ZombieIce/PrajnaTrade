@@ -75,6 +75,7 @@ def test_pinned_report_distinguishes_research_intervals_and_gap_impacts(tmp_path
     def interval(first, last):
         return {"start": days[first], "end": days[last], "sessions": last - first + 1}
 
+    assert coverage["calendar_export_blocked"] is False
     assert coverage["warmup_sessions"] == 2
     assert coverage["symbols"][CORE]["research_ranges"] == [interval(0, 13), interval(15, 17), interval(19, 19)]
     assert coverage["symbols"][OTHER]["research_ranges"] == [interval(2, 3), interval(6, 15), interval(17, 19)]

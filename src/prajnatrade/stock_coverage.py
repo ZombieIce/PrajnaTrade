@@ -161,7 +161,7 @@ def research_coverage(
         "schema_version": 1,
         "decision_policy": policy,
         "warmup_sessions": warmup_sessions,
-        "exportable": not manifest["quality"].get("market_export_blockers"),
+        "calendar_export_blocked": bool(manifest["quality"].get("market_export_blockers")),
         "symbols": {symbol: {"research_ranges": spans} for symbol, spans in per_symbol.items()},
         "common_research_ranges": common,
         "common_scoring_ranges": _scoring_ranges(sessions, common, per_symbol, warmup_sessions),
