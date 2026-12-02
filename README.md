@@ -45,8 +45,15 @@ volume in shares, and `dividend_announcement` files with gross CNY A-share
 implementation terms. The [acceptance replay](docs/acceptance/issue-127-synthetic.md)
 contains the fixture and formal accounting example.
 
-Omit `--build-id` to pin the current build at command start. Sync archives
-the original bytes and updates the current pointer after build verification.
+A sync manifest can name an existing `base_build_id` and list only the new
+responses. Sync verifies the base build, keeps its stock pool and data kind,
+and rebuilds from the union of its archived evidence and the new batch.
+Repeated submission of the same evidence with the same rules gives the same
+build ID. Sync updates the current pointer only after verifying and persisting
+the complete build.
+
+Omit `--build-id` on verify or export to pin the current build at command
+start. Pass an explicit ID to replay a historical build after another sync.
 Export writes JSON for the existing operator `snapshot seal` workflow.
 These commands are operator-only. Running untrusted code requires an OS
 identity without read access to the data root or a sandbox that does not

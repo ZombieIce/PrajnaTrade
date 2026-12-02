@@ -42,8 +42,11 @@ def _store(root: Path, *, create: bool = False) -> Path:
     root = root.resolve()
     if any((path / ".git").exists() for path in (root, *root.parents)):
         raise ValueError("The data root must be outside the repository.")
-    if create:
+    if create and not root.exists():
+        missing = [path for path in (root, *root.parents) if not path.exists()]
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for path in missing:
+            _fsync(path.parent)
     if not root.is_dir():
         raise ValueError("The data root must be a directory. Run data sync to create it.")
     if root.stat().st_mode & 0o077:
@@ -89,6 +92,8 @@ def _archive(root: Path, raw: bytes, archive_path: str) -> None:
     if target.exists():
         if target.read_bytes() != raw:
             raise ValueError(f"Raw evidence hash mismatch at {archive_path}.")
+        # A previous writer may have stopped just after installing the raw file.
+        _fsync(target.parent)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     _fsync(target.parent.parent)
@@ -228,10 +233,25 @@ def _checked_bytes(path: Path, sha: str, label: str) -> bytes:
     return raw
 
 
+def _sync_evidence(root: Path, source: Path, request: dict) -> list[Evidence]:
+    evidence = {}
+    if "base_build_id" in request:
+        base_id = request["base_build_id"]
+        base, _ = _load_build(root, _build_path(root, base_id), base_id)
+        if base["stock_pool"] != request["stock_pool"] or base["data_kind"] != request["data_kind"]:
+            raise ValueError("Incremental sync must keep the base build's stock pool and data kind.")
+        for item in base["evidence"]:
+            sha = item["sha256"]
+            raw = _checked_bytes(root / _archive_path(sha), sha, f"raw evidence {sha}")
+            evidence[item["id"]] = Evidence(item, json.loads(raw))
+    evidence.update((item.metadata["id"], item) for item in _read_inputs(root, source, request["evidence"]))
+    return [evidence[item_id] for item_id in sorted(evidence)]
+
+
 def sync(root: Path, source: Path) -> dict:
-    """Replay one offline response set and publish only a verified complete build."""
+    """Replay a complete response set or append to an explicitly pinned build."""
     request = json.loads(source.read_bytes())
-    if not isinstance(request, dict) or set(request) != {
+    if not isinstance(request, dict) or set(request) - {"base_build_id"} != {
         "schema_version", "data_kind", "stock_pool", "evidence",
     } or type(request["schema_version"]) is not int or request["schema_version"] != 1:
         raise ValueError("Sync needs a schema version 1 manifest with stock_pool and evidence.")
@@ -239,7 +259,7 @@ def sync(root: Path, source: Path) -> dict:
         raise ValueError("This replay adapter accepts synthetic evidence only.")
     root = _store(root, create=True)
     with _writer_lock(root):
-        evidence = _read_inputs(root, source, request["evidence"])
+        evidence = _sync_evidence(root, source, request)
         rows, quality = replay(request["stock_pool"], evidence)
         builds = root / "builds"
         builds.mkdir(exist_ok=True)
@@ -265,7 +285,9 @@ def sync(root: Path, source: Path) -> dict:
             _load_build(root, target if target.exists() else staged, build_id)
             if not target.exists():
                 os.rename(staged, target)
-                _fsync(builds)
+            _fsync(builds)
+        if os.environ.get("PRAJNATRADE_TEST_FAILPOINT") == "data_before_publish":
+            raise OSError("synthetic test failpoint 'data_before_publish' reached")
         write_text_atomic(root / "current", build_id + "\n", mode=0o600)
     return {"status": "synced", "data_kind": request["data_kind"], "build_id": build_id}
 
