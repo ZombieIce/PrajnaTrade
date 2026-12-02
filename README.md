@@ -959,6 +959,20 @@ observation preserves its source currency and amount unit, with an additional
 inferred. `conflict_fields` and per-observation `missing_fields` keep
 disagreements and incomplete notices visible to the plugin.
 
+With `actual-open-lot-v1` or an after-close decision policy, a local plugin receives
+`state["plugin_state"]` (initially `{}`) and `state["settlements"]`. Each
+settlement contains the actual `attempt` and `fills` since the last acknowledged
+decision, including unfilled reasons. Return a structured result with a
+JSON-object `plugin_state` to persist progress and acknowledge that feedback;
+use `"weights": null` to update progress without placing an order. Returning
+`None` leaves acknowledged progress unchanged and retains pending feedback.
+Only returned order instructions affect the trusted account. Shadow commits
+private progress with the day's ledger, independently for each version.
+This interface currently uses the existing ETF lot execution paths; isolated
+generated-Python executors still accept only plain weight outputs. Existing
+stateful campaigns with an older runtime fingerprint fail closed rather than
+silently switching to the new context.
+
 Generated Python runs only in the supported macOS sandbox worker. Its
 preflight verifies denial of protected-file reads and writes, network access,
 and process creation; it also applies the configured resource and I/O limits.

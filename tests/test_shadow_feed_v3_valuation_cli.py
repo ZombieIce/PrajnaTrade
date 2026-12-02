@@ -183,9 +183,10 @@ def build_manual_tracking_release(
     execution_rules: str = ACTUAL_OPEN_RULES,
     initial_cash: float = 1000.0,
     trading_cost_policy: dict | None = None,
+    strategy: dict | None = None,
 ) -> dict:
     """Create and enable a synthetic manual_tracking release for Shadow tests."""
-    strategy = {
+    strategy = strategy or {
         "family": "momentum",
         "parameters": {"lookback": 2, "top_k": 1, "cash_if_negative": False},
     }
