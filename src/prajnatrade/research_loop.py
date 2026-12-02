@@ -690,6 +690,8 @@ def prepare_round(
     contract = _round_contract(source)
     campaign = campaign_discovery(project, campaign_id)
     evaluation = campaign["evaluation"]
+    if "stock_universe" in evaluation["execution_rules"]:
+        raise ValueError("Stock pool Campaigns currently support Discovery experiments, not formal rounds.")
     frozen = _frozen_scoring_policy(evaluation.get("history_policy"))
     split = evaluation.get("discovery_split")
     if split is None:

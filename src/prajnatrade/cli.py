@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 from prajnatrade.decision_window import DECISION_POLICY_VERSIONS
 from prajnatrade.trading_status import (
     EXECUTION_RULE_VERSIONS,
-    NEXT_OPEN_RULES,
     STRICT_CLOSE_VALUATION,
     VALUATION_POLICY_VERSIONS,
 )
@@ -359,8 +358,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         help="freeze a leading-development split of Discovery, e.g. 70/30",
     )
     create.add_argument(
-        "--execution-rules", choices=EXECUTION_RULE_VERSIONS, default=NEXT_OPEN_RULES,
-        help="freeze platform matching rules for Discovery and protected evaluation",
+        "--execution-rules", choices=EXECUTION_RULE_VERSIONS,
+        help="freeze matching rules (default: next-open-v1 for ETFs, sealed policy for stocks)",
     )
     create.add_argument(
         "--valuation-policy", choices=VALUATION_POLICY_VERSIONS, default=STRICT_CLOSE_VALUATION,

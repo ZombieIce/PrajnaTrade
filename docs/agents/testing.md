@@ -34,6 +34,26 @@ and `ruff` runs on Linux. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 
+## Fixed-stock Discovery (#115)
+
+`tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
+local plugin, and reads the persisted Discovery receipt through the CLI. Run
+with `PYTHONPATH=src PRAJNATRADE_TEST_CLI_SUBPROCESS=1 python -m pytest -qs
+tests/test_stock_discovery_cli.py` (as one command) to print the receipt IDs
+and fingerprints. Starting from 10,000 cash with 5 bps fees, the January 2
+buy costs 400 × 12 + 2.40 (two 200-share lots), leaving 5,197.60 cash.
+The January 3 sale adds 400 × 13 − 2.60, leaving 10,395.00 cash,
+5.00 total fees, and zero shares of both stocks.
+
+`tests/test_legacy_etf_artifacts_cli.py` is an opt-in cross-revision check:
+point `PRAJNATRADE_TEST_LEGACY_ETF_SRC` at the `src` directory from `bcf337f`
+or its integration parent `c5c0517`, then run
+`scripts/test.sh tests/test_legacy_etf_artifacts_cli.py -qs`. The test writes
+the initial snapshot, Campaign, local plugin identity, Validation receipt and
+first Shadow day with the historical CLI. It then verifies exact Discovery
+replay, formal revalidation eligibility and an appended Shadow day with the
+current CLI, without rewriting the existing ETF evidence.
+
 ## Point-in-time dividend disclosures (#118)
 
 `tests/test_dividend_facts.py` checks the Discovery plugin context and the
@@ -58,8 +78,8 @@ scripts/test.sh tests/test_dividend_facts.py tests/test_snapshot_cli.py tests/te
 `tests/test_plugin_progress.py` exercises actual partial and unfilled lot
 settlements, isolated plugin state, replay, independent versions, and Shadow
 interruptions after computing a day and after committing it. These tests use
-synthetic ETF fixtures; stock-pool acceptance depends on the stock execution
-paths being integrated.
+synthetic ETF fixtures; the fixed-stock Discovery acceptance above checks
+the ordinary account independently.
 
 ## Isolation tests
 

@@ -18,10 +18,14 @@ from prajnatrade.strategies import normalize_strategy_spec
 
 
 @pytest.mark.parametrize("history_policy", [None, {"scoring_start": "2024-01-04"}])
-def test_legacy_etf_campaign_runtime_still_matches(history_policy, monkeypatch):
+@pytest.mark.parametrize("changed_module", ["snapshot_baseline.py", "decision_window.py"])
+def test_legacy_etf_campaign_runtime_still_matches(history_policy, changed_module, monkeypatch):
     rules = {"version": "next-open-v1"}
     dependencies = experiment._runtime_components(
         execution_rules=rules, history_policy=history_policy
+    )
+    dependencies["snapshot.py"] = (
+        "ffc302de86c1cc03772329434d8261784f06d1f4300407820cd631ffae7c6034"
     )
     dependencies["snapshot_baseline.py"] = (
         "2fcc21b5feb64285b487e0de3e0d0036062434b777ded86596f2e856e49c4a2f"
@@ -41,7 +45,7 @@ def test_legacy_etf_campaign_runtime_still_matches(history_policy, monkeypatch):
     monkeypatch.setattr(
         Path,
         "read_bytes",
-        lambda path: old_read(path) + b"\n# changed" if path.name == "snapshot_baseline.py"
+        lambda path: old_read(path) + b"\n# changed" if path.name == changed_module
         else old_read(path),
     )
     assert not experiment.runtime_matches(

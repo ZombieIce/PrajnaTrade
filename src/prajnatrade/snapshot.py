@@ -697,6 +697,38 @@ def _prepare(
 ) -> tuple[dict, dict[str, dict]]:
     schema_version, data_kind = _input_kind(data)
     is_real = data_kind == "real"
+    stock_pool = data.get("stock_pool")
+    symbols = ETF_SYMBOLS
+    if "stock_pool" in data:
+        if is_real or not isinstance(stock_pool, dict) or set(stock_pool) != {
+            "version", "securities", "execution_policy"
+        }:
+            raise ValueError("stock_pool requires an explicit synthetic stock pool.")
+        if data.get("raw_price_basis") != "unadjusted":
+            raise ValueError("Synthetic stock snapshots require unadjusted raw prices.")
+        if not isinstance(stock_pool["version"], str) or not stock_pool["version"].strip():
+            raise ValueError("stock_pool requires a version.")
+        if stock_pool["execution_policy"] != "actual-open-lot-v1":
+            raise ValueError("Unsupported stock_pool execution policy.")
+        securities = stock_pool["securities"]
+        if not isinstance(securities, list) or not securities:
+            raise ValueError("stock_pool requires securities.")
+        for security in securities:
+            if not isinstance(security, dict) or set(security) != {
+                "symbol", "exchange", "lot_size"
+            }:
+                raise ValueError("Invalid stock_pool security identity.")
+            if (
+                not isinstance(security["symbol"], str)
+                or not re.fullmatch(r"[0-9]{6}", security["symbol"])
+                or security["exchange"] not in ("SSE", "SZSE")
+                or type(security["lot_size"]) is not int
+                or security["lot_size"] <= 0
+            ):
+                raise ValueError("Invalid stock_pool security identity or lot size.")
+        symbols = tuple(security["symbol"] for security in securities)
+        if len(set(symbols)) != len(symbols):
+            raise ValueError("Duplicate stock_pool symbol.")
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
         raise ValueError("Sources must describe calendar, raw_bars, corporate_actions and derived.")
@@ -732,6 +764,10 @@ def _prepare(
         (_dividend_fact(row) for row in dividend_facts),
         key=lambda row: (row["date"], row["event_id"], row["stage"], _bytes(row)),
     )
+    if stock_pool is not None and any(
+        row["symbol"] not in symbols for row in records[DIVIDEND_FACTS]
+    ):
+        raise ValueError("Invalid symbol in dividend_facts.")
     real_raw_bars: dict[tuple[str, str], dict] = {}
     action_sequences: dict[tuple[str, str], set[int]] = {}
     for kind in KINDS:
@@ -741,8 +777,8 @@ def _prepare(
         for row in rows:
             _evidence(row, allow_unknown=True)
             _date(row.get("date"))
-            if kind != "calendar" and row.get("symbol") not in ETF_SYMBOLS:
-                raise ValueError(f"Invalid symbol in {kind}.")
+            if kind != "calendar" and row.get("symbol") not in symbols:
+                raise ValueError(f"Invalid symbol in {kind}: {row.get('symbol')!r} is outside the pool.")
             if kind == "corporate_actions":
                 action_type = row.get("type")
                 if action_type not in ("cash_dividend", "share_adjustment"):
@@ -835,8 +871,8 @@ def _prepare(
             raise ValueError(f"Duplicate date and symbol in {kind}.")
 
     coverage = data.get("symbol_coverage")
-    if not isinstance(coverage, dict) or set(coverage) != set(ETF_SYMBOLS):
-        raise ValueError("symbol_coverage must declare coverage for all five ETFs.")
+    if not isinstance(coverage, dict) or set(coverage) != set(symbols):
+        raise ValueError("symbol_coverage must declare coverage for all pool symbols.")
     for symbol, interval in coverage.items():
         if not isinstance(interval, dict) or _date(interval.get("start")) > _date(interval.get("end")):
             raise ValueError(f"Invalid coverage for {symbol}.")
@@ -883,7 +919,7 @@ def _prepare(
                     )
                 )
             )
-            for symbol in ETF_SYMBOLS
+            for symbol in symbols
         ) and day not in incomplete_days
     ]
     if not complete:
@@ -927,7 +963,7 @@ def _prepare(
     gaps = {
         kind: [
             {"date": day, "symbol": symbol}
-            for day in sessions for symbol in sorted(ETF_SYMBOLS)
+            for day in sessions for symbol in sorted(symbols)
             if (day, symbol) not in indexed[kind]
             or any(indexed[kind][day, symbol][field] is None for field in fields)
             or (kind == "raw_bars" and indexed[kind][day, symbol]["trading_status"] == "unknown")
@@ -972,7 +1008,7 @@ def _prepare(
         })
     manifest = {
         "schema_version": schema_version, "data_kind": data_kind,
-        "symbols": sorted(ETF_SYMBOLS),
+        "symbols": sorted(symbols),
         "sources": sources, "derivation_rule_version": rule,
         "symbol_coverage": coverage,
         "common_range": {"start": start, "end": end}, "gaps": gaps,
@@ -988,9 +1024,12 @@ def _prepare(
                     "end": max((r["date"] for r in records[kind] if r["symbol"] == symbol), default=None),
                 }
                 for kind in ("raw_bars", "derived")
-            } for symbol in sorted(ETF_SYMBOLS)
+            } for symbol in sorted(symbols)
         },
     }
+    if stock_pool is not None:
+        manifest["stock_pool"] = stock_pool
+        manifest["raw_price_basis"] = "unadjusted"
     if records[DIVIDEND_FACTS]:
         manifest["content_hashes"][DIVIDEND_FACTS] = _hash([
             row for row in records[DIVIDEND_FACTS] if row["date"] <= end
