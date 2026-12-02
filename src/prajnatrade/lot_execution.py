@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import Any
 
 from prajnatrade.trading_status import (
@@ -48,6 +49,127 @@ def normalize_lot_sizes(
     return normalized
 
 
+def normalize_trading_cost_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a frozen, date-effective fee and tax schedule."""
+    if not isinstance(policy, Mapping) or set(policy) != {"version", "schedule"}:
+        raise ValueError("trading_cost_policy requires only version and schedule.")
+    if policy["version"] != "dated-trading-cost-v1":
+        raise ValueError("Unsupported trading cost policy version.")
+    schedule = policy["schedule"]
+    if not isinstance(schedule, list) or not schedule:
+        raise ValueError("trading_cost_policy.schedule must be a non-empty list.")
+    normalized: list[dict[str, Any]] = []
+    previous_date: date | None = None
+    fields = {
+        "effective_from",
+        "policy_id",
+        "commission_rate",
+        "minimum_commission",
+        "buy_tax_rate",
+        "sell_tax_rate",
+        "transfer_fee_rate",
+    }
+    for entry in schedule:
+        if not isinstance(entry, Mapping) or set(entry) != fields:
+            raise ValueError("Each trading cost schedule entry has an invalid shape.")
+        if (
+            not isinstance(entry["effective_from"], str)
+            or not isinstance(entry["policy_id"], str)
+            or not entry["policy_id"].strip()
+        ):
+            raise ValueError("Each cost policy needs an ISO date and non-empty policy_id.")
+        try:
+            effective = date.fromisoformat(entry["effective_from"])
+        except ValueError as error:
+            raise ValueError("Cost policy effective_from must be an ISO date.") from error
+        if effective.isoformat() != entry["effective_from"]:
+            raise ValueError("Cost policy effective_from must be an ISO date.")
+        if previous_date is not None and effective <= previous_date:
+            raise ValueError("Cost policy effective dates must be unique and increasing.")
+        previous_date = effective
+        item = {
+            "effective_from": effective.isoformat(),
+            "policy_id": entry["policy_id"].strip(),
+        }
+        for field in fields - {"effective_from", "policy_id"}:
+            value = entry[field]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+                or (field.endswith("_rate") and value >= 1)
+            ):
+                raise ValueError(f"{field} must be a finite nonnegative rate or amount.")
+            item[field] = float(value)
+        normalized.append(item)
+    return {"version": policy["version"], "schedule": normalized}
+
+
+def _cost_policy_for_day(
+    policy: Mapping[str, Any] | None, day: str,
+) -> Mapping[str, Any] | None:
+    if policy is None:
+        return None
+    selected = None
+    for entry in policy["schedule"]:
+        if entry["effective_from"] > day:
+            break
+        selected = entry
+    if selected is None:
+        raise ValueError(f"No trading cost policy is effective on {day}.")
+    return selected
+
+
+def _fill_costs(
+    notional: float,
+    side: str,
+    fee_rate: float,
+    policy: Mapping[str, Any] | None,
+) -> dict[str, float | str]:
+    if policy is None:
+        return {"fee": notional * fee_rate}
+    commission = max(
+        notional * float(policy["commission_rate"]),
+        float(policy["minimum_commission"]) if notional > _EPSILON else 0.0,
+    )
+    tax_rate = float(policy[f"{side}_tax_rate"])
+    tax = notional * tax_rate
+    transfer_fee = notional * float(policy["transfer_fee_rate"])
+    return {
+        "fee": commission + tax + transfer_fee,
+        "commission": commission,
+        "tax": tax,
+        "transfer_fee": transfer_fee,
+        "cost_policy_id": str(policy["policy_id"]),
+        "cost_policy_effective_from": str(policy["effective_from"]),
+    }
+
+
+def _affordable_lots(
+    budget: float,
+    lot_unit: int,
+    fill_price: float,
+    fee_rate: float,
+    policy: Mapping[str, Any] | None,
+) -> int:
+    """Find the largest whole-lot buy whose notional and charges fit the budget."""
+    lots = max(0, math.floor((budget + _CASH_TOLERANCE) / (lot_unit * fill_price)))
+    while lots:
+        notional = lots * lot_unit * fill_price
+        charges = float(_fill_costs(notional, "buy", fee_rate, policy)["fee"])
+        if notional + charges <= budget + _CASH_TOLERANCE:
+            break
+        lots -= 1
+    while True:
+        next_notional = (lots + 1) * lot_unit * fill_price
+        charges = float(_fill_costs(next_notional, "buy", fee_rate, policy)["fee"])
+        if next_notional + charges > budget + _CASH_TOLERANCE:
+            break
+        lots += 1
+    return lots
+
+
 def classify_unfilled_reason(row: Mapping[str, Any] | None) -> str:
     """Classify why a required symbol cannot match at today's open."""
     if row is None:
@@ -81,8 +203,9 @@ def _make_fill(
     fill_price: float,
     fee: float,
     slippage_cost: float,
+    cost_details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    fill = {
         "date": day,
         "symbol": symbol,
         "side": side,
@@ -94,6 +217,9 @@ def _make_fill(
         "fee": float(fee),
         "slippage": float(slippage_cost),
     }
+    if cost_details is not None:
+        fill.update(cost_details)
+    return fill
 
 
 def match_open_lot_day(
@@ -110,6 +236,7 @@ def match_open_lot_day(
     lot_sizes: Mapping[str, int] | None = None,
     symbol_order: Sequence[str] = ETF_SYMBOLS,
     fixed_amounts: Mapping[str, float] | None = None,
+    cost_policy: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, float], dict[str, float]]:
     """Match pre-open target weights / fixed amounts at actual open with whole-lot rounding.
 
@@ -122,6 +249,10 @@ def match_open_lot_day(
     """
     ordered_symbols = tuple(symbol_order)
     lots_map = normalize_lot_sizes(lot_sizes, symbols=ordered_symbols)
+    selected_cost_policy = _cost_policy_for_day(
+        normalize_trading_cost_policy(cost_policy) if cost_policy is not None else None,
+        day,
+    )
     fixed_map = {
         symbol: float(amount)
         for symbol, amount in (fixed_amounts or {}).items()
@@ -212,6 +343,8 @@ def match_open_lot_day(
 
     day_fills: list[dict[str, Any]] = []
     costs = {"notional": 0.0, "fees": 0.0, "slippage": 0.0}
+    if selected_cost_policy is not None:
+        costs.update({"commission": 0.0, "tax": 0.0, "transfer_fee": 0.0})
     late_resume_sell_symbols: list[str] = []
     funded_buy_symbols: list[str] = []
 
@@ -222,18 +355,27 @@ def match_open_lot_day(
         raw_open = float(open_prices[symbol])  # type: ignore[arg-type]
         fill_price = raw_open * (1.0 - slippage_rate)
         notional = sell_qty * raw_open
-        fee = sell_qty * fill_price * fee_rate
+        cost_details = _fill_costs(
+            sell_qty * fill_price, "sell", fee_rate, selected_cost_policy,
+        )
+        fee = float(cost_details["fee"])
         slippage_cost = sell_qty * (raw_open - fill_price)
         current_cash += sell_qty * fill_price - fee
         new_shares[symbol] -= sell_qty
         if abs(new_shares[symbol]) <= _EPSILON:
             new_shares[symbol] = 0.0
         day_fills.append(
-            _make_fill(day, symbol, "sell", sell_qty, raw_open, fill_price, fee, slippage_cost)
+            _make_fill(
+                day, symbol, "sell", sell_qty, raw_open, fill_price, fee,
+                slippage_cost, cost_details if selected_cost_policy is not None else None,
+            )
         )
         costs["notional"] += notional
         costs["fees"] += fee
         costs["slippage"] += slippage_cost
+        if selected_cost_policy is not None:
+            for field in ("commission", "tax", "transfer_fee"):
+                costs[field] += float(cost_details[field])
         if _is_late_resume_bar(raw_bars.get((day, symbol))):
             late_resume_sell_symbols.append(symbol)
 
@@ -256,30 +398,45 @@ def match_open_lot_day(
         raw_open = float(open_prices[symbol])  # type: ignore[arg-type]
         lot_unit = lots_map[symbol]
         fill_price = raw_open * (1.0 + slippage_rate)
-        lot_cost = lot_unit * fill_price * (1.0 + fee_rate)
-        target_lots[symbol] = math.floor((demand + _CASH_TOLERANCE) / lot_cost)
+        target_lots[symbol] = _affordable_lots(
+            demand, lot_unit, fill_price, fee_rate, selected_cost_policy,
+        )
         allocated = demand * scale
-        lots = math.floor((allocated + _CASH_TOLERANCE) / lot_cost)
-        while lots > 0 and lots * lot_cost > current_cash + _CASH_TOLERANCE:
-            lots -= 1
-        actual_cost = lots * lot_cost
+        lots = _affordable_lots(
+            min(allocated, current_cash), lot_unit, fill_price, fee_rate,
+            selected_cost_policy,
+        )
+        actual_notional = lots * lot_unit * fill_price
+        actual_fee = float(
+            _fill_costs(actual_notional, "buy", fee_rate, selected_cost_policy)["fee"]
+        )
+        actual_cost = actual_notional + actual_fee
         lot_rounding_residual += max(0.0, demand - actual_cost)
         if lots <= 0:
             continue
         buy_qty = float(lots * lot_unit)
         notional = buy_qty * raw_open
-        fee = buy_qty * fill_price * fee_rate
+        cost_details = _fill_costs(
+            buy_qty * fill_price, "buy", fee_rate, selected_cost_policy,
+        )
+        fee = float(cost_details["fee"])
         slippage_cost = buy_qty * (fill_price - raw_open)
         debit = buy_qty * fill_price + fee
         current_cash -= debit
         total_buy_cost += debit
         new_shares[symbol] += buy_qty
         day_fills.append(
-            _make_fill(day, symbol, "buy", buy_qty, raw_open, fill_price, fee, slippage_cost)
+            _make_fill(
+                day, symbol, "buy", buy_qty, raw_open, fill_price, fee,
+                slippage_cost, cost_details if selected_cost_policy is not None else None,
+            )
         )
         costs["notional"] += notional
         costs["fees"] += fee
         costs["slippage"] += slippage_cost
+        if selected_cost_policy is not None:
+            for field in ("commission", "tax", "transfer_fee"):
+                costs[field] += float(cost_details[field])
         funded_buy_symbols.append(symbol)
 
     if -_CASH_TOLERANCE < current_cash < 0.0:
@@ -420,4 +577,5 @@ __all__ = [
     "classify_unfilled_reason",
     "match_open_lot_day",
     "normalize_lot_sizes",
+    "normalize_trading_cost_policy",
 ]

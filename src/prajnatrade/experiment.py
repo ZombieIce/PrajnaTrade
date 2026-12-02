@@ -246,6 +246,7 @@ def _execution_policy(
     *,
     valuation_policy: str = STRICT_CLOSE_VALUATION,
     lot_sizes: Mapping[str, int] | None = None,
+    trading_cost_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     if version not in EXECUTION_RULE_VERSIONS:
         raise ValueError(f"Unknown execution rules version: {version!r}.")
@@ -254,6 +255,10 @@ def _execution_policy(
     if lot_sizes is not None and version != ACTUAL_OPEN_LOT_RULES:
         raise ValueError(
             "lot_sizes is only supported with execution rules actual-open-lot-v1."
+        )
+    if trading_cost_policy is not None and version != ACTUAL_OPEN_LOT_RULES:
+        raise ValueError(
+            "trading_cost_policy is only supported with execution rules actual-open-lot-v1."
         )
     rules = {"version": version, **deepcopy(_NEXT_OPEN_EXECUTION)}
     if version == RETRY_INITIAL_RULES:
@@ -276,7 +281,10 @@ def _execution_policy(
             matching="per_symbol",
         )
     elif version == ACTUAL_OPEN_LOT_RULES:
-        from prajnatrade.lot_execution import normalize_lot_sizes
+        from prajnatrade.lot_execution import (
+            normalize_lot_sizes,
+            normalize_trading_cost_policy,
+        )
 
         rules["execution"].update(
             halted_open="actual_daily_open_when_evidenced",
@@ -291,6 +299,10 @@ def _execution_policy(
             symbol_order=list(ETF_SYMBOLS),
             daily_simulation_assumptions={"late_resume_sell_funds_same_day_buy": True},
         )
+        if trading_cost_policy is not None:
+            rules["execution"]["trading_cost_policy"] = normalize_trading_cost_policy(
+                trading_cost_policy
+            )
     if valuation_policy == CARRY_FORWARD_SUSPENDED_VALUATION:
         rules["valuation"] = {
             "version": CARRY_FORWARD_SUSPENDED_VALUATION,
@@ -587,6 +599,7 @@ def campaign_create(
     monthly_deferral: bool | None = None,
     lot_size: int | None = None,
     lot_sizes: Mapping[str, int] | None = None,
+    trading_cost_policy: Mapping[str, Any] | None = None,
     strategy_executor: str = "none",
     strategy_image: str | None = None,
     executor: ContainerStrategyExecutor | None = None,
@@ -604,7 +617,10 @@ def campaign_create(
         else lot_sizes
     )
     execution_policy = _execution_policy(
-        execution_rules, valuation_policy=valuation_policy, lot_sizes=resolved_lot_sizes
+        execution_rules,
+        valuation_policy=valuation_policy,
+        lot_sizes=resolved_lot_sizes,
+        trading_cost_policy=trading_cost_policy,
     )
     normalized_decision_policy: dict[str, Any] | None = None
     if decision_policy is not None:
@@ -741,6 +757,7 @@ def campaign_create(
         decision_policy=normalized_decision_policy,
         lot_sizes=execution_policy["execution"].get("lot_sizes"),
         symbol_order=execution_policy["execution"].get("symbol_order"),
+        trading_cost_policy=execution_policy["execution"].get("trading_cost_policy"),
         **baseline_options,
     )
     campaign_id = str(uuid.uuid4())
@@ -1441,6 +1458,7 @@ def _run_attempt(
             decision_policy=decision_policy,
             lot_sizes=rules.get("execution", {}).get("lot_sizes"),
             symbol_order=rules.get("execution", {}).get("symbol_order"),
+            trading_cost_policy=rules.get("execution", {}).get("trading_cost_policy"),
             **history_options,
         )
         benchmark = json.loads(campaign["baseline_json"])
