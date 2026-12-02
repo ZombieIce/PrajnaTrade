@@ -40,9 +40,10 @@ def _terms(rows: list[dict]) -> dict[str, set]:
     return terms
 
 
-def _event_terms(
+def event_terms(
     implementation: list[dict], corrections: list[dict],
 ) -> tuple[dict, list[str], list[dict]]:
+    """Resolve settlement terms from one event's visible observations."""
     terms = _terms(implementation)
     revisions: dict[str, list[dict]] = {}
     for row in corrections:
@@ -130,7 +131,7 @@ def settle_stock_dividends(
             reason = "implementation_evidence_missing"
             terms, conflicts, evidence = {}, [], stages.get("correction", [])
         else:
-            terms, conflicts, evidence = _event_terms(
+            terms, conflicts, evidence = event_terms(
                 implementation, stages.get("correction", []),
             )
             reason = None

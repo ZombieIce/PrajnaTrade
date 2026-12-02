@@ -4,13 +4,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from prajnatrade.snapshot import KINDS, parse_iso_date, stock_pool_lots
-from prajnatrade.trading_status import CN_TZ
+from prajnatrade.dividend_facts import for_decision, normalized_amount
+from prajnatrade.snapshot import KINDS, STOCK_PIT_DERIVATION_RULE, parse_iso_date, stock_pool_lots
+from prajnatrade.stock_dividends import dividend_close, event_terms
+from prajnatrade.trading_status import CN_TZ, confirmed_no_trade_shape, halt_conflicts_with_trade
 
 EXPORTER = "snapshot-json-v1"
 REPLAY_VERSION = "synthetic-main-board-replay-v1"
-DERIVATION_RULE = "stock-cash-total-return-v1"
-EVIDENCE_KINDS = frozenset({"exchange_calendar", "price_archive", "dividend_announcement"})
+DERIVATION_RULE = STOCK_PIT_DERIVATION_RULE
+ACTION_KINDS = frozenset({"dividend_announcement", "share_adjustment_announcement"})
+EVIDENCE_KINDS = ACTION_KINDS | {"exchange_calendar", "price_archive"}
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,21 @@ def _normalize_bars(item: Evidence, sessions: list[str]) -> list[dict]:
     previous_close = None
     bars = []
     for day, row in zip(sessions, ordered, strict=True):
+        close_at = day + "T15:00:00+08:00"
+        if evidence_instant(close_at, "bar availability") > evidence_instant(item.metadata["available_at"], "available_at"):
+            raise ValueError(f"{symbol} {day}: bar closes after the archive's stated availability.")
+        if row.get("trading_status") == "suspended":
+            no_trade, _ = confirmed_no_trade_shape(row, data_kind="synthetic")
+            if not no_trade or not isinstance(row.get("status_evidence"), str) or not row["status_evidence"].strip():
+                raise ValueError(f"{symbol} {day}: suspension needs consistent whole-session status evidence.")
+            bars.append({
+                "date": day, "symbol": symbol, "trading_status": "suspended", "volume": row.get("volume"),
+                **dict.fromkeys(("open", "high", "low", "close")),
+                **_availability(item, available_at=close_at), "status_evidence": row["status_evidence"],
+            })
+            continue
+        if row.get("trading_status", "trading") != "trading":
+            raise ValueError(f"{symbol} {day}: unsupported fixture trading status.")
         try:
             stated_previous = _positive(row.get("previous_close"), "previous_close")
             if previous_close is not None and stated_previous != previous_close:
@@ -104,9 +122,6 @@ def _normalize_bars(item: Evidence, sessions: list[str]) -> list[dict]:
                 raise ValueError("Daily prices are outside the fixture price band.")
         except (ValueError, InvalidOperation) as error:
             raise ValueError(f"{symbol} {day}: {error}") from error
-        close_at = day + "T15:00:00+08:00"
-        if evidence_instant(close_at, "bar availability") > evidence_instant(item.metadata["available_at"], "available_at"):
-            raise ValueError(f"{symbol} {day}: bar closes after the archive's stated availability.")
         bars.append({
             "date": day, "symbol": symbol, "trading_status": "trading",
             **{key: float(row[key]) for key in ("open", "high", "low", "close", "previous_close")},
@@ -127,96 +142,313 @@ def _fixture_limits(reference: Decimal, evidence_id: str) -> dict:
     }
 
 
-def normalize_dividends(evidence: list[Evidence]) -> tuple[list[dict], list[dict]]:
-    """Normalize the fixture's verified CNY cash implementation terms."""
-    facts, actions, seen = [], [], set()
+def _dividend_observation(item: Evidence) -> dict:
+    terms = item.payload
+    symbol, event_id, stage = (terms.get(key) for key in ("symbol", "event_id", "stage"))
+    if not all(isinstance(key, str) and key.strip() for key in (symbol, event_id)):
+        raise ValueError("A dividend needs a symbol and event_id.")
+    if stage not in ("proposal", "implementation", "correction"):
+        raise ValueError(f"{symbol} {event_id}: unsupported dividend stage {stage!r}.")
+    availability = _availability(item)
+    stamp = evidence_instant(availability["available_at"], "available_at")
+    fact = {
+        "symbol": symbol, "event_id": event_id, "stage": stage,
+        "source": item.metadata["source"], "date": stamp.astimezone(CN_TZ).date().isoformat(),
+        **availability,
+    }
+    for key in ("security_class", "currency", "implementation_reference"):
+        if (value := terms.get(key)) is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{symbol} {event_id}: invalid {key}.")
+            fact[key] = value
+    for key in ("record_date", "ex_date", "pay_date"):
+        if terms.get(key) is not None:
+            fact[key] = parse_iso_date(terms[key])
+    if terms.get("amount") is not None or terms.get("amount_unit") is not None:
+        fact["amount"], fact["amount_unit"] = terms.get("amount"), terms.get("amount_unit")
+        if fact["amount_unit"] not in ("per_share", "per_10_shares") or fact.get("currency") is None:
+            raise ValueError(f"{symbol} {event_id}: an original amount needs a currency and supported unit.")
+        _positive(fact["amount"], "dividend amount")
+        per_share = normalized_amount(fact)
+        if fact.get("currency") == "CNY" and fact.get("security_class") in (None, "A_share"):
+            fact["cash_per_share_cny"] = per_share
+    if terms.get("cash_per_share_cny") is not None:
+        reported = float(_positive(terms["cash_per_share_cny"], "reported gross CNY per A share"))
+        if fact.get("cash_per_share_cny", reported) != reported:
+            raise ValueError(f"{symbol} {event_id}: reported CNY amount contradicts original amount.")
+        if fact.get("security_class") not in (None, "A_share"):
+            raise ValueError(f"{symbol} {event_id}: a CNY equivalent requires A-share terms.")
+        fact["cash_per_share_cny"] = reported
+    if "cash_per_share_cny" in fact:
+        fact["cash_basis"] = "A_share_gross_cny"
+    return fact
+
+
+def _visible_terms(facts: list[dict], cutoff: datetime) -> tuple[dict, list[str], list[dict]]:
+    stages = {group["stage"]: group["observations"] for group in for_decision(facts, cutoff)}
+    if not stages.get("implementation"):
+        return {}, [], []
+    return event_terms(stages["implementation"], stages.get("correction", []))
+
+
+def _event_provenance(rows: list[dict]) -> dict:
+    return {
+        **{
+            field: max((row[field] for row in rows if row.get(field) is not None),
+                       key=datetime.fromisoformat, default=None)
+            for field in ("available_at", "collected_at")
+        },
+        "evidence_ids": sorted({item for row in rows for item in row["evidence_ids"]}),
+    }
+
+
+def _cash_action(symbol: str, event_id: str, facts: list[dict], ex_date: str) -> dict | None:
+    for stamp in sorted({datetime.fromisoformat(row["available_at"]) for row in facts}):
+        terms, conflicts, observations = _visible_terms(facts, stamp)
+        record = terms.get("record_date")
+        pay = terms.get("pay_date")
+        amount = terms.get("cash_per_share")
+        if (
+            not conflicts and terms.get("ex_date") == ex_date
+            and record is not None and pay is not None and record < ex_date <= pay
+            and terms.get("security_class") == "A_share" and amount is not None
+        ):
+            provenance = _event_provenance(observations)
+            linked = ";".join(provenance["evidence_ids"])
+            return {
+                "date": ex_date, "symbol": symbol, "event_id": event_id,
+                "type": "cash_dividend", "sequence": 1, "cash_per_share": amount,
+                "settlement_basis": "A_share_gross_cny",
+                "record_date": record, "pay_date": pay, "terms_evidence": linked,
+                "availability_evidence": linked, **provenance,
+            }
+    return None
+
+
+@dataclass(frozen=True)
+class CashEvent:
+    symbol: str
+    event_id: str
+    ex_date: str
+    record_date: str
+    observations: list[dict]
+    source_facts: list[dict]
+    cash_per_share: Decimal
+
+
+def normalize_dividends(evidence: list[Evidence]) -> tuple[list[dict], list[dict], list[CashEvent]]:
+    """Keep source observations and resolve cash separately for index and account."""
+    facts = [_dividend_observation(item) for item in evidence if item.metadata["kind"] == "dividend_announcement"]
+    grouped = {}
+    for fact in facts:
+        if fact["stage"] != "proposal":
+            grouped.setdefault((fact["symbol"], fact["event_id"]), []).append(fact)
+    actions, ex_terms = [], []
+    for (symbol, event_id), group in sorted(grouped.items()):
+        dates = {row["ex_date"] for row in group if row["stage"] == "implementation" and "ex_date" in row}
+        if not dates:
+            continue
+        ex_date = min(dates)
+        terms, conflicts, observations = _visible_terms(group, dividend_close(ex_date))
+        if (
+            set(conflicts) - {"pay_date"} or terms.get("ex_date") != ex_date
+            or terms.get("record_date") is None or terms["record_date"] >= ex_date
+            or terms.get("security_class") != "A_share" or terms.get("cash_per_share") is None
+        ):
+            raise ValueError(f"{symbol} {ex_date}: unverified or conflicting dividend terms for {event_id}.")
+        ex_terms.append(CashEvent(
+            symbol, event_id, ex_date, terms["record_date"], observations, group,
+            Decimal(str(terms["cash_per_share"])),
+        ))
+        if (action := _cash_action(symbol, event_id, group, ex_date)) is not None:
+            actions.append(action)
+    return facts, actions, ex_terms
+
+
+def normalize_shares(evidence: list[Evidence]) -> list[dict]:
+    actions = []
     for item in evidence:
-        if item.metadata["kind"] != "dividend_announcement":
+        if item.metadata["kind"] != "share_adjustment_announcement":
             continue
         terms = item.payload
-        if (terms.get("security_class"), terms.get("currency"), terms.get("stage")) != ("A_share", "CNY", "implementation"):
-            raise ValueError("Fixture dividends require a CNY A-share implementation.")
-        symbol, event_id = terms.get("symbol"), terms.get("event_id")
-        if not all(isinstance(key, str) and key.strip() for key in (symbol, event_id)):
-            raise ValueError("A dividend needs a symbol and event_id.")
-        if (symbol, event_id) in seen:
-            raise ValueError(f"Duplicate fixture dividend {symbol} {event_id}.")
-        seen.add((symbol, event_id))
-        amount = _positive(terms.get("amount"), "dividend amount")
-        unit = terms.get("amount_unit")
-        if unit not in ("per_share", "per_10_shares"):
-            raise ValueError("Unsupported dividend amount unit.")
-        per_share = float(amount / (10 if unit == "per_10_shares" else 1))
-        record, ex_date, pay = (parse_iso_date(terms.get(key)) for key in ("record_date", "ex_date", "pay_date"))
-        availability = _availability(item)
-        stamp = evidence_instant(availability["available_at"], "available_at")
-        published = stamp.astimezone(CN_TZ).date().isoformat()
-        if not published <= record < ex_date <= pay:
-            raise ValueError(f"{symbol} {event_id}: inconsistent dividend dates.")
-        facts.append({
-            "symbol": symbol, "event_id": event_id,
-            "stage": "implementation", "security_class": "A_share", "currency": "CNY",
-            "amount": terms["amount"], "amount_unit": unit, "cash_per_share_cny": per_share,
-            "source": item.metadata["source"], "date": published,
-            "record_date": record, "ex_date": ex_date, "pay_date": pay, **availability,
-        })
+        symbol, event_id, date = (terms.get(key) for key in ("symbol", "event_id", "ex_date"))
+        try:
+            date = parse_iso_date(date)
+            if not all(isinstance(value, str) and value.strip() for value in (symbol, event_id)):
+                raise ValueError("A share adjustment needs a symbol and event_id.")
+            if (
+                terms.get("type", "share_adjustment") != "share_adjustment"
+                or terms.get("ratio_unit") != "new_shares_per_old_share"
+            ):
+                raise ValueError("Unsupported share adjustment type or ratio convention.")
+            ratio = _positive(terms.get("ratio"), "share ratio")
+            open_at = dividend_close(date).replace(hour=9, minute=30)
+            if evidence_instant(item.metadata["available_at"], "available_at") > open_at:
+                raise ValueError("Share adjustment terms are unavailable by the effective open.")
+        except ValueError as error:
+            raise ValueError(f"{symbol} {date}: {error}") from error
         actions.append({
-            "date": ex_date, "symbol": symbol, "event_id": event_id,
-            "type": "cash_dividend", "cash_per_share": per_share,
-            "record_date": record, "pay_date": pay, "terms_evidence": item.metadata["id"],
-            **availability,
+            "date": date, "symbol": symbol, "event_id": event_id, "type": "share_adjustment",
+            "ratio": float(ratio), "sequence": 2, "terms_evidence": item.metadata["id"],
+            **_availability(item),
         })
-    return facts, actions
+    return actions
 
 
-def derive_stock_series(bars: list[dict], actions: list[dict]) -> list[dict]:
-    """Compound (raw close + CNY cash per old share) / raw prior close."""
-    by_session = {}
-    for action in actions:
-        key = (action["symbol"], action["date"])
-        if key in by_session:
-            raise ValueError(f"Multiple fixture cash events for {key[0]} on {key[1]}.")
-        by_session[key] = action
-    values, provenance, rows = {}, {}, []
+@dataclass
+class _RecognizedCash:
+    event: CashEvent
+    ex_value_per_old_share: Decimal
+    incorporated_amount: Decimal
+    checked_at: datetime
+
+    def amendment(self, cutoff: datetime) -> tuple[Decimal, list[dict]]:
+        if not any(
+            self.checked_at < datetime.fromisoformat(row["available_at"]) <= cutoff
+            for row in self.event.source_facts
+        ):
+            return Decimal(1), []
+        self.checked_at = cutoff
+        terms, conflicts, observations = _visible_terms(self.event.source_facts, cutoff)
+        if set(conflicts) - {"pay_date"}:
+            return Decimal(1), []
+        if (terms["record_date"], terms["ex_date"]) != (self.event.record_date, self.event.ex_date):
+            raise ValueError(
+                f"{self.event.symbol} {self.event.ex_date}: "
+                f"unsupported amendment to entitlement dates for {self.event.event_id}."
+            )
+        if terms["security_class"] != "A_share" or terms["cash_per_share"] is None:
+            return Decimal(1), []
+        amount = Decimal(str(terms["cash_per_share"]))
+        if amount == self.incorporated_amount:
+            return Decimal(1), []
+        factor = (self.ex_value_per_old_share + amount) / (
+            self.ex_value_per_old_share + self.incorporated_amount
+        )
+        self.incorporated_amount = amount
+        return factor, observations
+
+
+def _single_per_session(events):
+    indexed = {}
+    for symbol, day, event in events:
+        if (symbol, day) in indexed:
+            raise ValueError(f"{symbol} {day}: multiple actions of the same kind are unsupported.")
+        indexed[symbol, day] = event
+    return indexed
+
+
+def derive_stock_series(bars: list[dict], cash: list[CashEvent], shares: list[dict]) -> list[dict]:
+    """Compound raw-close returns and apply each late cash amendment prospectively."""
+    cash_by_session = _single_per_session((event.symbol, event.ex_date, event) for event in cash)
+    shares_by_session = _single_per_session((row["symbol"], row["date"], row) for row in shares)
+    anchors, recognized, rows = {}, {}, []
     for bar in bars:
-        symbol = bar["symbol"]
-        close, prior = (Decimal(str(bar[key])) for key in ("close", "previous_close"))
-        action = by_session.get((symbol, bar["date"]))
-        cash = Decimal(str(action["cash_per_share"])) if action else Decimal(0)
-        value = values[symbol] * (close + cash) / prior if symbol in values else close
-        values[symbol] = value
-        evidence_ids, collected_at = provenance.get(symbol, (set(), bar["collected_at"]))
-        contributing = [bar, action] if action else [bar]
-        for row in contributing:
-            evidence_ids.update(row["evidence_ids"])
-            collected_at = max(collected_at, row["collected_at"], key=lambda stamp: evidence_instant(stamp, "collected_at"))
-        provenance[symbol] = (evidence_ids, collected_at)
+        symbol, day = bar["symbol"], bar["date"]
+        event = cash_by_session.get((symbol, day))
+        share_action = shares_by_session.get((symbol, day))
+        cutoff = dividend_close(day)
+        value = None
+        price_source = {**bar, "available_at": bar.get("close_available_at") or bar["available_at"]}
+        inputs = [price_source]
+        trusted_close = (
+            bar["trading_status"] in ("trading", "partial_halt")
+            and bar.get("close") is not None and price_source["available_at"] is not None
+            and bar.get("status_conflict") is None
+            and not halt_conflicts_with_trade(bar.get("halt"), day, bar)
+        )
+        if not trusted_close:
+            if event or share_action:
+                raise ValueError(f"{symbol} {day}: an action requires a trusted close on its ex-date.")
+            confirmed, _ = confirmed_no_trade_shape(
+                bar, data_kind="synthetic", schema_version=3 if "status_evidence_id" in bar else None,
+            )
+            if confirmed and bar["available_at"] is not None:
+                status = "confirmed_suspension"
+                if symbol in anchors:
+                    prior_close, prior_value, previous_basis = anchors[symbol]
+                    anchors[symbol] = prior_close, prior_value, _event_provenance([previous_basis, bar])
+            else:
+                status = "missing_trusted_close"
+                anchors.pop(symbol, None)
+                recognized.pop(symbol, None)
+        else:
+            close = Decimal(str(bar["close"]))
+            ratio = Decimal(str(share_action["ratio"])) if share_action else Decimal(1)
+            amount = event.cash_per_share if event else Decimal(0)
+            anchor = anchors.get(symbol)
+            if anchor is None:
+                value, status = close, "base_excludes_effective_actions" if event or share_action else "base"
+            else:
+                prior_close, prior_value, prior_provenance = anchor
+                inputs.append(prior_provenance)
+                value, status = prior_value * (ratio * close + amount) / prior_close, "return"
+                for booked in recognized.get(symbol, []):
+                    factor, amendment_evidence = booked.amendment(cutoff)
+                    value *= factor
+                    inputs.extend(amendment_evidence)
+                if event:
+                    recognized.setdefault(symbol, []).append(_RecognizedCash(event, ratio * close, amount, cutoff))
+            if event:
+                inputs.extend(event.observations)
+            if share_action:
+                inputs.append(share_action)
+            anchors[symbol] = close, value, _event_provenance(inputs)
+        provenance = _event_provenance(inputs)
         rows.append({
-            "date": bar["date"], "symbol": symbol, "value": float(value),
-            "collected_at": collected_at, "available_at": bar["available_at"],
-            "availability_evidence": ";".join(sorted(evidence_ids)), "evidence_ids": sorted(evidence_ids),
+            "date": day, "symbol": symbol, "value": float(value) if value is not None else None,
+            "derivation_status": status,
+            "availability_evidence": ";".join(provenance["evidence_ids"]) or None,
+            **provenance,
         })
     return rows
+
+
+def _dividend_gaps(events: list[CashEvent]) -> list[dict]:
+    gaps = []
+    for event in events:
+        horizon = max(datetime.fromisoformat(row["available_at"]) for row in event.source_facts)
+        terms, conflicts, observations = _visible_terms(event.source_facts, horizon)
+        provenance = _event_provenance(observations)
+        location = {
+            "symbol": event.symbol, "date": event.ex_date, "event_id": event.event_id,
+            "available_at": provenance["available_at"], "evidence_ids": provenance["evidence_ids"],
+        }
+        if conflicts:
+            impacts = ["valuation"] if set(conflicts) == {"pay_date"} else ["valuation", "warmup"]
+            gaps.append({
+                **location, "reason": "conflicting_dividend_terms", "impacts": impacts,
+                "conflict_fields": conflicts,
+            })
+        elif terms.get("pay_date") is None:
+            gaps.append({**location, "reason": "dividend_pay_date_unverified", "impacts": ["valuation"]})
+    return gaps
 
 
 def replay(stock_pool: dict, evidence: list[Evidence]) -> tuple[dict, dict]:
     stock_pool_lots(stock_pool)
     calendar, bars, coverage = normalize_market(stock_pool, evidence)
-    facts, actions = normalize_dividends(evidence)
+    facts, actions, ex_terms = normalize_dividends(evidence)
+    share_actions = normalize_shares(evidence)
     dates = {row["date"] for row in calendar}
-    for action in actions:
-        if action["symbol"] not in coverage or action["date"] not in dates:
-            raise ValueError("Dividend implementation must identify an in-pool ex-date in the calendar.")
+    if any(row["symbol"] not in coverage for row in facts):
+        raise ValueError("Dividend facts must identify an in-pool symbol.")
+    for symbol, day in [(event.symbol, event.ex_date) for event in ex_terms] + [
+        (action["symbol"], action["date"]) for action in share_actions
+    ]:
+        if symbol not in coverage or day not in dates:
+            raise ValueError(f"{symbol} {day}: action is outside the pool or calendar.")
+    actions = sorted(actions + share_actions, key=lambda row: (row["date"], row["symbol"], row["sequence"]))
     if "dividend_tax_policy" in stock_pool:
         raise ValueError("Data replay uses gross dividends without a tax policy.")
     rows = {
         "calendar": calendar, "raw_bars": bars, "dividend_facts": facts,
-        "corporate_actions": actions, "derived": derive_stock_series(bars, actions),
+        "corporate_actions": actions, "derived": derive_stock_series(bars, ex_terms, share_actions),
     }
     quality = {
         "sessions": len(calendar),
         "common_range": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
-        "symbol_coverage": coverage, "gaps": [],
+        "symbol_coverage": coverage, "gaps": _dividend_gaps(ex_terms),
     }
     return rows, quality
 
@@ -226,7 +458,7 @@ def snapshot_payload(manifest: dict, rows: dict) -> dict:
         raise ValueError(f"Unsupported build exporter {manifest['exporter_version']!r}.")
     range_ = manifest["quality"]["common_range"]
     roles = {"calendar": {"exchange_calendar"}, "raw_bars": {"price_archive"},
-             "corporate_actions": {"dividend_announcement"}, "derived": EVIDENCE_KINDS}
+             "corporate_actions": ACTION_KINDS, "derived": EVIDENCE_KINDS}
     sources = {}
     for kind in KINDS:
         evidence = [item for item in manifest["evidence"] if item["kind"] in roles[kind]]

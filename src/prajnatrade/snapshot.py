@@ -32,6 +32,8 @@ SCHEMA_VERSION = {1: "synthetic", 2: "real", 3: "real"}
 SYNTHETIC_STATUSES = ("trading", "suspended", "unknown")
 REAL_STATUSES = ("trading", "partial_halt", "suspended", "unknown")
 DERIVATION_METHOD = "cash_dividend_reinvested_at_ex_date_close"
+STOCK_PIT_DERIVATION_METHOD = "stock_total_return_with_prospective_corrections"
+STOCK_PIT_DERIVATION_RULE = "stock-cash-share-pit-total-return-v1"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 DISCOVERY_PRIOR_HISTORY = "discovery_prior_history"
 #: The schema-3 raw-bar keys that bind an executable open and a trading-status
@@ -187,9 +189,13 @@ def _derivation(data: dict, rule: str) -> dict:
         raise ValueError("Invalid derivation rule_version.")
     if derivation["rule_version"] != rule:
         raise ValueError("The derivation rule_version must match derivation_rule_version.")
-    if derivation["method"] != DERIVATION_METHOD:
+    expected_method = (
+        STOCK_PIT_DERIVATION_METHOD
+        if "stock_pool" in data and rule == STOCK_PIT_DERIVATION_RULE else DERIVATION_METHOD
+    )
+    if derivation["method"] != expected_method:
         raise ValueError(
-            f"Unsupported derivation method; expected {DERIVATION_METHOD!r}."
+            f"Unsupported derivation method; expected {expected_method!r}."
         )
     evidence = derivation["evidence"]
     if isinstance(evidence, str):
@@ -1540,7 +1546,12 @@ def slice_content(
         from prajnatrade.dividend_facts import available_facts
         from prajnatrade.stock_dividends import dividend_cutoff
 
-        facts = available_facts(rows[DIVIDEND_FACTS], dividend_cutoff(end, decision_policy))
+        cutoff = dividend_cutoff(end, decision_policy)
+        facts = available_facts(rows[DIVIDEND_FACTS], cutoff)
+        result["corporate_actions"] = [
+            row for row in result["corporate_actions"]
+            if row.get("settlement_basis") != "A_share_gross_cny" or _known_at(row, cutoff)
+        ]
         if facts:
             result[DIVIDEND_FACTS] = facts
     elif not development_only and DIVIDEND_FACTS in rows:
