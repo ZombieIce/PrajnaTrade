@@ -376,7 +376,8 @@ def _session(symbol, day, observed, profiles, calendar_items, band, prior, calen
         return row, str(error), None
 
 
-def _ranges(sessions: list[str], verified: set[str]) -> list[dict]:
+def verified_session_ranges(sessions: list[str], verified: set[str]) -> list[dict]:
+    """Group adjacent evidenced sessions into inclusive ranges."""
     ranges = []
     start = end = None
     count = 0
@@ -451,9 +452,9 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
         "symbol_coverage": {symbol: span.copy() for symbol in sorted(securities)},
         "market_coverage": {symbol: {
             "observed_start": min(seen[symbol], default=None), "observed_end": max(seen[symbol], default=None),
-            "verified_ranges": _ranges(sessions, verified[symbol]),
+            "verified_ranges": verified_session_ranges(sessions, verified[symbol]),
         } for symbol in sorted(securities)},
-        "common_verified_ranges": _ranges(sessions, set.intersection(*verified.values())),
+        "common_verified_ranges": verified_session_ranges(sessions, set.intersection(*verified.values())),
         "price_band_decisions": decisions, "gaps": sorted([*gaps, *export_blockers], key=lambda gap: (gap["date"], gap["symbol"], gap["reason"])),
         "market_export_blockers": export_blockers,
     }

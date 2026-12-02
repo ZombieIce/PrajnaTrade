@@ -455,6 +455,14 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         replay_action.add_argument("--build-id", help="pin this build instead of the current one")
         if action == "export-snapshot":
             replay_action.add_argument("--output", required=True, type=Path)
+        else:
+            replay_action.add_argument(
+                "--warmup-sessions", type=int, default=0,
+                help="require this many contiguous common sessions before scoring (default: 0)",
+            )
+            replay_action.add_argument(
+                "--signal-cutoff", help="Shanghai time for research coverage (default: 15:30)",
+            )
 
     snapshots = commands.add_parser("snapshot", help="seal and inspect shared snapshots")
     snapshot_commands = snapshots.add_subparsers(dest="snapshot_command", required=True)
@@ -1283,7 +1291,10 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 if args.data_command == "sync":
                     result = local_data.sync(args.data_root, args.input)
                 elif args.data_command == "verify":
-                    result = local_data.verify(args.data_root, args.build_id)
+                    result = local_data.verify(
+                        args.data_root, args.build_id, warmup_sessions=args.warmup_sessions,
+                        signal_cutoff=args.signal_cutoff,
+                    )
                 else:
                     result = local_data.export_snapshot(args.data_root, args.output, args.build_id)
                 print(json.dumps(result, sort_keys=True, allow_nan=False))
