@@ -52,6 +52,10 @@ _FORMAL_STOCK_RUNTIME = {
     "stock_dividends.py": "b0665427d166fba90bcef46f2d62570251a4d56e63e9996266ef03b1b8e77062",
     "stock_income.py": "e9af41d9bb4b1cb24d544892b821416d3be68035e776de8969f117c3b1d8a03d",
 }
+_STOCK_DAILY_STATE_RUNTIME = {
+    **_FORMAL_STOCK_RUNTIME,
+    "snapshot_baseline.py": "b1c54bfa8839e081a2cf05f91ebfa4c89498f5d5676c585ad47f2c3c93ba96bb",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -86,7 +90,7 @@ def etf_runtime_dependencies(
     }
     if not any(
         all(expected[name] == digest for name, digest in actual.items())
-        for expected in (_MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME)
+        for expected in (_MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME)
     ):
         return dependencies
     return {
