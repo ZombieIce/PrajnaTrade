@@ -140,8 +140,10 @@ authorized view. With `--as-of`, values unavailable at the cutoff remain gaps.
 
 The input object has `schema_version: 1`, `data_kind: "synthetic"`,
 `derivation_rule_version`, `sources`, `symbol_coverage`, and arrays `calendar`,
-`raw_bars`, `corporate_actions`, and `derived`. `tests/test_snapshot_cli.py`
-contains a complete generated example. Each source in `sources` has `source`,
+`raw_bars`, `corporate_actions`, and `derived`; optional `dividend_facts`
+records point-in-time event disclosures without changing the execution terms
+used by the accounting engine. `tests/test_snapshot_cli.py` contains a complete
+generated example. Each source in `sources` has `source`,
 `version`, `coverage_start`, `coverage_end`, `available_at`,
 `availability_evidence`, and `collected_at`. `symbol_coverage` maps each of
 `511260`, `518880`, `515080`, `513300`, and `159612` to an independently
@@ -162,6 +164,18 @@ actions use `type: "cash_dividend"` with
 are explicit `null` and recorded as gaps. An empty actions array means the
 source's declared coverage asserts no actions. Source-level availability and
 collection evidence are required, not inferred.
+
+Each optional `dividend_facts` record uses `date` as its publication date and
+requires `event_id`, `symbol`, and `stage` (`proposal`, `implementation`, or
+`correction`). `source`, `security_class`, `currency`, `amount`,
+`amount_unit` (`per_share` or `per_10_shares`), `record_date`, `ex_date`, and
+`pay_date` are retained when disclosed; unknown terms stay null or absent.
+`cash_per_share_cny` is a separately disclosed actual A-share payout, not an
+inferred conversion from a foreign-currency proposal. Local Discovery plugins
+receive only evidenced facts available by their signal cutoff; same-event,
+same-stage sources remain separate and disagreements/missing fields are
+explicit. The plugin's normalized `amount_per_share` keeps the source currency
+and performs no FX conversion.
 
 The common start is the latest declared symbol/source coverage start, aligned
 to the supplied calendar; the end is the last calendar session within all
@@ -919,6 +933,12 @@ by the public CLI until their detailed results can be kept outside the research
 side. The generated source and parameters are retained with the experiment.
 Source defines `strategy(history, state)` and may use the globals
 `ETF_SYMBOLS`, `CASH`, and `parameters`.
+During Discovery, `state["dividend_facts"]` contains event/stage groups whose
+source observations were available by that signal's frozen cutoff. Each
+observation preserves its source currency and amount unit, with an additional
+`amount_per_share` normalized in that same currency; no FX conversion is
+inferred. `conflict_fields` and per-observation `missing_fields` keep
+disagreements and incomplete notices visible to the plugin.
 
 Generated Python runs only in the supported macOS sandbox worker. Its
 preflight verifies denial of protected-file reads and writes, network access,

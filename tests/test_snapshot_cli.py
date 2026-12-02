@@ -5,8 +5,9 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-
 from cli_helpers import cli
+
+from prajnatrade.snapshot import slice_content
 
 SYMBOLS = ("511260", "518880", "515080", "513300", "159612")
 
@@ -306,6 +307,114 @@ def test_corporate_action_unknown_terms_are_retained(tmp_path: Path) -> None:
     read = _cli(tmp_path, "snapshot", "read", "--store", str(store), "--id", snapshot_id,
                 "--partition", "discovery")
     assert json.loads(read.stdout)["data"]["corporate_actions"] == payload["corporate_actions"]
+
+
+def test_discovery_seals_dividend_disclosures_at_their_publication_dates(
+    tmp_path: Path,
+) -> None:
+    payload = _fixture()
+    payload["dividend_facts"] = [
+        {
+            "date": "2024-01-01",
+            "event_id": "600000-2024",
+            "symbol": "600000",
+            "stage": "proposal",
+            "source": "synthetic-exchange",
+            "security_class": "A_share",
+            "currency": "USD",
+            "amount": 5.0,
+            "amount_unit": "per_10_shares",
+            "record_date": None,
+            "ex_date": "2024-01-10",
+            "pay_date": None,
+            "cash_per_share_cny": None,
+            "available_at": "2024-01-01T10:00:00+08:00",
+            "availability_evidence": "synthetic proposal",
+            "collected_at": "2024-02-01T00:00:00+08:00",
+        },
+        {
+            "date": "2024-01-04",
+            "event_id": "600000-2024",
+            "symbol": "600000",
+            "stage": "implementation",
+            "source": "synthetic-exchange",
+            "security_class": "A_share",
+            "currency": "CNY",
+            "amount": 2.0,
+            "amount_unit": "per_10_shares",
+            "record_date": "2024-01-09",
+            "ex_date": "2024-01-10",
+            "pay_date": "2024-01-18",
+            "cash_per_share_cny": 0.2,
+            "available_at": "2024-01-04T15:00:00+08:00",
+            "availability_evidence": "synthetic implementation",
+            "collected_at": "2024-02-01T00:00:00+08:00",
+        },
+        {
+            "date": "2024-01-06",
+            "event_id": "600000-2024",
+            "symbol": "600000",
+            "stage": "correction",
+            "source": "synthetic-exchange",
+            "security_class": "A_share",
+            "currency": "CNY",
+            "amount": 3.0,
+            "amount_unit": "per_10_shares",
+            "record_date": "2024-01-09",
+            "ex_date": "2024-01-10",
+            "pay_date": "2024-01-18",
+            "cash_per_share_cny": 0.3,
+            "available_at": "2024-01-06T09:00:00+08:00",
+            "availability_evidence": "synthetic correction",
+            "collected_at": "2024-02-01T00:00:00+08:00",
+        },
+    ]
+    source = tmp_path / "synthetic.json"
+    source.write_text(json.dumps(payload), encoding="utf-8")
+    store = tmp_path / "store"
+    sealed = _cli(tmp_path, "snapshot", "seal", "--input", str(source), "--store", str(store))
+    assert sealed.returncode == 0, sealed.stderr
+    snapshot_id = json.loads(sealed.stdout)["snapshot_id"]
+
+    read_args = (
+        "snapshot", "read", "--store", str(store), "--id", snapshot_id,
+        "--partition", "discovery", "--as-of",
+    )
+    proposal = json.loads(
+        _cli(tmp_path, *read_args, "2024-01-03T09:30:00+08:00").stdout
+    )["data"]["dividend_facts"]
+    implementation = json.loads(
+        _cli(tmp_path, *read_args, "2024-01-05T09:30:00+08:00").stdout
+    )["data"]["dividend_facts"]
+    correction = json.loads(
+        _cli(tmp_path, *read_args, "2024-01-07T09:30:00+08:00").stdout
+    )["data"]["dividend_facts"]
+
+    assert [row["stage"] for row in proposal] == ["proposal"]
+    assert proposal[0]["currency"] == "USD"
+    assert [row["stage"] for row in implementation] == ["proposal", "implementation"]
+    assert [row["stage"] for row in correction] == [
+        "proposal", "implementation", "correction",
+    ]
+    assert correction[-1]["cash_per_share_cny"] == 0.3
+    original = json.loads(
+        _cli(tmp_path, "snapshot", "read", "--store", str(store), "--id", snapshot_id,
+             "--partition", "discovery").stdout
+    )["data"]["dividend_facts"]
+    assert [row["stage"] for row in original] == [
+        "proposal", "implementation", "correction",
+    ]
+    development = slice_content(
+        json.loads(
+            _cli(tmp_path, "snapshot", "read", "--store", str(store), "--id", snapshot_id,
+                 "--partition", "discovery").stdout
+        )["data"],
+        "2024-01-04",
+        "2024-01-05",
+    )
+    assert [row["stage"] for row in development["dividend_facts"]] == [
+        "proposal", "implementation",
+    ]
 
 
 def test_research_reads_do_not_open_holdout_content(tmp_path: Path) -> None:

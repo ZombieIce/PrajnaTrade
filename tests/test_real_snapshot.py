@@ -639,6 +639,39 @@ def test_real_snapshot_preserves_verified_action_terms_and_record_date(
     assert read["data"]["corporate_actions"] == [action]
 
 
+def test_real_snapshot_seals_source_attributed_dividend_facts(tmp_path: Path) -> None:
+    payload = schema_v2_fixture()
+    fact = {
+        "date": _day(0),
+        "event_id": "600000-2024",
+        "symbol": "600000",
+        "stage": "implementation",
+        "source": "synthetic-official-notice",
+        "security_class": "A_share",
+        "currency": "USD",
+        "amount": 5.0,
+        "amount_unit": "per_10_shares",
+        "record_date": _day(1),
+        "ex_date": _day(2),
+        "pay_date": _day(4),
+        "cash_per_share_cny": 0.2,
+        "available_at": _at(_day(0), 11),
+        "availability_evidence": "synthetic verified notice",
+        "collected_at": COLLECTED_AT,
+    }
+    payload["dividend_facts"] = [fact]
+
+    receipt = _snapshot_command(tmp_path, "seal", payload=payload)
+    manifest = _snapshot_command(tmp_path, "manifest", "--id", receipt["snapshot_id"])
+    read = _snapshot_command(
+        tmp_path, "read", "--id", receipt["snapshot_id"], "--partition", "discovery",
+        "--as-of", _at(_day(0), 15),
+    )
+
+    assert manifest["content_hashes"]["dividend_facts"]
+    assert read["data"]["dividend_facts"] == [fact]
+
+
 def _as_synthetic(payload: dict) -> dict:
     payload["schema_version"] = 1
     payload["data_kind"] = "synthetic"

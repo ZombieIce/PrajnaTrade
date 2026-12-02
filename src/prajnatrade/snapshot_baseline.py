@@ -46,6 +46,7 @@ from prajnatrade.decision_window import (
     scheduled_monthly_session,
     select_common_observations,
 )
+from prajnatrade.dividend_facts import for_decision as dividend_facts_for_decision
 from prajnatrade.lot_execution import (
     classify_unfilled_reason,
     match_open_lot_day,
@@ -346,6 +347,12 @@ def run_partition_strategy(
                     for symbol, value in observation_values[observation_day].items()
                 ]
                 history = pd.DataFrame(history_rows, columns=["date", "symbol", "close"])
+                facts_cutoff = datetime.combine(
+                    datetime.fromisoformat(day).date(), time(9, 30), tzinfo=_CN_TZ
+                )
+                state["dividend_facts"] = dividend_facts_for_decision(
+                    data.get("dividend_facts", []), facts_cutoff
+                )
                 weights = strategy(history, state)
                 if weights is not None:
                     if stateful_active:
@@ -715,6 +722,9 @@ def run_partition_strategy(
                 },
                 monthly_deferral=deferral_ctx,
             )
+            state["dividend_facts"] = dividend_facts_for_decision(
+                data.get("dividend_facts", []), obs_result["signal_cutoff"]
+            )
             raw_output = strategy(pd.DataFrame(history_rows), state)
             parsed_output = parse_strategy_output(raw_output, signal_date=day)
             if parsed_output is None:
@@ -854,6 +864,9 @@ def run_partition_strategy(
                 "shares": dict(shares),
                 "equity": nav_point["nav"],
             }
+        state["dividend_facts"] = dividend_facts_for_decision(
+            data.get("dividend_facts", []), cutoff
+        )
         weights = strategy(pd.DataFrame(history_rows), state)
         if weights is not None:
             if stateful_active:
