@@ -110,6 +110,8 @@ def _runtime_components(
         files += ("decision_window.py",)
     if "stock_universe" in (execution_rules or {}):
         files += ("dividend_facts.py", "stock_dividends.py", "stock_income.py")
+        if history_policy is not None:
+            files += ("stock_validation.py", "opening_account.py")
     executor = dict(strategy_executor) if strategy_executor is not None else {"kind": "none"}
     dependencies = {
         **{
@@ -656,6 +658,7 @@ def campaign_create(
     executor: ContainerStrategyExecutor | None = None,
     discovery_warmup_sessions: int | None = None,
     discovery_split: str | None = None,
+    validation_opening_account_id: str | None = None,
 ) -> dict[str, object]:
     project_id = project_status(project)["project_id"]
     if attempts <= 0 or not math.isfinite(max_seconds) or max_seconds <= 0:
@@ -694,6 +697,8 @@ def campaign_create(
     data_kind = receipt["data_kind"]
     metadata = snapshot_manifest(store, snapshot_id)
     stock_pool = metadata.get("stock_pool")
+    if validation_opening_account_id is not None and (stock_pool is None or split_ratio is None):
+        raise ValueError("A Validation opening account requires a stock pool Campaign with a 70/30 split.")
     symbols = ETF_SYMBOLS
     stock_universe = None
     if stock_pool is not None:
@@ -709,6 +714,8 @@ def campaign_create(
         stock_universe = {
             key: metadata[key] for key in ("stock_pool", "symbol_coverage", "raw_price_basis")
         }
+        if split_ratio is not None and discovery_warmup_sessions is None:
+            discovery_warmup_sessions = 1
     execution_rules = execution_rules if execution_rules is not None else NEXT_OPEN_RULES
     if lot_size is not None and lot_sizes is not None:
         raise ValueError("Specify either --lot-size or --lot-sizes, not both.")
@@ -813,7 +820,22 @@ def campaign_create(
     )
     from prajnatrade.snapshot_baseline import run_discovery_equal_weight
 
-    baseline = run_discovery_equal_weight(
+    benchmark_runner = run_discovery_equal_weight
+    if stock_pool is not None and split_descriptor is not None:
+        from prajnatrade.stock_validation import (
+            dividend_baseline,
+            opening_binding,
+            run_dividend_baseline,
+        )
+
+        evaluation["dividend_baseline"] = dividend_baseline(stock_pool)
+        evaluation["validation_opening_account"] = opening_binding(
+            stock_pool, split_descriptor["trailing"]["start"], initial_cash, validation_opening_account_id,
+        )
+        benchmark_runner = run_dividend_baseline
+        baseline_options["baseline"] = evaluation["dividend_baseline"]
+
+    baseline = benchmark_runner(
         data,
         snapshot_id,
         partition_hash,
@@ -830,6 +852,8 @@ def campaign_create(
         stock_pool=stock_pool,
         **baseline_options,
     )
+    if "dividend_baseline" in evaluation:
+        baseline["dividend_baseline"] = evaluation["dividend_baseline"]
     campaign_id = str(uuid.uuid4())
     evaluation_hash = _fingerprint(evaluation)
     with sqlite3.connect(project / ".prajnatrade" / "project.sqlite") as connection:
@@ -885,6 +909,10 @@ def campaign_create(
         **({"history_policy": history_policy} if history_policy is not None else {}),
         **({"discovery_split": split_descriptor} if split_descriptor is not None else {}),
         **({"full_history": full_history} if full_history is not None else {}),
+        **({"dividend_baseline": evaluation["dividend_baseline"]}
+           if "dividend_baseline" in evaluation else {}),
+        **({"validation_opening_account": evaluation["validation_opening_account"]}
+           if "validation_opening_account" in evaluation else {}),
     }
 
 
@@ -1486,6 +1514,7 @@ def _run_attempt(
         if policy is not None:
             history_options = _attempt_history_options(
                 connection, campaign_id, policy, data, request["strategy"],
+                symbols=tuple(rules["execution"]["symbol_order"]) if stock_universe else ETF_SYMBOLS,
             )
         elif decision_policy is not None and "history_requirements" in request["strategy"]:
             history_options = {
@@ -1647,6 +1676,7 @@ def _run_attempt(
 def _attempt_history_options(
     connection: sqlite3.Connection, campaign_id: str, policy: Mapping[str, Any],
     data: dict[str, list[dict]], strategy: Mapping[str, Any],
+    *, symbols: tuple[str, ...] = ETF_SYMBOLS,
 ) -> dict[str, Any]:
     row = connection.execute(
         "SELECT payload FROM campaign_prior_history WHERE campaign_id = ?", (campaign_id,),
@@ -1661,7 +1691,7 @@ def _attempt_history_options(
     )
     from prajnatrade.snapshot_baseline import first_ready_open
 
-    if first_ready_open(data, **options) != policy["scoring_start"]:
+    if first_ready_open(data, **options, symbols=symbols) != policy["scoring_start"]:
         raise ProtocolError(
             "INSUFFICIENT_HISTORY", "discovery", "inspect",
             f"Strategy history is unavailable at the Discovery scoring start {policy['scoring_start']}.",

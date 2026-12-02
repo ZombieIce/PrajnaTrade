@@ -103,6 +103,18 @@ prints both receipt locations and the reconciled fills and day records, checks
 total fees of 5.50, and confirms that a repeat Shadow update does not replace
 the committed day.
 
+## Formal stock comparison (#123)
+
+`scripts/test.sh tests/test_stock_validation_cli.py -q` uses real offline
+subprocesses and trusted stores outside Git. It checks V1 identity and both
+formal opening accounts (cash-only and evidenced lots/receivables), reset
+after a Discovery order shortfall and persisted progress, first-trailing-day
+execution with prior history, hand-reconciled fees and relative metrics,
+operator-only plugin admission, quota/reuse and human review. Separate
+receipts distinguish missing execution and dividend payment evidence from a
+feature-only gap. Legacy ETF identity is covered by
+`tests/test_legacy_etf_artifacts_cli.py`.
+
 ## Point-in-time dividend disclosures (#118)
 
 `tests/test_dividend_facts.py` checks the Discovery plugin context and the

@@ -45,6 +45,13 @@ _MERGED_STOCK_RUNTIME = {
     "stock_income.py": "fe0877ef41ef3087ce0d873c00acba73891d02dd2797d91ea73b2a0e8884fc08",
     "opening_account.py": "26e1d3ad32e9717be006fd27bc8a162197fb79545d96df757c38eb6bc0d24980",
 }
+_FORMAL_STOCK_RUNTIME = {
+    **_MERGED_STOCK_RUNTIME,
+    "experiment.py": "2ff50633de1f818117c2c91bc138f219d9f420a2be17e249ec570bd14360528a",
+    "snapshot_baseline.py": "c5ad47d719608665492612ea6453d0c91b47a140797596069b66ad5cddc4f9dd",
+    "stock_dividends.py": "b0665427d166fba90bcef46f2d62570251a4d56e63e9996266ef03b1b8e77062",
+    "stock_income.py": "e9af41d9bb4b1cb24d544892b821416d3be68035e776de8969f117c3b1d8a03d",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -72,12 +79,16 @@ def etf_runtime_dependencies(
     """Keep the predecessor's identity only for the verified ETF source tuple."""
     if "stock_universe" in (execution_rules or {}):
         return dependencies
-    for name, expected in _MERGED_STOCK_RUNTIME.items():
-        if name == "lot_execution.py" and name not in dependencies:
-            continue
-        actual = dependencies[name] if name in dependencies else _source_hash(name)
-        if actual != expected:
-            return dependencies
+    actual = {
+        name: dependencies[name] if name in dependencies else _source_hash(name)
+        for name in _MERGED_STOCK_RUNTIME
+        if name != "lot_execution.py" or name in dependencies
+    }
+    if not any(
+        all(expected[name] == digest for name, digest in actual.items())
+        for expected in (_MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME)
+    ):
+        return dependencies
     return {
         name: _BEFORE_PURPOSE_RUNTIME.get(name, digest)
         for name, digest in dependencies.items()

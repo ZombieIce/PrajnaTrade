@@ -72,6 +72,7 @@ def settle_stock_dividends(
     *,
     opening_date: str | None = None,
     opening_entitlements: Sequence[dict] = (),
+    opening_assumes_no_entitlements: bool = False,
 ) -> tuple[float, dict[str, Any]]:
     """Return today's cash movement and complete dividend evidence for the close.
 
@@ -138,7 +139,7 @@ def settle_stock_dividends(
         quantity = (
             previous["quantity"] if previous is not None and record_date == previous["record_date"]
             else proof["quantity"] if proof_fields
-            else None if pre_opening
+            else (0 if opening_assumes_no_entitlements else None) if pre_opening
             else record_closes.get(record_date or "", {}).get(symbol)
         )
         if (
