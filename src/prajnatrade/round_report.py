@@ -13,7 +13,7 @@ from pathlib import Path
 
 from prajnatrade.controlled_report_io import publish_controlled_report, refresh_controlled_report
 from prajnatrade.experiment import ProtocolError, report_discovery_evidence
-from prajnatrade.performance_html import performance_series, render_performance_html
+from prajnatrade.performance_html import audit_json, performance_series, render_performance_html
 from prajnatrade.protected_eval import evaluation_store
 from prajnatrade.research_loop import SCHEMA_VERSION, load_round, load_tracking_receipt
 from prajnatrade.round_report_chain import chain_group, discovery_group
@@ -35,8 +35,9 @@ def _verified_submission(record: dict, row: sqlite3.Row) -> dict:
     locked = submission["locked"]
     kickoff = record["kickoff"]
     campaign = kickoff["frozen_campaign"]
-    # Verify the historical immutable version address and the approved
-    # protocol using the same canonical JSON serialization as their writer.
+    # Pinned receipt codec: mirror research_loop._protocol_hash and
+    # research_loop._version_identity without changing that fingerprinted module.
+    # test_round_report_cli exercises the reader against actual writer receipts.
     protocol = {
         "schema_version": SCHEMA_VERSION,
         **{key: kickoff[key] for key in ("comparison", "hard_conditions", "selection_rules")},
@@ -332,6 +333,7 @@ def round_report_sections(evidence: dict) -> tuple[list[dict], list[str]]:
         "interval": trailing_interval,
         "status": "No effective Validation receipts",
         "groups": _report_groups(validation),
+        "comparison_caption": "Validation comparison",
         "disclosure": "Each Validation account starts independently at its frozen opening basis.",
     }]
     if linked:
@@ -348,11 +350,6 @@ def round_report_sections(evidence: dict) -> tuple[list[dict], list[str]]:
             "disclosure": "Discovery metrics use the version's locked development evidence.",
         })
     return sections, warnings
-
-
-def _audit_json(details: dict | list) -> str:
-    body = escape(json.dumps(details, indent=2, sort_keys=True, ensure_ascii=False))
-    return f"<pre>{body}</pre>"
 
 
 def _valuation_audit(receipt: dict) -> list[dict]:
@@ -381,12 +378,12 @@ def render_round_report(evidence: dict) -> str:
             "revalidation_id": version["revalidation_id"],
             **{key: value for key, value in receipt.items() if key not in {"curves", "signals", "signal_pauses"}},
         }
-        audits.append((f"{label} · Validation receipt audit", _audit_json(details)))
+        audits.append((f"{label} · Validation receipt audit", audit_json(details)))
         if receipt.get("signal_pauses"):
-            audits.append((f"{label} · Signal-pause audit", _audit_json(receipt["signal_pauses"])))
+            audits.append((f"{label} · Signal-pause audit", audit_json(receipt["signal_pauses"])))
         carried = _valuation_audit(receipt)
         if carried:
-            audits.append((f"{label} · Carry-forward valuation audit", _audit_json(carried)))
+            audits.append((f"{label} · Carry-forward valuation audit", audit_json(carried)))
     return render_performance_html(
         "PrajnaTrade Round Validation report", sections, warnings=warnings, audit_sections=audits,
     )

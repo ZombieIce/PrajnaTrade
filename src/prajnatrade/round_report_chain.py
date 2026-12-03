@@ -3,6 +3,7 @@
 import hashlib
 import json
 
+from prajnatrade.discovery_summary import summarize_discovery_quarters, summarize_signal_pauses
 from prajnatrade.performance_html import chain_performance_series, performance_series
 from prajnatrade.snapshot import canonical_hash, verify_discovery_split
 
@@ -70,6 +71,29 @@ def discovery_group(record: dict, version: dict, benchmark_name: str) -> dict:
     }
 
 
+def _verify_discovery_curves(discovery: dict, precheck: dict) -> None:
+    candidate = discovery["discovery"]
+    benchmark = candidate["baseline_comparison"]["baseline"]
+    quarterly = discovery["quarterly_summary"]
+    recomputed = summarize_discovery_quarters(candidate, benchmark, identity=quarterly["identity"])
+    # Preserve the legacy, pause-free summary accepted by the Validation writer.
+    if "signal_pauses" not in quarterly and all(
+        summarize_signal_pauses(run)["paused_signal_days"] == 0 for run in (candidate, benchmark)
+    ):
+        recomputed.pop("signal_pauses", None)
+    if recomputed != quarterly:
+        raise ValueError("Discovery curves differ from their recorded quarterly summary.")
+
+    position = (precheck.get("scoring_prerequisites") or {}).get("position") or {}
+    for side, run in zip(_SIDES, (candidate, benchmark), strict=True):
+        account = position.get(side) or {}
+        if "daily_account" in account:
+            recorded = [(point["date"], point["nav"]) for point in account["daily_account"]]
+            curve = [(point["date"], point["nav"]) for point in run["equity_curve"]]
+            if curve != recorded:
+                raise ValueError(f"Discovery {side} curve differs from its trusted daily account.")
+
+
 def _verify_predecessor(version: dict, split: dict) -> None:
     receipt = version["receipt"]
     locked = version["submission"]["locked"]
@@ -91,6 +115,8 @@ def _verify_predecessor(version: dict, split: dict) -> None:
         or precheck.get("quarterly_summary_hash") != canonical_hash(discovery["quarterly_summary"])
     ):
         raise ValueError("The effective receipt's predecessor Discovery fingerprint or binding differs.")
+
+    _verify_discovery_curves(discovery, precheck)
 
     if version["revalidation_id"] is None:
         if provenance.get("snapshot_id") != locked["snapshot_id"]:

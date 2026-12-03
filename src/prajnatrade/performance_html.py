@@ -175,7 +175,9 @@ _METRICS = (
 )
 
 
-def _metrics_table(series: Sequence[Mapping], caption: str = "Recorded performance metrics") -> str:
+def _metrics_table(
+    series: Sequence[Mapping], caption: str = "Recorded performance metrics", *, show_basis: bool = False,
+) -> str:
     rows = []
     for item in series:
         metrics = item["metrics"]
@@ -187,14 +189,17 @@ def _metrics_table(series: Sequence[Mapping], caption: str = "Recorded performan
             for _, key, percent in _METRICS
         )
         excess = item["excess_pp"]
+        basis = f'<td>{_text(item["comparison_basis"])}</td>' if show_basis else ""
         rows.append(
             "<tr>"
             f'<th scope="row">{_text(item["label"])}</th>'
-            f'<td>{_text(item.get("status"))}</td>{metric_cells}'
+            f'{basis}<td>{_text(item.get("status"))}</td>{metric_cells}'
             f'<td data-sort="{_text(excess)}">{_display(excess)}{" pp" if excess is not None else ""}</td>'
             f'<td data-sort="{valued if item["points"] else "—"}">{coverage}</td></tr>'
         )
     headers = ["Series", "Status", *(label for label, _, _ in _METRICS), "Excess return", "Coverage"]
+    if show_basis:
+        headers.insert(1, "Frozen basis")
     heading = "".join(f'<th scope="col">{label}</th>' for label in headers)
     return (
         f'<div class="table-wrap"><table data-sortable><caption>{_text(caption)}</caption>'
@@ -202,7 +207,7 @@ def _metrics_table(series: Sequence[Mapping], caption: str = "Recorded performan
     )
 
 
-def _nav_audit(series: Sequence[Mapping]) -> str:
+def _nav_audit(series: Sequence[Mapping], label: str = "Daily valuation audit") -> str:
     rows = []
     for item in series:
         for point in item["points"]:
@@ -215,7 +220,7 @@ def _nav_audit(series: Sequence[Mapping]) -> str:
     if not rows:
         return ""
     return (
-        '<details><summary>Daily valuation audit</summary><div class="table-wrap"><table>'
+        f'<details><summary>{_text(label)}</summary><div class="table-wrap"><table>'
         '<caption>Daily monetary NAV and investment performance</caption><thead>'
         '<tr><th scope="col">Series</th><th scope="col">Session</th>'
         '<th scope="col">Monetary NAV</th><th scope="col">Normalized value</th>'
@@ -294,25 +299,41 @@ def _scope(section: Mapping, group: Mapping) -> str:
 
 def _section_html(section: Mapping, section_index: int) -> str:
     groups = []
+    comparison = section.get("comparison_caption")
+    comparison_series = []
+    comparison_audits = []
     for group_index, group in enumerate(section["groups"]):
         series = group["series"]
         curve = _chart_panel(series) if any(item["plottable"] for item in series) else ""
         divider = group.get("divider", section.get("divider")) or {}
         disclosure = divider.get("disclosure")
-        metrics = _metrics_table(series, group.get("metrics_caption", "Recorded performance metrics"))
+        if comparison:
+            comparison_series.extend({**item, "comparison_basis": group["label"]} for item in series)
+            comparison_audits.append(_nav_audit(series, f'Daily valuation audit · {group["label"]}'))
+            details = ""
+        else:
+            details = _metrics_table(series, group.get("metrics_caption", "Recorded performance metrics"))
+            details += _nav_audit(series)
         groups.append(
             f'<article id="basis-{section_index}-{group_index}" data-cost-group="{_text(group.get("basis_id"))}">'
             f'<h3>{_text(group["label"])}</h3>{_scope(section, group)}{_kpis(group)}'
             f'{curve}{f"<p>{_text(disclosure)}</p>" if disclosure else ""}'
-            f'{metrics}{_nav_audit(series)}</article>'
+            f'{details}</article>'
         )
     description = section.get("disclosure")
+    comparison_table = _metrics_table(comparison_series, comparison, show_basis=True) if comparison_series else ""
     return (
         f'<section id="view-{section_index}"><h2>{_text(section["label"])}</h2>'
         f'{f"<p>{_text(description)}</p>" if description else ""}'
         f'{"".join(groups) if groups else _scope(section, {}) + _kpis({"series": [], "default_selection": []})}'
-        '</section>'
+        f'{comparison_table}{"".join(comparison_audits)}</section>'
     )
+
+
+def audit_json(details: Mapping | list) -> str:
+    """Render structured evidence as escaped text for an audit section."""
+    body = escape(json.dumps(details, indent=2, sort_keys=True, ensure_ascii=False))
+    return f"<pre>{body}</pre>"
 
 
 def render_performance_html(
@@ -720,6 +741,7 @@ _SCRIPT = """
         for (const cell of headers) cell.removeAttribute("aria-sort");
         header.setAttribute("aria-sort", ascending ? "ascending" : "descending");
         const body = table.tBodies[0];
+        const numeric = body.rows[0]?.cells[index]?.hasAttribute("data-sort");
         function value(row) {
           const cell = row.cells[index];
           return cell.dataset.sort ?? cell.textContent;
@@ -727,7 +749,7 @@ _SCRIPT = """
         body.append(...[...body.rows].sort((a, b) => {
           const left = value(a), right = value(b);
           if (left === "—" || right === "—") return Number(left === "—") - Number(right === "—");
-          const order = index >= 2 ? Number(left) - Number(right) : left.localeCompare(right);
+          const order = numeric ? Number(left) - Number(right) : left.localeCompare(right);
           return ascending ? order : -order;
         }));
       });

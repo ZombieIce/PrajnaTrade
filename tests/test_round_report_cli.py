@@ -4,12 +4,14 @@ import json
 import re
 import sqlite3
 import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from cli_helpers import agent_cli, cli, ok, round_validate_argv
 from test_formal_validation_cli import (
+    add_version,
     corrected_successor,
     formal_revalidation_scenario,
     formal_scenario,
@@ -18,6 +20,7 @@ from test_formal_validation_cli import (
     trending_snapshot,
     trusted_receipt,
     validate_current,
+    validate_version_id,
     version_entry,
 )
 from test_stock_validation_cli import lock as lock_stock
@@ -130,16 +133,20 @@ def test_report_rejects_unsafe_exports_and_auto_refresh_preserves_cli_result(tmp
     hardlink = tmp_path / "hardlink.html"
     hardlink.hardlink_to(target)
     receipt_dir = scenario["store"] / "research-loop-validations"
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, capture_output=True)
     for path, reason in (
         (scenario["project"] / "report.html", "inside a research project"),
         (exposed / "report.html", "inside an agent-accessible path"),
         (receipt_dir / "report.html", "inside trusted evidence"),
+        (checkout / "exports" / "report.html", "inside a Git working tree"),
         (symlink, "symbolic link"),
         (hardlink, "unlinked regular file"),
     ):
         result = cli(*_report_args(scenario), "--html", str(path), "--agent-root", str(exposed))
         assert result.returncode == 2
         assert reason in result.stderr
+    assert not (checkout / "exports").exists()
     assert target.read_text(encoding="utf-8") == "unrelated"
     assert trusted_receipt(scenario, receipt["validation_id"])["receipt_hash"] == receipt["receipt_hash"]
 
@@ -267,6 +274,81 @@ def test_round_report_chain_links_both_accounts_after_a_trailing_only_successor(
     scenario["snapshots"].rename(tmp_path / "no-snapshots")
     assert ok(cli(*_report_args(scenario)))["status"] == "generated"
     assert _default_report(scenario).read_bytes() == original
+    assert len(round_uses(scenario)) == 1
+
+
+def test_validation_comparison_lists_receipted_versions_across_frozen_bases(tmp_path):
+    scenario = formal_revalidation_scenario(tmp_path)
+    second = add_version(scenario, family="equal_weight", parameters={})["version"]["version_id"]
+    ok(validate_version_id(scenario, second))
+    fixture = scenario["fixture"]
+    successor = corrected_successor(
+        tmp_path, scenario["snapshots"], scenario["campaign"]["snapshot_id"],
+        ex_date=fixture["trailing_ex_date"], old_amount=fixture["trailing_amount"],
+        new_amount=0.18, tag="separate-bases",
+    )
+    ok(revalidate_version(scenario, successor))
+    html = _default_report(scenario).read_text(encoding="utf-8")
+    validation = _section(html, "Independent Validation")
+    candidates = [
+        [item["id"] for item in group["series"] if item["role"] == "candidate"]
+        for group in validation["groups"]
+    ]
+    first = scenario["version"]["version_id"]
+    assert sorted(candidates) == sorted([[first], [second]])
+    table = re.search(
+        r'<table data-sortable><caption>Validation comparison</caption>.*?</table>', html, re.DOTALL,
+    )
+    assert table is not None
+    assert "Frozen basis" in table.group()
+    assert first[:12] in table.group()
+    assert second[:12] in table.group()
+    assert table.end() < html.index("<details><summary>Daily valuation audit")
+
+
+@pytest.mark.parametrize("point", ["quarter_end", "interior"])
+def test_changed_discovery_nav_disables_chain_and_keeps_independent_views(tmp_path, point):
+    policy = {
+        side: {
+            "require_initial_position": False,
+            "required_symbols": [],
+            "minimum_required_hold_sessions": 0,
+            "require_end_of_period_target": False,
+        }
+        for side in ("candidate", "benchmark")
+    }
+    scenario = formal_scenario(tmp_path, position_policy=policy)
+    ok(validate_current(scenario))
+    original = _default_report(scenario).read_text(encoding="utf-8")
+    assert _section(original, "Discovery + Validation") is not None
+    experiment_id = scenario["experiment"]["experiment_id"]
+    project_db = scenario["project"] / ".prajnatrade" / "project.sqlite"
+    with sqlite3.connect(project_db) as connection:
+        result, = connection.execute(
+            "SELECT result_json FROM experiments WHERE experiment_id = ?", (experiment_id,),
+        ).fetchone()
+        discovery = json.loads(result)
+        curve = discovery["discovery"]["equity_curve"]
+        if point == "quarter_end":
+            curve[-1]["nav"] *= 1.1
+            diagnostic = "Discovery curves differ from their recorded quarterly summary"
+        else:
+            # The first drawdown and final NAV are unchanged after this edit.
+            cash = discovery["discovery"]["initial_cash"]
+            assert curve[0]["nav"] == curve[1]["nav"] == curve[2]["nav"] < cash
+            curve[1]["nav"] = (curve[1]["nav"] + cash) / 2
+            diagnostic = "Discovery candidate curve differs from its trusted daily account"
+        connection.execute(
+            "UPDATE experiments SET result_json = ? WHERE experiment_id = ?",
+            (json.dumps(discovery), experiment_id),
+        )
+
+    assert ok(cli(*_report_args(scenario)))["status"] == "generated"
+    html = _default_report(scenario).read_text(encoding="utf-8")
+    assert _section(html, "Discovery + Validation") is None
+    assert _section(html, "Independent Validation") is not None
+    assert _section(html, "Discovery only") is not None
+    assert diagnostic in html
     assert len(round_uses(scenario)) == 1
 
 

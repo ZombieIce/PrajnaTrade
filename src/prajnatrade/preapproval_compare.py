@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade.discovery_compare import assess_discovery, compare_discovery
+from prajnatrade.discovery_summary import summarize_signal_pauses
 from prajnatrade.performance_html import performance_series
 from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
@@ -531,6 +532,10 @@ def _discovery_chart_evidence(
             "benchmark_curve": baseline["points"],
         }),
         "carried": (run.get("valuation_summary") or {}).get("carried_forward_sessions"),
+        "signal_pauses": {
+            "candidate": summarize_signal_pauses(run),
+            **({"benchmark": summarize_signal_pauses(embedded or recorded)} if not conflict else {}),
+        },
     }
 
 

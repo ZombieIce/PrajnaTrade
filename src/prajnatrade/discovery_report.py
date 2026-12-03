@@ -10,7 +10,8 @@ from contextlib import closing
 from pathlib import Path
 
 from prajnatrade.discovery_compare import assess_discovery
-from prajnatrade.performance_html import performance_series, render_performance_html
+from prajnatrade.discovery_summary import summarize_signal_pauses
+from prajnatrade.performance_html import audit_json, performance_series, render_performance_html
 from prajnatrade.report_io import refresh_report
 
 
@@ -40,6 +41,7 @@ def _add_attempt(
     campaign: tuple[dict, dict, tuple[str, ...]],
     groups: dict[str, dict],
     warnings: list[str],
+    audits: list[tuple[str, str]],
 ) -> str:
     evaluation, baseline, calendar = campaign
     identifier = row["experiment_id"]
@@ -107,6 +109,10 @@ def _add_attempt(
             candidate = {}
         else:
             warnings.extend(f"{label}: {message}" for message in assessment["basis_warnings"])
+            audits.append((f"{label} · Signal-pause audit", audit_json({
+                "candidate": summarize_signal_pauses(candidate),
+                "benchmark": summarize_signal_pauses(baseline),
+            })))
     else:
         error = json.loads(row["error_json"]) if row["error_json"] else {}
         warnings.append(f'{label}: Discovery {status} ({error.get("code", "no result")}).')
@@ -147,6 +153,7 @@ def build_discovery_report(project: Path) -> dict:
     groups: dict[str, dict] = {}
     warnings: list[str] = []
     statuses: list[str] = []
+    audits: list[tuple[str, str]] = []
     # SQLite coordinates this ordinary read transaction with experiment writes.
     # The stricter export reader rejects active writers instead of waiting.
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)) as connection:
@@ -164,7 +171,7 @@ def build_discovery_report(project: Path) -> dict:
             campaign_id = row["campaign_id"]
             if campaign_id not in campaigns:
                 campaigns[campaign_id] = _campaign(connection, campaign_id)
-            statuses.append(_add_attempt(row, campaigns[campaign_id], groups, warnings))
+            statuses.append(_add_attempt(row, campaigns[campaign_id], groups, warnings, audits))
 
     ordered = sorted(groups.values(), key=lambda group: (group["label"], group["basis_id"]))
     label_counts = Counter(group["label"] for group in ordered)
@@ -187,6 +194,7 @@ def build_discovery_report(project: Path) -> dict:
             "groups": ordered,
         }],
         "warnings": warnings,
+        "audit_sections": audits,
     }
 
 
