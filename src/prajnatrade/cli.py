@@ -670,6 +670,7 @@ def _add_research_loop_workflow(
     validate.add_argument("--snapshot-store", required=True, type=Path)
     validate.add_argument("--round-id", required=True)
     validate.add_argument("--version-id", required=True)
+    validate.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
     _add_plugin_flags(validate)
 
     revalidate = rounds.add_parser(
@@ -689,7 +690,18 @@ def _add_research_loop_workflow(
         "--evidence-snapshot-id",
         help="corrected successor snapshot to recompute the Discovery evidence on",
     )
+    revalidate.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
     _add_plugin_flags(revalidate)
+
+    report = rounds.add_parser("report", help="render the operator Round report from committed receipts")
+    report.add_argument("--project", required=True, type=Path)
+    report.add_argument("--store", required=True, type=Path)
+    report.add_argument("--round-id", required=True)
+    report.add_argument("--html", type=Path, help="write HTML to this operator-owned path")
+    report.add_argument(
+        "--agent-root", type=Path, action="append", default=[],
+        help="exclude this agent-accessible path (repeatable)",
+    )
 
     reviewed = rounds.add_parser(
         "review", help="record the human approve, return or end decision for one version"
@@ -1413,6 +1425,10 @@ def _research_loop_command(args: argparse.Namespace) -> int:
                 plugin_config=args.plugin_config,
                 plugin_specs=args.plugin_specs,
             )
+        elif args.round_action == "report":
+            from prajnatrade.round_report import write_round_report
+
+            result = write_round_report(args.project, args.store, args.round_id, args.html, agent_roots=args.agent_root)
         elif args.round_action == "review":
             source = (
                 json.loads(args.input.read_text(encoding="utf-8"))
@@ -1482,6 +1498,13 @@ def _research_loop_command(args: argparse.Namespace) -> int:
                 args.reason,
                 json.loads(args.input.read_text(encoding="utf-8")),
             )
+        if (
+            args.round_action in {"validate", "revalidate"} and not args.no_html
+            and result.get("validation_id") and result.get("receipt_hash")
+        ):
+            from prajnatrade.round_report import refresh_round_report
+
+            refresh_round_report(args.project, args.store, args.round_id)
     except (ProtocolError, release.ReleaseRejection) as error:
         # Both the module's own ProtocolError and any release-layer refusal use
         # the shared renderer, so the protocol context is never dropped.

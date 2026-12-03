@@ -1989,6 +1989,28 @@ successor exists, pass `--evidence-snapshot-id` (`EVIDENCE_SNAPSHOT_AMBIGUOUS`).
 A completed revalidation supersedes the locked replay, so `round validate` on
 that version is refused with `REVALIDATION_SUPERSEDED`.
 
+#### Operator Round Validation report
+
+`round validate` and `round revalidate` refresh an offline HTML report after
+publishing a receipt, including replays and receipts with an unsuccessful
+outcome. The default path is `<store>/reports/round_<round-id>.html`. Pass
+`--no-html` to skip the refresh. A refresh error goes to stderr and the
+command keeps its original receipt and exit code.
+
+```sh
+prajnatrade round report --project ./strategy-A --store /trusted/evaluations \
+  --round-id "$ROUND"
+```
+
+The operator command can reconstruct the dashboard from committed evidence
+without reading a sealed snapshot, rerunning Validation, or spending a use.
+It shows each effective receipt and starts the trailing curves from the
+frozen account's opening basis. Use `--html /private/path/round.html` for
+an explicit export and `--agent-root` for any additional agent-accessible
+paths to exclude. Export paths must stay outside research projects and
+trusted evidence directories. New report directories use mode `0700` and
+reports use mode `0600`.
+
 #### 4. Review decisions and the current state
 
 Every version has exactly one current review state: `pending` (no decision yet),
