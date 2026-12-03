@@ -1,8 +1,11 @@
 """Durable text-file replacement for generated reports."""
 
+import fcntl
 import os
 import stat
+import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -13,6 +16,7 @@ def write_text_atomic(
     mode: int | None = None,
     reject_symlink: bool = False,
     require_unlinked: bool = False,
+    sync_directory: bool = True,
 ) -> None:
     """Write UTF-8 text through a synced same-directory temporary file."""
     destination = Path(path)
@@ -53,14 +57,82 @@ def write_text_atomic(
         if require_unlinked and latest is not None and latest.st_nlink != 1:
             raise ValueError("Controlled report output must be unlinked.")
         os.replace(staged_name, destination)
-        directory_fd = os.open(destination.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        if sync_directory:
+            directory_fd = os.open(destination.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     except BaseException:
         try:
             os.unlink(staged_name)
         except FileNotFoundError:
             pass
         raise
+
+
+def publish_report(
+    path: Path,
+    render: Callable[[], str],
+    *,
+    mode: int | None = None,
+    directory_mode: int | None = None,
+    validate: Callable[[Path], None] | None = None,
+) -> None:
+    """Read, render and atomically publish a report under its per-target lock."""
+    destination = path.absolute()
+    directory = destination.parent
+
+    def check_destination() -> None:
+        if validate is not None:
+            validate(destination)
+        if directory.is_symlink():
+            raise ValueError("Report directory cannot be a symbolic link.")
+        try:
+            info = destination.lstat()
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Report output must be an unlinked regular file.")
+
+    check_destination()
+    directory.mkdir(mode=directory_mode or 0o755, parents=True, exist_ok=True)
+    if directory_mode is not None and stat.S_IMODE(directory.stat().st_mode) != directory_mode:
+        raise ValueError(f"Report directory must have mode {directory_mode:04o}.")
+
+    lock = directory / f".{destination.name}.lock"
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not os.path.samestat(info, lock.lstat())
+        ):
+            raise ValueError("Report lock must be an unlinked regular file.")
+        check_destination()
+        html = render()
+        check_destination()
+        # The synced temporary file is complete before replacement. Replacement
+        # is the commit point and the last fallible publication step.
+        write_text_atomic(
+            destination, html, mode=mode, reject_symlink=True, require_unlinked=True,
+            sync_directory=False,
+        )
+    finally:
+        os.close(descriptor)
+
+
+def refresh_report(
+    path: Path,
+    render: Callable[[], str],
+    *,
+    mode: int | None = None,
+    directory_mode: int | None = None,
+    validate: Callable[[Path], None] | None = None,
+) -> None:
+    """Publish a post-commit report without changing the primary CLI receipt."""
+    try:
+        publish_report(path, render, mode=mode, directory_mode=directory_mode, validate=validate)
+    except Exception as error:
+        print(f"Could not refresh report {path}: {error}", file=sys.stderr)

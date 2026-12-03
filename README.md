@@ -763,6 +763,11 @@ definitions. A follow-up uses a fresh `submission_id` and may include a
 `parent_experiment_id` from the same Campaign. Submissions cannot override
 Campaign settings. Submit/status/resume print versioned JSON on stdout; rejected and
 failed requests return a nonzero exit code with a stable error and next action.
+On the first committed attempt and subsequent submit or resume calls returning
+a terminal receipt, the CLI refreshes `<project>/reports/discovery_report.html`.
+The offline page covers only committed Discovery evidence. Pass `--no-html`
+to leave the report untouched. A refresh error goes to stderr and leaves the
+existing report and CLI receipt intact.
 Results include only Discovery. Signals use the sealed total-return series and
 must be available before the next open. Execution uses unadjusted opens and
 applies the Campaign's all-or-none execution rule. NAV uses unadjusted closes,
