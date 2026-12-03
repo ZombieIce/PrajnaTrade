@@ -1,18 +1,9 @@
 """Offline presentation of pre-approval Discovery comparisons."""
 
-import html
 import math
 
-from prajnatrade.report_html_components import (
-    STYLE,
-    chart,
-    daily_details,
-    derived,
-    drawdown_points,
-    percent,
-    stats,
-    table,
-)
+from prajnatrade.performance_html import render_performance_html
+from prajnatrade.report_html_components import derived, percent, table
 
 
 def _number(value: object) -> bool:
@@ -49,34 +40,14 @@ def _label(group: dict) -> str:
     costs = group["costs"]
     start, end = group["basis"]["interval"]
     return (
-        f"Fee {costs.get('transaction_cost_bps')} bp / "
-        f"slippage {costs.get('slippage_bps')} bp · "
+        f"{costs.get('transaction_cost_bps'):g} bps fee / "
+        f"{costs.get('slippage_bps'):g} bps slippage · "
         f"{start or 'n/a'}–{end or 'n/a'} · {group['group_id'][:8]}"
     )
 
 
-def _group_panel(group: dict, by_id: dict[str, dict]) -> str:
+def _group_audit(group: dict, by_id: dict[str, dict]) -> str:
     items = [by_id[identifier] for identifier in group["experiment_ids"]]
-    series = []
-    for item in items:
-        candidate = item["candidate"] or {}
-        if item["baseline_status"] != "conflict":
-            series.append((
-                f"Candidate {item['experiment_id']}",
-                candidate.get("equity_curve") or [],
-            ))
-    if series:
-        baseline = next(
-            (item["baseline"] for item in items
-             if item["baseline_status"] != "conflict" and item["baseline"]),
-            None,
-        )
-        if baseline:
-            series.append(("Baseline (same-cost)", baseline.get("equity_curve") or []))
-    drawdowns = [
-        (name, drawdown_points(points, initial_peak=group["costs"].get("initial_cash")))
-        for name, points in series
-    ]
     metric_rows = []
     for item in items:
         candidate = item["candidate"] or {}
@@ -105,22 +76,7 @@ def _group_panel(group: dict, by_id: dict[str, dict]) -> str:
         [item["experiment_id"], *[rank(item["experiment_id"], metric) for metric in rank_metrics]]
         for item in items
     ]
-    warnings = [
-        f"{item['experiment_id']}: {'; '.join(item['basis_warnings'])}"
-        for item in items if item["basis_warnings"]
-    ]
     return "".join([
-        f'<section class="cost-panel" data-cost-group="{html.escape(group["group_id"], quote=True)}">',
-        f"<h2>{html.escape(_label(group))}</h2>",
-        "<p>Only this frozen basis and its same-cost baseline share these axes. "
-        "Conflicting baselines are not plotted; limited evidence is disclosed below.</p>",
-        chart(f"{_label(group)} NAV", series, wrap_legends=True),
-        chart(f"{_label(group)} Drawdown", drawdowns, drawdown=True, wrap_legends=True),
-        "<p>Drawdown curves use frozen initial cash and the displayed running peak; "
-        "if initial cash is unavailable they begin at the first displayed NAV. "
-        "After a valuation gap they remain unavailable.</p>",
-        daily_details("Daily NAV (recorded)", series),
-        daily_details("Daily drawdown (derived)", drawdowns),
         "<h3>Official metrics and derived display metrics</h3>",
         table([
             "Experiment", "Strategy", "total_return", "Annualized Return (derived)",
@@ -129,8 +85,6 @@ def _group_panel(group: dict, by_id: dict[str, dict]) -> str:
         ], metric_rows),
         "<h3>Within-group objective ranks</h3>",
         table(["Experiment", "Return", "|Drawdown|", "Sharpe", "Excess return"], rank_rows),
-        "<p>" + html.escape(" ".join(warnings)) + "</p>" if warnings else "",
-        "</section>",
     ])
 
 
@@ -252,7 +206,6 @@ def _validation_panel(comparison: dict) -> str:
     return "".join(
         [
             "<section>",
-            "<h2>Validation comparison</h2>",
             "<p>Existing read-only receipts only; no Validation is run, no quota is "
             "consumed, and no Validation daily curves are exported. No automatic "
             "candidate recommendation is made.</p>",
@@ -298,16 +251,52 @@ def _validation_panel(comparison: dict) -> str:
     )
 
 
-def render_preapproval_html(document: dict) -> str:
-    """Render isolated cost-group charts and objective rankings without network assets."""
+def _dashboard_groups(document: dict, charts: dict, by_id: dict, validated: set) -> tuple[list, list]:
+    warnings = []
+    panels = []
+    for group in document["cost_groups"]:
+        by_basis = {}
+        for identifier in group["experiment_ids"]:
+            evidence = charts[identifier]
+            series = {**evidence["candidate"], "validated": identifier in validated}
+            panel = by_basis.setdefault(evidence["basis"], {"candidates": [], "benchmark": None})
+            panel["candidates"].append(series)
+            if evidence["benchmark"]:
+                panel["benchmark"] = evidence["benchmark"]
+            item = by_id[identifier]
+            if series["excluded"]:
+                warnings.append(f"{identifier}: conflicting frozen Discovery evidence.")
+            warnings.extend(f"{identifier}: {warning}" for warning in item["basis_warnings"])
+            if any(point["normalized"] is None for point in series["points"]) and not series["excluded"]:
+                warnings.append(f"{identifier}: incomplete valuation evidence.")
+            if evidence["carried"]:
+                warnings.append(f'{identifier}: carry-forward valuation on {evidence["carried"]} session(s).')
+        for basis, panel in sorted(by_basis.items()):
+            label, basis_id = _label(group), group["group_id"]
+            if len(by_basis) > 1:
+                label += f" · {basis[:8]}"
+                basis_id += f"-{basis}"
+            series = panel["candidates"]
+            if panel["benchmark"]:
+                series = [panel["benchmark"], *series]
+            panels.append({
+                "label": label, "basis_id": basis_id,
+                "scope": group["basis"]["scope"], "interval": group["basis"]["interval"],
+                "series": series,
+            })
+    return panels, warnings
+
+
+def render_preapproval_html(document: dict, charts: dict) -> str:
+    """Render Discovery charts and the allowed aggregate evidence from the comparison."""
     groups = document["cost_groups"]
     by_id = {item["experiment_id"]: item for item in document["experiments"]}
     labels = {group["group_id"]: _label(group) for group in groups}
-    buttons = "".join(
-        f'<button type="button" data-cost-target="{html.escape(group["group_id"], quote=True)}">'
-        f'{html.escape(_label(group))}</button>'
-        for group in groups
-    )
+    validation = document.get("validation_comparison")
+    validated = {
+        item["experiment_id"] for item in validation["experiments"] if item["status"] == "validated"
+    } if validation else set()
+    panels, warnings = _dashboard_groups(document, charts, by_id, validated)
     reversal_rows = []
     issue_rows = []
     for comparison in document["stress_comparisons"]:
@@ -339,42 +328,35 @@ def render_preapproval_html(document: dict) -> str:
         ]
         for item in document["experiments"]
     ]
-    return "".join([
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">',
-        "<title>Pre-approval Discovery comparison</title>", STYLE,
-        "</head><body><h1>Pre-approval Discovery comparison</h1>",
-        stats([
-            ("Experiments", str(len(document["experiments"]))),
-            ("Cost groups", str(len(groups))),
-            ("Scope", ", ".join(sorted({str(item["scope"]) for item in by_id.values()}))),
-        ]),
-        "<p>Recorded Discovery evidence only; no automated recommendation. "
-        "Report-time hashes do not prove earlier database immutability.</p>",
-        "<h2>Evidence trust</h2>",
-        "<p>Cross-checks cover project-local frozen identity and configuration only, "
-        "not the historical Discovery result contents.</p>",
-        table(["Experiment", "Campaign evaluation hash verified", "Project/Campaign membership",
-               "Locked identity cross-check"], trust_rows),
-        '<nav aria-label="Select cost group">', buttons, "</nav>",
-        "<noscript>JavaScript is disabled; all cost groups are shown separately.</noscript>",
-        *[_group_panel(group, by_id) for group in groups],
-        "<h2>Ranking reversals</h2>",
-        table(["Base cost", "Stress cost", "Metric", "Base order", "Stress order",
-               "Flipped", "Unavailable reason"], reversal_rows),
-        "<h3>Strict pairing disclosures</h3>",
-        table(["Base cost", "Stress cost", "Experiment", "Reason"], issue_rows),
-        "<h3>Excluded group comparisons</h3>",
-        table(["Cost group", "Cost group", "Reason", "Differing basis"], excluded_rows),
-        *(
-            [_validation_panel(document["validation_comparison"])]
-            if "validation_comparison" in document else []
+    audit_sections = [
+        (
+            "Evidence trust",
+            "<p>This comparison records Discovery evidence without an automated recommendation. "
+            "Report-time hashes establish project-local frozen identity and configuration.</p>"
+            + table(["Experiment", "Campaign evaluation hash verified", "Project/Campaign membership",
+                     "Locked identity cross-check"], trust_rows),
         ),
-        """<script>
-(()=>{const buttons=[...document.querySelectorAll("[data-cost-target]")];
-const panels=[...document.querySelectorAll("[data-cost-group]")];
-function select(id){for(const panel of panels) panel.hidden=panel.dataset.costGroup!==id;
-for(const button of buttons) button.setAttribute("aria-pressed",String(button.dataset.costTarget===id));}
-for(const button of buttons) button.addEventListener("click",()=>select(button.dataset.costTarget));
-if(buttons.length) select(buttons[0].dataset.costTarget);})();
-</script></body></html>""",
-    ])
+        *[(f"Discovery metrics and ranks · {labels[group['group_id']]}", _group_audit(group, by_id))
+          for group in groups],
+        ("Ranking reversals", table(
+            ["Base cost", "Stress cost", "Metric", "Base order", "Stress order",
+             "Flipped", "Unavailable reason"], reversal_rows,
+        )),
+        ("Strict pairing disclosures", table(
+            ["Base cost", "Stress cost", "Experiment", "Reason"], issue_rows,
+        )),
+        ("Excluded group comparisons", table(
+            ["Cost group", "Cost group", "Reason", "Differing basis"], excluded_rows,
+        )),
+    ]
+    if validation is not None:
+        audit_sections.append(("Validation comparison", _validation_panel(validation)))
+    return render_performance_html(
+        "Pre-approval Discovery comparison",
+        [{
+            "label": "Selected experiments", "stage": "Discovery",
+            "status": f"{len(by_id)} succeeded", "groups": panels,
+        }],
+        warnings=warnings,
+        audit_sections=audit_sections,
+    )
