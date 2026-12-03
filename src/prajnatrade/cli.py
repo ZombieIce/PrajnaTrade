@@ -52,6 +52,7 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     submit = experiment_commands.add_parser("submit")
     submit.add_argument("--project", required=True, type=Path)
     submit.add_argument("--input", required=True, type=Path)
+    submit.add_argument("--no-html", action="store_true", help="skip the Discovery report refresh")
     if not agent_only:
         _add_plugin_flags(submit)
     for action in ("status", "resume"):
@@ -59,6 +60,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         lookup.add_argument("--project", required=True, type=Path)
         lookup.add_argument("--campaign-id", required=True)
         lookup.add_argument("--submission-id", required=True)
+        if action == "resume":
+            lookup.add_argument("--no-html", action="store_true", help="skip the Discovery report refresh")
     if not agent_only:
         compare = experiment_commands.add_parser(
             "compare", help="compare recorded Discovery experiments before approval"
@@ -116,6 +119,7 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         "--stage", required=True, choices=["validation", "final_holdout"]
     )
     evaluation_run.add_argument("--project", required=True, type=Path)
+    evaluation_run.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
 
     evaluation_status_parser = evaluation_commands.add_parser(
         "status", help="show the frozen plan, authorizations, ledger and records"
@@ -129,6 +133,11 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     evaluation_report.add_argument("--store", required=True, type=Path)
     evaluation_report.add_argument("--plan-id", required=True)
     evaluation_report.add_argument("--output", required=True, type=Path)
+    evaluation_report.add_argument("--project", type=Path, help="also exclude this research workspace")
+    evaluation_report.add_argument(
+        "--agent-root", type=Path, action="append", default=[],
+        help="exclude this agent-accessible path (repeatable)",
+    )
 
     release_parser = commands.add_parser(
         "release", help="approve frozen candidates and manage immutable release versions"
@@ -661,6 +670,7 @@ def _add_research_loop_workflow(
     validate.add_argument("--snapshot-store", required=True, type=Path)
     validate.add_argument("--round-id", required=True)
     validate.add_argument("--version-id", required=True)
+    validate.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
     _add_plugin_flags(validate)
 
     revalidate = rounds.add_parser(
@@ -680,7 +690,18 @@ def _add_research_loop_workflow(
         "--evidence-snapshot-id",
         help="corrected successor snapshot to recompute the Discovery evidence on",
     )
+    revalidate.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
     _add_plugin_flags(revalidate)
+
+    report = rounds.add_parser("report", help="render the operator Round report from committed receipts")
+    report.add_argument("--project", required=True, type=Path)
+    report.add_argument("--store", required=True, type=Path)
+    report.add_argument("--round-id", required=True)
+    report.add_argument("--html", type=Path, help="write HTML to this operator-owned path")
+    report.add_argument(
+        "--agent-root", type=Path, action="append", default=[],
+        help="exclude this agent-accessible path (repeatable)",
+    )
 
     reviewed = rounds.add_parser(
         "review", help="record the human approve, return or end decision for one version"
@@ -985,6 +1006,15 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 "schema_version": 1, "status": "failed",
                 "error": {"code": "PROJECT_ERROR", "phase": "project", "next_action": "inspect", "message": str(error)},
             }
+        if (
+            args.experiment_command in {"submit", "resume"}
+            and not args.no_html
+            and result["status"] in {"succeeded", "failed", "aborted"}
+            and "experiment_id" in result
+        ):
+            from prajnatrade.discovery_report import refresh_discovery_report
+
+            refresh_discovery_report(args.project)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 2 if result["status"] in {"failed", "rejected"} else 0
     try:
@@ -1395,6 +1425,10 @@ def _research_loop_command(args: argparse.Namespace) -> int:
                 plugin_config=args.plugin_config,
                 plugin_specs=args.plugin_specs,
             )
+        elif args.round_action == "report":
+            from prajnatrade.round_report import write_round_report
+
+            result = write_round_report(args.project, args.store, args.round_id, args.html, agent_roots=args.agent_root)
         elif args.round_action == "review":
             source = (
                 json.loads(args.input.read_text(encoding="utf-8"))
@@ -1464,6 +1498,13 @@ def _research_loop_command(args: argparse.Namespace) -> int:
                 args.reason,
                 json.loads(args.input.read_text(encoding="utf-8")),
             )
+        if (
+            args.round_action in {"validate", "revalidate"} and not args.no_html
+            and result.get("validation_id") and result.get("receipt_hash")
+        ):
+            from prajnatrade.round_report import refresh_round_report
+
+            refresh_round_report(args.project, args.store, args.round_id)
     except (ProtocolError, release.ReleaseRejection) as error:
         # Both the module's own ProtocolError and any release-layer refusal use
         # the shared renderer, so the protocol context is never dropped.
@@ -1601,13 +1642,17 @@ def _evaluation_command(args: argparse.Namespace, *, agent_only: bool) -> int:
             from prajnatrade.evaluation_report import write_evaluation_report
 
             result = write_evaluation_report(
-                args.store, args.plan_id, args.output
+                args.store, args.plan_id, args.output, project=args.project, agent_roots=args.agent_root,
             )
         else:
             result = run_evaluation(
                 args.store, args.snapshot_store, args.project,
                 args.plan_id, args.stage,
             )
+            if not args.no_html:
+                from prajnatrade.evaluation_report import refresh_evaluation_report
+
+                refresh_evaluation_report(args.store, args.plan_id, args.project)
     except EvaluationRejection as error:
         result = {
             "schema_version": 1,

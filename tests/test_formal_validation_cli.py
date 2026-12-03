@@ -220,6 +220,7 @@ def add_version(
     scenario: dict,
     *,
     submission_id: str = "v2",
+    family: str = "momentum",
     parameters: dict | None = None,
 ) -> dict:
     """Lock a second version in the same round (another candidate experiment)."""
@@ -228,7 +229,7 @@ def add_version(
         scenario["project"],
         scenario["campaign"]["campaign_id"],
         submission_id=f"experiment-{submission_id}",
-        family="momentum",
+        family=family,
         parameters=parameters if parameters is not None else {"lookback": 2, "top_k": 2, "cash_if_negative": False},
     )
     version = ok(
@@ -1572,8 +1573,31 @@ def test_late_suspension_pause_is_audited_and_keeps_discovery_day_eligible(
         decision_policy=policy,
     )
 
+    fixed_report = scenario["project"] / "reports" / "discovery_report.html"
+    comparison_json = tmp_path / "discovery-pause-comparison.json"
+    comparison_html = tmp_path / "discovery-pause-comparison.html"
+    comparison_candidate = submit_locked_experiment(
+        tmp_path, scenario["project"], scenario["campaign"]["campaign_id"],
+        submission_id="pause-comparison", family="equal_weight", parameters={},
+    )
+    ok(cli(
+        "experiment", "compare", "--project", str(scenario["project"]),
+        "--experiment-id", scenario["experiment"]["experiment_id"],
+        "--experiment-id", comparison_candidate["experiment_id"],
+        "--output", str(comparison_json), "--html", str(comparison_html),
+    ))
+    for path in (fixed_report, comparison_html):
+        page = path.read_text(encoding="utf-8")
+        audit = page.split(" · Signal-pause audit</summary>", 1)[1].split("</details>", 1)[0]
+        assert "non_trading_status:suspended" in audit
+        assert f"{late_day}T16:00:00+08:00" in audit
+        assert "paused_signal_days" in audit
+    assert "paused_signal_days" not in comparison_json.read_text(encoding="utf-8")
+
     receipt = ok(validate_current(scenario))
     assert receipt["outcome"] == "passed"
+    report = scenario["store"] / "reports" / f'round_{scenario["opened"]["round_id"]}.html'
+    assert "<details><summary>Version v1 · Signal-pause audit</summary>" in report.read_text(encoding="utf-8")
     pauses = receipt["discovery_precheck"]["signal_pauses"]
     assert pauses["status"] == "verified"
     precheck = receipt["discovery_precheck"]["scoring_prerequisites"]

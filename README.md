@@ -763,6 +763,11 @@ definitions. A follow-up uses a fresh `submission_id` and may include a
 `parent_experiment_id` from the same Campaign. Submissions cannot override
 Campaign settings. Submit/status/resume print versioned JSON on stdout; rejected and
 failed requests return a nonzero exit code with a stable error and next action.
+On the first committed attempt and subsequent submit or resume calls returning
+a terminal receipt, the CLI refreshes `<project>/reports/discovery_report.html`.
+The offline page covers only committed Discovery evidence. Pass `--no-html`
+to leave the report untouched. A refresh error goes to stderr and leaves the
+existing report and CLI receipt intact.
 Results include only Discovery. Signals use the sealed total-return series and
 must be available before the next open. Execution uses unadjusted opens and
 applies the Campaign's all-or-none execution rule. NAV uses unadjusted closes,
@@ -1984,6 +1989,36 @@ successor exists, pass `--evidence-snapshot-id` (`EVIDENCE_SNAPSHOT_AMBIGUOUS`).
 A completed revalidation supersedes the locked replay, so `round validate` on
 that version is refused with `REVALIDATION_SUPERSEDED`.
 
+#### Operator Round Validation report
+
+`round validate` and `round revalidate` refresh an offline HTML report after
+publishing a receipt, including replays and receipts with an unsuccessful
+outcome. The default path is `<store>/reports/round_<round-id>.html`. Pass
+`--no-html` to skip the refresh. A refresh error goes to stderr and the
+command keeps its original receipt and exit code.
+
+```sh
+prajnatrade round report --project ./strategy-A --store /trusted/evaluations \
+  --round-id "$ROUND"
+```
+
+Use the view selector to inspect Independent Validation or Discovery. When
+the effective receipt verifies that both scored intervals meet at the frozen
+70/30 split, the Discovery + Validation view shows independently funded
+accounts linked by their returns. The separate views retain the recorded
+metrics. If either boundary valuation or a required fingerprint is missing,
+the dashboard identifies the affected version and keeps the independent
+views available.
+
+The operator command can reconstruct the dashboard from committed evidence
+without reading a sealed snapshot, rerunning Validation, or spending a use.
+It shows each effective receipt and starts the trailing curves from the
+frozen account's opening basis. Use `--html /private/path/round.html` for
+an explicit export and `--agent-root` for any additional agent-accessible
+paths to exclude. Export paths must stay outside research projects and
+trusted evidence directories. New report directories use mode `0700` and
+reports use mode `0600`.
+
 #### 4. Review decisions and the current state
 
 Every version has exactly one current review state: `pending` (no decision yet),
@@ -2691,6 +2726,12 @@ isolation) is not a strategy failure and publishes no strategy receipt.
 
 #### 7. Controlled report (operator only)
 
+After a Validation or Final Holdout receipt commits, `evaluation run` refreshes
+`<store>/reports/evaluation_<plan-id>.html`. Use `evaluation run --no-html` to
+skip the refresh. The reports directory is private (mode `0700`) and files use
+mode `0600`. A refresh error is reported on stderr and leaves the previous
+report and the evaluation receipt intact.
+
 ```sh
 prajnatrade evaluation report --store /trusted/evaluations \
   --plan-id <plan-id> --output report.html   # or report.json
@@ -2705,12 +2746,18 @@ snapshot / partition fingerprints, both authorizations and query receipts
 (including rejected and aborted requests), coverage gaps, every preregistered
 threshold with actual value and verdict, base-vs-stress candidate and
 equal-weight baseline results, the legal parameter neighbourhood with
-exclusions, point-in-time market regimes with sample counts, and inline SVG NAV
-and drawdown curves for candidate and baseline at both cost scenarios. Missing
-evidence is rendered as *not approved / incomplete*; the report always states
-that it does not grant admission. `.html` and `.json` contain the same
-report data and are deterministic for the same stored records (the report has a
-content hash and no wall-clock timestamps).
+exclusions, and point-in-time market regimes with sample counts. The offline
+interactive HTML shows independent Validation and Final Holdout curves with Base
+and Stress cost scenarios. Its tables and audit sections remain readable with
+JavaScript disabled. The filename suffix selects HTML or the existing JSON
+report, and both are deterministic for the same stored records.
+
+Export to an operator-controlled location outside research projects and agent
+paths. Use `--project` to identify an additional research workspace and repeat
+`--agent-root` to exclude additional agent-accessible directories. Inside the
+trusted store, exports must go under `reports/`. The report records incomplete
+evidence and the official stage verdicts. Admission requires its own release
+workflow.
 
 The operator view is `prajnatrade evaluation status --store <store>
 --plan-id <plan-id>`: the frozen plan, both authorizations, per-stage query

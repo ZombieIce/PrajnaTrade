@@ -618,6 +618,15 @@ def test_experiment_does_not_substitute_missing_open_or_close_prices(tmp_path: P
         and gap["reason"] == "missing_or_unconfirmed_unadjusted_close"
         for gap in discovery["gaps"]["valuation"]
     )
+    report = (project / "reports" / "discovery_report.html").read_text()
+    assert "incomplete valuation on 1 session(s)" in report
+    chart_data = json.loads(report.split('id="performance-data">', 1)[1].split("</script>", 1)[0])
+    candidate = next(
+        series for group in chart_data["sections"][0]["groups"] for series in group["series"]
+        if series["id"] == result["experiment_id"]
+    )
+    gap_point = next(point for point in candidate["points"] if point["date"] == "2024-01-04")
+    assert all(gap_point[metric] is None for metric in ("drawdown", "excess_pp", "nav", "normalized"))
     curve = discovery["equity_curve"]
     expected_adjacent_observations = sum(
         left["nav"] is not None and right["nav"] is not None
@@ -758,6 +767,8 @@ def test_replacement_client_resumes_once_and_matches_uninterrupted_run(tmp_path:
     assert replay["experiment_id"] == live["experiment_id"]
     assert replay["status"] == "failed"
     assert replay["budget"] == interrupted["budget"]
+    report = project / "reports" / "discovery_report.html"
+    assert "Discovery failed (EXECUTION_INTERRUPTED)" in report.read_text()
 
     payload["submission_id"] = "new"
     request.write_text(json.dumps(payload), encoding="utf-8")
@@ -777,6 +788,8 @@ def test_replacement_client_resumes_once_and_matches_uninterrupted_run(tmp_path:
     assert resumed["experiment_id"] == live["experiment_id"]
     assert resumed["submission_id"] == "interrupted"
     assert "error" not in resumed
+    assert "Discovery failed (EXECUTION_INTERRUPTED)" not in report.read_text()
+    assert str(resumed["experiment_id"]) in report.read_text()
     assert resumed["budget"]["attempts_remaining"] == 0
     assert 0 < resumed["budget"]["execution_seconds_remaining"] < interrupted["budget"]["execution_seconds_remaining"]
 

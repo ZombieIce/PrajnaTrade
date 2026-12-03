@@ -3314,8 +3314,15 @@ def _round_budget(kickoff: dict[str, Any], used: int) -> dict[str, int]:
     return {"limit": limit, "used": used, "remaining": limit - used}
 
 
-def _validation_rows(store: Path, round_id: str) -> list[dict[str, Any]]:
-    connection = _ledger(store / "queries.sqlite")
+def _validation_rows(
+    store: Path, round_id: str, *, read_only: bool = False,
+) -> list[dict[str, Any]]:
+    database = store / "queries.sqlite"
+    if read_only:
+        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)
+        connection.row_factory = sqlite3.Row
+    else:
+        connection = _ledger(database)
     try:
         return [dict(row) for row in connection.execute(
             "SELECT * FROM validation_queries WHERE round_id = ? ORDER BY debited_at",
@@ -3774,15 +3781,13 @@ def run_research_validation(
 
 
 def _selected_validation(
-    store: Path, round_id: str, evaluation_id: str
+    store: Path, round_id: str, evaluation_id: str, *, read_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     from prajnatrade.research_direction import load_kickoff
 
     kickoff = load_kickoff(store, round_id)
-    row = next(
-        (row for row in _validation_rows(store, round_id) if row["evaluation_id"] == evaluation_id),
-        None,
-    )
+    rows = _validation_rows(store, round_id, read_only=read_only)
+    row = next((row for row in rows if row["evaluation_id"] == evaluation_id), None)
     if row is None or row["status"] != "completed":
         raise _EvidenceProblem(
             "VALIDATION_EVIDENCE_INVALID", "The round has no completed Validation for this ID.",
@@ -3796,10 +3801,14 @@ def selected_validation_evidence(
     round_id: str,
     evaluation_id: str,
     candidate: dict[str, Any],
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Verify the selected Validation record, immutable debit and Holdout prior export."""
     try:
-        plan, record, authorization, row = _selected_validation(_store(store), round_id, evaluation_id)
+        plan, record, authorization, row = _selected_validation(
+            _store(store, read_only=read_only), round_id, evaluation_id, read_only=read_only,
+        )
         compared = plan["candidate"]
         keys = ("project_id", "campaign_id", "experiment_id", "submission_id", "snapshot_id",
                 "strategy", "parameters", "fingerprints", "evaluation", "execution_rules")

@@ -1,6 +1,7 @@
 """Synthetic fixtures exercise the schema-v2 protected input contract."""
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -28,9 +29,15 @@ def test_schema_v2_reports_historical_scope_and_separate_automatic_admission(tmp
     assert result["release"]["status"] == "enabled"
     assert result["release"]["artifact"]["scope"] == "real"
 
+    # Simulate a ledger with the original direction-bound records only.
+    ledger = store / "queries.sqlite"
+    with sqlite3.connect(ledger) as connection:
+        connection.execute("DROP TABLE evaluations")
+    committed = ledger.read_bytes()
     report_path = tmp_path / "controlled.json"
     ok(cli("evaluation", "report", "--store", str(store), "--plan-id", approval["plan_id"],
            "--output", str(report_path)))
+    assert ledger.read_bytes() == committed
     report = json.loads(report_path.read_text())
     assert report["scope"] == "real"
     assert report["workflow"] == "research_holdout"

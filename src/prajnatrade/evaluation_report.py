@@ -4,7 +4,7 @@
 the stored authorizations, the query ledger, rejected-request audits and the
 immutable evaluation records; it never re-runs an evaluation, never opens a
 sealed snapshot partition and never debits a query.  The same report data is
-rendered to deterministic HTML (inline SVG curves) or JSON.
+rendered to deterministic interactive offline HTML or JSON.
 
 Missing evidence is rendered as *evidence incomplete*; a changed or missing
 record is an explicit error instead of a silent fallback.  The verdict names
@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import sqlite3
-import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from prajnatrade import protected_eval, snapshot
+from prajnatrade.controlled_report_io import publish_controlled_report, refresh_controlled_report
+from prajnatrade.performance_html import performance_series, render_performance_html
 
 REPORT_SCHEMA_VERSION = 1
 REPORT_KIND = "controlled_evaluation_report"
@@ -47,9 +48,10 @@ def _ledger_rows(store: Path) -> dict[str, list[dict[str, Any]]]:
     database = store / "queries.sqlite"
     if not database.is_file():
         return empty
-    connection = sqlite3.connect(database, timeout=30)
+    connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)
     connection.row_factory = sqlite3.Row
     try:
+        connection.execute("BEGIN")
         consumed = [
             dict(row)
             for row in connection.execute(
@@ -334,6 +336,7 @@ def _research_report_evidence(store: Path, plan: dict) -> tuple[dict, dict, dict
     selected = plan["candidate"]["research_selection"]
     proof = protected_eval.selected_validation_evidence(
         store, selected["round_id"], selected["validation_evaluation_id"], plan["candidate"],
+        read_only=True,
     )
     validation = proof["record"]
     authorization = research_holdout.load_authorization(store, plan["plan_id"])
@@ -383,9 +386,8 @@ def _query_receipt(plan: dict, stage: str, debit: dict | None) -> dict:
     }
 
 
-def build_evaluation_report(store: str | Path, plan_id: str) -> dict[str, Any]:
-    """Assemble the controlled report data from immutable stored evidence."""
-    eval_store = protected_eval._store(store)
+def _read_evaluation_report(store: str | Path, plan_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    eval_store = protected_eval.evaluation_store(store, read_only=True)
     plan = protected_eval.load_plan(eval_store, plan_id)
     context = {}
     if plan.get("workflow") == "research_holdout":
@@ -469,11 +471,17 @@ def build_evaluation_report(store: str | Path, plan_id: str) -> dict[str, Any]:
         "verdict": verdict,
     }
     body["report_hash"] = snapshot._hash(body)
-    return body
+    return body, plan
+
+
+def build_evaluation_report(store: str | Path, plan_id: str) -> dict[str, Any]:
+    """Assemble the controlled report data from immutable stored evidence."""
+    report, _ = _read_evaluation_report(store, plan_id)
+    return report
 
 
 # ---------------------------------------------------------------------------
-# HTML rendering (inline SVG, deterministic)
+# HTML rendering and audit sections
 # ---------------------------------------------------------------------------
 
 
@@ -509,73 +517,6 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
         for row in rows
     )
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
-
-
-def _svg_plot(points: list[tuple[str, float]], color: str, label: str) -> str:
-    values = [(date, float(value)) for date, value in points if value is not None]
-    if len(values) < 2:
-        return (
-            f'<p class="muted">Insufficient points for the {_esc(label)} curve.</p>'
-        )
-    width, height, margin = 700, 180, 12
-    numbers = [value for _, value in values]
-    low, high = min(numbers), max(numbers)
-    spread = high - low or 1.0
-    plotted = []
-    for index, (_date, value) in enumerate(values):
-        x = margin + (width - 2 * margin) * index / max(1, len(values) - 1)
-        y = height - margin - (height - 2 * margin) * (value - low) / spread
-        plotted.append(f"{x:.1f},{y:.1f}")
-    return (
-        f'<svg viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="{_esc(label)}">'
-        f'<polyline points="{" ".join(plotted)}" fill="none" '
-        f'stroke="{color}" stroke-width="2.5"/>'
-        "</svg>"
-    )
-
-
-def _curve_sections(stage: str, section: dict[str, Any]) -> str:
-    label = STAGE_LABELS[stage]
-    curves = section.get("curves")
-    if not isinstance(curves, dict):
-        return (
-            f'<h3>NAV and drawdown curves — {_esc(label)}</h3>'
-            f'<p class="muted">{_esc(label)} NAV/drawdown curves are missing.</p>'
-        )
-    parts = [f"<h3>NAV and drawdown curves — {_esc(label)}</h3>"]
-    for side, side_label in (
-        ("candidate", "Candidate"),
-        ("baseline", "Equal-weight baseline"),
-    ):
-        for cost in ("base", "stress"):
-            points = curves.get(side, {}).get(cost)
-            if not isinstance(points, list) or not points:
-                parts.append(
-                    f'<p class="muted">The {_esc(side_label)} {_esc(cost)} curve is missing.</p>'
-                )
-                continue
-            nav = [(point.get("date"), point.get("nav")) for point in points]
-            drawdown = [
-                (point.get("date"), point.get("drawdown")) for point in points
-            ]
-            parts.append(f"<h5>{_esc(side_label)} {_esc(cost)} NAV</h5>")
-            parts.append(
-                _svg_plot(
-                    nav,
-                    "#2665a8",
-                    f"{side_label} {cost} NAV over {label} sessions",
-                )
-            )
-            parts.append(f"<h5>{_esc(side_label)} {_esc(cost)} drawdown</h5>")
-            parts.append(
-                _svg_plot(
-                    drawdown,
-                    "#c14444",
-                    f"{side_label} {cost} drawdown over {label} sessions",
-                )
-            )
-    return "".join(parts)
 
 
 def _coverage_section(stage: str, section: dict[str, Any]) -> str:
@@ -833,7 +774,6 @@ def _evidence_section(stage: str, section: dict[str, Any]) -> str:
         _cost_stress_section(stage, section),
         _neighbourhood_section(stage, section),
         _regimes_section(stage, section),
-        _curve_sections(stage, section),
     ]
     return "".join(parts)
 
@@ -880,93 +820,82 @@ def _authorization_section(
     )
 
 
-def _style() -> str:
-    return (
-        "<style>"
-        "body{font-family:system-ui,sans-serif;margin:0;color:#1d2733;background:#f7f8fa}"
-        "main{max-width:980px;margin:0 auto;padding:2rem}"
-        "h1{font-size:1.6rem}h2{margin-top:2.2rem;border-bottom:1px solid #d7dbe0}"
-        "h3,h4,h5{margin-bottom:.4rem}"
-        "table{border-collapse:collapse;width:100%;margin:.6rem 0;font-size:.85rem}"
-        "th,td{border:1px solid #d7dbe0;padding:.35rem .5rem;text-align:left;vertical-align:top}"
-        "th{background:#eef1f4}"
-        "dl{display:grid;grid-template-columns:18rem 1fr;gap:.2rem .8rem;margin:.4rem 0}"
-        "dt{font-weight:600}dd{margin:0;overflow-wrap:anywhere}"
-        ".badge{display:inline-block;background:#1d2733;color:#fff;padding:.15rem .5rem;border-radius:.2rem}"
-        ".statement{background:#fff4d6;border-left:4px solid #b8860b;padding:.6rem .8rem}"
-        ".verdict{font-weight:600}.missing{color:#a12a2a}"
-        ".muted{color:#5a6672}pre{white-space:pre-wrap;overflow-wrap:anywhere}"
-        "svg{width:100%;height:auto;background:#fff;border:1px solid #e2e6ea}"
-        "</style>"
-    )
+def _performance_section(
+    report: dict[str, Any], stage: str, benchmark_name: str,
+) -> dict[str, Any]:
+    evidence = report["stages"][stage]
+    partition = report["partition_fingerprints"][stage]
+    execution = report["execution"]
+    curves = evidence.get("curves") or {}
+    metrics = evidence.get("cost_stress") or {}
+    label = STAGE_LABELS[stage]
+    status = "aborted" if evidence.get("aborted") else evidence.get("outcome") or "pending"
+    interval = [partition.get("start"), partition.get("end")]
+    groups = []
+    if curves:
+        for basis in ("base", "stress"):
+            costs = execution[f"{basis}_costs"]
+            fee, slippage = costs["transaction_cost_bps"], costs["slippage_bps"]
+            # The plan fingerprint binds the benchmark, rules, snapshot and
+            # partition descriptors. Stages and cost bases stay independent.
+            basis_id = f"{report['plan_hash']}-{stage}-{basis}"
+            groups.append({
+                "basis_id": basis_id,
+                "label": f"{basis.title()} · {fee:g} bps fee / {slippage:g} bps slippage",
+                "interval": interval,
+                "series": [
+                    performance_series(
+                        name, curves.get(side, {}).get(basis) or (),
+                        initial_cash=execution["initial_cash"],
+                        metrics=(metrics.get(basis) or {}).get(side),
+                        sessions=curves.get("sessions") or (),
+                        role=role, series_id=f"{basis_id}-{side}", status=status,
+                        validated=stage == protected_eval.VALIDATION_STAGE and side == "candidate",
+                    )
+                    for side, name, role in (
+                        ("candidate", "Candidate", "candidate"),
+                        ("baseline", benchmark_name, "benchmark"),
+                    )
+                ],
+            })
+    return {
+        "label": f"NAV and drawdown curves — {label}",
+        "stage": label,
+        "scope": report["scope"],
+        "status": status,
+        "interval": interval,
+        "groups": groups,
+        "disclosure": "Discovery curves are unavailable in this report. Protected stages start independently.",
+    }
 
 
-def render_report_html(report: dict[str, Any]) -> str:
+def _audit_sections(report: dict[str, Any]) -> list[tuple[str, str]]:
     verdict = report["verdict"]
-    state = (
-        "Evidence complete"
-        if verdict["evidence_complete"]
-        else "Evidence incomplete"
-    )
-    stages_state = (
-        "All stages passed"
-        if verdict["all_stages_passed"]
-        else "Not all stages passed"
-    )
-    parts = [
-        "<!doctype html>",
-        '<html lang="en"><head><meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>PrajnaTrade controlled evaluation report — {_esc(report['plan_id'])}</title>",
-        _style(),
-        "</head><body><main>",
-        "<header>",
-        "<h1>PrajnaTrade controlled evaluation report</h1>",
-        '<p class="badge">SYNTHETIC DATA — ENGINEERING EVIDENCE ONLY</p>'
-        if report["scope"] == "synthetic" else '<p class="badge">REAL HISTORICAL DATA</p>',
-        f'<p class="statement">{_esc(report["verdict"]["statement"])}</p>',
-        f'<p class="verdict">{state} · {stages_state} · '
-        "Admission: not granted</p>",
-        "</header>",
-        "<section><h2>Verdict</h2>",
-        _definition_list(
-            [
-                ("Evidence complete", verdict["evidence_complete"]),
-                ("All stages passed", verdict["all_stages_passed"]),
-                ("Evidence incomplete", verdict["incomplete"]),
-                ("Admission", verdict["admission"]),
-                ("Report hash", report.get("report_hash")),
-                ("Scope", report.get("scope")),
-                ("Kind", report.get("kind")),
-            ]
-        ),
-    ]
-    blockers = report["verdict"]["blockers"]
-    if blockers:
-        parts.append("<h3>Blockers</h3><ul>")
-        parts.extend(f"<li>{_esc(blocker)}</li>" for blocker in blockers)
-        parts.append("</ul>")
-    else:
-        parts.append("<p>No blocking evidence gaps were found in the stored records.</p>")
-    parts.append("</section>")
-
+    audits = [(
+        "Verdict and admission",
+        f"<p>{_esc(verdict['statement'])}</p>"
+        + _definition_list([
+            ("Evidence complete", verdict["evidence_complete"]),
+            ("All stages passed", verdict["all_stages_passed"]),
+            ("Evidence incomplete", verdict["incomplete"]),
+            ("Admission", verdict["admission"]),
+            ("Report hash", report.get("report_hash")),
+            ("Scope", report.get("scope")),
+            ("Kind", report.get("kind")),
+        ]),
+    )]
     if report.get("workflow") == "research_holdout":
-        parts.extend((
-            "<section><h2>Research selection</h2>",
-            _definition_list([
-                ("Workflow", report["workflow"]),
-                ("Direction ID", report["direction_id"]),
-                ("Round ID", report["round_id"]),
-                ("Selection summary", report["selection_summary"]),
-                ("Validation binding", report["validation_binding"]),
-                ("Holdout eligibility blockers", report["holdout_blockers"]),
-                ("Prior Holdout exposures at debit", report["holdout_prior_exposures"]),
-            ]),
-            "</section>",
-        ))
+        audits.append(("Research selection", _definition_list([
+            ("Workflow", report["workflow"]),
+            ("Direction ID", report["direction_id"]),
+            ("Round ID", report["round_id"]),
+            ("Selection summary", report["selection_summary"]),
+            ("Validation binding", report["validation_binding"]),
+            ("Holdout eligibility blockers", report["holdout_blockers"]),
+            ("Prior Holdout exposures at debit", report["holdout_prior_exposures"]),
+        ])))
 
-    parts.append("<section><h2>Fingerprints</h2>")
-    fingerprint_items = [
+    fingerprints = [
         ("Plan id", report["plan_id"]),
         ("Plan hash", report["plan_hash"]),
         ("Candidate id", report["candidate_id"]),
@@ -976,111 +905,96 @@ def render_report_html(report: dict[str, Any]) -> str:
     ]
     for stage in STAGES:
         descriptor = report["partition_fingerprints"][stage]
-        fingerprint_items.extend(
-            [
-                (f"{STAGE_LABELS[stage]} partition", stage),
-                (f"{STAGE_LABELS[stage]} start", descriptor.get("start")),
-                (f"{STAGE_LABELS[stage]} end", descriptor.get("end")),
-                (f"{STAGE_LABELS[stage]} sessions", descriptor.get("sessions")),
-                (
-                    f"{STAGE_LABELS[stage]} content hash",
-                    descriptor.get("content_hash"),
-                ),
-            ]
-        )
-    execution = report.get("execution") or {}
-    fingerprint_items.extend(
-        [
-            ("Initial cash", execution.get("initial_cash")),
-            ("Base costs", execution.get("base_costs")),
-            ("Stress costs", execution.get("stress_costs")),
-            ("Signal window sessions", execution.get("signal_window_sessions")),
-            ("Execution rules", execution.get("execution_rules")),
-            ("Minimum samples", execution.get("minimum_samples")),
-            ("Regime definition", execution.get("regimes")),
-        ]
-    )
-    parts.append(_definition_list(fingerprint_items))
-    parts.append("</section>")
+        label = STAGE_LABELS[stage]
+        fingerprints.extend([
+            (f"{label} partition", stage),
+            (f"{label} start", descriptor.get("start")),
+            (f"{label} end", descriptor.get("end")),
+            (f"{label} sessions", descriptor.get("sessions")),
+            (f"{label} content hash", descriptor.get("content_hash")),
+        ])
+    execution = report["execution"]
+    fingerprints.extend([
+        ("Initial cash", execution.get("initial_cash")),
+        ("Base costs", execution.get("base_costs")),
+        ("Stress costs", execution.get("stress_costs")),
+        ("Signal window sessions", execution.get("signal_window_sessions")),
+        ("Execution rules", execution.get("execution_rules")),
+        ("Minimum samples", execution.get("minimum_samples")),
+        ("Regime definition", execution.get("regimes")),
+    ])
+    audits.append(("Fingerprints", _definition_list(fingerprints)))
 
-    parts.append("<section><h2>Authorizations and query receipts</h2>")
-    for stage in STAGES:
-        parts.append(
-            _authorization_section(
-                stage,
-                report["authorizations"][stage],
-                report["query_receipts"][stage],
-            )
-        )
-    parts.append("<h3>Rejected requests</h3>")
+    auth = "".join(
+        _authorization_section(stage, report["authorizations"][stage], report["query_receipts"][stage])
+        for stage in STAGES
+    )
     rejected = report.get("rejected_requests") or []
     if rejected:
-        parts.append(
-            _table(
-                [
-                    "Received at",
-                    "Command",
-                    "Stage",
-                    "Code",
-                    "Message",
-                    "Sealed source opened",
-                    "Query debited",
-                ],
-                [
-                    [
-                        item.get("received_at"),
-                        item.get("command"),
-                        item.get("stage"),
-                        item.get("code"),
-                        item.get("message"),
-                        item.get("opened_protected_source"),
-                        item.get("query_debited"),
-                    ]
-                    for item in rejected
-                ],
-            )
+        auth += _table(
+            ["Received at", "Command", "Stage", "Code", "Message", "Sealed source opened", "Query debited"],
+            [
+                [item.get(key) for key in (
+                    "received_at", "command", "stage", "code", "message",
+                    "opened_protected_source", "query_debited",
+                )]
+                for item in rejected
+            ],
         )
     else:
-        parts.append(
-            '<p class="muted">No rejected requests are recorded for this plan.</p>'
-        )
-    parts.append("</section>")
-
-    for stage in STAGES:
-        parts.append(
-            f"<section>{_evidence_section(stage, report['stages'][stage])}</section>"
-        )
-
-    parts.append("<section><h2>Limitations</h2><ul>")
-    parts.append(
-        "<li>Synthetic data is engineering evidence only and never market performance.</li>"
+        auth += "<p>No rejected requests are recorded for this plan.</p>"
+    audits.append(("Authorizations and query receipts", auth))
+    audits.extend(
+        (f"{STAGE_LABELS[stage]} evidence", _evidence_section(stage, report["stages"][stage]))
+        for stage in STAGES
     )
-    parts.append(
-        "<li>The report is rendered from immutable stored records; no evaluation was re-run.</li>"
-    )
-    parts.append(
-        "<li>Holdout evidence is reviewed on the trusted side only; the research side "
-        "receives a constant receipt.</li>"
-    )
-    parts.append("</ul></section>")
-    parts.append("</main></body></html>")
-    return "\n".join(parts) + "\n"
+    audits.append(("Limitations", (
+        "<ul><li>Synthetic data is engineering evidence only.</li>"
+        "<li>The report comes from immutable stored records.</li>"
+        "<li>The research side receives a constant Holdout receipt.</li></ul>"
+    )))
+    return audits
 
 
-def _write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=path.parent, delete=False
-    ) as staged:
-        staged.write(text)
-        staged.flush()
-        os.fsync(staged.fileno())
-        staged_name = staged.name
-    os.replace(staged_name, path)
+def render_report_html(
+    report: dict[str, Any], *, benchmark_name: str = "Equal-weight baseline",
+) -> str:
+    """Render the two protected stages independently using the shared dashboard."""
+    verdict = report["verdict"]
+    sections = [_performance_section(report, stage, benchmark_name) for stage in STAGES]
+    official_verdict = " · ".join((
+        "Evidence complete" if verdict["evidence_complete"] else "Evidence incomplete",
+        "All stages passed" if verdict["all_stages_passed"] else "Not all stages passed",
+    ))
+    for section in sections:
+        section["status"] = f"{section['status']} · {official_verdict}"
+    warnings = list(verdict["blockers"])
+    return render_performance_html(
+        "PrajnaTrade controlled evaluation report", sections, warnings=warnings,
+        audit_sections=_audit_sections(report),
+    )
+
+
+def _render_evaluation_html(report: dict[str, Any], plan: dict[str, Any]) -> str:
+    baseline = plan["baseline"]
+    name = baseline.get("name")
+    if not name and baseline.get("method") == "equal_weight_buy_and_hold":
+        name = "Equal-weight baseline"
+    return render_report_html(report, benchmark_name=name or "Benchmark")
+
+
+def refresh_evaluation_report(store: Path, plan_id: str, project: Path) -> None:
+    """Refresh the trusted dashboard after a protected evaluation returns its receipt."""
+    path = store / "reports" / f"evaluation_{plan_id}.html"
+    refresh_controlled_report(
+        path, lambda: _render_evaluation_html(*_read_evaluation_report(store, plan_id)),
+        store=store, project=project,
+    )
 
 
 def write_evaluation_report(
-    store: str | Path, plan_id: str, output: str | Path
+    store: str | Path, plan_id: str, output: str | Path, *,
+    project: Path | None = None, agent_roots: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Render and write the controlled report; return an operator summary."""
     output = Path(output)
@@ -1091,12 +1005,22 @@ def write_evaluation_report(
         report_format = "json"
     else:
         raise ValueError("Report output must end with .html or .json.")
-    report = build_evaluation_report(store, plan_id)
-    if report_format == "html":
-        text = render_report_html(report)
-    else:
-        text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    _write_text(output, text)
+    # Keep the existing PLAN_NOT_FOUND response without creating the input
+    # store or an output directory for a missing store.
+    if not Path(store).exists():
+        protected_eval.load_plan(protected_eval.evaluation_store(store, read_only=True), plan_id)
+    report: dict[str, Any] = {}
+
+    def render() -> str:
+        body, plan = _read_evaluation_report(store, plan_id)
+        report.update(body)
+        if report_format == "html":
+            return _render_evaluation_html(report, plan)
+        return json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+    publish_controlled_report(
+        output, render, store=Path(store), project=project, agent_roots=agent_roots,
+    )
     return {
         "schema_version": report["schema_version"],
         "status": "generated",

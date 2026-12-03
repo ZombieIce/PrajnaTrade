@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade.discovery_compare import assess_discovery, compare_discovery
+from prajnatrade.discovery_summary import summarize_signal_pauses
+from prajnatrade.performance_html import performance_series
 from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
 from prajnatrade.strategies import STRATEGY_FAMILIES
@@ -148,13 +150,18 @@ def _campaign(connection, campaign_id: str) -> dict[str, Any]:
     baseline_row = connection.execute(
         "SELECT baseline_json FROM campaigns WHERE campaign_id = ?", (campaign_id,),
     ).fetchone()
-    baseline = _compact_run(json.loads(baseline_row["baseline_json"]))
+    baseline = json.loads(baseline_row["baseline_json"])
+    baseline_record = (
+        {key: baseline[key] for key in ("name", "dividend_baseline") if key in baseline}
+        if isinstance(baseline, dict) else {}
+    )
     return {
         "evaluation": evaluation,
         "evaluation_hash": evaluation_hash,
         "snapshot_hash": snapshot_hash,
         "calendar": calendar,
-        "baseline": baseline,
+        "baseline": _compact_run(baseline),
+        "baseline_record": baseline_record,
     }
 
 
@@ -492,8 +499,49 @@ def _cross_check_submissions(
     return checked
 
 
+def _discovery_chart_evidence(
+    experiment_id: str, run: dict, comparison: dict | None, campaign: dict,
+    subject: dict, assessment: dict,
+) -> dict:
+    embedded = (comparison or {}).get("baseline") or {}
+    recorded = campaign["baseline_record"]
+    evaluation = campaign["evaluation"]
+    frozen_benchmark = evaluation.get("dividend_baseline")
+    benchmark = recorded.get("dividend_baseline") or frozen_benchmark or {}
+    benchmark_name = benchmark.get("name") or recorded.get("name") or embedded.get("name")
+    conflict = assessment["baseline_status"] == "conflict"
+    start, end = subject["interval"]
+    sessions = [day for day in subject["calendar"] if day and start and end and start <= day <= end]
+    initial_cash = subject["costs"]["initial_cash"]
+    candidate = performance_series(
+        f"Candidate {experiment_id}", run.get("equity_curve") or (),
+        initial_cash=initial_cash, metrics=subject["candidate"].get("metrics"),
+        sessions=sessions, series_id=experiment_id,
+        status="basis conflict" if conflict else assessment["baseline_status"],
+    )
+    baseline = performance_series(
+        benchmark_name or "Equal-weight benchmark", embedded.get("equity_curve") or (),
+        initial_cash=initial_cash, metrics=(subject["baseline"] or {}).get("metrics"),
+        sessions=sessions, role="benchmark",
+    )
+    return {
+        "candidate": {**candidate, "excluded": conflict, "comparable": assessment["strict_ranking_eligible"]},
+        "benchmark": baseline if not conflict else None,
+        "basis": _fingerprint({
+            "benchmark_identity": benchmark or benchmark_name,
+            "benchmark_curve": baseline["points"],
+        }),
+        "carried": (run.get("valuation_summary") or {}).get("carried_forward_sessions"),
+        "signal_pauses": {
+            "candidate": summarize_signal_pauses(run),
+            **({"benchmark": summarize_signal_pauses(embedded or recorded)} if not conflict else {}),
+        },
+    }
+
+
 def _experiment(
     connection, project_id: str, experiment_id: str, campaigns: dict, tables: set[str],
+    charts: dict | None = None,
 ) -> dict:
     row = connection.execute(
         "SELECT experiment_id, campaign_id, submission_id, request_json, status, started_at "
@@ -591,6 +639,8 @@ def _experiment(
         "baseline": baseline,
     }
     assessment = assess_discovery(subject)
+    baseline_record = campaign["baseline_record"]
+    embedded = (comparison or {}).get("baseline") or {}
     if campaign["baseline"] is None and assessment["baseline_status"] != "conflict":
         assessment["baseline_status"] = "limited_evidence"
         assessment["strict_ranking_eligible"] = False
@@ -601,12 +651,20 @@ def _experiment(
     elif (
         baseline is not None and campaign["baseline"] is not None
         and _recorded_disagreement(baseline, campaign["baseline"])
+    ) or _recorded_disagreement(embedded, baseline_record) or (
+        baseline_record.get("dividend_baseline") is not None
+        and evaluation.get("dividend_baseline") is not None
+        and _recorded_disagreement(baseline_record["dividend_baseline"], evaluation["dividend_baseline"])
     ):
         assessment["baseline_status"] = "conflict"
         assessment["strict_ranking_eligible"] = False
         assessment["vs_baseline"] = None
         assessment["basis_warnings"].append(
             "The embedded baseline conflicts with the Campaign baseline record."
+        )
+    if charts is not None:
+        charts[experiment_id] = _discovery_chart_evidence(
+            experiment_id, run, comparison, campaign, subject, assessment,
         )
     strategy = request.get("strategy") or {}
     identity = _strategy_identity(strategy, request.get("parameters"), evaluation, result)
@@ -1748,6 +1806,7 @@ def write_preapproval_comparison(
     _validate_destinations(
         project_path, destinations, protected_roots=protected_roots,
     )
+    charts = {} if html is not None else None
     with closing(connect(project_path / ".prajnatrade" / "project.sqlite")) as connection:
         tables = {
             row["name"] for row in connection.execute(
@@ -1766,7 +1825,7 @@ def write_preapproval_comparison(
         project_id = projects[0]["project_id"]
         campaigns: dict[str, dict] = {}
         experiments = [
-            _experiment(connection, project_id, experiment_id, campaigns, tables)
+            _experiment(connection, project_id, experiment_id, campaigns, tables, charts)
             for experiment_id in sorted(experiment_ids)
         ]
         validation_comparison = None
@@ -1808,7 +1867,7 @@ def write_preapproval_comparison(
     if html is not None:
         from prajnatrade.preapproval_html import render_preapproval_html
 
-        html_text = render_preapproval_html(document)
+        html_text = render_preapproval_html(document, _redact(charts))
     _validate_destinations(
         project_path, destinations, protected_roots=protected_roots,
     )
