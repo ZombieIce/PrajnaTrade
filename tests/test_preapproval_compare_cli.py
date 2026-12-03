@@ -321,6 +321,13 @@ def test_validation_comparison_reports_three_states_and_stays_read_only(
     assert "minimum-return" in page
     assert "Candidate vs benchmark" in page
     assert "Validation curve" not in page
+    assert "Validated Only" in page
+    rendered = re.search(r'id="performance-data">(.*?)</script>', page)
+    sections = json.loads(rendered[1])["sections"]
+    assert [section["stage"] for section in sections] == ["Discovery"]
+    series = [item for group in sections[0]["groups"] for item in group["series"] if item["validated"]]
+    assert [item["id"] for item in series] == [current["experiment_id"]]
+    assert max(point["date"] for point in series[0]["points"]) < scenario["split"]["trailing"]["start"]
     assert hashlib.sha256(database.read_bytes()).hexdigest() == database_before
     store_after = {
         path.relative_to(scenario["store"]): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -916,27 +923,21 @@ def test_offline_html_isolates_cost_groups_and_displays_derived_metrics(
     report = json.loads(output.read_text())
     page = html.read_text()
 
-    panels = re.findall(r'<section class="cost-panel".*?</section>', page, re.DOTALL)
+    panels = re.findall(r'<article id="basis-.*?</article>', page, re.DOTALL)
     assert len(panels) == 2
     for group in report["cost_groups"]:
         panel = next(part for part in panels if group["group_id"] in part)
-        assert panel.count("<svg ") == 2
-        assert 'data-series="Baseline' in panel
-        nav_chart, drawdown_chart = re.findall(r"<svg .*?</svg>", panel, re.DOTALL)
-        def colors(svg: str) -> dict[str, str]:
-            return dict(re.findall(
-                r'data-series="([^"]+)" points="[^"]*" fill="none" stroke="([^"]+)"', svg,
-            ))
-        assert colors(nav_chart) == colors(drawdown_chart)
+        assert panel.count("<canvas ") == 3
+        assert "Equal-weight benchmark" in panel
         for experiment_id in group["experiment_ids"]:
             assert experiment_id in panel
         other_ids = set(selected) - set(group["experiment_ids"])
         assert not any(experiment_id in panel for experiment_id in other_ids)
-    assert 'data-cost-target=' in page
+    assert "Cost basis" in page
     assert "<noscript>" in page
     for label in (
-        "Annualized Return (derived)", "Calmar Ratio (derived)", "max_drawdown",
-        "sharpe", "turnover", "fees_paid", "vs_baseline", "Ranking reversals",
+        "Annualized Return (derived)", "Calmar Ratio (derived)", "Max drawdown",
+        "Sharpe", "Turnover", "Fees paid", "Excess return", "Ranking reversals",
     ):
         assert label in page
     assert "http://" not in page and "https://" not in page
@@ -1283,7 +1284,12 @@ def test_conflicting_candidate_basis_is_not_ranked_or_plotted(
     for ranking in group["rankings"].values():
         assert experiment_id not in {row["experiment_id"] for row in ranking["rows"]}
         assert {"experiment_id": experiment_id, "reason": "BASELINE_CONFLICT"} in ranking["excluded"]
-    assert f'data-series="Candidate {experiment_id}"' not in html.read_text()
+    page = html.read_text()
+    match = re.search(r'id="performance-data">(.*?)</script>', page)
+    series = [item for group in json.loads(match[1])["sections"][0]["groups"] for item in group["series"]]
+    conflict = next(item for item in series if item["id"] == experiment_id)
+    assert conflict["points"] == [] and conflict["excess_pp"] is None
+    assert "basis conflict" in page
 
 
 def test_duplicate_matches_remain_ambiguous_across_baseline_evidence_variants(
@@ -1747,14 +1753,12 @@ def test_drawdown_chart_starts_from_frozen_initial_cash(
         *compare_args(project, [item["experiment_id"] for item in experiments], output),
         "--html", str(html),
     ))
-    details = html.read_text().split("<summary>Daily drawdown (derived)</summary>", 1)[1].split("</details>", 1)[0]
-    section = re.search(
-        rf"<h4>Candidate {re.escape(experiment_id)}</h4>(.*?)(?:<h4>|$)", details, re.DOTALL,
-    )
-    assert section is not None
-    cells = re.findall(r"<td[^>]*>(.*?)</td>", section.group(1), re.DOTALL)
-    assert cells[0] == first_date
-    assert float(cells[1]) == pytest.approx(-0.05)
+    page = html.read_text()
+    match = re.search(r'id="performance-data">(.*?)</script>', page)
+    series = [item for group in json.loads(match[1])["sections"][0]["groups"] for item in group["series"]]
+    candidate = next(item for item in series if item["id"] == experiment_id)
+    assert candidate["points"][0]["date"] == first_date
+    assert candidate["points"][0]["drawdown"] == pytest.approx(-0.05)
 
 
 def test_many_candidates_have_visible_chart_legends(tmp_path: Path) -> None:
@@ -1775,14 +1779,11 @@ def test_many_candidates_have_visible_chart_legends(tmp_path: Path) -> None:
     output, html = tmp_path / "many.json", tmp_path / "many.html"
     ok(cli(*compare_args(project, ids, output), "--html", str(html)))
     page = html.read_text()
-    svg = re.search(r'<svg viewBox="0 0 (\d+) (\d+)".*?</svg>', page, re.DOTALL)
-    assert svg is not None
-    width, height = map(int, svg.group(1, 2))
-    legends = re.findall(r'<text class="legend" x="([\d.]+)" y="([\d.]+)"', svg.group(), re.DOTALL)
-    assert len(legends) == 7
-    assert all(float(x) < width and float(y) < height for x, y in legends)
-    # Full experiment IDs must not overlap adjacent legend columns.
-    assert len({float(y) for _, y in legends}) == len(legends)
+    match = re.search(r'id="performance-data">(.*?)</script>', page)
+    group = json.loads(match[1])["sections"][0]["groups"][0]
+    assert len(group["default_selection"]) == 6
+    assert set(ids).issubset(item["id"] for item in group["series"] if item["plottable"])
+    assert "All Curves" in page
 
 
 def test_cost_group_curves_break_at_valuation_gaps(
@@ -1825,11 +1826,14 @@ def test_cost_group_curves_break_at_valuation_gaps(
     ))
     report = json.loads(output.read_text())
     assert all(item["baseline_status"] == "verified" for item in report["experiments"])
-    svg = re.search(r'<svg .*?</svg>', html.read_text(), re.DOTALL)
-    assert svg is not None
-    for experiment in experiments:
-        assert svg.group().count(f'data-series="Candidate {experiment["experiment_id"]}"') == 2
-    assert svg.group().count('data-series="Baseline (same-cost)"') == 2
+    match = re.search(r'id="performance-data">(.*?)</script>', html.read_text())
+    series = [item for group in json.loads(match[1])["sections"][0]["groups"] for item in group["series"]]
+    assert len(series) == len(experiments) + 1
+    for item in series:
+        assert item["points"][0]["normalized"] is not None
+        assert item["points"][1]["normalized"] is None
+        assert item["points"][1]["excess_pp"] is None
+        assert item["points"][2]["normalized"] is not None
 
 
 def test_same_cost_groups_with_different_evidence_are_visibly_distinct(
@@ -1854,8 +1858,9 @@ def test_same_cost_groups_with_different_evidence_are_visibly_distinct(
     ))
     report = json.loads(output.read_text())
     assert len(report["cost_groups"]) == 2
-    buttons = re.findall(r'<button type="button" data-cost-target="[^"]+">(.*?)</button>', html.read_text())
-    assert len(set(buttons)) == 2
+    match = re.search(r'id="performance-data">(.*?)</script>', html.read_text())
+    groups = json.loads(match[1])["sections"][0]["groups"]
+    assert len({group["label"] for group in groups}) == 2
     for group in report["cost_groups"]:
         assert group["basis"]["scope"] == "synthetic"
         assert group["group_id"][:8] in html.read_text()

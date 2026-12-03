@@ -1,5 +1,7 @@
 """Offline acceptance for the fixed project Discovery report."""
 
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -123,3 +125,49 @@ def test_concurrent_submissions_end_with_latest_committed_report(tmp_path: Path)
     report = (project / "reports" / "discovery_report.html").read_text()
     assert "4 succeeded" in report
     assert all(identifier in report for identifier in receipt_ids)
+
+
+
+def test_stock_dashboard_keeps_same_bps_cost_schedules_separate(tmp_path: Path) -> None:
+    from test_stock_validation_cli import lock, scenario
+
+    stock = scenario(tmp_path)
+    first, _ = lock(stock, "first")
+    policy = {
+        "version": "dated-trading-cost-v1",
+        "schedule": [{
+            "effective_from": "2024-01-01",
+            "policy_id": "minimum-commission",
+            "commission_rate": 0.0005,
+            "minimum_commission": 6,
+            "buy_tax_rate": 0,
+            "sell_tax_rate": 0,
+            "transfer_fee_rate": 0,
+        }],
+    }
+    second_campaign = ok(subprocess_cli(
+        *stock["create_args"], "--trading-cost-policy", json.dumps(policy),
+    ))
+    request = write_json(tmp_path / "with-schedule.json", {
+        "schema_version": 1, "campaign_id": second_campaign["campaign_id"],
+        "submission_id": "with-schedule", "hypothesis": "Compare equal quoted fees.",
+        "strategy": {"family": "candidate_stock"}, "parameters": {"label": "first"},
+    })
+    second = ok(subprocess_cli("experiment", "submit", *stock["project"], "--input", str(request)))
+    fixed = tmp_path / "project" / "reports" / "discovery_report.html"
+    comparison = tmp_path / "comparison.html"
+    ok(subprocess_cli(
+        "experiment", "compare", *stock["project"], "--output", str(comparison.with_suffix(".json")),
+        "--html", str(comparison), "--experiment-id", first["experiment_id"],
+        "--experiment-id", second["experiment_id"],
+    ))
+
+    for path in (fixed, comparison):
+        match = re.search(r'id="performance-data">(.*?)</script>', path.read_text())
+        groups = json.loads(match[1])["sections"][0]["groups"]
+        assert len(groups) == len({group["basis_id"] for group in groups}) == 2
+        assert len({group["label"] for group in groups}) == 2
+        assert all(group["label"].startswith("5 bps fee / 0 bps slippage") for group in groups)
+        assert {frozenset(item["id"] for item in group["series"] if item["role"] == "candidate")
+                for group in groups} == {frozenset([first["experiment_id"]]), frozenset([second["experiment_id"]])}
+        assert all(group["series"][0]["label"] == "Dividend Baseline V1" for group in groups)
