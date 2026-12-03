@@ -612,6 +612,11 @@ def test_verdict_pass_within_15pct_cap_and_70_30_boundary_preserved(
     assert validated["usage"]["sequence"] == 1
     assert len(round_uses(scenario)) == 1
 
+    report = scenario["store"] / "reports" / f'round_{scenario["opened"]["round_id"]}.html'
+    html = report.read_text(encoding="utf-8")
+    assert "<details><summary>Version v1 · Carry-forward valuation audit</summary>" in html
+    assert "source_close_evidence" in html
+
     # Equal-weight candidate with confirmed suspension on trailing_dates[-1]:
     # boundary stays at trailing_dates[-1] and both sides report ending_carried_forward.
     end_payload = _dividend_free_v3_fixture(30, raw_price=10.0)

@@ -65,7 +65,7 @@ def test_formal_round_report_is_private_and_rerenders_without_snapshots(tmp_path
     project_db = scenario["project"] / ".prajnatrade" / "project.sqlite"
     project_evidence = project_db.read_bytes()
     scenario["snapshots"].rename(tmp_path / "offline-snapshots")
-    export = tmp_path / "export" / "performance.html"
+    export = tmp_path / "export" / "performance"
     assert ok(cli(*_report_args(scenario), "--html", str(export)))["status"] == "generated"
     assert export.read_bytes() == original
     assert ok(cli(*_report_args(scenario)))["output"] == str(report)

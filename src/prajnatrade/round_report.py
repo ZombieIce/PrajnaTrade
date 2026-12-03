@@ -315,6 +315,21 @@ def round_report_sections(evidence: dict) -> tuple[list[dict], list[str]]:
     }], warnings
 
 
+def _audit_json(details: dict | list) -> str:
+    body = escape(json.dumps(details, indent=2, sort_keys=True, ensure_ascii=False))
+    return f"<pre>{body}</pre>"
+
+
+def _valuation_audit(receipt: dict) -> list[dict]:
+    return [
+        {"side": side, "date": point["date"], "symbol": symbol, **holding["carry_forward"]}
+        for side, curve in (receipt.get("curves") or {}).items()
+        for point in curve
+        for symbol, holding in (point.get("holdings") or {}).items()
+        if holding.get("carry_forward")
+    ]
+
+
 def render_round_report(evidence: dict) -> str:
     """Render a self-contained operator dashboard and collapsed receipt disclosures."""
     record = evidence["round"]
@@ -326,12 +341,17 @@ def render_round_report(evidence: dict) -> str:
         receipt = version["receipt"]
         if receipt is None:
             continue
+        label = f'Version {version["submission_id"]}'
         details = {
             "revalidation_id": version["revalidation_id"],
-            **{key: value for key, value in receipt.items() if key not in {"curves", "signals"}},
+            **{key: value for key, value in receipt.items() if key not in {"curves", "signals", "signal_pauses"}},
         }
-        body = escape(json.dumps(details, indent=2, sort_keys=True, ensure_ascii=False))
-        audits.append((f'Version {version["submission_id"]} · Validation receipt audit', f"<pre>{body}</pre>"))
+        audits.append((f"{label} · Validation receipt audit", _audit_json(details)))
+        if receipt.get("signal_pauses"):
+            audits.append((f"{label} · Signal-pause audit", _audit_json(receipt["signal_pauses"])))
+        carried = _valuation_audit(receipt)
+        if carried:
+            audits.append((f"{label} · Carry-forward valuation audit", _audit_json(carried)))
     return render_performance_html(
         "PrajnaTrade Round Validation report", sections, warnings=warnings, audit_sections=audits,
     )
@@ -355,8 +375,6 @@ def write_round_report(
 ) -> dict:
     """Explicitly render existing evidence to a validated operator destination."""
     output = output if output is not None else _report_path(store, round_id)
-    if output.suffix.lower() != ".html":
-        raise ValueError("Round report output must end with .html.")
     summary = {}
 
     def render() -> str:
