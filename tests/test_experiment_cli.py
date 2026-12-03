@@ -620,7 +620,13 @@ def test_experiment_does_not_substitute_missing_open_or_close_prices(tmp_path: P
     )
     report = (project / "reports" / "discovery_report.html").read_text()
     assert "incomplete valuation on 1 session(s)" in report
-    assert '"date":"2024-01-04","drawdown":null,"nav":null,"normalized":null' in report
+    chart_data = json.loads(report.split('id="performance-data">', 1)[1].split("</script>", 1)[0])
+    candidate = next(
+        series for group in chart_data["sections"][0]["groups"] for series in group["series"]
+        if series["id"] == result["experiment_id"]
+    )
+    gap_point = next(point for point in candidate["points"] if point["date"] == "2024-01-04")
+    assert all(gap_point[metric] is None for metric in ("drawdown", "excess_pp", "nav", "normalized"))
     curve = discovery["equity_curve"]
     expected_adjacent_observations = sum(
         left["nav"] is not None and right["nav"] is not None

@@ -70,32 +70,37 @@ def _validate_destination(
         raise ValueError(f"Trusted report store does not exist: {store}")
     if path.name.startswith("."):
         raise ValueError("Controlled report output cannot use a reserved dotfile name.")
+    directories = []
     for part in (*reversed(path.parents), path):
         info = _info(part)
         if info is None:
             continue
         if stat.S_ISLNK(info.st_mode):
             raise ValueError(f"Controlled report path contains a symbolic link: {part}")
-        if part != path and (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid not in (0, os.geteuid())
-            or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
-        ):
-            raise ValueError(f"Controlled report directory is not operator-controlled: {part}")
+        if part != path:
+            directories.append((part, info))
 
     destination = path.resolve()
     project_root = project.resolve() if project is not None else None
     agent_paths = [root.resolve() for root in agent_roots]
     sandbox_paths = [root.resolve() for root in sandbox_read_roots()]
-    for path, label in ((destination, "output"), (store, "store")):
-        if _is_project(path if label == "store" else path.parent) or (
-            project_root is not None and _inside(path, project_root)
+    for protected_path, label in ((destination, "output"), (store, "store")):
+        if _is_project(protected_path if label == "store" else protected_path.parent) or (
+            project_root is not None and _inside(protected_path, project_root)
         ):
             raise ValueError(f"Controlled report {label} is inside a research project.")
-        if any(_inside(path, root) for root in agent_paths):
+        if any(_inside(protected_path, root) for root in agent_paths):
             raise ValueError(f"Controlled report {label} is inside an agent-accessible path.")
-        if any(_inside(path, root) for root in sandbox_paths):
+        if any(_inside(protected_path, root) for root in sandbox_paths):
             raise ValueError(f"Controlled report {label} is inside a strategy sandbox read root.")
+
+    for part, info in directories:
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid not in (0, os.geteuid())
+            or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
+        ):
+            raise ValueError(f"Controlled report directory is not operator-controlled: {part}")
 
     store_info = _info(store)
     for parent in destination.parents:
