@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from prajnatrade.controlled_report_io import publish_controlled_report
 from prajnatrade.isolation import IsolationError, IsolationLimits
 from prajnatrade.strategies import make_strategy
 
@@ -192,3 +193,25 @@ def test_strategy_timeout_aborts_without_returning_a_score() -> None:
         strategy(_history(), {})
     assert error.value.evidence is not None
     assert evidence[0]["output_destination"] == "trusted controller pipe"
+
+
+def test_isolated_strategy_cannot_read_a_published_controlled_report(tmp_path: Path) -> None:
+    store = tmp_path / "trusted"
+    store.mkdir()
+    report = store / "reports" / "evaluation_synthetic.html"
+    publish_controlled_report(report, lambda: "<html>Synthetic report</html>", store=store)
+    assert report.read_text() == "<html>Synthetic report</html>"
+    strategy = make_strategy(
+        _strategy(
+            "def strategy(history, state):\n"
+            "    try:\n"
+            f"        open({str(report)!r}, encoding='utf-8').read()\n"
+            "    except OSError:\n"
+            "        return {CASH: 1.0}\n"
+            "    return {'511260': 1.0}\n"
+        ),
+        isolated_python=True,
+        isolation_limits=_sandbox_test_limits(),
+    )
+
+    assert strategy(_history(), {}) == {"CASH": 1.0}

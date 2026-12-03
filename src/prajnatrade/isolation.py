@@ -562,7 +562,8 @@ def _normalize_value(value: Any) -> Any:
     return value
 
 
-def _sandbox_profile() -> str:
+def sandbox_read_roots() -> tuple[Path, ...]:
+    """Return the strategy sandbox's filesystem-read allowlist."""
     paths = sysconfig.get_paths()
     read_roots = {
         Path("/System/Library"),
@@ -577,6 +578,10 @@ def _sandbox_profile() -> str:
                 read_roots.add(candidate)
             if original.exists() and original.is_dir():
                 read_roots.add(original)
+    return tuple(sorted(read_roots))
+
+
+def _sandbox_profile() -> str:
     rules = [
         "(version 1)",
         "(deny default)",
@@ -590,7 +595,7 @@ def _sandbox_profile() -> str:
     ]
     rules.extend(
         f"(allow file-read* (subpath {_profile_string(str(root))}))"
-        for root in sorted(read_roots)
+        for root in sandbox_read_roots()
     )
     return "".join(rules)
 

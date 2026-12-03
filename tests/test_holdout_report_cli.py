@@ -12,6 +12,7 @@ also passes when selected alone with ``pytest -k``.
 from __future__ import annotations
 
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -508,6 +509,10 @@ def test_abort_after_the_holdout_read_keeps_the_debit_and_never_retries(
         assert absent not in record
     assert record["thresholds"] == []
     assert record["query_receipt"]["status"] == "aborted"
+    html = store / "reports" / f'evaluation_{plan["plan_id"]}.html'
+    text = html.read_text()
+    assert 'aria-label="Evidence warnings"' in text
+    assert "Final Holdout evaluation was aborted or unscored" in text
 
     rows = consumed_rows(store)
     assert len(rows) == 2
@@ -645,6 +650,34 @@ def test_a_different_plan_cannot_reuse_the_consumed_holdout_range(
     observe(observed, resealed["project"], resealed["candidate"]["candidate_id"])
 
 
+def test_controlled_report_opt_out_and_refresh_failure_preserve_the_primary_result(
+    base: dict,
+) -> None:
+    store = eval_store(base, "report-opt-out")
+    plan = create_plan(base, store, base["candidate_b"], plan_input(), name="report-opt-out")
+    plan_id = plan["plan_id"]
+    ok(authorize(store, plan_id))
+    original = ok(run_evaluation(base, store, plan_id, no_html=True))
+    output = store / "reports" / f"evaluation_{plan_id}.html"
+    assert not output.parent.exists()
+
+    replay_without_html = run_evaluation(base, store, plan_id, no_html=True)
+    assert ok(replay_without_html)["query"]["reused"] is True
+    generated = ok(run_evaluation(base, store, plan_id))
+    assert generated["record"] == original["record"]
+    previous = output.read_bytes()
+    ledger = (store / "queries.sqlite").read_bytes()
+
+    output.parent.chmod(0o755)
+    failure = run_evaluation(base, store, plan_id)
+    assert failure.returncode == replay_without_html.returncode == 0
+    assert failure.stdout == replay_without_html.stdout
+    assert str(output) in failure.stderr and "0700" in failure.stderr
+    assert output.read_bytes() == previous
+    assert (store / "queries.sqlite").read_bytes() == ledger
+    assert len(consumed_rows(store)) == 1
+
+
 def test_controlled_report_renders_every_section_from_records_only(
     base: dict, tmp_path: Path
 ) -> None:
@@ -654,10 +687,17 @@ def test_controlled_report_renders_every_section_from_records_only(
     plan = create_plan(base, store, base["candidate_b"], plan_input(), name="plan-report")
     ok(authorize(store, plan["plan_id"]))
     validation = ok(run_evaluation(base, store, plan["plan_id"]))
+    default_html = store / "reports" / f'evaluation_{plan["plan_id"]}.html'
+    after_validation = default_html.read_bytes()
+    assert b"No Final Holdout evaluation record is stored." in after_validation
+    assert stat.S_IMODE(default_html.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(default_html.stat().st_mode) == 0o600
+
     ok(authorize_holdout(store, plan["plan_id"]))
     holdout = ok(run_evaluation(base, store, plan["plan_id"], stage="final_holdout"))
     assert validation["outcome"] == "passed"
     assert holdout["outcome"] == "passed"
+    assert default_html.read_bytes() != after_validation
 
     html_path = outputs / "report.html"
     generated = ok(report(store, plan["plan_id"], html_path))
@@ -672,6 +712,19 @@ def test_controlled_report_renders_every_section_from_records_only(
     assert len(list((store / "records").glob("*/record.json"))) == 2
 
     text = html_path.read_text(encoding="utf-8")
+    assert default_html.read_bytes() == html_path.read_bytes()
+    payload_script = text.split('id="performance-data">', 1)[1].split("</script>", 1)[0]
+    sections = json.loads(payload_script)["sections"]
+    assert [section["stage"] for section in sections] == ["Validation", "Final Holdout"]
+    for section, stored in zip(sections, (validation, holdout), strict=True):
+        assert len(section["groups"]) == 2
+        for group, basis in zip(section["groups"], ("base", "stress"), strict=True):
+            candidate, baseline = group["series"]
+            assert baseline["role"] == "benchmark"
+            first = candidate["points"][0]
+            initial_cash = stored["record"]["execution"]["initial_cash"]
+            assert first["normalized"] == pytest.approx(first["nav"] / initial_cash)
+            assert candidate["metrics"] == stored["record"]["cost_stress"][basis]["candidate"]
     expected_needles = (
         "PrajnaTrade controlled evaluation report",
         plan["plan_id"],
@@ -696,11 +749,14 @@ def test_controlled_report_renders_every_section_from_records_only(
         "calm",
         "unclassified",
         "NAV and drawdown curves",
-        "<svg",
+        "<canvas",
+        "<details>",
+        "Recorded performance metrics",
         "does not grant admission",
     )
     for needle in expected_needles:
         assert needle in text, needle
+    assert 'src="http' not in text and 'href="http' not in text
 
     regenerated = outputs / "report-again.html"
     ok(report(store, plan["plan_id"], regenerated))

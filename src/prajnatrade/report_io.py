@@ -77,6 +77,7 @@ def publish_report(
     *,
     mode: int | None = None,
     directory_mode: int | None = None,
+    new_directory_mode: int | None = None,
     validate: Callable[[Path], None] | None = None,
 ) -> None:
     """Read, render and atomically publish a report under its per-target lock."""
@@ -96,9 +97,15 @@ def publish_report(
             raise ValueError("Report output must be an unlinked regular file.")
 
     check_destination()
-    directory.mkdir(mode=directory_mode or 0o755, parents=True, exist_ok=True)
+    if new_directory_mode is None:
+        directory.mkdir(mode=directory_mode or 0o755, parents=True, exist_ok=True)
+    else:
+        for parent in (*reversed(directory.parents), directory):
+            if not parent.is_dir():
+                parent.mkdir(mode=new_directory_mode, exist_ok=True)
     if directory_mode is not None and stat.S_IMODE(directory.stat().st_mode) != directory_mode:
         raise ValueError(f"Report directory must have mode {directory_mode:04o}.")
+    check_destination()
 
     lock = directory / f".{destination.name}.lock"
     descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -129,10 +136,14 @@ def refresh_report(
     *,
     mode: int | None = None,
     directory_mode: int | None = None,
+    new_directory_mode: int | None = None,
     validate: Callable[[Path], None] | None = None,
 ) -> None:
     """Publish a post-commit report without changing the primary CLI receipt."""
     try:
-        publish_report(path, render, mode=mode, directory_mode=directory_mode, validate=validate)
+        publish_report(
+            path, render, mode=mode, directory_mode=directory_mode,
+            new_directory_mode=new_directory_mode, validate=validate,
+        )
     except Exception as error:
         print(f"Could not refresh report {path}: {error}", file=sys.stderr)
