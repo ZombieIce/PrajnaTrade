@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -58,6 +59,8 @@ def _add_attempt(
     basis_id = _fingerprint({
         "snapshot": row["snapshot_hash"],
         "scope": scope,
+        "snapshot_id": evaluation.get("snapshot_id"),
+        "partition_content_hash": evaluation.get("partition_content_hash"),
         "interval": [start, end],
         "calendar": sessions,
         "costs": costs,
@@ -66,6 +69,7 @@ def _add_attempt(
         "decision_policy": evaluation.get("decision_policy"),
         "history_policy": evaluation.get("history_policy"),
         "benchmark": baseline,
+        "benchmark_identity": benchmark,
     })
     status = row["status"]
     if status == "succeeded":
@@ -89,6 +93,13 @@ def _add_attempt(
             assessment["baseline_status"] == "conflict"
             or fingerprints.get("snapshot") != row["snapshot_hash"]
             or fingerprints.get("evaluation") != row["evaluation_hash"]
+            or fingerprints.get("partition") != evaluation.get("partition_content_hash")
+            or result.get("data_kind") != scope
+            or (
+                baseline.get("dividend_baseline")
+                and evaluation.get("dividend_baseline")
+                and baseline["dividend_baseline"] != evaluation["dividend_baseline"]
+            )
             or (embedded is not None and embedded != baseline)
         ):
             warnings.append(f"{label}: conflicting frozen Discovery evidence.")
@@ -156,6 +167,10 @@ def build_discovery_report(project: Path) -> dict:
             statuses.append(_add_attempt(row, campaigns[campaign_id], groups, warnings))
 
     ordered = sorted(groups.values(), key=lambda group: (group["label"], group["basis_id"]))
+    label_counts = Counter(group["label"] for group in ordered)
+    for group in ordered:
+        if label_counts[group["label"]] > 1:
+            group["label"] += f' · {group["basis_id"][:8]}'
     scopes = sorted({group["scope"] for group in ordered if group["scope"]})
     return {
         "title": "Discovery performance report",
