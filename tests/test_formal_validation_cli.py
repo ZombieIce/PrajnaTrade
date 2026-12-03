@@ -1574,6 +1574,8 @@ def test_late_suspension_pause_is_audited_and_keeps_discovery_day_eligible(
 
     receipt = ok(validate_current(scenario))
     assert receipt["outcome"] == "passed"
+    report = scenario["store"] / "reports" / f'round_{scenario["opened"]["round_id"]}.html'
+    assert "<details><summary>Version v1 · Signal-pause audit</summary>" in report.read_text(encoding="utf-8")
     pauses = receipt["discovery_precheck"]["signal_pauses"]
     assert pauses["status"] == "verified"
     precheck = receipt["discovery_precheck"]["scoring_prerequisites"]
