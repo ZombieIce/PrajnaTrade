@@ -94,6 +94,9 @@ def _validate_destination(
         if any(_inside(protected_path, root) for root in sandbox_paths):
             raise ValueError(f"Controlled report {label} is inside a strategy sandbox read root.")
 
+    if any(_info(parent / ".git") is not None for parent in destination.parents):
+        raise ValueError("Controlled report output is inside a Git working tree.")
+
     for part, info in directories:
         if (
             not stat.S_ISDIR(info.st_mode)

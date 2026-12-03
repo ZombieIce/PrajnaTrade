@@ -76,7 +76,6 @@ def publish_report(
     render: Callable[[], str],
     *,
     mode: int | None = None,
-    directory_mode: int | None = None,
     new_directory_mode: int | None = None,
     validate: Callable[[Path], None] | None = None,
 ) -> None:
@@ -98,13 +97,11 @@ def publish_report(
 
     check_destination()
     if new_directory_mode is None:
-        directory.mkdir(mode=directory_mode or 0o755, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o755, parents=True, exist_ok=True)
     else:
         for parent in (*reversed(directory.parents), directory):
             if not parent.is_dir():
                 parent.mkdir(mode=new_directory_mode, exist_ok=True)
-    if directory_mode is not None and stat.S_IMODE(directory.stat().st_mode) != directory_mode:
-        raise ValueError(f"Report directory must have mode {directory_mode:04o}.")
     check_destination()
 
     lock = directory / f".{destination.name}.lock"
@@ -135,14 +132,13 @@ def refresh_report(
     render: Callable[[], str],
     *,
     mode: int | None = None,
-    directory_mode: int | None = None,
     new_directory_mode: int | None = None,
     validate: Callable[[Path], None] | None = None,
 ) -> None:
     """Publish a post-commit report without changing the primary CLI receipt."""
     try:
         publish_report(
-            path, render, mode=mode, directory_mode=directory_mode,
+            path, render, mode=mode,
             new_directory_mode=new_directory_mode, validate=validate,
         )
     except Exception as error:

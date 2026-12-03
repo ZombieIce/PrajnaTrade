@@ -2,7 +2,7 @@
 
 import math
 
-from prajnatrade.performance_html import render_performance_html
+from prajnatrade.performance_html import audit_json, render_performance_html
 from prajnatrade.report_html_components import derived, percent, table
 
 
@@ -349,6 +349,10 @@ def render_preapproval_html(document: dict, charts: dict) -> str:
             ["Cost group", "Cost group", "Reason", "Differing basis"], excluded_rows,
         )),
     ]
+    audit_sections.extend(
+        (f"Experiment {identifier} · Signal-pause audit", audit_json(evidence["signal_pauses"]))
+        for identifier, evidence in charts.items()
+    )
     if validation is not None:
         audit_sections.append(("Validation comparison", _validation_panel(validation)))
     return render_performance_html(

@@ -1,5 +1,6 @@
 """Exercise the shared Controlled report publication boundary through the operator CLI."""
 
+import subprocess
 import sysconfig
 from pathlib import Path
 
@@ -20,6 +21,24 @@ def test_evaluation_report_refuses_an_initialized_project(base: dict, suffix: st
     )
     assert result.returncode == 2
     assert "project" in result.stderr.lower()
+    assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("suffix", [".html", ".json"])
+def test_evaluation_report_refuses_an_unrelated_git_worktree(
+    base: dict, tmp_path: Path, suffix: str,
+) -> None:
+    store = eval_store(base, f"export-git-{suffix}")
+    plan = create_plan(base, store, base["candidate_a"], plan_input(), name=f"git-{suffix}")
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "--quiet", str(checkout)], check=True, capture_output=True)
+    output = checkout / "exports" / f"controlled{suffix}"
+    result = cli(
+        "evaluation", "report", "--store", str(store), "--plan-id", plan["plan_id"],
+        "--output", str(output),
+    )
+    assert result.returncode == 2
+    assert "Git working tree" in result.stderr
     assert not output.parent.exists()
 
 

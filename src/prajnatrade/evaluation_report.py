@@ -336,6 +336,7 @@ def _research_report_evidence(store: Path, plan: dict) -> tuple[dict, dict, dict
     selected = plan["candidate"]["research_selection"]
     proof = protected_eval.selected_validation_evidence(
         store, selected["round_id"], selected["validation_evaluation_id"], plan["candidate"],
+        read_only=True,
     )
     validation = proof["record"]
     authorization = research_holdout.load_authorization(store, plan["plan_id"])
