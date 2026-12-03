@@ -2696,6 +2696,12 @@ isolation) is not a strategy failure and publishes no strategy receipt.
 
 #### 7. Controlled report (operator only)
 
+After a Validation or Final Holdout receipt commits, `evaluation run` refreshes
+`<store>/reports/evaluation_<plan-id>.html`. Use `evaluation run --no-html` to
+skip the refresh. The reports directory is private (mode `0700`) and files use
+mode `0600`. A refresh error is reported on stderr and leaves the previous
+report and the evaluation receipt intact.
+
 ```sh
 prajnatrade evaluation report --store /trusted/evaluations \
   --plan-id <plan-id> --output report.html   # or report.json
@@ -2710,12 +2716,18 @@ snapshot / partition fingerprints, both authorizations and query receipts
 (including rejected and aborted requests), coverage gaps, every preregistered
 threshold with actual value and verdict, base-vs-stress candidate and
 equal-weight baseline results, the legal parameter neighbourhood with
-exclusions, point-in-time market regimes with sample counts, and inline SVG NAV
-and drawdown curves for candidate and baseline at both cost scenarios. Missing
-evidence is rendered as *not approved / incomplete*; the report always states
-that it does not grant admission. `.html` and `.json` contain the same
-report data and are deterministic for the same stored records (the report has a
-content hash and no wall-clock timestamps).
+exclusions, and point-in-time market regimes with sample counts. The offline
+interactive HTML shows independent Validation and Final Holdout curves with Base
+and Stress cost scenarios. Its tables and audit sections remain readable with
+JavaScript disabled. The filename suffix selects HTML or the existing JSON
+report, and both are deterministic for the same stored records.
+
+Export to an operator-controlled location outside research projects and agent
+paths. Use `--project` to identify an additional research workspace and repeat
+`--agent-root` to exclude additional agent-accessible directories. Inside the
+trusted store, exports must go under `reports/`. The report records incomplete
+evidence and the official stage verdicts. Admission requires its own release
+workflow.
 
 The operator view is `prajnatrade evaluation status --store <store>
 --plan-id <plan-id>`: the frozen plan, both authorizations, per-stage query

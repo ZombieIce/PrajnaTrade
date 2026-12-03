@@ -119,6 +119,7 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         "--stage", required=True, choices=["validation", "final_holdout"]
     )
     evaluation_run.add_argument("--project", required=True, type=Path)
+    evaluation_run.add_argument("--no-html", action="store_true", help="skip the trusted HTML report refresh")
 
     evaluation_status_parser = evaluation_commands.add_parser(
         "status", help="show the frozen plan, authorizations, ledger and records"
@@ -132,6 +133,11 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     evaluation_report.add_argument("--store", required=True, type=Path)
     evaluation_report.add_argument("--plan-id", required=True)
     evaluation_report.add_argument("--output", required=True, type=Path)
+    evaluation_report.add_argument("--project", type=Path, help="also exclude this research workspace")
+    evaluation_report.add_argument(
+        "--agent-root", type=Path, action="append", default=[],
+        help="exclude this agent-accessible path (repeatable)",
+    )
 
     release_parser = commands.add_parser(
         "release", help="approve frozen candidates and manage immutable release versions"
@@ -1613,13 +1619,17 @@ def _evaluation_command(args: argparse.Namespace, *, agent_only: bool) -> int:
             from prajnatrade.evaluation_report import write_evaluation_report
 
             result = write_evaluation_report(
-                args.store, args.plan_id, args.output
+                args.store, args.plan_id, args.output, project=args.project, agent_roots=args.agent_root,
             )
         else:
             result = run_evaluation(
                 args.store, args.snapshot_store, args.project,
                 args.plan_id, args.stage,
             )
+            if not args.no_html:
+                from prajnatrade.evaluation_report import refresh_evaluation_report
+
+                refresh_evaluation_report(args.store, args.plan_id, args.project)
     except EvaluationRejection as error:
         result = {
             "schema_version": 1,

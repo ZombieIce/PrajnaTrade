@@ -61,7 +61,7 @@ def synthetic_snapshot(
 
     raw_bars = []
     derived = []
-    for day_index, day in enumerate(days):
+    for day in days:
         for symbol_index, symbol in enumerate(SYMBOLS):
             price = 9.8 if symbol_index == 0 and day >= date(2024, 1, 4) else 10.0
             close = price
@@ -358,6 +358,7 @@ def run_evaluation(
     project: Path | None = None,
     snapshot_store: Path | None = None,
     stage: str = "validation",
+    no_html: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     return cli(
         "evaluation",
@@ -372,6 +373,7 @@ def run_evaluation(
         stage,
         "--project",
         str(project or base["project"]),
+        *(("--no-html",) if no_html else ()),
         env=env,
     )
 
