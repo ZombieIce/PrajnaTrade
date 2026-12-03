@@ -16,6 +16,7 @@ from prajnatrade.experiment import ProtocolError, report_discovery_evidence
 from prajnatrade.performance_html import performance_series, render_performance_html
 from prajnatrade.protected_eval import evaluation_store
 from prajnatrade.research_loop import SCHEMA_VERSION, load_round, load_tracking_receipt
+from prajnatrade.round_report_chain import chain_group, discovery_group
 from prajnatrade.snapshot import canonical_hash
 
 _ROUND_METADATA = {"opened_at", "reuse_disclosure"}
@@ -103,6 +104,7 @@ def _effective_receipt(store: Path, submission: dict, row: sqlite3.Row) -> tuple
         != revalidation_id
         or json.loads(row["revalidation_json"]) != body
         or body["strategy_fingerprint"] != submission["strategy_fingerprint"]
+        or body.get("evidence") != receipt.get("evidence")
         or body["prior_validation_id"] != row["prior_validation_id"]
         or body["prior_validation_id"] != receipt.get("prior_validation_id", body["prior_validation_id"])
         or any(body[key] != receipt[key] for key in (
@@ -272,47 +274,80 @@ def _validation_series(
     return (interval, basis), series, warnings
 
 
-def round_report_sections(evidence: dict) -> tuple[list[dict], list[str]]:
-    """Project independent Formal trailing Validation into shared performance sections."""
-    record = evidence["round"]
-    kickoff = record["kickoff"]
-    frozen = kickoff["frozen_campaign"]
-    benchmark_name = (frozen.get("dividend_baseline") or {}).get("name") or "Equal-weight benchmark"
-    groups: dict = {}
-    warnings = []
-    trailing = kickoff.get("research_partition", {}).get("trailing", {})
-    for version in evidence["versions"]:
-        interval_and_basis, series, issues = _validation_series(record, version, benchmark_name)
-        interval, basis = interval_and_basis
-        warnings.extend(f'{version["submission_id"]}: {issue}' for issue in issues)
-        group = groups.setdefault(basis, {
-            "basis_id": basis,
-            "label": (
-                "Unavailable evidence" if basis == "unavailable" else
-                f'{frozen["transaction_cost_bps"]:g} bps fees · {frozen["slippage_bps"]:g} bps slippage'
-            ),
-            "interval": interval if all(interval) else [trailing.get("start"), trailing.get("end")],
-            "series": [],
-        })
-        group["series"].extend(
-            item for item in series if item["id"] not in {existing["id"] for existing in group["series"]}
-        )
+def _add_group(groups: dict, basis: dict, label: str) -> None:
+    group = groups.setdefault(basis["basis_id"], {**basis, "label": label, "series": []})
+    existing = {item["id"] for item in group["series"]}
+    group["series"].extend(item for item in basis["series"] if item["id"] not in existing)
+
+
+def _report_groups(groups: dict) -> list[dict]:
     label_counts = Counter(group["label"] for group in groups.values())
     for group in groups.values():
         if label_counts[group["label"]] > 1:
             group["label"] += f' · {group["basis_id"][:8]}'
         statuses = [item["status"] for item in group["series"] if item["role"] == "candidate"]
         group["status"] = " · ".join(f"{statuses.count(status)} {status}" for status in sorted(set(statuses)))
-    if not groups:
+    return sorted(groups.values(), key=lambda group: (group["basis_id"] == "unavailable", group["basis_id"]))
+
+
+def round_report_sections(evidence: dict) -> tuple[list[dict], list[str]]:
+    """Project independent stages and every eligible development/trailing pair."""
+    record = evidence["round"]
+    kickoff = record["kickoff"]
+    frozen = kickoff["frozen_campaign"]
+    benchmark_name = (frozen.get("dividend_baseline") or {}).get("name") or "Equal-weight benchmark"
+    label = f'{frozen["transaction_cost_bps"]:g} bps fees · {frozen["slippage_bps"]:g} bps slippage'
+    validation, development, linked = {}, {}, {}
+    warnings = []
+    trailing = kickoff.get("research_partition", {}).get("trailing", {})
+    trailing_interval = [trailing.get("start"), trailing.get("end")]
+    for version in evidence["versions"]:
+        interval_and_basis, series, issues = _validation_series(record, version, benchmark_name)
+        interval, basis = interval_and_basis
+        name = version["submission_id"]
+        warnings.extend(f'{name}: {issue}' for issue in issues)
+        _add_group(validation, {
+            "basis_id": basis, "interval": interval if all(interval) else trailing_interval,
+            "series": series,
+        }, "Unavailable evidence" if basis == "unavailable" else label)
+        try:
+            discovery = discovery_group(record, version, benchmark_name)
+        except _EVIDENCE_ERRORS as error:
+            warnings.append(f"{name}: Discovery and chain-linking unavailable. {error}")
+            continue
+        _add_group(development, discovery, label)
+        try:
+            chain = chain_group(kickoff, version, discovery, basis, series)
+        except _EVIDENCE_ERRORS as error:
+            warnings.append(f"{name}: Chain-linking unavailable. {error}")
+        else:
+            _add_group(linked, chain, label)
+
+    if not validation:
         warnings.append("No locked versions have been recorded for this Round.")
-    return [{
+    scope = " · ".join(dict.fromkeys((record["scope"], record["data_kind"])))
+    sections = [{
         "label": "Independent Validation", "stage": "Formal trailing Validation",
-        "scope": f'{record["scope"]} · {record["data_kind"]}',
-        "interval": [trailing.get("start"), trailing.get("end")],
+        "scope": scope,
+        "interval": trailing_interval,
         "status": "No effective Validation receipts",
-        "groups": sorted(groups.values(), key=lambda group: (group["basis_id"] == "unavailable", group["basis_id"])),
+        "groups": _report_groups(validation),
         "disclosure": "Each Validation account starts independently at its frozen opening basis.",
-    }], warnings
+    }]
+    if linked:
+        sections.append({
+            "label": "Discovery + Validation", "stage": "Chain-linked performance",
+            "scope": scope, "groups": _report_groups(linked),
+            "disclosure": "The comparison table contains derived chain-linked metrics. "
+                          "The independent views show the recorded metrics for each stage.",
+        })
+    if development:
+        sections.append({
+            "label": "Discovery only", "stage": "Discovery", "scope": scope,
+            "groups": _report_groups(development),
+            "disclosure": "Discovery metrics use the version's locked development evidence.",
+        })
+    return sections, warnings
 
 
 def _audit_json(details: dict | list) -> str:

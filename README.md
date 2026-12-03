@@ -2002,6 +2002,14 @@ prajnatrade round report --project ./strategy-A --store /trusted/evaluations \
   --round-id "$ROUND"
 ```
 
+Use the view selector to inspect Independent Validation or Discovery. When
+the effective receipt verifies that both scored intervals meet at the frozen
+70/30 split, the Discovery + Validation view shows independently funded
+accounts linked by their returns. The separate views retain the recorded
+metrics. If either boundary valuation or a required fingerprint is missing,
+the dashboard identifies the affected version and keeps the independent
+views available.
+
 The operator command can reconstruct the dashboard from committed evidence
 without reading a sealed snapshot, rerunning Validation, or spending a use.
 It shows each effective receipt and starts the trailing curves from the
