@@ -9,6 +9,9 @@ from typing import Any
 
 from prajnatrade.trading_status import CN_TZ
 
+ISSUER_ANNOUNCEMENT = "issuer_announcement"
+VENDOR = "vendor"
+
 _TERM_FIELDS = ("record_date", "ex_date", "pay_date", "security_class", "cash_per_share")
 
 
@@ -40,17 +43,50 @@ def _terms(rows: list[dict]) -> dict[str, set]:
     return terms
 
 
-def _event_terms(
+def _reported_terms(rows: list[dict], issuer_terms: dict[str, set] | None) -> dict[str, set]:
+    # Only a payment date can be established by an explicitly linked vendor.
+    # Issuer evidence is required for all terms that establish entitlement.
+    reported = {}
+    for field, values in _terms(rows).items():
+        if values and (issuer_terms is None or field == "pay_date" or issuer_terms[field]):
+            reported[field] = values if issuer_terms is None else values | issuer_terms[field]
+    return reported
+
+
+def event_terms(
     implementation: list[dict], corrections: list[dict],
 ) -> tuple[dict, list[str], list[dict]]:
-    terms = _terms(implementation)
+    """Resolve settlement terms from one event's visible observations."""
+    if not implementation:
+        return {}, [], []
+    source_backed = any("source_role" in row for row in (*implementation, *corrections))
+    issuer_terms = None
+    if source_backed:
+        issuer_rows = [row for row in implementation if row.get("source_role") == ISSUER_ANNOUNCEMENT]
+        references = {row["implementation_reference"] for row in issuer_rows if row.get("implementation_reference")}
+        if not references:
+            return {}, [], []
+        if len(references) > 1:
+            return {}, ["implementation_reference"], issuer_rows
+        reference = references.pop()
+        implementation = [row for row in implementation if row.get("implementation_reference") == reference]
+        corrections = [row for row in corrections if row.get("implementation_reference") == reference]
+        issuer_terms = _terms(issuer_rows)
+    terms = _terms([])
+    terms.update(_reported_terms(implementation, issuer_terms))
     revisions: dict[str, list[dict]] = {}
     for row in corrections:
         revisions.setdefault(row["date"], []).append(row)
-    # A revision supersedes only the terms it evidences. Multiple sources
-    # reporting the same revision date must agree on any overlapping term.
+    # Each correction revises only its reported fields. A linked vendor's
+    # correction can supplement missing issuer fields or dispute an issuer term.
     for _, rows in sorted(revisions.items()):
-        terms.update({field: values for field, values in _terms(rows).items() if values})
+        if issuer_terms is not None:
+            issuer_terms.update({
+                field: values for field, values in _terms([
+                    row for row in rows if row.get("source_role") == ISSUER_ANNOUNCEMENT
+                ]).items() if values
+            })
+        terms.update(_reported_terms(rows, issuer_terms))
     conflicts = [field for field, values in terms.items() if len(values) > 1]
     return (
         {field: next(iter(values)) if len(values) == 1 else None
@@ -58,6 +94,19 @@ def _event_terms(
         conflicts,
         [*implementation, *(row for _, rows in sorted(revisions.items()) for row in rows)],
     )
+
+
+def _settlement_observations(
+    facts: list[dict],
+) -> dict[tuple[str, str], dict[str, list[dict]]]:
+    grouped: dict[tuple[str, str], dict[str, list[dict]]] = {}
+    for group in facts:
+        if group["stage"] in ("implementation", "correction"):
+            key = (group["symbol"], group["event_id"])
+            grouped.setdefault(key, {}).setdefault(group["stage"], []).extend(
+                row for row in group["observations"] if row.get("source")
+            )
+    return grouped
 
 
 def _include_booked_evidence(
@@ -88,13 +137,7 @@ def settle_stock_dividends(
     actual, committed closing positions or event-specific opening evidence can
     establish record-date ownership.
     """
-    grouped: dict[tuple[str, str], dict[str, list[dict]]] = {}
-    for group in facts:
-        if group["stage"] in ("implementation", "correction"):
-            key = (group["symbol"], group["event_id"])
-            grouped.setdefault(key, {}).setdefault(group["stage"], []).extend(
-                row for row in group["observations"] if row.get("source")
-            )
+    grouped = _settlement_observations(facts)
     booked = {(row["symbol"], row["event_id"]): row for row in prior_booked}
     for key, previous in booked.items():
         _include_booked_evidence(grouped.setdefault(key, {}), previous)
@@ -110,7 +153,9 @@ def settle_stock_dividends(
             })
     for action in cash_actions:
         key = (action["symbol"], action.get("event_id"))
-        if not grouped.get(key, {}).get("implementation"):
+        stages = grouped.get(key, {})
+        terms, _, _ = event_terms(stages.get("implementation", []), stages.get("correction", []))
+        if not terms:
             evidence = {
                 "action_id": f"cash_dividend:{key[0]}:{day}", **action,
             }
@@ -126,14 +171,10 @@ def settle_stock_dividends(
         key = (symbol, event_id)
         previous = booked.get(key)
         implementation = stages.get("implementation", [])
-        if not implementation:
-            reason = "implementation_evidence_missing"
-            terms, conflicts, evidence = {}, [], stages.get("correction", [])
-        else:
-            terms, conflicts, evidence = _event_terms(
-                implementation, stages.get("correction", []),
-            )
-            reason = None
+        terms, conflicts, evidence = event_terms(implementation, stages.get("correction", []))
+        reason = "implementation_evidence_missing" if not terms else None
+        if not terms and not conflicts:
+            evidence = [*implementation, *stages.get("correction", [])]
         record_date, ex_date = terms.get("record_date"), terms.get("ex_date")
         pay_date, per_share = terms.get("pay_date"), terms.get("cash_per_share")
         pre_opening = opening_date is not None and record_date is not None and record_date < opening_date
@@ -234,9 +275,8 @@ def settle_stock_dividends(
 
 def record_dates(facts: list[dict], before: str) -> set[str]:
     """Prior dates whose close quantities may be needed by the stock ledger."""
-    return {
-        day
-        for group in facts if group["stage"] in ("implementation", "correction")
-        for row in group["observations"]
-        if (day := row.get("record_date")) is not None and day < before
-    }
+    dates = set()
+    for stages in _settlement_observations(facts).values():
+        _, _, evidence = event_terms(stages.get("implementation", []), stages.get("correction", []))
+        dates.update(row["record_date"] for row in evidence if row.get("record_date") and row["record_date"] < before)
+    return dates

@@ -34,6 +34,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from functools import partial
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -228,6 +229,8 @@ def cli(
         original_path[:] = original_entries
         sys.path = original_path
 
+
+subprocess_cli = partial(cli, use_subprocess=True)
 
 def agent_cli(
     *args: str,

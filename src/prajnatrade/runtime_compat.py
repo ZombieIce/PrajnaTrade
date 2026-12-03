@@ -68,6 +68,26 @@ _STOCK_REVIEW_RUNTIME = {
     "stock_validation.py": "726b064870466b04ad0002d21444bcf343347c3e390499f175691fca7094334f",
     "research_loop.py": "fb1d17cb990a8e4020ba5fde2f9422964483ef89dfe8d8da60df5c8c7e88ff8f",
 }
+# The data replay Snapshot codec and term resolver changes are stock-only.
+_STOCK_PIT_DATA_RUNTIME = {
+    **_STOCK_REVIEW_RUNTIME,
+    "snapshot.py": "07ee4d06eeafa4f801ccaf71242e502beb6c23ee934f8cb50a30af922fbd9976",
+    "stock_dividends.py": "1f885687f87c5c2ce2c1d2b08aa0d0b1dfcdef80d391355dfdfb963b20c69dcd",
+    "dividend_facts.py": "c0da3b968b143aab012d701ac23f7e4998184150acc18d7a008e28a5ec8f6713",
+}
+# Provider snapshots opt in to a stock-only sealed execution precheck.
+_STOCK_MARKET_RUNTIME = {
+    **_STOCK_PIT_DATA_RUNTIME,
+    "snapshot.py": "b2aff7a74d1ae9adba0068ef174931184af571262821ac69fff470e4eb5f0016",
+    "research_loop.py": "f862be2b57c7d5030c68727f4ae534215384aab817ed267eb61d0ed68b48d37e",
+}
+# The source-backed dividend and market precheck corrections are stock-only.
+_STOCK_EVIDENCE_RUNTIME = {
+    **_STOCK_MARKET_RUNTIME,
+    "snapshot.py": "f86ba283ad2a17aa3e4bb3250f01184cae300b56c760994ba483b1d1cc4c279a",
+    "stock_dividends.py": "4e6c51f44352a6ad2bf2a094bbe147d32c097e11a1b8f8b9b9efb60c8f6dad3f",
+    "research_loop.py": "58791463e35a66a9e1212294b2229cc06f62e4d8b2601e401a8ef77c8650898e",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -103,7 +123,9 @@ def etf_runtime_dependencies(
     if not any(
         all(actual.get(name, digest) == digest for name, digest in expected.items())
         for expected in (
-            _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME, _STOCK_REVIEW_RUNTIME,
+            _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME,
+            _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME, _STOCK_MARKET_RUNTIME,
+            _STOCK_EVIDENCE_RUNTIME,
         )
     ):
         return dependencies

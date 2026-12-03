@@ -23,6 +23,47 @@ Timezone-aware timestamps are converted to Asia/Shanghai before extracting the
 trading date; timezone-naive dates are used as supplied. Calendar dates follow
 the same rule.
 
+## Operator data replay
+
+The operator can replay synthetic market responses from local files into a
+content-addressed archive and export a standard Snapshot input.
+
+```sh
+prajnatrade data sync --data-root "$data_root" --input "$input_manifest"
+prajnatrade data verify --data-root "$data_root" --build-id "$build_id"
+prajnatrade data export-snapshot --data-root "$data_root" --build-id "$build_id" --output "$snapshot_input"
+```
+
+The data root is an owner-private directory outside the checkout. The input
+manifest specifies `schema_version: 1`, `data_kind: synthetic`, a Snapshot
+`stock_pool` and the `evidence` array. Each evidence entry supplies `path`
+(relative to the manifest or absolute), `kind`, `source`, `available_at` and
+`collected_at`. Publication and collection each require a timestamp with a
+timezone. The replay accepts one `exchange_calendar` with a `sessions` array,
+a `price_archive` per security with unadjusted OHLC, previous close and
+volume in shares, and `dividend_announcement` files with gross CNY A-share
+implementation terms. The [acceptance replay](docs/acceptance/issue-127-synthetic.md)
+contains the fixture and formal accounting example. The [market evidence replay
+reference](docs/agents/stock-market-replay.md) covers provider acquisition,
+exchange calendars, dated price bands and sealable execution evidence. Its
+[ten-stock qualification workflow](docs/agents/stock-market-replay.md#qualify-the-operators-ten-stock-pool)
+shows how to pin the coverage report, choose a common interval with enough
+warmup and reseal the same build.
+
+A sync manifest can name an existing `base_build_id` and list only the new
+responses. Sync verifies the base build, keeps its stock pool and data kind,
+and rebuilds from the union of its archived evidence and the new batch.
+Repeated submission of the same evidence with the same rules gives the same
+build ID. Sync updates the current pointer only after verifying and persisting
+the complete build.
+
+Omit `--build-id` on verify or export to pin the current build at command
+start. Pass an explicit ID to replay a historical build after another sync.
+Export writes JSON for the existing operator `snapshot seal` workflow.
+These commands are operator-only. Running untrusted code requires an OS
+identity without read access to the data root or a sandbox that does not
+mount it.
+
 ## First workflow
 
 Create and activate a virtual environment, then install the package:

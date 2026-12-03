@@ -2041,6 +2041,8 @@ def _formal_execution_evidence_gate(
     evidence: Mapping[str, Any],
     trailing: Mapping[str, Any],
     allowance: Mapping[str, Any] | None,
+    *,
+    execution_only: bool = False,
 ) -> ProtocolError | None:
     """Classify the trailing segment from sealed execution evidence only.
 
@@ -2086,6 +2088,8 @@ def _formal_execution_evidence_gate(
         for kind in _GAP_KINDS:
             explained[kind].add(pair)
     gaps = _trailing_gaps(metadata, start, end, explained)
+    if execution_only:
+        gaps = {"raw_bars": gaps["raw_bars"]}
     unexplained = {kind: entries for kind, entries in gaps.items() if entries}
     if not blocking and not unexplained:
         return None
@@ -2389,9 +2393,9 @@ def _formal_manifest_gate(
                       "sessions": descriptor["sessions"]},
             trailing=dict(trailing),
         )
-    if "dividend_baseline" in evaluation:
-        # Stock gaps are interpreted against the actual orders, positions and
-        # required observations of each side after the counted read.
+    stock_comparison = "dividend_baseline" in evaluation
+    if stock_comparison and metadata.get("stock_execution_precheck") != snapshot.STOCK_EXECUTION_PRECHECK:
+        # Existing stock snapshots retain the position-dependent gap evaluation.
         return
     schema_version = metadata.get("schema_version")
     if type(schema_version) is int and schema_version >= 3:
@@ -2411,7 +2415,7 @@ def _formal_manifest_gate(
                 trailing=dict(trailing),
             )
         rejection = _formal_execution_evidence_gate(
-            metadata, evidence, trailing, allowance
+            metadata, evidence, trailing, allowance, execution_only=stock_comparison,
         )
         if rejection is not None:
             raise rejection

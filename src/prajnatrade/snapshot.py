@@ -11,6 +11,7 @@ import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from prajnatrade.stock_dividends import ISSUER_ANNOUNCEMENT, VENDOR
 from prajnatrade.stock_income import (
     DIVIDEND_TAX_POLICY,
     EXTERNAL_CASH_FLOWS,
@@ -32,6 +33,8 @@ SCHEMA_VERSION = {1: "synthetic", 2: "real", 3: "real"}
 SYNTHETIC_STATUSES = ("trading", "suspended", "unknown")
 REAL_STATUSES = ("trading", "partial_halt", "suspended", "unknown")
 DERIVATION_METHOD = "cash_dividend_reinvested_at_ex_date_close"
+STOCK_PIT_DERIVATION_METHOD = "stock_total_return_with_prospective_corrections"
+STOCK_PIT_DERIVATION_RULE = "stock-cash-share-pit-total-return-v1"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 DISCOVERY_PRIOR_HISTORY = "discovery_prior_history"
 #: The schema-3 raw-bar keys that bind an executable open and a trading-status
@@ -49,6 +52,7 @@ STATUS_EVIDENCE_KINDS = (
     "resumption_notice",
     "trading_status_notice",
 )
+STOCK_EXECUTION_PRECHECK = "sealed-market-execution-v1"
 EXECUTION_EVIDENCE_CLASSIFICATION_VERSION = 2
 EXECUTION_EVIDENCE_POLICY = {
     "classification_version": EXECUTION_EVIDENCE_CLASSIFICATION_VERSION,
@@ -156,7 +160,7 @@ def _evidence_bundle(data: dict) -> dict:
         raise ValueError("The evidence block requires at least one item.")
     seen = set()
     for item in items:
-        if not isinstance(item, dict) or set(item) != {
+        if not isinstance(item, dict) or set(item) - {"original_sha256"} != {
             "id", "kind", "reference", "sha256", "available_at",
         }:
             raise ValueError(
@@ -168,8 +172,9 @@ def _evidence_bundle(data: dict) -> dict:
         if item["id"] in seen:
             raise ValueError("Evidence item ids must be unique.")
         seen.add(item["id"])
-        if not isinstance(item["sha256"], str) or not HEX_SHA256.fullmatch(item["sha256"]):
-            raise ValueError("Evidence sha256 must be 64 lowercase hex characters.")
+        for key in ("sha256", "original_sha256"):
+            if key in item and (not isinstance(item[key], str) or not HEX_SHA256.fullmatch(item[key])):
+                raise ValueError(f"Evidence {key} must be 64 lowercase hex characters.")
         _instant(item["available_at"], "available_at")
     return evidence
 
@@ -187,9 +192,13 @@ def _derivation(data: dict, rule: str) -> dict:
         raise ValueError("Invalid derivation rule_version.")
     if derivation["rule_version"] != rule:
         raise ValueError("The derivation rule_version must match derivation_rule_version.")
-    if derivation["method"] != DERIVATION_METHOD:
+    expected_method = (
+        STOCK_PIT_DERIVATION_METHOD
+        if "stock_pool" in data and rule == STOCK_PIT_DERIVATION_RULE else DERIVATION_METHOD
+    )
+    if derivation["method"] != expected_method:
         raise ValueError(
-            f"Unsupported derivation method; expected {DERIVATION_METHOD!r}."
+            f"Unsupported derivation method; expected {expected_method!r}."
         )
     evidence = derivation["evidence"]
     if isinstance(evidence, str):
@@ -507,10 +516,17 @@ def _dividend_fact(row: object) -> dict:
             raise ValueError(f"A dividend fact needs a non-empty {key}.")
     if row["stage"] not in ("proposal", "implementation", "correction"):
         raise ValueError("Invalid dividend fact stage.")
-    for key in ("source", "security_class", "currency", "amount_unit"):
+    for key in ("source", "security_class", "currency", "amount_unit", "implementation_reference"):
         value = row.get(key)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ValueError(f"Invalid dividend fact {key}.")
+    if "source_role" in row and row["source_role"] not in (ISSUER_ANNOUNCEMENT, VENDOR):
+        raise ValueError("Invalid dividend fact source_role.")
+    if (
+        row.get("source_role") == ISSUER_ANNOUNCEMENT and row["stage"] != "proposal"
+        and not row.get("implementation_reference")
+    ):
+        raise ValueError("Issuer implementation terms require implementation_reference.")
     if row.get("amount_unit") not in (None, "per_share", "per_10_shares"):
         raise ValueError("Unsupported dividend fact amount_unit.")
     for key in ("amount", "cash_per_share_cny"):
@@ -749,6 +765,11 @@ def _prepare(
         if data.get("raw_price_basis") != "unadjusted":
             raise ValueError("Stock snapshots require unadjusted raw prices.")
         symbols = tuple(stock_pool_lots(stock_pool))
+    precheck = data.get("stock_execution_precheck")
+    if "stock_execution_precheck" in data and (
+        stock_pool is None or schema_version != 3 or precheck != STOCK_EXECUTION_PRECHECK
+    ):
+        raise ValueError("Stock execution precheck requires a supported schema-3 stock policy.")
     sources = data.get("sources")
     if not isinstance(sources, dict) or set(sources) != set(KINDS):
         raise ValueError("Sources must describe calendar, raw_bars, corporate_actions and derived.")
@@ -908,6 +929,13 @@ def _prepare(
         *(interval["end"] for interval in coverage.values()),
         *(source["coverage_end"] for source in sources.values()),
     )
+    if precheck is not None:
+        for day in dates:
+            if start <= day <= source_end:
+                for symbol in sorted(symbols):
+                    if (day, symbol) not in indexed["raw_bars"]:
+                        raise ValueError(f"{symbol} {day}: stock execution evidence requires an explicit raw bar.")
+
     action_gaps = []
     for row in records["corporate_actions"]:
         fields = ("cash_per_share", "pay_date", "terms_evidence") if row["type"] == "cash_dividend" else ("ratio", "terms_evidence")
@@ -1061,6 +1089,8 @@ def _prepare(
     if stock_pool is not None:
         manifest["stock_pool"] = stock_pool
         manifest["raw_price_basis"] = "unadjusted"
+        if precheck is not None:
+            manifest["stock_execution_precheck"] = precheck
     if records[DIVIDEND_FACTS]:
         manifest["content_hashes"][DIVIDEND_FACTS] = _hash([
             row for row in records[DIVIDEND_FACTS] if row["date"] <= end
@@ -1540,7 +1570,12 @@ def slice_content(
         from prajnatrade.dividend_facts import available_facts
         from prajnatrade.stock_dividends import dividend_cutoff
 
-        facts = available_facts(rows[DIVIDEND_FACTS], dividend_cutoff(end, decision_policy))
+        cutoff = dividend_cutoff(end, decision_policy)
+        facts = available_facts(rows[DIVIDEND_FACTS], cutoff)
+        result["corporate_actions"] = [
+            row for row in result["corporate_actions"]
+            if row.get("settlement_basis") != "A_share_gross_cny" or _known_at(row, cutoff)
+        ]
         if facts:
             result[DIVIDEND_FACTS] = facts
     elif not development_only and DIVIDEND_FACTS in rows:

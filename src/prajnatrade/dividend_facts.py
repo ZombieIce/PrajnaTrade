@@ -43,7 +43,8 @@ def _instant(value: object) -> datetime | None:
     return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
 
 
-def _normalized_amount(fact: dict[str, Any]) -> float | None:
+def normalized_amount(fact: dict[str, Any]) -> float | None:
+    """Return the per-share amount in the source currency."""
     amount = fact.get("amount")
     unit = fact.get("amount_unit")
     if isinstance(amount, bool) or unit not in _AMOUNT_UNITS:
@@ -59,7 +60,7 @@ def _normalized_amount(fact: dict[str, Any]) -> float | None:
 
 def _observation(fact: dict[str, Any]) -> dict[str, Any]:
     result = dict(fact)
-    amount_per_share = _normalized_amount(fact)
+    amount_per_share = normalized_amount(fact)
     result["amount_per_share"] = amount_per_share
     result["missing_fields"] = [
         name for name in _REQUIRED_DISCLOSURE_FIELDS if fact.get(name) is None
