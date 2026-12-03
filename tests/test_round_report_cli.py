@@ -2,10 +2,12 @@
 
 import json
 import re
+import sqlite3
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 from cli_helpers import agent_cli, cli, ok, round_validate_argv
 from test_formal_validation_cli import (
     corrected_successor,
@@ -49,6 +51,7 @@ def test_formal_round_report_is_private_and_rerenders_without_snapshots(tmp_path
     assert stat.S_IMODE(report.parent.stat().st_mode) == 0o700
     html = original.decode()
     assert "Formal trailing Validation" in html
+    assert _section(html, "Discovery + Validation") is not None
     assert result["receipt_hash"] in html
     assert "https://" not in html and "http://" not in html
 
@@ -219,7 +222,131 @@ def test_stock_report_normalizes_by_opening_equity_when_positions_are_frozen(tmp
     report = _default_report({"store": Path(scenario["trusted"][1]), "opened": scenario["opened"]})
     candidate, benchmark = _performance(report.read_text(encoding="utf-8"))["sections"][0]["groups"][0]["series"]
     assert result["outcome"] == "passed"
+    assert _section(report.read_text(encoding="utf-8"), "Discovery + Validation") is not None
     for item in (candidate, benchmark):
         assert item["method"] == "opening_equity"
         assert item["anchor"] == 1
         assert item["points"][0]["normalized"] == item["points"][0]["nav"] / 5100
+
+
+def _section(html, label):
+    return next(
+        (section for section in _performance(html)["sections"] if section["label"] == label),
+        None,
+    )
+
+
+def test_round_report_chain_links_both_accounts_after_a_trailing_only_successor(tmp_path):
+    scenario = formal_revalidation_scenario(tmp_path)
+    fixture = scenario["fixture"]
+    successor = corrected_successor(
+        tmp_path, scenario["snapshots"], scenario["campaign"]["snapshot_id"],
+        ex_date=fixture["trailing_ex_date"], old_amount=fixture["trailing_amount"],
+        new_amount=0.18, tag="chain-trailing",
+    )
+    result = ok(revalidate_version(scenario, successor))
+    original = _default_report(scenario).read_bytes()
+    page = original.decode()
+    development = _section(page, "Discovery only")
+    validation = _section(page, "Independent Validation")
+    chain = _section(page, "Discovery + Validation")
+    assert development is not None and chain is not None
+    assert "independent accounts, chain-linked by return (not carried-over positions)" in page
+    validation_start = validation["groups"][0]["interval"][0]
+    assert chain["groups"][0]["divider"]["date"] == validation_start
+    assert chain["groups"][0]["divider"]["label"] == "70% | 30%"
+    for role in ("candidate", "benchmark"):
+        def series(section):
+            return next(item for item in section["groups"][0]["series"] if item["role"] == role)
+        before, after, combined = (series(section) for section in (development, validation, chain))
+        first_trailing = next(point for point in combined["points"] if point["date"] == validation_start)
+        assert first_trailing["normalized"] == pytest.approx(
+            before["points"][-1]["normalized"] * after["points"][0]["normalized"]
+        )
+        assert after["metrics"] == trusted_receipt(scenario, result["validation_id"])["metrics"][role]
+    scenario["snapshots"].rename(tmp_path / "no-snapshots")
+    assert ok(cli(*_report_args(scenario)))["status"] == "generated"
+    assert _default_report(scenario).read_bytes() == original
+    assert len(round_uses(scenario)) == 1
+
+
+def test_chain_projection_uses_each_series_high_water_and_keeps_gap_slots():
+    from prajnatrade.performance_html import chain_performance_series, performance_series
+
+    def side(values, sessions):
+        return performance_series(
+            "Series", [{"date": day, "nav": nav} for day, nav in zip(sessions, values, strict=True)],
+            initial_cash=100, metrics={"total_return": 0.42, "max_drawdown": -0.4},
+        )
+
+    before = side([130, 120], ["2024-01-04", "2024-01-05"])
+    after = side([98, None, 105], ["2024-01-08", "2024-01-09", "2024-01-10"])
+    chain = chain_performance_series(before, after)
+    assert chain["points"][2]["normalized"] == pytest.approx(1.176)
+    assert chain["points"][2]["drawdown"] == pytest.approx(1.176 / 1.30 - 1)
+    assert chain["points"][3]["normalized"] is None
+    assert chain["points"][3]["drawdown"] is None
+    assert chain["points"][4]["normalized"] == pytest.approx(1.26)
+    assert before["metrics"]["total_return"] == 0.42
+    assert after["metrics"]["max_drawdown"] == -0.4
+    with pytest.raises(ValueError, match="boundary"):
+        chain_performance_series(side([130, None], ["2024-01-04", "2024-01-05"]), after)
+
+
+def test_verified_but_incompatible_revalidation_keeps_the_independent_stages(tmp_path):
+    from prajnatrade.snapshot import canonical_hash
+
+    scenario = formal_revalidation_scenario(tmp_path)
+    fixture = scenario["fixture"]
+    successor = corrected_successor(
+        tmp_path, scenario["snapshots"], scenario["campaign"]["snapshot_id"],
+        ex_date=fixture["trailing_ex_date"], old_amount=fixture["trailing_amount"],
+        new_amount=0.18, tag="different-development",
+    )
+    result = ok(revalidate_version(scenario, successor))
+    receipt_path = scenario["store"] / "research-loop-validations" / f'{result["validation_id"]}.json'
+    revalidation_root = scenario["store"] / "research-loop-revalidations"
+    revalidation_path = revalidation_root / f'{result["revalidation_id"]}.json'
+
+    # The production engine rejects a changed predecessor before it commits.
+    # Construct an internally addressed test receipt to exercise report fallback
+    # after the effective binding itself has passed its integrity checks.
+    receipt = json.loads(receipt_path.read_text())
+    receipt["evidence"]["development"]["content_hash"] = "a" * 64
+    receipt.pop("receipt_hash")
+    receipt["receipt_hash"] = canonical_hash(receipt)
+    receipt_path.chmod(0o600)
+    receipt_path.write_text(json.dumps(receipt))
+    binding = json.loads(revalidation_path.read_text())
+    binding.pop("revalidation_id")
+    binding.update(receipt_hash=receipt["receipt_hash"], evidence=receipt["evidence"])
+    binding_id = canonical_hash(binding)
+    binding["revalidation_id"] = binding_id
+    (revalidation_root / f"{binding_id}.json").write_text(json.dumps(binding))
+
+    database = scenario["project"] / ".prajnatrade" / "project.sqlite"
+    with sqlite3.connect(database) as connection:
+        previous = connection.execute(
+            "SELECT receipt_json FROM research_loop_validations WHERE validation_id = ?",
+            (result["validation_id"],),
+        ).fetchone()[0]
+        published = {key: receipt[key] for key in json.loads(previous)}
+        connection.execute(
+            "UPDATE research_loop_validations SET receipt_json = ? WHERE validation_id = ?",
+            (json.dumps(published), result["validation_id"]),
+        )
+        connection.execute(
+            "UPDATE research_loop_revalidations SET revalidation_id = ?, revalidation_json = ? "
+            "WHERE revalidation_id = ?",
+            (binding_id, json.dumps(binding), result["revalidation_id"]),
+        )
+
+    assert ok(cli(*_report_args(scenario)))["status"] == "generated"
+    page = _default_report(scenario).read_text()
+    assert "effective revalidation&#x27;s predecessor Discovery fingerprint or binding differs" in page
+    assert _section(page, "Discovery + Validation") is None
+    assert _section(page, "Discovery only") is not None
+    candidate = _section(page, "Independent Validation")["groups"][0]["series"][0]
+    assert candidate["receipt_hash"] == receipt["receipt_hash"]
+    assert candidate["points"] and candidate["points"][0]["normalized"] is not None
+    assert len(round_uses(scenario)) == 1

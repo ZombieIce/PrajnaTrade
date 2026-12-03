@@ -70,6 +70,44 @@ def performance_series(
     }
 
 
+
+def chain_performance_series(development: Mapping, trailing: Mapping) -> dict:
+    """Link one account's normalized returns and recompute drawdown from observed peaks."""
+    start, end = development["points"], trailing["points"]
+    base = start[-1]["normalized"] if start else None
+    if (
+        development["anchor"] != 1 or trailing["anchor"] != 1 or not end
+        or base is None or base <= 0 or end[0]["normalized"] is None
+    ):
+        raise ValueError("A valued opening and split boundary are required for chain-linking.")
+    if start[-1]["date"] >= end[0]["date"]:
+        raise ValueError("The scoring intervals overlap at the split boundary.")
+
+    peak = development["anchor"]
+    points = []
+    for rows, multiplier in ((start, 1), (end, base)):
+        for point in rows:
+            normalized = point["normalized"]
+            value = _number(normalized * multiplier) if normalized is not None else None
+            if value is None:
+                drawdown = None
+            else:
+                peak = max(peak, value)
+                drawdown = value / peak - 1
+            points.append({**point, "normalized": value, "drawdown": drawdown})
+    last = points[-1]["normalized"]
+    return {
+        **trailing,
+        "anchor": development["anchor"],
+        "method": "chain_linked",
+        "points": points,
+        "metrics": {
+            "total_return": last - 1 if last is not None else None,
+            "max_drawdown": min(point["drawdown"] for point in points if point["drawdown"] is not None),
+        },
+    }
+
+
 def _text(value: object) -> str:
     return "—" if value is None else escape(str(value))
 
@@ -137,7 +175,7 @@ _METRICS = (
 )
 
 
-def _metrics_table(series: Sequence[Mapping]) -> str:
+def _metrics_table(series: Sequence[Mapping], caption: str = "Recorded performance metrics") -> str:
     rows = []
     for item in series:
         metrics = item["metrics"]
@@ -159,7 +197,7 @@ def _metrics_table(series: Sequence[Mapping]) -> str:
     headers = ["Series", "Status", *(label for label, _, _ in _METRICS), "Excess return", "Coverage"]
     heading = "".join(f'<th scope="col">{label}</th>' for label in headers)
     return (
-        '<div class="table-wrap"><table data-sortable><caption>Recorded performance metrics</caption>'
+        f'<div class="table-wrap"><table data-sortable><caption>{_text(caption)}</caption>'
         f'<thead><tr>{heading}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
     )
 
@@ -261,11 +299,12 @@ def _section_html(section: Mapping, section_index: int) -> str:
         curve = _chart_panel(series) if any(item["plottable"] for item in series) else ""
         divider = group.get("divider", section.get("divider")) or {}
         disclosure = divider.get("disclosure")
+        metrics = _metrics_table(series, group.get("metrics_caption", "Recorded performance metrics"))
         groups.append(
             f'<article id="basis-{section_index}-{group_index}" data-cost-group="{_text(group.get("basis_id"))}">'
             f'<h3>{_text(group["label"])}</h3>{_scope(section, group)}{_kpis(group)}'
             f'{curve}{f"<p>{_text(disclosure)}</p>" if disclosure else ""}'
-            f'{_metrics_table(series)}{_nav_audit(series)}</article>'
+            f'{metrics}{_nav_audit(series)}</article>'
         )
     description = section.get("disclosure")
     return (
