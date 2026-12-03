@@ -52,6 +52,7 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     submit = experiment_commands.add_parser("submit")
     submit.add_argument("--project", required=True, type=Path)
     submit.add_argument("--input", required=True, type=Path)
+    submit.add_argument("--no-html", action="store_true", help="skip the Discovery report refresh")
     if not agent_only:
         _add_plugin_flags(submit)
     for action in ("status", "resume"):
@@ -59,6 +60,8 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
         lookup.add_argument("--project", required=True, type=Path)
         lookup.add_argument("--campaign-id", required=True)
         lookup.add_argument("--submission-id", required=True)
+        if action == "resume":
+            lookup.add_argument("--no-html", action="store_true", help="skip the Discovery report refresh")
     if not agent_only:
         compare = experiment_commands.add_parser(
             "compare", help="compare recorded Discovery experiments before approval"
@@ -985,6 +988,15 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
                 "schema_version": 1, "status": "failed",
                 "error": {"code": "PROJECT_ERROR", "phase": "project", "next_action": "inspect", "message": str(error)},
             }
+        if (
+            args.experiment_command in {"submit", "resume"}
+            and not args.no_html
+            and result["status"] in {"succeeded", "failed", "aborted"}
+            and "experiment_id" in result
+        ):
+            from prajnatrade.discovery_report import refresh_discovery_report
+
+            refresh_discovery_report(args.project)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 2 if result["status"] in {"failed", "rejected"} else 0
     try:
