@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.backtest import (
     Strategy,
     _rebalance_at_open,
@@ -297,7 +298,7 @@ def run_partition_strategy(
             or data_kind not in {"synthetic", "real"}
             or execution_rule_version != ACTUAL_OPEN_LOT_RULES
             or stock_pool["execution_policy"] != execution_rule_version
-            or valuation_policy_version != STRICT_CLOSE_VALUATION
+            or (valuation_policy_version != STRICT_CLOSE_VALUATION and asset_class(stock_pool) != ETF)
         ):
             raise ValueError("Stock pools require Discovery with actual-open lots and strict-close valuation.")
         stock_lots = {security["symbol"]: security["lot_size"] for security in stock_pool["securities"]}
@@ -362,7 +363,9 @@ def run_partition_strategy(
     cash = float(initial_cash)
     receivables: list[dict[str, Any]] = []
     opening_equity: float | None = cash
-    opening_options = {}
+    opening_options = {
+        "security_classes": ("ETF",) if stock_pool is not None and asset_class(stock_pool) == ETF else ("A_share",),
+    }
     opening_gaps: list[dict] = []
     if opening_account is not None:
         from prajnatrade.opening_account import opening_record_lots, opening_stock_balances
@@ -375,6 +378,7 @@ def run_partition_strategy(
         shares, opening_lots = opening_stock_balances(opening_account)
         stock_lots = StockLots(symbols, opening_lots)
         opening_options = {
+            **opening_options,
             "opening_date": sessions[0],
             "opening_entitlements": opening_account["record_entitlements"],
             "opening_assumes_no_entitlements": opening_account["kind"] == "cash_only",
@@ -1503,7 +1507,7 @@ def _valuation_summary(
     ending_carried: dict[str, Any] = {}
     if equity_curve:
         last_holdings = equity_curve[-1].get("holdings", {})
-        for symbol in ETF_SYMBOLS:
+        for symbol in last_holdings:
             holding = last_holdings.get(symbol, {})
             if holding.get("valuation_basis") == "carried_forward_prior_close":
                 ending_carried[symbol] = dict(holding["carry_forward"])

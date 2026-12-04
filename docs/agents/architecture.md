@@ -162,7 +162,13 @@ evidence; a whole-day halt becomes `suspended`). Re-acquisition and 45-row
 verification belong to actual use. Issue #24 verified the real five-ETF baseline. Issue #26
 verified the bounded Mock campaign, including OS isolation for the actual
 research run and a reconciled interruption and resume.
-Protected evaluation, release and Shadow Live remain synthetic or replay.
+Protected evaluation and its releases remain synthetic or replay. Custom
+`cn_etf` Shadow opening accounts and schema-3 unadjusted feeds can follow the
+scope-matched #43 `manual_tracking` path (#144), without permitting real A-share
+onboarding or Protected Evaluation of Local strategy plugins. ETF distribution
+settlement and custom-symbol carry-forward valuation share the replay/Shadow
+engine. Period labels distinguish timely postapproval ledger observations from
+historical reconciliation; they do not verify production data sources.
 The #43 Research Loop and Evidence Loop and the #50 split/formal-Validation
 mechanisms are synthetic simulated-tracking mechanisms only; they add no
 protected read, debit or real-chain evidence.
