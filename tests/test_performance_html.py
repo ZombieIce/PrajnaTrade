@@ -76,3 +76,92 @@ def test_dashboard_initial_selection_and_excess_use_only_the_active_benchmark() 
     assert "Dividend Baseline V1" in page
     assert "Guide lines (visual reference only)" in page
     assert "<table>" in page and "<details>" in page
+
+
+def test_underwater_duration_clean_labels_and_interactive_controls() -> None:
+    import json
+    import re
+
+    from prajnatrade.performance_html import performance_series, render_performance_html
+
+    bench = performance_series(
+        "Equal-weight benchmark",
+        [
+            {"date": "2099-01-02", "nav": 100},
+            {"date": "2099-01-03", "nav": 95},
+            {"date": "2099-01-04", "nav": 96},
+            {"date": "2099-01-05", "nav": 98},
+        ],
+        initial_cash=100,
+        role="benchmark",
+        metrics={"total_return": -0.02, "max_drawdown": -0.05},
+    )
+    unique_cand = performance_series(
+        "c2g · 2da05846bab4",
+        [
+            {"date": "2099-01-02", "nav": 100},
+            {"date": "2099-01-03", "nav": 94},
+            {"date": "2099-01-04", "nav": 102},
+            {"date": "2099-01-05", "nav": 105},
+        ],
+        initial_cash=100,
+        series_id="2da05846bab40000",
+        metrics={"total_return": 0.05, "max_drawdown": -0.06},
+    )
+    dup_a = performance_series(
+        "same-name · 1111aaaa2222",
+        [{"date": "2099-01-02", "nav": 101}, {"date": "2099-01-05", "nav": 101}],
+        initial_cash=100,
+        series_id="1111aaaa22220000",
+        metrics={"total_return": 0.01, "max_drawdown": 0.0},
+    )
+    dup_b = performance_series(
+        "same-name · 3333bbbb4444",
+        [{"date": "2099-01-02", "nav": 102}, {"date": "2099-01-05", "nav": 102}],
+        initial_cash=100,
+        series_id="3333bbbb44440000",
+        metrics={"total_return": 0.02, "max_drawdown": 0.0},
+    )
+
+    page = render_performance_html(
+        "Report",
+        [{
+            "label": "Full",
+            "stage": "Discovery",
+            "status": "Complete",
+            "groups": [{"label": "20 bps", "series": [bench, unique_cand, dup_a, dup_b]}],
+        }],
+        audit_sections=[("Raw audit", "<pre>{}</pre>")],
+    )
+    group = json.loads(re.search(r'id="performance-data">(.*?)</script>', page)[1])["sections"][0]["groups"][0]
+    by_id = {item["id"]: item for item in group["series"]}
+
+    # Unique candidate strips trailing hash suffix; duplicates keep disambiguating hash.
+    assert by_id["2da05846bab40000"]["display_label"] == "c2g"
+    assert by_id["1111aaaa22220000"]["display_label"] == "same-name · 1111aaaa2222"
+    assert by_id["3333bbbb44440000"]["display_label"] == "same-name · 3333bbbb4444"
+    assert ">c2g<" in page
+    assert "2da05846bab40000" in page
+
+    # Underwater duration tracks recovered and ongoing (open) episodes.
+    assert by_id["2da05846bab40000"]["underwater"] == {
+        "sessions": 2,
+        "span": "2099-01-02 → 2099-01-04",
+        "recovered": True,
+    }
+    assert by_id["Equal-weight benchmark"]["underwater"] == {
+        "sessions": 3,
+        "span": "2099-01-02 → 2099-01-05 (open)",
+        "recovered": False,
+    }
+    assert "Max underwater" in page
+    assert "3d (open)" in page
+
+    # Range pills, per-chart value tooltips, tucked audit drawer, zero external URLs.
+    for rng in ('data-range="21"', 'data-range="63"', 'data-range="252"', 'data-range="all"'):
+        assert rng in page
+    assert page.count('class="chart-tooltip"') == 3
+    assert page.count('class="fig-vals"') == 3
+    assert 'class="audit-zone"' in page
+    assert "http://" not in page and "https://" not in page
+    assert "validation" not in page.lower()
