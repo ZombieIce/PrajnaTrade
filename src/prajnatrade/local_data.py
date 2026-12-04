@@ -21,7 +21,7 @@ from prajnatrade.data_replay import (
     snapshot_payload,
 )
 from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS, fetch_market_response
-from prajnatrade.market_replay import MARKET_REPLAY_VERSION, uses_provider_market
+from prajnatrade.market_replay import market_replay_version, uses_provider_market
 from prajnatrade.report_io import write_text_atomic
 from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS
 from prajnatrade.stock_coverage import research_coverage
@@ -319,7 +319,7 @@ def sync(root: Path, source: Path) -> dict:
                 "schema_version": 1, "data_kind": request["data_kind"],
                 "stock_pool": request["stock_pool"], "exporter_version": EXPORTER,
                 "rules": {
-                    "replay": MARKET_REPLAY_VERSION if provider_market else REPLAY_VERSION,
+                    "replay": market_replay_version(request["stock_pool"]) if provider_market else REPLAY_VERSION,
                     "derivation": DERIVATION_RULE,
                 },
                 "evidence": [item.metadata for item in evidence],

@@ -92,6 +92,25 @@ after the frozen cutoff does not change the development fingerprint.
 settlement and cash evidence and that a confirmed baseline needs its exact
 operator-configured plugin revision before formal replay can count a use.
 
+## Custom ETF pools (#142)
+
+Run `scripts/test.sh tests/test_etf_pool_cli.py -q`. A `stock_pool` may declare
+`"asset_class": "cn_etf"` (omitted means `cn_a_share_main_board`) with SSE
+`51xxxx`/`56xxxx`/`588xxx` and SZSE `158xxx`/`159xxx` codes; mixed ETF and stock
+pools, wrong-exchange codes and a `dividend_tax_policy` are rejected. The
+checks live in `asset_class.py` so the legacy five-ETF runtime identities are
+preserved (only the `snapshot.py` hash is registered in `runtime_compat.py`).
+ETF pools replay as `cn-etf-market-replay-v1`: 0.001 ticks, daily bands from
+the exchange `price_reference` with a source-attributed `price_limit_rate`
+(0.10 or 0.20) in the listing profile, no dividend tax, and the documented
+`actual-open-lot-v1` next-session open convention in `quality.etf_replay`.
+Missing or conflicting calendar (SSE and SZSE), listing, bar, status or
+dividend evidence becomes a `market_export_blockers` entry that fails
+`data export-snapshot`. A `dividend_query` evidence file with
+`status: "no_events"` covering the range is non-blocking; `error`, partial
+coverage or no query is blocked. The last test runs `data sync` through a
+Formal trailing Validation with invented real-schema evidence (mechanics only).
+
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 
 Run the offline public-CLI reconciliation:
