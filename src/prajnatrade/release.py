@@ -253,7 +253,7 @@ def _verify_tracking_artifact(
         calendar = shadow_calendar.validate_calendar(admission["calendar"])
         if admission.get("calendar_hash") != _hash(calendar):
             raise ValueError("calendar hash mismatch")
-        if calendar["data_kind"] != artifact.get("scope"):
+        if calendar["data_kind"] != artifact.get("scope") or artifact.get("data_kind") != artifact.get("scope"):
             raise ValueError("calendar scope differs from the artifact scope")
         if (
             not isinstance(effective_signal_date, str)

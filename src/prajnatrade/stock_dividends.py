@@ -33,7 +33,7 @@ def _terms(rows: list[dict]) -> dict[str, set]:
         for field in _TERM_FIELDS[:-1]:
             if row.get(field) is not None:
                 terms[field].add(row[field])
-        if row.get("security_class") not in (None, "A_share"):
+        if row.get("security_class") not in (None, "A_share", "ETF"):
             continue
         amount = row.get("cash_per_share_cny")
         if amount is None and row.get("currency") == "CNY":
@@ -130,6 +130,7 @@ def settle_stock_dividends(
     opening_date: str | None = None,
     opening_entitlements: Sequence[dict] = (),
     opening_assumes_no_entitlements: bool = False,
+    security_classes: Sequence[str] = ("A_share",),
 ) -> tuple[float, dict[str, Any]]:
     """Return today's cash movement and complete dividend evidence for the close.
 
@@ -193,7 +194,7 @@ def settle_stock_dividends(
         )
         if (
             day == record_date and ex_date is not None and day < ex_date and quantity
-            and terms["security_class"] == "A_share"
+            and terms["security_class"] in security_classes
         ):
             record_entitlements.append({
                 **identity, "record_date": day, "quantity": quantity, "evidence": evidence,
@@ -219,7 +220,7 @@ def settle_stock_dividends(
             reason = "booked_entitlement_dates_changed"
         elif quantity is None:
             reason = "record_date_holdings_unavailable"
-        elif terms["security_class"] != "A_share" or per_share is None:
+        elif terms["security_class"] not in security_classes or per_share is None:
             reason = "cash_amount_unverified"
         if reason is not None or "pay_date" in conflicts:
             gaps.append({

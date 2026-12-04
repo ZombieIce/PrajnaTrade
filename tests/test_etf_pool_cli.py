@@ -1,10 +1,11 @@
 """Custom Chinese ETF pools through the offline Operator CLI with invented evidence."""
 
+import hashlib
 import json
 from datetime import date, timedelta
 
 import pytest
-from cli_helpers import ok, write_json
+from cli_helpers import cli_env, ok, write_json
 from cli_helpers import subprocess_cli as run
 from test_discovery_split_cli import v2_round_input
 from test_research_loop_cli import version_input
@@ -142,6 +143,67 @@ def export(tmp_path):
 
 def verified(tmp_path):
     return ok(run("data", "verify", "--data-root", str(tmp_path / "data")))
+
+
+def test_real_etf_opening_freezes_cash_and_verified_lots_with_exact_scope(tmp_path):
+    fixture, _ = synced(tmp_path)
+    result, source = export(tmp_path)
+    ok(result)
+    sid = ok(run("snapshot", "seal", "--store", str(tmp_path / "snapshots"),
+                 "--input", str(source)))["snapshot_id"]
+    fields = {
+        "schema_version": 1, "scope": "real", "start_date": fixture.sessions[2],
+        "cash": 10000, "cash_evidence": "invented custodian statement",
+    }
+    args = ("shadow", "freeze-opening", "--store", str(tmp_path / "trusted"),
+            "--snapshot-store", str(tmp_path / "snapshots"), "--snapshot-id", sid,
+            "--input", str(tmp_path / "opening.json"))
+    write_json(tmp_path / "opening.json", fields)
+    cash = ok(run(*args))
+    assert cash["scope"] == "real" and cash["cash"] == 10000 and cash["lots"] == []
+    assert ok(run(*args)) == cash
+    fields["lots"] = [{
+        "symbol": SSE_ETF, "lot_id": "invented-slip", "position_purpose": "core",
+        "quantity": 100, "acquired_on": fixture.sessions[0], "cost_per_share": 135,
+        "evidence": "invented share statement",
+    }]
+    write_json(tmp_path / "opening.json", fields)
+    funded = ok(run(*args))
+    assert funded["lots"] == fields["lots"]
+    assert funded["opening_account_id"] != cash["opening_account_id"]
+    fields["scope"] = "synthetic"
+    write_json(tmp_path / "opening.json", fields)
+    mismatch = run(*args)
+    assert mismatch.returncode == 2 and "scope" in mismatch.stderr
+
+
+def test_real_a_share_opening_remains_rejected(tmp_path):
+    from test_actual_open_cli import schema_v3_fixture
+
+    source = schema_v3_fixture(8)
+    mapping = {"511260": "600001", "518880": "000001"}
+    source["stock_pool"] = {
+        "version": "invented-a-share", "execution_policy": "actual-open-lot-v1",
+        "securities": [
+            {"symbol": "600001", "exchange": "SSE", "lot_size": 100},
+            {"symbol": "000001", "exchange": "SZSE", "lot_size": 100},
+        ],
+    }
+    source["symbol_coverage"] = {mapping[s]: v for s, v in source["symbol_coverage"].items() if s in mapping}
+    for key in ("raw_bars", "derived"):
+        source[key] = [{**row, "symbol": mapping[row["symbol"]]}
+                       for row in source[key] if row["symbol"] in mapping]
+    source["corporate_actions"] = []
+    sid = ok(run("snapshot", "seal", "--store", str(tmp_path / "snapshots"), "--input",
+                 str(write_json(tmp_path / "stock.json", source))))["snapshot_id"]
+    opening = write_json(tmp_path / "opening.json", {
+        "schema_version": 1, "scope": "real", "start_date": "2099-01-03",
+        "cash": 1000, "cash_evidence": "invented statement",
+    })
+    refused = run("shadow", "freeze-opening", "--store", str(tmp_path / "trusted"),
+                  "--snapshot-store", str(tmp_path / "snapshots"), "--snapshot-id", sid,
+                  "--input", str(opening))
+    assert refused.returncode == 2 and "cn_etf" in refused.stderr
 
 
 def test_shadow_export_separates_verified_market_cutoff_from_next_session_calendar(tmp_path):
@@ -301,18 +363,36 @@ def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_pat
     run_formal_trailing_validation(tmp_path, snapshot_file, sessions)
 
 
-def run_formal_trailing_validation(tmp_path, snapshot_file, sessions, *, signal_cutoff="15:30"):
+def run_formal_trailing_validation(
+    tmp_path, snapshot_file, sessions, *, signal_cutoff="15:30", version_limit=1, daily_rotation=False,
+    valuation_policy="strict-close-v1", monthly=False,
+):
     snapshots = ("--store", str(tmp_path / "snapshots"))
     sealed = ok(run("snapshot", "seal", *snapshots, "--input", str(snapshot_file), "--full-history",
                     "--authorization-id", "etf-operator", "--authorized-start", sessions[0],
                     "--authorized-end", sessions[-1]))
     project, trusted = ("--project", str(tmp_path / "project")), ("--store", str(tmp_path / "trusted"))
     ok(run("project", "init", *project))
-    (tmp_path / "candidate.py").write_text(
+    source = (
         "def make(params):\n"
-        f"    return lambda history, state: {{'{SSE_ETF}': 0.5, '{SZSE_ETF}': 0.4, 'CASH': 0.1}}\n",
-        encoding="utf-8",
+        f"    return lambda history, state: {{'{SSE_ETF}': 0.5, '{SZSE_ETF}': 0.4, 'CASH': 0.1}}\n"
     )
+    if daily_rotation:
+        source = (
+            "def make(params):\n"
+            "    def strategy(history, state):\n"
+            "        even = int(state['signal_date'][-2:]) % 2 == 0\n"
+            "        weight = (0.3 if even else 0.5) - (0.1 if params.get('variant') else 0)\n"
+            f"        return {{'{SSE_ETF}': weight, '{SZSE_ETF}': 0.9 - weight, 'CASH': 0.1}}\n"
+            "    return strategy\n"
+        )
+    if monthly:
+        source = source.replace(
+            f"return {{'{SSE_ETF}': weight, '{SZSE_ETF}': 0.9 - weight, 'CASH': 0.1}}",
+            f"return {{'weights': {{'{SSE_ETF}': weight, '{SZSE_ETF}': 0.9 - weight, 'CASH': 0.1}}, "
+            "'purpose': 'monthly', 'cycle': state['signal_date'][:7]}",
+        )
+    (tmp_path / "candidate.py").write_text(source, encoding="utf-8")
     config = write_json(tmp_path / "plugins.json", {"plugins": [
         {"family": "etf_rotation", "entrypoint": "candidate.py:make"},
     ]})
@@ -323,6 +403,8 @@ def run_formal_trailing_validation(tmp_path, snapshot_file, sessions, *, signal_
         "--attempts", "2", "--max-seconds", "30", "--initial-cash", "100000",
         "--transaction-cost-bps", "5", "--discovery-split", "70/30", "--discovery-warmup-sessions", "1",
         "--decision-policy", "after-close-common-v1", "--signal-cutoff", signal_cutoff,
+        "--valuation-policy", valuation_policy,
+        *(("--monthly-deferral",) if monthly else ()),
         "--dividend-baseline-strategy", str(baseline),
         "--plugin-config", str(config),
     ))
@@ -335,7 +417,7 @@ def run_formal_trailing_validation(tmp_path, snapshot_file, sessions, *, signal_
     opened = ok(run(
         "round", "open", *project, *trusted, "--authorization-id", "etf-operator",
         "--campaign-id", campaign["campaign_id"], "--direction-key", "etf-rotation", "--name", "ETF rotation",
-        "--input", str(write_json(tmp_path / "round.json", v2_round_input(limit=1))),
+        "--input", str(write_json(tmp_path / "round.json", v2_round_input(limit=version_limit))),
     ))
     round_args = ("--round-id", opened["round_id"])
     version = ok(run("round", "submit", *project, *round_args, "--submission-id", "etf-first", "--input", str(
@@ -350,6 +432,246 @@ def run_formal_trailing_validation(tmp_path, snapshot_file, sessions, *, signal_
     assert validated["runs"]["candidate"]["initial_cash"] == validated["runs"]["benchmark"]["initial_cash"] == 100000
     assert validated["runs"]["candidate"]["fills"] and validated["scoring"]["sessions"] > 0
     assert validated["allowance"]["automatic_used"] == 1
+    return {
+        "snapshot_id": sealed["snapshot_id"], "campaign": campaign, "round_id": opened["round_id"],
+        "version_id": version["version_id"], "plugin_config": config,
+    }
+
+
+def etf_tracking_operator(tmp_path, funded=False, *, monthly=False):
+    from test_version_review_cli import observation_input
+
+    sessions = weekdays(20)
+    fixture = Fixture(tmp_path / "incoming", sessions, etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE")))
+    fixture.complete()
+    ok(fixture.sync(tmp_path))
+    ok(export(tmp_path)[0])
+    context = run_formal_trailing_validation(
+        tmp_path, tmp_path / "snapshot.json", sessions, version_limit=2, daily_rotation=True,
+        valuation_policy="carry-forward-suspended-v1" if funded else "strict-close-v1",
+        monthly=monthly,
+    )
+    project = ("--project", str(tmp_path / "project"))
+    store = ("--store", str(tmp_path / "trusted"))
+    round_args = ("--round-id", context["round_id"])
+    experiment = ok(run("experiment", "submit", *project, "--input", str(write_json(
+        tmp_path / "benchmark.json", {
+            "schema_version": 1, "campaign_id": context["campaign"]["campaign_id"],
+            "submission_id": "benchmark", "hypothesis": "Independent synthetic mechanism control",
+            "strategy": {"family": "etf_rotation"}, "parameters": {"variant": "benchmark"},
+        },
+    )), agent=True))
+    version = ok(run("round", "submit", *project, *round_args, "--submission-id", "benchmark",
+                     "--input", str(write_json(tmp_path / "benchmark-version.json",
+                                             version_input(experiment["experiment_id"]))), agent=True))
+    ok(run("round", "validate", *project, *store, *round_args, "--version-id", version["version_id"],
+           "--snapshot-store", str(tmp_path / "snapshots"), "--plugin-config", str(context["plugin_config"])))
+    future = weekdays(5, "2026-12-07")
+    calendar = write_json(tmp_path / "calendar.json", {
+        "schema_version": 1, "data_kind": "real", "source": "invented acceptance calendar", "sessions": future,
+    })
+    observation = write_json(tmp_path / "observe.json", observation_input(sessions=3))
+    releases = []
+    for vid in (context["version_id"], version["version_id"]):
+        approved = ok(run(
+            "round", "review", *project, *store, *round_args, "--version-id", vid,
+            "--decision", "approve", "--reviewer", "synthetic-operator",
+            "--reason", "Invented fixture verifies mechanisms, not real forward evidence",
+            "--calendar", str(calendar), "--input", str(observation), clock_at="2026-12-06T18:00:00+08:00",
+        ))
+        releases.append(approved["tracking"]["release_id"])
+    opening = write_json(tmp_path / "opening.json", {
+        "schema_version": 1, "scope": "real", "start_date": future[0],
+        "cash": 100000, "cash_evidence": "invented cash statement",
+        **({"lots": [{
+            "symbol": SSE_ETF, "lot_id": "invented-holding", "position_purpose": "core",
+            "quantity": 100, "acquired_on": "2026-12-04", "cost_per_share": 135,
+            "evidence": "invented custodian slip",
+        }]} if funded else {}),
+    })
+    account = ok(run("shadow", "freeze-opening", *store, "--snapshot-store", str(tmp_path / "snapshots"),
+                     "--snapshot-id", context["snapshot_id"], "--input", str(opening)))
+    ledger = ("--ledger", str(tmp_path / "ledger"))
+    for rid in releases:
+        ok(run("shadow", "open", *store, *ledger, "--release-id", rid,
+               "--opening-account-id", account["opening_account_id"]))
+    ok(run("shadow", "export-feed", "--store", str(tmp_path / "snapshots"),
+           "--snapshot-id", context["snapshot_id"], "--through-date", sessions[-1],
+           "--output", str(tmp_path / "historical-feed.json")))
+    feed = json.loads((tmp_path / "historical-feed.json").read_bytes())
+    date_map = dict(zip(sessions, [*future, *weekdays(15, "2027-01-04")], strict=True))
+    feed = json.loads(json.dumps(feed))
+    for key in ("raw_bars", "derived", "calendar"):
+        feed[key] = [
+            {**row, "date": date_map[row["date"]]} for row in feed[key] if row["date"] in sessions[:5]
+        ]
+    for key in ("raw_bars", "derived"):
+        for row in feed[key]:
+            for field in ("available_at", "open_available_at", "close_available_at"):
+                if field in row:
+                    row[field] = row["date"] + "T15:00:00+08:00"
+    if funded:
+        feed["dividend_facts"] = [{
+            "symbol": SSE_ETF, "event_id": "invented-etf-dividend", "stage": "implementation",
+            "date": future[0], "available_at": future[0] + "T14:00:00+08:00",
+            "collected_at": future[0] + "T14:01:00+08:00",
+            "availability_evidence": "invented fund distribution notice", "source": "invented-fund",
+            "security_class": "ETF", "currency": "CNY", "amount_unit": "per_share", "amount": 0.2,
+            "record_date": future[0], "ex_date": future[1], "pay_date": future[2],
+        }]
+        notice = write_json(tmp_path / "invented-suspension.json", {"symbol": SSE_ETF, "date": future[3]})
+        feed["evidence"]["items"].append({
+            "id": "invented-suspension", "kind": "suspension_notice", "reference": str(notice),
+            "sha256": hashlib.sha256(notice.read_bytes()).hexdigest(),
+            "available_at": future[3] + "T15:00:00+08:00",
+        })
+        for row in feed["raw_bars"]:
+            if row["date"] == future[3] and row["symbol"] == SSE_ETF:
+                row.update(trading_status="suspended", open=None, high=None, low=None, close=None, volume=None)
+                row.pop("open_source", None)
+                row["status_evidence_id"] = "invented-suspension"
+        for row in feed["derived"]:
+            if row["date"] == future[3] and row["symbol"] == SSE_ETF:
+                row["value"] = None
+    feed_path = write_json(tmp_path / "feed.json", feed)
+    update_args = ("shadow", "update", *store, *ledger, "--data", str(feed_path),
+                   "--corrections-store", str(tmp_path / "snapshots"), "--plugin-config", str(context["plugin_config"]))
+    return context, future, calendar, account, releases, feed, update_args
+
+
+@pytest.mark.parametrize("funded", [False, True], ids=["cash", "verified-lots-carry"])
+def test_real_etf_manual_tracking_runs_independent_daily_ledgers(tmp_path, funded):
+    context, future, calendar, account, releases, feed, update_args = etf_tracking_operator(tmp_path, funded)
+    store = ("--store", str(tmp_path / "trusted"))
+    ledger = ("--ledger", str(tmp_path / "ledger"))
+    feed_path = tmp_path / "feed.json"
+    empty_report = tmp_path / "empty-report.json"
+    empty = ok(run("shadow", "report", *ledger, "--version", releases[0], "--output", str(empty_report)))
+    assert empty["scope"] == "real"
+    assert json.loads(empty_report.read_bytes())["days"] == []
+    for overrides, reason in (
+        ({"schema_version": 2}, "schema 3"),
+        ({"raw_price_basis": "adjusted"}, "unadjusted"),
+        ({"data_kind": "synthetic"}, "FEED_SCOPE_MISMATCH"),
+        ({"stock_pool": {
+            "version": "invented-a-share", "execution_policy": "actual-open-lot-v1",
+            "securities": [
+                {"symbol": "600001", "exchange": "SSE", "lot_size": 100},
+                {"symbol": "000001", "exchange": "SZSE", "lot_size": 100},
+            ],
+        }}, "cn_etf"),
+    ):
+        write_json(feed_path, {**feed, **overrides})
+        invalid = run(*update_args, "--date", future[0], clock_at=future[0] + "T16:00:00+08:00")
+        assert invalid.returncode == 2 and reason in invalid.stdout
+    write_json(feed_path, feed)
+    future_feed = json.loads(json.dumps(feed).replace("2026", "2099"))
+    write_json(feed_path, future_feed)
+    production_clock = run(
+        *update_args, "--date", future[0].replace("2026", "2099"),
+        env=cli_env(PRAJNATRADE_TEST_NOW="2099-12-31T23:00:00+08:00"),
+    )
+    assert production_clock.returncode == 2 and "SESSION_NOT_CLOSED" in production_clock.stdout
+    write_json(feed_path, feed)
+    before = run(*update_args, "--date", future[0], clock_at=future[0] + "T14:59:59+08:00")
+    assert before.returncode == 2 and "SESSION_NOT_CLOSED" in before.stdout
+    first = ok(run(*update_args, "--date", future[0], clock_at=future[0] + "T16:00:00+08:00"))
+    assert [item["status"] for item in first["versions"]] == ["committed", "committed"]
+
+    def report(rid):
+        path = tmp_path / f"report-{rid}.json"
+        result = ok(run("shadow", "report", *ledger, "--version", rid, "--output", str(path)))
+        assert result["integrity"]["verified"] is True
+        return json.loads(path.read_bytes())["days"]
+
+    originals = {rid: report(rid) for rid in releases}
+    for days in originals.values():
+        assert len(days) == 1 and days[0]["result"]["fills"] == []
+        assert days[0]["committed_at"] == "2026-12-07T08:00:00+00:00"
+        assert days[0]["result"]["opening_account"]["opening_account_id"] == account["opening_account_id"]
+        assert days[0]["result"]["next_orders"]
+        assert days[0]["period_kind"] == "postapproval_forward_observation"
+        assert all(order["deadline"] == future[1] + "T09:30:00+08:00"
+                   for order in days[0]["result"]["next_orders"])
+    retried = ok(run(*update_args, "--date", future[0], clock_at=future[0] + "T17:00:00+08:00"))
+    assert all(item["status"] == "already_committed" for item in retried["versions"])
+    assert {rid: report(rid) for rid in releases} == originals
+    interrupted = run(
+        *update_args, "--release-id", releases[0], "--date", future[1],
+        clock_at=future[1] + "T16:00:00+08:00",
+        env=cli_env(PRAJNATRADE_TEST_FAILPOINT="shadow_after_compute_before_commit"),
+    )
+    assert interrupted.returncode != 0
+    assert report(releases[0]) == originals[releases[0]]
+    ok(run(*update_args, "--release-id", releases[1], "--date", future[1],
+           clock_at=future[1] + "T16:00:00+08:00"))
+    assert report(releases[0]) == originals[releases[0]]
+    ok(run(*update_args, "--release-id", releases[0], "--date", future[1],
+           clock_at=future[1] + "T16:01:00+08:00"))
+    for rid in releases:
+        filled = report(rid)[1]["result"]
+        assert filled["fills"] and all(fill["quantity"] % 100 == 0 for fill in filled["fills"])
+        assert all(fill["raw_open"] in (135.124, 1.235) for fill in filled["fills"])
+        assert filled["strategy_state"]["rebalance_anchor_date"] == future[0]
+    # The next day is not processed until its following open: no catch-up fill.
+    tick = ok(run("shadow", "tick", *store, *ledger, "--calendar", str(calendar),
+                  "--data", str(feed_path), "--corrections-store", str(tmp_path / "snapshots"),
+                  "--plugin-config", str(context["plugin_config"]), clock_at=future[3] + "T16:00:00+08:00"))
+    assert tick["update"]["versions"]
+    for rid in releases:
+        days = report(rid)
+        assert [day["date"] for day in days] == future[:4]
+        assert days[2]["result"]["fills"]  # Previously persisted timely orders still fill.
+        assert days[3]["result"]["fills"] == []
+        assert any(order["status"] == "missed_deadline" for order in days[3]["result"]["orders"])
+        assert days[2]["period_kind"] == "historical_reconciliation"
+        if funded:
+            paid = days[2]["result"]["dividends"]
+            assert paid["payments"][0]["amount"] == 20
+            assert paid["payments"][0]["quantity"] == 100
+            assert all(fill.get("dividend_tax_withheld", 0) == 0
+                       for day in days for fill in day["result"]["fills"])
+            position = days[3]["result"]["positions"][SSE_ETF]
+            assert position["close"] is None and position["valuation_price"] == 135.125
+            assert position["valuation_basis"] == "carried_forward_prior_close"
+    alerts = ok(run("shadow", "alerts", *ledger))
+    assert "MISSED_SIGNAL_DEADLINE" in json.dumps(alerts)
+    compared = ok(run("shadow", "compare", *ledger, "--data", str(feed_path),
+                      "--versions", ",".join(releases)))
+    assert compared["scope"] == "real"
+    assert compared["period_kind"] == "mixed_forward_and_historical_reconciliation"
+
+
+def test_real_etf_monthly_pause_defers_to_recovered_after_close(tmp_path):
+    context, future, _, _, releases, feed, update_args = etf_tracking_operator(tmp_path, monthly=True)
+    # Prior-month warmup is not an observed/accounted opening session.
+    for key in ("calendar", "raw_bars", "derived"):
+        prior = [{**row, "date": "2026-11-30"} for row in feed[key] if row["date"] == future[0]]
+        for row in prior:
+            for field in ("available_at", "open_available_at", "close_available_at"):
+                if field in row:
+                    row[field] = "2026-11-30T15:00:00+08:00"
+        feed[key] = [*prior, *feed[key]]
+    for row in feed["raw_bars"]:
+        if row["date"] == future[0]:
+            row["close_available_at"] = future[0] + "T16:00:00+08:00"
+    for row in feed["derived"]:
+        if row["date"] == future[0]:
+            row["available_at"] = future[0] + "T16:00:00+08:00"
+    write_json(tmp_path / "feed.json", feed)
+    for index in range(3):
+        ok(run(*update_args, "--date", future[index], clock_at=future[index] + "T16:01:00+08:00"))
+    for rid in releases:
+        path = tmp_path / f"monthly-{rid}.json"
+        ok(run("shadow", "report", "--ledger", str(tmp_path / "ledger"), "--version", rid, "--output", str(path)))
+        first, recovered, filled = [day["result"] for day in json.loads(path.read_bytes())["days"]]
+        assert first["decision_policy"]["monthly_deferral"] is True
+        assert first["next_orders"] == [] and first["signal_status"] == "paused"
+        assert first["strategy_state"]["active_deferral"]["scheduled_date"] == future[0]
+        assert recovered["signal"]["scheduled_date"] == future[0]
+        assert recovered["signal"]["actual_signal_date"] == future[1]
+        assert filled["fills"] and filled["strategy_state"]["rebalance_anchor_date"] == future[1]
+        assert filled["strategy_state"]["last_monthly_filled_target"] is not None
 
 
 def split_at(day_index, *, reference, ratio=2):

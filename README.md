@@ -317,7 +317,7 @@ name the affected side and reason, withhold deltas, and count as a trailing
 use with `insufficient_evidence`. The same quota, replay, prior-use disclosure
 and human approval rules apply as for other formal rounds.
 
-#### Open an approved synthetic stock Shadow account (#122)
+#### Open an approved stock or custom ETF Shadow account (#122, #144)
 
 Use the trusted store outside Git. Once the version is approved for simulated
 tracking, bind an explicit opening account **before** its first `shadow update`
@@ -352,6 +352,32 @@ terms are supplied separately by the Shadow feed:
   ]
 }
 ```
+
+Custom homogeneous `stock_pool.asset_class: "cn_etf"` accounts also support
+`scope: "real"` cash and evidenced opening lots. The opening scope must exactly
+equal the sealed snapshot's `data_kind`, the approved `manual_tracking`
+release, its calendar and the feed; real A-share pool onboarding remains
+rejected. Real custom ETF feeds require schema 3 and unadjusted prices.
+Admission is strictly the #43 human-review path: Protected Evaluation still
+refuses Local strategy plugins.
+
+ETF fund distribution facts use `security_class: "ETF"` with evidenced record,
+ex and payment dates and a CNY per-share/per-10-share amount. Each independent
+account settles its own record-date ownership; ETF cash dividends incur no
+A-share holding-period withholding. Custom ETF campaigns may freeze
+`--valuation-policy carry-forward-suspended-v1`; matching, after-close common
+observations, rebalance anchors and `--monthly-deferral` retain the same rules
+as five-ETF accounting.
+
+Production `shadow update` and `shadow tick` read the system wall clock:
+pre-close real sessions are rejected, only orders durably persisted before the
+next 09:30 deadline can fill, and overdue historical catch-up never retrofills.
+Real custom ETF audit reports label each day `postapproval_forward_observation`,
+`historical_reconciliation`, or `unclassified_calendar_horizon`; comparisons
+disclose mixed periods rather than claiming a pure forward interval. These
+are timing labels, **not** production-source verification. Invented fixtures
+using the real path remain synthetic mechanism evidence. The #143 production
+acquisition blockers above remain unchanged.
 
 The ID returned by `freeze-opening` covers the date, exact sealed stock pool
 and account evidence, not a strategy version. The starting date must be an

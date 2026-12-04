@@ -53,9 +53,32 @@ the initial snapshot, Campaign, local plugin identity, Validation receipt and
 first Shadow day with the historical CLI. It then verifies exact Discovery
 replay, formal revalidation eligibility and an appended Shadow day with the
 current CLI, without rewriting the existing ETF evidence.
+Both strict-close and carry-forward variants run; the carry variant persists
+actual whole-lot holdings before appending a multi-symbol suspended day and
+preserves the legacy five-ETF symbol order as well as the frozen fingerprints.
 `tests/test_plugin_progress.py` also checks that changing any guarded stock
 source breaks ETF compatibility, with lot matching checked for lot-enabled
 campaigns.
+
+## Custom ETF Shadow mechanisms (#144)
+
+`tests/test_etf_pool_cli.py` drives actual offline CLI subprocesses from invented
+archived data through sealing, two locked/passed/approved `manual_tracking`
+versions, a shared cash or verified-lot opening, update/tick/alerts/report/compare.
+It covers scope/schema/basis and real A-share rejection, pre-close rejection,
+timely persisted whole-lot actual-open fills, independent crash/retry commits,
+missed deadlines without retrofills, ETF record-date cash without withholding,
+confirmed suspended close carry-forward, monthly pause/recovery and historical
+versus postapproval period labels. `cli_helpers.cli(clock_at=...)` patches clocks
+only inside an isolated child process; production Shadow commands have no clock
+override and ignore the research review test timestamp for their wall clock.
+Invented `data_kind: real` fixtures test real-path mechanisms only: they never
+supply real forward observation or satisfy production onboarding blockers.
+
+Run the ETF CLI file alongside `test_shadow_opening_cli.py`,
+`test_asset_class_runtime_compat.py`, and `test_plugin_progress.py`; then use the
+opt-in legacy cross-revision check above. Changes to guarded source files require
+new **exact** tuples in `runtime_compat.py`, not broad hash exceptions.
 
 ## Frozen Shadow opening accounts (#122)
 

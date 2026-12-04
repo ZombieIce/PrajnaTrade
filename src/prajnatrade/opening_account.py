@@ -10,6 +10,7 @@ from pathlib import Path
 from sys import float_info
 from typing import Any
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.lot_execution import POSITION_PURPOSES
 from prajnatrade.protected_eval import evaluation_store, write_trusted_record_once
 from prajnatrade.snapshot import canonical_hash, manifest, stock_pool_lots
@@ -113,15 +114,17 @@ def _account_body(source: object, pool: dict) -> dict[str, Any]:
         or not required <= source.keys() <= required | {"lots", "record_entitlements"}
         or type(source["schema_version"]) is not int
         or source["schema_version"] != 1
-        or source["scope"] != "synthetic"
+        or source["scope"] not in ("synthetic", "real")
     ):
-        raise ValueError("Opening account requires schema_version 1 and synthetic scope, date and cash evidence.")
+        raise ValueError("Opening account requires schema_version 1, real/synthetic scope, date and cash evidence.")
     symbols = set(stock_pool_lots(pool))
+    if source["scope"] == "real" and asset_class(pool) != ETF:
+        raise ValueError("Real opening account scope requires a cn_etf stock pool.")
     start = _session(source["start_date"], "start_date")
     return {
         "kind": _KIND,
         "schema_version": 1,
-        "scope": "synthetic",
+        "scope": source["scope"],
         "stock_pool": pool,
         "start_date": start,
         "cash": _number(source["cash"], "cash"),
@@ -169,6 +172,8 @@ def freeze_opening_account(
     """Freeze opening balances bound to the exact sealed stock pool (metadata only)."""
     metadata = manifest(snapshot_store, snapshot_id)
     body = _account_body(source, metadata.get("stock_pool"))
+    if body["scope"] != metadata["data_kind"]:
+        raise ValueError("Opening account scope must match the sealed snapshot data_kind.")
     account_id = canonical_hash(body)
     account = {**body, "opening_account_id": account_id}
     path = _location(evaluation_store(store), account_id)
