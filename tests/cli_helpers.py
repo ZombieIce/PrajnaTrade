@@ -180,6 +180,7 @@ def cli(
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
     use_subprocess: bool = False,
+    clock_at: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the public CLI and capture text output.
 
@@ -202,9 +203,30 @@ def cli(
     checkout deliberately, supply a changed ``PYTHONPATH``, for example by
     prepending its ``src`` to the path returned by ``cli_env()``.
     """
-    if _requires_subprocess(use_subprocess=use_subprocess, env=env):
+    if clock_at is not None or _requires_subprocess(use_subprocess=use_subprocess, env=env):
         command = AGENT_COMMAND if agent else (sys.executable, "-m", "prajnatrade")
         child_env = env.copy() if env else cli_env()
+        if clock_at is not None:
+            if agent:
+                raise ValueError("The isolated clock is an operator CLI test seam.")
+            command = (
+                sys.executable, "-c",
+                """from contextlib import ExitStack
+from datetime import datetime
+from unittest.mock import patch
+import sys
+from prajnatrade.cli import main
+instant = datetime.fromisoformat(sys.argv.pop(1))
+if instant.tzinfo is None:
+    raise ValueError('The isolated test clock requires a timezone.')
+with ExitStack() as stack:
+    for module in ('shadow', 'shadow_schedule'):
+        clock = stack.enter_context(patch('prajnatrade.' + module + '.datetime', wraps=datetime))
+        clock.now.side_effect = lambda tz=None: instant.astimezone(tz)
+    raise SystemExit(main())
+""", clock_at,
+            )
+            child_env["PRAJNATRADE_TEST_NOW"] = clock_at
         if "PYTHONPATH" not in child_env or child_env["PYTHONPATH"] == os.environ.get("PYTHONPATH"):
             parent_path = child_env.get("PYTHONPATH")
             child_env["PYTHONPATH"] = (

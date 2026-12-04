@@ -7,8 +7,10 @@ import re
 import tempfile
 from collections.abc import Iterable
 from contextlib import contextmanager
+from datetime import date, timedelta
 from pathlib import Path
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.data_replay import (
     ACTION_KINDS,
     DERIVATION_RULE,
@@ -21,9 +23,15 @@ from prajnatrade.data_replay import (
     snapshot_payload,
 )
 from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS, fetch_market_response
-from prajnatrade.market_replay import MARKET_REPLAY_VERSION, uses_provider_market
+from prajnatrade.market_replay import (
+    latest_confirmed_session,
+    market_replay_version,
+    next_confirmed_session,
+    require_calendar_coverage,
+    uses_provider_market,
+)
 from prajnatrade.report_io import write_text_atomic
-from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS
+from prajnatrade.snapshot import DIVIDEND_FACTS, KINDS, parse_iso_date, stock_pool_lots
 from prajnatrade.stock_coverage import research_coverage
 from prajnatrade.stock_dividends import ISSUER_ANNOUNCEMENT, VENDOR
 
@@ -41,6 +49,29 @@ def _sha256(blob: bytes) -> str:
 
 def _hash(value: object) -> str:
     return _sha256(_json(value).encode("utf-8"))
+
+
+def _without_collection(value):
+    if isinstance(value, dict):
+        return {key: _without_collection(item) for key, item in value.items() if key != "collected_at"}
+    if isinstance(value, list):
+        return [_without_collection(item) for item in value]
+    return value
+
+
+def _evidence_id(metadata: dict) -> str:
+    return _hash(_without_collection(metadata) if metadata.get("identity_version") == "content-v1" else metadata)
+
+
+def _build_id(manifest: dict) -> str:
+    body = {key: value for key, value in manifest.items() if key != "build_id"}
+    if manifest.get("identity_version") == "content-v1":
+        body = _without_collection(body)
+        body["tables"] = {
+            kind: {key: value for key, value in table.items() if key != "sha256"}
+            for kind, table in body["tables"].items()
+        }
+    return _hash(body)
 
 
 def _store(root: Path, *, create: bool = False) -> Path:
@@ -231,16 +262,14 @@ def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
         manifest = json.loads((path / "manifest.json").read_bytes())
     except FileNotFoundError as error:
         raise ValueError(f"Build {build_id} has no manifest.") from error
-    if not isinstance(manifest, dict) or manifest.get("build_id") != build_id or _hash({
-        key: value for key, value in manifest.items() if key != "build_id"
-    }) != build_id:
+    if not isinstance(manifest, dict) or manifest.get("build_id") != build_id or _build_id(manifest) != build_id:
         raise ValueError(f"Build {build_id} manifest hash mismatch.")
 
     evidence_ids = set()
     for item in manifest["evidence"]:
         sha = item["sha256"]
         archive_path = _archive_path(sha)
-        if item["archive_path"] != archive_path or item["id"] != _hash({
+        if item["archive_path"] != archive_path or item["id"] != _evidence_id({
             key: value for key, value in item.items() if key != "id"
         }):
             raise ValueError(f"Build {build_id} has invalid raw evidence metadata.")
@@ -260,6 +289,8 @@ def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
         data[kind] = _read_table(raw)
         if len(data[kind]) != descriptor["rows"]:
             raise ValueError(f"Build {build_id} has invalid row count for {kind}.")
+        if manifest.get("identity_version") == "content-v1" and descriptor.get("content_sha256") != _hash(_without_collection(data[kind])):
+            raise ValueError(f"Build {build_id} has invalid semantic content for {kind}.")
         _check_links(data[kind], evidence_ids)
     return manifest, data
 
@@ -301,42 +332,183 @@ def sync(root: Path, source: Path) -> dict:
     root = _store(root, create=True)
     with _writer_lock(root):
         evidence = _sync_evidence(root, source, request)
-        provider_market = uses_provider_market(evidence)
-        if request["data_kind"] == "real" and not provider_market:
-            raise ValueError("Real sync requires provider market evidence.")
-        rows, quality = replay(request["stock_pool"], evidence, data_kind=request["data_kind"])
-        builds = root / "builds"
-        builds.mkdir(exist_ok=True)
-        _fsync(root)
-        with tempfile.TemporaryDirectory(dir=builds, prefix=".staged-") as staged:
-            staged = Path(staged)
-            tables = {}
-            for kind in TABLES:
-                path = staged / f"{kind}.parquet"
-                _write_table(path, rows[kind])
-                tables[kind] = {"sha256": _sha256(path.read_bytes()), "rows": len(rows[kind])}
-            manifest = {
-                "schema_version": 1, "data_kind": request["data_kind"],
-                "stock_pool": request["stock_pool"], "exporter_version": EXPORTER,
-                "rules": {
-                    "replay": MARKET_REPLAY_VERSION if provider_market else REPLAY_VERSION,
-                    "derivation": DERIVATION_RULE,
-                },
-                "evidence": [item.metadata for item in evidence],
-                "quality": quality, "tables": tables,
-            }
-            build_id = _hash(manifest)
-            manifest["build_id"] = build_id
-            target = _build_path(root, build_id)
-            write_text_atomic(staged / "manifest.json", _json(manifest) + "\n", mode=0o600)
-            _load_build(root, target if target.exists() else staged, build_id)
-            if not target.exists():
-                os.rename(staged, target)
-            _fsync(builds)
-        if os.environ.get("PRAJNATRADE_TEST_FAILPOINT") == "data_before_publish":
-            raise OSError("synthetic test failpoint 'data_before_publish' reached")
-        write_text_atomic(root / "current", build_id + "\n", mode=0o600)
+        build_id = _publish(root, request, evidence)
     return {"status": "synced", "data_kind": request["data_kind"], "build_id": build_id}
+
+
+def _publish(
+    root: Path, request: dict, evidence: list[Evidence], *, market_through: str | None = None,
+    content_identity: bool = False,
+) -> str:
+    """Replay, verify and publish; the caller owns the exclusive writer lock."""
+    provider_market = uses_provider_market(evidence)
+    if request["data_kind"] == "real" and not provider_market:
+        raise ValueError("Real sync requires provider market evidence.")
+    rows, quality = replay(
+        request["stock_pool"], evidence, data_kind=request["data_kind"], market_through=market_through,
+    )
+    if content_identity:
+        if quality["common_range"]["end"] != market_through:
+            raise ValueError(f"Market cutoff {market_through} must be a confirmed trading session.")
+        snapshot_payload({
+            "exporter_version": EXPORTER, "quality": quality, "evidence": [item.metadata for item in evidence],
+            "stock_pool": request["stock_pool"], "data_kind": request["data_kind"],
+            "rules": {"replay": market_replay_version(request["stock_pool"]), "derivation": DERIVATION_RULE},
+        }, rows)
+    builds = root / "builds"
+    builds.mkdir(exist_ok=True)
+    _fsync(root)
+    with tempfile.TemporaryDirectory(dir=builds, prefix=".staged-") as staged:
+        staged = Path(staged)
+        tables = {}
+        for kind in TABLES:
+            path = staged / f"{kind}.parquet"
+            _write_table(path, rows[kind])
+            tables[kind] = {"sha256": _sha256(path.read_bytes()), "rows": len(rows[kind])}
+            if content_identity:
+                tables[kind]["content_sha256"] = _hash(_without_collection(rows[kind]))
+        manifest = {
+            "schema_version": 1, "data_kind": request["data_kind"],
+            "stock_pool": request["stock_pool"], "exporter_version": EXPORTER,
+            "rules": {
+                "replay": market_replay_version(request["stock_pool"]) if provider_market else REPLAY_VERSION,
+                "derivation": DERIVATION_RULE,
+            },
+            "evidence": [item.metadata for item in evidence],
+            "quality": quality, "tables": tables,
+        }
+        if content_identity:
+            manifest.update(identity_version="content-v1", market_through=market_through)
+        build_id = _build_id(manifest)
+        manifest["build_id"] = build_id
+        target = _build_path(root, build_id)
+        write_text_atomic(staged / "manifest.json", _json(manifest) + "\n", mode=0o600)
+        _load_build(root, target if target.exists() else staged, build_id)
+        if not target.exists():
+            os.rename(staged, target)
+        _fsync(builds)
+    if os.environ.get("PRAJNATRADE_TEST_FAILPOINT") == "data_before_publish":
+        raise OSError("synthetic test failpoint 'data_before_publish' reached")
+    write_text_atomic(root / "current", build_id + "\n", mode=0o600)
+    return build_id
+
+
+def _archived_evidence(root: Path, manifest: dict) -> list[Evidence]:
+    return [
+        Evidence(item, json.loads(_checked_bytes(root / item["archive_path"], item["sha256"], "raw evidence")))
+        for item in manifest["evidence"]
+    ]
+
+
+def _content_evidence(item: Evidence) -> Evidence:
+    metadata = {key: value for key, value in item.metadata.items() if key != "id"}
+    metadata["identity_version"] = "content-v1"
+    return Evidence({"id": _evidence_id(metadata), **metadata}, item.payload)
+
+
+def _merge_price_response(evidence: list[Evidence], fresh: Evidence) -> list[Evidence]:
+    """Replace revisions of this provider's interval, retaining untouched archived slices."""
+    query = fresh.metadata["request"]
+    retained = []
+    for old in evidence:
+        meta = old.metadata
+        request = meta.get("request", {})
+        if (
+            meta["kind"] != "price_archive" or meta.get("provider") != fresh.metadata["provider"]
+            or any(request.get(key) != query[key] for key in ("exchange", "symbol"))
+        ):
+            retained.append(old)
+            continue
+        window = meta.get("selection", request)
+        first, last = window["start"], window["end"]
+        if last < query["start"] or query["end"] < first:
+            retained.append(old)
+            continue
+        for start, end in (
+            (first, min(last, (date.fromisoformat(query["start"]) - timedelta(days=1)).isoformat())),
+            (max(first, (date.fromisoformat(query["end"]) + timedelta(days=1)).isoformat()), last),
+        ):
+            if start <= end:
+                metadata = {key: value for key, value in meta.items() if key != "id"}
+                metadata.update(identity_version="content-v1", selection={"start": start, "end": end})
+                retained.append(Evidence({"id": _evidence_id(metadata), **metadata}, old.payload))
+    retained.append(fresh)
+    return retained
+
+
+def sync_pool(root: Path, pool_path: Path, start: str, through: str | None = None) -> dict:
+    """Acquire verified endpoints; never infer missing exchange prerequisites from vendor bars."""
+    from prajnatrade.etf_acquisition import (
+        PREREQUISITES,
+        VOLUME_CONVENTION,
+        acquisition_clock,
+        latest_settled_day,
+        pool_responses,
+        validate_discovery,
+    )
+    from prajnatrade.market_provider import decode_market_response
+
+    pool = json.loads(pool_path.read_bytes())
+    stock_pool_lots(pool)
+    if asset_class(pool) != ETF:
+        raise ValueError("sync-pool requires a cn_etf stock_pool.")
+    start = parse_iso_date(start)
+    now = acquisition_clock()
+    settled = latest_settled_day(now)
+    stop = parse_iso_date(through) if through is not None else settled
+    if stop > settled:
+        raise ValueError("Unsettled ETF session: finalization is 15:31 Asia/Shanghai (after 15:30 post-close trading).")
+    if start > stop:
+        raise ValueError("Pool start is after the settled market cutoff.")
+    root = _store(root, create=True)
+    with _writer_lock(root):
+        base = None
+        if (root / "current").exists():
+            base, _ = _resolve_build(root, None)
+            if base["stock_pool"] != pool or base["data_kind"] != "real":
+                raise ValueError("Pool sync must keep the current build's real ETF pool.")
+        evidence = [_content_evidence(item) for item in _archived_evidence(root, base)] if base else []
+        if through is None and evidence:
+            stop = latest_confirmed_session(pool, evidence, settled)
+            if start > stop:
+                raise ValueError("Pool start is after the latest confirmed settled session.")
+        acquired = []
+        for descriptor, raw in pool_responses(pool, start, stop):
+            sha = _sha256(raw)
+            archive = _archive_path(sha)
+            _archive(root, raw, archive)
+            receipt = {
+                **descriptor, "sha256": sha, "archive_path": archive,
+                "collected_at": now.isoformat(),
+            }
+            receipt_path = root / "acquisitions" / (_hash(receipt) + ".json")
+            write_text_atomic(receipt_path, _json(receipt) + "\n", mode=0o600)
+            payload = json.loads(raw)
+            validate_discovery(descriptor, payload)
+            if descriptor["kind"] in MARKET_EVIDENCE_KINDS:
+                decode_market_response(
+                    descriptor["kind"], descriptor["provider"], descriptor["request"], payload, etf=True,
+                )
+            if descriptor["kind"] != "price_archive":
+                continue
+            metadata = {**receipt, "identity_version": "content-v1"}
+            item_id = _evidence_id(metadata)
+            fresh = next((item for item in evidence if item.metadata["id"] == item_id), None)
+            acquired.append(fresh or Evidence({"id": item_id, **metadata}, payload))
+        if base is None:
+            raise ValueError("ETF acquisition blocked; verified production contracts are unavailable for: " + "; ".join(PREREQUISITES) + ". Archived HTTP discovery is not dividend/status proof.")
+        for fresh in acquired:
+            evidence = _merge_price_response(evidence, fresh)
+        require_calendar_coverage(pool, evidence, start, stop)
+        evidence.sort(key=lambda item: item.metadata["id"])
+        build_id = _publish(
+            root, {"stock_pool": pool, "data_kind": "real"}, evidence,
+            market_through=stop, content_identity=True,
+        )
+    return {
+        "status": "synced", "data_kind": "real", "build_id": build_id, "through_date": stop,
+        "volume_convention": VOLUME_CONVENTION, "acquisition_scope": "vendor bars with archived exchange prerequisites",
+    }
 
 
 def _resolve_build(root: Path, build_id: str | None) -> tuple[dict, dict]:
@@ -370,10 +542,46 @@ def export_snapshot(root: Path, path: Path, build_id: str | None = None) -> dict
     if path.resolve().is_relative_to(root):
         raise ValueError("Snapshot output must be outside the data root.")
     manifest, rows = _resolve_build(root, build_id)
+    if cutoff := manifest.get("market_through"):
+        rows = {kind: [row for row in table if row["date"] <= cutoff] for kind, table in rows.items()}
     snapshot = snapshot_payload(manifest, rows)
     output = _json(snapshot) + "\n"
     write_text_atomic(path, output, mode=0o600)
     return {
         "status": "exported", "data_kind": manifest["data_kind"],
         "build_id": manifest["build_id"], "sha256": _sha256(output.encode("utf-8")),
+    }
+
+
+def export_shadow_feed(root: Path, path: Path, through_date: str, build_id: str | None = None) -> dict:
+    """Freeze market rows independently of the independently evidenced next exchange session."""
+    root = _store(root)
+    if path.resolve().is_relative_to(root):
+        raise ValueError("Shadow feed output must be outside the data root.")
+    through = parse_iso_date(through_date)
+    manifest, rows = _resolve_build(root, build_id)
+    if asset_class(manifest["stock_pool"]) != ETF:
+        raise ValueError("export-shadow-feed requires a cn_etf stock_pool.")
+    evidence = _archived_evidence(root, manifest)
+    next_session = next_confirmed_session(manifest["stock_pool"], evidence, through)
+    replayed, quality = replay(
+        manifest["stock_pool"], evidence, data_kind=manifest["data_kind"], market_through=through,
+    )
+    if quality["common_range"]["end"] != through:
+        raise ValueError(f"Market cutoff {through} must be a confirmed trading session.")
+    selected = {
+        kind: [row for row in table if row["date"] <= (next_session if kind == "calendar" else through)]
+        for kind, table in rows.items()
+    }
+    if selected["raw_bars"] != replayed["raw_bars"]:
+        raise ValueError("Parquet market rows differ from archived evidence replay.")
+    payload = snapshot_payload({**manifest, "quality": quality}, selected)
+    payload.update(schema_version=3, symbols=list(
+        security["symbol"] for security in manifest["stock_pool"]["securities"]
+    ))
+    output = _json(payload) + "\n"
+    write_text_atomic(path, output, mode=0o600)
+    return {
+        "status": "exported", "data_kind": manifest["data_kind"], "build_id": manifest["build_id"],
+        "through_date": through, "next_session": next_session, "sha256": _sha256(output.encode()),
     }

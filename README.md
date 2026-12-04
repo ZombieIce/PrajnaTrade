@@ -64,6 +64,71 @@ These commands are operator-only. Running untrusted code requires an OS
 identity without read access to the data root or a sandbox that does not
 mount it.
 
+### Partial ETF acquisition and cutoff exports
+
+The following Operator commands support homogeneous `cn_etf` pools:
+
+```sh
+prajnatrade data sync-pool --data-root "$data_root" --pool pool.json \
+  --start 2026-01-05 --through 2026-11-30
+prajnatrade data export-shadow-feed --data-root "$data_root" --build-id "$build_id" \
+  --through-date 2026-11-30 --output shadow-feed.json
+```
+
+**Automatic production onboarding is not complete (#143 remains blocked).**
+`sync-pool` currently supplements an existing real ETF build with Tencent
+unadjusted daily bars. Independently sourced exchange calendars, historical
+listing dates and dated limit rules, daily trading status/reference prices,
+and complete dividend/adjustment evidence must already have been imported
+with `data sync`. Missing or conflicting prerequisites reject publication;
+a fresh store cannot yet be onboarded by this command.
+
+Imported ETF status evidence must explicitly cover every security/session;
+quotes and reference prices never imply `trading`. Failed or incomplete
+dividend range queries remain export blockers even alongside announcements.
+A proposal alone is not implementation evidence. Event-only imports retain
+their narrower contract: dated implementation terms must pass issuer, amount,
+entitlement and payment validation; they do not prove an explicitly queried
+range complete or override a failed query.
+
+The command also archives SZSE monthly calendars, the first current-list
+report, and bounded ETF disclosure searches as discovery receipts. These
+responses are **not** admitted as historical listing/status/dividend truth.
+A successful empty disclosure search is not proof of no dividend ex-dates;
+failed queries and incomplete disclosure pagination are errors. No SSE
+calendar is synthesized from SZSE data, holidays, or weekdays. Production
+requests use HTTPS without certificate bypass or plaintext downgrade.
+
+Today's explicit `--through` is accepted only from 15:31 Asia/Shanghai,
+after the 15:30 post-close window. Omission selects the latest independently
+confirmed session at or before that settled boundary; stale/missing calendar
+coverage fails closed. Newly acquired closes are available no earlier than
+15:31. Volume is Tencent's reported rounded lots multiplied by 100 ETF
+units; no extra post-close prints are added. **The provider's auction versus
+post-close aggregation has not been independently established**, so this
+is not a verified production volume convention.
+
+The writer lock covers pinning the base, HTTP acquisition, interval merging,
+replay, verification, and atomic publication. Raw bytes remain SHA-256
+addressed, with request/collection receipts under `acquisitions/`.
+New `content-v1` evidence/build identities ignore collection timestamps,
+but retain source bytes and semantic Parquet content; existing build
+identities and archives are unchanged. Revised intervals create replayable
+builds, and any acquisition/replay/publication failure preserves `current`.
+
+`export-shadow-feed` requires uninterrupted, independently agreeing calendars
+through the first open session after D. Its schema-3 JSON retains that next
+calendar session but clips all market/action rows through D and rejects
+unresolved market gaps through D. `export-snapshot` clips an acquired build's
+calendar to its market cutoff, so the same pinned Parquet build remains a
+Snapshot input. The Shadow ETF consumer is separate work (#144).
+
+Offline CLI tests use invented payloads over genuine loopback HTTP; they do
+not establish real-market acceptance. `PRAJNATRADE_TEST_PROVIDER_URL` must be
+a numeric loopback HTTP origin with `PRAJNATRADE_TEST_ISOLATED=1`; the optional
+timezone-aware `PRAJNATRADE_TEST_NOW` additionally requires that routing.
+These controls never redirect a test request to the production network.
+
 ## First workflow
 
 Create and activate a virtual environment, then install the package:
@@ -260,7 +325,7 @@ name the affected side and reason, withhold deltas, and count as a trailing
 use with `insufficient_evidence`. The same quota, replay, prior-use disclosure
 and human approval rules apply as for other formal rounds.
 
-#### Open an approved synthetic stock Shadow account (#122)
+#### Open an approved stock or custom ETF Shadow account (#122, #144)
 
 Use the trusted store outside Git. Once the version is approved for simulated
 tracking, bind an explicit opening account **before** its first `shadow update`
@@ -295,6 +360,35 @@ terms are supplied separately by the Shadow feed:
   ]
 }
 ```
+
+Custom homogeneous `stock_pool.asset_class: "cn_etf"` accounts also support
+`scope: "real"` cash and evidenced opening lots. The opening scope must exactly
+equal the sealed snapshot's `data_kind`, the approved `manual_tracking`
+release, its calendar and the feed; real A-share pool onboarding remains
+rejected. Real custom ETF feeds require schema 3 and unadjusted prices.
+Admission is strictly the #43 human-review path: Protected Evaluation still
+refuses Local strategy plugins.
+
+ETF fund distribution facts use `security_class: "ETF"` with evidenced record,
+ex and payment dates and a CNY per-share/per-10-share amount. Each independent
+account settles its own record-date ownership; ETF cash dividends incur no
+A-share holding-period withholding. Data replay emits `ETF_gross_cny` cash
+actions and incorporates evidenced cash corrections prospectively in derived
+total returns; A-share pools retain their separate gross settlement basis.
+Custom ETF campaigns may freeze
+`--valuation-policy carry-forward-suspended-v1`; matching, after-close common
+observations, rebalance anchors and `--monthly-deferral` retain the same rules
+as five-ETF accounting.
+
+Production `shadow update` and `shadow tick` read the system wall clock:
+pre-close real sessions are rejected, only orders durably persisted before the
+next 09:30 deadline can fill, and overdue historical catch-up never retrofills.
+Real custom ETF audit reports label each day `postapproval_forward_observation`,
+`historical_reconciliation`, or `unclassified_calendar_horizon`; comparisons
+disclose mixed periods rather than claiming a pure forward interval. These
+are timing labels, **not** production-source verification. Invented fixtures
+using the real path remain synthetic mechanism evidence. The #143 production
+acquisition blockers above remain unchanged.
 
 The ID returned by `freeze-opening` covers the date, exact sealed stock pool
 and account evidence, not a strategy version. The starting date must be an
@@ -2900,6 +2994,27 @@ SHA-256 recomputation. JSON, Markdown and ordinary HTML outputs use synced
 temporary files and atomic replacement. Controlled Validation HTML remains
 `0600` and refuses symbolic-link targets.
 
+Both JSON formats also expose the committed operational read model:
+`release_id`, `display_label`, `data_kind`, `admission_workflow`, frozen
+`symbols` and `cost_policy`, `latest_portfolio`, `rebalance_history`,
+`pending_orders`, and dated `daily_annotations`. Symbols come from the release's
+frozen pool, not the legacy five-ETF universe. Latest balances, shares, market
+values, fills and fees are copied from committed `shadow.sqlite` day records;
+weights divide those recorded values by NAV. A zero-day portfolio is null.
+Rebalance history retains exact whole-lot fills and unfilled reasons (including
+partial-fill residuals); `execution_date` is the accounted session and
+`fill_date` is null when no fill occurred.
+
+`pending_orders.status` is exactly `scheduled`, `none`, or
+`insufficient_evidence`. Only a clean recorded signal with no orders (including
+an explicit, evidence-backed `no_target`) means `none`; paused, absent or
+unavailable signals never do. Scheduled targets await the frozen next-session
+open. `estimated_shares`/`estimated_lots` describe **target holdings, not
+executable order quantities**; they are explicitly `estimated: true` with
+`estimate_basis: "prior_close"`, exclude execution costs, and are null when
+the actual prior close or frozen lot size is unavailable. Carried-forward
+valuations are not substituted for missing actual closes.
+
 `--markdown` and `--preview-ledger` are optional. The preview must be an
 independent ledger for the same release, with dates before enablement; its
 verified days, fills and NAV never count as formal Shadow results. The command
@@ -2942,7 +3057,7 @@ fills. Held positions are valued from the frozen day's confirmed close or, when
 the frozen policy permits it, an evidence-backed carry-forward mark from prior
 verified days, adjusted for frozen corporate actions. A missing or inconsistent
 mark is rejected. The Markdown handoff summarizes the same order and account evidence.
-Zero-day output remains unchanged.
+Zero-day reports retain an explicit no-committed-history status.
 
 The report includes the selected project's recorded Discovery receipt, the
 verified release and approval chain, and only the already-published Validation
@@ -2963,6 +3078,7 @@ prajnatrade release overview --project /research/project \
   --store /trusted/evaluations --ledger /trusted/formal-ledger \
   --data /trusted/shadow-feed.json \
   --release-id <release-a> --release-id <release-b> \
+  --benchmark-release <release-b> \
   --output /handoff/overview.json --html /handoff/overview.html
 ```
 
@@ -2982,18 +3098,71 @@ own cost-matched baseline without deriving a cross-version delta. Each
 suppresses that version's excess. `basis_warnings` explain missing evidence and
 cross-version cost or partner-baseline mismatches. The legacy
 `candidate_vs_baseline` stays null whenever the pair is not comparable.
+The optional `--benchmark-release` must name a selected release; omission
+deterministically chooses the lexicographically first release ID.
+`benchmark_release_id` and `common_interval` are recorded in the overview JSON.
+Each release's `metrics` and the matching `shadow_comparison.per_version` entry
+use only that interval, never its longer independent coverage:
+
+- `total_return` (`cumulative_return` in the comparison) and `wealth_curve`
+  rebase the first common committed close to 1, using recorded flow-adjusted
+  investment returns where present.
+- `excess_return_pp` is the same-start cumulative-return difference times 100,
+  in percentage points, not a return ratio.
+- `relative_max_drawdown` is peak-to-trough drawdown of the ratio of wealth
+  indices, or null when the benchmark lacks comparable/positive wealth.
+- `max_drawdown` remains each release's independent drawdown.
+  `max_underwater_sessions` counts consecutive committed sessions below its
+  own high-water mark, excluding the peak, resetting on recovery and including
+  an unrecovered terminal run.
+
+Unavailable metrics are null, not zero. Switching benchmarks changes only
+benchmark-relative values, never the chosen dates, wealth curves, independent
+drawdowns or underwater durations. Every release retains its one frozen
+execution cost schedule; no counterfactual Shadow stress-cost curve is created.
 No strategy is re-run, no ledger or allowance is changed, and missing paths are
 not created.
-The Shadow Live section overlays the common committed interval and provides
-local status and release filters; without JavaScript all details remain visible.
+Both `release report --html` and `release overview --html` use the same
+self-contained Shadow Live workspace: Porcelain light / Slate Obsidian dark,
+dynamic frozen-pool labels, and three synchronized HiDPI canvas charts. Switch
+NAV / cumulative return, benchmark, optional wealth-ratio drawdown, series
+visibility, or `1M / 3M / 1Y / All` without contacting a server. Crosshair
+tooltips and value strips follow the pointer or Arrow keys / Home / End.
+Both views share the same recorded flow-adjusted wealth projection: deposits
+are not investment gains and withdrawals are not drawdowns. Raw NAV remains
+available separately in CNY.
+Horizon pills change only the viewport: the common-interval return origin and
+running peaks remain frozen across benchmark and horizon switches.
+
+Per-version operational panels show committed holdings, cash and weight
+breakdown, chronological whole-lot fills, fees, fill prices and unfilled
+reasons. `pending_orders` distinguishes `scheduled`, clean `none`, and
+`insufficient_evidence`; scheduled shares/lots are **estimated target holdings**
+at `prior_close`, not order quantities, executable quotes or promised fills.
+Each version displays only its frozen cost policy.
+
+Recorded scope (`REAL` / `SYNTHETIC`) and workflow (`manual_tracking` / release)
+badges are not production-data certification. Invented real-schema fixtures
+verify synthetic mechanisms only, never real forward acceptance; production
+acquisition remains fail-closed on missing prerequisites. Historical anomalies,
+missed deadlines and persisted scheduler alerts appear in prominent banners.
+The collapsible audit drawer retains release hashes, snapshot lineage, dated
+halt/dividend records, scheduler notifications, and the original evidence
+tables and local filters. Scheduler notifications are operator telemetry,
+not fills or account inputs; unavailable legacy notification tables are null.
+The path-free compact projection retains notification codes, dates and scope;
+use `shadow alerts` for their full free-text diagnostics.
+Without JavaScript the operational panels and audit records remain readable.
 Halt and anomaly hints are dated to the latest committed day, not the current
 wall-clock day; incomplete or unavailable evidence is identified explicitly.
 Each release is consumed as a versioned `compact-v1` projection; overview-only
 Shadow close-account details are separate from that projection. Discovery
 decision records, verbose signals and strategy source are omitted. JSON and
 HTML are individually atomically replaced, and handoff sources are logical
-names rather than local paths. The HTML contains inline SVG only, excludes
-trusted Validation daily curves and external resources.
+names rather than local paths. Charts, styles and scripts are inline, including
+the audit's SVG history; the document uses no external assets, and its content
+security policy blocks outbound connections. The overview excludes trusted
+Validation daily curves.
 
 #### Shared Discovery comparison API
 

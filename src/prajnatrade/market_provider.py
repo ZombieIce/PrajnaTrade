@@ -1,12 +1,15 @@
 """Fetch or decode the market responses archived by operator data sync."""
 
 import calendar
+import ipaddress
 import json
+import os
 import re
 from datetime import date
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from prajnatrade.asset_class import is_etf_code
 from prajnatrade.snapshot import parse_iso_date
 
 TENCENT = "tencent-day-v1"
@@ -24,7 +27,7 @@ _SZSE_CALENDAR_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/
 _OHLC = ("open", "high", "low", "close")
 
 
-def market_query(kind: str, provider: str, request: dict) -> tuple[str, str, str]:
+def market_query(kind: str, provider: str, request: dict, *, etf: bool = False) -> tuple[str, str, str]:
     if kind not in _PROVIDER_KINDS.get(provider, ()):
         raise ValueError(f"Unsupported market provider {provider!r} for {kind!r}.")
     exchange = request.get("exchange")
@@ -34,13 +37,18 @@ def market_query(kind: str, provider: str, request: dict) -> tuple[str, str, str
     if start > end:
         raise ValueError("Market request start is after end.")
     if kind != "exchange_calendar":
-        stock_code(exchange, request.get("symbol"))
-    if request.get("availability_policy") not in (None, "session_close"):
+        stock_code(exchange, request.get("symbol"), etf=etf)
+    policies = (None, "session_close", "etf_after_close_v1") if etf else (None, "session_close")
+    if request.get("availability_policy") not in policies:
         raise ValueError("Unknown market availability policy.")
     return exchange, start, end
 
 
-def stock_code(exchange: str, symbol: object) -> str:
+def stock_code(exchange: str, symbol: object, *, etf: bool = False) -> str:
+    if etf:
+        if exchange not in _PREFIX or not isinstance(symbol, str) or not is_etf_code(exchange, symbol):
+            raise ValueError(f"{exchange} {symbol!r} is outside the supported cn_etf scope.")
+        return _PREFIX[exchange] + symbol
     pattern = {"SSE": r"60[0135]\d{3}", "SZSE": r"00[0-3]\d{3}"}.get(exchange)
     if pattern is None or not isinstance(symbol, str) or re.fullmatch(pattern, symbol) is None:
         raise ValueError(f"{exchange} {symbol!r} is outside the ordinary A-share main-board scope.")
@@ -53,41 +61,78 @@ def _month_bounds(start: str) -> tuple[str, str]:
     return target.replace(day=1).isoformat(), target.replace(day=last).isoformat()
 
 
-def _fetch(url: str, params: dict, referer: str) -> bytes:
+def provider_test_url() -> str | None:
+    """Enable routing and clocks only in an explicitly isolated loopback test process."""
+    override = os.environ.get("PRAJNATRADE_TEST_PROVIDER_URL")
+    if not override:
+        return None
+    target = urlsplit(override)
     try:
-        with urlopen(Request(
-            f"{url}?{urlencode(params)}", headers={"Referer": referer, "User-Agent": "Mozilla/5.0"},
-        ), timeout=20) as response:
+        loopback = ipaddress.ip_address(target.hostname or "").is_loopback
+    except ValueError:
+        loopback = False
+    if (
+        os.environ.get("PRAJNATRADE_TEST_ISOLATED") != "1" or not loopback
+        or target.scheme != "http" or target.username or target.password
+        or target.path not in ("", "/") or target.query or target.fragment
+    ):
+        raise ValueError("Provider test routing requires an isolated process and a numeric loopback HTTP origin.")
+    return override.rstrip("/")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Provider redirects are not accepted.")
+
+
+def fetch_provider_response(url: str, params: dict, referer: str, *, body: dict | None = None) -> bytes:
+    """Read fixed provider URLs; test routing never falls back to the external network."""
+    override = provider_test_url()
+    if override:
+        original = urlsplit(url)
+        url = f"{override}/{original.netloc}{original.path}"
+    if params:
+        url += "?" + urlencode(params)
+    headers = {"Referer": referer, "User-Agent": "Mozilla/5.0"}
+    data = None
+    if body is not None:
+        data = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        headers["Content-Type"] = "application/json"
+    opener = build_opener(*([ProxyHandler({})] if override else []), _NoRedirect())
+    try:
+        with opener.open(Request(url, data=data, headers=headers), timeout=20) as response:
             return response.read()
     except OSError as error:
         raise ValueError(f"Could not acquire market response from {url}: {error}") from error
 
 
-def fetch_market_response(kind: str, provider: str, request: dict) -> bytes:
+def fetch_market_response(kind: str, provider: str, request: dict, *, etf: bool = False) -> bytes:
     """Acquire only fixed, credential-free provider endpoints and return untouched bytes."""
-    exchange, start, end = market_query(kind, provider, request)
+    exchange, start, end = market_query(kind, provider, request, etf=etf)
     if provider == SZSE_MONTH:
         if _month_bounds(start) != (start, end):
             raise ValueError("One SZSE calendar request must cover a complete calendar month.")
         target = date.fromisoformat(start)
-        return _fetch(_SZSE_CALENDAR_URL, {"month": f"{target.year}-{target.month}"}, "https://www.szse.cn/")
+        return fetch_provider_response(_SZSE_CALENDAR_URL, {"month": f"{target.year}-{target.month}"}, "https://www.szse.cn/")
     if provider != TENCENT:
         raise ValueError(f"{provider} requires a local archived response path.")
     if (date.fromisoformat(end) - date.fromisoformat(start)).days > 700:
         raise ValueError("Tencent daily requests cover at most 700 calendar days each.")
-    symbol = stock_code(exchange, request["symbol"])
+    symbol = stock_code(exchange, request["symbol"], etf=etf)
     for host in _TENCENT_HOSTS:
         try:
-            raw = _fetch(host + "/appstock/app/fqkline/get", {"param": f"{symbol},day,{start},{end},640,"}, "https://gu.qq.com/")
-            decode_market_response(kind, provider, request, json.loads(raw))
+            raw = fetch_provider_response(host + "/appstock/app/fqkline/get", {"param": f"{symbol},day,{start},{end},640,"}, "https://gu.qq.com/")
+            decode_market_response(kind, provider, request, json.loads(raw), etf=etf)
         except ValueError:
             continue
         return raw
     raise ValueError(f"Tencent did not return an unadjusted daily response for {symbol} {start}–{end}.")
 
 
-def decode_market_response(kind: str, provider: str, request: dict, payload: dict) -> dict:
-    exchange, start, end = market_query(kind, provider, request)
+def decode_market_response(kind: str, provider: str, request: dict, payload: dict, *, etf: bool = False) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("A market provider response must be a JSON object.")
+    exchange, start, end = market_query(kind, provider, request, etf=etf)
     if provider == EXCHANGE_RECORDS:
         if payload.get("exchange", exchange) != exchange or payload.get("symbol", request.get("symbol")) != request.get("symbol"):
             raise ValueError("Archived exchange record identity differs from its request.")
@@ -99,7 +144,7 @@ def decode_market_response(kind: str, provider: str, request: dict, payload: dic
         return payload
     if provider == SZSE_MONTH:
         return _szse_month(payload, start, end)
-    symbol = stock_code(exchange, request["symbol"])
+    symbol = stock_code(exchange, request["symbol"], etf=etf)
     if provider == BAOSTOCK:
         return {"records": _baostock_rows(payload, symbol)}
     return {"records": _tencent_rows(payload, symbol)}

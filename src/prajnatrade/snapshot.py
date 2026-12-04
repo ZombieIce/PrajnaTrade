@@ -11,6 +11,7 @@ import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from prajnatrade.asset_class import check_asset_class
 from prajnatrade.stock_dividends import ISSUER_ANNOUNCEMENT, VENDOR
 from prajnatrade.stock_income import (
     DIVIDEND_TAX_POLICY,
@@ -719,7 +720,7 @@ def stock_pool_lots(stock_pool: object) -> dict[str, int]:
     """Validate stock pool identity and return lot sizes in frozen security order."""
     required = {"version", "securities", "execution_policy"}
     if not isinstance(stock_pool, dict) or not (
-        required <= set(stock_pool) <= required | {"dividend_tax_policy"}
+        required <= set(stock_pool) <= required | {"dividend_tax_policy", "asset_class"}
     ):
         raise ValueError("stock_pool requires explicit stock metadata.")
     if (
@@ -749,6 +750,7 @@ def stock_pool_lots(stock_pool: object) -> dict[str, int]:
         if security["symbol"] in lots:
             raise ValueError("Duplicate stock_pool symbol.")
         lots[security["symbol"]] = security["lot_size"]
+    check_asset_class(stock_pool)
     return lots
 
 

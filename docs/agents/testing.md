@@ -53,9 +53,91 @@ the initial snapshot, Campaign, local plugin identity, Validation receipt and
 first Shadow day with the historical CLI. It then verifies exact Discovery
 replay, formal revalidation eligibility and an appended Shadow day with the
 current CLI, without rewriting the existing ETF evidence.
+Both strict-close and carry-forward variants run; the carry variant persists
+actual whole-lot holdings before appending a multi-symbol suspended day and
+preserves the legacy five-ETF symbol order as well as the frozen fingerprints.
 `tests/test_plugin_progress.py` also checks that changing any guarded stock
 source breaks ETF compatibility, with lot matching checked for lot-enabled
 campaigns.
+
+## Custom ETF Shadow mechanisms (#144)
+
+`tests/test_etf_pool_cli.py` drives actual offline CLI subprocesses from invented
+archived data through sealing, two locked/passed/approved `manual_tracking`
+versions, a shared cash or verified-lot opening, update/tick/alerts/report/compare.
+It covers scope/schema/basis and real A-share rejection, pre-close rejection,
+timely persisted whole-lot actual-open fills, independent crash/retry commits,
+missed deadlines without retrofills, ETF record-date cash without withholding,
+confirmed suspended close carry-forward, monthly pause/recovery and historical
+versus postapproval period labels. `cli_helpers.cli(clock_at=...)` patches clocks
+only inside an isolated child process; production Shadow commands have no clock
+override and ignore the research review test timestamp for their wall clock.
+Invented `data_kind: real` fixtures test real-path mechanisms only: they never
+supply real forward observation or satisfy production onboarding blockers.
+
+Run the ETF CLI file alongside `test_shadow_opening_cli.py`,
+`test_asset_class_runtime_compat.py`, and `test_plugin_progress.py`; then use the
+opt-in legacy cross-revision check above. Changes to guarded source files require
+new **exact** tuples in `runtime_compat.py`, not broad hash exceptions.
+
+## Custom ETF operator read model (#145)
+
+`tests/test_operator_etf_cli.py` reuses #144's two-version workflow through actual
+offline CLI subprocesses. It verifies both JSON report formats against committed
+SQLite balances/fills/fees, worked prior-close whole-lot estimates, zero-day and
+paused evidence versus explicit clean no-target signals, missed deadlines without
+invented fill dates, custom-symbol suspension annotations, benchmark membership,
+deterministic output and a pinned common interval despite unequal coverage and
+benchmark changes. Returns/excess and wealth-ratio drawdowns are checked on a
+deliberate mark-to-market dip. Reporting still works with a non-executable local
+strategy file and leaves ledger bytes unchanged; a corrupted day in either
+selected release rejects without replacing the existing output.
+
+Run this file alongside `test_operator_report_cli.py`, `test_overview_report.py`,
+and `test_etf_pool_cli.py`, then `scripts/test.sh fast`. These are invented
+real-schema fixtures for synthetic mechanism verification, not production
+acquisition or real forward evidence. No runtime-hashed execution source changes
+are required for these reporting projections.
+
+## Shadow Live HTML dashboard (#146)
+
+`tests/test_tracking_dashboard_cli.py` uses #144/#145's two-version fixtures
+through actual offline Operator CLI subprocesses. It covers both HTML entry
+points, empty/single-day/scheduled/paused/clean-hold states, dynamic symbols,
+inline JavaScript syntax (`node --check`), escaping, committed fills and costs,
+read-only scheduler/dividend audit, and unequal committed coverage.
+The funding regression reuses the supported synthetic stock-income policy
+(ETF pools deliberately reject that A-share policy), admits two idle strategies
+through CLI Validation/review, and checks both HTML entry points against
+100000 → 200000 → 150000 raw NAV with flat flow-adjusted wealth and drawdown.
+These invented real-schema fixtures verify synthetic mechanisms only.
+
+For HTML interaction changes, also execute the actual offline Chromium smoke:
+
+```sh
+PYTHONPATH=src python -m pytest -q \
+  tests/test_tracking_dashboard_cli.py::test_cli_dashboard_locked_calendar_and_escaped_review_for_browser \
+  --basetemp=/operator/dashboard-tests
+PRAJNATRADE_PLAYWRIGHT_MODULE=/operator/browser-tools/node_modules/playwright \
+PLAYWRIGHT_BROWSERS_PATH=/operator/browser-tools/browsers \
+node scripts/test-tracking-dashboard.cjs \
+  /operator/dashboard-tests/test_cli_dashboard_locked_cale0/overview.html \
+  /operator/dashboard-tests/test_cli_dashboard_locked_cale0/single.html
+```
+
+Use a persistent test-state directory **outside Git**: the trusted local-data
+store rejects in-repository state. Supply an installed Playwright module and
+its Chromium build compatible with the local Node version (Node 18 works with
+Playwright 1.48.2). Browser tooling is separate from application dependencies.
+The smoke opens CLI-generated `file://` pages with networking offline,
+asserts zero outbound requests including attempted requests, and checks
+HiDPI stores, crosshair synchronization from all three canvases, numerical
+benchmark recalculation with locked dates, all horizon pills, keyboard
+navigation, series toggles, ratio drawdown, both themes and the single report.
+It prints bounded JSON evidence and fails on JavaScript errors.
+Optionally supply the funding regression's `overview.html` and `single.html`
+as the third/fourth paths to check flat return/drawdown metrics in Chromium
+while switching to the distinct raw-NAV view.
 
 ## Frozen Shadow opening accounts (#122)
 
@@ -91,6 +173,35 @@ after the frozen cutoff does not change the development fingerprint.
 `tests/test_stock_validation_cli.py` verifies the same frozen cutoff is used for
 settlement and cash evidence and that a confirmed baseline needs its exact
 operator-configured plugin revision before formal replay can count a use.
+
+## Custom ETF pools (#142)
+
+Share split/consolidation announcements on ETFs need an `ex_right_reference` equal to prior close / ratio (within two ticks); otherwise sync rejects or export blocks (`share_adjustment_reference_unverified`/`_mismatch`). `tests/test_asset_class_runtime_compat.py` pins the pre-asset_class A-share stock-universe runtime identity.
+
+Run `scripts/test.sh tests/test_etf_pool_cli.py -q`. A `stock_pool` may declare
+`"asset_class": "cn_etf"` (omitted means `cn_a_share_main_board`) with SSE
+`51xxxx`/`56xxxx`/`588xxx` and SZSE `158xxx`/`159xxx` codes; mixed ETF and stock
+pools, wrong-exchange codes and a `dividend_tax_policy` are rejected. The
+checks live in `asset_class.py` so the legacy five-ETF runtime identities are
+preserved (only the `snapshot.py` hash is registered in `runtime_compat.py`).
+ETF pools replay as `cn-etf-market-replay-v1`: 0.001 ticks, daily bands from
+the exchange `price_reference` with a source-attributed `price_limit_rate`
+(0.10 or 0.20) in the listing profile, no dividend tax, and the documented
+`actual-open-lot-v1` next-session open convention in `quality.etf_replay`.
+Missing or conflicting calendar (SSE and SZSE), listing, bar, status or
+dividend evidence becomes a `market_export_blockers` entry that fails
+`data export-snapshot`. A `dividend_query` evidence file with
+`status: "no_events"` covering the range is non-blocking; `error`, partial
+coverage or no query is blocked unless a dated event-only implementation
+passes the downstream economic/payment checks. Announcements never clear
+explicit query failures or incomplete range coverage, and undated proposals
+are insufficient. Per-session tests remove individual status records or only
+their `status` field while retaining quotes/reference prices; each missing
+session must remain blocked. Issuer ETF distributions cover gross CNY action
+export, prospective late cash correction, research coverage, sealability and
+rejection of mismatched security class, foreign currency and missing pay dates.
+The formal acceptance test runs `data sync` through a
+Formal trailing Validation with invented real-schema evidence (mechanics only).
 
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 

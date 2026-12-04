@@ -10,8 +10,11 @@ from pathlib import Path
 
 from prajnatrade import release, research_loop, shadow
 from prajnatrade.decision_window import normalize_decision_policy
+from prajnatrade.operator_annotations import committed_annotations
+from prajnatrade.operator_portfolio import frozen_pool, portfolio_projection
 from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
+from prajnatrade.stock_income import cash_flow_day, tax_enabled
 
 
 def _canonical_json_sha256(value: object, *, ensure_ascii: bool) -> str:
@@ -70,6 +73,41 @@ def read_ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.Le
         raise _mismatch(str(error)) from error
 
 
+def _scheduler_alerts(path: Path, release_id: str, scope: str) -> list[dict] | None:
+    with closing(connect(path / "shadow.sqlite")) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schedule_notifications'"
+        ).fetchone():
+            return None
+        rows = db.execute(
+            "SELECT scope, release_id, date, code, message, next_action, observed_at "
+            "FROM schedule_notifications WHERE (release_id = ? OR release_id = '') "
+            "AND scope IN (?, 'unknown') ORDER BY observed_at, date, release_id, code",
+            (release_id, scope),
+        )
+        return [dict(row) for row in rows]
+
+
+def _daily_dividends(days: list[dict]) -> dict:
+    annotations = {}
+    for day in days:
+        dividends = day["result"].get("dividends")
+        if dividends is None:
+            annotations[day["date"]] = None
+            continue
+        projection = {key: value for key, value in dividends.items() if key.endswith("_total")}
+        for key in ("record_entitlements", "entitlements", "payments", "receivables", "booked"):
+            projection[key] = [
+                {field: event[field] for field in (
+                    "event_id", "symbol", "record_date", "ex_date", "pay_date", "date",
+                    "quantity", "cash_per_share", "amount", "status",
+                ) if field in event}
+                for event in dividends.get(key, [])
+            ]
+        annotations[day["date"]] = projection
+    return annotations
+
+
 def _close(actual: float, expected: float, label: str) -> None:
     if not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-6):
         raise _mismatch(f"Shadow {label} does not reconcile.")
@@ -119,7 +157,11 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
         prior = frozen["previous"]
         if result["previous"]["date"] != prior["date"]:
             raise _mismatch(f"Shadow day {date} has inconsistent previous-day evidence.")
-        _close(result["previous"]["nav"], prior["nav"], f"previous NAV on {date}")
+        if prior["nav"] is None:
+            if prior["date"] is not None or result["previous"]["nav"] is not None:
+                raise _mismatch(f"Shadow day {date} has inconsistent opening NAV evidence.")
+        else:
+            _close(result["previous"]["nav"], prior["nav"], f"previous NAV on {date}")
         if previous is not None:
             if previous["frozen"]["session"]["next_session"] != date or prior["date"] != previous["date"]:
                 raise _missing(f"Missing committed Shadow day before {date}.")
@@ -153,9 +195,15 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
             if (order["status"] not in {
                 "filled", "missed_deadline", "missing_open", "insufficient_cash",
                 "insufficient_shares", "unfilled", "cash_constrained", "no_trade_required",
+                "partially_filled",
             } or fill != fills.get(order["order_id"])
                 or (order["status"] == "filled" and fill is None)
-                or (fill is not None and order["status"] not in ("filled", "cash_constrained"))):
+                or (order["status"] == "partially_filled" and (
+                    fill is None or not isinstance(order.get("lot_execution"), dict)
+                ))
+                or (fill is not None and order["status"] not in (
+                    "filled", "cash_constrained", "partially_filled",
+                ))):
                 raise _mismatch(f"Shadow order {order['order_id']} has inconsistent fill evidence.")
             if fill is not None:
                 _close(order["quantity"], fill["quantity"], f"filled quantity on {date}")
@@ -163,6 +211,15 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
             raise _mismatch(f"Shadow day {date} has an unbound fill.")
 
         cash = prior["cash"] + sum(p["amount"] for p in result["dividends"]["payments"])
+        if "external_cash_flows" in result:
+            if not tax_enabled(frozen_pool(expected_execution)):
+                raise _mismatch(f"Shadow day {date} has external funding without the frozen income policy.")
+            _, flows = cash_flow_day(
+                frozen["session"]["external_cash_flows"], prior.get("external_cash_flows", {}), prior["cash"],
+            )
+            if result["external_cash_flows"] != flows:
+                raise _mismatch(f"Shadow day {date} has inconsistent external funding evidence.")
+            cash += flows["net"]
         cash += sum(c["amount"] for c in result["corrections"] if c["target"] == "cash")
         quantities = dict(prior["positions"])
         if set(quantities) != set(result["positions"]):
@@ -452,7 +509,20 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "shadow": "formal_shadow_ledger",
         },
         "source_fingerprints": [],
+        **{
+            key: report[key] for key in (
+                "symbols", "cost_policy", "latest_portfolio", "rebalance_history",
+                "pending_orders", "daily_annotations",
+                "daily_dividends",
+                "release_id", "display_label", "data_kind", "admission_workflow",
+            ) if key in report
+        },
     }
+    compact["scheduler_alerts"] = (
+        [{key: notice[key] for key in ("scope", "release_id", "date", "code", "observed_at")}
+         for notice in report["scheduler_alerts"]]
+        if report.get("scheduler_alerts") is not None else None
+    )
     normalized_canonicalization = (
         "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
         "ensure_ascii=true; allow_nan=false"
@@ -627,6 +697,10 @@ def _build_report(
                 "operator_report" if days else "zero_day_operator_report"
             ),
             "scope": artifact["scope"],
+            "release_id": release_id,
+            "display_label": f"{artifact['execution']['strategy']['family']} · {release_id}",
+            "data_kind": artifact["data_kind"],
+            "admission_workflow": artifact["workflow"],
             "sources": {"release": fetched["artifact_path"], "project": str(project),
                         "trusted_store": str(store), "formal_ledger": str(ledger),
                         "approval": str(evidence["decision_path"]),
@@ -644,6 +718,10 @@ def _build_report(
             "approval": decision,
             "shadow": shadow_report,
             "historical_preview": preview,
+            **portfolio_projection(days, artifact["execution"]),
+            "daily_annotations": committed_annotations(days, artifact["execution"]),
+            "daily_dividends": _daily_dividends(days),
+            "scheduler_alerts": _scheduler_alerts(ledger, release_id, artifact["scope"]),
             "interpretation": {
                 "validation_allowance": "A counted trailing Validation use is distinct from a protected query debit.",
                 "partial_fills": "Partial-fill summary categories may overlap; interpret each batch rather than adding category counts.",

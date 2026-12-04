@@ -1175,7 +1175,7 @@ def test_pending_and_unfilled_orders_do_not_invent_fills(approved_report, tmp_pa
     ok(shadow_update(ledger, scenario["store"], feed, sessions[32], at_close=True))
     ok(cli(*args, "--html", str(html)))
     text = html.read_text()
-    summary = text.split("<details>", 1)[0]
+    summary = text.split('<section class="latest-shadow"', 1)[1].split("<details>", 1)[0]
     assert sessions[32] in summary and "No recorded anomalies" in summary
     assert "Missing open" not in summary and sessions[31] not in summary
     anomalous_day = text.split(f"<h3>Close {sessions[31]}</h3>", 1)[1].split("<h3>", 1)[0]
@@ -1221,6 +1221,26 @@ def test_missing_intermediate_committed_day_is_reported(approved_report, tmp_pat
     result = cli(*args)
     assert json.loads(result.stdout)["error"]["code"] == "REPORT_EVIDENCE_MISSING"
     assert not output.exists()
+
+
+def test_unfrozen_external_cash_cannot_reconcile_a_forged_account(approved_report, tmp_path: Path) -> None:
+    _, args, _, _ = approved_report
+    ledger, release_id, sessions = commit_two_days(approved_report, tmp_path)
+    with sqlite3.connect(ledger / "shadow.sqlite") as db:
+        day = json.loads(db.execute(
+            "SELECT result_json FROM days WHERE version_id = ? AND date = ?",
+            (release_id, sessions[31]),
+        ).fetchone()[0])
+        day["cash"] += 100
+        day["nav"] += 100
+        day["external_cash_flows"] = {"net": 100}
+        db.execute(
+            "UPDATE days SET result_json = ?, result_hash = ? WHERE version_id = ? AND date = ?",
+            (json.dumps(day), digest(day), release_id, sessions[31]),
+        )
+    result = cli(*args, use_subprocess=True)
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"]["code"] == "REPORT_BINDING_MISMATCH"
 
 
 def test_forged_account_and_cross_release_rows(approved_report, tmp_path: Path) -> None:

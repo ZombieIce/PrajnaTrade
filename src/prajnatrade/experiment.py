@@ -17,6 +17,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, TypedDict
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.container_executor import (
     ContainerStrategyExecutor,
     executor_from_config,
@@ -711,7 +712,7 @@ def campaign_create(
             raise ValueError("Execution rules must match the frozen stock pool policy.")
         if lot_size is not None or lot_sizes is not None:
             raise ValueError("Campaign lot overrides cannot replace frozen stock pool lots.")
-        if valuation_policy != STRICT_CLOSE_VALUATION:
+        if valuation_policy != STRICT_CLOSE_VALUATION and asset_class(stock_pool) != ETF:
             raise ValueError("Stock pool Discovery currently requires strict-close valuation.")
         execution_rules = stock_pool["execution_policy"]
         lot_sizes = {item["symbol"]: item["lot_size"] for item in stock_pool["securities"]}

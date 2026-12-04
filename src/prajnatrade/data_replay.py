@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.dividend_facts import for_decision, normalized_amount
 from prajnatrade.snapshot import KINDS, STOCK_PIT_DERIVATION_RULE, parse_iso_date, stock_pool_lots
 from prajnatrade.stock_dividends import (
@@ -20,7 +21,8 @@ EXPORTER = "snapshot-json-v1"
 REPLAY_VERSION = "synthetic-main-board-replay-v1"
 DERIVATION_RULE = STOCK_PIT_DERIVATION_RULE
 ACTION_KINDS = frozenset({"dividend_announcement", "share_adjustment_announcement"})
-EVIDENCE_KINDS = ACTION_KINDS | {"exchange_calendar", "price_archive"}
+DIVIDEND_QUERY = "dividend_query"
+EVIDENCE_KINDS = ACTION_KINDS | {"exchange_calendar", "price_archive", DIVIDEND_QUERY}
 
 
 @dataclass(frozen=True)
@@ -149,7 +151,7 @@ def _fixture_limits(reference: Decimal, evidence_id: str) -> dict:
     }
 
 
-def _dividend_observation(item: Evidence, data_kind: str) -> dict:
+def _dividend_observation(item: Evidence, data_kind: str, security_class: str) -> dict:
     terms = item.payload
     symbol, event_id, stage = (terms.get(key) for key in ("symbol", "event_id", "stage"))
     if not all(isinstance(key, str) and key.strip() for key in (symbol, event_id)):
@@ -181,17 +183,17 @@ def _dividend_observation(item: Evidence, data_kind: str) -> dict:
             raise ValueError(f"{symbol} {event_id}: an original amount needs a currency and supported unit.")
         _positive(fact["amount"], "dividend amount")
         per_share = normalized_amount(fact)
-        if fact.get("currency") == "CNY" and fact.get("security_class") in (None, "A_share"):
+        if fact.get("currency") == "CNY" and fact.get("security_class") in (None, security_class):
             fact["cash_per_share_cny"] = per_share
     if terms.get("cash_per_share_cny") is not None:
-        reported = float(_positive(terms["cash_per_share_cny"], "reported gross CNY per A share"))
+        reported = float(_positive(terms["cash_per_share_cny"], f"reported gross CNY per {security_class} share"))
         if fact.get("cash_per_share_cny", reported) != reported:
             raise ValueError(f"{symbol} {event_id}: reported CNY amount contradicts original amount.")
-        if fact.get("security_class") not in (None, "A_share"):
-            raise ValueError(f"{symbol} {event_id}: a CNY equivalent requires A-share terms.")
+        if fact.get("security_class") not in (None, security_class):
+            raise ValueError(f"{symbol} {event_id}: a CNY equivalent requires {security_class} terms.")
         fact["cash_per_share_cny"] = reported
     if "cash_per_share_cny" in fact:
-        fact["cash_basis"] = "A_share_gross_cny"
+        fact["cash_basis"] = f"{security_class}_gross_cny"
     return fact
 
 
@@ -213,7 +215,7 @@ def _event_provenance(rows: list[dict]) -> dict:
     }
 
 
-def _cash_action(symbol: str, event_id: str, facts: list[dict], ex_date: str) -> dict | None:
+def _cash_action(symbol: str, event_id: str, facts: list[dict], ex_date: str, security_class: str) -> dict | None:
     effective_close = dividend_close(ex_date)
     cutoffs = {max(effective_close, datetime.fromisoformat(row["available_at"])) for row in facts}
     for cutoff in sorted(cutoffs):
@@ -221,13 +223,13 @@ def _cash_action(symbol: str, event_id: str, facts: list[dict], ex_date: str) ->
         record = terms.get("record_date")
         pay = terms.get("pay_date")
         amount = terms.get("cash_per_share")
-        if _economic_gap(terms, conflicts, ex_date) is None and _payment_gap(terms, conflicts, ex_date) is None:
+        if _economic_gap(terms, conflicts, ex_date, security_class) is None and _payment_gap(terms, conflicts, ex_date) is None:
             provenance = _event_provenance(observations)
             linked = ";".join(provenance["evidence_ids"])
             return {
                 "date": ex_date, "symbol": symbol, "event_id": event_id,
                 "type": "cash_dividend", "sequence": 1, "cash_per_share": amount,
-                "settlement_basis": "A_share_gross_cny",
+                "settlement_basis": f"{security_class}_gross_cny",
                 "record_date": record, "pay_date": pay, "terms_evidence": linked,
                 "availability_evidence": linked, **provenance,
             }
@@ -243,6 +245,7 @@ class CashEvent:
     observations: list[dict]
     source_facts: list[dict]
     cash_per_share: Decimal
+    security_class: str
 
 
 def _dividend_events(facts: list[dict]) -> dict[tuple[str, str], list[dict]]:
@@ -269,7 +272,7 @@ def _reported_ex_dates(group: list[dict]) -> set[str]:
     return {row["ex_date"] for row in implementations or group if "ex_date" in row}
 
 
-def _economic_gap(terms: dict, conflicts: list[str], ex_date: str) -> str | None:
+def _economic_gap(terms: dict, conflicts: list[str], ex_date: str, security_class: str) -> str | None:
     if set(conflicts) - {"pay_date"}:
         return "conflicting_dividend_terms"
     if not terms:
@@ -279,30 +282,30 @@ def _economic_gap(terms: dict, conflicts: list[str], ex_date: str) -> str | None
         return "invalid_dividend_dates"
     if terms.get("ex_date") != ex_date or record is None:
         return "entitlement_dates_unverified"
-    if terms.get("security_class") != "A_share" or terms.get("cash_per_share") is None:
+    if terms.get("security_class") != security_class or terms.get("cash_per_share") is None:
         return "cash_amount_unverified"
     return None
 
 
 def normalize_dividends(
-    evidence: list[Evidence], data_kind: str,
+    evidence: list[Evidence], data_kind: str, *, security_class: str = "A_share",
 ) -> tuple[list[dict], list[dict], list[CashEvent]]:
     """Keep source observations and resolve cash separately for index and account."""
     facts = [
-        _dividend_observation(item, data_kind)
+        _dividend_observation(item, data_kind, security_class)
         for item in evidence if item.metadata["kind"] == "dividend_announcement"
     ]
     actions, ex_terms = [], []
     for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
         for ex_date in sorted(_reported_ex_dates(group)):
             terms, conflicts, observations = _visible_terms(group, dividend_close(ex_date))
-            if _economic_gap(terms, conflicts, ex_date) is not None:
+            if _economic_gap(terms, conflicts, ex_date, security_class) is not None:
                 continue
             ex_terms.append(CashEvent(
                 symbol, event_id, ex_date, terms["record_date"], observations, group,
-                Decimal(str(terms["cash_per_share"])),
+                Decimal(str(terms["cash_per_share"])), security_class,
             ))
-            if (action := _cash_action(symbol, event_id, group, ex_date)) is not None:
+            if (action := _cash_action(symbol, event_id, group, ex_date, security_class)) is not None:
                 actions.append(action)
             break
     return facts, actions, ex_terms
@@ -360,7 +363,7 @@ class _RecognizedCash:
                 f"{self.event.symbol} {self.event.ex_date}: "
                 f"unsupported amendment to entitlement dates for {self.event.event_id}."
             )
-        if terms["security_class"] != "A_share" or terms["cash_per_share"] is None:
+        if terms["security_class"] != self.event.security_class or terms["cash_per_share"] is None:
             return Decimal(1), []
         amount = Decimal(str(terms["cash_per_share"]))
         if amount == self.incorporated_amount:
@@ -485,23 +488,26 @@ def _available_session(sessions: list[str], fact: dict, decision_policy: dict | 
     return sessions[index] if index < len(sessions) else None
 
 
-def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict | None = None) -> list[dict]:
+def dividend_gaps(
+    facts: list[dict], sessions: list[str], decision_policy: dict | None = None, *,
+    security_class: str = "A_share",
+) -> list[dict]:
     """Qualify entitlement at the effective close and payment at historical decision cutoffs."""
     gaps = []
     calendar = set(sessions)
     for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
         for ex_date in sorted(_reported_ex_dates(group) & calendar):
             terms, conflicts, evidence = _visible_terms(group, dividend_close(ex_date))
-            if (issue := _economic_gap(terms, conflicts, ex_date)) is not None:
+            if (issue := _economic_gap(terms, conflicts, ex_date, security_class)) is not None:
                 gaps.append(_dividend_gap(
                     symbol, event_id, ex_date, ex_date, issue, evidence or group, conflicts, economic=True,
                 ))
                 continue
 
             terms, conflicts, evidence = _visible_terms(group, dividend_cutoff(ex_date, decision_policy))
-            issue = _economic_gap(terms, conflicts, ex_date) or _payment_gap(terms, conflicts, ex_date)
+            issue = _economic_gap(terms, conflicts, ex_date, security_class) or _payment_gap(terms, conflicts, ex_date)
             ex_issue = issue
-            action = _cash_action(symbol, event_id, group, ex_date)
+            action = _cash_action(symbol, event_id, group, ex_date, security_class)
             if issue == "dividend_pay_date_unverified" and action is not None:
                 issue, evidence = "dividend_pay_date_after_cutoff", [action]
             if issue is not None:
@@ -514,7 +520,7 @@ def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict 
                 if pay_day is not None and pay_day > ex_date:
                     cutoff = dividend_cutoff(pay_day, decision_policy)
                     terms, conflicts, evidence = _visible_terms(group, cutoff)
-                    issue = _economic_gap(terms, conflicts, ex_date) or _payment_gap(terms, conflicts, ex_date)
+                    issue = _economic_gap(terms, conflicts, ex_date, security_class) or _payment_gap(terms, conflicts, ex_date)
                     if issue == "dividend_pay_date_unverified":
                         issue, evidence = "dividend_pay_date_after_cutoff", [action]
                     if issue is not None:
@@ -531,7 +537,7 @@ def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict 
             for day in sorted(day for day in subsequent_sessions if day is not None and day > ex_date):
                 cutoff = dividend_cutoff(day, decision_policy)
                 terms, conflicts, evidence = _visible_terms(group, cutoff)
-                economic_issue = _economic_gap(terms, conflicts, ex_date)
+                economic_issue = _economic_gap(terms, conflicts, ex_date, security_class)
                 issue = economic_issue or _payment_gap(terms, conflicts, ex_date)
                 if issue in ("conflicting_dividend_terms", "invalid_dividend_dates") and issue != prior_issue:
                     gap = _dividend_gap(
@@ -544,12 +550,19 @@ def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict 
     return gaps
 
 
-def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tuple[dict, dict]:
+def replay(
+    stock_pool: dict, evidence: list[Evidence], *, data_kind: str, market_through: str | None = None,
+) -> tuple[dict, dict]:
     from prajnatrade.market_replay import normalize_provider_market, uses_provider_market
 
     stock_pool_lots(stock_pool)
+    etf = asset_class(stock_pool) == ETF
+    if etf and not uses_provider_market(evidence):
+        raise ValueError("A cn_etf stock_pool requires provider market evidence.")
+    if not etf and any(item.metadata["kind"] == DIVIDEND_QUERY for item in evidence):
+        raise ValueError("dividend_query evidence is supported only for cn_etf pools.")
     if uses_provider_market(evidence):
-        calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence)
+        calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence, market_through=market_through)
         coverage = market_quality["symbol_coverage"]
     else:
         calendar, bars, coverage = normalize_market(stock_pool, evidence)
@@ -558,7 +571,8 @@ def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tup
             "common_range": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
             "symbol_coverage": coverage, "gaps": [],
         }
-    facts, actions, ex_terms = normalize_dividends(evidence, data_kind)
+    security_class = "ETF" if etf else "A_share"
+    facts, actions, ex_terms = normalize_dividends(evidence, data_kind, security_class=security_class)
     share_actions = normalize_shares(evidence)
     dates = {row["date"] for row in calendar}
     if any(row["symbol"] not in coverage for row in facts):
@@ -575,23 +589,26 @@ def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tup
         "calendar": calendar, "raw_bars": bars, "dividend_facts": facts,
         "corporate_actions": actions, "derived": derive_stock_series(bars, ex_terms, share_actions),
     }
-    market_quality["gaps"].extend(dividend_gaps(facts, [row["date"] for row in calendar]))
+    cash_gaps = dividend_gaps(facts, [row["date"] for row in calendar], security_class=security_class)
+    market_quality["gaps"].extend(cash_gaps)
+    if etf:
+        market_quality["market_export_blockers"].extend(cash_gaps)
     return rows, market_quality
 
 
 def snapshot_payload(manifest: dict, rows: dict) -> dict:
     from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS
-    from prajnatrade.market_replay import MARKET_REPLAY_VERSION, provider_snapshot_payload
+    from prajnatrade.market_replay import MARKET_REPLAY_VERSIONS, provider_snapshot_payload
 
     if manifest["exporter_version"] != EXPORTER:
         raise ValueError(f"Unsupported build exporter {manifest['exporter_version']!r}.")
     range_ = manifest["quality"]["common_range"]
     roles = {"calendar": {"exchange_calendar"}, "raw_bars": {"price_archive"},
-             "corporate_actions": ACTION_KINDS, "derived": EVIDENCE_KINDS}
-    provider_market = manifest["rules"]["replay"] == MARKET_REPLAY_VERSION
+             "corporate_actions": ACTION_KINDS | {DIVIDEND_QUERY}, "derived": EVIDENCE_KINDS}
+    provider_market = manifest["rules"]["replay"] in MARKET_REPLAY_VERSIONS
     if provider_market:
         roles["raw_bars"] = MARKET_EVIDENCE_KINDS
-        roles["derived"] = MARKET_EVIDENCE_KINDS | ACTION_KINDS
+        roles["derived"] = MARKET_EVIDENCE_KINDS | ACTION_KINDS | {DIVIDEND_QUERY}
     sources = {}
     for kind in KINDS:
         evidence = [item for item in manifest["evidence"] if item["kind"] in roles[kind]]
