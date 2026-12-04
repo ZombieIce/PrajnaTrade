@@ -7,6 +7,7 @@ from datetime import date
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from prajnatrade.asset_class import is_etf_code
 from prajnatrade.snapshot import parse_iso_date
 
 TENCENT = "tencent-day-v1"
@@ -24,7 +25,7 @@ _SZSE_CALENDAR_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/
 _OHLC = ("open", "high", "low", "close")
 
 
-def market_query(kind: str, provider: str, request: dict) -> tuple[str, str, str]:
+def market_query(kind: str, provider: str, request: dict, *, etf: bool = False) -> tuple[str, str, str]:
     if kind not in _PROVIDER_KINDS.get(provider, ()):
         raise ValueError(f"Unsupported market provider {provider!r} for {kind!r}.")
     exchange = request.get("exchange")
@@ -34,13 +35,17 @@ def market_query(kind: str, provider: str, request: dict) -> tuple[str, str, str
     if start > end:
         raise ValueError("Market request start is after end.")
     if kind != "exchange_calendar":
-        stock_code(exchange, request.get("symbol"))
+        stock_code(exchange, request.get("symbol"), etf=etf)
     if request.get("availability_policy") not in (None, "session_close"):
         raise ValueError("Unknown market availability policy.")
     return exchange, start, end
 
 
-def stock_code(exchange: str, symbol: object) -> str:
+def stock_code(exchange: str, symbol: object, *, etf: bool = False) -> str:
+    if etf:
+        if exchange not in _PREFIX or not isinstance(symbol, str) or not is_etf_code(exchange, symbol):
+            raise ValueError(f"{exchange} {symbol!r} is outside the supported cn_etf scope.")
+        return _PREFIX[exchange] + symbol
     pattern = {"SSE": r"60[0135]\d{3}", "SZSE": r"00[0-3]\d{3}"}.get(exchange)
     if pattern is None or not isinstance(symbol, str) or re.fullmatch(pattern, symbol) is None:
         raise ValueError(f"{exchange} {symbol!r} is outside the ordinary A-share main-board scope.")
@@ -86,8 +91,8 @@ def fetch_market_response(kind: str, provider: str, request: dict) -> bytes:
     raise ValueError(f"Tencent did not return an unadjusted daily response for {symbol} {start}–{end}.")
 
 
-def decode_market_response(kind: str, provider: str, request: dict, payload: dict) -> dict:
-    exchange, start, end = market_query(kind, provider, request)
+def decode_market_response(kind: str, provider: str, request: dict, payload: dict, *, etf: bool = False) -> dict:
+    exchange, start, end = market_query(kind, provider, request, etf=etf)
     if provider == EXCHANGE_RECORDS:
         if payload.get("exchange", exchange) != exchange or payload.get("symbol", request.get("symbol")) != request.get("symbol"):
             raise ValueError("Archived exchange record identity differs from its request.")
@@ -99,7 +104,7 @@ def decode_market_response(kind: str, provider: str, request: dict, payload: dic
         return payload
     if provider == SZSE_MONTH:
         return _szse_month(payload, start, end)
-    symbol = stock_code(exchange, request["symbol"])
+    symbol = stock_code(exchange, request["symbol"], etf=etf)
     if provider == BAOSTOCK:
         return {"records": _baostock_rows(payload, symbol)}
     return {"records": _tencent_rows(payload, symbol)}

@@ -88,6 +88,11 @@ _STOCK_EVIDENCE_RUNTIME = {
     "stock_dividends.py": "4e6c51f44352a6ad2bf2a094bbe147d32c097e11a1b8f8b9b9efb60c8f6dad3f",
     "research_loop.py": "58791463e35a66a9e1212294b2229cc06f62e4d8b2601e401a8ef77c8650898e",
 }
+# The stock_pool asset_class contract only widens accepted pool metadata.
+_ETF_POOL_RUNTIME = {
+    **_STOCK_EVIDENCE_RUNTIME,
+    "snapshot.py": "8372afb6e90ba9b91056b75feb9b1013b398dcbcf84a74879fe2fc0811965357",
+}
 _BEFORE_STOCK_EXECUTION = {
     "experiment.py": "31eec3070c2a0861fb66a2eeabc2c307e93ba7bad80fa1a8d76c51dd91fdaa7c",
     "decision_window.py": "e6ba957fdc2e0f5b2fbfc2b6a840d5b96f35d6d6ec8923d8a99d8fdd7ae08ce3",
@@ -109,12 +114,24 @@ def _source_hash(name: str) -> str:
     return hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
 
 
+def _pre_asset_class_dependencies(dependencies: dict[str, str]) -> dict[str, str]:
+    """Keep the pre-asset_class stock identity for the exact source tuple adding that contract."""
+    actual = {
+        name: dependencies[name] if name in dependencies else _source_hash(name)
+        for name in _ETF_POOL_RUNTIME
+        if name != "lot_execution.py" or name in dependencies
+    }
+    if all(actual.get(name, digest) == digest for name, digest in _ETF_POOL_RUNTIME.items()):
+        return {**dependencies, "snapshot.py": _STOCK_EVIDENCE_RUNTIME["snapshot.py"]}
+    return dependencies
+
+
 def etf_runtime_dependencies(
     dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
 ) -> dict[str, str]:
     """Keep the predecessor's identity only for the verified ETF source tuple."""
     if "stock_universe" in (execution_rules or {}):
-        return dependencies
+        return _pre_asset_class_dependencies(dependencies)
     actual = {
         name: dependencies[name] if name in dependencies else _source_hash(name)
         for name in _STOCK_REVIEW_RUNTIME
@@ -125,7 +142,7 @@ def etf_runtime_dependencies(
         for expected in (
             _MERGED_STOCK_RUNTIME, _FORMAL_STOCK_RUNTIME, _STOCK_DAILY_STATE_RUNTIME,
             _STOCK_REVIEW_RUNTIME, _STOCK_PIT_DATA_RUNTIME, _STOCK_MARKET_RUNTIME,
-            _STOCK_EVIDENCE_RUNTIME,
+            _STOCK_EVIDENCE_RUNTIME, _ETF_POOL_RUNTIME,
         )
     ):
         return dependencies

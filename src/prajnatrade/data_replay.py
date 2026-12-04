@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.dividend_facts import for_decision, normalized_amount
 from prajnatrade.snapshot import KINDS, STOCK_PIT_DERIVATION_RULE, parse_iso_date, stock_pool_lots
 from prajnatrade.stock_dividends import (
@@ -20,7 +21,8 @@ EXPORTER = "snapshot-json-v1"
 REPLAY_VERSION = "synthetic-main-board-replay-v1"
 DERIVATION_RULE = STOCK_PIT_DERIVATION_RULE
 ACTION_KINDS = frozenset({"dividend_announcement", "share_adjustment_announcement"})
-EVIDENCE_KINDS = ACTION_KINDS | {"exchange_calendar", "price_archive"}
+DIVIDEND_QUERY = "dividend_query"
+EVIDENCE_KINDS = ACTION_KINDS | {"exchange_calendar", "price_archive", DIVIDEND_QUERY}
 
 
 @dataclass(frozen=True)
@@ -548,6 +550,11 @@ def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tup
     from prajnatrade.market_replay import normalize_provider_market, uses_provider_market
 
     stock_pool_lots(stock_pool)
+    etf = asset_class(stock_pool) == ETF
+    if etf and not uses_provider_market(evidence):
+        raise ValueError("A cn_etf stock_pool requires provider market evidence.")
+    if not etf and any(item.metadata["kind"] == DIVIDEND_QUERY for item in evidence):
+        raise ValueError("dividend_query evidence is supported only for cn_etf pools.")
     if uses_provider_market(evidence):
         calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence)
         coverage = market_quality["symbol_coverage"]
@@ -575,23 +582,26 @@ def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tup
         "calendar": calendar, "raw_bars": bars, "dividend_facts": facts,
         "corporate_actions": actions, "derived": derive_stock_series(bars, ex_terms, share_actions),
     }
-    market_quality["gaps"].extend(dividend_gaps(facts, [row["date"] for row in calendar]))
+    cash_gaps = dividend_gaps(facts, [row["date"] for row in calendar])
+    market_quality["gaps"].extend(cash_gaps)
+    if etf:
+        market_quality["market_export_blockers"].extend(cash_gaps)
     return rows, market_quality
 
 
 def snapshot_payload(manifest: dict, rows: dict) -> dict:
     from prajnatrade.market_provider import MARKET_EVIDENCE_KINDS
-    from prajnatrade.market_replay import MARKET_REPLAY_VERSION, provider_snapshot_payload
+    from prajnatrade.market_replay import MARKET_REPLAY_VERSIONS, provider_snapshot_payload
 
     if manifest["exporter_version"] != EXPORTER:
         raise ValueError(f"Unsupported build exporter {manifest['exporter_version']!r}.")
     range_ = manifest["quality"]["common_range"]
     roles = {"calendar": {"exchange_calendar"}, "raw_bars": {"price_archive"},
-             "corporate_actions": ACTION_KINDS, "derived": EVIDENCE_KINDS}
-    provider_market = manifest["rules"]["replay"] == MARKET_REPLAY_VERSION
+             "corporate_actions": ACTION_KINDS | {DIVIDEND_QUERY}, "derived": EVIDENCE_KINDS}
+    provider_market = manifest["rules"]["replay"] in MARKET_REPLAY_VERSIONS
     if provider_market:
         roles["raw_bars"] = MARKET_EVIDENCE_KINDS
-        roles["derived"] = MARKET_EVIDENCE_KINDS | ACTION_KINDS
+        roles["derived"] = MARKET_EVIDENCE_KINDS | ACTION_KINDS | {DIVIDEND_QUERY}
     sources = {}
     for kind in KINDS:
         evidence = [item for item in manifest["evidence"] if item["kind"] in roles[kind]]
