@@ -3,7 +3,6 @@
 import html
 import math
 
-from prajnatrade.data import ETF_SYMBOLS
 from prajnatrade.discovery_compare import assess_discovery
 from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _table
@@ -382,6 +381,10 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
         '<section class="release-disclosures" aria-labelledby="history"><h2 id="history">History and evidence</h2>',
         _release_details("Shadow close accounts and audit hashes", history_content),
         _release_details(
+            "Committed-day halt and anomaly evidence",
+            _table(["Date", "Evidence"], list((report.get("daily_annotations") or {}).items())),
+        ),
+        _release_details(
             "Shadow daily NAV and drawdown",
             daily_details("Shadow daily values", [("Shadow", points)]) + _drawdown(points, "Shadow"),
         ),
@@ -426,7 +429,7 @@ def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str,
             if pause.get("date") != date:
                 continue
             for entry in (pause.get("evidence") or []) + (pause.get("confirmed_no_trade") or []):
-                if (isinstance(entry, dict) and entry.get("symbol") in ETF_SYMBOLS
+                if (isinstance(entry, dict) and entry.get("symbol") in report.get("symbols", latest.get("positions", {}))
                         and entry.get("trading_status") in ("partial_halt", "suspended")):
                     flags += f"; {entry['symbol']}: {entry['trading_status']} (signal pause)"
         flags = (shadow_annotations or {}).get(release_info["release_id"], {}).get(date, flags)

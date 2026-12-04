@@ -365,7 +365,7 @@ def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_pat
 
 def run_formal_trailing_validation(
     tmp_path, snapshot_file, sessions, *, signal_cutoff="15:30", version_limit=1, daily_rotation=False,
-    valuation_policy="strict-close-v1", monthly=False,
+    valuation_policy="strict-close-v1", monthly=False, tracking_idle=False,
 ):
     snapshots = ("--store", str(tmp_path / "snapshots"))
     sealed = ok(run("snapshot", "seal", *snapshots, "--input", str(snapshot_file), "--full-history",
@@ -391,6 +391,13 @@ def run_formal_trailing_validation(
             f"return {{'{SSE_ETF}': weight, '{SZSE_ETF}': 0.9 - weight, 'CASH': 0.1}}",
             f"return {{'weights': {{'{SSE_ETF}': weight, '{SZSE_ETF}': 0.9 - weight, 'CASH': 0.1}}, "
             "'purpose': 'monthly', 'cycle': state['signal_date'][:7]}",
+        )
+    if tracking_idle:
+        source = source.replace(
+            "    def strategy(history, state):\n",
+            "    def strategy(history, state):\n"
+            "        if state['signal_date'] >= '2026-12-07':\n"
+            "            return None\n",
         )
     (tmp_path / "candidate.py").write_text(source, encoding="utf-8")
     config = write_json(tmp_path / "plugins.json", {"plugins": [
@@ -438,7 +445,7 @@ def run_formal_trailing_validation(
     }
 
 
-def etf_tracking_operator(tmp_path, funded=False, *, monthly=False):
+def etf_tracking_operator(tmp_path, funded=False, *, monthly=False, tracking_idle=False):
     from test_version_review_cli import observation_input
 
     sessions = weekdays(20)
@@ -450,6 +457,7 @@ def etf_tracking_operator(tmp_path, funded=False, *, monthly=False):
         tmp_path, tmp_path / "snapshot.json", sessions, version_limit=2, daily_rotation=True,
         valuation_policy="carry-forward-suspended-v1" if funded else "strict-close-v1",
         monthly=monthly,
+        tracking_idle=tracking_idle,
     )
     project = ("--project", str(tmp_path / "project"))
     store = ("--store", str(tmp_path / "trusted"))

@@ -202,6 +202,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     )
     release_overview.add_argument("--output", required=True, type=Path)
     release_overview.add_argument("--html", type=Path)
+    release_overview.add_argument(
+        "--benchmark-release",
+        help="default benchmark within the requested set (default: first sorted release ID)",
+    )
 
     release_status_parser = release_commands.add_parser(
         "status", help="show the artifact fingerprints, admission and lifecycle timeline"
@@ -1718,6 +1722,7 @@ def _release_command(args: argparse.Namespace) -> int:
             result = write_overview(
                 args.project, args.store, args.ledger, args.data,
                 args.release_ids, args.output, html=args.html,
+                benchmark_release=args.benchmark_release,
             )
         elif args.release_command == "status":
             result = release.status(args.store, args.release_id, args.as_of)
