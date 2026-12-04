@@ -1,6 +1,27 @@
 """Benchmark metrics on an already selected common committed interval."""
 
 
+def flow_adjusted_wealth_curve(days: list[dict]) -> list[dict]:
+    """Rebase committed investment returns, keeping external funding out of wealth."""
+    if not days:
+        return []
+    first_nav = days[0]["result"].get("nav")
+    if not first_nav:
+        return []
+    wealth = 1.0
+    curve = [{"date": days[0]["date"], "wealth_index": wealth}]
+    for day in days[1:]:
+        result = day["result"]
+        if result.get("nav") is None:
+            continue
+        if "investment" in result:
+            wealth *= 1 + result["investment"]["daily_return"]
+        else:
+            wealth = result["nav"] / first_nav
+        curve.append({"date": day["date"], "wealth_index": wealth})
+    return curve
+
+
 def _drawdown(wealth: list[float]) -> tuple[float, int]:
     peak = wealth[0]
     worst = 0.0
@@ -30,17 +51,8 @@ def add_benchmark_metrics(comparison: dict, histories: dict, benchmark: str) -> 
             day for day in histories[rid].days
             if interval["start"] <= day["date"] <= interval["end"]
         ]
-        wealth = [1.0]
-        for day in days[1:]:
-            result = day["result"]
-            if "investment" in result:
-                wealth.append(wealth[-1] * (1 + result["investment"]["daily_return"]))
-            else:
-                wealth.append(result["nav"] / days[0]["result"]["nav"])
-        entry["wealth_curve"] = [
-            {"date": day["date"], "wealth_index": value}
-            for day, value in zip(days, wealth, strict=True)
-        ]
+        entry["wealth_curve"] = flow_adjusted_wealth_curve(days)
+        wealth = [point["wealth_index"] for point in entry["wealth_curve"]]
         entry["max_underwater_sessions"] = _drawdown(wealth)[1]
         curves[rid] = wealth
     if benchmark not in curves:

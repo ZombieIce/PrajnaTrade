@@ -106,6 +106,10 @@ through actual offline Operator CLI subprocesses. It covers both HTML entry
 points, empty/single-day/scheduled/paused/clean-hold states, dynamic symbols,
 inline JavaScript syntax (`node --check`), escaping, committed fills and costs,
 read-only scheduler/dividend audit, and unequal committed coverage.
+The funding regression reuses the supported synthetic stock-income policy
+(ETF pools deliberately reject that A-share policy), admits two idle strategies
+through CLI Validation/review, and checks both HTML entry points against
+100000 → 200000 → 150000 raw NAV with flat flow-adjusted wealth and drawdown.
 These invented real-schema fixtures verify synthetic mechanisms only.
 
 For HTML interaction changes, also execute the actual offline Chromium smoke:
@@ -131,6 +135,9 @@ HiDPI stores, crosshair synchronization from all three canvases, numerical
 benchmark recalculation with locked dates, all horizon pills, keyboard
 navigation, series toggles, ratio drawdown, both themes and the single report.
 It prints bounded JSON evidence and fails on JavaScript errors.
+Optionally supply the funding regression's `overview.html` and `single.html`
+as the third/fourth paths to check flat return/drawdown metrics in Chromium
+while switching to the distinct raw-NAV view.
 
 ## Frozen Shadow opening accounts (#122)
 
@@ -185,7 +192,15 @@ Missing or conflicting calendar (SSE and SZSE), listing, bar, status or
 dividend evidence becomes a `market_export_blockers` entry that fails
 `data export-snapshot`. A `dividend_query` evidence file with
 `status: "no_events"` covering the range is non-blocking; `error`, partial
-coverage or no query is blocked. The last test runs `data sync` through a
+coverage or no query is blocked unless a dated event-only implementation
+passes the downstream economic/payment checks. Announcements never clear
+explicit query failures or incomplete range coverage, and undated proposals
+are insufficient. Per-session tests remove individual status records or only
+their `status` field while retaining quotes/reference prices; each missing
+session must remain blocked. Issuer ETF distributions cover gross CNY action
+export, prospective late cash correction, research coverage, sealability and
+rejection of mismatched security class, foreign currency and missing pay dates.
+The formal acceptance test runs `data sync` through a
 Formal trailing Validation with invented real-schema evidence (mechanics only).
 
 ## Purpose-specific stock execution across Discovery and Shadow (#116)

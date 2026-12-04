@@ -7,8 +7,12 @@ import subprocess
 import pytest
 from cli_helpers import ok, write_json
 from cli_helpers import subprocess_cli as run
+from test_discovery_split_cli import split_campaign
 from test_etf_pool_cli import SSE_ETF, SZSE_ETF, etf_tracking_operator
+from test_formal_validation_cli import add_version, formal_scenario
 from test_operator_etf_cli import operator_args
+from test_stock_discovery_cli import stock_snapshot
+from test_version_review_cli import observation_input
 
 
 def dashboard(root, releases, *, overview=False):
@@ -56,6 +60,93 @@ def test_cli_dashboard_empty_and_scheduled_are_self_contained(tmp_path):
                                capture_output=True)
             if overview:
                 assert payload["common_interval"] == report["common_interval"]
+
+
+def test_cli_dashboards_share_flow_adjusted_wealth_and_keep_raw_nav(tmp_path):
+    source = stock_snapshot()
+    source["stock_pool"]["dividend_tax_policy"] = "synthetic-a-share-disposal-v1"
+    for row in source["raw_bars"]:
+        row.update(open=10, high=10, low=10, close=10)
+    for row in source["derived"]:
+        row["value"] = 10
+    frozen_campaign = split_campaign(tmp_path, source, warmup=1)
+    project = ("--project", str(frozen_campaign[0]))
+    (tmp_path / "cash_flow.py").write_text("def make(params):\n    return lambda history, state: None\n")
+    config = write_json(tmp_path / "plugins.json", {
+        "plugins": [{"family": "cash_flow", "entrypoint": "cash_flow.py:make"}],
+    })
+    ok(run("plugin", "register", *project, "--plugin-config", str(config)))
+    scenario = formal_scenario(
+        tmp_path, frozen_campaign=frozen_campaign,
+        family="cash_flow", parameters={"variant": 1},
+    )
+    second = add_version(scenario, family="cash_flow", parameters={"variant": 2})
+    store = ("--store", str(scenario["store"]))
+    snapshots = ("--store", str(scenario["snapshots"]))
+    sessions = ["2099-01-03", "2099-01-04", "2099-01-05", "2099-01-06"]
+    calendar = write_json(tmp_path / "calendar.json", {
+        "schema_version": 1, "data_kind": "synthetic", "source": "invented flow calendar", "sessions": sessions,
+    })
+    releases = []
+    for version in (scenario["version"], second["version"]):
+        assert ok(run(
+            "round", "validate", *project, *store, "--round-id", scenario["opened"]["round_id"],
+            "--version-id", version["version_id"], "--snapshot-store", str(scenario["snapshots"]),
+            "--plugin-config", str(config),
+        ))["outcome"] == "passed"
+        release = ok(run(
+            "round", "review", "--project", str(scenario["project"]), *store,
+            "--round-id", scenario["opened"]["round_id"], "--version-id", version["version_id"],
+            "--decision", "approve", "--reviewer", "synthetic-operator", "--reason", "Invented flow mechanism",
+            "--calendar", str(calendar), "--input", str(write_json(tmp_path / "observe.json", observation_input())),
+        ))
+        releases.append(release["tracking"]["release_id"])
+    account = ok(run(
+        "shadow", "freeze-opening", *store, "--snapshot-store", str(scenario["snapshots"]),
+        "--snapshot-id", scenario["campaign"]["snapshot_id"], "--input", str(write_json(
+            tmp_path / "opening.json", {
+                "schema_version": 1, "scope": "synthetic", "start_date": sessions[0],
+                "cash": 100000, "cash_evidence": "invented opening cash statement",
+            },
+        )),
+    ))
+    ledger = ("--ledger", str(tmp_path / "ledger"))
+    for rid in releases:
+        ok(run("shadow", "open", *store, *ledger, "--release-id", rid,
+               "--opening-account-id", account["opening_account_id"]))
+    feed_path = tmp_path / "feed.json"
+    ok(run("shadow", "export-feed", *snapshots, "--snapshot-id", scenario["campaign"]["snapshot_id"],
+           "--through-date", source["calendar"][-1]["date"], "--output", str(feed_path)))
+    feed = json.loads(feed_path.read_text().replace("2024", "2099"))
+    feed["external_cash_flows"] = [
+        {"flow_id": "invented-deposit", "date": sessions[1], "direction": "inflow", "amount": 100000},
+        {"flow_id": "invented-withdrawal", "date": sessions[2], "direction": "outflow", "amount": 50000},
+    ]
+    write_json(feed_path, feed)
+    ok(run("shadow", "update", *store, *ledger, "--data", str(feed_path),
+           "--date", sessions[2], "--corrections-store", str(scenario["snapshots"]),
+           "--plugin-config", str(config)))
+    curves = []
+    for overview in (False, True):
+        page = tmp_path / ("overview.html" if overview else "single.html")
+        args = (
+            "release", "overview" if overview else "report", "--project", str(scenario["project"]),
+            *store, *ledger, "--output", str(tmp_path / "dashboard.json"), "--html", str(page),
+        )
+        for rid in releases if overview else releases[:1]:
+            args += ("--release-id", rid)
+        if overview:
+            args += ("--data", str(feed_path))
+        ok(run(*args))
+        payload = json.loads(re.search(
+            r'<script id="tracking-data" type="application/json">(.*?)</script>',
+            page.read_text(), re.S,
+        )[1])
+        curve = payload["releases"][0]["curve"]
+        assert [point["nav"] for point in curve] == [100000, 200000, 150000]
+        assert [point["wealth_index"] for point in curve] == [1, 1, 1]
+        curves.append(curve)
+    assert curves[0] == curves[1]
 
 
 def test_cli_dashboard_portfolio_fills_and_deadline_alert_are_operational(tmp_path):

@@ -74,6 +74,11 @@ is unchanged.
 
 ## Stores and trust boundaries
 
+Both dashboard entry points use `operator_comparison.flow_adjusted_wealth_curve`
+for committed investment performance; raw account NAV is a separate projection.
+ETF replay requires explicit status for each security/session and keeps failed
+dividend range queries independent of individual event disclosures.
+
 | Store | Layout | Written by | Read by |
 | --- | --- | --- | --- |
 | Sealed snapshot store (`--snapshot-store`) | `<store>/<snapshot_id>/{manifest,discovery,validation,final_holdout}.json` (0444/0555) and `<store>/.dividend-corrections/`; a schema-3 manifest also carries the sealed `execution_evidence` classification block | `snapshot seal`, `snapshot correction register/verify/successor` (journal and successor snapshot) | `campaign create` (Discovery copy; with `--discovery-split` only the frozen development slice is copied), `evaluation run` (protected payload, after debit), `round validate/revalidate` (v2: one counted trailing read of the sealed Discovery payload, or a verified corrected successor; v1: the whole-interval replay; no protected partition), `shadow update`/`release disposition` (corrections journal and lineage metadata only) |

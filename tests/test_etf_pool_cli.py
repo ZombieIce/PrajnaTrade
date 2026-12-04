@@ -329,6 +329,19 @@ def announced_dividend(fixture):
     fixture.add("announcement", "dividend_announcement", {"symbol": SSE_ETF, "event_id": "d1", "stage": "proposal"})
 
 
+def issuer_distribution(fixture, *, name="issuer-distribution", available_at=None, **terms):
+    fixture.add(name, "dividend_announcement", {
+        "symbol": SSE_ETF, "event_id": "etf-income", "stage": "implementation",
+        "security_class": "ETF", "currency": "CNY", "amount": 0.2, "amount_unit": "per_share",
+        "implementation_reference": "invented-etf-issuer-implementation",
+        "record_date": fixture.sessions[2], "ex_date": fixture.sessions[3], "pay_date": fixture.sessions[4],
+        **terms,
+    })
+    fixture.evidence[-1].update(
+        source_role="issuer_announcement", available_at=available_at or fixture.sessions[1] + "T12:00:00+08:00",
+    )
+
+
 @pytest.mark.parametrize(("change", "blocked"), [
     (drop("calendar-SZSE"), ("SZSE", "exchange_calendar_evidence_missing")),
     (drop(f"listing-{SZSE_ETF}"), (SZSE_ETF, "etf_listing_profile_missing")),
@@ -351,6 +364,102 @@ def test_confirmed_zero_dividend_query_is_not_blocking(tmp_path):
     synced(tmp_path)
     assert verified(tmp_path)["quality"]["market_export_blockers"] == []
     assert export(tmp_path)[0].returncode == 0
+
+
+@pytest.mark.parametrize(("status", "start", "reason"), [
+    ("error", None, "dividend_query_failed"),
+    ("no_events", 2, "dividend_query_coverage_incomplete"),
+])
+@pytest.mark.parametrize("announcement", [announced_dividend, issuer_distribution], ids=["proposal", "implementation"])
+def test_announcement_cannot_clear_incomplete_dividend_range_query(tmp_path, status, start, reason, announcement):
+    fixture, _ = synced(tmp_path)
+    stale_query(status, start=start)(fixture)
+    ok(fixture.sync(tmp_path))
+    assert (SSE_ETF, reason) in {
+        (row["symbol"], row["reason"]) for row in verified(tmp_path)["quality"]["market_export_blockers"]
+    }
+    announcement(fixture)
+    ok(fixture.sync(tmp_path))
+    assert (SSE_ETF, reason) in {
+        (row["symbol"], row["reason"]) for row in verified(tmp_path)["quality"]["market_export_blockers"]
+    }
+    result, output = export(tmp_path)
+    assert result.returncode == 2 and not output.exists()
+
+
+def test_undated_proposal_is_not_event_only_dividend_evidence(tmp_path):
+    def proposal_only(fixture):
+        drop(f"dividends-{SSE_ETF}")(fixture)
+        announced_dividend(fixture)
+
+    reasons, result = blockers_after(tmp_path, proposal_only)
+    assert (SSE_ETF, "dividend_evidence_missing") in reasons
+    assert result.returncode == 2
+
+
+@pytest.mark.parametrize("keep_reference", [False, True])
+def test_each_etf_session_requires_explicit_status_before_export(tmp_path, keep_reference):
+    fixture, _ = synced(tmp_path)
+    path = fixture.directory / f"status-{SSE_ETF}.json"
+    records = json.loads(path.read_bytes())["records"]
+    if keep_reference:
+        for row in records[1:]:
+            row.pop("status")
+    else:
+        records = records[:1]
+    write_json(path, {"records": records})
+    ok(fixture.sync(tmp_path))
+    gaps = verified(tmp_path)["quality"]["market_export_blockers"]
+    missing = [row for row in gaps if row["symbol"] == SSE_ETF and row["reason"] == "trading_status_evidence_missing"]
+    assert [row["date"] for row in missing] == fixture.sessions[1:]
+    result, output = export(tmp_path)
+    assert result.returncode == 2 and not output.exists()
+
+
+@pytest.mark.parametrize("correction", [False, True], ids=["implementation", "late-correction"])
+def test_issuer_etf_cash_distribution_exports_gross_action_and_total_return(tmp_path, correction):
+    sessions = weekdays(8)
+    fixture = Fixture(tmp_path / "incoming", sessions, etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE")))
+    fixture.complete(series={SSE_ETF: {
+        "close": lambda base, index: base - (0.2 if index >= 3 else 0),
+        "status": {sessions[3]: {"price_reference": 134.923}},
+    }})
+    drop(f"dividends-{SSE_ETF}")(fixture)
+    issuer_distribution(fixture)
+    if correction:
+        issuer_distribution(
+            fixture, name="issuer-correction", stage="correction", amount=0.3,
+            available_at=sessions[5] + "T12:00:00+08:00",
+        )
+    ok(fixture.sync(tmp_path))
+    assert verified(tmp_path)["quality"]["market_export_blockers"] == []
+    result, output = export(tmp_path)
+    ok(result)
+    snapshot = json.loads(output.read_bytes())
+    action, = snapshot["corporate_actions"]
+    assert action["cash_per_share"] == 0.2
+    assert action["settlement_basis"] == "ETF_gross_cny"
+    assert action["record_date"] == sessions[2] and action["pay_date"] == sessions[4]
+    expected = [135.123] * 5 + ([135.223] * 3 if correction else [135.123] * 3)
+    assert [row["value"] for row in snapshot["derived"] if row["symbol"] == SSE_ETF] == expected
+    ok(run("snapshot", "seal", "--store", str(tmp_path / "snapshots"), "--input", str(output)))
+    assert verified(tmp_path)["stock_research_coverage"]["gaps"] == []
+
+
+@pytest.mark.parametrize("terms", [
+    {"security_class": "A_share"},
+    {"currency": "USD"},
+    {"pay_date": None},
+])
+def test_etf_distribution_does_not_infer_security_class_currency_or_payment(tmp_path, terms):
+    fixture, _ = synced(tmp_path)
+    drop(f"dividends-{SSE_ETF}")(fixture)
+    issuer_distribution(fixture, **terms)
+    ok(fixture.sync(tmp_path))
+    blockers = verified(tmp_path)["quality"]["market_export_blockers"]
+    assert any(row["event_id"] == "etf-income" for row in blockers)
+    result, output = export(tmp_path)
+    assert result.returncode == 2 and not output.exists()
 
 
 def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_path):

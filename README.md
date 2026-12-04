@@ -83,6 +83,14 @@ and complete dividend/adjustment evidence must already have been imported
 with `data sync`. Missing or conflicting prerequisites reject publication;
 a fresh store cannot yet be onboarded by this command.
 
+Imported ETF status evidence must explicitly cover every security/session;
+quotes and reference prices never imply `trading`. Failed or incomplete
+dividend range queries remain export blockers even alongside announcements.
+A proposal alone is not implementation evidence. Event-only imports retain
+their narrower contract: dated implementation terms must pass issuer, amount,
+entitlement and payment validation; they do not prove an explicitly queried
+range complete or override a failed query.
+
 The command also archives SZSE monthly calendars, the first current-list
 report, and bounded ETF disclosure searches as discovery receipts. These
 responses are **not** admitted as historical listing/status/dividend truth.
@@ -364,7 +372,10 @@ refuses Local strategy plugins.
 ETF fund distribution facts use `security_class: "ETF"` with evidenced record,
 ex and payment dates and a CNY per-share/per-10-share amount. Each independent
 account settles its own record-date ownership; ETF cash dividends incur no
-A-share holding-period withholding. Custom ETF campaigns may freeze
+A-share holding-period withholding. Data replay emits `ETF_gross_cny` cash
+actions and incorporates evidenced cash corrections prospectively in derived
+total returns; A-share pools retain their separate gross settlement basis.
+Custom ETF campaigns may freeze
 `--valuation-policy carry-forward-suspended-v1`; matching, after-close common
 observations, rebalance anchors and `--monthly-deferral` retain the same rules
 as five-ETF accounting.
@@ -3117,6 +3128,9 @@ dynamic frozen-pool labels, and three synchronized HiDPI canvas charts. Switch
 NAV / cumulative return, benchmark, optional wealth-ratio drawdown, series
 visibility, or `1M / 3M / 1Y / All` without contacting a server. Crosshair
 tooltips and value strips follow the pointer or Arrow keys / Home / End.
+Both views share the same recorded flow-adjusted wealth projection: deposits
+are not investment gains and withdrawals are not drawdowns. Raw NAV remains
+available separately in CNY.
 Horizon pills change only the viewport: the common-interval return origin and
 running peaks remain frozen across benchmark and horizon switches.
 
