@@ -4,6 +4,8 @@ import html
 import json
 import re
 
+from prajnatrade.operator_comparison import flow_adjusted_wealth_curve
+
 STYLE = """
 <style>
 :root{color-scheme:light;--bg:#f7f6f2;--panel:#fffefa;--ink:#24313c;--muted:#60717d;
@@ -321,10 +323,7 @@ def render_dashboard(
         metrics = report.get("metrics") or {}
         wealth = metrics.get("wealth_curve", [])
         if interval is None:
-            points = [{"date": d["date"], "nav": d["result"].get("nav")} for d in days]
-            first = points[0]["nav"] if points else None
-            wealth = [{"date": p["date"], "wealth_index": p["nav"] / first}
-                      for p in points if first and p["nav"] is not None]
+            wealth = flow_adjusted_wealth_curve(days)
         navs = {d["date"]: d["result"].get("nav") for d in days}
         releases.append({
             "id": rid, "label": (report.get("discovery", {}).get("strategy") or {}).get(

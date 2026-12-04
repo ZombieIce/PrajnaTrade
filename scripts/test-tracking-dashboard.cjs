@@ -8,7 +8,7 @@ const { pathToFileURL } = require("node:url");
 const { chromium } = require(process.env.PRAJNATRADE_PLAYWRIGHT_MODULE || "playwright");
 
 async function main() {
-  const [overviewPath, singlePath] = process.argv.slice(2);
+  const [overviewPath, singlePath, flowOverviewPath, flowSinglePath] = process.argv.slice(2);
   assert(overviewPath && singlePath, "Supply CLI-generated overview.html and single.html");
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
@@ -101,6 +101,29 @@ async function main() {
     await page.locator("#nav-chart").focus();
     await page.keyboard.press("Home");
     assert.deepEqual(await strips(), Array(3).fill(dates[0]));
+    const flowAdjustedPages = [];
+    for (const flowPath of [flowOverviewPath, flowSinglePath].filter(Boolean)) {
+      await page.goto(pathToFileURL(path.resolve(flowPath)).href);
+      await page.waitForFunction(() => document.getElementById("nav-chart").dataset.sessions === "3");
+      const flowData = await page.locator("#tracking-data").evaluate(e => JSON.parse(e.textContent));
+      for (const release of flowData.releases) {
+        assert.deepEqual(release.curve.map(p => p.wealth_index), [1, 1, 1]);
+        assert.deepEqual(release.curve.map(p => p.nav), [100000, 200000, 150000]);
+      }
+      const cells = await page.locator("#metric-body tr").evaluateAll(
+        rows => rows.map(row => [...row.cells].map(cell => cell.textContent)),
+      );
+      assert(cells.every(row => row[1] === "0%" && row[3] === "0%" && row[4] === "0"),
+        "Deposits and withdrawals create neither investment returns nor drawdowns");
+      await page.locator("#nav-chart").focus();
+      await page.keyboard.press("End");
+      assert((await page.locator("#nav-live").textContent()).includes("0%"));
+      assert((await page.locator("#underwater-live").textContent()).includes("0%"));
+      await page.selectOption("#curve-mode", "nav");
+      assert((await page.locator("#nav-live").textContent()).includes("150,000"));
+      flowAdjustedPages.push({ page: path.basename(flowPath), sessions: 3, return: 0, drawdown: 0,
+        raw_nav: [100000, 200000, 150000] });
+    }
     const outbound = requests.filter(url => !url.startsWith("file:") && !url.startsWith("data:"));
     assert.deepEqual(outbound, [], "Zero outbound requests, including blocked attempts");
     assert.deepEqual(errors, [], "No JavaScript runtime errors");
@@ -117,6 +140,7 @@ async function main() {
       keyboard: ["Home", "End", "ArrowLeft", "ArrowRight"],
       theme: ["Porcelain", "Slate Obsidian"], series_toggles: true,
       relative_drawdown: true, single_release_sessions: 5,
+      flow_adjusted_pages: flowAdjustedPages,
       outbound_requests: outbound, javascript_errors: errors, console_errors: consoleErrors,
     }, null, 2));
   } finally {

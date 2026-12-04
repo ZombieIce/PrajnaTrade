@@ -388,7 +388,7 @@ def _notice_availability(notice: Observation) -> str:
     return observed
 
 
-def _session(symbol, day, observed, profiles, calendar_items, band, prior, calendar_state, tick=_TICK):
+def _session(symbol, day, observed, profiles, calendar_items, band, prior, calendar_state, tick=_TICK, *, require_status=False):
     items = [entry.item for entry in [*observed, *profiles, *calendar_items]]
     if prior is not None:
         items.append(prior[1])
@@ -401,6 +401,8 @@ def _session(symbol, day, observed, profiles, calendar_items, band, prior, calen
         if calendar_state != "open":
             raise ValueError(f"exchange_calendar_{calendar_state}")
         status, notice, halt = _status(observed, day)
+        if require_status and status is None:
+            raise ValueError("trading_status_evidence_missing")
         candidates = _quote_candidates(observed)
         if status == "suspended":
             for source, quote in candidates:
@@ -482,14 +484,16 @@ def _etf_dividend_blockers(securities: dict[str, str], evidence: list[Evidence],
     for symbol in sorted(securities):
         found, asked = events[symbol], queries[symbol]
         clean = [item for item, status, covers in asked if status == "no_events" and covers]
-        if clean and found:
-            reason, items = "dividend_query_conflicts_with_events", [*clean, *found]
-        elif clean or found:
-            continue
-        elif any(status == "error" for _, status, _ in asked):
+        if any(status == "error" for _, status, _ in asked):
             reason, items = "dividend_query_failed", [item for item, status, _ in asked if status == "error"]
-        elif asked:
+        elif asked and not clean:
             reason, items = "dividend_query_coverage_incomplete", [item for item, _, _ in asked]
+        elif clean and found:
+            reason, items = "dividend_query_conflicts_with_events", [*clean, *found]
+        # Event-only imports still undergo economic/date validation in data_replay.
+        # They cannot stand in for an explicitly failed or incomplete range query.
+        elif clean or any(item.payload.get("stage") == "implementation" and item.payload.get("ex_date") for item in found):
+            continue
         else:
             reason, items = "dividend_evidence_missing", []
         blockers.append(_gap(symbol, first, reason, sorted(item.metadata["id"] for item in items)))
@@ -623,7 +627,7 @@ def normalize_provider_market(
             band = _decision_etf(exchange, day, records, profile) if etf else _decision(exchange, day, records, profile, calendars)
             row, issue, prior[symbol] = _session(
                 symbol, day, records, profile, status_calendar or [Observation(item, {}) for item in day_calendar],
-                band, prior.get(symbol), _calendar_state(status_calendar), tick,
+                band, prior.get(symbol), _calendar_state(status_calendar), tick, require_status=etf,
             )
             bars.append(row)
             if issue and etf and not records and band.get("reason") == _BEFORE_LISTING:

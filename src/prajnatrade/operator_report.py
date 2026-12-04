@@ -11,9 +11,10 @@ from pathlib import Path
 from prajnatrade import release, research_loop, shadow
 from prajnatrade.decision_window import normalize_decision_policy
 from prajnatrade.operator_annotations import committed_annotations
-from prajnatrade.operator_portfolio import portfolio_projection
+from prajnatrade.operator_portfolio import frozen_pool, portfolio_projection
 from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
+from prajnatrade.stock_income import cash_flow_day, tax_enabled
 
 
 def _canonical_json_sha256(value: object, *, ensure_ascii: bool) -> str:
@@ -210,6 +211,15 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
             raise _mismatch(f"Shadow day {date} has an unbound fill.")
 
         cash = prior["cash"] + sum(p["amount"] for p in result["dividends"]["payments"])
+        if "external_cash_flows" in result:
+            if not tax_enabled(frozen_pool(expected_execution)):
+                raise _mismatch(f"Shadow day {date} has external funding without the frozen income policy.")
+            _, flows = cash_flow_day(
+                frozen["session"]["external_cash_flows"], prior.get("external_cash_flows", {}), prior["cash"],
+            )
+            if result["external_cash_flows"] != flows:
+                raise _mismatch(f"Shadow day {date} has inconsistent external funding evidence.")
+            cash += flows["net"]
         cash += sum(c["amount"] for c in result["corrections"] if c["target"] == "cash")
         quantities = dict(prior["positions"])
         if set(quantities) != set(result["positions"]):
