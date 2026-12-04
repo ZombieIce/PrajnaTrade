@@ -144,6 +144,45 @@ def verified(tmp_path):
     return ok(run("data", "verify", "--data-root", str(tmp_path / "data")))
 
 
+def test_shadow_export_separates_verified_market_cutoff_from_next_session_calendar(tmp_path):
+    fixture, synced_build = synced(tmp_path)
+    through = fixture.sessions[-1]
+    output = tmp_path / "shadow.json"
+    args = ("data", "export-shadow-feed", "--data-root", str(tmp_path / "data"),
+            "--through-date", through, "--output", str(output))
+    missing = run(*args)
+    assert missing.returncode == 2 and "next-session calendar" in missing.stderr
+    assert not output.exists()
+
+    next_session = weekdays(9)[-1]
+    for descriptor in fixture.evidence:
+        if descriptor["kind"] == "exchange_calendar":
+            descriptor["request"]["end"] = next_session
+            write_json(fixture.directory / descriptor["path"], {"sessions": [*fixture.sessions, next_session]})
+    build = ok(fixture.sync(tmp_path))
+    assert build["build_id"] != synced_build["build_id"]
+    exported = ok(run(*args))
+    feed = json.loads(output.read_bytes())
+    assert exported["build_id"] == build["build_id"]
+    assert feed["schema_version"] == 3 and feed["raw_price_basis"] == "unadjusted"
+    assert feed["stock_pool"] == fixture.manifest["stock_pool"]
+    assert feed["symbols"] == [SSE_ETF, SZSE_ETF]
+    assert feed["calendar"][-1]["date"] == next_session
+    assert max(row["date"] for row in feed["raw_bars"]) == through
+    assert len(feed["raw_bars"]) == 16
+    assert feed["corporate_actions"] == [] and feed["dividend_facts"] == []
+
+
+def test_shadow_export_does_not_hide_market_gaps_before_cutoff(tmp_path):
+    fixture = Fixture(tmp_path / "incoming", weekdays(9), etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE")))
+    fixture.complete(series={SZSE_ETF: {"close": lambda base, index: base + (0.0005 if index == 3 else 0)}})
+    ok(fixture.sync(tmp_path))
+    result = run("data", "export-shadow-feed", "--data-root", str(tmp_path / "data"),
+                 "--through-date", fixture.sessions[-2], "--output", str(tmp_path / "shadow.json"))
+    assert result.returncode == 2 and "off_tick_daily_quote" in result.stderr
+    assert not (tmp_path / "shadow.json").exists()
+
+
 def test_etf_replay_uses_three_decimal_quotes_dated_bands_and_documents_execution(tmp_path):
     fixture, _ = synced(
         tmp_path,
@@ -259,6 +298,10 @@ def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_pat
     ok(fixture.sync(tmp_path))
     snapshot_file = tmp_path / "snapshot.json"
     ok(run("data", "export-snapshot", "--data-root", str(tmp_path / "data"), "--output", str(snapshot_file)))
+    run_formal_trailing_validation(tmp_path, snapshot_file, sessions)
+
+
+def run_formal_trailing_validation(tmp_path, snapshot_file, sessions, *, signal_cutoff="15:30"):
     snapshots = ("--store", str(tmp_path / "snapshots"))
     sealed = ok(run("snapshot", "seal", *snapshots, "--input", str(snapshot_file), "--full-history",
                     "--authorization-id", "etf-operator", "--authorized-start", sessions[0],
@@ -279,7 +322,8 @@ def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_pat
         "campaign", "create", *project, *snapshots, "--snapshot-id", sealed["snapshot_id"],
         "--attempts", "2", "--max-seconds", "30", "--initial-cash", "100000",
         "--transaction-cost-bps", "5", "--discovery-split", "70/30", "--discovery-warmup-sessions", "1",
-        "--decision-policy", "after-close-common-v1", "--dividend-baseline-strategy", str(baseline),
+        "--decision-policy", "after-close-common-v1", "--signal-cutoff", signal_cutoff,
+        "--dividend-baseline-strategy", str(baseline),
         "--plugin-config", str(config),
     ))
     experiment = ok(run("experiment", "submit", *project, "--input", str(write_json(tmp_path / "experiment.json", {

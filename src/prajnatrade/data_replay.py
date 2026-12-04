@@ -546,7 +546,9 @@ def dividend_gaps(facts: list[dict], sessions: list[str], decision_policy: dict 
     return gaps
 
 
-def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tuple[dict, dict]:
+def replay(
+    stock_pool: dict, evidence: list[Evidence], *, data_kind: str, market_through: str | None = None,
+) -> tuple[dict, dict]:
     from prajnatrade.market_replay import normalize_provider_market, uses_provider_market
 
     stock_pool_lots(stock_pool)
@@ -556,7 +558,7 @@ def replay(stock_pool: dict, evidence: list[Evidence], *, data_kind: str) -> tup
     if not etf and any(item.metadata["kind"] == DIVIDEND_QUERY for item in evidence):
         raise ValueError("dividend_query evidence is supported only for cn_etf pools.")
     if uses_provider_market(evidence):
-        calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence)
+        calendar, bars, market_quality = normalize_provider_market(stock_pool, evidence, market_through=market_through)
         coverage = market_quality["symbol_coverage"]
     else:
         calendar, bars, coverage = normalize_market(stock_pool, evidence)
