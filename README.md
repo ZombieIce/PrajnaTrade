@@ -2983,6 +2983,27 @@ SHA-256 recomputation. JSON, Markdown and ordinary HTML outputs use synced
 temporary files and atomic replacement. Controlled Validation HTML remains
 `0600` and refuses symbolic-link targets.
 
+Both JSON formats also expose the committed operational read model:
+`release_id`, `display_label`, `data_kind`, `admission_workflow`, frozen
+`symbols` and `cost_policy`, `latest_portfolio`, `rebalance_history`,
+`pending_orders`, and dated `daily_annotations`. Symbols come from the release's
+frozen pool, not the legacy five-ETF universe. Latest balances, shares, market
+values, fills and fees are copied from committed `shadow.sqlite` day records;
+weights divide those recorded values by NAV. A zero-day portfolio is null.
+Rebalance history retains exact whole-lot fills and unfilled reasons (including
+partial-fill residuals); `execution_date` is the accounted session and
+`fill_date` is null when no fill occurred.
+
+`pending_orders.status` is exactly `scheduled`, `none`, or
+`insufficient_evidence`. Only a clean recorded signal with no orders (including
+an explicit, evidence-backed `no_target`) means `none`; paused, absent or
+unavailable signals never do. Scheduled targets await the frozen next-session
+open. `estimated_shares`/`estimated_lots` describe **target holdings, not
+executable order quantities**; they are explicitly `estimated: true` with
+`estimate_basis: "prior_close"`, exclude execution costs, and are null when
+the actual prior close or frozen lot size is unavailable. Carried-forward
+valuations are not substituted for missing actual closes.
+
 `--markdown` and `--preview-ledger` are optional. The preview must be an
 independent ledger for the same release, with dates before enablement; its
 verified days, fills and NAV never count as formal Shadow results. The command
@@ -3046,6 +3067,7 @@ prajnatrade release overview --project /research/project \
   --store /trusted/evaluations --ledger /trusted/formal-ledger \
   --data /trusted/shadow-feed.json \
   --release-id <release-a> --release-id <release-b> \
+  --benchmark-release <release-b> \
   --output /handoff/overview.json --html /handoff/overview.html
 ```
 
@@ -3065,6 +3087,28 @@ own cost-matched baseline without deriving a cross-version delta. Each
 suppresses that version's excess. `basis_warnings` explain missing evidence and
 cross-version cost or partner-baseline mismatches. The legacy
 `candidate_vs_baseline` stays null whenever the pair is not comparable.
+The optional `--benchmark-release` must name a selected release; omission
+deterministically chooses the lexicographically first release ID.
+`benchmark_release_id` and `common_interval` are recorded in the overview JSON.
+Each release's `metrics` and the matching `shadow_comparison.per_version` entry
+use only that interval, never its longer independent coverage:
+
+- `total_return` (`cumulative_return` in the comparison) and `wealth_curve`
+  rebase the first common committed close to 1, using recorded flow-adjusted
+  investment returns where present.
+- `excess_return_pp` is the same-start cumulative-return difference times 100,
+  in percentage points, not a return ratio.
+- `relative_max_drawdown` is peak-to-trough drawdown of the ratio of wealth
+  indices, or null when the benchmark lacks comparable/positive wealth.
+- `max_drawdown` remains each release's independent drawdown.
+  `max_underwater_sessions` counts consecutive committed sessions below its
+  own high-water mark, excluding the peak, resetting on recovery and including
+  an unrecovered terminal run.
+
+Unavailable metrics are null, not zero. Switching benchmarks changes only
+benchmark-relative values, never the chosen dates, wealth curves, independent
+drawdowns or underwater durations. Every release retains its one frozen
+execution cost schedule; no counterfactual Shadow stress-cost curve is created.
 No strategy is re-run, no ledger or allowance is changed, and missing paths are
 not created.
 The Shadow Live section overlays the common committed interval and provides

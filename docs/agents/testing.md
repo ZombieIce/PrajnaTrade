@@ -80,6 +80,25 @@ Run the ETF CLI file alongside `test_shadow_opening_cli.py`,
 opt-in legacy cross-revision check above. Changes to guarded source files require
 new **exact** tuples in `runtime_compat.py`, not broad hash exceptions.
 
+## Custom ETF operator read model (#145)
+
+`tests/test_operator_etf_cli.py` reuses #144's two-version workflow through actual
+offline CLI subprocesses. It verifies both JSON report formats against committed
+SQLite balances/fills/fees, worked prior-close whole-lot estimates, zero-day and
+paused evidence versus explicit clean no-target signals, missed deadlines without
+invented fill dates, custom-symbol suspension annotations, benchmark membership,
+deterministic output and a pinned common interval despite unequal coverage and
+benchmark changes. Returns/excess and wealth-ratio drawdowns are checked on a
+deliberate mark-to-market dip. Reporting still works with a non-executable local
+strategy file and leaves ledger bytes unchanged; a corrupted day in either
+selected release rejects without replacing the existing output.
+
+Run this file alongside `test_operator_report_cli.py`, `test_overview_report.py`,
+and `test_etf_pool_cli.py`, then `scripts/test.sh fast`. These are invented
+real-schema fixtures for synthetic mechanism verification, not production
+acquisition or real forward evidence. No runtime-hashed execution source changes
+are required for these reporting projections.
+
 ## Frozen Shadow opening accounts (#122)
 
 Run `scripts/test.sh tests/test_shadow_opening_cli.py -q`. Every operator

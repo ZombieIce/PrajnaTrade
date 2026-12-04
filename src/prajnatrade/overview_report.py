@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from prajnatrade import discovery_compare, operator_report, shadow
+from prajnatrade.operator_annotations import committed_annotations
+from prajnatrade.operator_comparison import add_benchmark_metrics, release_metrics
 from prajnatrade.report_io import write_text_atomic
 
 
@@ -42,52 +44,12 @@ def _shadow_coverage(report: dict[str, Any]) -> dict[str, Any]:
 
 def _html_shadow_annotations(histories: dict[str, shadow.LedgerHistory]) -> dict[str, dict[str, str]]:
     """Extract only display-safe, date-bound hints from already verified histories."""
-    known_anomalies = {
-        "corporate_action_terms_unavailable", "signal_window_incomplete",
-        "SIGNAL_PAUSED_UNTRUSTED_OBSERVATION", "cash_deficit",
+    return {
+        release_id: committed_annotations(
+            history.days, history.days[-1]["frozen"]["execution"] if history.days else {},
+        )
+        for release_id, history in histories.items()
     }
-    annotations = {}
-    for release_id, history in histories.items():
-        dates = {}
-        for day in history.days:
-            frozen = day.get("frozen") or {}
-            bars = (frozen.get("session") or {}).get("raw_bars")
-            messages = []
-            if isinstance(bars, dict):
-                for symbol in sorted(shadow.ETF_SYMBOLS):
-                    row = bars.get(symbol)
-                    if isinstance(row, dict) and row.get("trading_status") in ("partial_halt", "suspended"):
-                        messages.append(f"{symbol}: {row['trading_status']}")
-                complete = all(
-                    isinstance(bars.get(symbol), dict)
-                    and bars[symbol].get("trading_status") in ("trading", "partial_halt", "suspended")
-                    for symbol in shadow.ETF_SYMBOLS
-                )
-                if not complete:
-                    messages.append("halt status evidence incomplete")
-                elif not messages:
-                    messages.append("no halts recorded in frozen bars")
-            else:
-                messages.append("halt status evidence unavailable")
-            result = day.get("result") or {}
-            anomalies = result.get("anomalies")
-            if isinstance(anomalies, list):
-                codes = set()
-                for item in anomalies:
-                    code = item.get("code") if isinstance(item, dict) else None
-                    codes.add(code if isinstance(code, str) and code in known_anomalies else "other recorded anomaly")
-                messages.extend(sorted(codes))
-                if not codes and result.get("status") == "committed":
-                    messages.append("no recorded anomalies")
-            else:
-                messages.append("anomaly evidence unavailable")
-            if result.get("status") == "committed_with_anomalies":
-                messages.append("committed_with_anomalies")
-            elif result.get("status") != "committed":
-                messages.append("commit status unavailable")
-            dates[day["date"]] = f"{day['date']}: " + "; ".join(messages)
-        annotations[release_id] = dates
-    return annotations
 
 
 def write_overview(
@@ -99,6 +61,7 @@ def write_overview(
     output: str | Path,
     *,
     html: str | Path | None = None,
+    benchmark_release: str | None = None,
 ) -> dict[str, Any]:
     """Write a deterministic, self-contained view of the selected releases."""
     if isinstance(release_ids, str):
@@ -109,6 +72,9 @@ def write_overview(
         raise ValueError("An overview needs at least one release ID.")
     if len(set(requested)) != len(requested):
         raise ValueError("Each selected release may be requested only once.")
+    if benchmark_release is not None and benchmark_release not in requested:
+        raise ValueError("The benchmark must belong to the requested release set.")
+    benchmark = benchmark_release if benchmark_release is not None else min(requested)
 
     project_path, store_path, ledger_path, data_path = map(
         Path, (project, store, ledger, data)
@@ -169,7 +135,13 @@ def write_overview(
                 for release_id, item in coverage.items()
             },
         }
+    add_benchmark_metrics(shadow_comparison, histories, benchmark)
+    for report in reports:
+        rid = report["release"]["release_id"]
+        report["metrics"] = release_metrics(shadow_comparison["per_version"][rid])
     document = assemble_overview(reports, shadow_comparison)
+    document["benchmark_release_id"] = benchmark
+    document["common_interval"] = shadow_comparison["common_interval"]
     encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
     destination = Path(output)
     write_text_atomic(destination, encoded)

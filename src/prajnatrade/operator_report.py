@@ -10,6 +10,8 @@ from pathlib import Path
 
 from prajnatrade import release, research_loop, shadow
 from prajnatrade.decision_window import normalize_decision_policy
+from prajnatrade.operator_annotations import committed_annotations
+from prajnatrade.operator_portfolio import portfolio_projection
 from prajnatrade.read_only import connect
 from prajnatrade.report_io import write_text_atomic
 
@@ -119,7 +121,11 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
         prior = frozen["previous"]
         if result["previous"]["date"] != prior["date"]:
             raise _mismatch(f"Shadow day {date} has inconsistent previous-day evidence.")
-        _close(result["previous"]["nav"], prior["nav"], f"previous NAV on {date}")
+        if prior["nav"] is None:
+            if prior["date"] is not None or result["previous"]["nav"] is not None:
+                raise _mismatch(f"Shadow day {date} has inconsistent opening NAV evidence.")
+        else:
+            _close(result["previous"]["nav"], prior["nav"], f"previous NAV on {date}")
         if previous is not None:
             if previous["frozen"]["session"]["next_session"] != date or prior["date"] != previous["date"]:
                 raise _missing(f"Missing committed Shadow day before {date}.")
@@ -153,9 +159,15 @@ def _formal_shadow(days: list[dict], progress: dict | None, artifact: dict) -> d
             if (order["status"] not in {
                 "filled", "missed_deadline", "missing_open", "insufficient_cash",
                 "insufficient_shares", "unfilled", "cash_constrained", "no_trade_required",
+                "partially_filled",
             } or fill != fills.get(order["order_id"])
                 or (order["status"] == "filled" and fill is None)
-                or (fill is not None and order["status"] not in ("filled", "cash_constrained"))):
+                or (order["status"] == "partially_filled" and (
+                    fill is None or not isinstance(order.get("lot_execution"), dict)
+                ))
+                or (fill is not None and order["status"] not in (
+                    "filled", "cash_constrained", "partially_filled",
+                ))):
                 raise _mismatch(f"Shadow order {order['order_id']} has inconsistent fill evidence.")
             if fill is not None:
                 _close(order["quantity"], fill["quantity"], f"filled quantity on {date}")
@@ -452,6 +464,13 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
             "shadow": "formal_shadow_ledger",
         },
         "source_fingerprints": [],
+        **{
+            key: report[key] for key in (
+                "symbols", "cost_policy", "latest_portfolio", "rebalance_history",
+                "pending_orders", "daily_annotations",
+                "release_id", "display_label", "data_kind", "admission_workflow",
+            ) if key in report
+        },
     }
     normalized_canonicalization = (
         "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
@@ -627,6 +646,10 @@ def _build_report(
                 "operator_report" if days else "zero_day_operator_report"
             ),
             "scope": artifact["scope"],
+            "release_id": release_id,
+            "display_label": f"{artifact['execution']['strategy']['family']} · {release_id}",
+            "data_kind": artifact["data_kind"],
+            "admission_workflow": artifact["workflow"],
             "sources": {"release": fetched["artifact_path"], "project": str(project),
                         "trusted_store": str(store), "formal_ledger": str(ledger),
                         "approval": str(evidence["decision_path"]),
@@ -644,6 +667,8 @@ def _build_report(
             "approval": decision,
             "shadow": shadow_report,
             "historical_preview": preview,
+            **portfolio_projection(days, artifact["execution"]),
+            "daily_annotations": committed_annotations(days, artifact["execution"]),
             "interpretation": {
                 "validation_allowance": "A counted trailing Validation use is distinct from a protected query debit.",
                 "partial_fills": "Partial-fill summary categories may overlap; interpret each batch rather than adding category counts.",
