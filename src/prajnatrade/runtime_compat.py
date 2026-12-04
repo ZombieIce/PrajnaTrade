@@ -114,12 +114,24 @@ def _source_hash(name: str) -> str:
     return hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
 
 
+def _pre_asset_class_dependencies(dependencies: dict[str, str]) -> dict[str, str]:
+    """Keep the pre-asset_class stock identity for the exact source tuple adding that contract."""
+    actual = {
+        name: dependencies[name] if name in dependencies else _source_hash(name)
+        for name in _ETF_POOL_RUNTIME
+        if name != "lot_execution.py" or name in dependencies
+    }
+    if all(actual.get(name, digest) == digest for name, digest in _ETF_POOL_RUNTIME.items()):
+        return {**dependencies, "snapshot.py": _STOCK_EVIDENCE_RUNTIME["snapshot.py"]}
+    return dependencies
+
+
 def etf_runtime_dependencies(
     dependencies: dict[str, str], execution_rules: Mapping[str, Any] | None,
 ) -> dict[str, str]:
     """Keep the predecessor's identity only for the verified ETF source tuple."""
     if "stock_universe" in (execution_rules or {}):
-        return dependencies
+        return _pre_asset_class_dependencies(dependencies)
     actual = {
         name: dependencies[name] if name in dependencies else _source_hash(name)
         for name in _STOCK_REVIEW_RUNTIME

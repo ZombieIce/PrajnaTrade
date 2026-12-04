@@ -306,3 +306,41 @@ def test_custom_etf_pool_runs_sync_to_formal_trailing_validation_offline(tmp_pat
     assert validated["runs"]["candidate"]["initial_cash"] == validated["runs"]["benchmark"]["initial_cash"] == 100000
     assert validated["runs"]["candidate"]["fills"] and validated["scoring"]["sessions"] > 0
     assert validated["allowance"]["automatic_used"] == 1
+
+
+def split_at(day_index, *, reference, ratio=2):
+    days = weekdays(8)
+
+    def change(fixture):
+        drop(f"bars-{SSE_ETF}", f"status-{SSE_ETF}")(fixture)
+        fixture.series(
+            SSE_ETF, "SSE",
+            close=lambda base, index: base + 0.001 * (index % 3) if index < day_index else 67.562 + 0.001 * (index % 3),
+            status={days[day_index]: {"price_reference": reference}} if reference is not None else {},
+        )
+        fixture.add("split", "share_adjustment_announcement", {
+            "symbol": SSE_ETF, "event_id": "split-1", "ex_date": days[day_index],
+            "ratio": ratio, "ratio_unit": "new_shares_per_old_share",
+        })
+        fixture.evidence[-1]["available_at"] = "2026-10-01T10:00:00+08:00"
+    return change
+
+
+def test_share_split_with_a_matching_exchange_reference_is_accepted(tmp_path):
+    reasons, exported = blockers_after(tmp_path, split_at(5, reference=67.562))
+    assert reasons == set() and exported.returncode == 0
+    actions = json.loads((tmp_path / "snapshot.json").read_bytes())["corporate_actions"]
+    assert [(row["symbol"], row["type"], row["ratio"]) for row in actions] == [(SSE_ETF, "share_adjustment", 2.0)]
+
+
+def test_share_split_with_a_mismatched_exchange_reference_is_blocked(tmp_path):
+    reasons, exported = blockers_after(tmp_path, split_at(5, reference=70.0))
+    assert (SSE_ETF, "share_adjustment_reference_mismatch") in reasons and exported.returncode == 2
+
+
+def test_share_split_without_an_exchange_reference_is_rejected_at_sync(tmp_path):
+    fixture = Fixture(tmp_path / "incoming", weekdays(8), etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE")))
+    fixture.complete()
+    split_at(5, reference=None)(fixture)
+    result = fixture.sync(tmp_path)
+    assert result.returncode == 2 and "requires a trusted close" in result.stderr

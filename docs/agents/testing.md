@@ -94,6 +94,8 @@ operator-configured plugin revision before formal replay can count a use.
 
 ## Custom ETF pools (#142)
 
+Share split/consolidation announcements on ETFs need an `ex_right_reference` equal to prior close / ratio (within two ticks); otherwise sync rejects or export blocks (`share_adjustment_reference_unverified`/`_mismatch`). `tests/test_asset_class_runtime_compat.py` pins the pre-asset_class A-share stock-universe runtime identity.
+
 Run `scripts/test.sh tests/test_etf_pool_cli.py -q`. A `stock_pool` may declare
 `"asset_class": "cn_etf"` (omitted means `cn_a_share_main_board`) with SSE
 `51xxxx`/`56xxxx`/`588xxx` and SZSE `158xxx`/`159xxx` codes; mixed ETF and stock

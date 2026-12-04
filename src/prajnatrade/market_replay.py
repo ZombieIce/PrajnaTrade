@@ -491,6 +491,29 @@ def _etf_dividend_blockers(securities: dict[str, str], evidence: list[Evidence],
     return blockers
 
 
+def _etf_share_adjustment_blockers(evidence: list[Evidence], bars: list[dict]) -> list[dict]:
+    """A split or consolidation needs an exchange reference that reflects its ratio."""
+    rows = {(row["symbol"], row["date"]): row for row in bars}
+    blockers = []
+    for item in evidence:
+        if item.metadata["kind"] != "share_adjustment_announcement":
+            continue
+        payload = item.payload
+        symbol, day = payload.get("symbol"), payload.get("ex_date")
+        row = rows.get((symbol, day))
+        if row is None or row["trading_status"] == "suspended":
+            continue
+        ids = sorted({*row["evidence_ids"], item.metadata["id"]})
+        reference = row.get("ex_right_reference")
+        if reference is None or row.get("previous_close") is None:
+            blockers.append(_gap(symbol, day, "share_adjustment_reference_unverified", ids))
+            continue
+        expected = Decimal(str(row["previous_close"])) / _numeric(payload.get("ratio"), "share ratio")
+        if abs(Decimal(str(reference)) - expected) > 2 * _ETF_TICK:
+            blockers.append(_gap(symbol, day, "share_adjustment_reference_mismatch", ids))
+    return blockers
+
+
 def _etf_evidence_blockers(securities, evidence, calendars, profiles, observed, sessions) -> tuple[list[dict], set[str]]:
     """Name each missing class of authoritative ETF evidence instead of leaving per-day noise."""
     first, last = sessions[0], sessions[-1]
@@ -578,6 +601,8 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
             for symbol, exchange in sorted(securities.items()):
                 if (exchange, day) not in calendars:
                     export_blockers.append(_gap(symbol, day, "exchange_calendar_interval_missing", []))
+    if etf:
+        export_blockers.extend(_etf_share_adjustment_blockers(evidence, bars))
     quality = {
         "sessions": len(sessions), "common_range": span,
         "symbol_coverage": {symbol: span.copy() for symbol in sorted(securities)},
