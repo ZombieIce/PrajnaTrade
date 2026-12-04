@@ -3,6 +3,7 @@
 import html
 import math
 
+from prajnatrade import tracking_dashboard
 from prajnatrade.discovery_compare import assess_discovery
 from prajnatrade.discovery_projection import discovery_runs
 from prajnatrade.evaluation_report import _definition_list, _table
@@ -46,6 +47,30 @@ background:#0f1522;overflow:auto}
 @media(max-width:650px){.release-report{padding:1rem}.latest-shadow .stats{grid-template-columns:1fr}}
 </style>
 """
+
+
+def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
+    """Present verified single-release evidence in the shared tracking shell."""
+    return tracking_dashboard.render_dashboard(
+        [report], _render_release_audit(report, trusted_receipt),
+        summary=(
+            '<p class="banner">Controlled operator output. This confidential file includes '
+            'Trusted Validation curves (mode 0600).</p>' if trusted_receipt is not None else ""
+        ) + _latest_summary(
+            report["shadow"], (report.get("approval") or {}).get("observation") or {},
+        ),
+    )
+
+
+def render_overview_html(overview: dict, shadow_annotations: dict | None = None) -> str:
+    """Present the read model's locked interval, never reselecting it in HTML."""
+    return tracking_dashboard.render_dashboard(
+        overview["releases"], _render_overview_audit(overview, shadow_annotations),
+        benchmark=overview.get("benchmark_release_id"),
+        interval=overview.get("common_interval") or overview["shadow_comparison"].get(
+            "common_interval", {"start": None, "end": None, "sessions": 0},
+        ),
+    )
 
 
 def _series(points: list[dict], label: str) -> str:
@@ -274,7 +299,7 @@ def _latest_summary(shadow: dict, observation: dict) -> str:
     )
 
 
-def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
+def _render_release_audit(report: dict, trusted_receipt: dict | None = None) -> str:
     discovery = report["discovery"]
     run = discovery["discovery"]
     baseline = run["baseline_comparison"]["baseline"]
@@ -403,7 +428,7 @@ def render_html(report: dict, trusted_receipt: dict | None = None) -> str:
     return "".join(parts)
 
 
-def render_overview_html(overview: dict, shadow_annotations: dict[str, dict[str, str]] | None = None) -> str:
+def _render_overview_audit(overview: dict, shadow_annotations: dict[str, dict[str, str]] | None = None) -> str:
     """Render a self-contained, read-only view of selected release reports."""
     interval = overview["shadow_comparison"].get("common_interval") or {}
     start, end = interval.get("start"), interval.get("end")

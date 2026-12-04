@@ -99,6 +99,39 @@ real-schema fixtures for synthetic mechanism verification, not production
 acquisition or real forward evidence. No runtime-hashed execution source changes
 are required for these reporting projections.
 
+## Shadow Live HTML dashboard (#146)
+
+`tests/test_tracking_dashboard_cli.py` uses #144/#145's two-version fixtures
+through actual offline Operator CLI subprocesses. It covers both HTML entry
+points, empty/single-day/scheduled/paused/clean-hold states, dynamic symbols,
+inline JavaScript syntax (`node --check`), escaping, committed fills and costs,
+read-only scheduler/dividend audit, and unequal committed coverage.
+These invented real-schema fixtures verify synthetic mechanisms only.
+
+For HTML interaction changes, also execute the actual offline Chromium smoke:
+
+```sh
+PYTHONPATH=src python -m pytest -q \
+  tests/test_tracking_dashboard_cli.py::test_cli_dashboard_locked_calendar_and_escaped_review_for_browser \
+  --basetemp=/operator/dashboard-tests
+PRAJNATRADE_PLAYWRIGHT_MODULE=/operator/browser-tools/node_modules/playwright \
+PLAYWRIGHT_BROWSERS_PATH=/operator/browser-tools/browsers \
+node scripts/test-tracking-dashboard.cjs \
+  /operator/dashboard-tests/test_cli_dashboard_locked_cale0/overview.html \
+  /operator/dashboard-tests/test_cli_dashboard_locked_cale0/single.html
+```
+
+Use a persistent test-state directory **outside Git**: the trusted local-data
+store rejects in-repository state. Supply an installed Playwright module and
+its Chromium build compatible with the local Node version (Node 18 works with
+Playwright 1.48.2). Browser tooling is separate from application dependencies.
+The smoke opens CLI-generated `file://` pages with networking offline,
+asserts zero outbound requests including attempted requests, and checks
+HiDPI stores, crosshair synchronization from all three canvases, numerical
+benchmark recalculation with locked dates, all horizon pills, keyboard
+navigation, series toggles, ratio drawdown, both themes and the single report.
+It prints bounded JSON evidence and fails on JavaScript errors.
+
 ## Frozen Shadow opening accounts (#122)
 
 Run `scripts/test.sh tests/test_shadow_opening_cli.py -q`. Every operator

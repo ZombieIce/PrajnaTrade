@@ -69,7 +69,7 @@ def synthetic_report(release_id: str) -> dict:
 def test_release_report_shows_summary_and_collapses_precision_and_audit() -> None:
     report = synthetic_report("release-a")
     rendered = render_html(report)
-    assert "#090d16" in rendered
+    assert "Porcelain" in rendered and "Slate Obsidian" in rendered
     assert "Annualized Return (derived)" in rendered and "Calmar Ratio (derived)" in rendered
     assert 'data-series="Candidate"' in rendered and 'data-series="Baseline"' in rendered
     assert "<details>" in rendered and "100000.000000" in rendered.split("<details>", 1)[1]
