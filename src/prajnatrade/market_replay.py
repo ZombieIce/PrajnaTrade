@@ -138,6 +138,9 @@ def _source_observations(securities: dict[str, str], evidence: list[Evidence], *
             if row.get("symbol", symbol) != symbol or row.get("exchange", exchange) != exchange:
                 raise ValueError(f"Market row security differs from {exchange} {symbol}.")
             day = _record_day(row.get("date"), start, end)
+            selection = meta.get("selection")
+            if selection is not None and not selection["start"] <= day <= selection["end"]:
+                continue
             if day in seen:
                 raise ValueError(f"Duplicate market record for {symbol} on {day} in evidence {meta['id']}.")
             seen.add(day)
@@ -355,6 +358,8 @@ def _quote_availability(source: Observation, day: str) -> str:
     earliest = day + "T15:00:00+08:00"
     archive = source.item.metadata["available_at"]
     explicit = source.row.get("close_available_at")
+    if explicit is None and source.item.metadata["request"].get("availability_policy") == "etf_after_close_v1":
+        explicit = day + "T15:31:00+08:00"
     if explicit is None and source.item.metadata["request"].get("availability_policy") == "session_close":
         explicit = earliest
     available = explicit if explicit is not None else archive
@@ -543,7 +548,48 @@ def _etf_evidence_blockers(securities, evidence, calendars, profiles, observed, 
     return [*blockers, *_etf_dividend_blockers(securities, evidence, first, last)], unevidenced
 
 
-def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tuple[list[dict], list[dict], dict]:
+def require_calendar_coverage(stock_pool: dict, evidence: list[Evidence], start: str, through: str) -> None:
+    """Reject missing or disagreeing natural days at either edge of a requested interval."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    for day in _days(start, through):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states not in ({"open"}, {"closed"}):
+            raise ValueError(f"Missing or conflicting independent calendar coverage on {day}.")
+
+
+def next_confirmed_session(stock_pool: dict, evidence: list[Evidence], through: str) -> str:
+    """Require independent, uninterrupted exchange coverage before choosing the next open."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    last = max((day for _, day in calendars), default=through)
+    first = (date.fromisoformat(through) + timedelta(days=1)).isoformat()
+    for day in _days(first, last):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states == {"open"}:
+            return day
+        if states != {"closed"}:
+            break
+    raise ValueError(f"Missing independent next-session calendar coverage after {through}.")
+
+
+def latest_confirmed_session(stock_pool: dict, evidence: list[Evidence], through: str) -> str:
+    """Resolve the latest settled session without guessing weekends or exchange holidays."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    first = min((day for _, day in calendars), default=through)
+    for day in reversed(list(_days(first, through))):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states == {"open"}:
+            return day
+        if states != {"closed"}:
+            break
+    raise ValueError(f"Missing independent settled-session calendar coverage through {through}.")
+
+
+def normalize_provider_market(
+    stock_pool: dict, evidence: list[Evidence], *, market_through: str | None = None,
+) -> tuple[list[dict], list[dict], dict]:
     """Align independent price, listing, status and exchange-calendar evidence."""
     securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
     etf = asset_class(stock_pool) == ETF
@@ -551,11 +597,15 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
     for symbol, exchange in securities.items():
         stock_code(exchange, symbol, etf=etf)
     calendars, observed, profiles = _source_observations(securities, evidence, etf=etf)
-    sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
+    known_sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
+    sessions = [day for day in known_sessions if market_through is None or day <= market_through]
     if not sessions:
         raise ValueError("Provider replay requires an evidenced exchange trading calendar.")
     span = {"start": sessions[0], "end": sessions[-1]}
     bars, calendar, decisions, gaps, export_blockers = [], [], [], [], []
+    for day in known_sessions:
+        items = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
+        calendar.append({"date": day, **_availability(items, max((item.metadata["available_at"] for item in items), key=_stamp))})
     unevidenced = set()
     if etf:
         export_blockers, unevidenced = _etf_evidence_blockers(securities, evidence, calendars, profiles, observed, sessions)
@@ -564,7 +614,6 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
     prior = {}
     for day in sessions:
         day_calendar = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
-        calendar.append({"date": day, **_availability(day_calendar, max((item.metadata["available_at"] for item in day_calendar), key=_stamp))})
         for symbol, exchange in sorted(securities.items()):
             records = observed.get((symbol, day), [])
             profile = [entry for entry in profiles[symbol] if entry.row["start"] <= day <= entry.row["end"]]
@@ -594,6 +643,8 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
     # sessions, or skip an interval the exchange calendars never covered.
     session_set = set(sessions)
     for (symbol, day), records in sorted(observed.items()):
+        if market_through is not None and day > market_through:
+            continue
         if day not in session_set:
             export_blockers.append(_gap(symbol, day, "market_record_outside_exchange_sessions", sorted(entry.id for entry in records)))
     for day in _days(sessions[0], sessions[-1]):

@@ -64,6 +64,63 @@ These commands are operator-only. Running untrusted code requires an OS
 identity without read access to the data root or a sandbox that does not
 mount it.
 
+### Partial ETF acquisition and cutoff exports
+
+The following Operator commands support homogeneous `cn_etf` pools:
+
+```sh
+prajnatrade data sync-pool --data-root "$data_root" --pool pool.json \
+  --start 2026-01-05 --through 2026-11-30
+prajnatrade data export-shadow-feed --data-root "$data_root" --build-id "$build_id" \
+  --through-date 2026-11-30 --output shadow-feed.json
+```
+
+**Automatic production onboarding is not complete (#143 remains blocked).**
+`sync-pool` currently supplements an existing real ETF build with Tencent
+unadjusted daily bars. Independently sourced exchange calendars, historical
+listing dates and dated limit rules, daily trading status/reference prices,
+and complete dividend/adjustment evidence must already have been imported
+with `data sync`. Missing or conflicting prerequisites reject publication;
+a fresh store cannot yet be onboarded by this command.
+
+The command also archives SZSE monthly calendars, the first current-list
+report, and bounded ETF disclosure searches as discovery receipts. These
+responses are **not** admitted as historical listing/status/dividend truth.
+A successful empty disclosure search is not proof of no dividend ex-dates;
+failed queries and incomplete disclosure pagination are errors. No SSE
+calendar is synthesized from SZSE data, holidays, or weekdays. Production
+requests use HTTPS without certificate bypass or plaintext downgrade.
+
+Today's explicit `--through` is accepted only from 15:31 Asia/Shanghai,
+after the 15:30 post-close window. Omission selects the latest independently
+confirmed session at or before that settled boundary; stale/missing calendar
+coverage fails closed. Newly acquired closes are available no earlier than
+15:31. Volume is Tencent's reported rounded lots multiplied by 100 ETF
+units; no extra post-close prints are added. **The provider's auction versus
+post-close aggregation has not been independently established**, so this
+is not a verified production volume convention.
+
+The writer lock covers pinning the base, HTTP acquisition, interval merging,
+replay, verification, and atomic publication. Raw bytes remain SHA-256
+addressed, with request/collection receipts under `acquisitions/`.
+New `content-v1` evidence/build identities ignore collection timestamps,
+but retain source bytes and semantic Parquet content; existing build
+identities and archives are unchanged. Revised intervals create replayable
+builds, and any acquisition/replay/publication failure preserves `current`.
+
+`export-shadow-feed` requires uninterrupted, independently agreeing calendars
+through the first open session after D. Its schema-3 JSON retains that next
+calendar session but clips all market/action rows through D and rejects
+unresolved market gaps through D. `export-snapshot` clips an acquired build's
+calendar to its market cutoff, so the same pinned Parquet build remains a
+Snapshot input. The Shadow ETF consumer is separate work (#144).
+
+Offline CLI tests use invented payloads over genuine loopback HTTP; they do
+not establish real-market acceptance. `PRAJNATRADE_TEST_PROVIDER_URL` must be
+a numeric loopback HTTP origin with `PRAJNATRADE_TEST_ISOLATED=1`; the optional
+timezone-aware `PRAJNATRADE_TEST_NOW` additionally requires that routing.
+These controls never redirect a test request to the production network.
+
 ## First workflow
 
 Create and activate a virtual environment, then install the package:
