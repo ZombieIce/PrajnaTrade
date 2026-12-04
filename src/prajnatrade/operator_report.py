@@ -72,6 +72,41 @@ def read_ledger_batch(path: Path, release_ids: list[str]) -> dict[str, shadow.Le
         raise _mismatch(str(error)) from error
 
 
+def _scheduler_alerts(path: Path, release_id: str, scope: str) -> list[dict] | None:
+    with closing(connect(path / "shadow.sqlite")) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schedule_notifications'"
+        ).fetchone():
+            return None
+        rows = db.execute(
+            "SELECT scope, release_id, date, code, message, next_action, observed_at "
+            "FROM schedule_notifications WHERE (release_id = ? OR release_id = '') "
+            "AND scope IN (?, 'unknown') ORDER BY observed_at, date, release_id, code",
+            (release_id, scope),
+        )
+        return [dict(row) for row in rows]
+
+
+def _daily_dividends(days: list[dict]) -> dict:
+    annotations = {}
+    for day in days:
+        dividends = day["result"].get("dividends")
+        if dividends is None:
+            annotations[day["date"]] = None
+            continue
+        projection = {key: value for key, value in dividends.items() if key.endswith("_total")}
+        for key in ("record_entitlements", "entitlements", "payments", "receivables", "booked"):
+            projection[key] = [
+                {field: event[field] for field in (
+                    "event_id", "symbol", "record_date", "ex_date", "pay_date", "date",
+                    "quantity", "cash_per_share", "amount", "status",
+                ) if field in event}
+                for event in dividends.get(key, [])
+            ]
+        annotations[day["date"]] = projection
+    return annotations
+
+
 def _close(actual: float, expected: float, label: str) -> None:
     if not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-6):
         raise _mismatch(f"Shadow {label} does not reconcile.")
@@ -468,10 +503,16 @@ def compact_report(report: dict, *, overview_details: bool = False) -> dict:
             key: report[key] for key in (
                 "symbols", "cost_policy", "latest_portfolio", "rebalance_history",
                 "pending_orders", "daily_annotations",
+                "daily_dividends",
                 "release_id", "display_label", "data_kind", "admission_workflow",
             ) if key in report
         },
     }
+    compact["scheduler_alerts"] = (
+        [{key: notice[key] for key in ("scope", "release_id", "date", "code", "observed_at")}
+         for notice in report["scheduler_alerts"]]
+        if report.get("scheduler_alerts") is not None else None
+    )
     normalized_canonicalization = (
         "UTF-8 JSON; sort_keys=true; separators=(',', ':'); "
         "ensure_ascii=true; allow_nan=false"
@@ -669,6 +710,8 @@ def _build_report(
             "historical_preview": preview,
             **portfolio_projection(days, artifact["execution"]),
             "daily_annotations": committed_annotations(days, artifact["execution"]),
+            "daily_dividends": _daily_dividends(days),
+            "scheduler_alerts": _scheduler_alerts(ledger, release_id, artifact["scope"]),
             "interpretation": {
                 "validation_allowance": "A counted trailing Validation use is distinct from a protected query debit.",
                 "partial_fills": "Partial-fill summary categories may overlap; interpret each batch rather than adding category counts.",

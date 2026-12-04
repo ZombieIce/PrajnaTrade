@@ -1175,7 +1175,7 @@ def test_pending_and_unfilled_orders_do_not_invent_fills(approved_report, tmp_pa
     ok(shadow_update(ledger, scenario["store"], feed, sessions[32], at_close=True))
     ok(cli(*args, "--html", str(html)))
     text = html.read_text()
-    summary = text.split("<details>", 1)[0]
+    summary = text.split('<section class="latest-shadow"', 1)[1].split("<details>", 1)[0]
     assert sessions[32] in summary and "No recorded anomalies" in summary
     assert "Missing open" not in summary and sessions[31] not in summary
     anomalous_day = text.split(f"<h3>Close {sessions[31]}</h3>", 1)[1].split("<h3>", 1)[0]

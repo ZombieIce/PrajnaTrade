@@ -445,7 +445,10 @@ def run_formal_trailing_validation(
     }
 
 
-def etf_tracking_operator(tmp_path, funded=False, *, monthly=False, tracking_idle=False):
+def etf_tracking_operator(
+    tmp_path, funded=False, *, monthly=False, tracking_idle=False,
+    future=None, review_reason="Invented fixture verifies mechanisms, not real forward evidence",
+):
     from test_version_review_cli import observation_input
 
     sessions = weekdays(20)
@@ -474,7 +477,7 @@ def etf_tracking_operator(tmp_path, funded=False, *, monthly=False, tracking_idl
                                              version_input(experiment["experiment_id"]))), agent=True))
     ok(run("round", "validate", *project, *store, *round_args, "--version-id", version["version_id"],
            "--snapshot-store", str(tmp_path / "snapshots"), "--plugin-config", str(context["plugin_config"])))
-    future = weekdays(5, "2026-12-07")
+    future = future or weekdays(5, "2026-12-07")
     calendar = write_json(tmp_path / "calendar.json", {
         "schema_version": 1, "data_kind": "real", "source": "invented acceptance calendar", "sessions": future,
     })
@@ -484,7 +487,7 @@ def etf_tracking_operator(tmp_path, funded=False, *, monthly=False, tracking_idl
         approved = ok(run(
             "round", "review", *project, *store, *round_args, "--version-id", vid,
             "--decision", "approve", "--reviewer", "synthetic-operator",
-            "--reason", "Invented fixture verifies mechanisms, not real forward evidence",
+            "--reason", review_reason,
             "--calendar", str(calendar), "--input", str(observation), clock_at="2026-12-06T18:00:00+08:00",
         ))
         releases.append(approved["tracking"]["release_id"])

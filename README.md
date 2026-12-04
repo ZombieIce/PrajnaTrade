@@ -3046,7 +3046,7 @@ fills. Held positions are valued from the frozen day's confirmed close or, when
 the frozen policy permits it, an evidence-backed carry-forward mark from prior
 verified days, adjusted for frozen corporate actions. A missing or inconsistent
 mark is rejected. The Markdown handoff summarizes the same order and account evidence.
-Zero-day output remains unchanged.
+Zero-day reports retain an explicit no-committed-history status.
 
 The report includes the selected project's recorded Discovery receipt, the
 verified release and approval chain, and only the already-published Validation
@@ -3111,16 +3111,44 @@ drawdowns or underwater durations. Every release retains its one frozen
 execution cost schedule; no counterfactual Shadow stress-cost curve is created.
 No strategy is re-run, no ledger or allowance is changed, and missing paths are
 not created.
-The Shadow Live section overlays the common committed interval and provides
-local status and release filters; without JavaScript all details remain visible.
+Both `release report --html` and `release overview --html` use the same
+self-contained Shadow Live workspace: Porcelain light / Slate Obsidian dark,
+dynamic frozen-pool labels, and three synchronized HiDPI canvas charts. Switch
+NAV / cumulative return, benchmark, optional wealth-ratio drawdown, series
+visibility, or `1M / 3M / 1Y / All` without contacting a server. Crosshair
+tooltips and value strips follow the pointer or Arrow keys / Home / End.
+Horizon pills change only the viewport: the common-interval return origin and
+running peaks remain frozen across benchmark and horizon switches.
+
+Per-version operational panels show committed holdings, cash and weight
+breakdown, chronological whole-lot fills, fees, fill prices and unfilled
+reasons. `pending_orders` distinguishes `scheduled`, clean `none`, and
+`insufficient_evidence`; scheduled shares/lots are **estimated target holdings**
+at `prior_close`, not order quantities, executable quotes or promised fills.
+Each version displays only its frozen cost policy.
+
+Recorded scope (`REAL` / `SYNTHETIC`) and workflow (`manual_tracking` / release)
+badges are not production-data certification. Invented real-schema fixtures
+verify synthetic mechanisms only, never real forward acceptance; production
+acquisition remains fail-closed on missing prerequisites. Historical anomalies,
+missed deadlines and persisted scheduler alerts appear in prominent banners.
+The collapsible audit drawer retains release hashes, snapshot lineage, dated
+halt/dividend records, scheduler notifications, and the original evidence
+tables and local filters. Scheduler notifications are operator telemetry,
+not fills or account inputs; unavailable legacy notification tables are null.
+The path-free compact projection retains notification codes, dates and scope;
+use `shadow alerts` for their full free-text diagnostics.
+Without JavaScript the operational panels and audit records remain readable.
 Halt and anomaly hints are dated to the latest committed day, not the current
 wall-clock day; incomplete or unavailable evidence is identified explicitly.
 Each release is consumed as a versioned `compact-v1` projection; overview-only
 Shadow close-account details are separate from that projection. Discovery
 decision records, verbose signals and strategy source are omitted. JSON and
 HTML are individually atomically replaced, and handoff sources are logical
-names rather than local paths. The HTML contains inline SVG only, excludes
-trusted Validation daily curves and external resources.
+names rather than local paths. Charts, styles and scripts are inline, including
+the audit's SVG history; the document uses no external assets, and its content
+security policy blocks outbound connections. The overview excludes trusted
+Validation daily curves.
 
 #### Shared Discovery comparison API
 
