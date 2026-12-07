@@ -7,6 +7,7 @@ import re
 import tempfile
 from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -459,11 +460,6 @@ def _slice_ranged_evidence(evidence: list[Evidence], fresh: Evidence, *, match_p
     return retained
 
 
-def _merge_price_response(evidence: list[Evidence], fresh: Evidence) -> list[Evidence]:
-    """Replace revisions of this provider's interval, retaining untouched archived slices."""
-    return _slice_ranged_evidence(evidence, fresh, match_provider=True)
-
-
 def _merge_calendar_response(evidence: list[Evidence], fresh: Evidence) -> list[Evidence]:
     """Replace same-provider calendar windows without duplicating identical months."""
     query = fresh.metadata["request"]
@@ -502,15 +498,33 @@ def _make_evidence(root: Path, descriptor: dict, payload: dict, *, collected_at:
     return existing.get(item_id) or Evidence({"id": item_id, **metadata}, payload)
 
 
+@dataclass(frozen=True)
+class _SyncContext:
+    root: Path
+    collected_at: str
+    existing_by_id: dict[str, Evidence]
+
+
+@dataclass(frozen=True)
+class _ParsedDisclosure:
+    payload: dict
+    pdf_url: str
+    pdf_sha: str
+    available_at: str
+
+
 def _check_route_a_seed(pool: dict, evidence: list[Evidence]) -> dict[str, str]:
     """Verify low-frequency Route A seed prerequisites and return symbol listing dates."""
+    from prajnatrade.etf_acquisition import SEED_PREREQUISITES
+
+    cal_label, profile_label = SEED_PREREQUISITES
     exchanges = {sec["exchange"] for sec in pool["securities"]}
     missing: list[str] = []
     if "SSE" in exchanges and not any(
         item.metadata["kind"] == "exchange_calendar" and item.metadata.get("request", {}).get("exchange") == "SSE"
         for item in evidence
     ):
-        missing.append("independent SSE exchange calendar")
+        missing.append(cal_label)
 
     listing_dates: dict[str, str] = {}
     profiles_by_symbol: dict[str, list[Evidence]] = {}
@@ -529,9 +543,7 @@ def _check_route_a_seed(pool: dict, evidence: list[Evidence]) -> dict[str, str]:
             continue
         listing_dates[sym] = parse_iso_date(items[0].payload.get("listing_date"))
     if missing_profile_syms:
-        missing.append(
-            f"ETF historical listing and dated price-limit rule ({', '.join(missing_profile_syms)})"
-        )
+        missing.append(f"{profile_label} ({', '.join(missing_profile_syms)})")
     if missing:
         raise ValueError(
             "ETF pool sync missing required local Route A seed for: "
@@ -541,8 +553,13 @@ def _check_route_a_seed(pool: dict, evidence: list[Evidence]) -> dict[str, str]:
     return listing_dates
 
 
-def _check_profile_interval(pool: dict, evidence: list[Evidence], start: str, stop: str) -> None:
-    """Verify security_profile covers the full active range [start, stop]."""
+def _check_profile_interval(
+    pool: dict,
+    evidence: list[Evidence],
+    sessions: list[str],
+    listing_dates: dict[str, str],
+) -> None:
+    """Verify dated security_profile segment(s) cover every active session for each ETF."""
     profiles: dict[str, list[tuple[str, str]]] = {}
     for item in evidence:
         if item.metadata["kind"] == "security_profile":
@@ -551,10 +568,187 @@ def _check_profile_interval(pool: dict, evidence: list[Evidence], start: str, st
     for sec in pool["securities"]:
         sym = sec["symbol"]
         spans = profiles.get(sym, [])
-        if not any(first <= start and stop <= last for first, last in spans):
+        active_days = [day for day in sessions if day >= listing_dates[sym]]
+        uncovered = [day for day in active_days if not any(first <= day <= last for first, last in spans)]
+        if uncovered:
             raise ValueError(
-                f"ETF historical listing and dated price-limit rule for {sym} does not cover {start}–{stop}."
+                f"ETF historical listing and dated price-limit rule for {sym} does not cover "
+                f"{uncovered[0]}–{uncovered[-1]}."
             )
+
+
+def _ingest_szse_calendar_months(
+    ctx: _SyncContext,
+    evidence: list[Evidence],
+    start: str,
+    stop: str,
+    *,
+    need_next_session: bool,
+    fetched_months: set[tuple[str, str]],
+) -> list[Evidence]:
+    from prajnatrade.etf_acquisition import fetch_szse_calendar_months
+
+    for descriptor, raw in fetch_szse_calendar_months(start, stop, need_next_session=need_next_session):
+        req = descriptor["request"]
+        month_key = (req["start"], req["end"])
+        if month_key in fetched_months:
+            continue
+        fetched_months.add(month_key)
+        _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
+        payload = json.loads(raw)
+        cal_available = f"{min(req['end'], stop)}T15:31:00+08:00"
+        cal_ev = _make_evidence(
+            ctx.root,
+            {**descriptor, "available_at": cal_available},
+            payload,
+            collected_at=ctx.collected_at,
+            existing=ctx.existing_by_id,
+        )
+        evidence = _merge_calendar_response(evidence, cal_ev)
+    return evidence
+
+
+def _fetch_tencent_bars(
+    ctx: _SyncContext,
+    evidence: list[Evidence],
+    exchange: str,
+    symbol: str,
+    start: str,
+    stop: str,
+) -> list[Evidence]:
+    from prajnatrade.market_provider import decode_market_response, stock_code
+
+    prefixed = stock_code(exchange, symbol, etf=True)
+    cursor = date.fromisoformat(start)
+    last_date = date.fromisoformat(stop)
+    while cursor <= last_date:
+        chunk_end = min(cursor + timedelta(days=699), last_date).isoformat()
+        chunk_start = cursor.isoformat()
+        source_url, raw = fetch_tencent_daily(prefixed, chunk_start, chunk_end, etf=True)
+        descriptor = {
+            "kind": "price_archive",
+            "provider": TENCENT,
+            "source": source_url,
+            "available_at": f"{chunk_end}T15:31:00+08:00",
+            "request": {
+                "exchange": exchange,
+                "symbol": symbol,
+                "start": chunk_start,
+                "end": chunk_end,
+                "availability_policy": "etf_after_close_v1",
+            },
+        }
+        receipt = _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
+        payload = json.loads(raw)
+        decode_market_response("price_archive", TENCENT, descriptor["request"], payload, etf=True)
+        metadata = {**receipt, "identity_version": "content-v1"}
+        item_id = _evidence_id(metadata)
+        fresh = ctx.existing_by_id.get(item_id) or Evidence({"id": item_id, **metadata}, payload)
+        evidence = _slice_ranged_evidence(evidence, fresh, match_provider=True)
+        cursor = date.fromisoformat(chunk_end) + timedelta(days=1)
+    return evidence
+
+
+def _merge_trading_status(
+    ctx: _SyncContext,
+    evidence: list[Evidence],
+    *,
+    exchange: str,
+    symbol: str,
+    provider: str,
+    source: str,
+    stop: str,
+    active_reconcile: list[str],
+    records: list[dict],
+) -> list[Evidence]:
+    descriptor = {
+        "kind": "trading_status",
+        "provider": provider,
+        "source": source,
+        "available_at": f"{stop}T15:31:00+08:00",
+        "request": {
+            "exchange": exchange,
+            "symbol": symbol,
+            "start": active_reconcile[0],
+            "end": active_reconcile[-1],
+            "availability_policy": "etf_after_close_v1",
+        },
+    }
+    status_ev = _make_evidence(
+        ctx.root,
+        descriptor,
+        {"exchange": exchange, "symbol": symbol, "records": records},
+        collected_at=ctx.collected_at,
+        existing=ctx.existing_by_id,
+    )
+    return _slice_ranged_evidence(evidence, status_ev, match_provider=False)
+
+
+def _fetch_disclosure_pdf(ctx: _SyncContext, pdf_url: str, referer: str, symbol: str) -> tuple[str, str]:
+    from prajnatrade.etf_acquisition import extract_pdf_text
+    from prajnatrade.market_provider import fetch_provider_response
+
+    pdf_bytes = fetch_provider_response(pdf_url, {}, referer)
+    receipt = _archive_acquisition(
+        ctx.root, {"kind": "announcement_pdf", "source": pdf_url, "symbol": symbol}, pdf_bytes, ctx.collected_at,
+    )
+    return receipt["sha256"], extract_pdf_text(pdf_bytes)
+
+
+def _select_latest_disclosures(
+    parsed_items: list[_ParsedDisclosure],
+    pool_start: str,
+    stop: str,
+    *,
+    cutoff_time: str = "15:00:00",
+) -> dict[str, _ParsedDisclosure]:
+    by_date: dict[str, list[_ParsedDisclosure]] = {}
+    for item in parsed_items:
+        ex_date = item.payload.get("ex_date", "")
+        if pool_start <= ex_date <= stop:
+            by_date.setdefault(ex_date, []).append(item)
+    latest: dict[str, _ParsedDisclosure] = {}
+    for ex_date, candidates in by_date.items():
+        cutoff = f"{ex_date}T{cutoff_time}+08:00"
+        timely = [c for c in candidates if c.available_at <= cutoff]
+        pool_candidates = timely or candidates
+        latest[ex_date] = max(
+            pool_candidates,
+            key=lambda c: (c.available_at, c.payload.get("implementation_reference", "")),
+        )
+    return latest
+
+
+def _replace_superseded_action(
+    ctx: _SyncContext,
+    retained: list[Evidence],
+    kind: str,
+    symbol: str,
+    latest_by_date: dict[str, _ParsedDisclosure],
+    *,
+    extra_descriptor: dict,
+) -> list[Evidence]:
+    superseded_dates = set(latest_by_date)
+    kept = [
+        item for item in retained
+        if not (
+            item.metadata["kind"] == kind
+            and item.payload.get("symbol") == symbol
+            and item.payload.get("ex_date") in superseded_dates
+        )
+    ]
+    for _ex_date, disc in sorted(latest_by_date.items()):
+        descriptor = {
+            "kind": kind,
+            "source": disc.pdf_url,
+            **extra_descriptor,
+            "available_at": disc.available_at,
+            "original": {"sha256": disc.pdf_sha, "archive_path": _archive_path(disc.pdf_sha)},
+        }
+        kept.append(_make_evidence(
+            ctx.root, descriptor, disc.payload, collected_at=ctx.collected_at, existing=ctx.existing_by_id,
+        ))
+    return kept
 
 
 def _announcement_available_at(row: dict, *, fallback_date: str, stop: str) -> str:
@@ -577,102 +771,72 @@ def _dividend_cash_per_share(payload: dict) -> float:
     return amount / 10.0 if payload.get("amount_unit") == "per_10_shares" else amount
 
 
-def _merge_dividend_evidence(
-    root: Path,
+def _merge_corporate_actions(
+    ctx: _SyncContext,
     evidence: list[Evidence],
     symbol: str,
     pool_start: str,
     stop: str,
-    parsed_dividends: list[tuple[dict, str, str, str]],
+    parsed_dividends: list[_ParsedDisclosure],
+    parsed_shares: list[_ParsedDisclosure],
     sina_events: list[dict],
-    collected_at: str,
-    existing_by_id: dict[str, Evidence],
 ) -> list[Evidence]:
-    """Merge parsed dividend PDFs, verify completeness against Sina s/u, and update dividend_query."""
+    """Merge parsed cash/split disclosures, cross-check against Sina s/u, and update dividend_query."""
     retained = [
         item for item in evidence
         if not (item.metadata["kind"] == "dividend_query" and item.payload.get("symbol") == symbol)
     ]
-    seen_refs = {
-        (
-            item.payload.get("symbol"),
-            item.payload.get("ex_date"),
-            item.payload.get("stage"),
-            item.payload.get("implementation_reference"),
-        )
-        for item in retained
-        if item.metadata["kind"] == "dividend_announcement"
-    }
-    for payload, pdf_url, pdf_sha, available_at in parsed_dividends:
-        ex_date = payload.get("ex_date", "")
-        if not pool_start <= ex_date <= stop:
-            continue
-        key = (symbol, ex_date, payload["stage"], payload["implementation_reference"])
-        if key in seen_refs:
-            continue
-        seen_refs.add(key)
-        descriptor = {
-            "kind": "dividend_announcement",
-            "source": pdf_url,
-            "source_role": ISSUER_ANNOUNCEMENT,
-            "available_at": available_at,
-            "original": {"sha256": pdf_sha, "archive_path": _archive_path(pdf_sha)},
-        }
-        retained.append(_make_evidence(root, descriptor, payload, collected_at=collected_at, existing=existing_by_id))
+    latest_divs = _select_latest_disclosures(parsed_dividends, pool_start, stop)
+    retained = _replace_superseded_action(
+        ctx, retained, "dividend_announcement", symbol, latest_divs, extra_descriptor={"source_role": ISSUER_ANNOUNCEMENT},
+    )
+    latest_shares = _select_latest_disclosures(parsed_shares, pool_start, stop, cutoff_time="09:30:00")
+    retained = _replace_superseded_action(
+        ctx, retained, "share_adjustment_announcement", symbol, latest_shares, extra_descriptor={},
+    )
 
-    div_items = [
-        item for item in retained
+    div_by_date = {
+        item.payload["ex_date"]: item
+        for item in retained
         if item.metadata["kind"] == "dividend_announcement"
         and item.payload.get("symbol") == symbol
         and item.payload.get("stage") == "implementation"
         and pool_start <= (item.payload.get("ex_date") or "") <= stop
-    ]
-    share_items = [
-        item for item in retained
+    }
+    share_by_date = {
+        item.payload["ex_date"]: item
+        for item in retained
         if item.metadata["kind"] == "share_adjustment_announcement"
         and item.payload.get("symbol") == symbol
         and pool_start <= (item.payload.get("ex_date") or "") <= stop
-    ]
-
-    div_by_date: dict[str, list[Evidence]] = {}
-    for item in div_items:
-        div_by_date.setdefault(item.payload["ex_date"], []).append(item)
-    share_by_date: dict[str, list[Evidence]] = {}
-    for item in share_items:
-        share_by_date.setdefault(item.payload["ex_date"], []).append(item)
+    }
 
     sina_cash_dates: set[str] = set()
+    sina_share_dates: set[str] = set()
     for event in sina_events:
         ex_date = event["ex_date"]
         if abs(event["share_ratio"] - 1.0) > 1e-6:
-            matched_shares = [
-                item for item in share_by_date.get(ex_date, [])
-                if abs(float(item.payload["ratio"]) - event["share_ratio"]) <= 1e-4
-            ]
-            if not matched_shares:
+            sina_share_dates.add(ex_date)
+            share_item = share_by_date.get(ex_date)
+            if share_item is None or abs(float(share_item.payload["ratio"]) - event["share_ratio"]) > 1e-4:
                 raise ValueError(
                     f"Sina detected unverified share adjustment for {symbol} on {ex_date} "
                     f"(ratio={event['share_ratio']:.6f}) without matching official announcement."
                 )
         if abs(event["cash_per_share"]) > 1e-6:
             sina_cash_dates.add(ex_date)
-            candidates = div_by_date.get(ex_date, [])
-            if not candidates:
+            div_item = div_by_date.get(ex_date)
+            if div_item is None:
                 raise ValueError(
                     f"Sina detected cash dividend for {symbol} on {ex_date} "
                     f"({event['cash_per_share']:.6f} CNY/share) without official implementation terms."
                 )
-            matched = False
-            for item in candidates:
-                payload = item.payload
-                if not (payload.get("record_date") and payload.get("pay_date")):
-                    raise ValueError(
-                        f"Official dividend announcement for {symbol} on {ex_date} lacks record_date/pay_date."
-                    )
-                if abs(_dividend_cash_per_share(payload) - event["cash_per_share"]) <= 5e-4:
-                    matched = True
-                    break
-            if not matched:
+            payload = div_item.payload
+            if not (payload.get("record_date") and payload.get("pay_date")):
+                raise ValueError(
+                    f"Official dividend announcement for {symbol} on {ex_date} lacks record_date/pay_date."
+                )
+            if abs(_dividend_cash_per_share(payload) - event["cash_per_share"]) > 5e-4:
                 raise ValueError(
                     f"Official dividend amount for {symbol} on {ex_date} conflicts with Sina s/u factor "
                     f"({event['cash_per_share']:.6f} CNY/share)."
@@ -682,6 +846,11 @@ def _merge_dividend_evidence(
         if ex_date not in sina_cash_dates:
             raise ValueError(
                 f"Dividend announcement for {symbol} on {ex_date} conflicts with Sina s/u factors (no Sina cash event)."
+            )
+    for ex_date in sorted(share_by_date):
+        if ex_date not in sina_share_dates:
+            raise ValueError(
+                f"Share adjustment announcement for {symbol} on {ex_date} conflicts with Sina s/u factors."
             )
 
     has_any_div = any(
@@ -701,7 +870,9 @@ def _merge_dividend_evidence(
             "status": "no_events",
             "events": [],
         }
-        retained.append(_make_evidence(root, query_descriptor, query_payload, collected_at=collected_at, existing=existing_by_id))
+        retained.append(_make_evidence(
+            ctx.root, query_descriptor, query_payload, collected_at=ctx.collected_at, existing=ctx.existing_by_id,
+        ))
     return retained
 
 
@@ -726,26 +897,21 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
         acquisition_clock,
         build_sse_trading_status,
         build_szse_trading_status,
-        extract_pdf_text,
         extract_sina_etf_events,
         fetch_listing_discoveries,
         fetch_sina_adjust_factors,
         fetch_sse_announcements,
         fetch_szse_announcements,
-        fetch_szse_calendar_months,
         fetch_szse_halts,
         fetch_tdx_daily_package,
         is_etf_dividend_title,
         is_etf_halt_title,
+        is_etf_share_adjustment_title,
         latest_settled_day,
         parse_etf_dividend_pdf,
+        parse_etf_share_adjustment_pdf,
         parse_sse_halt_pdf,
         parse_tdx_daily_package,
-    )
-    from prajnatrade.market_provider import (
-        decode_market_response,
-        fetch_provider_response,
-        stock_code,
     )
 
     pool = json.loads(pool_path.read_bytes())
@@ -777,36 +943,24 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
             raise ValueError("Pool sync requires --start when no prior synced current build exists.")
 
         listing_dates = _check_route_a_seed(pool, evidence)
-        collected_at = now.isoformat()
+        ctx = _SyncContext(root=root, collected_at=now.isoformat(), existing_by_id=existing_by_id)
 
         cal_anchor = explicit_start or prior_through or settled
         cal_edge = explicit_stop or settled
-        if "SZSE" in {sec["exchange"] for sec in pool["securities"]}:
-            for descriptor, raw in fetch_szse_calendar_months(
-                min(cal_anchor, cal_edge), cal_edge, need_next_session=False,
-            ):
-                _archive_acquisition(root, descriptor, raw, collected_at)
-                payload = json.loads(raw)
-                month_end = descriptor["request"]["end"]
-                cal_available = f"{min(month_end, cal_edge)}T15:31:00+08:00"
-                cal_ev = _make_evidence(
-                    root, {**descriptor, "available_at": cal_available}, payload,
-                    collected_at=collected_at, existing=existing_by_id,
-                )
-                evidence = _merge_calendar_response(evidence, cal_ev)
+        has_szse = "SZSE" in {sec["exchange"] for sec in pool["securities"]}
+        fetched_months: set[tuple[str, str]] = set()
+        if has_szse:
+            evidence = _ingest_szse_calendar_months(
+                ctx, evidence, min(cal_anchor, cal_edge), cal_edge,
+                need_next_session=False, fetched_months=fetched_months,
+            )
 
         stop = explicit_stop if explicit_stop is not None else latest_confirmed_session(pool, evidence, settled)
-        if "SZSE" in {sec["exchange"] for sec in pool["securities"]}:
-            for descriptor, raw in fetch_szse_calendar_months(stop, stop, need_next_session=True):
-                _archive_acquisition(root, descriptor, raw, collected_at)
-                payload = json.loads(raw)
-                month_end = descriptor["request"]["end"]
-                cal_available = f"{min(month_end, stop)}T15:31:00+08:00"
-                cal_ev = _make_evidence(
-                    root, {**descriptor, "available_at": cal_available}, payload,
-                    collected_at=collected_at, existing=existing_by_id,
-                )
-                evidence = _merge_calendar_response(evidence, cal_ev)
+        if has_szse:
+            evidence = _ingest_szse_calendar_months(
+                ctx, evidence, stop, stop,
+                need_next_session=True, fetched_months=fetched_months,
+            )
 
         if explicit_start is None:
             assert prior_through is not None
@@ -841,58 +995,35 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
         require_calendar_coverage(pool, evidence, min(pool_start, fetch_start), stop)
         if stop not in confirmed_sessions(pool, evidence, stop, stop):
             raise ValueError(f"Market cutoff {stop} must be a confirmed trading session.")
-        _check_profile_interval(pool, evidence, pool_start, stop)
 
         all_sessions = confirmed_sessions(pool, evidence, pool_start, stop)
-        fetch_sessions = confirmed_sessions(pool, evidence, fetch_start, stop)
-        reconcile_sessions = confirmed_sessions(pool, evidence, reconcile_start, stop)
         if not all_sessions:
             raise ValueError(f"No confirmed trading sessions in {pool_start}–{stop}.")
+        _check_profile_interval(pool, evidence, all_sessions, listing_dates)
+
+        fetch_sessions = confirmed_sessions(pool, evidence, fetch_start, stop)
+        reconcile_sessions = confirmed_sessions(pool, evidence, reconcile_start, stop)
 
         # 1. Tencent unadjusted daily bars + Sina qfq/hfq self-checked factors
         sina_events: dict[str, list[dict]] = {}
         for security in pool["securities"]:
             exchange, symbol = security["exchange"], security["symbol"]
-            prefixed = stock_code(exchange, symbol, etf=True)
-            cursor = date.fromisoformat(reconcile_start)
-            last_date = date.fromisoformat(stop)
-            while cursor <= last_date:
-                chunk_end = min(cursor + timedelta(days=699), last_date).isoformat()
-                chunk_start = cursor.isoformat()
-                source_url, raw = fetch_tencent_daily(prefixed, chunk_start, chunk_end, etf=True)
-                descriptor = {
-                    "kind": "price_archive",
-                    "provider": TENCENT,
-                    "source": source_url,
-                    "available_at": f"{chunk_end}T15:31:00+08:00",
-                    "request": {
-                        "exchange": exchange,
-                        "symbol": symbol,
-                        "start": chunk_start,
-                        "end": chunk_end,
-                        "availability_policy": "etf_after_close_v1",
-                    },
-                }
-                receipt = _archive_acquisition(root, descriptor, raw, collected_at)
-                payload = json.loads(raw)
-                decode_market_response("price_archive", TENCENT, descriptor["request"], payload, etf=True)
-                metadata = {**receipt, "identity_version": "content-v1"}
-                item_id = _evidence_id(metadata)
-                fresh = existing_by_id.get(item_id) or Evidence({"id": item_id, **metadata}, payload)
-                evidence = _merge_price_response(evidence, fresh)
-                cursor = date.fromisoformat(chunk_end) + timedelta(days=1)
-
+            evidence = _fetch_tencent_bars(ctx, evidence, exchange, symbol, reconcile_start, stop)
             (qfq_desc, qfq_raw), (hfq_desc, hfq_raw) = fetch_sina_adjust_factors(exchange, symbol)
-            _archive_acquisition(root, qfq_desc, qfq_raw, collected_at)
-            _archive_acquisition(root, hfq_desc, hfq_raw, collected_at)
+            _archive_acquisition(ctx.root, qfq_desc, qfq_raw, ctx.collected_at)
+            _archive_acquisition(ctx.root, hfq_desc, hfq_raw, ctx.collected_at)
             sina_events[symbol] = extract_sina_etf_events(qfq_raw, hfq_raw, symbol, pool_start, stop)
 
-        # 2. TDX daily post-close packages (exact share volume + official ex-div price_reference + suspensions)
+        # 2. TDX daily post-close packages across reconcile_sessions (exact volume + ex-div price_reference + suspensions)
         tdx_suspended: dict[str, set[str]] = {
             sec["symbol"]: _known_tdx_suspensions(evidence, sec["symbol"], reconcile_start, stop)
             for sec in pool["securities"]
         }
-        for day in fetch_sessions:
+        first_active_by_symbol = {
+            sec["symbol"]: next((d for d in all_sessions if d >= listing_dates[sec["symbol"]]), None)
+            for sec in pool["securities"]
+        }
+        for day in reconcile_sessions:
             targets: dict[str, set[str]] = {}
             for sec in pool["securities"]:
                 if day >= listing_dates[sec["symbol"]]:
@@ -900,22 +1031,17 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
             if not targets:
                 continue
             zip_url, zip_bytes = fetch_tdx_daily_package(day)
-            zip_sha = _sha256(zip_bytes)
-            zip_archive = _archive_path(zip_sha)
-            _archive(root, zip_bytes, zip_archive)
-            _archive_acquisition(
-                root,
-                {"kind": "tdx_daily_package", "source": zip_url, "date": day},
-                zip_bytes,
-                collected_at,
+            zip_receipt = _archive_acquisition(
+                ctx.root, {"kind": "tdx_daily_package", "source": zip_url, "date": day}, zip_bytes, ctx.collected_at,
             )
+            original_ref = {"sha256": zip_receipt["sha256"], "archive_path": zip_receipt["archive_path"]}
             parsed = parse_tdx_daily_package(zip_bytes, day, targets)
             for (exchange, symbol), row in sorted(parsed.items()):
+                tdx_suspended[symbol].discard(day)
                 if row.get("status") == "suspended":
                     tdx_suspended[symbol].add(day)
                 record = dict(row)
-                first_active = next((d for d in all_sessions if d >= listing_dates[symbol]), None)
-                if day == first_active:
+                if day == first_active_by_symbol[symbol]:
                     if any(ev["ex_date"] == day for ev in sina_events[symbol]):
                         raise ValueError(
                             f"Initial pool session {day} is an ex-right/ex-dividend date for {symbol}; "
@@ -934,7 +1060,7 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
                     "provider": TDX_DAILY,
                     "source": zip_url,
                     "available_at": f"{day}T15:31:00+08:00",
-                    "original": {"sha256": zip_sha, "archive_path": zip_archive},
+                    "original": original_ref,
                     "request": {
                         "exchange": exchange,
                         "symbol": symbol,
@@ -944,9 +1070,9 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
                     },
                 }
                 tdx_ev = _make_evidence(
-                    root, tdx_descriptor, tdx_payload, collected_at=collected_at, existing=existing_by_id,
+                    ctx.root, tdx_descriptor, tdx_payload, collected_at=ctx.collected_at, existing=ctx.existing_by_id,
                 )
-                evidence = _merge_price_response(evidence, tdx_ev)
+                evidence = _slice_ranged_evidence(evidence, tdx_ev, match_provider=True)
 
         # 3. Independent exchange trading statuses + paginated disclosures + PDF extraction
         ann_start = (date.fromisoformat(reconcile_start) - timedelta(days=30)).isoformat()
@@ -954,115 +1080,94 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
         for security in pool["securities"]:
             exchange, symbol = security["exchange"], security["symbol"]
             active_reconcile = [day for day in reconcile_sessions if day >= listing_dates[symbol]]
-            parsed_dividends: list[tuple[dict, str, str, str]] = []
+            parsed_dividends: list[_ParsedDisclosure] = []
+            parsed_shares: list[_ParsedDisclosure] = []
 
             if exchange == "SZSE":
                 halt_pages, halt_rows = fetch_szse_halts(symbol, reconcile_start, stop)
                 for descriptor, raw in halt_pages:
-                    _archive_acquisition(root, descriptor, raw, collected_at)
+                    _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
                 if active_reconcile:
-                    status_records = build_szse_trading_status(
-                        symbol, active_reconcile, halt_rows, tdx_suspended[symbol],
+                    evidence = _merge_trading_status(
+                        ctx,
+                        evidence,
+                        exchange=exchange,
+                        symbol=symbol,
+                        provider=SZSE_HALT_1798,
+                        source="https://www.szse.cn/api/report/ShowReport/data?CATALOGID=1798",
+                        stop=stop,
+                        active_reconcile=active_reconcile,
+                        records=build_szse_trading_status(
+                            symbol, active_reconcile, halt_rows, tdx_suspended[symbol],
+                        ),
                     )
-                    status_payload = {"exchange": exchange, "symbol": symbol, "records": status_records}
-                    status_descriptor = {
-                        "kind": "trading_status",
-                        "provider": SZSE_HALT_1798,
-                        "source": "https://www.szse.cn/api/report/ShowReport/data?CATALOGID=1798",
-                        "available_at": f"{stop}T15:31:00+08:00",
-                        "request": {
-                            "exchange": exchange,
-                            "symbol": symbol,
-                            "start": active_reconcile[0],
-                            "end": active_reconcile[-1],
-                            "availability_policy": "etf_after_close_v1",
-                        },
-                    }
-                    status_ev = _make_evidence(
-                        root, status_descriptor, status_payload, collected_at=collected_at, existing=existing_by_id,
-                    )
-                    evidence = _slice_ranged_evidence(evidence, status_ev, match_provider=False)
-
                 ann_pages, ann_rows = fetch_szse_announcements(symbol, ann_start, stop)
                 for descriptor, raw in ann_pages:
-                    _archive_acquisition(root, descriptor, raw, collected_at)
+                    _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
                 for row in ann_rows:
                     title = row.get("title") or ""
                     pdf_url = row.get("pdf_url")
-                    if not (is_etf_dividend_title(title) and pdf_url):
+                    if not pdf_url or not (is_etf_dividend_title(title) or is_etf_share_adjustment_title(title)):
                         continue
-                    pdf_bytes = fetch_provider_response(pdf_url, {}, "https://www.szse.cn/")
-                    pdf_sha = _sha256(pdf_bytes)
-                    _archive_acquisition(
-                        root, {"kind": "announcement_pdf", "source": pdf_url, "symbol": symbol}, pdf_bytes, collected_at,
-                    )
-                    text = extract_pdf_text(pdf_bytes)
+                    pdf_sha, text = _fetch_disclosure_pdf(ctx, pdf_url, "https://www.szse.cn/", symbol)
                     avail = _announcement_available_at(row, fallback_date=row["publishTime"], stop=stop)
                     ref = str(row.get("id") or row.get("attachPath") or pdf_sha[:16])
-                    parsed = parse_etf_dividend_pdf(text, symbol, ref, available_at=avail)
-                    if parsed is not None:
-                        parsed_dividends.append((parsed, pdf_url, pdf_sha, avail))
+                    if is_etf_dividend_title(title):
+                        parsed = parse_etf_dividend_pdf(text, symbol, ref, available_at=avail)
+                        if parsed is not None:
+                            parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
+                    if is_etf_share_adjustment_title(title):
+                        parsed = parse_etf_share_adjustment_pdf(text, symbol, ref)
+                        if parsed is not None:
+                            parsed_shares.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
             else:
                 ann_pages, ann_rows = fetch_sse_announcements(symbol, ann_start, stop)
                 for descriptor, raw in ann_pages:
-                    _archive_acquisition(root, descriptor, raw, collected_at)
+                    _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
                 halt_events: list[dict] = []
                 for row in ann_rows:
                     title = row["title"]
                     notice_day = str(row.get("notice_date") or "")[:10]
                     pdf_url = row["pdf_url"]
-                    if is_etf_halt_title(title) and notice_day >= halt_lookback_start:
-                        pdf_bytes = fetch_provider_response(pdf_url, {}, "https://data.eastmoney.com/")
-                        _archive_acquisition(
-                            root, {"kind": "announcement_pdf", "source": pdf_url, "symbol": symbol},
-                            pdf_bytes, collected_at,
-                        )
-                        text = extract_pdf_text(pdf_bytes)
+                    is_halt = is_etf_halt_title(title) and notice_day >= halt_lookback_start
+                    is_div = is_etf_dividend_title(title)
+                    is_share = is_etf_share_adjustment_title(title)
+                    if not (is_halt or is_div or is_share):
+                        continue
+                    pdf_sha, text = _fetch_disclosure_pdf(ctx, pdf_url, "https://data.eastmoney.com/", symbol)
+                    avail = _announcement_available_at(row, fallback_date=notice_day or stop, stop=stop)
+                    if is_halt:
                         halt_events.extend(parse_sse_halt_pdf(text, symbol, notice_day or stop))
-                    elif is_etf_dividend_title(title):
-                        pdf_bytes = fetch_provider_response(pdf_url, {}, "https://data.eastmoney.com/")
-                        pdf_sha = _sha256(pdf_bytes)
-                        _archive_acquisition(
-                            root, {"kind": "announcement_pdf", "source": pdf_url, "symbol": symbol},
-                            pdf_bytes, collected_at,
-                        )
-                        text = extract_pdf_text(pdf_bytes)
-                        avail = _announcement_available_at(row, fallback_date=notice_day or stop, stop=stop)
+                    if is_div:
                         parsed = parse_etf_dividend_pdf(text, symbol, row["art_code"], available_at=avail)
                         if parsed is not None:
-                            parsed_dividends.append((parsed, pdf_url, pdf_sha, avail))
-
+                            parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
+                    if is_share:
+                        parsed = parse_etf_share_adjustment_pdf(text, symbol, row["art_code"])
+                        if parsed is not None:
+                            parsed_shares.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
                 if active_reconcile:
-                    status_records = build_sse_trading_status(
-                        symbol, active_reconcile, halt_events, tdx_suspended[symbol],
+                    evidence = _merge_trading_status(
+                        ctx,
+                        evidence,
+                        exchange=exchange,
+                        symbol=symbol,
+                        provider=SSE_STATUS,
+                        source="https://np-anotice-stock.eastmoney.com/api/security/ann",
+                        stop=stop,
+                        active_reconcile=active_reconcile,
+                        records=build_sse_trading_status(
+                            symbol, active_reconcile, halt_events, tdx_suspended[symbol],
+                        ),
                     )
-                    status_payload = {"exchange": exchange, "symbol": symbol, "records": status_records}
-                    status_descriptor = {
-                        "kind": "trading_status",
-                        "provider": SSE_STATUS,
-                        "source": "https://np-anotice-stock.eastmoney.com/api/security/ann",
-                        "available_at": f"{stop}T15:31:00+08:00",
-                        "request": {
-                            "exchange": exchange,
-                            "symbol": symbol,
-                            "start": active_reconcile[0],
-                            "end": active_reconcile[-1],
-                            "availability_policy": "etf_after_close_v1",
-                        },
-                    }
-                    status_ev = _make_evidence(
-                        root, status_descriptor, status_payload, collected_at=collected_at, existing=existing_by_id,
-                    )
-                    evidence = _slice_ranged_evidence(evidence, status_ev, match_provider=False)
 
-            evidence = _merge_dividend_evidence(
-                root, evidence, symbol, pool_start, stop, parsed_dividends, sina_events[symbol],
-                collected_at, existing_by_id,
+            evidence = _merge_corporate_actions(
+                ctx, evidence, symbol, pool_start, stop, parsed_dividends, parsed_shares, sina_events[symbol],
             )
 
         # 4. Archive listing discoveries (SZSE 1945 + SSE ETFGM_SEARCH_L)
         for descriptor, raw in fetch_listing_discoveries(pool, stop):
-            _archive_acquisition(root, descriptor, raw, collected_at)
+            _archive_acquisition(ctx.root, descriptor, raw, ctx.collected_at)
 
         evidence.sort(key=lambda item: item.metadata["id"])
         build_id = _publish(

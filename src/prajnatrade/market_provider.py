@@ -35,8 +35,7 @@ _PROVIDER_KINDS = {
     EXCHANGE_RECORDS: MARKET_EVIDENCE_KINDS,
 }
 _PREFIX = {"SSE": "sh", "SZSE": "sz"}
-_TENCENT_HOSTS = ("https://web.ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg", "https://ifzq.gtimg.cn")
-TENCENT_HOSTS = _TENCENT_HOSTS
+TENCENT_HOSTS = ("https://web.ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg", "https://ifzq.gtimg.cn")
 _SZSE_CALENDAR_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
 _OHLC = ("open", "high", "low", "close")
 _BROWSER_UA = (
@@ -237,7 +236,7 @@ def fetch_tencent_daily(symbol: str, start: str, end: str, *, etf: bool = False)
     market_query("price_archive", TENCENT, request, etf=etf)
     if (date.fromisoformat(end) - date.fromisoformat(start)).days > 700:
         raise ValueError("Tencent daily requests cover at most 700 calendar days each.")
-    for host in _TENCENT_HOSTS:
+    for host in TENCENT_HOSTS:
         source_url = host + "/appstock/app/fqkline/get"
         try:
             raw = fetch_provider_response(source_url, {"param": f"{symbol},day,{start},{end},640,"}, "https://gu.qq.com/")

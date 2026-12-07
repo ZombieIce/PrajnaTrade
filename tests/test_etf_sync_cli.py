@@ -9,6 +9,7 @@ import time
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -326,6 +327,17 @@ def _make_mock_server(sessions, base_prices=None):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     return server, thread, responses, observed
+
+
+@contextmanager
+def _mock_server(sessions, base_prices=None):
+    server, thread, responses, observed = _make_mock_server(sessions, base_prices=base_prices)
+    try:
+        yield server, responses, observed
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 @pytest.fixture
@@ -1009,6 +1021,8 @@ def test_transport_hardening_tls_throttle_retries_and_tencent_rotation(monkeypat
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
+        monkeypatch.setattr(market_provider, "_LAST_REQUEST_AT", {})
+        monkeypatch.setattr(market_provider, "_HOST_LOCKS", {})
         monkeypatch.setenv("PRAJNATRADE_TEST_ISOLATED", "1")
         monkeypatch.setenv("PRAJNATRADE_TEST_PROVIDER_URL", f"http://127.0.0.1:{server.server_port}")
 
@@ -1042,3 +1056,236 @@ def test_transport_hardening_tls_throttle_retries_and_tencent_rotation(monkeypat
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_catchup_dividend_and_tdx_revision_within_reconcile_overlap(tmp_path):
+    """Catch-up omits --start, refetches TDX in reconcile overlap, and supersedes revised dividend terms."""
+    sessions = weekdays(7, "2026-09-14")
+    pool = etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE"))
+    _seed_route_a(tmp_path, sessions, pool)
+    pool_path = write_json(tmp_path / "pool.json", pool)
+
+    with _mock_server(sessions) as (server, responses, _observed):
+        responses["month_sessions"]["2026-09"] = sessions
+        ex_day = sessions[2]
+        sse_pref = "sh" + SSE_ETF
+        for idx, day in enumerate(sessions):
+            px = 135.123 if idx < 2 else 133.848
+            responses[sse_pref]["data"][sse_pref]["day"][idx] = [day, str(px), str(px), str(px), str(px), "1000"]
+        responses["tdx_overrides"][(SSE_ETF, ex_day)] = {
+            "prev_close": 133.848, "open": 133.848, "high": 133.848, "low": 133.848, "close": 133.848,
+            "volume": 100035, "amount": round(100035 * 133.848, 2),
+        }
+        responses["sina"][sse_pref] = {
+            "qfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "0.0000"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "1.2750"},
+            ]},
+            "hfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "1.2750"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "0.0000"},
+            ]},
+        }
+        responses["em_ann"][SSE_ETF] = [{
+            "art_code": "ANDIV001", "title": "国债ETF分红公告",
+            "notice_date": f"{sessions[0]} 00:00:00", "display_time": f"{sessions[0]} 18:00:00",
+        }]
+        responses["pdfs"]["H2_ANDIV001_1.pdf"] = build_test_pdf(
+            f"基金主代码 {SSE_ETF}\n本次分红方案（单位：元/10 份基金份额）\n12.75\n"
+            f"权益登记日\n{sessions[1][:4]} 年 {int(sessions[1][5:7])} 月 {int(sessions[1][8:10])} 日（场内）\n"
+            f"除息日\n{ex_day[:4]} 年 {int(ex_day[5:7])} 月 {int(ex_day[8:10])} 日\n"
+            f"现金红利发放日\n{sessions[4][:4]} 年 {int(sessions[4][5:7])} 月 {int(sessions[4][8:10])} 日（场内）\n"
+        )
+
+        env = cli_env(
+            PRAJNATRADE_TEST_ISOLATED="1",
+            PRAJNATRADE_TEST_NOW=f"{sessions[4]}T16:00:00+08:00",
+            PRAJNATRADE_TEST_PROVIDER_URL=f"http://127.0.0.1:{server.server_port}",
+        )
+        first = ok(run(
+            "data", "sync-pool", "--data-root", str(tmp_path / "data"),
+            "--pool", str(pool_path), "--start", sessions[0], "--through", sessions[4], env=env,
+        ))
+
+        # Later correction notice (new art_code + updated Sina u + updated TDX price_reference in 5d overlap)
+        responses["tdx_overrides"][(SSE_ETF, ex_day)] = {
+            "prev_close": 133.823, "open": 133.823, "high": 133.823, "low": 133.823, "close": 133.823,
+            "volume": 100040, "amount": round(100040 * 133.823, 2),
+        }
+        for idx in range(2, len(sessions)):
+            responses[sse_pref]["data"][sse_pref]["day"][idx] = [
+                sessions[idx], "133.823", "133.823", "133.823", "133.823", "1000",
+            ]
+        responses["sina"][sse_pref] = {
+            "qfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "0.0000"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "1.3000"},
+            ]},
+            "hfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "1.3000"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "0.0000"},
+            ]},
+        }
+        responses["em_ann"][SSE_ETF].append({
+            "art_code": "ANDIV002", "title": "国债ETF分红更正公告",
+            "notice_date": f"{sessions[1]} 00:00:00", "display_time": f"{sessions[1]} 19:00:00",
+        })
+        responses["pdfs"]["H2_ANDIV002_1.pdf"] = build_test_pdf(
+            f"基金主代码 {SSE_ETF}\n本次分红方案（单位：元/10 份基金份额）\n13.00\n"
+            f"权益登记日\n{sessions[1][:4]} 年 {int(sessions[1][5:7])} 月 {int(sessions[1][8:10])} 日（场内）\n"
+            f"除息日\n{ex_day[:4]} 年 {int(ex_day[5:7])} 月 {int(ex_day[8:10])} 日\n"
+            f"现金红利发放日\n{sessions[4][:4]} 年 {int(sessions[4][5:7])} 月 {int(sessions[4][8:10])} 日（场内）\n"
+        )
+        env["PRAJNATRADE_TEST_NOW"] = f"{sessions[5]}T16:00:00+08:00"
+        revised = ok(run("data", "sync-pool", "--data-root", str(tmp_path / "data"), "--pool", str(pool_path), env=env))
+        assert revised["build_id"] != first["build_id"]
+
+        snap_revised = tmp_path / "snap-revised.json"
+        snap_first = tmp_path / "snap-first.json"
+        ok(run("data", "export-snapshot", "--data-root", str(tmp_path / "data"), "--output", str(snap_revised)))
+        ok(run("data", "export-snapshot", "--data-root", str(tmp_path / "data"),
+               "--build-id", first["build_id"], "--output", str(snap_first)))
+
+        rev_doc = json.loads(snap_revised.read_bytes())
+        assert len(rev_doc["corporate_actions"]) == 1
+        assert rev_doc["corporate_actions"][0]["cash_per_share"] == 1.3
+        rev_bar = next(r for r in rev_doc["raw_bars"] if r["symbol"] == SSE_ETF and r["date"] == ex_day)
+        assert rev_bar["volume"] == 100040 and rev_bar["ex_right_reference"] == 133.823
+
+        first_doc = json.loads(snap_first.read_bytes())
+        assert first_doc["corporate_actions"][0]["cash_per_share"] == 1.275
+
+
+def test_etf_share_adjustment_pdf_and_sina_cross_check(tmp_path):
+    """Parse official ETF share conversion PDFs and verify Sina s/u ratio + TDX ex_right_reference."""
+    sessions = weekdays(5, "2026-09-14")
+    pool = etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE"))
+    _seed_route_a(tmp_path, sessions, pool)
+    pool_path = write_json(tmp_path / "pool.json", pool)
+
+    with _mock_server(sessions) as (server, responses, _observed):
+        responses["month_sessions"]["2026-09"] = sessions
+        split_day = sessions[2]
+        sz_pref = "sz" + SZSE_ETF
+        for idx, day in enumerate(sessions):
+            px = 2.400 if idx < 2 else 1.200
+            responses[sz_pref]["data"][sz_pref]["day"][idx] = [day, str(px), str(px), str(px), str(px), "1000"]
+        responses["tdx_overrides"][(SZSE_ETF, split_day)] = {
+            "prev_close": 1.200, "open": 1.200, "high": 1.200, "low": 1.200, "close": 1.200,
+            "volume": 100000, "amount": 120000.0,
+        }
+        responses["sina"][sz_pref] = {
+            "qfq": {"total": 2, "data": [
+                {"d": split_day, "f": "1", "s": "1.0000", "u": "0.0000"},
+                {"d": "1900-01-01", "f": "1", "s": "2.0000", "u": "0.0000"},
+            ]},
+            "hfq": {"total": 2, "data": [
+                {"d": split_day, "f": "1", "s": "2.0000", "u": "0.0000"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "0.0000"},
+            ]},
+        }
+        responses["szse_ann_pages"][SZSE_ETF] = [{
+            "secCode": [SZSE_ETF],
+            "publishTime": f"{sessions[1]} 18:00:00",
+            "title": "基金份额折算结果公告",
+            "attachPath": "/split.pdf",
+            "id": "SZSPLIT001",
+        }]
+        responses["pdfs"]["split.pdf"] = build_test_pdf(
+            f"证券代码：{SZSE_ETF}\n基金份额折算日：{split_day[:4]}年{int(split_day[5:7])}月{int(split_day[8:10])}日\n"
+            "基金份额折算比例：2.00000000\n"
+        )
+        env = cli_env(
+            PRAJNATRADE_TEST_ISOLATED="1",
+            PRAJNATRADE_TEST_NOW=f"{sessions[-1]}T16:00:00+08:00",
+            PRAJNATRADE_TEST_PROVIDER_URL=f"http://127.0.0.1:{server.server_port}",
+        )
+        ok(run(
+            "data", "sync-pool", "--data-root", str(tmp_path / "data"),
+            "--pool", str(pool_path), "--start", sessions[0], "--through", sessions[-1], env=env,
+        ))
+        snap_path = tmp_path / "snap-split.json"
+        ok(run("data", "export-snapshot", "--data-root", str(tmp_path / "data"), "--output", str(snap_path)))
+        snap = json.loads(snap_path.read_bytes())
+        assert snap["corporate_actions"] == [
+            action for action in snap["corporate_actions"] if action["symbol"] == SZSE_ETF
+        ]
+        assert len(snap["corporate_actions"]) == 1
+        assert snap["corporate_actions"][0]["type"] == "share_adjustment"
+        assert snap["corporate_actions"][0]["ratio"] == 2.0
+        assert snap["corporate_actions"][0]["date"] == split_day
+
+
+def test_segmented_dated_price_limit_rules_and_uncovered_gap_rejection(tmp_path):
+    """Contiguous multi-segment dated security_profile spans work; uncovered gaps fail closed."""
+    sessions = weekdays(6, "2026-09-14")
+    pool = etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE"))
+    incoming = tmp_path / "seed-segmented"
+    fixture = Fixture(incoming, sessions, pool)
+    fixture.calendar("SSE")
+    split = 3
+    for sec in pool["securities"]:
+        for idx, (seg_start, seg_end, rate) in enumerate((
+            (sessions[0], sessions[split - 1], "0.10"),
+            (sessions[split], sessions[-1], "0.20" if sec["symbol"] == SSE_ETF else "0.10"),
+        )):
+            fixture.add(
+                f"listing-{sec['symbol']}-seg{idx}",
+                "security_profile",
+                {
+                    "board": "etf",
+                    "listing_date": "2020-01-02",
+                    "price_limit_rate": rate,
+                    "rule_source": RULE_SOURCE,
+                },
+                {"exchange": sec["exchange"], "symbol": sec["symbol"], "start": seg_start, "end": seg_end},
+            )
+    source = write_json(incoming / "sync.json", fixture.manifest)
+    ok(run("data", "sync", "--data-root", str(tmp_path / "data"), "--input", str(source)))
+    pool_path = write_json(tmp_path / "pool.json", pool)
+
+    with _mock_server(sessions) as (server, responses, _observed):
+        responses["month_sessions"]["2026-09"] = sessions
+        env = cli_env(
+            PRAJNATRADE_TEST_ISOLATED="1",
+            PRAJNATRADE_TEST_NOW=f"{sessions[-1]}T16:00:00+08:00",
+            PRAJNATRADE_TEST_PROVIDER_URL=f"http://127.0.0.1:{server.server_port}",
+        )
+        ok(run(
+            "data", "sync-pool", "--data-root", str(tmp_path / "data"),
+            "--pool", str(pool_path), "--start", sessions[0], "--through", sessions[-1], env=env,
+        ))
+        snap = tmp_path / "snap-seg.json"
+        ok(run("data", "export-snapshot", "--data-root", str(tmp_path / "data"), "--output", str(snap)))
+        bars = json.loads(snap.read_bytes())["raw_bars"]
+        sse_uppers = {r["date"]: r["price_limits"]["upper"] for r in bars if r["symbol"] == SSE_ETF}
+        assert sse_uppers[sessions[0]] == round(135.123 * 1.10, 3)
+        assert sse_uppers[sessions[split]] == round(135.125 * 1.20, 3)
+
+        # Uncovered session gap between segments fails closed
+        gap_incoming = tmp_path / "seed-gapped"
+        gap_fixture = Fixture(gap_incoming, sessions, pool)
+        gap_fixture.calendar("SSE")
+        for sec in pool["securities"]:
+            spans = (
+                ((sessions[0], sessions[1], "0.10"), (sessions[3], sessions[-1], "0.20"))
+                if sec["symbol"] == SSE_ETF
+                else ((sessions[0], sessions[-1], "0.10"),)
+            )
+            for idx, (seg_start, seg_end, rate) in enumerate(spans):
+                gap_fixture.add(
+                    f"gap-{sec['symbol']}-seg{idx}",
+                    "security_profile",
+                    {
+                        "board": "etf", "listing_date": "2020-01-02",
+                        "price_limit_rate": rate, "rule_source": RULE_SOURCE,
+                    },
+                    {"exchange": sec["exchange"], "symbol": sec["symbol"], "start": seg_start, "end": seg_end},
+                )
+        gap_source = write_json(gap_incoming / "sync.json", gap_fixture.manifest)
+        ok(run("data", "sync", "--data-root", str(tmp_path / "data-gap"), "--input", str(gap_source)))
+        bad = run(
+            "data", "sync-pool", "--data-root", str(tmp_path / "data-gap"),
+            "--pool", str(pool_path), "--start", sessions[0], "--through", sessions[-1], env=env,
+        )
+        assert bad.returncode == 2 and sessions[2] in bad.stderr

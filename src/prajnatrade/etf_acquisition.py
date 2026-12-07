@@ -22,6 +22,7 @@ from prajnatrade.market_provider import (
     decode_market_response,
     fetch_provider_response,
     provider_test_url,
+    stock_code,
 )
 from prajnatrade.snapshot import parse_iso_date
 
@@ -37,7 +38,6 @@ SEED_PREREQUISITES = (
     "independent SSE exchange calendar",
     "ETF historical listing and dated price-limit rule",
 )
-PREREQUISITES = SEED_PREREQUISITES
 
 _SZSE_MONTH_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
 _SZSE_REPORT_URL = "https://www.szse.cn/api/report/ShowReport/data"
@@ -80,10 +80,6 @@ def acquisition_clock() -> datetime:
 def latest_settled_day(now: datetime) -> str:
     today = now.date()
     return (today if now.time() >= FINALIZATION else today - timedelta(days=1)).isoformat()
-
-
-def _prefixed(exchange: str, symbol: str) -> str:
-    return ("sh" if exchange == "SSE" else "sz") + symbol
 
 
 def validate_discovery(descriptor: dict, payload: object) -> None:
@@ -262,13 +258,39 @@ def fetch_szse_calendar_months(
     return collected
 
 
+def _collect_paginated(fetch_page, label: str, symbol: str) -> tuple[list[tuple[dict, bytes]], list[dict]]:
+    pages: list[tuple[dict, bytes]] = []
+    all_rows: list[dict] = []
+    page = 1
+    expected_total: int | None = None
+    expected_pages: int | None = None
+    while True:
+        descriptor, raw, total, page_count, rows, is_done = fetch_page(page)
+        pages.append((descriptor, raw))
+        if total == 0:
+            if rows:
+                raise ValueError(f"{label} for {symbol} reported count=0 with non-empty data.")
+            return pages, []
+        if expected_total is None:
+            expected_total = total
+            expected_pages = page_count
+        elif expected_total != total or expected_pages != page_count:
+            raise ValueError(f"{label} pagination changed mid-query for {symbol}.")
+        if not rows:
+            raise ValueError(f"{label} page {page} for {symbol} is unexpectedly empty.")
+        all_rows.extend(rows)
+        if is_done(page, len(all_rows), total, page_count):
+            break
+        page += 1
+    if expected_total is not None and len(all_rows) != expected_total:
+        raise ValueError(f"{label} count mismatch for {symbol}: {len(all_rows)} != {expected_total}.")
+    return pages, all_rows
+
+
 def fetch_szse_halts(symbol: str, start: str, end: str) -> tuple[list[tuple[dict, bytes]], list[dict]]:
     """Query SZSE CATALOGID=1798 halt/resumption records with exact case-sensitive parameters."""
-    all_rows: list[dict] = []
-    pages: list[tuple[dict, bytes]] = []
-    page = 1
-    expected_total: tuple[int, int] | None = None
-    while True:
+
+    def _fetch_page(page: int):
         params = {
             "SHOWTYPE": "JSON",
             "CATALOGID": "1798",
@@ -293,39 +315,20 @@ def fetch_szse_halts(symbol: str, start: str, end: str) -> tuple[list[tuple[dict
             raise ValueError(f"SZSE 1798 halt query failed for {symbol}.")
         meta = reports[0]["metadata"]
         data = reports[0].get("data")
-        recordcount = meta.get("recordcount")
-        pagecount = meta.get("pagecount")
+        recordcount, pagecount = meta.get("recordcount"), meta.get("pagecount")
         if (
             type(recordcount) is not int or recordcount < 0
             or type(pagecount) is not int or pagecount < 0
             or not isinstance(data, list)
         ):
             raise ValueError(f"SZSE 1798 halt query for {symbol} returned malformed pagination.")
-        pages.append(({
-            "kind": "szse_halt_discovery",
-            "source": _SZSE_REPORT_URL,
-            "request": params,
-        }, raw))
-        if recordcount == 0:
-            if data:
-                raise ValueError(f"SZSE 1798 halt query for {symbol} reported recordcount=0 with non-empty data.")
-            return pages, []
-        if expected_total is None:
-            expected_total = (recordcount, pagecount)
-        elif expected_total != (recordcount, pagecount):
-            raise ValueError(f"SZSE 1798 halt pagination changed mid-query for {symbol}.")
-        if not data:
-            raise ValueError(f"SZSE 1798 halt page {page} for {symbol} is unexpectedly empty.")
         for row in data:
             if not isinstance(row, dict) or row.get("zqdm") != symbol:
                 raise ValueError(f"SZSE 1798 halt query returned unexpected security {row!r} for {symbol}.")
-            all_rows.append(row)
-        if page >= pagecount:
-            break
-        page += 1
-    if expected_total is not None and len(all_rows) != expected_total[0]:
-        raise ValueError(f"SZSE 1798 halt count mismatch for {symbol}: {len(all_rows)} != {expected_total[0]}.")
-    return pages, all_rows
+        descriptor = {"kind": "szse_halt_discovery", "source": _SZSE_REPORT_URL, "request": params}
+        return descriptor, raw, recordcount, pagecount, data, lambda pg, _n, _tot, pc: pg >= pc
+
+    return _collect_paginated(_fetch_page, "SZSE 1798 halt query", symbol)
 
 
 def _parse_szse_stamp(value: object, *, is_end: bool) -> tuple[str, str]:
@@ -437,12 +440,9 @@ def build_szse_trading_status(
 
 def fetch_szse_announcements(symbol: str, start: str, end: str) -> tuple[list[tuple[dict, bytes]], list[dict]]:
     """Fetch complete paginated SZSE ETF announcements from annList."""
-    pages: list[tuple[dict, bytes]] = []
-    all_rows: list[dict] = []
-    page = 1
     page_size = 50
-    expected_count: int | None = None
-    while True:
+
+    def _fetch_page(page: int):
         body = {
             "type": 3,
             "pageSize": page_size,
@@ -455,39 +455,20 @@ def fetch_szse_announcements(symbol: str, start: str, end: str) -> tuple[list[tu
         payload = json.loads(raw)
         descriptor = {"kind": "dividend_disclosure_discovery", "source": _SZSE_ANN_URL, "request": body}
         validate_discovery(descriptor, payload)
-        pages.append((descriptor, raw))
-        count = payload["announceCount"]
-        rows = payload["data"]
-        if count == 0:
-            if rows:
-                raise ValueError(f"SZSE annList reported announceCount=0 with rows for {symbol}.")
-            return pages, []
-        if expected_count is None:
-            expected_count = count
-        elif expected_count != count:
-            raise ValueError(f"SZSE annList announceCount changed mid-pagination for {symbol}.")
-        if not rows:
-            raise ValueError(f"SZSE annList page {page} for {symbol} is unexpectedly empty.")
-        for row in rows:
-            attach = row.get("attachPath") or ""
-            pdf_url = ("https://disc.static.szse.cn/download" + attach) if attach else None
-            all_rows.append({**row, "pdf_url": pdf_url})
-        if len(all_rows) >= expected_count:
-            break
-        page += 1
-    if expected_count is not None and len(all_rows) != expected_count:
-        raise ValueError(f"SZSE annList pagination count mismatch for {symbol}: {len(all_rows)} != {expected_count}.")
-    return pages, all_rows
+        enriched = [
+            {**row, "pdf_url": ("https://disc.static.szse.cn/download" + row["attachPath"]) if row.get("attachPath") else None}
+            for row in payload["data"]
+        ]
+        return descriptor, raw, payload["announceCount"], None, enriched, lambda _pg, n, tot, _pc: n >= tot
+
+    return _collect_paginated(_fetch_page, "SZSE annList pagination", symbol)
 
 
 def fetch_sse_announcements(symbol: str, start: str, end: str) -> tuple[list[tuple[dict, bytes]], list[dict]]:
     """Fetch complete paginated SSE ETF announcements from EastMoney (ann_type=FUND, serialized >=1.5s)."""
-    pages: list[tuple[dict, bytes]] = []
-    all_rows: list[dict] = []
-    page = 1
     page_size = 50
-    expected_hits: int | None = None
-    while True:
+
+    def _fetch_page(page: int):
         params = {
             "sr": "-1",
             "page_size": str(page_size),
@@ -510,36 +491,18 @@ def fetch_sse_announcements(symbol: str, start: str, end: str) -> tuple[list[tup
         ):
             raise ValueError(f"EastMoney announcement query failed for {symbol}.")
         data = payload["data"]
-        hits = data.get("total_hits")
-        rows = data.get("list")
+        hits, rows = data.get("total_hits"), data.get("list")
         if type(hits) is not int or hits < 0 or not isinstance(rows, list):
             raise ValueError(f"EastMoney announcement query for {symbol} returned malformed pagination.")
-        pages.append(({
-            "kind": "sse_announcement_discovery",
-            "source": _EM_ANN_URL,
-            "request": params,
-        }, raw))
-        if hits == 0:
-            if rows:
-                raise ValueError(f"EastMoney announcement query for {symbol} reported total_hits=0 with rows.")
-            return pages, []
-        if expected_hits is None:
-            expected_hits = hits
-        elif expected_hits != hits:
-            raise ValueError(f"EastMoney announcement total_hits changed mid-pagination for {symbol}.")
-        if not rows:
-            raise ValueError(f"EastMoney announcement page {page} for {symbol} is unexpectedly empty.")
+        enriched = []
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("art_code"), str) or not isinstance(row.get("title"), str):
                 raise ValueError(f"Malformed EastMoney announcement row for {symbol}.")
-            art_code = row["art_code"]
-            all_rows.append({**row, "pdf_url": _EM_PDF_TPL.format(art_code=art_code)})
-        if len(all_rows) >= expected_hits:
-            break
-        page += 1
-    if expected_hits is not None and len(all_rows) != expected_hits:
-        raise ValueError(f"EastMoney announcement count mismatch for {symbol}: {len(all_rows)} != {expected_hits}.")
-    return pages, all_rows
+            enriched.append({**row, "pdf_url": _EM_PDF_TPL.format(art_code=row["art_code"])})
+        descriptor = {"kind": "sse_announcement_discovery", "source": _EM_ANN_URL, "request": params}
+        return descriptor, raw, hits, None, enriched, lambda _pg, n, tot, _pc: n >= tot
+
+    return _collect_paginated(_fetch_page, "EastMoney announcement query", symbol)
 
 
 def _decode_pdf_literal(raw_bytes: bytes) -> str:
@@ -778,7 +741,7 @@ def parse_etf_dividend_pdf(
         return None
     payload = {
         "symbol": symbol,
-        "event_id": f"{symbol}:{ex_date}:{implementation_reference}",
+        "event_id": f"{symbol}:{ex_date}",
         "stage": "implementation",
         "security_class": "ETF",
         "currency": "CNY",
@@ -794,9 +757,57 @@ def parse_etf_dividend_pdf(
     return payload
 
 
+def is_etf_share_adjustment_title(title: str) -> bool:
+    if any(token in title for token in ("预告", "估值", "风险提示")):
+        return False
+    return any(token in title for token in ("份额折算", "份额拆分", "份额合并", "折算比例", "折算结果"))
+
+
+def parse_etf_share_adjustment_pdf(
+    text: str,
+    symbol: str,
+    implementation_reference: str,
+) -> dict | None:
+    """Parse an official ETF share split/conversion PDF into a share_adjustment_announcement payload."""
+    if symbol not in text:
+        return None
+    normalized = _normalize_zh_text(text)
+    ex_date = None
+    for label in ("基金份额折算日", "份额折算日", "折算基准日", "折算日", "拆分日", "合并日", "除权日"):
+        ex_date = _extract_labeled_date(normalized, label)
+        if ex_date is not None:
+            break
+    ratio = None
+    direct_match = re.search(
+        r"(?:折算|拆分|合并)比例[^0-9]{0,24}(\d+(?:\.\d+)?)",
+        normalized,
+    )
+    if direct_match:
+        ratio = float(direct_match.group(1))
+    else:
+        per_unit = re.search(
+            r"每\s*(10|1)\s*份[^0-9]{0,24}(?:折算|拆分|合并)为\s*(\d+(?:\.\d+)?)\s*份",
+            normalized,
+        )
+        if per_unit:
+            denom = float(per_unit.group(1))
+            ratio = float(per_unit.group(2)) / denom
+    if ex_date is None or ratio is None or ratio <= 0:
+        return None
+    return {
+        "symbol": symbol,
+        "event_id": f"{symbol}:{ex_date}:share_adjustment",
+        "type": "share_adjustment",
+        "ex_date": ex_date,
+        "ratio": round(ratio, 8),
+        "ratio_unit": "new_shares_per_old_share",
+        "implementation_reference": implementation_reference,
+    }
+
+
 def fetch_sina_adjust_factors(exchange: str, symbol: str) -> tuple[tuple[dict, bytes], tuple[dict, bytes]]:
     """Fetch Sina qfq.js and hfq.js factor series for one ETF."""
-    prefixed = _prefixed(exchange, symbol)
+    prefixed = stock_code(exchange, symbol, etf=True)
     referer = "https://finance.sina.com.cn/"
     out = []
     for kind in ("qfq", "hfq"):
