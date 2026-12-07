@@ -203,6 +203,29 @@ rejection of mismatched security class, foreign currency and missing pay dates.
 The formal acceptance test runs `data sync` through a
 Formal trailing Validation with invented real-schema evidence (mechanics only).
 
+## Incremental ETF pool sync (#143)
+
+`tests/test_etf_sync_cli.py` exercises Route A incremental custom-ETF pool sync
+(`data sync-pool`) and next-session Shadow feed export (`data export-shadow-feed`)
+against an offline loopback HTTP stub (`PRAJNATRADE_TEST_PROVIDER_URL` +
+`PRAJNATRADE_TEST_ISOLATED=1` + explicit `PRAJNATRADE_TEST_NOW`). Starting from a
+local `exchange-records-v1` seed (annual SSE calendar and per-ETF
+`security_profile` listing/price-limit rules), tests verify: Tencent unadjusted
+daily bar 3-host rotation (`fqkline/get`), TDX post-close archive
+(`g4day/{ymd}.zip` `.cod`/`.md1`) exact share volume, ex-dividend `price_reference`
+(`0.001`-tick precision), and explicit whole-day suspension (`OHLC=0, volume=0`),
+SZSE `CATALOGID=1798` paginated `partial_halt` / `suspended` statuses and `annList`
+dividend disclosures, EastMoney `ann_type=FUND` paginated SSE notices with selective
+halt/dividend PDF text extraction and fail-closed blocking on unparseable halt PDFs,
+Sina `qfq.js`/`hfq.js` `s`/`u` factor invariants (`qfq.u + hfq.u` and
+`qfq.s * hfq.s`) and fail-closed blocking on unverified dividend events, omitted-`--start`
+automatic missed-day backfill after prior `current` sync, skipped-session refusal
+on explicit `--start`, unpublished next-session calendar refusal, transport hardening
+(`ssl.OP_IGNORE_UNEXPECTED_EOF`, `Connection: close`, retries, and serialized
+EastMoney host throttling), and `data export-shadow-feed` consumption by
+`shadow update` / Formal trailing Validation. Run alongside
+`tests/test_etf_pool_cli.py` and `tests/test_issue128_market_cli.py`.
+
 ## Purpose-specific stock execution across Discovery and Shadow (#116)
 
 Run the offline public-CLI reconciliation:

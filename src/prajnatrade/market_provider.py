@@ -1,30 +1,63 @@
 """Fetch or decode the market responses archived by operator data sync."""
 
 import calendar
+import http.client
 import ipaddress
 import json
 import os
 import re
+import ssl
+import threading
+import time
 from datetime import date
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from prajnatrade.asset_class import is_etf_code
 from prajnatrade.snapshot import parse_iso_date
 
 TENCENT = "tencent-day-v1"
+TDX_DAILY = "tdx-g4day-v1"
 SZSE_MONTH = "szse-calendar-month-v1"
+SZSE_HALT_1798 = "szse-halt-1798-v1"
+SSE_STATUS = "sse-etf-status-v1"
 BAOSTOCK = "baostock-day-v1"
 EXCHANGE_RECORDS = "exchange-records-v1"
 MARKET_EVIDENCE_KINDS = frozenset({"exchange_calendar", "price_archive", "security_profile", "trading_status"})
 _PROVIDER_KINDS = {
-    TENCENT: {"price_archive"}, BAOSTOCK: {"price_archive"},
-    SZSE_MONTH: {"exchange_calendar"}, EXCHANGE_RECORDS: MARKET_EVIDENCE_KINDS,
+    TENCENT: {"price_archive"},
+    TDX_DAILY: {"price_archive"},
+    BAOSTOCK: {"price_archive"},
+    SZSE_MONTH: {"exchange_calendar"},
+    SZSE_HALT_1798: {"trading_status"},
+    SSE_STATUS: {"trading_status"},
+    EXCHANGE_RECORDS: MARKET_EVIDENCE_KINDS,
 }
 _PREFIX = {"SSE": "sh", "SZSE": "sz"}
-_TENCENT_HOSTS = ("https://web.ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg", "https://ifzq.gtimg.cn")
+TENCENT_HOSTS = ("https://web.ifzq.gtimg.cn", "https://proxy.finance.qq.com/ifzqgtimg", "https://ifzq.gtimg.cn")
 _SZSE_CALENDAR_URL = "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList"
 _OHLC = ("open", "high", "low", "close")
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_EASTMONEY_MIN_INTERVAL = 1.55
+_SZSE_MIN_INTERVAL = 1.0
+_DEFAULT_HOST_MIN_INTERVAL = 0.15
+_EASTMONEY_LOCK = threading.Lock()
+_HOST_LOCKS: dict[str, threading.Lock] = {}
+_HOST_LOCKS_GUARD = threading.Lock()
+_LAST_REQUEST_AT: dict[str, float] = {}
+
+
+class ProviderHTTPError(ValueError):
+    """HTTP error carrying the status code returned by the provider."""
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def market_query(kind: str, provider: str, request: dict, *, etf: bool = False) -> tuple[str, str, str]:
@@ -85,25 +118,133 @@ class _NoRedirect(HTTPRedirectHandler):
         raise ValueError("Provider redirects are not accepted.")
 
 
-def fetch_provider_response(url: str, params: dict, referer: str, *, body: dict | None = None) -> bytes:
+def ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+        ctx.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
+    return ctx
+
+
+def _is_eastmoney_host(host: str) -> bool:
+    normalized = host.lower()
+    return normalized == "pdf.dfcfw.com" or normalized == "eastmoney.com" or normalized.endswith(".eastmoney.com")
+
+
+def _host_throttle(host: str) -> tuple[str, threading.Lock, float]:
+    normalized = host.lower()
+    if _is_eastmoney_host(normalized):
+        return "eastmoney", _EASTMONEY_LOCK, _EASTMONEY_MIN_INTERVAL
+    with _HOST_LOCKS_GUARD:
+        lock = _HOST_LOCKS.setdefault(normalized, threading.Lock())
+    interval = _SZSE_MIN_INTERVAL if normalized.endswith(".szse.cn") or normalized == "szse.cn" else _DEFAULT_HOST_MIN_INTERVAL
+    return normalized, lock, interval
+
+
+def _is_retryable_http_error(error: HTTPError) -> bool:
+    return error.code in _RETRYABLE_STATUS_CODES
+
+
+def fetch_provider_response(
+    url: str,
+    params: dict,
+    referer: str,
+    *,
+    body: dict | None = None,
+    timeout: int = 20,
+    max_retries: int = 3,
+) -> bytes:
     """Read fixed provider URLs; test routing never falls back to the external network."""
+    if max_retries < 1:
+        raise ValueError("max_retries must be at least 1.")
+    original = urlsplit(url)
+    host = original.hostname or ""
     override = provider_test_url()
-    if override:
-        original = urlsplit(url)
-        url = f"{override}/{original.netloc}{original.path}"
+    request_url = f"{override}/{original.netloc}{original.path}" if override else url
     if params:
-        url += "?" + urlencode(params)
-    headers = {"Referer": referer, "User-Agent": "Mozilla/5.0"}
+        request_url += "?" + urlencode(params)
+    headers = {
+        "Referer": referer,
+        "User-Agent": _BROWSER_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Connection": "close",
+    }
     data = None
     if body is not None:
         data = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
         headers["Content-Type"] = "application/json"
-    opener = build_opener(*([ProxyHandler({})] if override else []), _NoRedirect())
-    try:
-        with opener.open(Request(url, data=data, headers=headers), timeout=20) as response:
-            return response.read()
-    except OSError as error:
-        raise ValueError(f"Could not acquire market response from {url}: {error}") from error
+    handlers = [*([ProxyHandler({})] if override else []), HTTPSHandler(context=ssl_context()), _NoRedirect()]
+    opener = build_opener(*handlers)
+    throttle_active = (not override) or os.environ.get("PRAJNATRADE_TEST_ENABLE_THROTTLE") == "1"
+    bucket, lock, min_interval = _host_throttle(host)
+
+    last_error: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        with lock:
+            if throttle_active:
+                last_at = _LAST_REQUEST_AT.get(bucket)
+                if last_at is not None:
+                    wait = min_interval - (time.monotonic() - last_at)
+                    if wait > 0:
+                        time.sleep(wait)
+            try:
+                with opener.open(Request(request_url, data=data, headers=headers), timeout=timeout) as response:
+                    return response.read()
+            except HTTPError as error:
+                last_error = error
+                if not _is_retryable_http_error(error):
+                    raise ProviderHTTPError(
+                        f"Could not acquire market response from {request_url}: HTTP {error.code}",
+                        status_code=error.code,
+                    ) from error
+                if attempt == max_retries:
+                    raise ProviderHTTPError(
+                        f"Could not acquire market response from {request_url}: HTTP {error.code}",
+                        status_code=error.code,
+                    ) from error
+            except (
+                http.client.RemoteDisconnected,
+                http.client.IncompleteRead,
+                ssl.SSLError,
+                TimeoutError,
+                ConnectionError,
+                URLError,
+                OSError,
+            ) as error:
+                last_error = error
+                if attempt == max_retries:
+                    raise ValueError(f"Could not acquire market response from {request_url}: {error}") from error
+            finally:
+                if throttle_active:
+                    _LAST_REQUEST_AT[bucket] = time.monotonic()
+        time.sleep((0.01 if override else 1.0) * attempt)
+    raise ValueError(f"Could not acquire market response from {request_url}: {last_error}")
+
+
+def fetch_tencent_daily(symbol: str, start: str, end: str, *, etf: bool = False) -> tuple[str, bytes]:
+    """Acquire unadjusted Tencent daily bars rotating across the three verified endpoints."""
+    if not isinstance(symbol, str) or len(symbol) < 3 or symbol[:2] not in ("sh", "sz"):
+        raise ValueError(f"Invalid prefixed Tencent symbol {symbol!r}.")
+    exchange = "SSE" if symbol.startswith("sh") else "SZSE"
+    code = symbol[2:]
+    request = {
+        "exchange": exchange,
+        "symbol": code,
+        "start": start,
+        "end": end,
+        "availability_policy": "etf_after_close_v1" if etf else "session_close",
+    }
+    market_query("price_archive", TENCENT, request, etf=etf)
+    if (date.fromisoformat(end) - date.fromisoformat(start)).days > 700:
+        raise ValueError("Tencent daily requests cover at most 700 calendar days each.")
+    for host in TENCENT_HOSTS:
+        source_url = host + "/appstock/app/fqkline/get"
+        try:
+            raw = fetch_provider_response(source_url, {"param": f"{symbol},day,{start},{end},640,"}, "https://gu.qq.com/")
+            decode_market_response("price_archive", TENCENT, request, json.loads(raw), etf=etf)
+        except ValueError:
+            continue
+        return source_url, raw
+    raise ValueError(f"Tencent did not return an unadjusted daily response for {symbol} {start}–{end}.")
 
 
 def fetch_market_response(kind: str, provider: str, request: dict, *, etf: bool = False) -> bytes:
@@ -116,31 +257,37 @@ def fetch_market_response(kind: str, provider: str, request: dict, *, etf: bool 
         return fetch_provider_response(_SZSE_CALENDAR_URL, {"month": f"{target.year}-{target.month}"}, "https://www.szse.cn/")
     if provider != TENCENT:
         raise ValueError(f"{provider} requires a local archived response path.")
-    if (date.fromisoformat(end) - date.fromisoformat(start)).days > 700:
-        raise ValueError("Tencent daily requests cover at most 700 calendar days each.")
     symbol = stock_code(exchange, request["symbol"], etf=etf)
-    for host in _TENCENT_HOSTS:
-        try:
-            raw = fetch_provider_response(host + "/appstock/app/fqkline/get", {"param": f"{symbol},day,{start},{end},640,"}, "https://gu.qq.com/")
-            decode_market_response(kind, provider, request, json.loads(raw), etf=etf)
-        except ValueError:
-            continue
-        return raw
-    raise ValueError(f"Tencent did not return an unadjusted daily response for {symbol} {start}–{end}.")
+    _, raw = fetch_tencent_daily(symbol, start, end, etf=etf)
+    return raw
 
 
 def decode_market_response(kind: str, provider: str, request: dict, payload: dict, *, etf: bool = False) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("A market provider response must be a JSON object.")
     exchange, start, end = market_query(kind, provider, request, etf=etf)
-    if provider == EXCHANGE_RECORDS:
+    if provider in (EXCHANGE_RECORDS, TDX_DAILY, SZSE_HALT_1798, SSE_STATUS):
         if payload.get("exchange", exchange) != exchange or payload.get("symbol", request.get("symbol")) != request.get("symbol"):
             raise ValueError("Archived exchange record identity differs from its request.")
-        if kind == "price_archive" and isinstance(payload.get("records"), list):
-            return {**payload, "records": [
-                {**{key: payload.get(key) for key in ("price_basis", "volume_unit")}, **row}
-                if isinstance(row, dict) else row for row in payload["records"]
-            ]}
+        if kind == "price_archive":
+            records = payload.get("records")
+            if not isinstance(records, list):
+                raise ValueError(f"Price archive for {provider} requires a records list.")
+            defaults = (
+                {"price_basis": "unadjusted", "volume_unit": "shares"}
+                if provider == TDX_DAILY
+                else {key: payload.get(key) for key in ("price_basis", "volume_unit")}
+            )
+            return {
+                **payload,
+                "records": [
+                    {**defaults, **row} if isinstance(row, dict) else row
+                    for row in records
+                ],
+            }
+        if kind == "trading_status" and provider in (SZSE_HALT_1798, SSE_STATUS):
+            if not isinstance(payload.get("records"), list):
+                raise ValueError(f"Trading status archive for {provider} requires a records list.")
         return payload
     if provider == SZSE_MONTH:
         return _szse_month(payload, start, end)
