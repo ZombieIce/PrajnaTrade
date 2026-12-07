@@ -300,7 +300,8 @@ def value_carry_forward_session(
     close_cutoff = datetime.combine(
         datetime.fromisoformat(day).date(), time(23, 59, 59), tzinfo=CN_TZ
     )
-    for symbol in ETF_SYMBOLS:
+    symbols = ETF_SYMBOLS if set(shares) == set(ETF_SYMBOLS) else tuple(shares)
+    for symbol in symbols:
         quantity = float(shares[symbol])
         state = carry_states[symbol]
         row = raw_bars.get((day, symbol))  # type: ignore[arg-type]

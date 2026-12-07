@@ -202,6 +202,10 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     )
     release_overview.add_argument("--output", required=True, type=Path)
     release_overview.add_argument("--html", type=Path)
+    release_overview.add_argument(
+        "--benchmark-release",
+        help="default benchmark within the requested set (default: first sorted release ID)",
+    )
 
     release_status_parser = release_commands.add_parser(
         "status", help="show the artifact fingerprints, admission and lifecycle timeline"
@@ -455,15 +459,23 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     sync_data = data_commands.add_parser("sync", help="archive offline evidence and publish a Parquet build")
     sync_data.add_argument("--data-root", required=True, type=Path)
     sync_data.add_argument("--input", required=True, type=Path)
+    sync_pool = data_commands.add_parser("sync-pool", help="acquire settled ETF bars with archived exchange prerequisites")
+    sync_pool.add_argument("--data-root", required=True, type=Path)
+    sync_pool.add_argument("--pool", required=True, type=Path)
+    sync_pool.add_argument("--start", required=True)
+    sync_pool.add_argument("--through")
     for action, help_text in (
         ("verify", "verify archived evidence and a Parquet build"),
         ("export-snapshot", "export a verified build in the Snapshot JSON format"),
+        ("export-shadow-feed", "export ETF market rows through D with the confirmed next session"),
     ):
         replay_action = data_commands.add_parser(action, help=help_text)
         replay_action.add_argument("--data-root", required=True, type=Path)
         replay_action.add_argument("--build-id", help="pin this build instead of the current one")
-        if action == "export-snapshot":
+        if action in ("export-snapshot", "export-shadow-feed"):
             replay_action.add_argument("--output", required=True, type=Path)
+            if action == "export-shadow-feed":
+                replay_action.add_argument("--through-date", required=True)
         else:
             replay_action.add_argument(
                 "--warmup-sessions", type=int, default=0,
@@ -1320,10 +1332,16 @@ def _main(argv: Sequence[str] | None, *, agent_only: bool) -> int:
 
                 if args.data_command == "sync":
                     result = local_data.sync(args.data_root, args.input)
+                elif args.data_command == "sync-pool":
+                    result = local_data.sync_pool(args.data_root, args.pool, args.start, args.through)
                 elif args.data_command == "verify":
                     result = local_data.verify(
                         args.data_root, args.build_id, warmup_sessions=args.warmup_sessions,
                         signal_cutoff=args.signal_cutoff,
+                    )
+                elif args.data_command == "export-shadow-feed":
+                    result = local_data.export_shadow_feed(
+                        args.data_root, args.output, args.through_date, args.build_id,
                     )
                 else:
                     result = local_data.export_snapshot(args.data_root, args.output, args.build_id)
@@ -1704,6 +1722,7 @@ def _release_command(args: argparse.Namespace) -> int:
             result = write_overview(
                 args.project, args.store, args.ledger, args.data,
                 args.release_ids, args.output, html=args.html,
+                benchmark_release=args.benchmark_release,
             )
         elif args.release_command == "status":
             result = release.status(args.store, args.release_id, args.as_of)

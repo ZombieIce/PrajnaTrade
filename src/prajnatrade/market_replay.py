@@ -6,7 +6,8 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from itertools import combinations
 
-from prajnatrade.data_replay import Evidence, evidence_instant
+from prajnatrade.asset_class import ETF, asset_class
+from prajnatrade.data_replay import DIVIDEND_QUERY, Evidence, evidence_instant
 from prajnatrade.market_provider import (
     MARKET_EVIDENCE_KINDS,
     TENCENT,
@@ -24,10 +25,15 @@ from prajnatrade.snapshot import (
 from prajnatrade.trading_status import halt_covers_session
 
 MARKET_REPLAY_VERSION = "main-board-market-replay-v1"
+ETF_REPLAY_VERSION = "cn-etf-market-replay-v1"
+MARKET_REPLAY_VERSIONS = (MARKET_REPLAY_VERSION, ETF_REPLAY_VERSION)
 _IPO_REGISTRATION = "2023-04-10"
 _CURRENT_RULES = "2026-07-06"
 _EARLIEST_RULE = "2016-01-08"
 _TICK = Decimal("0.01")
+_ETF_TICK = Decimal("0.001")
+_ETF_LIMIT_RATES = (Decimal("0.10"), Decimal("0.20"))
+_BEFORE_LISTING = "before_listing_date"
 _DAILY_RATE = Decimal("0.10")
 _RULE_SOURCES = {
     "SSE-main-board-legacy": "https://www.sse.com.cn/aboutus/mediacenter/hotandd/c/c_20150912_3988628.shtml",
@@ -50,6 +56,10 @@ class Observation:
     @property
     def id(self) -> str:
         return self.item.metadata["id"]
+
+
+def market_replay_version(stock_pool: dict) -> str:
+    return ETF_REPLAY_VERSION if asset_class(stock_pool) == ETF else MARKET_REPLAY_VERSION
 
 
 def uses_provider_market(evidence: list[Evidence]) -> bool:
@@ -89,7 +99,7 @@ def _array(payload: dict, field: str, item: Evidence) -> list:
     return records
 
 
-def _source_observations(securities: dict[str, str], evidence: list[Evidence]):
+def _source_observations(securities: dict[str, str], evidence: list[Evidence], *, etf: bool = False):
     calendars, records, profiles = defaultdict(list), defaultdict(list), defaultdict(list)
     for item in evidence:
         meta = item.metadata
@@ -99,10 +109,10 @@ def _source_observations(securities: dict[str, str], evidence: list[Evidence]):
         if not meta.get("provider") or not isinstance(meta.get("request"), dict):
             raise ValueError("Provider replay requires provider and request on each market evidence item.")
         provider, request = meta["provider"], meta["request"]
-        exchange, start, end = market_query(kind, provider, request)
+        exchange, start, end = market_query(kind, provider, request, etf=etf)
         if exchange not in securities.values():
             raise ValueError(f"Market request exchange {exchange} is outside this stock pool.")
-        payload = decode_market_response(kind, provider, request, item.payload)
+        payload = decode_market_response(kind, provider, request, item.payload, etf=etf)
         if kind == "exchange_calendar":
             sessions = [_record_day(day, start, end) for day in _array(payload, "sessions", item)]
             if len(set(sessions)) != len(sessions):
@@ -128,6 +138,9 @@ def _source_observations(securities: dict[str, str], evidence: list[Evidence]):
             if row.get("symbol", symbol) != symbol or row.get("exchange", exchange) != exchange:
                 raise ValueError(f"Market row security differs from {exchange} {symbol}.")
             day = _record_day(row.get("date"), start, end)
+            selection = meta.get("selection")
+            if selection is not None and not selection["start"] <= day <= selection["end"]:
+                continue
             if day in seen:
                 raise ValueError(f"Duplicate market record for {symbol} on {day} in evidence {meta['id']}.")
             seen.add(day)
@@ -222,6 +235,41 @@ def _decision(exchange: str, day: str, observed: list[Observation], profile: lis
         return {**band, "reason": str(error)}
 
 
+def _decision_etf(exchange: str, day: str, observed: list[Observation], profile: list[Observation]) -> dict:
+    band = {"state": "unknown", "rule": f"{exchange}-etf-daily-limit", "rule_source": None,
+            "tick": float(_ETF_TICK), "rounding": "half_up"}
+    try:
+        board, listing, source = (_consensus(profile, field) for field in ("board", "listing_date", "rule_source"))
+        rate = _consensus(profile, "price_limit_rate", numeric=True)
+        if board is None:
+            raise ValueError("missing_etf_listing_profile")
+        if board != "etf":
+            raise ValueError("outside_etf_scope")
+        if not listing:
+            raise ValueError("missing_etf_listing_date")
+        if rate is None or not isinstance(source, str) or not source.strip():
+            raise ValueError("missing_etf_price_limit_rule")
+        if rate not in _ETF_LIMIT_RATES:
+            raise ValueError("unsupported_etf_price_limit_rate")
+        band["rule_source"] = source
+        if day < listing:
+            raise ValueError(_BEFORE_LISTING)
+        reference = _consensus(observed, "price_reference", numeric=True)
+        if reference is None:
+            raise ValueError("missing_exchange_price_reference")
+        if reference % _ETF_TICK:
+            raise ValueError("off_tick_exchange_price_reference")
+        lower, upper = ((reference * multiplier).quantize(_ETF_TICK, rounding=ROUND_HALF_UP) for multiplier in (
+            1 - rate, 1 + rate,
+        ))
+        lower = max(_ETF_TICK, min(lower, reference - _ETF_TICK))
+        upper = max(upper, reference + _ETF_TICK)
+        return {**band, "state": "bounded", "reference": float(reference), "rate": float(rate),
+                "lower": float(lower), "upper": float(upper)}
+    except (ValueError, InvalidOperation) as error:
+        return {**band, "reason": str(error)}
+
+
 def _calendar_state(observations: list[Observation]) -> str:
     states = {entry.row["open"] for entry in observations}
     if len(states) > 1:
@@ -285,7 +333,9 @@ def _volumes_agree(left: tuple[Observation, dict], right: tuple[Observation, dic
     return abs(left_volume - right_volume) <= tolerance
 
 
-def _choose_quote(candidates: list[tuple[Observation, dict]], status: str | None) -> tuple[Observation, dict]:
+def _choose_quote(
+    candidates: list[tuple[Observation, dict]], status: str | None, tick: Decimal = _TICK,
+) -> tuple[Observation, dict]:
     if not candidates:
         raise ValueError("missing_price_archive")
     if any(entry.row.get("status") == "suspended" for entry, _ in candidates):
@@ -299,7 +349,7 @@ def _choose_quote(candidates: list[tuple[Observation, dict]], status: str | None
         raise ValueError("conflicting_volume")
     if quote["low"] > min(quote["open"], quote["close"]) or quote["high"] < max(quote["open"], quote["close"]):
         raise ValueError("invalid_daily_ohlc_range")
-    if any(quote[key] % _TICK for key in _OHLC):
+    if any(quote[key] % tick for key in _OHLC):
         raise ValueError("off_tick_daily_quote")
     return source, quote
 
@@ -308,6 +358,8 @@ def _quote_availability(source: Observation, day: str) -> str:
     earliest = day + "T15:00:00+08:00"
     archive = source.item.metadata["available_at"]
     explicit = source.row.get("close_available_at")
+    if explicit is None and source.item.metadata["request"].get("availability_policy") == "etf_after_close_v1":
+        explicit = day + "T15:31:00+08:00"
     if explicit is None and source.item.metadata["request"].get("availability_policy") == "session_close":
         explicit = earliest
     available = explicit if explicit is not None else archive
@@ -336,7 +388,7 @@ def _notice_availability(notice: Observation) -> str:
     return observed
 
 
-def _session(symbol, day, observed, profiles, calendar_items, band, prior, calendar_state):
+def _session(symbol, day, observed, profiles, calendar_items, band, prior, calendar_state, tick=_TICK, *, require_status=False):
     items = [entry.item for entry in [*observed, *profiles, *calendar_items]]
     if prior is not None:
         items.append(prior[1])
@@ -349,6 +401,8 @@ def _session(symbol, day, observed, profiles, calendar_items, band, prior, calen
         if calendar_state != "open":
             raise ValueError(f"exchange_calendar_{calendar_state}")
         status, notice, halt = _status(observed, day)
+        if require_status and status is None:
+            raise ValueError("trading_status_evidence_missing")
         candidates = _quote_candidates(observed)
         if status == "suspended":
             for source, quote in candidates:
@@ -360,7 +414,7 @@ def _session(symbol, day, observed, profiles, calendar_items, band, prior, calen
             if prior is not None:
                 row["previous_close"] = float(prior[0])
             return row, None, prior
-        source, quote = _choose_quote(candidates, status)
+        source, quote = _choose_quote(candidates, status, tick)
         if band["state"] == "unknown":
             raise ValueError(band["reason"])
         if band["state"] == "bounded" and (float(quote["low"]) < band["lower"] or float(quote["high"]) > band["upper"]):
@@ -378,7 +432,7 @@ def _session(symbol, day, observed, profiles, calendar_items, band, prior, calen
                    open_source={"source": source.item.metadata["source"], "evidence_id": source.id})
         if band["state"] == "bounded":
             row["price_limits"] = {**{field: band[field] for field in ("lower", "upper")},
-                                   "evidence": f"{band['rule']}; tick=0.01; round=half_up; " + ",".join(row["evidence_ids"])}
+                                   "evidence": f"{band['rule']}; tick={band['tick']}; round=half_up; " + ",".join(row["evidence_ids"])}
             if raw_prior is not None and band["reference"] != float(raw_prior):
                 row["ex_right_reference"] = band["reference"]
         if status == "partial_halt":
@@ -412,37 +466,176 @@ def _gap(symbol: str, day: str, reason: str, evidence_ids: list[str]) -> dict:
             "evidence_ids": evidence_ids}
 
 
-def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tuple[list[dict], list[dict], dict]:
+def _etf_dividend_blockers(securities: dict[str, str], evidence: list[Evidence], first: str, last: str) -> list[dict]:
+    queries, events = defaultdict(list), defaultdict(list)
+    for item in evidence:
+        kind, payload = item.metadata["kind"], item.payload
+        if kind == DIVIDEND_QUERY:
+            symbol = payload.get("symbol")
+            if symbol not in securities:
+                raise ValueError(f"Dividend query {item.metadata['id']} is outside this stock pool.")
+            if payload.get("status") not in ("no_events", "error") or payload.get("events") != []:
+                raise ValueError(f"Dividend query {item.metadata['id']} requires status no_events or error and an empty events array.")
+            start, end = (parse_iso_date(payload.get(field)) for field in ("start", "end"))
+            queries[symbol].append((item, payload["status"], start <= first and last <= end))
+        elif kind == "dividend_announcement":
+            events[payload.get("symbol")].append(item)
+    blockers = []
+    for symbol in sorted(securities):
+        found, asked = events[symbol], queries[symbol]
+        clean = [item for item, status, covers in asked if status == "no_events" and covers]
+        if any(status == "error" for _, status, _ in asked):
+            reason, items = "dividend_query_failed", [item for item, status, _ in asked if status == "error"]
+        elif asked and not clean:
+            reason, items = "dividend_query_coverage_incomplete", [item for item, _, _ in asked]
+        elif clean and found:
+            reason, items = "dividend_query_conflicts_with_events", [*clean, *found]
+        # Event-only imports still undergo economic/date validation in data_replay.
+        # They cannot stand in for an explicitly failed or incomplete range query.
+        elif clean or any(item.payload.get("stage") == "implementation" and item.payload.get("ex_date") for item in found):
+            continue
+        else:
+            reason, items = "dividend_evidence_missing", []
+        blockers.append(_gap(symbol, first, reason, sorted(item.metadata["id"] for item in items)))
+    return blockers
+
+
+def _etf_share_adjustment_blockers(evidence: list[Evidence], bars: list[dict]) -> list[dict]:
+    """A split or consolidation needs an exchange reference that reflects its ratio."""
+    rows = {(row["symbol"], row["date"]): row for row in bars}
+    blockers = []
+    for item in evidence:
+        if item.metadata["kind"] != "share_adjustment_announcement":
+            continue
+        payload = item.payload
+        symbol, day = payload.get("symbol"), payload.get("ex_date")
+        row = rows.get((symbol, day))
+        if row is None or row["trading_status"] == "suspended":
+            continue
+        ids = sorted({*row["evidence_ids"], item.metadata["id"]})
+        reference = row.get("ex_right_reference")
+        if reference is None or row.get("previous_close") is None:
+            blockers.append(_gap(symbol, day, "share_adjustment_reference_unverified", ids))
+            continue
+        expected = Decimal(str(row["previous_close"])) / _numeric(payload.get("ratio"), "share ratio")
+        if abs(Decimal(str(reference)) - expected) > 2 * _ETF_TICK:
+            blockers.append(_gap(symbol, day, "share_adjustment_reference_mismatch", ids))
+    return blockers
+
+
+def _etf_evidence_blockers(securities, evidence, calendars, profiles, observed, sessions) -> tuple[list[dict], set[str]]:
+    """Name each missing class of authoritative ETF evidence instead of leaving per-day noise."""
+    first, last = sessions[0], sessions[-1]
+    blockers, unevidenced = [], set()
+    for exchange in sorted(set(securities.values())):
+        if not any(key[0] == exchange for key in calendars):
+            blockers.append(_gap(exchange, first, "exchange_calendar_evidence_missing", []))
+    archived = {
+        symbol for (symbol, _), entries in observed.items()
+        if any(entry.item.metadata["kind"] == "price_archive" for entry in entries)
+    }
+    noticed = {
+        entry.item.metadata["request"].get("symbol") for entries in observed.values() for entry in entries
+        if entry.item.metadata["kind"] == "trading_status"
+    }
+    for symbol in sorted(securities):
+        missing = None
+        if not profiles[symbol]:
+            missing = "etf_listing_profile_missing"
+        elif symbol not in archived:
+            missing = "unadjusted_daily_bars_missing"
+        elif symbol not in noticed:
+            missing = "trading_status_evidence_missing"
+        if missing:
+            unevidenced.add(symbol)
+            blockers.append(_gap(symbol, first, missing, []))
+    return [*blockers, *_etf_dividend_blockers(securities, evidence, first, last)], unevidenced
+
+
+def require_calendar_coverage(stock_pool: dict, evidence: list[Evidence], start: str, through: str) -> None:
+    """Reject missing or disagreeing natural days at either edge of a requested interval."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    for day in _days(start, through):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states not in ({"open"}, {"closed"}):
+            raise ValueError(f"Missing or conflicting independent calendar coverage on {day}.")
+
+
+def next_confirmed_session(stock_pool: dict, evidence: list[Evidence], through: str) -> str:
+    """Require independent, uninterrupted exchange coverage before choosing the next open."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    last = max((day for _, day in calendars), default=through)
+    first = (date.fromisoformat(through) + timedelta(days=1)).isoformat()
+    for day in _days(first, last):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states == {"open"}:
+            return day
+        if states != {"closed"}:
+            break
+    raise ValueError(f"Missing independent next-session calendar coverage after {through}.")
+
+
+def latest_confirmed_session(stock_pool: dict, evidence: list[Evidence], through: str) -> str:
+    """Resolve the latest settled session without guessing weekends or exchange holidays."""
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    first = min((day for _, day in calendars), default=through)
+    for day in reversed(list(_days(first, through))):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in set(securities.values())}
+        if states == {"open"}:
+            return day
+        if states != {"closed"}:
+            break
+    raise ValueError(f"Missing independent settled-session calendar coverage through {through}.")
+
+
+def normalize_provider_market(
+    stock_pool: dict, evidence: list[Evidence], *, market_through: str | None = None,
+) -> tuple[list[dict], list[dict], dict]:
     """Align independent price, listing, status and exchange-calendar evidence."""
     securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    etf = asset_class(stock_pool) == ETF
+    tick = _ETF_TICK if etf else _TICK
     for symbol, exchange in securities.items():
-        stock_code(exchange, symbol)
-    calendars, observed, profiles = _source_observations(securities, evidence)
-    sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
+        stock_code(exchange, symbol, etf=etf)
+    calendars, observed, profiles = _source_observations(securities, evidence, etf=etf)
+    known_sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
+    sessions = [day for day in known_sessions if market_through is None or day <= market_through]
     if not sessions:
         raise ValueError("Provider replay requires an evidenced exchange trading calendar.")
     span = {"start": sessions[0], "end": sessions[-1]}
     bars, calendar, decisions, gaps, export_blockers = [], [], [], [], []
+    for day in known_sessions:
+        items = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
+        calendar.append({"date": day, **_availability(items, max((item.metadata["available_at"] for item in items), key=_stamp))})
+    unevidenced = set()
+    if etf:
+        export_blockers, unevidenced = _etf_evidence_blockers(securities, evidence, calendars, profiles, observed, sessions)
     verified = {symbol: set() for symbol in securities}
     seen = {symbol: set() for symbol in securities}
     prior = {}
     for day in sessions:
         day_calendar = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
-        calendar.append({"date": day, **_availability(day_calendar, max((item.metadata["available_at"] for item in day_calendar), key=_stamp))})
         for symbol, exchange in sorted(securities.items()):
             records = observed.get((symbol, day), [])
             profile = [entry for entry in profiles[symbol] if entry.row["start"] <= day <= entry.row["end"]]
             status_calendar = calendars.get((exchange, day), [])
             if records:
                 seen[symbol].add(day)
-            band = _decision(exchange, day, records, profile, calendars)
+            band = _decision_etf(exchange, day, records, profile) if etf else _decision(exchange, day, records, profile, calendars)
             row, issue, prior[symbol] = _session(
                 symbol, day, records, profile, status_calendar or [Observation(item, {}) for item in day_calendar],
-                band, prior.get(symbol), _calendar_state(status_calendar),
+                band, prior.get(symbol), _calendar_state(status_calendar), tick, require_status=etf,
             )
             bars.append(row)
+            if issue and etf and not records and band.get("reason") == _BEFORE_LISTING:
+                issue = _BEFORE_LISTING
             if issue:
-                gaps.append(_gap(symbol, day, issue, row["evidence_ids"]))
+                blocking = etf and issue != _BEFORE_LISTING
+                if not (blocking and symbol in unevidenced):
+                    (export_blockers if blocking else gaps).append(_gap(symbol, day, issue, row["evidence_ids"]))
             else:
                 verified[symbol].add(day)
             if issue and band["state"] != "unknown":
@@ -454,6 +647,8 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
     # sessions, or skip an interval the exchange calendars never covered.
     session_set = set(sessions)
     for (symbol, day), records in sorted(observed.items()):
+        if market_through is not None and day > market_through:
+            continue
         if day not in session_set:
             export_blockers.append(_gap(symbol, day, "market_record_outside_exchange_sessions", sorted(entry.id for entry in records)))
     for day in _days(sessions[0], sessions[-1]):
@@ -461,6 +656,8 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
             for symbol, exchange in sorted(securities.items()):
                 if (exchange, day) not in calendars:
                     export_blockers.append(_gap(symbol, day, "exchange_calendar_interval_missing", []))
+    if etf:
+        export_blockers.extend(_etf_share_adjustment_blockers(evidence, bars))
     quality = {
         "sessions": len(sessions), "common_range": span,
         "symbol_coverage": {symbol: span.copy() for symbol in sorted(securities)},
@@ -472,6 +669,13 @@ def normalize_provider_market(stock_pool: dict, evidence: list[Evidence]) -> tup
         "price_band_decisions": decisions, "gaps": sorted([*gaps, *export_blockers], key=lambda gap: (gap["date"], gap["symbol"], gap["reason"])),
         "market_export_blockers": export_blockers,
     }
+    if etf:
+        quality["etf_replay"] = {
+            "version": ETF_REPLAY_VERSION, "tick": float(_ETF_TICK), "price_basis": "unadjusted",
+            "execution_convention": "actual-open-lot-v1: next-session open",
+            "intraday_t_plus_0": "not modeled; same-day ETF trading still executes at the next session's actual open",
+            "dividend_tax": "none",
+        }
     return calendar, bars, quality
 
 

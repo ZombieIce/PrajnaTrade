@@ -69,7 +69,7 @@ def synthetic_report(release_id: str) -> dict:
 def test_release_report_shows_summary_and_collapses_precision_and_audit() -> None:
     report = synthetic_report("release-a")
     rendered = render_html(report)
-    assert "#090d16" in rendered
+    assert "Porcelain" in rendered and "Slate Obsidian" in rendered
     assert "Annualized Return (derived)" in rendered and "Calmar Ratio (derived)" in rendered
     assert 'data-series="Candidate"' in rendered and 'data-series="Baseline"' in rendered
     assert "<details>" in rendered and "100000.000000" in rendered.split("<details>", 1)[1]
@@ -170,6 +170,7 @@ def test_chart_handles_empty_and_single_valued_series() -> None:
 
 def test_shadow_management_shows_target_only_position_and_partial_halt() -> None:
     report = synthetic_report("release-a")
+    report["symbols"] = ["511260", "ETF"]
     report["shadow"] = {
         "committed_days": 1, "pauses": [{"date": "2024-01-02", "evidence": [
             {"symbol": "511260", "trading_status": "partial_halt"},
@@ -242,9 +243,11 @@ def test_overview_cli_uses_verified_history_for_halt_hints(tmp_path, monkeypatch
     from prajnatrade.shadow import Ledger
 
     release_id, date = "release-a", "2024-01-02"
+    symbols = ["511260", "159612", "159985"]
+    execution = {"symbol_order": symbols}
     ledger = Ledger(tmp_path / "ledger")
     frozen = {
-        "version_id": release_id, "date": date,
+        "version_id": release_id, "date": date, "execution": execution,
         "session": {"raw_bars": {
             "511260": {"trading_status": "partial_halt", "unrelated": "RAW_SECRET_SENTINEL"},
             "159612": {"trading_status": "trading", "unrelated": "OTHER_RAW_SECRET"},
@@ -288,13 +291,12 @@ def test_overview_cli_uses_verified_history_for_halt_hints(tmp_path, monkeypatch
     ok(cli(*args[:-2]))
     assert output.read_bytes() == old_json
 
-    from prajnatrade.data import ETF_SYMBOLS
-
     next_date = "2024-01-03"
     ledger = Ledger(tmp_path / "ledger")
-    next_frozen = {"version_id": release_id, "date": next_date, "session": {"raw_bars": {
-        symbol: {"trading_status": "trading"} for symbol in ETF_SYMBOLS
-    }}}
+    next_frozen = {
+        "version_id": release_id, "date": next_date, "execution": execution,
+        "session": {"raw_bars": {symbol: {"trading_status": "trading"} for symbol in symbols}},
+    }
     next_hash = snapshot.canonical_hash(next_frozen)
     ledger.freeze_input(release_id, next_date, next_frozen, next_hash)
     next_result = {"version_id": release_id, "date": next_date, "input_hash": next_hash,

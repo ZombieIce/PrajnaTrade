@@ -4,6 +4,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.data_replay import dividend_gaps
 from prajnatrade.decision_window import (
     AFTER_CLOSE_COMMON_POLICY,
@@ -141,7 +142,10 @@ def research_coverage(
     if type(warmup_sessions) is not int or warmup_sessions < 0:
         raise ValueError("Research coverage warmup sessions must be a nonnegative integer.")
     policy = normalize_decision_policy(AFTER_CLOSE_COMMON_POLICY, signal_cutoff=signal_cutoff)
-    historical_dividends = dividend_gaps(rows["dividend_facts"], [row["date"] for row in rows["calendar"]], policy)
+    historical_dividends = dividend_gaps(
+        rows["dividend_facts"], [row["date"] for row in rows["calendar"]], policy,
+        security_class="ETF" if asset_class(manifest["stock_pool"]) == ETF else "A_share",
+    )
     gaps = _market_and_cash_gaps(manifest, historical_dividends)
     gaps.extend(_observation_gaps(manifest, rows, policy, gaps))
     sources = {

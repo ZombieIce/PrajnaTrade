@@ -90,6 +90,7 @@ from typing import Any
 import pandas as pd
 
 from prajnatrade import dividend, release, shadow_calendar, snapshot
+from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.backtest import _validate_weights
 from prajnatrade.container_executor import executor_from_config
 from prajnatrade.data import CASH, ETF_SYMBOLS
@@ -343,9 +344,11 @@ class Feed:
         self.stock_pool = payload.get("stock_pool")
         self.symbols = tuple(ETF_SYMBOLS)
         if "stock_pool" in payload:
-            if is_real or payload.get("raw_price_basis") != "unadjusted":
-                raise ValueError("A stock Shadow feed requires synthetic unadjusted raw prices.")
             self.symbols = tuple(snapshot.stock_pool_lots(self.stock_pool))
+            if payload.get("raw_price_basis") != "unadjusted" or (
+                is_real and (not is_v3 or asset_class(self.stock_pool) != ETF)
+            ):
+                raise ValueError("A real custom Shadow feed requires schema 3 unadjusted cn_etf prices.")
         if (
             not isinstance(symbols, list)
             or any(not isinstance(symbol, str) for symbol in symbols)
@@ -1114,14 +1117,15 @@ class Ledger:
         ).fetchone()
         return dict(row) if row is not None else None
 
-    def opening_account(self, version_id: str, artifact_hash: str) -> dict[str, Any] | None:
+    def opening_account(self, version_id: str, artifact_hash: str | None) -> dict[str, Any] | None:
+        """Verify stored balances; execution additionally checks the release artifact."""
         row = self.connection.execute(
             "SELECT artifact_hash, opening_account_id, account_json "
             "FROM opening_account_bindings WHERE version_id = ?", (version_id,),
         ).fetchone()
         if row is None:
             return None
-        if row["artifact_hash"] != artifact_hash:
+        if artifact_hash is not None and row["artifact_hash"] != artifact_hash:
             raise _integrity("The opening account is bound to another release artifact.")
         try:
             return verify_opening_account(json.loads(row["account_json"]), row["opening_account_id"])
@@ -1527,6 +1531,7 @@ def open_account(
             not isinstance(universe, Mapping)
             or universe.get("stock_pool") != account["stock_pool"]
             or artifact["scope"] != account["scope"]
+            or artifact["admission"]["calendar"]["data_kind"] != account["scope"]
         ):
             raise ValueError("The opening account scope and stock pool must match the release.")
         if (
@@ -1720,6 +1725,16 @@ def _corrections_context(store: str | Path) -> dict[str, Any]:
     }
 
 
+def _period_kind(committed_at: str, session: str, next_session: str | None) -> str:
+    if next_session is None:
+        return "unclassified_calendar_horizon"
+    if not _before(committed_at, _session_close(session)) and _before(
+        committed_at, _session_open(next_session),
+    ):
+        return "postapproval_forward_observation"
+    return "historical_reconciliation"
+
+
 def write_report(
     ledger: str | Path, version_id: str, output: str | Path
 ) -> dict[str, Any]:
@@ -1746,8 +1761,16 @@ def write_report(
         }
         for day in days
     ]
+    for entry in entries:
+        frozen = database.verified_input(version_id, entry["date"])["input"]
+        pool = frozen["execution"]["execution_rules"].get("stock_universe", {}).get("stock_pool")
+        if entry["result"]["scope"] == "real" and pool is not None and asset_class(pool) == ETF:
+            entry["period_kind"] = _period_kind(
+                entry["committed_at"], entry["date"], frozen["session"]["next_session"],
+            )
     summary = report_summary(entries, progress)
-    scope = days[0]["result"]["scope"] if days else REPORT_SCOPE
+    opening = database.opening_account(version_id, None) if not days else None
+    scope = days[0]["result"]["scope"] if days else opening["scope"] if opening is not None else REPORT_SCOPE
     report = {
         "schema_version": SCHEMA_VERSION,
         "kind": REPORT_KIND,
@@ -2057,12 +2080,12 @@ def report_valuation(
         return None
     if policy != CARRY_FORWARD_SUSPENDED_VALUATION:
         raise ValueError(f"Unsupported frozen valuation policy {policy!r}.")
-    initial = {symbol: CarryState().to_dict() for symbol in ETF_SYMBOLS}
+    initial = {symbol: CarryState().to_dict() for symbol in shares}
     trusted_prior = initial if carry_state is None else carry_state
     if prior.get("carry_states") != trusted_prior:
         raise ValueError(f"Carry-forward state differs from the prior verified day on {date}.")
-    states = {symbol: CarryState.from_dict(trusted_prior[symbol]) for symbol in ETF_SYMBOLS}
-    actions = {symbol: [] for symbol in ETF_SYMBOLS}
+    states = {symbol: CarryState.from_dict(trusted_prior[symbol]) for symbol in shares}
+    actions = {symbol: [] for symbol in shares}
     for action in frozen["session"]["corporate_actions"]:
         if prior["positions"].get(action["symbol"], 0) > _EPSILON:
             if not available_by(action, _session_open(date)) or not _terms_valid(action):
@@ -2081,7 +2104,7 @@ def report_valuation(
                 raise ValueError(f"Invalid corporate action valuation order on {date}.")
     valued, gaps = value_carry_forward_session(
         date, raw, shares, result["cash"], result["dividends"]["receivables"],
-        {symbol: [] for symbol in ETF_SYMBOLS}, states, actions,
+        {symbol: [] for symbol in shares}, states, actions,
         data_kind=data_kind, schema_version=schema,
     )
     if gaps or valued["nav"] is None:
@@ -2596,6 +2619,29 @@ def compare_histories(
         },
         "per_version": per_version,
     }
+    if feed.data_kind == "real" and feed.stock_pool is not None and asset_class(feed.stock_pool) == ETF:
+        kinds = set()
+        for version_id in requested:
+            classified = {
+                session: _period_kind(
+                    coverage[version_id][session]["committed_at"], session,
+                    feed.sessions[feed.index[session] + 1]
+                    if feed.index[session] + 1 < len(feed.sessions) else None,
+                )
+                for session in chosen
+            }
+            per_version[version_id]["period_kinds"] = classified
+            kinds.update(classified.values())
+        document["period_kind"] = (
+            next(iter(kinds)) if len(kinds) == 1
+            else "mixed_forward_and_historical_reconciliation" if kinds
+            else "not_run"
+        )
+        document["evidence_statement"] = (
+            "Period labels describe ledger timing, not verified production sources. "
+            "Invented real-path fixtures verify synthetic mechanisms only; historical "
+            "reconciliation is not real forward observation."
+        )
     return document
 
 
@@ -2960,15 +3006,19 @@ def _execution_settings(
         try:
             stock_pool = universe["stock_pool"]
             stock_lots = snapshot.stock_pool_lots(stock_pool)
+            etf_pool = asset_class(stock_pool) == ETF
             if (
-                artifact["scope"] != "synthetic"
+                (
+                    artifact["scope"] != "synthetic"
+                    and not (etf_pool and artifact.get("workflow") == release.TRACKING_WORKFLOW)
+                )
                 or "plugin_registry" not in runtime
                 or rule_version != stock_pool["execution_policy"]
-                or val_policy != STRICT_CLOSE_VALUATION
+                or (not etf_pool and val_policy != STRICT_CLOSE_VALUATION)
                 or universe["raw_price_basis"] != "unadjusted"
                 or execution.get("initial_positions")
             ):
-                raise ValueError("Stock Shadow requires a synthetic, cash-start plugin release.")
+                raise ValueError("Custom Shadow requires a scope-matched manual cn_etf or synthetic stock plugin release.")
         except (KeyError, AttributeError, TypeError, ValueError) as error:
             raise _Blocked("RELEASE_INVALID", f"Invalid stock Shadow execution settings: {error}") from error
     if rule_version == ACTUAL_OPEN_LOT_RULES:
@@ -3158,6 +3208,8 @@ def _run_version(
         raise _Blocked("FEED_POOL_MISMATCH", "The Shadow feed stock pool must match the release.")
     account = database.opening_account(release_id, artifact["artifact_hash"])
     if account is not None:
+        if account["scope"] != feed.data_kind or account["stock_pool"] != feed.stock_pool:
+            raise _Blocked("FEED_SCOPE_MISMATCH", "Opening account must match the feed scope and pool.")
         execution.update(initial_cash=account["cash"], opening_account=account)
     try:
         states = {
@@ -3403,7 +3455,7 @@ def _initial_prior(execution: dict[str, Any]) -> dict[str, Any]:
         **(
             {
                 "carry_states": {
-                    symbol: CarryState().to_dict() for symbol in ETF_SYMBOLS
+                    symbol: CarryState().to_dict() for symbol in symbols
                 }
             }
             if execution.get("valuation_policy") == CARRY_FORWARD_SUSPENDED_VALUATION
@@ -4237,6 +4289,7 @@ def _stock_close_dividends(
     fills: Sequence[dict], closing_lots: Mapping,
 ) -> tuple[float, dict[str, Any]]:
     session = body["session"]
+    pool = body["execution"]["execution_rules"]["stock_universe"]["stock_pool"]
     cash, evidence = settle_stock_dividends(
         body["date"], session["dividend_facts"],
         [row for row in body["previous"]["booked_dividends"] if "event_id" in row],
@@ -4244,6 +4297,7 @@ def _stock_close_dividends(
         session["stock_cash_actions"],
         opening_date=session.get("opening_date"),
         opening_entitlements=session.get("opening_entitlements", ()),
+        security_classes=("ETF",) if asset_class(pool) == ETF else ("A_share",),
     )
     if EXTERNAL_CASH_FLOWS in session:
         withheld, evidence = settle_dividend_tax(
@@ -5128,7 +5182,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
     if val_policy == CARRY_FORWARD_SUSPENDED_VALUATION:
         carry_states = {
             symbol: CarryState.from_dict((prior.get("carry_states") or {}).get(symbol))
-            for symbol in ETF_SYMBOLS
+            for symbol in symbols
         }
         nav_point, val_gaps = value_carry_forward_session(
             session,
@@ -5136,7 +5190,7 @@ def _compute_day(body: dict[str, Any], execution: dict[str, Any]) -> dict[str, A
             shares,
             cash,
             receivables,
-            {symbol: [] for symbol in ETF_SYMBOLS},
+            {symbol: [] for symbol in symbols},
             carry_states,
             applied_actions_today,
             data_kind=data_kind,
