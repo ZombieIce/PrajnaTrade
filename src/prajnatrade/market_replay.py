@@ -591,8 +591,29 @@ def latest_confirmed_session(stock_pool: dict, evidence: list[Evidence], through
     raise ValueError(f"Missing independent settled-session calendar coverage through {through}.")
 
 
+def confirmed_sessions(stock_pool: dict, evidence: list[Evidence], start: str, end: str) -> list[str]:
+    """Return every session in [start, end] independently confirmed open by every exchange."""
+    if start > end:
+        return []
+    securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
+    calendars, _, _ = _source_observations(securities, evidence, etf=asset_class(stock_pool) == ETF)
+    exchanges = set(securities.values())
+    open_sessions = []
+    for day in _days(start, end):
+        states = {_calendar_state(calendars.get((exchange, day), [])) for exchange in exchanges}
+        if states == {"open"}:
+            open_sessions.append(day)
+        elif states != {"closed"}:
+            raise ValueError(f"Missing or conflicting independent calendar coverage on {day}.")
+    return open_sessions
+
+
 def normalize_provider_market(
-    stock_pool: dict, evidence: list[Evidence], *, market_through: str | None = None,
+    stock_pool: dict,
+    evidence: list[Evidence],
+    *,
+    market_start: str | None = None,
+    market_through: str | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """Align independent price, listing, status and exchange-calendar evidence."""
     securities = {row["symbol"]: row["exchange"] for row in stock_pool["securities"]}
@@ -602,12 +623,18 @@ def normalize_provider_market(
         stock_code(exchange, symbol, etf=etf)
     calendars, observed, profiles = _source_observations(securities, evidence, etf=etf)
     known_sessions = sorted({day for (_, day), entries in calendars.items() if any(entry.row["open"] for entry in entries)})
-    sessions = [day for day in known_sessions if market_through is None or day <= market_through]
+    sessions = [
+        day for day in known_sessions
+        if (market_start is None or day >= market_start)
+        and (market_through is None or day <= market_through)
+    ]
     if not sessions:
         raise ValueError("Provider replay requires an evidenced exchange trading calendar.")
     span = {"start": sessions[0], "end": sessions[-1]}
     bars, calendar, decisions, gaps, export_blockers = [], [], [], [], []
     for day in known_sessions:
+        if market_start is not None and day < market_start:
+            continue
         items = [entry.item for exchange in sorted(set(securities.values())) for entry in calendars.get((exchange, day), [])]
         calendar.append({"date": day, **_availability(items, max((item.metadata["available_at"] for item in items), key=_stamp))})
     unevidenced = set()
@@ -647,7 +674,7 @@ def normalize_provider_market(
     # sessions, or skip an interval the exchange calendars never covered.
     session_set = set(sessions)
     for (symbol, day), records in sorted(observed.items()):
-        if market_through is not None and day > market_through:
+        if (market_start is not None and day < market_start) or (market_through is not None and day > market_through):
             continue
         if day not in session_set:
             export_blockers.append(_gap(symbol, day, "market_record_outside_exchange_sessions", sorted(entry.id for entry in records)))

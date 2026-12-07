@@ -462,7 +462,7 @@ def build_parser(*, agent_only: bool = False) -> argparse.ArgumentParser:
     sync_pool = data_commands.add_parser("sync-pool", help="acquire settled ETF bars with archived exchange prerequisites")
     sync_pool.add_argument("--data-root", required=True, type=Path)
     sync_pool.add_argument("--pool", required=True, type=Path)
-    sync_pool.add_argument("--start", required=True)
+    sync_pool.add_argument("--start", default=None, help="first date to acquire (optional when updating a synced current build)")
     sync_pool.add_argument("--through")
     for action, help_text in (
         ("verify", "verify archived evidence and a Parquet build"),
