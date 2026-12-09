@@ -1,5 +1,7 @@
 # Coding standards
 
+> **V1 vs V2 scope:** Rules #1, #4, #5, and #8 apply repository-wide. Rules #2, #3, #6, and #7 govern the **frozen V1 surface** (`src/prajnatrade/`, `prajnatrade-agent`, and `issue-17` acceptance artifacts). New V2 modules under `src/prajna_core/` follow [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md) (single `src/prajna_core/adapters/legacy_v1.py` seam, zero circular imports inside `prajna_core`, and three-directory isolation).
+
 Review-axis standards for PrajnaTrade: the judgement calls a reviewer must make,
 not the mechanical ones. Formatting, import order and lint belong to `ruff` and
 CI; this file does not restate them. Where a rule has a mechanical check, it
@@ -54,6 +56,6 @@ names the check instead. Architecture and the test map live in
 
 Reviewed against these plus
 [ADR 0001](docs/adr/0001-synthetic-only-protected-research.md) and the
-[glossary](GLOSSARY.md). Exact commands and formats stay in
-[`README.md`](README.md); test practice stays in
+[glossary](GLOSSARY.md). Legacy V1 commands and formats stay in
+[`docs/legacy-v1-cli.md`](docs/legacy-v1-cli.md); test practice stays in
 [`docs/agents/testing.md`](docs/agents/testing.md).

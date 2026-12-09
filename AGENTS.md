@@ -11,7 +11,9 @@ Use the single-context root `GLOSSARY.md` and `docs/adr/` layout. See `docs/agen
 
 ## Context
 
+- **V2 Architecture:** [docs/architecture/v2-overview.md](docs/architecture/v2-overview.md) and [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md) — `src/prajna_core/` Strangler-Fig layout, ML4T + `a-stock-data` boundaries, and three-directory isolation.
+- **V2 Contracts:** [docs/contracts/README.md](docs/contracts/README.md) — cross-module logical contracts.
+- **Legacy V1 Architecture (Frozen):** [docs/agents/architecture.md](docs/agents/architecture.md) — frozen `src/prajnatrade/` modules, trusted stores, and v1 CLI flows (no new V2 features).
 - **Tests:** [docs/agents/testing.md](docs/agents/testing.md) — how the suite is run and what each test file covers.
-- **Architecture:** [docs/agents/architecture.md](docs/agents/architecture.md) — modules, trusted stores, CLI flows and the test map.
 - **Standards:** [CODING_STANDARDS.md](CODING_STANDARDS.md) — review judgement calls; mechanical rules live in ruff/CI.
 - **Worktrees:** [docs/agents/worktrees.md](docs/agents/worktrees.md) — parallel worktree workflow.

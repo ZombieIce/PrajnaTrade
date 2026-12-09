@@ -1,9 +1,12 @@
-# Architecture map
+# Architecture map (Legacy V1 — Frozen)
 
-A one-page navigation map for PrajnaTrade. Domain terms are defined once in
+> [!IMPORTANT]
+> This map describes the **frozen V1 `src/prajnatrade/` surface**. No new V2 features are added here. For V2 architecture (`src/prajna_core/` Strangler-Fig modules, ML4T + `a-stock-data` integration, and three-directory isolation), see [docs/architecture/v2-overview.md](../architecture/v2-overview.md) and [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md).
+
+A one-page navigation map for PrajnaTrade V1. Domain terms are defined once in
 [`GLOSSARY.md`](../../GLOSSARY.md); the trust/research policy and its rationale
 live in [ADR 0001](../adr/0001-synthetic-only-protected-research.md); exact
-commands and output examples stay in [`README.md`](../../README.md). This page
+commands and output examples stay in [`docs/legacy-v1-cli.md`](../legacy-v1-cli.md). This page
 only says **where things are and which boundary they cross**.
 
 The end-to-end path:
@@ -247,5 +250,5 @@ across files, never mutable state.
   [ADR 0001](../adr/0001-synthetic-only-protected-research.md).
 - Test practice: [`docs/agents/testing.md`](testing.md). Worktree practice:
   [`docs/agents/worktrees.md`](worktrees.md).
-- Commands and worked examples: [`README.md`](../../README.md).
+- Commands and worked examples: [`docs/legacy-v1-cli.md`](../legacy-v1-cli.md).
 - Review judgement calls: [`CODING_STANDARDS.md`](../../CODING_STANDARDS.md).
