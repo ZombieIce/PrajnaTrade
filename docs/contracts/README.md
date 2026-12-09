@@ -14,9 +14,16 @@ Contracts define pure data boundaries between modules so new strategies, data pr
 | `ShadowResult` | `Shadow Engine` (`shadow.py` or future `ml4t-live`) → `Global Shadow` | Engine-agnostic operator read projection carrying mandatory `strategy_id`, `release_id`, `scope`, `data_kind` (`synthetic` / `replay` / `real`), `as_of_session`, `cash`, `positions`, `pending_orders`, `fills`, `nav`, `flow_adjusted_return`, `drawdown`, `run_status`, and `alerts`. Operator/Global Shadow use only — never passed directly into `prajna-retro` or `knowledge/`. |
 | `RedactedEvidenceSummary` | `Trusted Orchestrator` (`E3` / `E4`) → `Knowledge Base` | Strict anti-leakage boundary generated solely by the trusted orchestrator redaction entrypoint: carries mandatory `scope`, `data_kind`, `evidence_level` (`E3` or `E4`), `verdict`, fixed-precision/bucketed aggregate metric deltas, finite structural failure enums, and applicability boundaries. Logs, exceptions, and free text must not carry raw trailing curves, per-session dates/prices, or ledger rows. Legacy research-side `round detail` (`fills.candidate`) is forbidden in V2; Discovery has read-only Recall on published knowledge and cannot write or spoof trusted `E3/E4` entries. Real `E3/E4` write-back is disabled until this trusted entrypoint ships. |
 
+See the [Phase 0 Shadow Runtime Assessment](../architecture/shadow-runtime-assessment.md)
+for the proposed `ShadowResult` field mapping, missing-data behavior, and
+engine-switch acceptance gate.
+
 ## Batch 2 — Deferred Pending Phase 0 Q9 Knowledge Spike
 
 The following logical contracts govern `knowledge/` (outside Git) and remain intentionally unpinned until the Phase 0 open-source survey (`microsoft/RD-Agent` Knowledge Forest, `ml4t-registry-system`, `ml4t-agent-state-memory`) completes. Any storage choice mentioned in early discussions (such as an SQLite experiment index plus Markdown finding cards) is strictly a **candidate option**, not a locked design:
+
+See the [Q9 survey and Batch-2 schema proposal](../research/research-knowledge-base-q9.md)
+for the Phase 0 evidence and recommendations pending maintainer sign-off.
 
 - **`ResearchHypothesis` (`E0`):** market hypothesis, economic mechanism, falsification/kill criteria, lifecycle status.
 - **`ExperimentResult` (`E1`–`E2`):** lightweight index pointer linking `hypothesis_id`, `strategy_id`, `DataSnapshot` build/split hash, parameter digest, key ML4T metrics, and external artifact path under `research_runs/`.
