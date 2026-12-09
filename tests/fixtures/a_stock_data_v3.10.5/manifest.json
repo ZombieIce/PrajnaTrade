@@ -1,0 +1,49 @@
+{
+  "upstream": "https://github.com/simonlin1212/a-stock-data/releases/tag/v3.10.5",
+  "upstream_commit": "0121f1ed0fa44025c13f96cb8b03062b31fc3938",
+  "captured_at": "2026-12-09T13:18:51.301423+00:00",
+  "network": "public read-only requests from maintainer workstation; no credentials/cookies",
+  "fixtures": [
+    {
+      "file": "tencent_sh510300_day.json",
+      "url": "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh510300%2Cday%2C%2C%2C5%2C",
+      "status": 200,
+      "content_type": "text/html; charset=UTF-8",
+      "bytes": 1958,
+      "sha256": "38a3f8066199022c0045d57bd1913cbfc5b77236b9da3ae5d26367d9711f84da"
+    },
+    {
+      "file": "sina_sh510300_qfq.js",
+      "url": "https://finance.sina.com.cn/realstock/company/sh510300/qfq.js",
+      "status": 200,
+      "content_type": "application/x-javascript",
+      "bytes": 1516,
+      "sha256": "8c0ceba440fc7a00f1aaad018dd9066dd930ba6ba32719ce1db48b1d4af0d8fc"
+    },
+    {
+      "file": "szse_calendar_2026-12.json",
+      "url": "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month=2026-12",
+      "status": 200,
+      "content_type": "application/json;charset=UTF-8",
+      "bytes": 1335,
+      "sha256": "eff14d2854c22e96ae1f4fc72cf801480cb8c0315bea556d7da3a2a85dff9d81"
+    },
+    {
+      "file": "eastmoney_600519_dividend.json",
+      "url": "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_SHAREBONUS_DET&columns=ALL&filter=%28SECURITY_CODE%3D%22600519%22%29&pageNumber=1&pageSize=10&sortColumns=EX_DIVIDEND_DATE&sortTypes=-1&source=WEB&client=WEB",
+      "status": 200,
+      "content_type": "text/plain;charset=UTF-8",
+      "bytes": 9444,
+      "sha256": "5c27419c6e9a1cb7a3a12dca69731e4800aa6b03bf0305a067a797ab8110c507"
+    },
+    {
+      "file": "cninfo_600519_announcements.json",
+      "url": "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+      "status": 200,
+      "content_type": "application/json;charset=UTF-8",
+      "bytes": 13722,
+      "sha256": "f4c4355fe4a2acecdd2aec27c71751beb643ca19c2a62e363d402fb7a8e5c8a4",
+      "note": "Public issuer announcement listing response; page size 20, date window 2025-01-01 to 2026-12-09"
+    }
+  ]
+}
