@@ -1,0 +1,41 @@
+name: package imports
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  package-imports:
+    name: Python imports (${{ matrix.install }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        install: [editable, wheel]
+    defaults:
+      run:
+        working-directory: ..
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create a clean environment
+        run: python -m venv "$GITHUB_WORKSPACE/.venv"
+      - name: Install editable project
+        if: matrix.install == 'editable'
+        run: '"$GITHUB_WORKSPACE/.venv/bin/python" -m pip install -e "$GITHUB_WORKSPACE"'
+      - name: Build and install wheel
+        if: matrix.install == 'wheel'
+        run: |
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          wheels="$GITHUB_WORKSPACE/.venv/wheels"
+          "$python" -m pip wheel --no-deps --wheel-dir "$wheels" "$GITHUB_WORKSPACE"
+          "$python" -m pip install "$wheels/"*.whl
+      - name: Import both packages and the V1 bridge outside the checkout
+        run: >-
+          "$GITHUB_WORKSPACE/.venv/bin/python" -I -c
+          'import prajnatrade; import prajna_core; import prajna_core.adapters.legacy_v1'
