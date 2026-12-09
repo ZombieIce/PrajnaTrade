@@ -14,6 +14,7 @@ import test_stock_income_cli as income
 import test_suspended_corporate_actions_cli as actions
 import test_suspended_valuation_cli as valuation
 
+from prajnatrade.dividend_facts import normalized_amount
 from prajnatrade.snapshot_baseline import run_partition_strategy
 
 A, B, C, *_ = actual.SYMBOLS
@@ -103,6 +104,7 @@ def _action_rows(payload):
             "kind": "split" if row["type"] == "share_adjustment" else "cash_dividend",
             "ex_date": row["date"],
             "available_at": row["available_at"],
+            "record_date": row.get("record_date"),
             "cash_per_share": row.get("cash_per_share"),
             "pay_date": row.get("pay_date"),
             "ratio": row.get("ratio"),
@@ -113,14 +115,14 @@ def _action_rows(payload):
     ]
 
 
-def _stock_action(data):
-    row = data["dividend_facts"][0]
-    return [{
+def _stock_action(row, *, revision_id="original"):
+    return {
         "symbol": row["symbol"], "event_id": row["event_id"], "kind": "cash_dividend",
+        "revision_id": revision_id,
         "ex_date": row["ex_date"], "available_at": row["available_at"],
         "record_date": row["record_date"], "pay_date": row["pay_date"],
-        "cash_per_share": 2.0,
-    }]
+        "cash_per_share": normalized_amount(row),
+    }
 
 
 def _momentum_intent(data):
@@ -221,14 +223,10 @@ def build_cases(root):
         root / "stock-dividend", dividends.test_record_date_dividend_funds_reinvestment_only_after_receipt,
     )
     data, baseline = result["stock.json"][0]
-    stock_action = _stock_action(data)
     # Submit all terms as supplied, including the missing payment date; do not
     # backdate the later correction to make the comparator's input valid.
-    stock_action.append({
-        **stock_action[0], "revision_id": "correction",
-        "cash_per_share": 2.5, "available_at": data["dividend_facts"][2]["available_at"],
-        "pay_date": data["dividend_facts"][2]["pay_date"],
-    })
+    original, _, correction, *_ = data["dividend_facts"]
+    stock_action = [_stock_action(original), _stock_action(correction, revision_id="correction")]
     yield Case(
         "cash-dividend", "reinvestment-after-payment", "test_stock_dividend_account_cli.py:15",
         data, baseline, {
@@ -320,10 +318,18 @@ def build_cases(root):
     results = _capture_cli(root / "disposal", income.test_actual_lot_tax_and_external_flows_reconcile)
     data, baseline = results["stock.json"][0]
     dates = [row["date"] for row in data["calendar"]]
+    original, _, correction = data["dividend_facts"]
+    stock_action = [
+        _stock_action(original),
+        {
+            **_stock_action(correction, revision_id="correction"),
+            "unsupported_revision": "Post-payment corrections require an explicit forward event",
+        },
+    ]
     yield Case(
         "dividend-disposal-tax", "holding-period-lots", "test_stock_income_cli.py:16", data, baseline, {
             dates[0]: _amounts((STOCK, 1000)), dates[1]: _amounts((STOCK, 1000)),
             dates[4]: _amounts((STOCK, -1000), (OTHER, 500)),
             dates[5]: _amounts((STOCK, -1000)),
-        }, whole_lots=True, native_actions=_stock_action(data), market="cn_stock",
+        }, whole_lots=True, native_actions=stock_action, market="cn_stock",
     )

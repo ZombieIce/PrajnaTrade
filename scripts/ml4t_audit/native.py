@@ -79,12 +79,20 @@ class FixtureStrategy(Strategy):
 
 
 def _corporate_actions(case):
-    rows = []
+    rows, unsupported = [], []
     for action in case.native_actions:
+        identity = {"event_id": action["event_id"], "revision_id": action.get("revision_id", "original")}
+        if action.get("record_date") is not None:
+            unsupported.append({
+                **identity, "field": "record_date", "value": action["record_date"],
+                "reason": "entitlement_at sets the effective posting; it is not a separate record close",
+            })
+        if reason := action.get("unsupported_revision"):
+            unsupported.append({**identity, "field": "revision", "value": action, "reason": reason})
+            continue
         day = action["ex_date"]
         rows.append({
-            "asset": action["symbol"], "event_id": action["event_id"], "source": "synthetic",
-            "revision_id": action.get("revision_id", "original"),
+            **identity, "asset": action["symbol"], "source": "synthetic",
             "action_kind": action["kind"], "currency": "CNY",
             "effective_at": _at(day),
             "available_at": datetime.fromisoformat(action["available_at"]).astimezone(SHANGHAI),
@@ -93,7 +101,13 @@ def _corporate_actions(case):
             "split_ratio": action.get("ratio"), "split_ratio_convention": "new_per_old",
             "share_basis": "post_event" if (action.get("sequence") or 0) > 1 else "pre_event",
         })
-    return pl.DataFrame(rows) if rows else None
+    pool = case.data.get("stock_pool", {})
+    if "dividend_tax_policy" in pool:
+        unsupported.append({
+            "field": "dividend_tax_policy", "value": pool["dividend_tax_policy"],
+            "reason": "No disposal withholding policy in the native corporate action interface",
+        })
+    return (pl.DataFrame(rows) if rows else None), unsupported
 
 
 def run_native(case):
@@ -137,7 +151,7 @@ def run_native(case):
             contract_specs={row["asset"]: ContractSpec(row["asset"], currency="CNY") for row in prices},
         )
 
-    actions = _corporate_actions(case)
+    actions, unsupported_inputs = _corporate_actions(case)
     rejection = None
     try:
         runner = engine(actions)
@@ -181,6 +195,15 @@ def run_native(case):
     return {
         "account": accounts, "fills": fills, "orders": [_order(order) for order in runner.broker.get_orders()],
         "callbacks": strategy.callbacks, "action_input_rejection": rejection,
+        "unsupported_action_inputs": unsupported_inputs,
+        "unsupported_action_outputs": (
+            {
+                "record_entitlements": "No independent record-close eligibility history",
+                "acquisition_lots": "No V1 purpose-tagged lots for disposal withholding",
+                "pending_tax": "No pending disposal withholding ledger",
+                "tax_movements": "No per-lot disposal withholding movements",
+            } if case.data.get("dividend_facts") else {}
+        ),
         "action_observations": result.corporate_actions,
         "entitlements": result.corporate_entitlements,
         "capital_flows": result.to_capital_flows_dataframe().to_dicts(),
