@@ -34,6 +34,18 @@ and `ruff` runs on Linux. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 
+## V2 import boundaries and packaging
+
+`tests/test_import_boundaries.py` runs in `scripts/test.sh fast` and CI. It
+checks static `import` and `from ... import ...` statements in both source
+packages without loading them. V1 cannot import V2; V2 can import V1 only
+through `prajna_core.adapters.legacy_v1`. Imports between V2 modules must be
+acyclic, including dependencies introduced by package re-exports.
+
+The [package imports workflow](../../.github/workflows/package-imports.yml)
+installs the project in fresh editable and wheel environments and imports
+both packages and the bridge from outside the checkout, without `PYTHONPATH`.
+
 ## Fixed-stock Discovery (#115)
 
 `tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
