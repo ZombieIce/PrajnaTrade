@@ -1,6 +1,6 @@
 # ADR 0001 — Synthetic-only protected research with a trusted/research boundary
 
-- **Status:** accepted (issue #17, MVP series)
+- **Status:** superseded for V2 workflows by [ADR 0004](0004-v2-architecture-and-boundaries.md); retained as frozen V1 reference (`issue #17`–`#43`) until `src/prajnatrade/` is retired
 - **Date:** 2026-11-20
 
 ## Context
