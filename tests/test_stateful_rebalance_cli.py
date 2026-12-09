@@ -214,6 +214,9 @@ def _make_bars_and_derived(
     }
 
 
+make_bars_and_derived = _make_bars_and_derived
+
+
 def test_discovery_stateful_rebalance_anchors_zero_trade_and_deferral() -> None:
     sym_a, sym_b = ETF_SYMBOLS[0], ETF_SYMBOLS[1]
     sessions = [
