@@ -18,6 +18,9 @@ Contracts define pure data boundaries between modules so new strategies, data pr
 
 The following logical contracts govern `knowledge/` (outside Git) and remain intentionally unpinned until the Phase 0 open-source survey (`microsoft/RD-Agent` Knowledge Forest, `ml4t-registry-system`, `ml4t-agent-state-memory`) completes. Any storage choice mentioned in early discussions (such as an SQLite experiment index plus Markdown finding cards) is strictly a **candidate option**, not a locked design:
 
+See the [Q9 survey and Batch-2 schema proposal](../research/research-knowledge-base-q9.md)
+for the Phase 0 evidence and recommendations pending maintainer sign-off.
+
 - **`ResearchHypothesis` (`E0`):** market hypothesis, economic mechanism, falsification/kill criteria, lifecycle status.
 - **`ExperimentResult` (`E1`–`E2`):** lightweight index pointer linking `hypothesis_id`, `strategy_id`, `DataSnapshot` build/split hash, parameter digest, key ML4T metrics, and external artifact path under `research_runs/`.
 - **`ResearchFinding` (`E0`–`E4`):** distilled finding record covering valid regimes, failure causes, supporting/contradicting references, and `RedactedEvidenceSummary` lineage.
