@@ -1,0 +1,20 @@
+strategy_id: demo_template
+market: cn_etf
+data_requirements:
+  - universe: [SYNTHETIC_ETF]
+    market: cn_etf
+    data_kinds: [bars, status]
+    frequency: daily
+    price_basis: unadjusted
+    history_range: {start: "2020-01-01", end: "2020-01-31"}
+warmup_sessions: 2
+history_requirements: {bars: 2}
+benchmark: SYNTHETIC_ETF
+plugin_entrypoint: strategy.decision:decide
+parameter_schema:
+  type: object
+  properties:
+    cash_weight: {type: number, minimum: 0, maximum: 1, default: 1}
+  additionalProperties: false
+execution_policy: actual-open-lot-v1
+schedule_policy: {monthly_decision_session: 1}
