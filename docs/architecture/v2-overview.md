@@ -10,7 +10,8 @@
    ├── src/prajnatrade/            # Frozen V1 reference & verified A-share engine
    ├── examples/strategies/
    │   └── demo_template/        # Synthetic-only template strategy for CI & docs
-   ├── .agents/skills/             # ml4t-* + a-stock-data + 3 prajna-* skills
+   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 prajna-research/data/retro)
+   │                               # Upstream ml4t-* & a-stock-data reside in user/env skills outside repo
    └── docs/ & tests/
 
 2. External Private Strategy Workspace (PrajnaStrategies/, --strategies-root)
@@ -25,29 +26,31 @@
    ├── [Trusted Identity Only] PrajnaData/
    │   ├── market_data/            # Raw evidence, fetch credentials, full Parquet Builds
    │   ├── trusted_store/          # 30% Trailing payloads, quota ledger, receipts, releases
-   │   └── shadow_ledgers/         # <strategy_id>/<release_id>/shadow.sqlite + Global HTML
+   │   ├── shadow_ledgers/         # <strategy_id>/<release_id>/shadow.sqlite + Global HTML
+   │   └── knowledge/store/        # Canonical SQLite DB, WAL, backups (authorized intake writer only)
    └── [Discovery Identity Accessible] Materialized Dev View & Research Workspace
        ├── dev_snapshots/          # Materialized 70% Dev-only projections (strips build_id, trailing_hash, full-interval quality)
        ├── research_runs/          # Raw Discovery artifacts, curves, reports per strategy (RW)
-       └── knowledge/              # Personal Research Knowledge Base (RO Recall; E3/E4 writes via trusted orchestrator only)
+       └── knowledge/published/    # Closed read-only E0–E2 Recall projection (cannot write/forge store)
 ```
 
-> **Three-identity permission matrix (`mode 0700` alone is not isolation):**
-> - **Trusted Orchestrator Identity:** Owns `PrajnaData/` (`market_data/`, `trusted_store/`, `shadow_ledgers/`, credentials), materializes `dev_snapshots/`, slices declared `warmup_sessions` / `history_requirements` for Validation and Shadow cold starts, enforces quotas, and emits `RedactedEvidenceSummary`.
-> - **Discovery Research Identity:** `dev_snapshots/` (RO, no trailing hashes/build IDs), own `research_runs/` (RW), published `knowledge/` (RO Recall — cannot write/forge trusted `E3/E4`); raw evidence, full Builds, `trusted_store/`, `shadow_ledgers/`, and credentials are **DENY**.
-> - **Restricted Plugin Execution Identity (Load-Time & Run-Time):** Receives allowed session inputs and orchestrator-injected cold-start warmup windows only; cannot read `PrajnaData/` (full Builds, credentials, `trusted_store/`, other ledgers) or write directly to `research_runs/` / `knowledge/` (sealing proves code integrity, not privilege inheritance).
+> **Identity & permission matrix (`mode 0700` alone is not isolation):**
+> - **Trusted Orchestrator Identity:** Owns `PrajnaData/` (`market_data/`, `trusted_store/`, `shadow_ledgers/`, `knowledge/store/`, credentials), materializes `dev_snapshots/`, slices declared `warmup_sessions` / `history_requirements` for Validation and Shadow cold starts, enforces quotas, and emits `RedactedEvidenceSummary`.
+> - **Authorized Knowledge Intake Writer:** Validates `artifact_ref` under `research_runs/` and its digest before appending E0–E2 proposals to `knowledge/store/` and atomically refreshing `knowledge/published/` (Discovery tools and `prajna-retro` submit proposals only).
+> - **Discovery Research Identity:** `dev_snapshots/` (RO, no trailing hashes/build IDs), own `research_runs/` (RW), `knowledge/published/` (RO `E0–E2` Recall — cannot access `knowledge/store/` DB/WAL/backups or write/forge trusted `E3/E4`); raw evidence, full Builds, `trusted_store/`, `shadow_ledgers/`, and credentials are **DENY**.
+> - **Restricted Plugin Execution Identity (Load-Time & Run-Time):** Receives allowed session inputs and orchestrator-injected cold-start warmup windows only (code identity is computed purely from bytes/AST without execution; parameter normalization and execution run restricted, fail-closed without fallback); cannot read `PrajnaData/` or write directly to `research_runs/` / `knowledge/` (sealing proves code integrity, not privilege inheritance).
 
 ## 2. Strangler-Fig Core (`src/prajna_core/`) & Dependency Rules
 
 | Subpackage | Responsibility | Reuse / Boundary |
 | --- | --- | --- |
-| `src/prajna_core/contracts/` | Pure schema & validation types (`DataRequirement`, `DataSnapshot`, `StrategyManifest`, `StrategyRelease`, `ShadowResult`, `RedactedEvidenceSummary`) | Zero internal business logic; Batch 2 knowledge schemas added after Phase 0 Q9 spike |
+| `src/prajna_core/contracts/` | Pure schema & validation types (`DataRequirement`, `DataSnapshot` / `DevDataProjection`, `StrategyManifest`, `StrategyCodeIdentity`, `StrategyDecisionContract`, `CandidateDigest`, `StrategyRelease`, `ShadowResult`) | Zero internal business logic; `RedactedEvidenceSummary` concrete vocabulary finalized in `P1-T6`; Batch 2 follows `#155` v0 |
 | `src/prajna_core/data/` | Pool union/dedup, incremental sync orchestration, quality checks, single-cut 70/30 Development materialization | Reuses `local_data.py` Parquet Build & provenance kernel via `legacy_v1` |
-| `src/prajna_core/adapters/` | `legacy_v1.py` (sole bridge into `src/prajnatrade/`), `a_stock_data.py`, `ml4t_research.py` | **Hard wall:** only `legacy_v1.py` may import `prajnatrade.*`; `src/prajnatrade/` never imports `prajna_core.*` |
-| `src/prajna_core/market/` | Market-specific rules (A-share trading status, `ADR 0002`/`0003`, A-share whole-lot rules; future Crypto rules) | Whole-lot sizing scoped strictly to A-share market |
-| `src/prajna_core/governance/` | Single-cut 70/30 Formal Trailing Validation gate, pre-validation `CandidateDigest` freeze, post-admission `StrategyRelease` freeze, overlapping-interval atomic quota, `E3/E4` redaction | Wraps/evolves `research_loop.py` + `plugins.py` without `Final Holdout`; forbids legacy `round detail` reuse; external plugins load/run in restricted identity |
-| `src/prajna_core/registry/` | External Strategy Package loader (`--strategies-root`), manifest validation, release registry | Never scans `PrajnaTrade/` for private strategies |
-| `src/prajna_core/knowledge/` | `Recall / Record / Reflect / Revise` API over `PrajnaData/knowledge/` | Enforces `E3/E4` redaction boundary (disabled until trusted redaction entrypoint ships) |
+| `src/prajna_core/adapters/` | `legacy_v1.py` (sole bridge into `src/prajnatrade/`), `a_stock_data.py`, `ml4t_research.py`, and runtime decision adapters (ML4T Backtest + PrajnaTrade A-share; Phase 6 ML4T Live) | **Hard wall:** only `legacy_v1.py` may import `prajnatrade.*`; `src/prajnatrade/` never imports `prajna_core.*` |
+| `src/prajna_core/market/` | Market-specific rules (A-share trading status, `ADR 0002`/`0003`, whole-lot rules; future Crypto rules) | Whole-lot sizing allowed for `cn_*` (including `cn_etf`), rejected for `crypto_*` |
+| `src/prajna_core/governance/` | Single-cut 70/30 Formal Trailing Validation gate, pre-validation `CandidateDigest` freeze, post-admission `StrategyRelease` freeze, `(direction_id, trailing_sessions)` atomic quota, `E3/E4` redaction | Wraps/evolves `research_loop.py` + `plugins.py` without `Final Holdout`; forbids legacy `round detail` reuse; external plugins load/run in restricted identity |
+| `src/prajna_core/registry/` | External Strategy Package loader (`--strategies-root`), manifest validation, bytes/AST `StrategyCodeIdentity`, release registry | Never scans `PrajnaTrade/` for private strategies |
+| `src/prajna_core/knowledge/` | `Recall / Record / Reflect / Revise` API over `PrajnaData/knowledge/store/` + `knowledge/published/` (SQLite index + derived Markdown cards) | Writes via authorized intake writer only; Discovery default `Recall` strictly `E0–E2` on `published/`; `E3/E4` disabled until `P1-T6` ships |
 | `src/prajna_core/scheduler/` | Batch daily orchestration: requirement merge → shared sync → failure-isolated strategy runs | Phase 2–4 deliverable; no 24/7 per-strategy daemons for A-share daily |
 | `src/prajna_core/shadow/` | Per-release ledger driver, `ShadowResult` emitter, Global Shadow static HTML generator | Phase 2–4 deliverable; decoupled from `shadow.py` vs `ml4t-live` via `ShadowResult` |
 
@@ -56,12 +59,12 @@ CI enforces editable + wheel out-of-repo import tests, zero circular imports ins
 ## 3. Six Core Modules & Skills Boundary
 
 1. **Research Layer:** Reuses native `ml4t-*` skills (`ml4t-strategy-workflow`, `ml4t-research-operator`, `ml4t-engineer`, `ml4t-diagnostic`, `ml4t-backtest`). Custom skills stay minimal:
-   - `prajna-research`: orchestration (binds to the shipped read-only Recall entrypoint once Q9 lands — explicitly disabled/no-op until then; 70% Development-only scope, route to `ml4t-*`, hand off frozen `CandidateDigest` to Validation).
+   - `prajna-research`: orchestration (uses minimal read-only `E0–E2` Recall on `knowledge/published/` once shipped — explicitly disabled/no-op until then; 70% Development-only scope, route to `ml4t-*`, run Dev-segment A-share rule precheck via unified decision adapter, hand off frozen `StrategyCodeIdentity` submission to Validation). Coexists cleanly beside frozen V1 `.github/skills/prajnatrade-research/`.
    - `prajna-data`: `DataRequirement` declaration in `manifest.yaml`, deterministic sync/slice commands, capability-gap reporting (no ad-hoc scraping).
-   - `prajna-retro`: post-Discovery / post-receipt `Record / Reflect / Revise` into `knowledge/`. Never reads operator `ShadowResult` or legacy `round detail`; accepts `E3/E4` feedback exclusively from the trusted `RedactedEvidenceSummary` entrypoint (disabled until that entrypoint ships).
-2. **Shared Data Lake:** Deterministic `a-stock-data` + existing `market_provider.py`/`etf_acquisition.py` adapters feed `local_data.py` content-addressed Parquet Builds; `ml4t_research.py` consumes materialized 70% Development-only views; `export-snapshot` / `export-shadow-feed` serve Validation and Shadow (note `local_data.py` `export-shadow-feed` currently supports `cn_etf` only; dividend-stock Shadow feeds belong to Phase 3).
-3. **Strategy Packages:** Self-contained directories in `PrajnaStrategies/<id>/`; `CandidateDigest` freezes before Validation, `StrategyRelease` freezes only after Human Admission, and external plugin loading + execution always run inside the restricted plugin identity.
-4. **Research Knowledge Base:** Platform-wide personal memory outside Git spanning `E0–E4`; raw trailing curves and daily ledger details never leave the trusted boundary (`trusted_store/` and `shadow_ledgers/`).
+   - `prajna-retro`: submits proposals to the authorized knowledge intake writer (`Record / Reflect / Revise`); never writes `knowledge/store/` directly, never reads operator `ShadowResult` or legacy `round detail`, and accepts `E3/E4` feedback exclusively from the trusted `RedactedEvidenceSummary` entrypoint (disabled until that entrypoint ships).
+2. **Shared Data Lake:** Deterministic `a-stock-data` + existing `market_provider.py`/`etf_acquisition.py` adapters feed `local_data.py` content-addressed Parquet Builds (enforcing `#153` Eastmoney `/ 10` dividend normalization, unit normalization, `price_basis` canonicalization, raw-vs-factor separation, full `history_range` coverage verification, and TDX missing-package error handling); `ml4t_research.py` consumes materialized 70% Development-only views; `export-snapshot` / `export-shadow-feed` serve Validation and Shadow (note `local_data.py` `export-shadow-feed` currently supports `cn_etf` only; dividend-stock Shadow feeds belong to Phase 3).
+3. **Strategy Packages:** Self-contained directories in `PrajnaStrategies/<id>/` implementing the pure JSON-serializable `StrategyDecisionContract` (`decide(context, strategy_state, params) -> (DecisionIntent, next_strategy_state)`) so the same decision logic produces identical daily `(DecisionIntent, next_strategy_state)` under the same `StrategyCodeIdentity` across ML4T Discovery, PrajnaTrade Formal Validation, A-share Shadow (`shadow.py`), and future Phase 6 `ml4t-live` (fill/accounting outcomes follow each engine's rules, with PrajnaTrade as sole A-share authority). Trusted orchestration freezes `CandidateDigest` before Validation and `StrategyRelease` only after Human Admission; external plugin loading, parameter normalization, and execution always run inside the restricted plugin identity.
+4. **Research Knowledge Base:** Platform-wide personal memory in external `PrajnaData/knowledge/` (v0: SQLite canonical index/revisions + auto-derived read-only Markdown finding cards, default automated Discovery `Recall` limited to `E0–E2`); raw trailing curves and daily ledger details never leave the trusted boundary (`trusted_store/` and `shadow_ledgers/`).
 5. **Strategy Manager (Phase 2–4):** Scans enabled Strategy Packages, merges compatible `DataRequirement`s, runs shared sync once, dispatches isolated Shadow updates, and isolates per-strategy failures.
 6. **Global Shadow (Phase 2–4):** Aggregates `ShadowResult` read models (`strategy_id`, `release_id`, `scope`, `data_kind`) across active releases into static zero-asset HTML (`overview_report.py` / `tracking_dashboard.py` lineage). Real-money execution is disabled.
 
@@ -73,5 +76,5 @@ CI enforces editable + wheel out-of-repo import tests, zero circular imports ins
 | 2. Data | Shared Data Lake (`70% Development`, single cut) | Deterministic sync; Discovery identity reads materialized Development view only (never stacked on 60/20/20) |
 | 3. Features / 4. CV & Diagnostics (Gates 1–4) / 5. Backtest | Discovery (`E1`–`E2`: CPCV, DSR, SHAP, cost & ablation) | Agent iterates freely with ML4T inside materialized 70% Development view |
 | Gate 5: OOS Holdout | **Formal Trailing Validation (`E3`, 30% Trailing)** | **Programmatic hard boundary:** trusted orchestrator reads `trusted_store/`, freezes **`CandidateDigest`**, enforces per-direction overlapping-interval atomic debit-before-read quotas, injects Development prehistory warmup (scoring starts Trailing Day 1) into **restricted plugin identity**, emits bound receipt + redacted summary; **`StrategyRelease`** freezes only after Human Admission |
-| 6. Paper Trade | **Human Admission → Shadow Live (`E4`)** | **Programmatic hard boundary:** isolated per-release SQLite ledger on verified live feeds, with orchestrator-injected verified historical warmup window for cold start |
+| 6. Paper Trade | **Human Admission → Shadow Live (`E4`)** | **Programmatic hard boundary:** engine-by-market (`shadow.py` for A-share Phases 2–5; `ml4t-live` reserved for Phase 6 Crypto), isolated per-release SQLite ledger on verified live feeds with orchestrator-injected historical warmup |
 | 7. Live | **Disabled** | Real broker orders prohibited |

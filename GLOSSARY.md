@@ -53,6 +53,33 @@ The post-admission observation cycle over **Shadow Live** that tracks due/filled
 **Pre-read execution gate**:
 Formal validation's metadata-only check before spending a trailing read quota, accepting proven halt/no-trade exceptions and failing closed on blocking data gaps.
 
+**Strategy direction**:
+An independent research line with a trusted identifier assigned by governance, sharing **Formal trailing Validation** quotas across any overlapping **Trailing segments**.
+
+**StrategyCodeIdentity**:
+The Discovery-safe fingerprint of a **Local strategy plugin** and its normalized parameters, derived strictly without executing plugin code.
+
+**StrategyDecisionContract**:
+The engine-agnostic pure decision boundary mapping platform context and strategy-owned JSON state into a **DecisionIntent** and updated state across Discovery, **Formal trailing Validation**, and **Shadow Live**.
+
+**DecisionIntent**:
+The pure, share-free portfolio allocation or execution instruction emitted by a strategy under **StrategyDecisionContract** for runtime adapters to translate into engine orders.
+
+**DevDataProjection**:
+The materialized **Development segment** view exposed to **Discovery**, stripped of full-build identifiers, trailing hashes, and full-interval quality summaries.
+
+**CandidateDigest**:
+The pre-validation snapshot frozen by the trusted orchestrator binding **StrategyCodeIdentity**, runtime/execution rules, and split identity before reading any **Trailing segment**.
+
+**StrategyRelease**:
+The immutable post-admission artifact linking a validated **CandidateDigest**, its validation receipt, and human approval, separated from mutable lifecycle pause/retire events.
+
+**ShadowResult**:
+The standardized, engine-agnostic operator read projection of a **Shadow Live** account consumed by **Global Shadow** and never passed directly to the **Research Knowledge Base**.
+
+**RedactedEvidenceSummary**:
+The allowlisted, fixed-precision summary emitted exclusively by the trusted orchestrator for `E3` and `E4` evidence without leaking trailing curves or daily ledger details.
+
 ## A-Share Execution, Data & Valuation Invariants
 
 **Actual daily open**:
