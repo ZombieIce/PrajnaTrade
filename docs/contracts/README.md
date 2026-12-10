@@ -46,6 +46,60 @@ and freeze their inputs; `to_json()` returns detached JSON primitives.
   deadline/provenance evidence and any blocking alerts, including when a higher
   priority lifecycle status takes precedence.
 
+### Development materialization and Discovery research
+
+`prajna_core.data.development.materialize_dev_build(data_root, build_id=...,
+dev_snapshots=..., history_range=DateRange(...), as_of=...)` verifies and exports
+an existing immutable V1 Parquet Build through `adapters/legacy_v1.py`. It reads
+the **complete Build**, never a sealed V1 Discovery partition. The supplied
+authorized history range must match the complete input calendar; `as_of` is an
+ISO session date at or after its end. `materialize_dev_projection(...)` accepts
+the equivalent full `calendar`, `raw_bars`, `corporate_actions`, and `derived`
+tables directly, with an explicit `data_kind="synthetic"` or `"real"`.
+
+The result holds a trusted `snapshot` (`DataSnapshot`), a Discovery-safe
+`projection` (`DevDataProjection`), and its `path`. The orchestrator retains
+the trusted descriptor; **never serialize `result.snapshot` into Discovery's
+workspace**. The Dev-derived directory contains only `projection.json` and
+`bars.parquet`, `trading_status.parquet`, `corporate_actions.parquet`. Publication
+is staged and content-addressed; an existing differing artifact is an error.
+Private output inside Git is rejected. IDs include Dev rows, calendar, and
+Dev-only quality/provenance (`scope`, `data_kind`, row counts), not Build IDs,
+source evidence IDs, trailing hashes, or full-interval quality.
+
+Rows require timezone-aware `available_at`. Bars/status are conservatively
+limited to information available by the corresponding session end in
+Asia/Shanghai (also checking `close_available_at` and `status_available_at`);
+retroactive corrections arriving later cannot replace historical observations.
+Actions must be available by Dev end. An updated Build containing only a late
+replacement cannot recover its missing original observation: retain/replay
+the original archived evidence instead. Only unadjusted bars are exported;
+full-interval `derived`/back-adjusted series are never exposed. A-share status,
+halt windows, numeric price bands, and cash/share-action terms survive, while
+their full-evidence references are removed.
+
+`ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
+Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset,
+calendar-aligned returns without filling missing sessions.
+`training_set(horizon=..., lookback=...)` uses calendar-session label endpoints
+and excludes missing targets or labels crossing the cut. Native
+`polars(table=...)` and `ml4t_prices()` views require `pip install -e '.[ml4t]'`;
+`ml4t_prices()` maps session dates/symbols to timezone-aware
+`timestamp`/`asset` and raw OHLCV for `ml4t.backtest.DataFeed`. This is a research
+data adapter, **not** an A-share execution/accounting or Validation authority.
+
+`DiscoveryWorkspace(dev_snapshots=..., research_run=..., published=...)` and
+`run_discovery(source, workspace=..., timeout=...)` launch a fresh Python process
+with a verified macOS kernel sandbox: Dev and `knowledge/published/` are RO,
+only its own `research_runs/<run>/` is RW, all other research/trusted data is
+denied. Environment credentials and inherited descriptors are removed; network,
+process spawning, symlink escapes, and writes/chmod/unlink on RO inputs are
+denied. Workspace roots must be external to Git and non-overlapping. Standard
+interpreter libraries and platform Python code are RO runtime dependencies, not
+data roots. Installation/preflight failure or unsupported platforms (including
+Linux for this launcher) fail closed; there is no unrestricted fallback.
+The published fixture is E0–E2 Recall only until the authorized KB writer ships.
+
 ### Trusted governance Python interface (P1-T6)
 
 `prajna_core.governance` exposes two **trusted-orchestrator-only** seams. These
