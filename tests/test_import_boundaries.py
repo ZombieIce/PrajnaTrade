@@ -48,6 +48,28 @@ def test_v1_cannot_import_core(tmp_path, statement):
 
 
 @pytest.mark.parametrize(
+    "statement",
+    [
+        "import prajna_core.data",
+        "from prajna_core import data",
+        "from .. import data",
+        "from src.prajnatrade import shadow",
+        "import ml4t.backtest",
+        "from ml4t import backtest",
+    ],
+)
+def test_contracts_are_a_leaf(tmp_path, statement):
+    source = tmp_path / "prajna_core" / "contracts" / "schema.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(statement + "\n", encoding="utf-8")
+
+    assert find_import_violations(tmp_path) == [
+        "prajna_core/contracts/schema.py:1: contracts may not import outside their package "
+        "from prajna_core, prajnatrade, or ml4t"
+    ]
+
+
+@pytest.mark.parametrize(
     ("bridge_import", "has_cycle"),
     [
         ("from prajna_core import data", True),

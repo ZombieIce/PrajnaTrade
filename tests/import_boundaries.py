@@ -7,6 +7,19 @@ from pathlib import Path
 CORE = "prajna_core"
 LEGACY = "prajnatrade"
 BRIDGE = Path(CORE, "adapters", "legacy_v1.py")
+CONTRACTS = f"{CORE}.contracts"
+
+
+def _outside_contracts(node: ast.Import | ast.ImportFrom, targets: list[str]) -> bool:
+    # A parent-qualified from-import is safe only when it names contracts.
+    if isinstance(node, ast.ImportFrom) and targets[0] == CORE:
+        targets = targets[1:]
+    return any(
+        target.partition(".")[0] in {CORE, LEGACY, "ml4t"}
+        and target != CONTRACTS
+        and not target.startswith(CONTRACTS + ".")
+        for target in targets
+    )
 
 
 def _imports(node: ast.Import | ast.ImportFrom, package: tuple[str, ...]) -> list[str]:
@@ -72,7 +85,12 @@ def find_import_violations(src: Path) -> list[str]:
             if not isinstance(node, (ast.Import, ast.ImportFrom)):
                 continue
             targets = _imports(node, relative.parts[:-1])
-            if relative != BRIDGE and any(target.split(".")[0] == forbidden for target in targets):
+            if relative.parts[:2] == (CORE, "contracts") and _outside_contracts(node, targets):
+                violations.append(
+                    f"{relative}:{node.lineno}: contracts may not import outside their package "
+                    "from prajna_core, prajnatrade, or ml4t"
+                )
+            elif relative != BRIDGE and any(target.split(".")[0] == forbidden for target in targets):
                 violations.append(f"{relative}:{node.lineno}: {message}")
             if is_core:
                 dependencies.update(_core_dependencies(node, targets, module, known))

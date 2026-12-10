@@ -20,6 +20,32 @@ See the [Phase 0 Shadow Runtime Assessment](../architecture/shadow-runtime-asses
 for the proposed `ShadowResult` field mapping, missing-data behavior, and
 engine-switch acceptance gate.
 
+### Batch 1 Python interface
+
+The schemas are importable from `prajna_core.contracts`, a leaf package that
+does not import other platform packages, V1, or ML4T. Constructors validate
+and freeze their inputs; `to_json()` returns detached JSON primitives.
+
+- `DataSnapshot` uses the first `floor(7 × sessions / 10)` sessions for
+  Development and the remainder for Trailing, with both segments nonempty.
+  Derived identities use SHA-256 over sorted, compact JSON. Only the trusted
+  producer can establish Development provenance; `DevDataProjection` rejects
+  trusted-only field names even inside its nested metadata.
+- `StrategyCodeIdentity.from_sources()` accepts package-relative paths and the
+  bytes of an already identified static dependency closure plus already normalized
+  parameters. It does not load plugins or normalize their parameters. `CandidateDigest`
+  binds that identity to the trusted snapshot, runtime, and rules; `StrategyRelease`
+  references the frozen candidate digest separately from lifecycle events.
+- `TargetAllocationIntent.from_legacy()` and `to_legacy()` preserve the parsed
+  V1 intent, not the raw legacy `plugin_state` field. State travels separately
+  through `decide_json()`, which validates the JSON boundary but is not a sandbox
+  or a proof of purity. `DecisionStateReducer` specifies the adapter interface;
+  runtime transition logic is owned by P1-T4b.
+- `ShadowResult` computes `run_status` from trusted `ShadowStatusEvidence` at
+  construction and leaves absent accounting null. The producer supplies verified
+  deadline/provenance evidence and any blocking alerts, including when a higher
+  priority lifecycle status takes precedence.
+
 ## Batch 2 — Approved v0 Direction (Phase 0 #155 Sign-Off)
 
 Per the Phase 0 `#150` / `#155` acceptance decision ([Q9 survey and Batch-2 schema proposal](../research/research-knowledge-base-q9.md)), `PrajnaData/knowledge/` (outside Git) separates `knowledge/store/` (SQLite canonical index/revisions store written solely by an authorized knowledge intake writer verifying `artifact_ref` under `research_runs/` + digest, plus auto-derived cards) from `knowledge/published/` (closed read-only Discovery `Recall` projection strictly limited to `E0–E2`). In Phase 1 v0, `P1-T6`'s `RedactedEvidenceSummary` (`E3/E4`) is validated and stored in `knowledge/store/` strictly for human retrospective review; automatic `E3/E4` publication to Discovery `Recall` and sparse-aggregation thresholds are explicitly disabled in Phase 1 v0 and deferred until Phase 2 operational feedback:
