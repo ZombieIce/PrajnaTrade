@@ -158,8 +158,11 @@ def test_shifted_overlapping_round_cannot_reset_direction_quota(tmp_path):
         direction_key="independent", auto_validation_limit=2, data_snapshot=shifted,
     )
     independent.validate(candidate(shifted, 4), reader)
-    manual = second.validate(candidate(shifted, 5), reader, manual_admission_id="human-approval")
-    assert manual.reservation.manual_admission_id == "human-approval"
+    approval = second.gate.record_manual_admission(
+        direction_key="D", candidate=candidate(shifted, 5), approved_by="operator",
+    )
+    manual = second.validate(candidate(shifted, 5), reader, manual_admission_id=approval)
+    assert manual.reservation.manual_admission_id == approval
     assert manual.payload == "trusted trailing payload"
     assert reader.reads == 4
     with pytest.raises(QuotaExceeded):
@@ -356,8 +359,11 @@ def test_manual_reservation_does_not_consume_automatic_allowance(tmp_path):
         direction_key="D", auto_validation_limit=1, data_snapshot=data,
     )
     reader = CountingTrailingReader()
-    manual = opened.validate(candidate(data, 1), reader, manual_admission_id="human")
-    assert manual.reservation.manual_admission_id == "human"
+    approval = opened.gate.record_manual_admission(
+        direction_key="D", candidate=candidate(data, 1), approved_by="operator",
+    )
+    manual = opened.validate(candidate(data, 1), reader, manual_admission_id=approval)
+    assert manual.reservation.manual_admission_id == approval
     automatic = opened.validate(candidate(data, 2), reader)
     assert automatic.reservation.manual_admission_id is None
     with pytest.raises(QuotaExceeded):
@@ -387,3 +393,34 @@ def test_redaction_preserves_finite_codes_and_missing_fields_fail_closed():
         del incomplete[name]
         with pytest.raises(ValueError, match="fields"):
             redact_evidence(incomplete, scope="synthetic")
+
+
+def test_manual_admission_must_be_a_recorded_single_use_approval_for_candidate_and_direction(tmp_path):
+    gate = ValidationQuotaGate(tmp_path / "quota.sqlite")
+    data = snapshot()
+    opened = gate.open_round(direction_key="D", auto_validation_limit=1, data_snapshot=data)
+    other = gate.open_round(direction_key="other", auto_validation_limit=1, data_snapshot=data)
+    reader = CountingTrailingReader()
+    opened.validate(candidate(data, 0), reader)
+    approval = gate.record_manual_admission(
+        direction_key=" D ", candidate=candidate(data, 1), approved_by="operator",
+    )
+    for round_, variant, forged in (
+        (opened, 1, "agent-invented-approval"),
+        (opened, 2, approval),
+        (other, 1, approval),
+    ):
+        with pytest.raises(QuotaExceeded, match="manual admission") as failure:
+            round_.validate(candidate(data, variant), reader, manual_admission_id=forged)
+        assert forged not in str(failure.value)
+    assert reader.reads == 1
+
+    used = opened.validate(candidate(data, 1), reader, manual_admission_id=approval)
+    assert used.reservation.manual_admission_id == approval
+    replay = ValidationQuotaGate(gate.path).reserve(
+        opened.round_id, candidate(data, 1), manual_admission_id=approval,
+    )
+    assert replay == used.reservation
+    with pytest.raises(QuotaExceeded, match="manual admission"):
+        opened.validate(candidate(data, 3), reader, manual_admission_id=approval)
+    assert reader.reads == 2

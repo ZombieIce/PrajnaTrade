@@ -144,8 +144,8 @@ the authoritative V1 receipt.
 
 `prajna_core.governance` exposes two **trusted-orchestrator-only** seams. These
 are not agent tools or a filesystem sandbox; the caller must protect the quota
-database in external `PrajnaData/trusted_store/`, authenticate operator inputs,
-and verify manual admission IDs before invoking them.
+database in external `PrajnaData/trusted_store/` and authenticate operator
+inputs, including the approver recorded for each manual admission.
 
 - `redact_evidence(aggregate, scope=...)` returns an immutable
   `RedactedEvidenceSummary`. Input is exactly the six non-`scope` fields from
@@ -177,8 +177,13 @@ and verify manual admission IDs before invoking them.
   on previously used overlapping intervals are enforced; shifting the interval
   or opening a larger-`K` round cannot reset an exhausted historical interval.
   Disjoint intervals and different directions remain independent.
-  `manual_admission_id` explicitly bypasses automatic allowance and is recorded,
-  never counted as an automatic debit. A failed read retains its debit and
+  A manual bypass requires a trusted record created by the operator with
+  `gate.record_manual_admission(direction_key=..., candidate=...,
+  approved_by=...)`, which returns an opaque `manual_admission_id`. `reserve`
+  accepts it only for that exact `CandidateDigest` and direction, consumes it
+  with the reservation (single use; replay of the same reservation is not a
+  reuse), and otherwise raises `QuotaExceeded` without echoing the ID. Manual
+  reservations are never counted as automatic debits. A failed read retains its debit and
   raises sanitized `TrailingReadError` without the raw exception chain.
   Trusted readers must not themselves log raw rows or exceptions.
 

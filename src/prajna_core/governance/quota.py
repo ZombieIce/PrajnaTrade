@@ -66,7 +66,8 @@ class ValidationQuotaGate:
     """Operator-only API; the DB and round-open inputs must be inaccessible to agents.
 
     No manifest or strategy identifier supplies direction or allowance. A manual
-    admission ID must refer to an authorization already verified by the caller.
+    admission bypasses the allowance only through a record the operator created
+    with `record_manual_admission`, bound to one candidate and direction.
     Reservations are durable even when execution fails; runner receipt recovery
     (not this gate) decides whether a reserved candidate needs another read.
     """
@@ -94,6 +95,21 @@ class ValidationQuotaGate:
                 );
                 CREATE INDEX IF NOT EXISTS reservations_direction
                     ON validation_reservations(direction_id);
+                CREATE TABLE IF NOT EXISTS manual_admissions (
+                    manual_admission_id TEXT PRIMARY KEY,
+                    candidate_digest TEXT NOT NULL,
+                    direction_id TEXT NOT NULL,
+                    approved_by TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS reservations_single_manual_admission
+                    ON validation_reservations(manual_admission_id)
+                    WHERE manual_admission_id IS NOT NULL;
+                CREATE TRIGGER IF NOT EXISTS manual_admissions_no_update
+                    BEFORE UPDATE ON manual_admissions
+                    BEGIN SELECT RAISE(ABORT, 'Manual admissions are append-only'); END;
+                CREATE TRIGGER IF NOT EXISTS manual_admissions_no_delete
+                    BEFORE DELETE ON manual_admissions
+                    BEGIN SELECT RAISE(ABORT, 'Manual admissions are append-only'); END;
             """)
 
     def _connect(self) -> sqlite3.Connection:
@@ -125,6 +141,26 @@ class ValidationQuotaGate:
                 ),
             )
         return ValidationRound(round_id, direction_id, self)
+
+    def record_manual_admission(
+        self, *, direction_key: str, candidate: CandidateDigest, approved_by: str,
+    ) -> str:
+        """Record an authenticated human approval for one candidate in one direction.
+
+        Operator-only: the caller authenticates `approved_by`. The returned opaque ID
+        can bypass the automatic allowance for exactly one reservation.
+        """
+        text(direction_key, "direction_key")
+        text(approved_by, "approved_by")
+        if not isinstance(candidate, CandidateDigest):
+            raise ValueError("A frozen CandidateDigest is required")
+        admission_id = uuid4().hex
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "INSERT INTO manual_admissions VALUES (?, ?, ?, ?)",
+                (admission_id, candidate.identity, digest({"direction_key": direction_key.strip()}), approved_by),
+            )
+        return admission_id
 
     def reserve(
         self, round_id: str, candidate: CandidateDigest, *,
@@ -158,6 +194,16 @@ class ValidationQuotaGate:
                 )
             if manual_admission_id is None:
                 self._check_quota(connection, opened)
+            elif connection.execute(
+                """SELECT 1 FROM manual_admissions a
+                   WHERE a.manual_admission_id = ? AND a.candidate_digest = ? AND a.direction_id = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM validation_reservations v
+                       WHERE v.manual_admission_id = a.manual_admission_id
+                   )""",
+                (manual_admission_id, candidate.identity, opened["direction_id"]),
+            ).fetchone() is None:
+                raise QuotaExceeded("No unused manual admission is recorded for this candidate and direction")
             reservation = ValidationReservation(
                 reservation_id=digest({
                     "candidate_digest": candidate.identity, "split_identity": candidate.split_identity,
