@@ -56,6 +56,19 @@ independent directions, explicit manual admission, and snapshot binding.
 Spawned-process tests exercise abrupt death after debit and a concurrent
 last-slot race; all state and data are synthetic and owned by each test.
 
+## V2 Research Knowledge Base (#167)
+
+`tests/test_v2_knowledge.py` exercises authorized intake, closed read-only
+Recall, and the `prajna-retro` proposal boundary. Synthetic cases cover
+append-only SQL (including accidental replacement), owned artifact containment
+and digest checks, exact partition/lineage checks, retained supporting and
+contradicting evidence, stale revisions, concurrent retries, interrupted
+publication recovery, and hidden drafts/withdrawals. E3/E4 tests authenticate
+the trusted producer, reject forged summaries and Discovery/retro writes,
+keep synthetic/replay E4 out of real queries, and verify raw trailing/ledger
+perturbations and summary intake never republish or change E0–E2 Recall.
+These tests do not replace the separate OS identity/mount boundary.
+
 ## Fixed-stock Discovery (#115)
 
 `tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
