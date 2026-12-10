@@ -1423,12 +1423,17 @@ def test_large_receipts_are_projected_one_at_a_time_by_real_cli(
     with database.open("rb") as stream:
         before = hashlib.file_digest(stream, "sha256").hexdigest()
 
+    # Linux ru_maxrss survives fork/exec, so it would include the pytest
+    # worker's own peak; VmHWM is scoped to this process's address space.
     measurement = (
         "import resource,sys\n"
         "from prajnatrade.cli import main\n"
         "code=main(sys.argv[1:])\n"
-        "rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
-        "rss=rss if sys.platform=='darwin' else rss*1024\n"
+        "if sys.platform=='darwin':\n"
+        "    rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "else:\n"
+        "    status=open('/proc/self/status').read().split('VmHWM:')[1]\n"
+        "    rss=int(status.split()[0])*1024\n"
         "print('PEAK_RSS_BYTES='+str(rss),file=sys.stderr)\n"
         "raise SystemExit(code)\n"
     )
