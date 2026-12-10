@@ -21,6 +21,18 @@ when installed (set `PYTEST_WORKERS=0` for serial runs), and prints the mode
 and command. Point it at a specific interpreter with
 `PYTHON=/path/to/python scripts/test.sh fast`.
 
+P1-T3 Development/Discovery coverage lives at the three public seams:
+`tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,
+legacy `discovery_split` cross-check, Parquet/metadata invariance and A-share
+precheck inputs), `tests/test_ml4t_research.py` (lagged features, integrity and
+cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
+(fail-closed launcher plus real macOS permission matrix and isolated-output
+invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
+without optional dependencies and constructs a native ML4T DataFeed when
+`.[ml4t]` is installed. `.github/workflows/ml4t-research.yml` runs
+`scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
+jobs cover the no-extra and real-kernel boundaries respectively.
+
 A single test file, without the wrapper:
 
 ```bash
@@ -45,6 +57,67 @@ acyclic, including dependencies introduced by package re-exports.
 The [package imports workflow](../../.github/workflows/package-imports.yml)
 installs the project in fresh editable and wheel environments and imports
 both packages and the bridge from outside the checkout, without `PYTHONPATH`.
+
+## V2 Strategy Packages (#164)
+
+`tests/test_v2_strategy_registry.py` covers external-root selection, manifest
+validation, non-executing source/parameter identity, helper/config/rule candidate
+invalidation, immutable package sealing, and bounded cold-start history.
+Its `isolation` cases exercise the real macOS sandbox at module import,
+parameter normalization, and decision time using multi-file synthetic probes.
+They deny private Builds, credentials, trusted stores, other ledgers, knowledge
+access, direct research writes, and networking; check read-only injected history;
+and reject stale approval identities. The fast suite includes the Linux
+fail-closed path. Run the file explicitly on macOS to include the OS probes.
+See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
+for the public registry and restricted runner APIs.
+
+## V2 decision runtimes (#166)
+
+`tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1
+transitions, A-share monthly recovery at the actual next open, and unsupported
+ML4T intents without optional dependencies. Its `isolation` case runs the
+same demo package through both decision interfaces in the macOS sandbox.
+`tests/test_ml4t_decision_runtime_extra.py` requires `[ml4t]`; it reconciles
+synthetic #152 smoke 1 (daily `cn_etf` rebalance) by basket, ordered fills, and
+daily ledgers. A whole-lot variant also compares the ordered lot legs; the
+original fractional receipt has no per-leg submission tape. A gap-open
+control distinguishes the next open from either close, and a missing-session
+control prohibits late execution.
+
+## V2 trusted governance (#165)
+
+`tests/test_v2_governance.py` tests the public redaction and persistent quota
+gate seams. It covers the seven-field summary, finite vocabularies, fixed
+precision, leak-free rejections and reader exceptions, Phase 1 E4 restrictions,
+cross-round overlapping-session exhaustion with zero additional reads,
+independent directions, explicit manual admission, and snapshot binding.
+Spawned-process tests exercise abrupt death after debit and a concurrent
+last-slot race; all state and data are synthetic and owned by each test.
+
+## V2 Formal Trailing Validation and Human Admission (#168)
+
+`tests/test_v2_formal_validation.py` exercises the demo package through the
+real macOS restricted runner and A-share replay. It verifies debit-before-read,
+Development-only cold-start warmup, exact Trailing Day 1 scoring, E3 redaction,
+receipt replay without rereads, and rejection of modified Trailing rows.
+Human Admission tests prove a config-only change cannot reuse a receipt and
+pause/retire leave the frozen release unchanged. Fast coverage rejects a stale
+submission before any debit or Trailing read and denies admission without a
+persisted receipt. Run this file explicitly on macOS for the isolation cases.
+
+## V2 Research Knowledge Base (#167)
+
+`tests/test_v2_knowledge.py` exercises authorized intake, closed read-only
+Recall, and the `prajna-retro` proposal boundary. Synthetic cases cover
+append-only SQL (including accidental replacement), owned artifact containment
+and digest checks, exact partition/lineage checks, retained supporting and
+contradicting evidence, stale revisions, concurrent retries, interrupted
+publication recovery, and hidden drafts/withdrawals. E3/E4 tests authenticate
+the trusted producer, reject forged summaries and Discovery/retro writes,
+keep synthetic/replay E4 out of real queries, and verify raw trailing/ledger
+perturbations and summary intake never republish or change E0–E2 Recall.
+These tests do not replace the separate OS identity/mount boundary.
 
 ## Fixed-stock Discovery (#115)
 

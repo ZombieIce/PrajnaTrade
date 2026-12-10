@@ -37,14 +37,14 @@
 > **Identity & permission matrix (`mode 0700` alone is not isolation):**
 > - **Trusted Orchestrator Identity:** Owns `PrajnaData/` (`market_data/`, `trusted_store/`, `shadow_ledgers/`, `knowledge/store/`, credentials), materializes `dev_snapshots/`, slices declared `warmup_sessions` / `history_requirements` for Validation and Shadow cold starts, enforces quotas, and emits `RedactedEvidenceSummary`.
 > - **Authorized Knowledge Intake Writer:** Validates `artifact_ref` under `research_runs/` and its digest before appending E0–E2 proposals to `knowledge/store/` and atomically refreshing `knowledge/published/` (Discovery tools and `prajna-retro` submit proposals only).
-> - **Discovery Research Identity:** `dev_snapshots/` (RO, no trailing hashes/build IDs), own `research_runs/` (RW), `knowledge/published/` (RO `E0–E2` Recall — cannot access `knowledge/store/` DB/WAL/backups or write/forge trusted `E3/E4`); raw evidence, full Builds, `trusted_store/`, `shadow_ledgers/`, and credentials are **DENY**.
+> - **Discovery Research Identity:** `dev_snapshots/` (RO, no trailing hashes/build IDs), own `research_runs/` (RW), `knowledge/published/<scope>/<data_kind>/` (RO `E0–E2` Recall for the one authorized partition — cannot access `knowledge/store/` DB/WAL/backups or write/forge trusted `E3/E4`); raw evidence, full Builds, `trusted_store/`, `shadow_ledgers/`, and credentials are **DENY**.
 > - **Restricted Plugin Execution Identity (Load-Time & Run-Time):** Receives allowed session inputs and orchestrator-injected cold-start warmup windows only (code identity is computed purely from bytes/AST without execution; parameter normalization and execution run restricted, fail-closed without fallback); cannot read `PrajnaData/` or write directly to `research_runs/` / `knowledge/` (sealing proves code integrity, not privilege inheritance).
 
 ## 2. Strangler-Fig Core (`src/prajna_core/`) & Dependency Rules
 
 | Subpackage | Responsibility | Reuse / Boundary |
 | --- | --- | --- |
-| `src/prajna_core/contracts/` | Pure schema & validation types (`DataRequirement`, `DataSnapshot` / `DevDataProjection`, `StrategyManifest`, `StrategyCodeIdentity`, `StrategyDecisionContract`, `CandidateDigest`, `StrategyRelease`, `ShadowResult`) | Zero internal business logic; `RedactedEvidenceSummary` concrete vocabulary finalized in `P1-T6`; Batch 2 follows `#155` v0 |
+| `src/prajna_core/contracts/` | Pure schema & validation types (`DataRequirement`, `DataSnapshot` / `DevDataProjection`, `StrategyManifest`, `StrategyCodeIdentity`, `StrategyDecisionContract`, `CandidateDigest`, `ValidationReceipt`, `StrategyRelease`, `ShadowResult`) | Zero internal business logic; `RedactedEvidenceSummary` concrete vocabulary finalized in `P1-T6`; Batch 2 follows `#155` v0 |
 | `src/prajna_core/data/` | Pool union/dedup, incremental sync orchestration, quality checks, single-cut 70/30 Development materialization | Reuses `local_data.py` Parquet Build & provenance kernel via `legacy_v1` |
 | `src/prajna_core/adapters/` | `legacy_v1.py` (sole bridge into `src/prajnatrade/`), `a_stock_data.py`, `ml4t_research.py`, and runtime decision adapters (ML4T Backtest + PrajnaTrade A-share; Phase 6 ML4T Live) | **Hard wall:** only `legacy_v1.py` may import `prajnatrade.*`; `src/prajnatrade/` never imports `prajna_core.*` |
 | `src/prajna_core/market/` | Market-specific rules (A-share trading status, `ADR 0002`/`0003`, whole-lot rules; future Crypto rules) | Whole-lot sizing allowed for `cn_*` (including `cn_etf`), rejected for `crypto_*` |
@@ -55,6 +55,49 @@
 | `src/prajna_core/shadow/` | Per-release ledger driver, `ShadowResult` emitter, Global Shadow static HTML generator | Phase 2–4 deliverable; decoupled from `shadow.py` vs `ml4t-live` via `ShadowResult` |
 
 CI enforces editable + wheel out-of-repo import tests, zero circular imports inside `prajna_core`, zero `prajnatrade -> prajna_core` imports, and zero `prajna_core -> prajnatrade` imports outside `src/prajna_core/adapters/legacy_v1.py` (verified with negative absolute, relative, and reverse-import fixtures).
+
+### Phase 1 provider sync
+
+`prajna_core.data.requirement_sync.sync_requirements(root, requirements, source,
+collected_at=..., price_provider="tencent")` merges compatible `DataRequirement`
+objects into a sorted symbol/kind union and the enclosing history interval.
+Phase 1 supports daily, unadjusted execution Builds for `cn_etf` and
+`cn_a_share_main_board`; incompatible markets, frequencies or price bases and
+fundamentals are rejected before acquisition. `price_provider="tdx"` explicitly
+selects the HTTP daily ZIP packages. Neither route silently changes vendors or
+shortens the requested interval.
+
+`source` is a trusted schema-version-1 supporting archive (`schema_version`,
+`data_kind`, `stock_pool`, `evidence`) in the existing V1 input layout. Its pool
+must match the merged universe. It supplies independently confirmed exchange
+calendars, listing/profile and per-session security status, plus issuer action
+and no-event coverage evidence; it cannot supply competing price archives.
+Dividend observations require an explicit `source_role`; issuer dividend and
+share-adjustment terms require `original_path` pointing to archived announcement
+bytes. Vendor dividend pages and announcement titles/links do not establish
+entitlements or complete no-event coverage.
+
+Original provider responses, selected/rejected endpoint decisions and the merged
+requirement are archived by hash and linked to the Build by a V2 acquisition
+record (`provider_builds/<build_id>.json`, read with
+`prajna_core.data.provider_build.provider_acquisitions(root, build_id)`). The
+V2 writer in `prajna_core/data/provider_build.py` reaches V1 storage only through
+public primitives re-exported by `adapters/legacy_v1.py`; the Build manifest and
+identity stay in the unchanged V1 content-v1 layout. Tencent lots are normalized to
+shares without inventing turnover; TDX retains exact share volume and CNY amount
+in archive evidence. ETF Sina qfq/hfq `s/u` factors are archived separately and
+cross-checked against trusted actions, never substituted for execution OHLC.
+Missing bars need independent suspension evidence; incomplete full-window
+coverage fails before publication and leaves `current` unchanged.
+
+`prajna_core.data.provider_build.rebuild_provider_build(source_root, replay_root, build_id)`
+reconstructs into a separate root from the frozen manifest, acquisition record and
+content archives, without source Parquet tables or network access. It first
+reproduces the Build in a private scratch root and publishes into `replay_root`
+only when the regenerated manifest/table hashes are identical. Builds retain the existing V1 Parquet layout and
+Snapshot export; Shadow feed export remains ETF-only. Hermetic tests use invented
+provider-format transport responses and pinned audit fixtures, not live-market
+acceptance evidence.
 
 ## 3. Six Core Modules & Skills Boundary
 

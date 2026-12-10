@@ -1271,3 +1271,19 @@ def export_shadow_feed(root: Path, path: Path, through_date: str, build_id: str 
         "status": "exported", "data_kind": manifest["data_kind"], "build_id": manifest["build_id"],
         "through_date": through, "next_session": next_session, "sha256": _sha256(output.encode()),
     }
+
+
+# Public storage primitives, re-exported to V2 only via prajna_core.adapters.legacy_v1.
+store_root = _store
+writer_lock = _writer_lock
+raw_archive_path = _archive_path
+archive_raw = _archive
+checked_bytes = _checked_bytes
+read_evidence_inputs = _read_inputs
+content_evidence = _content_evidence
+evidence_id = _evidence_id
+archive_acquisition = _archive_acquisition
+archived_evidence = _archived_evidence
+build_identity = _build_id
+build_path = _build_path
+publish_build = _publish
