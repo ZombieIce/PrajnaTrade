@@ -56,6 +56,43 @@
 
 CI enforces editable + wheel out-of-repo import tests, zero circular imports inside `prajna_core`, zero `prajnatrade -> prajna_core` imports, and zero `prajna_core -> prajnatrade` imports outside `src/prajna_core/adapters/legacy_v1.py` (verified with negative absolute, relative, and reverse-import fixtures).
 
+### Phase 1 provider sync
+
+`prajna_core.data.requirement_sync.sync_requirements(root, requirements, source,
+collected_at=..., price_provider="tencent")` merges compatible `DataRequirement`
+objects into a sorted symbol/kind union and the enclosing history interval.
+Phase 1 supports daily, unadjusted execution Builds for `cn_etf` and
+`cn_a_share_main_board`; incompatible markets, frequencies or price bases and
+fundamentals are rejected before acquisition. `price_provider="tdx"` explicitly
+selects the HTTP daily ZIP packages. Neither route silently changes vendors or
+shortens the requested interval.
+
+`source` is a trusted schema-version-1 supporting archive (`schema_version`,
+`data_kind`, `stock_pool`, `evidence`) in the existing V1 input layout. Its pool
+must match the merged universe. It supplies independently confirmed exchange
+calendars, listing/profile and per-session security status, plus issuer action
+and no-event coverage evidence; it cannot supply competing price archives.
+Dividend observations require an explicit `source_role`; issuer dividend and
+share-adjustment terms require `original_path` pointing to archived announcement
+bytes. Vendor dividend pages and announcement titles/links do not establish
+entitlements or complete no-event coverage.
+
+Original provider responses, selected/rejected endpoint decisions and the merged
+requirement are hash-linked in the Build manifest. Tencent lots are normalized to
+shares without inventing turnover; TDX retains exact share volume and CNY amount
+in archive evidence. ETF Sina qfq/hfq `s/u` factors are archived separately and
+cross-checked against trusted actions, never substituted for execution OHLC.
+Missing bars need independent suspension evidence; incomplete full-window
+coverage fails before publication and leaves `current` unchanged.
+
+`rebuild_provider_build(source_root, replay_root, build_id)` reconstructs into a
+separate root from frozen manifest and content archives, without source Parquet
+tables or network access, and requires identical regenerated manifest/table
+hashes before publication. Builds retain the existing V1 Parquet layout and
+Snapshot export; Shadow feed export remains ETF-only. Hermetic tests use invented
+provider-format transport responses and pinned audit fixtures, not live-market
+acceptance evidence.
+
 ## 3. Six Core Modules & Skills Boundary
 
 1. **Research Layer:** Reuses native `ml4t-*` skills (`ml4t-strategy-workflow`, `ml4t-research-operator`, `ml4t-engineer`, `ml4t-diagnostic`, `ml4t-backtest`). Custom skills stay minimal:
