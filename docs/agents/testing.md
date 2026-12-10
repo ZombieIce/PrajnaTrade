@@ -58,6 +58,16 @@ The [package imports workflow](../../.github/workflows/package-imports.yml)
 installs the project in fresh editable and wheel environments and imports
 both packages and the bridge from outside the checkout, without `PYTHONPATH`.
 
+## V2 trusted governance (#165)
+
+`tests/test_v2_governance.py` tests the public redaction and persistent quota
+gate seams. It covers the seven-field summary, finite vocabularies, fixed
+precision, leak-free rejections and reader exceptions, Phase 1 E4 restrictions,
+cross-round overlapping-session exhaustion with zero additional reads,
+independent directions, explicit manual admission, and snapshot binding.
+Spawned-process tests exercise abrupt death after debit and a concurrent
+last-slot race; all state and data are synthetic and owned by each test.
+
 ## Fixed-stock Discovery (#115)
 
 `tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a

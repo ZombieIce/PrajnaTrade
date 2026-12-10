@@ -100,6 +100,55 @@ data roots. Installation/preflight failure or unsupported platforms (including
 Linux for this launcher) fail closed; there is no unrestricted fallback.
 The published fixture is E0–E2 Recall only until the authorized KB writer ships.
 
+### Trusted governance Python interface (P1-T6)
+
+`prajna_core.governance` exposes two **trusted-orchestrator-only** seams. These
+are not agent tools or a filesystem sandbox; the caller must protect the quota
+database in external `PrajnaData/trusted_store/`, authenticate operator inputs,
+and verify manual admission IDs before invoking them.
+
+- `redact_evidence(aggregate, scope=...)` returns an immutable
+  `RedactedEvidenceSummary`. Input is exactly the six non-`scope` fields from
+  the seven-field wire schema; `scope` is assigned separately by governance
+  and must match `data_kind`. No legacy round detail, `ShadowResult`, nested
+  rows, additional fields, or free text is accepted. `metric_buckets` requires
+  exactly `excess_return`, `max_drawdown`, and `cost_drag`: finite numeric
+  aggregate deltas rounded half-up to two decimals (negative zero normalized).
+  `failure_codes` uses the seven signed-off codes above. The finite
+  `applicability_tags` vocabulary is `cn_etf`, `cn_a_share_main_board`,
+  `crypto_spot`, `crypto_perpetual`, `1m`, `5m`, `15m`, `30m`, `60m`, `1h`,
+  `4h`, `1d`, `1w`, `1mo`; unsupported tags and duplicates are rejected.
+  `E3` permits all three data kinds; Phase 1 `E4` permits only `synthetic`
+  and `replay` with no caller-supplied override for real Shadow.
+  Rejections do not echo rejected values or field names.
+- `ValidationQuotaGate(path).open_round(direction_key=...,
+  auto_validation_limit=..., data_snapshot=...)` persists a trusted round
+  binding a snapshot, an explicit positive integer `K`, and a direction ID
+  derived from the operator's whitespace-trimmed direction key. There is no
+  strategy-ID or manifest-based quota input. `round.validate(candidate, reader,
+  manual_admission_id=None)` checks the frozen `CandidateDigest` snapshot,
+  commits a SQLite reservation, then invokes `reader.read(candidate)`, returning
+  a trusted-only `ValidationRead(reservation, payload)`. The globally unique
+  `(candidate.identity, candidate.split_identity)` reservation survives process
+  death and replays without another debit, including across rounds. Reusing it
+  under another direction is rejected.
+- Automatic debits count every same-direction reservation with any common
+  trailing trading session. Both the new interval's allowance and allowances
+  on previously used overlapping intervals are enforced; shifting the interval
+  or opening a larger-`K` round cannot reset an exhausted historical interval.
+  Disjoint intervals and different directions remain independent.
+  `manual_admission_id` explicitly bypasses automatic allowance and is recorded,
+  never counted as an automatic debit. A failed read retains its debit and
+  raises sanitized `TrailingReadError` without the raw exception chain.
+  Trusted readers must not themselves log raw rows or exceptions.
+
+The quota gate does not cache trailing results, issue Validation receipts, or
+execute strategies. A replay may call the reader again; P1-T7 owns receipt
+recovery and execution accounting. The schema alone does not establish trusted
+origin: knowledge intake must authenticate its caller. Phase 1 summaries are
+for human retrospective review in `knowledge/store/`, **not** Discovery Recall
+or automatic publication to `knowledge/published/`.
+
 ## Batch 2 — Approved v0 Direction (Phase 0 #155 Sign-Off)
 
 Per the Phase 0 `#150` / `#155` acceptance decision ([Q9 survey and Batch-2 schema proposal](../research/research-knowledge-base-q9.md)), `PrajnaData/knowledge/` (outside Git) separates `knowledge/store/` (SQLite canonical index/revisions store written solely by an authorized knowledge intake writer verifying `artifact_ref` under `research_runs/` + digest, plus auto-derived cards) from `knowledge/published/` (closed read-only Discovery `Recall` projection strictly limited to `E0–E2`). In Phase 1 v0, `P1-T6`'s `RedactedEvidenceSummary` (`E3/E4`) is validated and stored in `knowledge/store/` strictly for human retrospective review; automatic `E3/E4` publication to Discovery `Recall` and sparse-aggregation thresholds are explicitly disabled in Phase 1 v0 and deferred until Phase 2 operational feedback:
