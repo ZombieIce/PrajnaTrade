@@ -10,8 +10,17 @@ from .quota import (
     ValidationReservation,
     ValidationRound,
 )
+from .validation import (
+    BuildTrailingReader,
+    FormalValidation,
+    ValidationExecutionError,
+    ValidationPolicy,
+    ValidationResult,
+)
 
 __all__ = [
+    "BuildTrailingReader", "FormalValidation", "ValidationExecutionError", "ValidationPolicy",
+    "ValidationResult",
     "QuotaExceeded", "RedactedEvidenceSummary", "TrailingReadError", "TrailingReader",
     "ValidationQuotaGate",
     "ValidationRead", "ValidationReservation", "ValidationRound", "redact_evidence",

@@ -64,8 +64,11 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
             decisions[day] = (intent, state)
             return intent.to_legacy()
 
+        # The frozen stock-pool engine uses "discovery" as its replay mode,
+        # even for a separately authorized V2 Trailing slice.
+        replay_mode = "discovery" if stock_pool is not None and partition_name == "trailing" else partition_name
         receipt = legacy_v1.run_partition_strategy(
-            data, snapshot_id, partition_content_hash, on_close, partition_name=partition_name,
+            data, snapshot_id, partition_content_hash, on_close, partition_name=replay_mode,
             data_kind=data_kind, initial_cash=initial_cash, transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps, execution_rule_version=execution_rule_version,
             valuation_policy_version=valuation_policy_version, decision_policy=policy,
@@ -75,6 +78,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
             scoring_start=scoring_start, schema_version=schema_version, stock_pool=stock_pool,
             opening_account=opening_account,
         )
+        receipt["partition_name"] = partition_name
         calendar = {row["date"] for row in data["calendar"]}
         if prior_history is not None:
             first_day = min(calendar)

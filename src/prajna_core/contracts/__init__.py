@@ -22,6 +22,7 @@ from .shadow import (
     ShadowStatusEvidence,
 )
 from .strategy import CandidateDigest, StrategyCodeIdentity, StrategyManifest
+from .validation import ValidationReceipt
 
 __all__ = [
     "CandidateDigest",
@@ -48,5 +49,6 @@ __all__ = [
     "StrategyManifest",
     "StrategyRelease",
     "TargetAllocationIntent",
+    "ValidationReceipt",
     "decide_json",
 ]

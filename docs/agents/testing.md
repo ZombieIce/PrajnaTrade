@@ -95,6 +95,17 @@ independent directions, explicit manual admission, and snapshot binding.
 Spawned-process tests exercise abrupt death after debit and a concurrent
 last-slot race; all state and data are synthetic and owned by each test.
 
+## V2 Formal Trailing Validation and Human Admission (#168)
+
+`tests/test_v2_formal_validation.py` exercises the demo package through the
+real macOS restricted runner and A-share replay. It verifies debit-before-read,
+Development-only cold-start warmup, exact Trailing Day 1 scoring, E3 redaction,
+receipt replay without rereads, and rejection of modified Trailing rows.
+Human Admission tests prove a config-only change cannot reuse a receipt and
+pause/retire leave the frozen release unchanged. Fast coverage rejects a stale
+submission before any debit or Trailing read and denies admission without a
+persisted receipt. Run this file explicitly on macOS for the isolation cases.
+
 ## V2 Research Knowledge Base (#167)
 
 `tests/test_v2_knowledge.py` exercises authorized intake, closed read-only

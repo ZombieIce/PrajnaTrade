@@ -12,6 +12,7 @@ Contracts define pure data boundaries between modules so new strategies, data pr
 | `StrategyCodeIdentity` | `Strategy Registry` / `Discovery` → `Adapters` / `Governance` | Discovery-safe cross-engine strategy identity computed **purely from file bytes and AST without executing code**: `plugin_id + dependencies_hash` + normalized parameter digest. Unchanged across Discovery, Validation submission, and runtime adapters. |
 | `StrategyDecisionContract` | `Strategy Package` → `ML4T Adapter` / `PrajnaTrade Adapter` / `ML4T Live` | Pure JSON-serializable decision interface `decide(context, strategy_state, params) -> (DecisionIntent, next_strategy_state)` separating read-only platform `DecisionContext` from engine-persisted `strategy_state` (no instance attributes, no I/O, wall-clock reads, or unseeded randomness). `TargetAllocationIntent` round-trips V1 outputs (`None`, CASH weights, `purpose ∈ {monthly, risk_control, rebalance, initial}`, `cycle`, `fixed_amounts`, `purpose_orders`; no share quantities; Phase 6 extensible to `OrderIntent`). Rebalance anchor and monthly deferral share one pure reducer across adapters. Daily `(DecisionIntent, next_strategy_state)` matches across adapters under the same `StrategyCodeIdentity` for supported intents; fills and accounting follow each engine, with PrajnaTrade as sole A-share authority. |
 | `CandidateDigest` | `Trusted Orchestrator` (frozen from Discovery submission) → `Formal Trailing Validation` | Frozen by the trusted orchestrator **before** Validation reads trailing data (`StrategyCodeIdentity`, runtime identity, execution/valuation/cost rules, `DataSnapshot`, and `split_identity`). `(CandidateDigest, split_identity)` is the reservation/idempotency key; actual quota deduction uses trusted `(direction_id, trailing_trading_sessions)` where `direction_id` is derived by the trusted orchestrator from operator-supplied `direction_key` at round open and `auto_validation_limit` (`K`) is an explicit positive integer supplied by the operator (no default, never read from `manifest.yaml`). Config-only edits yield a new `StrategyCodeIdentity` and `CandidateDigest`. Never exposed to Discovery before Validation. |
+| `ValidationReceipt` | `Formal Trailing Validation` → `Human Admission` | Immutable, trusted-only, content-addressed evidence binding the frozen `CandidateDigest`, split, quota reservation, scoring sessions, cold-start warmup sessions, provenance, and aggregate result. Only the associated `RedactedEvidenceSummary` can be submitted to human-review knowledge intake. |
 | `StrategyRelease` | `Governance` + `Human Admission` → `Strategy Manager` / `Shadow` | Frozen **only after** Validation receipt + Human Admission: separates the **immutable Release artifact** (`release_id`, `candidate_digest`, `validation_receipt_id`, `admission_record`) from **mutable lifecycle events** (`approved_tracking`, `paused`, `retired`). External plugin loading, parameter normalization, and running stay inside the restricted execution identity. |
 | `ShadowResult` | `Shadow Engine` (`shadow.py` or future `ml4t-live`) → `Global Shadow` | Engine-agnostic operator read projection carrying mandatory `strategy_id`, `release_id`, `scope` (governance-assigned), `data_kind` (`synthetic` / `replay` / `real`), `as_of_session`, `cash`, `positions`, `pending_orders`, `fills`, `nav`, `flow_adjusted_return`, `drawdown`, `run_status`, and `alerts`. Nulls for missing/pre-first-submission accounting values (never fabricated zeros). Operator/Global Shadow use only — never passed directly into `prajna-retro` or `knowledge/`. |
 | `RedactedEvidenceSummary` | `Trusted Orchestrator` (`E3` / `E4`) → `Knowledge Base` | Strict anti-leakage boundary generated solely by the trusted orchestrator redaction entrypoint (`P1-T6`). Minimal signed-off v1 7-field allowlist: `evidence_level` (`E3` \| `E4`), `scope` (`synthetic` \| `replay` \| `real`, governance-assigned), `data_kind` (`synthetic` \| `replay` \| `real`), `verdict` (`passed` \| `failed` \| `insufficient_evidence`), `metric_buckets` (2-decimal bucketed summary deltas: excess return, max drawdown, cost drag), `failure_codes` (finite enum: `excess_drawdown`, `cost_drag`, `low_fill_completion`, `data_gap`, `rule_violation`, `regime_degradation`, `other_policy_block`), and `applicability_tags` (finite enum: market domain, frequency). Logs, exceptions, and free text must not carry raw trailing curves, per-session dates/prices, or ledger rows. Legacy research-side `round detail` (`fills.candidate`) is forbidden in V2; Discovery has read-only Recall on `knowledge/published/` only and cannot write or spoof trusted `E3/E4` entries. Real `E3/E4` write-back is disabled until `P1-T6` ships. |
@@ -181,12 +182,60 @@ and verify manual admission IDs before invoking them.
   raises sanitized `TrailingReadError` without the raw exception chain.
   Trusted readers must not themselves log raw rows or exceptions.
 
-The quota gate does not cache trailing results, issue Validation receipts, or
-execute strategies. A replay may call the reader again; P1-T7 owns receipt
-recovery and execution accounting. The schema alone does not establish trusted
-origin: knowledge intake must authenticate its caller. Phase 1 summaries are
-for human retrospective review in `knowledge/store/`, **not** Discovery Recall
-or automatic publication to `knowledge/published/`.
+The quota gate itself does not cache trailing results, issue Validation
+receipts, or execute strategies. The Formal Validation runner below owns
+completed-receipt replay. The schema alone does not establish trusted origin:
+knowledge intake must authenticate its caller. Phase 1 summaries are for human
+retrospective review in `knowledge/store/`, **not** Discovery Recall or
+automatic publication to `knowledge/published/`.
+
+### Formal Trailing Validation and Human Admission (P1-T7)
+
+Use `FormalValidation(trusted_store)` only from the Trusted Orchestrator
+identity. The directory must be external to Git and invisible to Discovery and
+strategy packages, including `validation.sqlite3` and its journals/locks.
+Open the trusted round with `validation.quota.open_round(...)` and the
+`MaterializedDevelopment.snapshot` from the single cut.
+
+- `validation.run(round, package, development, policy, reader, parameters=...,
+  expected_identity=...)` freezes the candidate from the sealed package and
+  `ValidationPolicy`. Supply the submitted `StrategyCodeIdentity` when running
+  a Discovery submission. The trusted policy pins the deployed runtime revision,
+  cash, execution pool, valuation and cost rules. The manifest binds the
+  strategy universe, benchmark, decision schedule and history declarations.
+  Phase 1 supports daily unadjusted synthetic and real A-share/ETF inputs.
+- Use `BuildTrailingReader(data_root)` for the pinned data lake Build. A trusted
+  custom reader must return just the `calendar`, `raw_bars`, `derived`, and
+  `corporate_actions` rows of the frozen Trailing slice, in canonical source
+  order. The runner verifies calendar, universe and split hash independently
+  and never uses a V1 sealed partition or legacy round detail. A per-candidate
+  lock serializes runs; a completed receipt replays with no new read or
+  execution. A failed run retains its reservation and can retry that same
+  candidate without a second debit.
+- Validation verifies the materialized Development projection, then builds
+  read-only, cutoff-bound windows supplied to the restricted plugin: each
+  `bars`, `status`, or `corporate_actions` history entry has `session` and
+  `rows` for the declared universe. The first window uses only Development.
+  Subsequent windows can add prior Trailing observations; neither same-day nor
+  future rows enter plugin history. Candidate and benchmark accounting begin
+  with cash on Trailing Day 1; the buy-and-hold benchmark submits at the
+  first eligible close and uses the same execution and cost rules.
+- `result.receipt` is trusted-only. `result.summary` is the seven-field E3
+  projection: candidate minus benchmark total return, drawdown, and
+  fees/slippage divided by initial cash. `passed` means complete execution
+  evidence, not an economic recommendation. Blocking gaps or incomplete
+  fills are flagged; a replay without finite metrics cannot emit a summary.
+  Submit only the summary through authenticated `KnowledgeIntake.submit_summary`
+  for human review.
+- `validation.admit(candidate, validation_receipt_id=..., admission_record=...)`
+  takes a frozen `CandidateDigest` for the exact intended configuration
+  (`freeze_candidate(...)`) and a trusted human approval containing
+  `admission_id` and `approved_by`. The caller authenticates the approval.
+  The receipt must be present, bound to that candidate and passed. Retrying
+  the same admission returns the same immutable Release;
+  `append_lifecycle(release_id, status)` appends changes independently of the
+  Release hash. `release(...)` and `lifecycle(...)` read the separate records;
+  retirement is terminal.
 
 ## Batch 2 — Approved v0 Direction (Phase 0 #155 Sign-Off)
 
