@@ -60,6 +60,16 @@ fail-closed path. Run the file explicitly on macOS to include the OS probes.
 See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
 for the public registry and restricted runner APIs.
 
+## V2 trusted governance (#165)
+
+`tests/test_v2_governance.py` tests the public redaction and persistent quota
+gate seams. It covers the seven-field summary, finite vocabularies, fixed
+precision, leak-free rejections and reader exceptions, Phase 1 E4 restrictions,
+cross-round overlapping-session exhaustion with zero additional reads,
+independent directions, explicit manual admission, and snapshot binding.
+Spawned-process tests exercise abrupt death after debit and a concurrent
+last-slot race; all state and data are synthetic and owned by each test.
+
 ## Fixed-stock Discovery (#115)
 
 `tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
