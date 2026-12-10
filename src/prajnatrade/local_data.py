@@ -5,7 +5,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -267,13 +267,20 @@ def _check_links(rows: Iterable[dict], evidence_ids: set[str]) -> None:
             raise ValueError(f"Missing archived evidence for {row.get('symbol', 'calendar')} {row['date']}.")
 
 
-def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
+def _read_manifest(path: Path, build_id: str) -> dict:
     try:
         manifest = json.loads((path / "manifest.json").read_bytes())
     except FileNotFoundError as error:
         raise ValueError(f"Build {build_id} has no manifest.") from error
     if not isinstance(manifest, dict) or manifest.get("build_id") != build_id or _build_id(manifest) != build_id:
         raise ValueError(f"Build {build_id} manifest hash mismatch.")
+    return manifest
+
+
+def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
+    manifest = _read_manifest(path, build_id)
+    for receipt in manifest.get("acquisitions", []):
+        _checked_archive(root, receipt)
 
     evidence_ids = set()
     for item in manifest["evidence"]:
@@ -303,6 +310,14 @@ def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
             raise ValueError(f"Build {build_id} has invalid semantic content for {kind}.")
         _check_links(data[kind], evidence_ids)
     return manifest, data
+
+
+def _checked_archive(root: Path, ref: dict) -> bytes:
+    sha = ref["sha256"]
+    path = _archive_path(sha)
+    if path != ref["archive_path"]:
+        raise ValueError("Invalid acquisition archive path.")
+    return _checked_bytes(root / path, sha, f"archived acquisition {sha}")
 
 
 def _checked_bytes(path: Path, sha: str, label: str) -> bytes:
@@ -354,6 +369,9 @@ def _publish(
     market_start: str | None = None,
     market_through: str | None = None,
     content_identity: bool = False,
+    acquisitions: list[dict] | None = None,
+    validate: Callable[[dict, dict], None] | None = None,
+    expected_manifest: dict | None = None,
 ) -> str:
     """Replay, verify and publish; the caller owns the exclusive writer lock."""
     provider_market = uses_provider_market(evidence)
@@ -366,6 +384,8 @@ def _publish(
         market_start=market_start,
         market_through=market_through,
     )
+    if validate is not None:
+        validate(rows, quality)
     if content_identity:
         if quality["common_range"]["end"] != market_through:
             raise ValueError(f"Market cutoff {market_through} must be a confirmed trading session.")
@@ -400,8 +420,12 @@ def _publish(
             manifest.update(identity_version="content-v1", market_through=market_through)
             if market_start is not None:
                 manifest["market_start"] = market_start
+        if acquisitions is not None:
+            manifest["acquisitions"] = acquisitions
         build_id = _build_id(manifest)
         manifest["build_id"] = build_id
+        if expected_manifest is not None and manifest != expected_manifest:
+            raise ValueError(f"Archived evidence did not reproduce Build {expected_manifest['build_id']}.")
         target = _build_path(root, build_id)
         write_text_atomic(staged / "manifest.json", _json(manifest) + "\n", mode=0o600)
         _load_build(root, target if target.exists() else staged, build_id)
@@ -496,6 +520,86 @@ def _make_evidence(root: Path, descriptor: dict, payload: dict, *, collected_at:
     metadata = {**receipt, "identity_version": "content-v1"}
     item_id = _evidence_id(metadata)
     return existing.get(item_id) or Evidence({"id": item_id, **metadata}, payload)
+
+
+class ProviderBuildWriter:
+    """Storage operations for the trusted provider adapter, under one writer lock."""
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._acquisitions: list[dict] = []
+
+    def import_evidence(self, source: Path, descriptors: list[dict]) -> list[Evidence]:
+        if any(not isinstance(row, dict) or "path" not in row for row in descriptors):
+            raise ValueError("Provider sync requires archived supporting evidence paths.")
+        return [_content_evidence(item) for item in _read_inputs(self._root, source, descriptors)]
+
+    def archive(self, descriptor: dict, raw: bytes, collected_at: str) -> dict:
+        receipt = _archive_acquisition(self._root, descriptor, raw, collected_at)
+        self._acquisitions.append(receipt)
+        return {field: receipt[field] for field in ("sha256", "archive_path")}
+
+    def price_evidence(self, descriptor: dict, raw: bytes, collected_at: str) -> Evidence:
+        if evidence_instant(descriptor["available_at"], "available_at") > evidence_instant(collected_at, "collected_at"):
+            raise ValueError("Evidence availability must be at or before collection.")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("A provider replay response must be a JSON object.")
+        receipt = _archive_acquisition(self._root, {"kind": "price_archive", **descriptor}, raw, collected_at)
+        metadata = {**receipt, "identity_version": "content-v1"}
+        return Evidence({"id": _evidence_id(metadata), **metadata}, payload)
+
+    def publish(
+        self, request: dict, evidence: list[Evidence], start: str, through: str, *,
+        validate: Callable[[dict, dict], None],
+    ) -> dict:
+        build_id = _publish(
+            self._root, request, _sorted_evidence(evidence), market_start=start,
+            market_through=through, content_identity=True, acquisitions=self._acquisitions, validate=validate,
+        )
+        return {"status": "synced", "data_kind": request["data_kind"], "build_id": build_id}
+
+
+def _sorted_evidence(evidence: list[Evidence]) -> list[Evidence]:
+    by_id = {item.metadata["id"]: item for item in evidence}
+    if len(by_id) != len(evidence):
+        raise ValueError("Duplicate provider replay evidence.")
+    return [by_id[key] for key in sorted(by_id)]
+
+
+@contextmanager
+def provider_build_writer(root: Path) -> Generator[ProviderBuildWriter, None, None]:
+    root = _store(root, create=True)
+    with _writer_lock(root):
+        yield ProviderBuildWriter(root)
+
+
+def rebuild_provider_archive(source: Path, destination: Path, build_id: str) -> dict:
+    """Rebuild from the frozen archive and reproduce the manifest before publishing."""
+    source = _store(source)
+    manifest = _read_manifest(_build_path(source, build_id), build_id)
+    if "acquisitions" not in manifest:
+        raise ValueError("Build does not contain a provider acquisition archive.")
+    if destination.resolve() == source:
+        raise ValueError("Archive replay requires a separate data root.")
+    evidence = _archived_evidence(source, manifest)
+    destination = _store(destination, create=True)
+    with _writer_lock(destination):
+        for item in manifest["evidence"]:
+            for ref in (item, item.get("original")):
+                if ref is not None:
+                    _archive(destination, _checked_archive(source, ref), ref["archive_path"])
+        for receipt in manifest["acquisitions"]:
+            descriptor = {key: value for key, value in receipt.items() if key not in (
+                "collected_at", "sha256", "archive_path",
+            )}
+            _archive_acquisition(destination, descriptor, _checked_archive(source, receipt), receipt["collected_at"])
+        restored_id = _publish(
+            destination, manifest, evidence, market_start=manifest["market_start"],
+            market_through=manifest["market_through"], content_identity=True,
+            acquisitions=manifest["acquisitions"], expected_manifest=manifest,
+        )
+    return {"status": "synced", "data_kind": manifest["data_kind"], "build_id": restored_id}
 
 
 @dataclass(frozen=True)
