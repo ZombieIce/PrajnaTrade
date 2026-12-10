@@ -260,6 +260,10 @@ class SessionClosedEvent(TypedDict):
     next_session: str | None
 
 
+class ReplayEndedEvent(TypedDict):
+    kind: Literal["replay_ended"]
+
+
 class MonthlyPausedEvent(TypedDict):
     kind: Literal["monthly_paused"]
     session: str
@@ -278,6 +282,7 @@ class MonthlyEmittedEvent(TypedDict):
 
 type DecisionTransitionEvent = (
     SettlementEvent | SessionOpenedEvent | SessionClosedEvent | MonthlyPausedEvent | MonthlyEmittedEvent
+    | ReplayEndedEvent
 )
 
 

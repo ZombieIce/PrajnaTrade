@@ -72,6 +72,19 @@ fail-closed path. Run the file explicitly on macOS to include the OS probes.
 See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
 for the public registry and restricted runner APIs.
 
+## V2 decision runtimes (#166)
+
+`tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1
+transitions, A-share monthly recovery at the actual next open, and unsupported
+ML4T intents without optional dependencies. Its `isolation` case runs the
+same demo package through both decision interfaces in the macOS sandbox.
+`tests/test_ml4t_decision_runtime_extra.py` requires `[ml4t]`; it reconciles
+synthetic #152 smoke 1 (daily `cn_etf` rebalance) by basket, ordered fills, and
+daily ledgers. A whole-lot variant also compares the ordered lot legs; the
+original fractional receipt has no per-leg submission tape. A gap-open
+control distinguishes the next open from either close, and a missing-session
+control prohibits late execution.
+
 ## V2 trusted governance (#165)
 
 `tests/test_v2_governance.py` tests the public redaction and persistent quota
