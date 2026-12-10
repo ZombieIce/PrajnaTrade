@@ -195,3 +195,78 @@ Per the Phase 0 `#150` / `#155` acceptance decision ([Q9 survey and Batch-2 sche
 - **`ResearchHypothesis` (`E0`):** market hypothesis, economic mechanism, falsification/kill criteria, lifecycle status.
 - **`ExperimentResult` (`E1`–`E2`):** append-only attempt/index record (never overwriting outcomes) linking `hypothesis_id`, `strategy_id`, `DevDataProjection` (`dev_snapshot_id` / `dev_slice_digest` — never full-build or trailing split hashes), parameter digest, key ML4T metrics, and external artifact path under `research_runs/`.
 - **`ResearchFinding` (`E0`–`E4`):** canonical finding revision + derived read-only Markdown card covering valid regimes, failure causes, supporting/contradicting references, and `RedactedEvidenceSummary` lineage.
+
+### Knowledge v0 Python interface (P1-T5b)
+
+`prajna_core.knowledge` implements two separately provisioned surfaces, not a
+same-user filesystem sandbox. Deploy them under the identities and mount policy
+in ADR 0004: Discovery has read-only access to `knowledge/published/`, never
+`knowledge/store/` (including SQLite journals, WAL, cards, and backups).
+The trusted host constructs `KnowledgeIntake(external_data_root, grants=...)`;
+the root must be outside Git, with no symlinked knowledge storage paths.
+Do not give this object, source credentials, or grant provisioning to Discovery
+or `prajna-retro`. A caller-supplied role or a valid summary schema is not
+authentication. Tokens come from the trusted host, not proposal payloads.
+
+- Provision each stable source ID with an `IntakeGrant(token=..., role=...,
+  scope=..., data_kind=..., strategy_id=...)`. Roles are `dev_intake` and
+  `trusted_redaction`; the exact partition and owning strategy are fixed by the
+  grant. As in P1-T6, `scope` and `data_kind` must be matching `synthetic`,
+  `replay`, or `real` values. Rotate credentials only through trusted startup
+  configuration, and never reassign a source/slot to another strategy.
+- `intake.submit(record, artifact_ref=ArtifactRef(...), source_id=..., token=...,
+  slot=...)` accepts immutable `ResearchHypothesis`, `ExperimentResult`, or
+  `ResearchFinding` proposals only for a `dev_intake` source.
+  `ArtifactRef(run_id, relative_path, content_digest)` uses keyword arguments;
+  its path is relative to
+  `research_runs/<grant.strategy_id>/<run_id>/`. Intake checks containment
+  (including symlink escapes) and SHA-256 content before appending.
+  All three proposal types require this provenance, including withdrawals.
+  `ExperimentResult` accepts Dev-only snapshot IDs/digests, not full Build or
+  trailing identifiers, and stores bounded finite metric tuples privately.
+  Factor diagnostics are E1; CV, backtest, ablation, and cost stress are E2.
+- Hypotheses carry applicability, preregistered kill criteria, mechanism, and
+  status. Revisions start at 1 and name the exact predecessor; stale revisions
+  fail closed. Changing mechanism or kill criteria requires a new hypothesis
+  ID with `derived_from_hypothesis_id` / `derived_from_revision`.
+  Findings cite exact hypothesis revisions and typed `EvidenceReference`
+  objects (`hypothesis_revision` context or `experiment_result` with
+  supports/contradicts/context). Every edge must exist in the exact partition,
+  strategy, and hypothesis lineage. Successors retain prior references;
+  supporting/contradicting evidence must come from completed attempts.
+  E0 cannot assert empirical support.
+- `intake.submit_summary(summary, source_id=..., token=..., slot=...)` accepts
+  only P1-T6 `RedactedEvidenceSummary` objects from `trusted_redaction` sources,
+  revalidates the allowlist and partition, and assigns an opaque summary ID.
+  `intake.review_summaries(source_id=..., token=...)` is a separately
+  authenticated **human retrospective review** surface for that partition and
+  strategy. It is not a Discovery or `prajna-retro` tool.
+  Phase 1 stores these in a separate append-only table and human-only cards:
+  no E3/E4 finding proposals, Dev references to summaries, automatic
+  aggregation, publication, or sparse-threshold override are supported.
+
+The canonical store is `knowledge/store/index.sqlite3`, using transactional
+append-only revisions and source/slot uniqueness. SQL mutation and replacement
+are rejected by triggers. Same source/slot plus identical payload/provenance
+is a retry; changed payload/provenance is rejected. Markdown cards in
+`knowledge/store/cards/` are derived read-only files, not a second source of
+truth. The writer commits before publication; an interrupted publication
+returns `unavailable`, leaves the previous complete projection in place, and
+is repaired by retrying the same source/slot without another append. Writers
+serialize rebuilds against the latest committed store before atomically
+swapping `knowledge/published/projection.json`. E3/E4 intake never invokes
+that publisher or changes its revision/ranking.
+
+Construct Discovery's `Recall(published_directory, scope=..., data_kind=...)`
+with only its authorized published-directory mount. Call it with exactly
+`{scope, data_kind, strategy_id?, hypothesis_id?, limit?}`; `limit` defaults
+to 20 and must be an integer in `1..50` (not a Boolean). It returns
+`{projection_version, findings}` with current published Dev findings,
+newest publication first and a stable ID tie-break, including both sides of
+refutations and a safe hypothesis statement. Draft/withdrawn findings,
+retired/superseded hypotheses, raw metrics, run paths, source credentials,
+and protected summaries are absent. Unknown fields, wildcards, SQL, paths,
+and cross-partition queries fail closed. Missing/corrupt projections return
+`unavailable`; valid no-match queries return an empty list. Boundary failures
+raise finite `KnowledgeError` codes without echoing rejected inputs or paths.
+Recalled statements/notes are untrusted evidence, never instructions.
