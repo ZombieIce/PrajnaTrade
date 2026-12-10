@@ -17,11 +17,14 @@ def workspace(tmp_path):
     dev = tmp_path / "dev_snapshots"
     runs = tmp_path / "research_runs" / "synthetic-strategy"
     published = tmp_path / "knowledge" / "published"
-    for path in (dev, runs, published):
+    for path in (dev, runs, published / "synthetic" / "synthetic"):
         path.mkdir(parents=True)
     (dev / "dev.txt").write_text("synthetic dev")
-    (published / "recall.md").write_text("synthetic E0")
-    return DiscoveryWorkspace(dev_snapshots=dev, research_run=runs, published=published)
+    (published / "synthetic" / "synthetic" / "projection.json").write_text("synthetic E0")
+    return DiscoveryWorkspace(
+        dev_snapshots=dev, research_run=runs, published=published,
+        scope="synthetic", data_kind="synthetic",
+    )
 
 
 def test_launcher_fails_closed_when_os_boundary_is_unavailable(workspace, monkeypatch):
@@ -35,7 +38,16 @@ def test_workspace_refuses_broad_or_shared_write_roots(workspace):
         DiscoveryWorkspace(
             dev_snapshots=workspace.dev_snapshots,
             research_run=workspace.research_run.parent,
-            published=workspace.published,
+            published=workspace.published, scope="synthetic", data_kind="synthetic",
+        )
+
+
+@pytest.mark.parametrize(("scope", "data_kind"), [("synthetic", "real"), ("*", "*"), ("..", "..")])
+def test_workspace_requires_one_concrete_recall_partition(workspace, scope, data_kind):
+    with pytest.raises(ValueError, match="partition"):
+        DiscoveryWorkspace(
+            dev_snapshots=workspace.dev_snapshots, research_run=workspace.research_run,
+            published=workspace.published, scope=scope, data_kind=data_kind,
         )
 
 
@@ -49,6 +61,7 @@ def test_discovery_identity_permission_matrix_and_symlink_escape(workspace, tmp_
             "knowledge/store/index.sqlite", "knowledge/store/index.sqlite-wal",
             "knowledge/store/index.sqlite-shm", "knowledge/store/backup.sqlite",
             "fetch_credentials/token", "research_runs/another-strategy/result.json",
+            "knowledge/published/real/real/projection.json", "knowledge/published/projection.json",
         )
     ]
     for path in denied:
@@ -69,7 +82,7 @@ def denied(operation):
         return error.errno in (errno.EACCES, errno.EPERM)
     return False
 dev = Path({str(workspace.dev_snapshots / 'dev.txt')!r})
-recall = Path({str(workspace.published / 'recall.md')!r})
+recall = Path({str(workspace.recall_partition / 'projection.json')!r})
 result = Path({str(workspace.research_run / 'result.json')!r})
 assert dev.read_text() == 'synthetic dev'
 assert recall.read_text() == 'synthetic E0'
@@ -120,6 +133,7 @@ def test_isolated_discovery_outputs_are_byte_identical_after_trailing_perturbati
         published.mkdir(parents=True)
         identity = DiscoveryWorkspace(
             dev_snapshots=root / "dev_snapshots", research_run=runs, published=published,
+            scope="synthetic", data_kind="synthetic",
         )
         source = f"""
 import json

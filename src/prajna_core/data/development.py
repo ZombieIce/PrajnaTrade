@@ -10,7 +10,6 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from prajna_core.adapters.legacy_v1 import read_full_build
 from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, SplitDescriptor
 from prajna_core.contracts.schema import canonical_json, digest, session
 
@@ -74,6 +73,9 @@ def materialize_dev_build(
     data_root: Path, *, build_id: str, dev_snapshots: Path,
     history_range: DateRange, as_of: str,
 ) -> MaterializedDevelopment:
+    # Lazy: sandboxed Discovery imports this module but may not read frozen V1 code.
+    from prajna_core.adapters.legacy_v1 import read_full_build
+
     receipt, payload = read_full_build(data_root, build_id)
     if payload["raw_price_basis"] != "unadjusted":
         raise ValueError("Development requires point-in-time unadjusted bars")

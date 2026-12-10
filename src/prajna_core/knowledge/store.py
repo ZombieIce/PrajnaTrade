@@ -269,7 +269,7 @@ class KnowledgeIntake:
         # repairs a crash after append, without another canonical record.
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._publish(db)
+            self._publish(db, record.scope, record.data_kind)
             db.commit()
         return record_id
 
@@ -414,13 +414,14 @@ class KnowledgeIntake:
         if not required.get(record.assessment, set()) <= relations:
             raise KnowledgeError("invalid_reference")
 
-    def _publish(self, db: sqlite3.Connection) -> None:
+    def _publish(self, db: sqlite3.Connection, scope: str, data_kind: str) -> None:
+        """Rebuild one partition's projection; Discovery mounts only its own partition."""
         rows = db.execute("""
-            SELECT r.* FROM records r WHERE kind='finding' AND revision=(
+            SELECT r.* FROM records r WHERE kind='finding' AND scope=? AND data_kind=? AND revision=(
                 SELECT MAX(revision) FROM records n WHERE n.kind=r.kind
                 AND n.record_id=r.record_id AND n.scope=r.scope AND n.data_kind=r.data_kind
             ) ORDER BY seq DESC, record_id
-        """).fetchall()
+        """, (scope, data_kind)).fetchall()
         findings = []
         for row in rows:
             record = json.loads(row["payload"])
@@ -452,4 +453,9 @@ class KnowledgeIntake:
         projection = canonical_json({
             "projection_version": hashlib.sha256(body.encode()).hexdigest(), "findings": findings,
         })
-        atomic_file(self.published / "projection.json", projection)
+        directory = self.published / scope / data_kind
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            raise KnowledgeError("unavailable") from None
+        atomic_file(directory / "projection.json", projection)

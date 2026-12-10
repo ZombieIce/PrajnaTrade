@@ -89,9 +89,12 @@ and excludes missing targets or labels crossing the cut. Native
 `timestamp`/`asset` and raw OHLCV for `ml4t.backtest.DataFeed`. This is a research
 data adapter, **not** an A-share execution/accounting or Validation authority.
 
-`DiscoveryWorkspace(dev_snapshots=..., research_run=..., published=...)` and
+`DiscoveryWorkspace(dev_snapshots=..., research_run=..., published=...,
+scope=..., data_kind=...)` and
 `run_discovery(source, workspace=..., timeout=...)` launch a fresh Python process
-with a verified macOS kernel sandbox: Dev and `knowledge/published/` are RO,
+with a verified macOS kernel sandbox: Dev and only the authorized Recall
+partition `knowledge/published/<scope>/<data_kind>/` are RO (other partitions
+are denied),
 only its own `research_runs/<run>/` is RW, all other research/trusted data is
 denied. Environment credentials and inherited descriptors are removed; network,
 process spawning, symlink escapes, and writes/chmod/unlink on RO inputs are
@@ -325,11 +328,15 @@ truth. The writer commits before publication; an interrupted publication
 returns `unavailable`, leaves the previous complete projection in place, and
 is repaired by retrying the same source/slot without another append. Writers
 serialize rebuilds against the latest committed store before atomically
-swapping `knowledge/published/projection.json`. E3/E4 intake never invokes
+swapping the written partition's
+`knowledge/published/<scope>/<data_kind>/projection.json`; each partition is a
+separate file containing only its own findings, so a Discovery mount can never
+read another partition. E3/E4 intake never invokes
 that publisher or changes its revision/ranking.
 
 Construct Discovery's `Recall(published_directory, scope=..., data_kind=...)`
-with only its authorized published-directory mount. Call it with exactly
+with the `knowledge/published/` root; it reads only
+`<scope>/<data_kind>/projection.json`, the partition the sandbox mounts. Call it with exactly
 `{scope, data_kind, strategy_id?, hypothesis_id?, limit?}`; `limit` defaults
 to 20 and must be an integer in `1..50` (not a Boolean). It returns
 `{projection_version, findings}` with current published Dev findings,

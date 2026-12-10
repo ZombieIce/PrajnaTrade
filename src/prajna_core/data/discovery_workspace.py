@@ -9,6 +9,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from prajna_core.knowledge.models import SCOPES
+
 
 class DiscoveryIsolationError(RuntimeError):
     """No research code may run without the OS boundary."""
@@ -19,8 +21,17 @@ class DiscoveryWorkspace:
     dev_snapshots: Path
     research_run: Path
     published: Path
+    scope: str
+    data_kind: str
+
+    @property
+    def recall_partition(self) -> Path:
+        """The only Recall projection directory this Discovery run may read."""
+        return self.published / self.scope / self.data_kind
 
     def __post_init__(self) -> None:
+        if self.scope not in SCOPES or self.data_kind != self.scope:
+            raise ValueError("Discovery must be granted exactly one Recall partition")
         for field in ("dev_snapshots", "research_run", "published"):
             path = getattr(self, field).resolve(strict=True)
             if not path.is_dir():
@@ -39,6 +50,9 @@ class DiscoveryWorkspace:
             for second in roots[index + 1:]:
                 if first.is_relative_to(second) or second.is_relative_to(first):
                     raise ValueError("Discovery workspace grants must not overlap")
+        # The partition may not be published yet; it must still never escape published/.
+        if not self.recall_partition.resolve().is_relative_to(self.published):
+            raise ValueError("Recall partition must stay inside knowledge/published")
 
 
 _WORKER = r"""
@@ -82,7 +96,9 @@ def run_discovery(
     workspace = DiscoveryWorkspace(
         dev_snapshots=workspace.dev_snapshots,
         research_run=workspace.research_run, published=workspace.published,
+        scope=workspace.scope, data_kind=workspace.data_kind,
     )
+    recall = workspace.recall_partition.resolve()
     python_paths = sorted({
         str(Path(value).resolve()) for key, value in sysconfig.get_paths().items()
         if key in {"stdlib", "platstdlib", "purelib", "platlib"}
@@ -98,11 +114,11 @@ def run_discovery(
         "(deny process-fork)", "(deny process-exec)",
         "(allow system-info)", "(allow sysctl-read)",
     ]
-    for root in (*read_roots, code, workspace.dev_snapshots, workspace.published):
+    for root in (*read_roots, code, workspace.dev_snapshots, recall):
         rules.append(f"(allow file-read* (subpath {json.dumps(str(root))}))")
     ancestors = {
         parent for root in (
-            *read_roots, code, workspace.dev_snapshots, workspace.published, workspace.research_run,
+            *read_roots, code, workspace.dev_snapshots, recall, workspace.research_run,
         ) for parent in root.parents
     }
     for parent in sorted(ancestors):

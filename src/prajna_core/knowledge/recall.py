@@ -42,7 +42,10 @@ class Recall:
         if (query["scope"], query["data_kind"]) != (self.scope, self.data_kind):
             raise KnowledgeError("not_authorized")
         try:
-            projection = json.loads((self.published / "projection.json").read_text())
+            # Each partition is a separate file so Discovery can mount only its own.
+            projection = json.loads(
+                (self.published / self.scope / self.data_kind / "projection.json").read_text(),
+            )
             if (
                 not isinstance(projection, dict)
                 or projection.keys() != {"projection_version", "findings"}
@@ -56,7 +59,9 @@ class Recall:
                     key: value for key, value in record.items()
                     if key not in {"hypothesis_statement", "evidence"}
                 }, evidence=[EvidenceReference(**ref) for ref in record["evidence"]])
-                if finding.review_state != "published":
+                if finding.review_state != "published" or (finding.scope, finding.data_kind) != (
+                    self.scope, self.data_kind,
+                ):
                     raise KnowledgeError("unavailable")
         except (OSError, ValueError, TypeError, KeyError):
             raise KnowledgeError("unavailable") from None
@@ -64,8 +69,7 @@ class Recall:
             "projection_version": projection["projection_version"],
             "findings": [
                 record for record in projection["findings"]
-                if record["scope"] == self.scope and record["data_kind"] == self.data_kind
-                and all(query.get(key, record[key]) == record[key]
-                        for key in ("strategy_id", "hypothesis_id"))
+                if all(query.get(key, record[key]) == record[key]
+                       for key in ("strategy_id", "hypothesis_id"))
             ][:limit],
         }

@@ -105,6 +105,10 @@ def test_authorized_dev_record_is_published_without_private_provenance(intake, t
     wire = json.dumps(recalled)
     for private in ("artifact_ref", "research_runs", "dev-secret", "metric_buckets"):
         assert private not in wire
+    published = tmp_path / "knowledge" / "published"
+    assert sorted(path.relative_to(published).as_posix() for path in published.rglob("*.json")) == [
+        "synthetic/synthetic/projection.json",
+    ]
     cards = list((tmp_path / "knowledge" / "store" / "cards").glob("*.md"))
     assert len(cards) == 1
     assert "Synthetic evidence only" in cards[0].read_text()
@@ -218,7 +222,7 @@ def summary(data_kind="synthetic", evidence_level="E4"):
 
 def test_trusted_summary_is_idempotent_human_only_and_cannot_trigger_republish(intake, tmp_path):
     publish(intake, tmp_path)
-    projection = tmp_path / "knowledge" / "published" / "projection.json"
+    projection = tmp_path / "knowledge" / "published" / "synthetic" / "synthetic" / "projection.json"
     before = (projection.read_bytes(), projection.stat().st_mtime_ns, recall(tmp_path))
     for level in ("E3", "E4"):
         evidence = summary(evidence_level=level)
@@ -291,7 +295,7 @@ def test_sqlite_rejects_mutation_even_from_accidental_owner_sql(intake, tmp_path
 @pytest.mark.parametrize("corruption", ["protected_tier", "raw_metrics", "bad_shape"])
 def test_recall_fails_closed_on_non_dev_or_malformed_projection(intake, tmp_path, corruption):
     publish(intake, tmp_path)
-    projection_path = tmp_path / "knowledge" / "published" / "projection.json"
+    projection_path = tmp_path / "knowledge/published/synthetic/synthetic/projection.json"
     projection = json.loads(projection_path.read_text())
     if corruption == "protected_tier":
         projection["findings"][0]["evidence_level"] = "E4"
@@ -548,3 +552,29 @@ def test_finding_cannot_widen_its_hypothesis_applicability(intake, tmp_path, cha
     applicability = hypothesis().to_json()["applicability"] | change
     with pytest.raises(KnowledgeError, match="^invalid_reference$"):
         submit(intake, tmp_path, finding(applicability=applicability), slot="widen")
+
+
+def test_each_partition_publishes_only_its_own_projection(tmp_path):
+    grants = {
+        f"{kind}_writer": IntakeGrant(
+            token=f"{kind}-secret", role="dev_intake", scope=kind, data_kind=kind, strategy_id="demo",
+        ) for kind in ("synthetic", "real")
+    }
+    writer = KnowledgeIntake(tmp_path, grants=grants)
+    for kind in ("synthetic", "real"):
+        for slot, record in (
+            ("hypothesis", hypothesis(scope=kind, data_kind=kind)),
+            ("finding", finding(scope=kind, data_kind=kind, finding_id=f"{kind}_finding")),
+        ):
+            writer.submit(
+                record, artifact_ref=artifact(tmp_path, f"{kind}-{slot}.json", record.to_json()),
+                source_id=f"{kind}_writer", token=f"{kind}-secret", slot=slot,
+            )
+    published = tmp_path / "knowledge" / "published"
+    for kind in ("synthetic", "real"):
+        wire = (published / kind / kind / "projection.json").read_text()
+        other = "real" if kind == "synthetic" else "synthetic"
+        assert f"{kind}_finding" in wire and f"{other}_finding" not in wire
+        recalled = Recall(published, scope=kind, data_kind=kind)({"scope": kind, "data_kind": kind})
+        assert [row["finding_id"] for row in recalled["findings"]] == [f"{kind}_finding"]
+    assert not (published / "projection.json").exists()
