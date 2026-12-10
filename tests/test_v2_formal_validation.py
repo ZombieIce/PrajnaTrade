@@ -14,6 +14,7 @@ from prajna_core.governance import (
     QuotaExceeded,
     ValidationExecutionError,
     ValidationPolicy,
+    diagnostic_failure_codes,
 )
 from prajna_core.registry import load_package
 
@@ -80,6 +81,8 @@ def test_formal_validation_freezes_debits_and_scores_demo_from_trailing_day_one(
     assert result.receipt.warmup_sessions == {"bars": DAYS[5:7]}
     assert result.receipt.metrics["strategy_return"] == pytest.approx(0.10)
     assert result.receipt.metrics["benchmark_return"] == pytest.approx(0.20)
+    assert result.receipt.metrics["excess_max_drawdown"] == 0
+    assert "max_drawdown" not in result.receipt.metrics
     assert result.summary.to_json() == {
         "evidence_level": "E3", "scope": "synthetic", "data_kind": "synthetic",
         "verdict": "passed", "metric_buckets": {
@@ -114,15 +117,18 @@ def test_human_admission_requires_exact_persisted_receipt_and_lifecycle_does_not
         replace(package, parameters={"cash_weight": 0.25}), development, policy,
     )
     with pytest.raises(ValueError, match="does not match"):
-        reopened.admit(changed, validation_receipt_id=receipt_id, admission_record=approval)
+        reopened.admit(changed, scope="synthetic", validation_receipt_id=receipt_id, admission_record=approval)
     with pytest.raises(ValueError, match="Unknown Validation receipt"):
-        reopened.admit(frozen, validation_receipt_id="a" * 64, admission_record=approval)
+        reopened.admit(frozen, scope="synthetic", validation_receipt_id="a" * 64, admission_record=approval)
+    with pytest.raises(ValueError, match="scope"):
+        reopened.admit(frozen, scope="real", validation_receipt_id=receipt_id, admission_record=approval)
 
-    release = reopened.admit(frozen, validation_receipt_id=receipt_id, admission_record=approval)
+    release = reopened.admit(frozen, scope="synthetic", validation_receipt_id=receipt_id, admission_record=approval)
     before = release.to_json()
     assert before == {
         "release_id": release.release_id, "candidate_digest": frozen.identity,
         "validation_receipt_id": receipt_id, "admission_record": approval,
+        "scope": "synthetic", "data_kind": "synthetic",
     }
     reopened.append_lifecycle(release.release_id, "paused")
     reopened.append_lifecycle(release.release_id, "retired")
@@ -131,7 +137,9 @@ def test_human_admission_requires_exact_persisted_receipt_and_lifecycle_does_not
 
     reopened = FormalValidation(runner.path)
     assert reopened.release(release.release_id).to_json() == before
-    assert reopened.admit(frozen, validation_receipt_id=receipt_id, admission_record=approval) == release
+    assert reopened.admit(
+        frozen, scope="synthetic", validation_receipt_id=receipt_id, admission_record=approval,
+    ) == release
     assert [event.status for event in reopened.lifecycle(release.release_id)] == [
         "approved_tracking", "paused", "retired",
     ]
@@ -151,7 +159,7 @@ def test_discovery_identity_mismatch_fails_before_debit_or_read(scenario):
     round_.gate.reserve(round_.round_id, unchanged)
     with pytest.raises(ValueError, match="Unknown Validation receipt"):
         runner.admit(
-            unchanged, validation_receipt_id="a" * 64,
+            unchanged, scope="synthetic", validation_receipt_id="a" * 64,
             admission_record={"admission_id": "synthetic-approval", "approved_by": "synthetic-operator"},
         )
 
@@ -180,3 +188,17 @@ def test_changed_trailing_rows_are_rejected_without_leaking_and_replay_retains_d
 
     restarted = FormalValidation(runner.path)
     assert restarted.run(round_, package, development, policy, Reader()).receipt.scoring_sessions == DAYS[7:]
+
+
+@pytest.mark.parametrize(("metrics", "codes"), [
+    ({"excess_return": 0.05, "excess_max_drawdown": 0.0, "cost_drag": 0.01}, ()),
+    ({"excess_return": 0.05, "excess_max_drawdown": -0.03, "cost_drag": 0.01}, ("excess_drawdown",)),
+    # 2% gross edge over the benchmark, entirely consumed by 3% extra costs.
+    ({"excess_return": -0.01, "excess_max_drawdown": 0.02, "cost_drag": 0.03}, ("cost_drag",)),
+    ({"excess_return": 0.0, "excess_max_drawdown": -0.01, "cost_drag": 0.02}, ("excess_drawdown", "cost_drag")),
+    # Underperforming before costs is not a cost problem.
+    ({"excess_return": -0.05, "excess_max_drawdown": 0.0, "cost_drag": 0.01}, ()),
+    ({"excess_return": -0.05, "excess_max_drawdown": 0.0, "cost_drag": -0.01}, ()),
+])
+def test_diagnostic_failure_codes_flag_relative_drawdown_and_cost_consumed_edge(metrics, codes):
+    assert diagnostic_failure_codes(metrics) == codes

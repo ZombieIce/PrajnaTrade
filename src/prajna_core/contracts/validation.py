@@ -42,7 +42,7 @@ class ValidationReceipt(JsonContract):
         if any(days[-1] >= scoring[0] for days in warmup.values()):
             raise ValueError("Warmup sessions must precede scoring")
         if self.metrics.keys() != {
-            "strategy_return", "benchmark_return", "excess_return", "max_drawdown", "cost_drag",
+            "strategy_return", "benchmark_return", "excess_return", "excess_max_drawdown", "cost_drag",
         }:
             raise ValueError("Invalid Validation metrics")
         object.__setattr__(self, "scoring_sessions", scoring)

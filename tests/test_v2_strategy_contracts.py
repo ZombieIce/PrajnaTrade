@@ -70,11 +70,13 @@ def test_config_only_edit_changes_code_and_candidate_identity_without_loading_pl
     record = {"id": "human-admission", "evidence": {"reviewed": True}}
     release = StrategyRelease(
         release_id="release", candidate_digest=candidate.identity, validation_receipt_id="receipt",
-        admission_record=record,
+        admission_record=record, scope="synthetic", data_kind="synthetic",
     )
     record["evidence"]["reviewed"] = False
     assert json.loads(json.dumps(release.to_json()))["admission_record"]["evidence"]["reviewed"]
-    for field, invalid in (("validation_receipt_id", ""), ("admission_record", {})):
+    with pytest.raises(ValueError, match="provenance"):
+        replace(release, scope="real")
+    for field, invalid in (("validation_receipt_id", ""), ("admission_record", {}), ("data_kind", "replay")):
         with pytest.raises(ValueError, match=field):
             replace(release, **{field: invalid})
         payload = release.to_json()

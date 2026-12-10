@@ -16,6 +16,7 @@ from .validation import (
     ValidationExecutionError,
     ValidationPolicy,
     ValidationResult,
+    diagnostic_failure_codes,
 )
 
 __all__ = [
@@ -23,5 +24,6 @@ __all__ = [
     "ValidationResult",
     "QuotaExceeded", "RedactedEvidenceSummary", "TrailingReadError", "TrailingReader",
     "ValidationQuotaGate",
-    "ValidationRead", "ValidationReservation", "ValidationRound", "redact_evidence",
+    "ValidationRead", "ValidationReservation", "ValidationRound", "diagnostic_failure_codes",
+    "redact_evidence",
 ]

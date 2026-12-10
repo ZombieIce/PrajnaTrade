@@ -13,7 +13,7 @@ Contracts define pure data boundaries between modules so new strategies, data pr
 | `StrategyDecisionContract` | `Strategy Package` → `ML4T Adapter` / `PrajnaTrade Adapter` / `ML4T Live` | Pure JSON-serializable decision interface `decide(context, strategy_state, params) -> (DecisionIntent, next_strategy_state)` separating read-only platform `DecisionContext` from engine-persisted `strategy_state` (no instance attributes, no I/O, wall-clock reads, or unseeded randomness). `TargetAllocationIntent` round-trips V1 outputs (`None`, CASH weights, `purpose ∈ {monthly, risk_control, rebalance, initial}`, `cycle`, `fixed_amounts`, `purpose_orders`; no share quantities; Phase 6 extensible to `OrderIntent`). Rebalance anchor and monthly deferral share one pure reducer across adapters. Daily `(DecisionIntent, next_strategy_state)` matches across adapters under the same `StrategyCodeIdentity` for supported intents; fills and accounting follow each engine, with PrajnaTrade as sole A-share authority. |
 | `CandidateDigest` | `Trusted Orchestrator` (frozen from Discovery submission) → `Formal Trailing Validation` | Frozen by the trusted orchestrator **before** Validation reads trailing data (`StrategyCodeIdentity`, runtime identity, execution/valuation/cost rules, `DataSnapshot`, and `split_identity`). `(CandidateDigest, split_identity)` is the reservation/idempotency key; actual quota deduction uses trusted `(direction_id, trailing_trading_sessions)` where `direction_id` is derived by the trusted orchestrator from operator-supplied `direction_key` at round open and `auto_validation_limit` (`K`) is an explicit positive integer supplied by the operator (no default, never read from `manifest.yaml`). Config-only edits yield a new `StrategyCodeIdentity` and `CandidateDigest`. Never exposed to Discovery before Validation. |
 | `ValidationReceipt` | `Formal Trailing Validation` → `Human Admission` | Immutable, trusted-only, content-addressed evidence binding the frozen `CandidateDigest`, split, quota reservation, scoring sessions, cold-start warmup sessions, provenance, and aggregate result. Only the associated `RedactedEvidenceSummary` can be submitted to human-review knowledge intake. |
-| `StrategyRelease` | `Governance` + `Human Admission` → `Strategy Manager` / `Shadow` | Frozen **only after** Validation receipt + Human Admission: separates the **immutable Release artifact** (`release_id`, `candidate_digest`, `validation_receipt_id`, `admission_record`) from **mutable lifecycle events** (`approved_tracking`, `paused`, `retired`). External plugin loading, parameter normalization, and running stay inside the restricted execution identity. |
+| `StrategyRelease` | `Governance` + `Human Admission` → `Strategy Manager` / `Shadow` | Frozen **only after** Validation receipt + Human Admission: separates the **immutable Release artifact** (`release_id`, `candidate_digest`, `validation_receipt_id`, `admission_record`, plus the receipt's governance-assigned `scope` / `data_kind`) from **mutable lifecycle events** (`approved_tracking`, `paused`, `retired`). External plugin loading, parameter normalization, and running stay inside the restricted execution identity. |
 | `ShadowResult` | `Shadow Engine` (`shadow.py` or future `ml4t-live`) → `Global Shadow` | Engine-agnostic operator read projection carrying mandatory `strategy_id`, `release_id`, `scope` (governance-assigned), `data_kind` (`synthetic` / `replay` / `real`), `as_of_session`, `cash`, `positions`, `pending_orders`, `fills`, `nav`, `flow_adjusted_return`, `drawdown`, `run_status`, and `alerts`. Nulls for missing/pre-first-submission accounting values (never fabricated zeros). Operator/Global Shadow use only — never passed directly into `prajna-retro` or `knowledge/`. |
 | `RedactedEvidenceSummary` | `Trusted Orchestrator` (`E3` / `E4`) → `Knowledge Base` | Strict anti-leakage boundary generated solely by the trusted orchestrator redaction entrypoint (`P1-T6`). Minimal signed-off v1 7-field allowlist: `evidence_level` (`E3` \| `E4`), `scope` (`synthetic` \| `replay` \| `real`, governance-assigned), `data_kind` (`synthetic` \| `replay` \| `real`), `verdict` (`passed` \| `failed` \| `insufficient_evidence`), `metric_buckets` (2-decimal bucketed summary deltas: excess return, max drawdown, cost drag), `failure_codes` (finite enum: `excess_drawdown`, `cost_drag`, `low_fill_completion`, `data_gap`, `rule_violation`, `regime_degradation`, `other_policy_block`), and `applicability_tags` (finite enum: market domain, frequency). Logs, exceptions, and free text must not carry raw trailing curves, per-session dates/prices, or ledger rows. Legacy research-side `round detail` (`fills.candidate`) is forbidden in V2; Discovery has read-only Recall on `knowledge/published/` only and cannot write or spoof trusted `E3/E4` entries. Real `E3/E4` write-back is disabled until `P1-T6` ships. |
 
@@ -220,18 +220,35 @@ Open the trusted round with `validation.quota.open_round(...)` and the
   future rows enter plugin history. Candidate and benchmark accounting begin
   with cash on Trailing Day 1; the buy-and-hold benchmark submits at the
   first eligible close and uses the same execution and cost rules.
-- `result.receipt` is trusted-only. `result.summary` is the seven-field E3
-  projection: candidate minus benchmark total return, drawdown, and
-  fees/slippage divided by initial cash. `passed` means complete execution
-  evidence, not an economic recommendation. Blocking gaps or incomplete
-  fills are flagged; a replay without finite metrics cannot emit a summary.
+- `result.receipt` is trusted-only. Its metrics are `strategy_return`,
+  `benchmark_return`, and the candidate-minus-benchmark deltas
+  `excess_return`, `excess_max_drawdown` (both drawdowns are nonpositive, so a
+  negative delta means a deeper candidate drawdown), and `cost_drag`
+  (fees/slippage divided by initial cash). `result.summary` is the seven-field
+  E3 projection; its signed-off `max_drawdown` bucket carries
+  `excess_max_drawdown`. `passed` means complete execution evidence, not an
+  economic recommendation. Blocking `data_gap` (`insufficient_evidence`) or
+  `low_fill_completion` (`failed`) set the verdict; a replay without finite
+  metrics cannot emit a summary.
+- No Phase 1 admission thresholds exist, so metric-derived failure codes are
+  **non-blocking diagnostics** (`diagnostic_failure_codes`) that never change
+  the verdict: `excess_drawdown` when `excess_max_drawdown < 0`, and
+  `cost_drag` when positive extra costs consume an otherwise positive gross
+  excess return (`excess_return <= 0 < excess_return + cost_drag`). A
+  `passed` receipt can therefore carry these codes for human review.
+  `regime_degradation` is not emitted by Validation: Phase 1 receipts carry no
+  regime labels, so it stays reserved for later regime-aware evidence.
   Submit only the summary through authenticated `KnowledgeIntake.submit_summary`
   for human review.
-- `validation.admit(candidate, validation_receipt_id=..., admission_record=...)`
-  takes a frozen `CandidateDigest` for the exact intended configuration
-  (`freeze_candidate(...)`) and a trusted human approval containing
+- `validation.admit(candidate, scope=..., validation_receipt_id=...,
+  admission_record=...)` takes a frozen `CandidateDigest` for the exact intended
+  configuration (`freeze_candidate(...)`), the operator's intended release
+  `scope` (`synthetic` or `real`), and a trusted human approval containing
   `admission_id` and `approved_by`. The caller authenticates the approval.
-  The receipt must be present, bound to that candidate and passed. Retrying
+  The receipt must be present, bound to that candidate and passed, and its
+  governance-assigned `scope`/`data_kind` must equal the requested scope: a
+  synthetic-only candidate can never become a `real` approved-tracking release.
+  The Release carries that `scope` and `data_kind` in its identity. Retrying
   the same admission returns the same immutable Release;
   `append_lifecycle(release_id, status)` appends changes independently of the
   Release hash. `release(...)` and `lifecycle(...)` read the separate records;

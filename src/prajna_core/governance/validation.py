@@ -278,17 +278,23 @@ class FormalValidation:
             raise failure
 
     def admit(
-        self, candidate: CandidateDigest, *, validation_receipt_id: str,
+        self, candidate: CandidateDigest, *, scope: ValidationDataKind, validation_receipt_id: str,
         admission_record: Mapping[str, FrozenJson],
     ) -> StrategyRelease:
-        """Freeze an authenticated operator's approval of exactly the persisted candidate."""
+        """Freeze an authenticated operator's approval of exactly the persisted candidate.
+
+        `scope` is the operator's intended release scope; it must equal the receipt's
+        governance-assigned scope so synthetic evidence never tracks as a real release.
+        """
         if not isinstance(candidate, CandidateDigest):
             raise ValueError("A frozen CandidateDigest is required")
+        if scope not in ("synthetic", "real"):
+            raise ValueError("Unsupported release scope")
         sha256_text(validation_receipt_id, "validation_receipt_id")
         record = frozen_object(admission_record, "admission_record")
         admission_id = text(record.get("admission_id"), "admission_id")
         text(record.get("approved_by"), "approved_by")
-        release = _make_release(candidate.identity, validation_receipt_id, record)
+        release = _make_release(candidate.identity, validation_receipt_id, record, scope)
         wire = canonical_json(release.to_json()).encode("ascii")
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -302,6 +308,8 @@ class FormalValidation:
                 raise ValueError("Candidate does not match the persisted Validation receipt")
             if receipt.verdict != "passed":
                 raise ValueError("Human Admission requires a passed Validation receipt")
+            if receipt.scope != scope or receipt.data_kind != scope:
+                raise ValueError("Release scope does not match the Validation receipt scope")
             existing = connection.execute(
                 "SELECT payload FROM strategy_releases WHERE admission_id = ?", (admission_id,),
             ).fetchone()
@@ -330,6 +338,7 @@ class FormalValidation:
             body = json.loads(stored[0])
             release = _make_release(
                 body["candidate_digest"], body["validation_receipt_id"], body["admission_record"],
+                body["scope"],
             )
             if release.release_id == release_id and canonical_json(release.to_json()).encode("ascii") == stored[0]:
                 return release
@@ -369,13 +378,15 @@ class FormalValidation:
 
 
 def _make_release(
-    candidate: str, receipt_id: str, record: Mapping[str, FrozenJson],
+    candidate: str, receipt_id: str, record: Mapping[str, FrozenJson], scope: ValidationDataKind,
 ) -> StrategyRelease:
     return StrategyRelease(
         release_id=digest({
             "candidate_digest": candidate, "validation_receipt_id": receipt_id, "admission_record": record,
+            "scope": scope, "data_kind": scope,
         }),
         candidate_digest=candidate, validation_receipt_id=receipt_id, admission_record=record,
+        scope=scope, data_kind=scope,
     )
 
 
@@ -577,6 +588,14 @@ def _execute(
     ):
         flags.append("low_fill_completion")
     verdict = "insufficient_evidence" if "data_gap" in flags else "failed" if flags else "passed"
+    excess = {
+        "excess_return": metrics["total_return"] - reference["total_return"],
+        "excess_max_drawdown": metrics["max_drawdown"] - reference["max_drawdown"],
+        "cost_drag": (
+            metrics["fees_paid"] + metrics["slippage_paid"]
+            - reference["fees_paid"] - reference["slippage_paid"]
+        ) / options["initial_cash"],
+    }
     receipt = ValidationReceipt(
         candidate_digest=reservation.candidate_digest, split_identity=reservation.split_identity,
         reservation_id=reservation.reservation_id, direction_id=reservation.direction_id,
@@ -587,16 +606,27 @@ def _execute(
         },
         metrics={
             "strategy_return": metrics["total_return"], "benchmark_return": reference["total_return"],
-            "excess_return": metrics["total_return"] - reference["total_return"],
-            "max_drawdown": metrics["max_drawdown"] - reference["max_drawdown"],
-            "cost_drag": (
-                metrics["fees_paid"] + metrics["slippage_paid"]
-                - reference["fees_paid"] - reference["slippage_paid"]
-            ) / options["initial_cash"],
+            **excess,
         },
-        verdict=verdict, failure_codes=flags, applicability_tags=(package.manifest.market, "1d"),
+        verdict=verdict, failure_codes=(*flags, *diagnostic_failure_codes(excess)), applicability_tags=(package.manifest.market, "1d"),
     )
     return _result(receipt)
+
+
+def diagnostic_failure_codes(metrics: Mapping[str, float]) -> tuple[str, ...]:
+    """Non-blocking E3 diagnostics from candidate-minus-benchmark metrics.
+
+    No admission thresholds are defined, so these never change the verdict:
+    `excess_drawdown` when the candidate's drawdown is worse than the benchmark's,
+    `cost_drag` when extra costs consume an otherwise positive gross excess return.
+    """
+    codes = []
+    if metrics["excess_max_drawdown"] < 0:
+        codes.append("excess_drawdown")
+    cost = metrics["cost_drag"]
+    if cost > 0 and metrics["excess_return"] <= 0 < metrics["excess_return"] + cost:
+        codes.append("cost_drag")
+    return tuple(codes)
 
 
 def _incomplete_attempt(attempt: Mapping[str, Any]) -> bool:
@@ -613,7 +643,11 @@ def _incomplete_attempt(attempt: Mapping[str, Any]) -> bool:
 def _result(receipt: ValidationReceipt) -> ValidationResult:
     summary = redact_evidence({
         "evidence_level": "E3", "data_kind": receipt.data_kind, "verdict": receipt.verdict,
-        "metric_buckets": {key: receipt.metrics[key] for key in ("excess_return", "max_drawdown", "cost_drag")},
+        "metric_buckets": {
+            "excess_return": receipt.metrics["excess_return"],
+            "max_drawdown": receipt.metrics["excess_max_drawdown"],
+            "cost_drag": receipt.metrics["cost_drag"],
+        },
         "failure_codes": receipt.failure_codes, "applicability_tags": receipt.applicability_tags,
     }, scope=receipt.scope)
     return ValidationResult(receipt, summary)
