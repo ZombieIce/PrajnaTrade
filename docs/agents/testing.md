@@ -46,6 +46,20 @@ The [package imports workflow](../../.github/workflows/package-imports.yml)
 installs the project in fresh editable and wheel environments and imports
 both packages and the bridge from outside the checkout, without `PYTHONPATH`.
 
+## V2 Strategy Packages (#164)
+
+`tests/test_v2_strategy_registry.py` covers external-root selection, manifest
+validation, non-executing source/parameter identity, helper/config/rule candidate
+invalidation, immutable package sealing, and bounded cold-start history.
+Its `isolation` cases exercise the real macOS sandbox at module import,
+parameter normalization, and decision time using multi-file synthetic probes.
+They deny private Builds, credentials, trusted stores, other ledgers, knowledge
+access, direct research writes, and networking; check read-only injected history;
+and reject stale approval identities. The fast suite includes the Linux
+fail-closed path. Run the file explicitly on macOS to include the OS probes.
+See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
+for the public registry and restricted runner APIs.
+
 ## Fixed-stock Discovery (#115)
 
 `tests/test_stock_discovery_cli.py` seals two synthetic securities, registers a
