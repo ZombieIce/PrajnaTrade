@@ -1,12 +1,16 @@
 """Sync a shared, complete execution Build for compatible daily data requirements."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from prajna_core.adapters import a_stock_data, legacy_v1
 from prajna_core.contracts.data import CN_MARKETS, DataRequirement, DateRange
+from prajna_core.contracts.schema import canonical_json
+from prajna_core.data import provider_build
 
 
 def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequirement:
@@ -99,9 +103,69 @@ def _validate_factor_events(actions: list[dict], symbol: str, events: list[dict]
         raise ValueError(f"Trusted {kind} for {symbol} on {day} lacks matching Sina factor evidence.")
 
 
+type PriceProvider = Literal["tencent", "tdx"]
+
+
+@dataclass(frozen=True)
+class _PriceAcquisition:
+    writer: provider_build.ProviderBuildWriter
+    securities: dict[str, str]
+    start: str
+    end: str
+    sessions: list[str]
+    available_at: str
+    collected_at: str
+    etf: bool
+    transport: a_stock_data.Transport
+
+
+def _tencent_prices(ctx: _PriceAcquisition) -> list[legacy_v1.Evidence]:
+    session_set = set(ctx.sessions)
+    evidence = []
+    for symbol, exchange in ctx.securities.items():
+        for selected, raw, bars in a_stock_data.acquire_tencent_daily(
+            exchange, symbol, ctx.start, ctx.end, ctx.collected_at, etf=ctx.etf, archive=ctx.writer.archive,
+            transport=ctx.transport,
+        ):
+            if any(row["date"] not in session_set for row in bars):
+                raise ValueError(f"Tencent returned a bar outside confirmed sessions for {symbol}.")
+            evidence.append(ctx.writer.price_evidence({
+                "provider": selected["provider"], "source": selected["source"],
+                "request": selected["request"], "available_at": ctx.available_at,
+            }, raw, ctx.collected_at))
+    return evidence
+
+
+def _tdx_prices(ctx: _PriceAcquisition) -> list[legacy_v1.Evidence]:
+    targets: dict[str, set[str]] = {}
+    for symbol, exchange in ctx.securities.items():
+        targets.setdefault(exchange, set()).add(symbol)
+    evidence = []
+    for day in ctx.sessions:
+        selected, bars = a_stock_data.acquire_tdx_daily(
+            day, targets, ctx.collected_at, etf=ctx.etf, archive=ctx.writer.archive, transport=ctx.transport,
+        )
+        for (exchange, symbol), bar in sorted(bars.items()):
+            request = {
+                "exchange": exchange, "symbol": symbol, "start": day, "end": day,
+                "availability_policy": "etf_after_close_v1" if ctx.etf else "session_close",
+            }
+            evidence.append(ctx.writer.price_evidence({
+                **selected, "provider": legacy_v1.TDX_DAILY, "request": request,
+                "available_at": ctx.available_at,
+            }, canonical_json({"exchange": exchange, "symbol": symbol, "records": [bar]}).encode(),
+                ctx.collected_at))
+    return evidence
+
+
+_PRICE_ACQUIRERS: dict[str, Callable[[_PriceAcquisition], list[legacy_v1.Evidence]]] = {
+    "tencent": _tencent_prices, "tdx": _tdx_prices,
+}
+
+
 def sync_requirements(
     root: Path, requirements: Sequence[DataRequirement], source: Path, *,
-    collected_at: str | None = None, price_provider: str = "tencent",
+    collected_at: str | None = None, price_provider: PriceProvider = "tencent",
     transport: a_stock_data.Transport = legacy_v1.fetch_provider_response,
 ) -> dict:
     """Publish one immutable Build; never shorten a request or swap price vendors."""
@@ -112,7 +176,8 @@ def sync_requirements(
         raise ValueError("Provider sync requires an unadjusted execution price basis.")
     if "fundamentals" in requirement.data_kinds:
         raise ValueError("Provider sync does not support fundamentals.")
-    if price_provider not in ("tencent", "tdx"):
+    acquire_prices = _PRICE_ACQUIRERS.get(price_provider)
+    if acquire_prices is None:
         raise ValueError("Provider sync price_provider must be tencent or tdx.")
     manifest, securities = _supporting_archive(source, requirement)
     if collected_at is None:
@@ -121,13 +186,12 @@ def sync_requirements(
     start, end = requirement.history_range.start, requirement.history_range.end
     etf = requirement.market == "cn_etf"
 
-    with legacy_v1.provider_build_writer(root) as writer:
+    with provider_build.provider_build_writer(root) as writer:
         evidence = writer.import_evidence(source, manifest["evidence"])
         sessions = legacy_v1.confirmed_sessions(manifest["stock_pool"], evidence, start, end)
         if not sessions:
             raise ValueError(f"Provider sync has no confirmed sessions in {start}–{end}.")
         statuses = _status_dates(evidence, etf=etf)
-        session_set = set(sessions)
         for symbol in securities:
             for day in sessions:
                 if (symbol, day) not in statuses:
@@ -135,38 +199,12 @@ def sync_requirements(
         available_at = sessions[-1] + ("T15:31:00+08:00" if etf else "T15:00:00+08:00")
         if legacy_v1.evidence_instant(collected_at, "collected_at") < legacy_v1.evidence_instant(available_at, "available_at"):
             raise ValueError(f"Requested session {sessions[-1]} is not yet available at collection.")
-        writer.archive({"kind": "data_requirement", "price_provider": price_provider}, json.dumps(
-            requirement.to_json(), separators=(",", ":"), sort_keys=True,
-        ).encode(), collected_at)
+        writer.archive({"kind": "data_requirement", "price_provider": price_provider},
+                       canonical_json(requirement.to_json()).encode(), collected_at)
 
-        for symbol, exchange in securities.items() if price_provider == "tencent" else ():
-            for selected, raw, bars in a_stock_data.acquire_tencent_daily(
-                exchange, symbol, start, end, collected_at, etf=etf, archive=writer.archive, transport=transport,
-            ):
-                if any(row["date"] not in session_set for row in bars):
-                    raise ValueError(f"Tencent returned a bar outside confirmed sessions for {symbol}.")
-                evidence.append(writer.price_evidence({
-                    "provider": selected["provider"], "source": selected["source"],
-                    "request": selected["request"], "available_at": available_at,
-                }, raw, collected_at))
-        if price_provider == "tdx":
-            targets: dict[str, set[str]] = {}
-            for symbol, exchange in securities.items():
-                targets.setdefault(exchange, set()).add(symbol)
-            for day in sessions:
-                selected, bars = a_stock_data.acquire_tdx_daily(
-                    day, targets, collected_at, etf=etf, archive=writer.archive, transport=transport,
-                )
-                for (exchange, symbol), bar in sorted(bars.items()):
-                    request = {
-                        "exchange": exchange, "symbol": symbol, "start": day, "end": day,
-                        "availability_policy": "etf_after_close_v1" if etf else "session_close",
-                    }
-                    evidence.append(writer.price_evidence({
-                        **selected, "provider": legacy_v1.TDX_DAILY, "request": request,
-                        "available_at": available_at,
-                    }, json.dumps({"exchange": exchange, "symbol": symbol, "records": [bar]},
-                                  separators=(",", ":"), sort_keys=True).encode(), collected_at))
+        evidence += acquire_prices(_PriceAcquisition(
+            writer, securities, start, end, sessions, available_at, collected_at, etf, transport,
+        ))
         factors = {
             symbol: a_stock_data.acquire_etf_factors(
                 exchange, symbol, start, end, collected_at, archive=writer.archive, transport=transport,
@@ -186,8 +224,3 @@ def sync_requirements(
                 _validate_factor_events(rows["corporate_actions"], symbol, events, start, end)
 
         return writer.publish(manifest, evidence, start, sessions[-1], validate=validate)
-
-
-def rebuild_provider_build(source_root: Path, replay_root: Path, build_id: str) -> dict:
-    """Replay a frozen provider Build into a separate data root without network access."""
-    return legacy_v1.rebuild_provider_archive(source_root, replay_root, build_id)

@@ -8,7 +8,7 @@ from test_issue128_market_cli import request as stock_request
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DataRequirement, DateRange
-from prajna_core.data import requirement_sync
+from prajna_core.data import provider_build, requirement_sync
 
 SYMBOLS = ("511260", "518880", "515080", "513300", "159612")
 DAYS = ("2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26")
@@ -78,7 +78,7 @@ def test_shared_sync_archives_once_and_rebuilds_byte_identically(tmp_path):
     for desc in manifest["tables"].values():
         (root / desc["path"]).unlink()
     replay_root = tmp_path / "replay"
-    rebuilt = requirement_sync.rebuild_provider_build(root, replay_root, result["build_id"])
+    rebuilt = provider_build.rebuild_provider_build(root, replay_root, result["build_id"])
     assert rebuilt["build_id"] == result["build_id"]
     replayed = legacy_v1.verify(replay_root, rebuilt["build_id"])
     for kind, desc in manifest["tables"].items():
@@ -91,7 +91,8 @@ def test_shared_sync_archives_once_and_rebuilds_byte_identically(tmp_path):
     assert payload["raw_price_basis"] == "unadjusted"
     assert {row["open"] for row in payload["raw_bars"]} == {10.0}
     assert "adjustment_factors" not in {row["kind"] for row in payload["evidence"]["items"]}
-    assert sum(row["kind"] == "adjustment_factors" for row in manifest["acquisitions"]) == 10
+    acquisitions = provider_build.provider_acquisitions(root, result["build_id"])
+    assert sum(row["kind"] == "adjustment_factors" for row in acquisitions) == 10
     assert (legacy_v1.export_shadow_feed(replay_root, tmp_path / "shadow.json", DAYS[2])
             ["next_session"] == DAYS[3])
 
@@ -149,7 +150,7 @@ def test_tdx_sync_keeps_zip_provenance_and_exact_units(tmp_path):
         row = json.loads((root / item["archive_path"]).read_bytes())["records"][0]
         assert (row["volume"], row["amount"]) == (100_037, 1_000_370.25)
     replay_root = tmp_path / "replay"
-    rebuilt = requirement_sync.rebuild_provider_build(root, replay_root, result["build_id"])
+    rebuilt = provider_build.rebuild_provider_build(root, replay_root, result["build_id"])
     assert rebuilt["build_id"] == result["build_id"]
     snapshot = tmp_path / "snapshot.json"
     legacy_v1.export_snapshot(replay_root, snapshot)
@@ -273,7 +274,7 @@ def test_same_vendor_endpoint_selection_retains_both_raw_responses(tmp_path):
     transport, root = FailoverTransport(), tmp_path / "data"
     result = requirement_sync.sync_requirements(root, [requirement()], source,
                                               collected_at=COLLECTED, transport=transport)
-    receipts = [row for row in legacy_v1.verify(root, result["build_id"])["acquisitions"]
+    receipts = [row for row in provider_build.provider_acquisitions(root, result["build_id"])
                 if row["kind"] == "provider_selection"]
     assert len(receipts) == 10
     assert {row["provider"] for row in receipts} == {"tencent-day-v1"}
@@ -308,3 +309,13 @@ def test_main_board_snapshot_preserved_but_shadow_remains_etf_only(tmp_path):
     assert {row["symbol"] for row in json.loads(snapshot.read_bytes())["raw_bars"]} == {"600001"}
     with pytest.raises(ValueError, match="cn_etf"):
         legacy_v1.export_shadow_feed(root, tmp_path / "shadow.json", DAYS[2])
+
+
+def test_rebuild_requires_the_v2_acquisition_record(tmp_path):
+    source, root = archive_input(tmp_path / "incoming"), tmp_path / "data"
+    result = requirement_sync.sync_requirements(root, [requirement()], source, collected_at=COLLECTED,
+                                                transport=ArchivedTransport())
+    (root / "provider_builds" / f"{result['build_id']}.json").unlink()
+    with pytest.raises(ValueError, match="provider acquisition archive"):
+        provider_build.rebuild_provider_build(root, tmp_path / "replay", result["build_id"])
+    assert not (tmp_path / "replay" / "current").exists()

@@ -78,17 +78,23 @@ bytes. Vendor dividend pages and announcement titles/links do not establish
 entitlements or complete no-event coverage.
 
 Original provider responses, selected/rejected endpoint decisions and the merged
-requirement are hash-linked in the Build manifest. Tencent lots are normalized to
+requirement are archived by hash and linked to the Build by a V2 acquisition
+record (`provider_builds/<build_id>.json`, read with
+`prajna_core.data.provider_build.provider_acquisitions(root, build_id)`). The
+V2 writer in `prajna_core/data/provider_build.py` reaches V1 storage only through
+public primitives re-exported by `adapters/legacy_v1.py`; the Build manifest and
+identity stay in the unchanged V1 content-v1 layout. Tencent lots are normalized to
 shares without inventing turnover; TDX retains exact share volume and CNY amount
 in archive evidence. ETF Sina qfq/hfq `s/u` factors are archived separately and
 cross-checked against trusted actions, never substituted for execution OHLC.
 Missing bars need independent suspension evidence; incomplete full-window
 coverage fails before publication and leaves `current` unchanged.
 
-`rebuild_provider_build(source_root, replay_root, build_id)` reconstructs into a
-separate root from frozen manifest and content archives, without source Parquet
-tables or network access, and requires identical regenerated manifest/table
-hashes before publication. Builds retain the existing V1 Parquet layout and
+`prajna_core.data.provider_build.rebuild_provider_build(source_root, replay_root, build_id)`
+reconstructs into a separate root from the frozen manifest, acquisition record and
+content archives, without source Parquet tables or network access. It first
+reproduces the Build in a private scratch root and publishes into `replay_root`
+only when the regenerated manifest/table hashes are identical. Builds retain the existing V1 Parquet layout and
 Snapshot export; Shadow feed export remains ETF-only. Hermetic tests use invented
 provider-format transport responses and pinned audit fixtures, not live-market
 acceptance evidence.

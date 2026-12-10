@@ -22,7 +22,7 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    `cn_a_share_main_board` execution data, not fundamentals. See the
    [supporting archive contract](../../../docs/architecture/v2-overview.md#phase-1-provider-sync).
    For deterministic replay of the archived inputs, use
-   `rebuild_provider_build(data_root, replay_root, build_id)` in a separate root;
+   `prajna_core.data.provider_build.rebuild_provider_build(data_root, replay_root, build_id)` in a separate root;
    do not refetch.
 3. **Slice (trusted orchestrator only).** From `prajna_core.data.development`,
    call `materialize_dev_build(data_root, build_id=..., dev_snapshots=..., history_range=..., as_of=...)`
