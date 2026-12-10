@@ -1,0 +1,134 @@
+"""Fail-closed Discovery process identity using the macOS kernel sandbox."""
+
+import ctypes.util
+import json
+import subprocess
+import sys
+import sysconfig
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class DiscoveryIsolationError(RuntimeError):
+    """No research code may run without the OS boundary."""
+
+
+@dataclass(frozen=True)
+class DiscoveryWorkspace:
+    dev_snapshots: Path
+    research_run: Path
+    published: Path
+
+    def __post_init__(self) -> None:
+        for field in ("dev_snapshots", "research_run", "published"):
+            path = getattr(self, field).resolve(strict=True)
+            if not path.is_dir():
+                raise ValueError(f"{field} must be a directory")
+            if any((parent / ".git").exists() for parent in (path, *path.parents)):
+                raise ValueError("Discovery data and research must be outside Git")
+            object.__setattr__(self, field, path)
+        if self.dev_snapshots.name != "dev_snapshots":
+            raise ValueError("Development root must be dev_snapshots")
+        if self.research_run.parent.name != "research_runs":
+            raise ValueError("Grant only an own run beneath research_runs")
+        if self.published.name != "published" or self.published.parent.name != "knowledge":
+            raise ValueError("Recall must be knowledge/published, never knowledge/store")
+        roots = (self.dev_snapshots, self.research_run, self.published)
+        for index, first in enumerate(roots):
+            for second in roots[index + 1:]:
+                if first.is_relative_to(second) or second.is_relative_to(first):
+                    raise ValueError("Discovery workspace grants must not overlap")
+
+
+_WORKER = r"""
+import ctypes
+import errno
+import json
+import sys
+
+request = json.loads(sys.stdin.buffer.read())
+library = ctypes.CDLL(request["library"])
+install = library.sandbox_init
+install.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_char_p)]
+install.restype = ctypes.c_int
+error = ctypes.c_char_p()
+if install(request["profile"].encode(), 0, ctypes.byref(error)) != 0:
+    raise RuntimeError("Discovery sandbox installation failed")
+try:
+    open(request["canary"], "rb").read()
+except OSError as denied:
+    if denied.errno not in (errno.EACCES, errno.EPERM):
+        raise RuntimeError("Discovery sandbox preflight failed") from denied
+else:
+    raise RuntimeError("Discovery sandbox preflight failed: protected read allowed")
+sys.path.extend(request["python_paths"])
+sys.dont_write_bytecode = True
+exec(compile(request["source"], "<discovery>", "exec"), {"__name__": "__main__"})
+"""
+
+
+def run_discovery(
+    source: str, *, workspace: DiscoveryWorkspace, timeout: float = 30,
+) -> subprocess.CompletedProcess[str]:
+    """Run Python research with RO Dev/Recall, own-run RW, and no credentials/network.
+
+    Unsupported platforms and failed sandbox installation raise, with no ordinary
+    subprocess fallback. The policy also denies process creation and execution.
+    """
+    if sys.platform != "darwin" or not (library := ctypes.util.find_library("sandbox")):
+        raise DiscoveryIsolationError("Discovery OS isolation unavailable")
+    # Resolve again immediately before granting paths, not only at construction.
+    workspace = DiscoveryWorkspace(
+        dev_snapshots=workspace.dev_snapshots,
+        research_run=workspace.research_run, published=workspace.published,
+    )
+    python_paths = sorted({
+        str(Path(value).resolve()) for key, value in sysconfig.get_paths().items()
+        if key in {"stdlib", "platstdlib", "purelib", "platlib"}
+    })
+    source_root = Path(__file__).resolve().parents[2]
+    read_roots = [Path("/System/Library"), Path("/usr/lib"), *map(Path, python_paths)]
+    code = source_root / "prajna_core"
+    for grant in (workspace.dev_snapshots, workspace.research_run, workspace.published):
+        if any(grant.is_relative_to(root) or root.is_relative_to(grant) for root in read_roots):
+            raise ValueError("Workspace grants must not overlap interpreter libraries")
+    rules = [
+        "(version 1)", "(deny default)", "(deny network*)",
+        "(deny process-fork)", "(deny process-exec)",
+        "(allow system-info)", "(allow sysctl-read)",
+    ]
+    for root in (*read_roots, code, workspace.dev_snapshots, workspace.published):
+        rules.append(f"(allow file-read* (subpath {json.dumps(str(root))}))")
+    ancestors = {
+        parent for root in (
+            *read_roots, code, workspace.dev_snapshots, workspace.published, workspace.research_run,
+        ) for parent in root.parents
+    }
+    for parent in sorted(ancestors):
+        rules.append(f"(allow file-read-metadata (literal {json.dumps(str(parent))}))")
+    rules.extend([
+        f"(allow file-read* (literal {json.dumps(str(source_root))}))",
+        '(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))',
+        f"(allow file-read* file-write* (subpath {json.dumps(str(workspace.research_run))}))",
+    ])
+    with tempfile.TemporaryDirectory(prefix="prajna-discovery-preflight-") as directory:
+        canary = Path(directory) / "protected"
+        canary.write_text("synthetic isolation canary", encoding="ascii")
+        request = {
+            "library": library, "profile": "".join(rules), "source": source,
+            "canary": str(canary), "python_paths": [*python_paths, str(source_root)],
+        }
+        try:
+            return subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c", _WORKER],
+                input=json.dumps(request), text=True, capture_output=True,
+                cwd=workspace.research_run, env={"PYTHONHASHSEED": "0", "TZ": "UTC"},
+                close_fds=True, timeout=timeout, check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            raise DiscoveryIsolationError(
+                f"Discovery process failed ({error.returncode}): {error.stderr}",
+            ) from error
+        except subprocess.TimeoutExpired as error:
+            raise DiscoveryIsolationError("Discovery process exceeded its timeout") from error
