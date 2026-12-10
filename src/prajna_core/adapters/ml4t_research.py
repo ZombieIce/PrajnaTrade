@@ -1,0 +1,94 @@
+"""Development-only frames for ML4T research, not an A-share accounting engine."""
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pyarrow.parquet as pq
+
+from prajna_core.contracts import DevDataProjection
+from prajna_core.data.development import projection_digest
+
+
+class ML4TResearchAdapter:
+    def __init__(self, path: Path):
+        self.path = path.resolve(strict=True)
+        self.projection = DevDataProjection(**json.loads(
+            (self.path / "projection.json").read_text(encoding="ascii"),
+        ))
+        self.tables = {
+            name: pq.read_table(self.path / f"{name}.parquet").to_pylist()
+            for name in ("bars", "trading_status", "corporate_actions")
+        }
+        quality = self.projection.to_json()["quality_metadata"]
+        actual = projection_digest(self.projection.dev_calendar, self.tables, quality)
+        if actual != self.projection.dev_slice_digest or actual != self.projection.dev_snapshot_id:
+            raise ValueError("Development artifact digest does not match its projection")
+        if (
+            self.tables["trading_status"] != self.projection.to_json()["trading_status"]
+            or self.tables["corporate_actions"] != self.projection.to_json()["corporate_actions"]
+        ):
+            raise ValueError("Development auxiliary tables differ from projection metadata")
+        allowed = set(self.projection.dev_calendar)
+        if any(row["date"] not in allowed for rows in self.tables.values() for row in rows):
+            raise ValueError("Development artifact contains a cross-cut row")
+
+    def frame(self, table: str = "bars") -> pd.DataFrame:
+        if table not in self.tables:
+            raise ValueError("Unknown Development table")
+        return pd.DataFrame(self.tables[table]).sort_values(
+            ["date", "symbol"],
+        ).reset_index(drop=True) if self.tables[table] else pd.DataFrame(columns=["date", "symbol"])
+
+    def polars(self, table: str = "bars"):
+        try:
+            import polars as pl
+        except ImportError as error:
+            raise ImportError("Polars views require PrajnaTrade's [ml4t] extra") from error
+        return pl.from_pandas(self.frame(table))
+
+    def ml4t_prices(self):
+        """Native DataFeed input; raw daily prices, not A-share execution semantics."""
+        prices = self.polars()
+        import polars as pl
+
+        return prices.select(
+            pl.col("date").str.to_datetime().dt.replace_time_zone("Asia/Shanghai").alias("timestamp"),
+            pl.col("symbol").alias("asset"),
+            *(pl.col(name).cast(pl.Float64) for name in (
+                "open", "high", "low", "close", "volume",
+            )),
+        ).sort(["timestamp", "asset"])
+
+    def features(self, *, lookback: int = 1) -> pd.DataFrame:
+        if type(lookback) is not int or lookback < 1:
+            raise ValueError("lookback must be a positive session count")
+        bars = self.frame()
+        if bars.empty:
+            raise ValueError("No Development bars available for features")
+        closes = bars.pivot(index="date", columns="symbol", values="close").reindex(
+            self.projection.dev_calendar,
+        )
+        returns = closes.pct_change(periods=lookback, fill_method=None).shift(1)
+        feature = returns.rename_axis(index="date", columns="symbol").stack(
+            future_stack=True,
+        ).rename("past_return").reset_index()
+        return bars.merge(feature, on=["date", "symbol"], validate="one_to_one")
+
+    def training_set(self, *, horizon: int, lookback: int = 1) -> pd.DataFrame:
+        if type(horizon) is not int or horizon < 1:
+            raise ValueError("horizon must be a positive session count")
+        features = self.features(lookback=lookback)
+        calendar = self.projection.dev_calendar
+        endpoints = dict(zip(calendar[:-horizon], calendar[horizon:], strict=True))
+        features["label_end"] = features["date"].map(endpoints).astype("string")
+        targets = self.frame()[["date", "symbol", "close"]].rename(
+            columns={"date": "label_end", "close": "target_close"},
+        )
+        training = features.merge(
+            targets, on=["label_end", "symbol"], how="inner", validate="many_to_one",
+        )
+        training["forward_return"] = training["target_close"] / training["close"] - 1
+        return training.dropna(subset=["past_return", "forward_return"]).drop(
+            columns="target_close",
+        ).reset_index(drop=True)

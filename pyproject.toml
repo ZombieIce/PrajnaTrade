@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9"]
+ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
 
 [project.scripts]
 prajnatrade = "prajnatrade.cli:main"

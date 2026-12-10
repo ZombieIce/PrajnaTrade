@@ -21,6 +21,18 @@ when installed (set `PYTEST_WORKERS=0` for serial runs), and prints the mode
 and command. Point it at a specific interpreter with
 `PYTHON=/path/to/python scripts/test.sh fast`.
 
+P1-T3 Development/Discovery coverage lives at the three public seams:
+`tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,
+legacy `discovery_split` cross-check, Parquet/metadata invariance and A-share
+precheck inputs), `tests/test_ml4t_research.py` (lagged features, integrity and
+cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
+(fail-closed launcher plus real macOS permission matrix and isolated-output
+invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
+without optional dependencies and constructs a native ML4T DataFeed when
+`.[ml4t]` is installed. `.github/workflows/ml4t-research.yml` runs
+`scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
+jobs cover the no-extra and real-kernel boundaries respectively.
+
 A single test file, without the wrapper:
 
 ```bash

@@ -1,0 +1,25 @@
+name: ML4T research extra
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ml4t-fast:
+    name: fast suite with ML4T research dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install optional research stack
+        run: python -m pip install -e ".[test,ml4t]"
+      - name: Run fast suite with the optional stack
+        run: scripts/test.sh fast
