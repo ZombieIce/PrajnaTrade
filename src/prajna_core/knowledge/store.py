@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from prajna_core.contracts.schema import canonical_json
 from prajna_core.governance import RedactedEvidenceSummary, redact_evidence
 from prajna_core.knowledge.models import (
     ArtifactRef,
@@ -26,10 +27,6 @@ from prajna_core.knowledge.models import (
 )
 
 type DevRecord = ResearchHypothesis | ExperimentResult | ResearchFinding
-
-
-def canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def atomic_file(path: Path, content: str) -> None:
@@ -221,8 +218,8 @@ class KnowledgeIntake:
             kind, record_id, revision = "experiment", record.experiment_id, 1
         else:
             kind, record_id, revision = "finding", record.finding_id, record.revision
-        payload = canonical(record.to_json())
-        artifact = canonical(artifact_ref.to_json())
+        payload = canonical_json(record.to_json())
+        artifact = canonical_json(artifact_ref.to_json())
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             retry = db.execute(
@@ -306,7 +303,7 @@ class KnowledgeIntake:
             raise KnowledgeError("invalid_record") from None
         if (summary.scope, summary.data_kind) != (grant.scope, grant.data_kind):
             raise KnowledgeError("not_authorized")
-        payload = canonical(wire)
+        payload = canonical_json(wire)
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             retry = db.execute(
@@ -374,8 +371,8 @@ class KnowledgeIntake:
                 old["strategy_id"] != record.strategy_id
                 or old["hypothesis_id"] != record.hypothesis_id
                 or old["hypothesis_revision"] != record.hypothesis_revision
-                or not {canonical(ref) for ref in old["evidence"]} <= {
-                    canonical(ref.to_json()) for ref in record.evidence
+                or not {canonical_json(ref) for ref in old["evidence"]} <= {
+                    canonical_json(ref.to_json()) for ref in record.evidence
                 }
             ):
                 raise KnowledgeError("invalid_reference")
@@ -451,8 +448,8 @@ class KnowledgeIntake:
             findings.append(record | {
                 "hypothesis_statement": json.loads(hypothesis["payload"])["statement"],
             })
-        body = canonical(findings)
-        projection = canonical({
+        body = canonical_json(findings)
+        projection = canonical_json({
             "projection_version": hashlib.sha256(body.encode()).hexdigest(), "findings": findings,
         })
         atomic_file(self.published / "projection.json", projection)

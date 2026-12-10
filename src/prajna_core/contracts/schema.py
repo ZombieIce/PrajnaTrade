@@ -98,7 +98,11 @@ class JsonContract:
         return {field.name: encode(getattr(self, field.name)) for field in fields(self)}
 
 
+def canonical_json(value: object) -> str:
+    """The single ASCII, key-sorted, compact wire form behind every V2 identity."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
 def digest(value: FrozenJson | JsonContract) -> str:
     payload = value.to_json() if isinstance(value, JsonContract) else json_value(value)
-    wire = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-    return hashlib.sha256(wire.encode("ascii")).hexdigest()
+    return hashlib.sha256(canonical_json(payload).encode("ascii")).hexdigest()

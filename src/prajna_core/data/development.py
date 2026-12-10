@@ -1,6 +1,5 @@
 """Trusted single-cut Development materialization; no sealed V1 partitions."""
 
-import json
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,13 +12,7 @@ import pyarrow.parquet as pq
 
 from prajna_core.adapters.legacy_v1 import read_full_build
 from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, SplitDescriptor
-from prajna_core.contracts.schema import digest, session
-
-
-def canonical_bytes(value: object) -> bytes:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
-    ).encode("ascii")
+from prajna_core.contracts.schema import canonical_json, digest, session
 
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
@@ -39,7 +32,7 @@ def scalar_fields(row: Mapping, fields: Sequence[str]) -> dict:
     if any(value is not None and type(value) not in (str, bool, int, float)
            for value in result.values()):
         raise ValueError("Development fields must be scalar, not embedded source metadata")
-    canonical_bytes(result)
+    canonical_json(result)
     return result
 
 
@@ -144,7 +137,7 @@ def materialize_dev_projection(
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     tables = {
-        name: arrow_table(sorted(rows, key=canonical_bytes)).to_pylist()
+        name: arrow_table(sorted(rows, key=canonical_json)).to_pylist()
         for name, rows in {
             "bars": bars, "trading_status": statuses, "corporate_actions": actions,
         }.items()
@@ -179,7 +172,7 @@ def materialize_dev_projection(
         staged = Path(temporary)
         for name, rows in tables.items():
             pq.write_table(arrow_table(rows), staged / f"{name}.parquet")
-        (staged / "projection.json").write_bytes(canonical_bytes(projection.to_json()))
+        (staged / "projection.json").write_bytes(canonical_json(projection.to_json()).encode("ascii"))
         if destination.exists():
             if any(
                 (destination / path.name).read_bytes() != path.read_bytes()

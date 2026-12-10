@@ -26,6 +26,7 @@ from prajna_core.contracts.data import CN_MARKETS
 from prajna_core.contracts.release import ReleaseLifecycleStatus
 from prajna_core.contracts.schema import (
     FrozenJson,
+    canonical_json,
     digest,
     frozen_object,
     json_value,
@@ -34,7 +35,7 @@ from prajna_core.contracts.schema import (
     text,
 )
 from prajna_core.contracts.validation import ValidationDataKind
-from prajna_core.data.development import MaterializedDevelopment, canonical_bytes
+from prajna_core.data.development import MaterializedDevelopment
 from prajna_core.registry import RestrictedRunner, StrategyPackage
 
 from .evidence import RedactedEvidenceSummary, redact_evidence
@@ -271,7 +272,7 @@ class FormalValidation:
                     connection.execute(
                         "INSERT INTO validation_receipts VALUES (?, ?, ?)",
                         (receipt.reservation_id, receipt.validation_receipt_id,
-                         canonical_bytes(receipt.to_json())),
+                         canonical_json(receipt.to_json()).encode("ascii")),
                     )
                 return result
             raise failure
@@ -288,7 +289,7 @@ class FormalValidation:
         admission_id = text(record.get("admission_id"), "admission_id")
         text(record.get("approved_by"), "approved_by")
         release = _make_release(candidate.identity, validation_receipt_id, record)
-        wire = canonical_bytes(release.to_json())
+        wire = canonical_json(release.to_json()).encode("ascii")
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             stored = connection.execute(
@@ -330,7 +331,7 @@ class FormalValidation:
             release = _make_release(
                 body["candidate_digest"], body["validation_receipt_id"], body["admission_record"],
             )
-            if release.release_id == release_id and canonical_bytes(release.to_json()) == stored[0]:
+            if release.release_id == release_id and canonical_json(release.to_json()).encode("ascii") == stored[0]:
                 return release
         except (KeyError, TypeError, ValueError):
             pass
