@@ -29,6 +29,8 @@ def _quote_rows(evidence):
         raw = item.payload
         # Run the same price/identity/volume checks during a replay as on acquisition.
         for row in a_stock_data.parse_tencent_daily(json.dumps(raw).encode(), r["exchange"], r["symbol"], etf=True):
+            if not r["start"] <= row["date"] <= r["end"]:
+                raise ValueError("Automatic-history receipt includes an out-of-range quote.")
             quotes[r["symbol"], row["date"]].append((row, item))
     return quotes
 
@@ -213,6 +215,11 @@ def replay_actual_etf(pool, evidence, *, data_kind, histories, unavailable_halts
             prior.pop(symbol, None)
         bars.append(row)
     for (symbol, day), entries in quotes.items():
+        history = histories.get(symbol)
+        if history and not history[0] <= day <= history[-1]:
+            # A verified shared chunk may straddle a narrower authorized
+            # window. Keep its original provenance; do not adopt the extra rows.
+            continue
         gaps.append(_gap(symbol, day, "market_record_outside_evidenced_history",
                          sorted({item.metadata["id"] for _, item in entries})))
     bind_prior_close_availability(bars)
