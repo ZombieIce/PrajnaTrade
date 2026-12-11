@@ -84,6 +84,17 @@ def cli_env(
     return env
 
 
+def module_cli(
+    module: str, *args: str, cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run a public Python module command in a fresh checkout-aware process."""
+    return subprocess.run(
+        [sys.executable, "-m", module, *map(os.fspath, args)],
+        cwd=cwd, env=cli_env(), capture_output=True, text=True,
+        timeout=DEFAULT_TIMEOUT_SECONDS,
+    )
+
+
 @contextlib.contextmanager
 def _checkout_modules():
     cached = {

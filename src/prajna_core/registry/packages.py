@@ -181,7 +181,13 @@ def load_package(directory: str | Path) -> StrategyPackage:
     payload = dict(payload)
     try:
         payload["data_requirements"] = [
-            DataRequirement(**{**item, "history_range": DateRange(**item["history_range"])})
+            DataRequirement(**{
+                **item,
+                "history_range": (
+                    DateRange(**item["history_range"])
+                    if isinstance(item["history_range"], dict) else item["history_range"]
+                ),
+            })
             for item in payload["data_requirements"]
         ]
         manifest = StrategyManifest(**payload)

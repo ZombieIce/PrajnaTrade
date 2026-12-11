@@ -8,11 +8,20 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 1. **Declare.** In the external Strategy Package's `manifest.yaml`, list each
    `DataRequirement` under `data_requirements`: `universe`, `market` (matching
    the `StrategyManifest`), `data_kinds`, `frequency`, `price_basis`, and
-   `history_range: {start, end}` with quoted ISO dates. Use `frequency: 1d` and
+   `history_range: auto` (from `prajna-define`) or an explicit
+   `history_range: {start, end}` with quoted ISO dates. Automatic history asks
+   acquisition to resolve evidenced available dates; it does not assert coverage.
+   The existing explicit-range sync below rejects unresolved `auto` before data
+   access. Report this capability gap until automatic acquisition is available;
+   never replace it with guessed dates or overwrite an explicit request.
+   Use `frequency: 1d` and
    `price_basis: unadjusted` for Phase 1 sync. See the
    [synthetic template](../../../examples/strategies/demo_template/manifest.yaml)
    for the manifest layout.
    Declare cold-start `warmup_sessions` and `history_requirements` separately.
+   A cash-only Define starter uses `0` and `{}` without manual input. Any later
+   strategy lookback must use genuine authorized observations. A research brief
+   is optional and is never a prerequisite for this data workflow.
 2. **Sync (trusted orchestrator only).** From `prajna_core.data.requirement_sync`,
    call `sync_requirements(data_root, requirements, supporting_archive, collected_at=..., price_provider=...)`
    with the manifest's validated requirements, the trusted supporting archive,

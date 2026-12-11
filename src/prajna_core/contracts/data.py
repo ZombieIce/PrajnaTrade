@@ -51,7 +51,7 @@ class DataRequirement(JsonContract):
     data_kinds: Sequence[DataKind]
     frequency: str
     price_basis: PriceBasis
-    history_range: DateRange
+    history_range: DateRange | Literal["auto"]
 
     def __post_init__(self) -> None:
         validate_market(self.market)
@@ -63,8 +63,8 @@ class DataRequirement(JsonContract):
         object.__setattr__(self, "data_kinds", kinds)
         if self.price_basis not in ("unadjusted", "forward_adjusted", "backward_adjusted"):
             raise ValueError("Unsupported price_basis")
-        if not isinstance(self.history_range, DateRange):
-            raise ValueError("history_range must be a DateRange")
+        if not isinstance(self.history_range, DateRange) and self.history_range != "auto":
+            raise ValueError("history_range must be a DateRange or 'auto'")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

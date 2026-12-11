@@ -17,6 +17,11 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
     """Use the union of symbols and kinds over one common enclosing history range."""
     if not requirements:
         raise ValueError("Provider sync requires at least one DataRequirement.")
+    explicit_ranges = []
+    for item in requirements:
+        if not isinstance(item.history_range, DateRange):
+            raise ValueError("Automatic history must be resolved from evidence before provider sync.")
+        explicit_ranges.append(item.history_range)
     first = requirements[0]
     for field in ("market", "price_basis", "frequency"):
         if any(getattr(item, field) != getattr(first, field) for item in requirements[1:]):
@@ -26,8 +31,8 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
         universe=sorted({symbol for item in requirements for symbol in item.universe}),
         data_kinds=sorted({kind for item in requirements for kind in item.data_kinds}),
         history_range=DateRange(
-            min(item.history_range.start for item in requirements),
-            max(item.history_range.end for item in requirements),
+            min(history.start for history in explicit_ranges),
+            max(history.end for history in explicit_ranges),
         ),
     )
 
@@ -183,7 +188,10 @@ def sync_requirements(
     if collected_at is None:
         collected_at = datetime.now(UTC).isoformat()
     legacy_v1.evidence_instant(collected_at, "collected_at")
-    start, end = requirement.history_range.start, requirement.history_range.end
+    history = requirement.history_range
+    if not isinstance(history, DateRange):
+        raise ValueError("Automatic history must be resolved from evidence before provider sync.")
+    start, end = history.start, history.end
     etf = requirement.market == "cn_etf"
 
     with provider_build.provider_build_writer(root) as writer:
