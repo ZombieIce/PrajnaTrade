@@ -494,3 +494,90 @@ def test_ex_day_buyer_never_acquires_preopening_record_date_entitlement(workspac
         assert credit_day["dividends"]["booked"] == []
         assert credit_day["dividend_receivables"] == 0
         assert credit_day["nav"] == 10000
+
+
+@pytest.mark.parametrize("stage", ["discovery", "formal"])
+@pytest.mark.parametrize("amount_at_open", [True, False], ids=["known", "unknown-until-close"])
+@pytest.mark.isolation
+@MACOS
+def test_ex_date_open_freezes_only_with_point_in_time_dividend_valuation(
+    workspace, monkeypatch, stage, amount_at_open,
+):
+    record, ex_date = "2024-02-01", "2024-02-02"
+    if stage == "discovery":
+        days = (
+            "2024-01-26", "2024-01-29", "2024-01-30", "2024-01-31", record, ex_date,
+            "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+        )
+    else:
+        start = date(2024, 1, 4)
+        days = tuple((start + timedelta(days=i)).isoformat() for i in range(31)
+                     if (start + timedelta(days=i)).weekday() < 5)
+    data = panel(days, {(day, A): (8, 8) for day in days if day >= ex_date})
+    data["dividend_facts"] = [
+        dividend_fact(
+            "2024-01-26", "implementation", record_date=record, ex_date=ex_date,
+            **({"cash_per_share_cny": 2} if amount_at_open else {}),
+        ),
+    ]
+    if not amount_at_open:
+        data["dividend_facts"].append(dividend_fact(ex_date, "correction", cash_per_share_cny=2))
+    dev = materialize(workspace, data)
+    if stage == "discovery":
+        _, replay = discover(workspace, dev, "ex-date-freeze")
+        benchmark = replay["benchmark"]
+    else:
+        from prajna_core.governance import validation
+
+        compare = validation.run_research_comparison
+        observed = []
+
+        def verify_trusted_synthetic_comparison(*args, **kwargs):
+            strategy, baseline = compare(*args, **kwargs)
+            assert baseline.receipt["data_kind"] == "synthetic"
+            observed.append(baseline.receipt)
+            return strategy, baseline
+
+        monkeypatch.setattr(validation, "run_research_comparison", verify_trusted_synthetic_comparison)
+        formal = FormalValidation(workspace / "PrajnaData/trusted_store")
+        round_ = formal.quota.open_round(
+            direction_key="synthetic-ex-open", auto_validation_limit=1, data_snapshot=dev.snapshot,
+        )
+        trailing = set(days[len(days) * 7 // 10:])
+
+        class TrustedFixtureReader:
+            def read(self, candidate):
+                return {name: [row for row in rows if row["date"] in trailing] for name, rows in data.items()}
+
+        result = formal.run(
+            round_, load_package(workspace / "PrajnaStrategies/etf_daily"), dev,
+            ValidationPolicy(
+                runtime_revision="synthetic-basket-v1", initial_cash=10000, transaction_cost_bps=0,
+                stock_pool=POOL,
+            ),
+            TrustedFixtureReader(),
+        )
+        assert len(observed) == 1
+        benchmark = observed[0]
+        assert ex_date not in json.dumps(result.summary.to_json())
+
+    # A goes ex at 8, B remains 10, and both held 500 shares at the record close.
+    # The announced 1,000 receivable restores equity to 10,000, not spendable cash.
+    # Omitting it would freeze 4,500 per leg and wrongly sell 100 B shares.
+    attempt = next(row for row in benchmark["order_attempts"] if row["date"] == ex_date)
+    orders = {row["symbol"]: row for row in attempt["lot_orders"]}
+    assert not any(row["date"] == ex_date for row in benchmark["fills"])
+    if amount_at_open:
+        assert orders[A]["target_amount"] == orders[B]["target_amount"] == 5000
+        assert orders[A]["target_position_quantity"] == 600
+        assert orders[A]["remaining_order_quantity"] == 100
+        assert orders[B]["target_position_quantity"] == 500
+        assert orders[B]["remaining_order_quantity"] == 0
+    else:
+        assert all(row["target_amount"] is None and row["reason"] == "equity_basis_unknown"
+                   for row in orders.values())
+    point = next(row for row in benchmark["equity_curve"] if row["date"] == ex_date)
+    assert point["holdings"][A]["quantity"] == point["holdings"][B]["quantity"] == 500
+    assert point["dividend_receivables"] == 1000 and point["nav"] == 10000
+    assert point["cash"] == point["buying_power"] == 0
+    assert len(point["dividends"]["entitlements"]) == 1
