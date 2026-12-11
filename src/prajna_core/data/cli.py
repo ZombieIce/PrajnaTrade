@@ -9,11 +9,15 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from prajna_core.workspace.roots import resolve_workspace
 
-EXIT_CODES = {"planned": 0, "ready": 0, "completed": 0, "reproduced": 0, "pending_publication": 3, "retryable_failure": 3}
+EXIT_CODES = {
+    "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
+    "pending_publication": 3, "retryable_failure": 3,
+}
 
 
 def _requirement(roots, strategy_id: str):
@@ -77,12 +81,16 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("sync", "Acquire, grade and slice automatic history"),
+                       ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
                        ("discover", "Run a script in isolated Discovery on one Development projection")):
         command = commands.add_parser(name, help=text)
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name == "receipt":
+            command.add_argument("--receipt", required=True, help="Previously reported snapshot_receipt_id")
+            continue
         if name == "rebuild":
             command.add_argument("--build", required=True, help="Previously reported automatic-history Build ID")
             command.add_argument("--replay-data-root", required=True, help="Separate private data root for replay")
@@ -96,12 +104,19 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--strategy", required=True, help="Strategy Package ID from prajna-define")
         command.add_argument("--supporting-archive",
                              help="Optional archived authority evidence for offline/replay use (JSON)")
+        command.add_argument("--symbols", nargs="+", help="Target these symbols without changing the Strategy Package")
+        command.add_argument("--start", help="Inclusive target start, YYYY-MM-DD (requires --end)")
+        command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "discover":
             report = _discover(roots, args)
+        elif args.command == "receipt":
+            from prajna_core.data.history_receipts import read_snapshot_receipt
+
+            report = read_snapshot_receipt(roots.data, args.receipt)
         elif args.command == "rebuild":
             from prajna_core.data.auto_history import rebuild_history
 
@@ -110,18 +125,34 @@ def main(argv: list[str] | None = None) -> int:
             from datetime import UTC, datetime
 
             from prajna_core.adapters import legacy_v1
+            from prajna_core.contracts.data import DateRange
             from prajna_core.data import auto_history
 
-            requirement = _requirement(roots, args.strategy)
+            declared = _requirement(roots, args.strategy)
+            if bool(args.start) != bool(args.end):
+                raise ValueError("--start and --end must be supplied together.")
+            target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
+            requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target)
+            coverage_only = (
+                set(requirement.universe) != set(declared.universe) or target != declared.history_range
+            )
+            if not coverage_only:
+                requirement = declared
             collected_at = args.collected_at or datetime.now(UTC).isoformat()
             source = Path(args.supporting_archive).resolve() if args.supporting_archive else None
             if source is None and args.collected_at and not legacy_v1.provider_test_url():
                 raise ValueError("--collected-at requires a support archive or isolated loopback provider.")
             if args.command == "plan":
-                report = auto_history.preview_history(roots.data, requirement, source, collected_at=collected_at)
+                report = auto_history.preview_history(
+                    roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
+                )
             else:
-                report = auto_history.sync_history(roots.data, requirement, source, collected_at=collected_at)
+                report = auto_history.sync_history(
+                    roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
+                )
             report = {"strategy_id": args.strategy, **report}
+            if coverage_only:
+                report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
         report = {"status": "error", "stage": args.command, "error": str(error)}
     print(json.dumps(report, indent=2, sort_keys=True))

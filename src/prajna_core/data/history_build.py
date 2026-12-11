@@ -68,7 +68,7 @@ def read_history_build(root: Path, build_id: str) -> tuple[dict, dict]:
     if manifest["build_id"] != build_id:
         raise ValueError("Automatic-history Build manifest identifies another Build.")
     body = manifest["build"]
-    if body.get("schema_version") == 3 and (
+    if body.get("schema_version", 0) >= 3 and (
         manifest.get("scope") != body.get("scope") or manifest.get("data_kind") != body.get("data_kind")
     ):
         raise ValueError("Automatic-history Build authority labels differ from its receipt.")

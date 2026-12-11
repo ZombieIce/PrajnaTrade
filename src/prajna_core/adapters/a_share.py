@@ -7,7 +7,8 @@ from typing import Any
 from prajna_core.contracts import DecisionContext, DecisionTransitionEvent, DecisionTransitionState
 from prajna_core.contracts.schema import JsonValue, freeze_json, json_value
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
-from prajna_core.market.etf_valuation import value_unknown_sessions, verify_provisional_marks
+from prajna_core.market.etf_execution import execution_ineligibility
+from prajna_core.market.etf_valuation import score_discovery_valuation
 
 from . import legacy_v1
 from .decision_runtime import DailyHistory, Decision, DecisionRuntime, RuntimeReplay
@@ -39,18 +40,25 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         band_policy = automatic_etf or any(row.get("execution_price_band_required") for row in data["raw_bars"])
         if band_policy and (stock_pool is None or execution_rule_version != legacy_v1.ACTUAL_OPEN_LOT_RULES):
             raise ValueError("Automatic ETF history requires evidence-aware actual-open lots.")
-        marks = verify_provisional_marks(data) if partition_name == "discovery" else {}
-        missing_bands = {
-            (row["symbol"], row["date"]) for row in data["raw_bars"]
-            if (automatic_etf or row.get("execution_price_band_required")) and row.get("trading_status") in {"trading", "partial_halt"}
-            and not _has_price_band(row)
-        }
-        # Leave the actual market panel and valuation closes intact. Only
-        # the execution view has a non-executable open without band evidence.
-        engine_data = {**data, "raw_bars": [
-            {**row, "open": None} if (row["symbol"], row["date"]) in missing_bands else row
+        ineligible = {
+            (row["symbol"], row["date"]): execution_ineligibility(
+                row, require_band=automatic_etf or bool(row.get("execution_price_band_required")),
+                # The V2 automatic-history PIT rule applies to both
+                # authorized slices. Leave the frozen non-ETF rules intact.
+                check_availability=partition_name == "discovery" or band_policy,
+            )
             for row in data["raw_bars"]
-        ]} if missing_bands else data
+        }
+        missing_bands = {key for key, reason in ineligible.items() if reason == "price_band_unverified"}
+        # Keep the market panel and valuation closes intact. The engine's
+        # execution view may not price an order from unavailable evidence.
+        non_executable = missing_bands | {
+            key for key, reason in ineligible.items() if reason in {"price_not_available", "status_not_available", "status_conflict"}
+        }
+        engine_data = {**data, "raw_bars": [
+            {**row, "open": None} if (row["symbol"], row["date"]) in non_executable else row
+            for row in data["raw_bars"]
+        ]} if non_executable else data
         policy = legacy_v1.normalize_decision_policy(
             legacy_v1.AFTER_CLOSE_COMMON_POLICY if decision_policy is None else decision_policy,
         )
@@ -113,33 +121,9 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 {"symbol": symbol, "date": day, "reason": "unverified_price_band"}
                 for symbol, day in sorted(missing_bands, key=lambda row: (row[1], row[0]))
             ]
-        if partition_name == "discovery" and (marks or band_policy):
-            curve = value_unknown_sessions(receipt["equity_curve"], marks)
-            status = {(row["symbol"], row["date"]): row.get("trading_status") for row in data["raw_bars"]}
-            unvalued = [point["date"] for point in curve if point["nav"] is None and any(
-                holding.get("quantity") and status.get((symbol, point["date"])) in (None, "unknown")
-                for symbol, holding in point["holdings"].items()
-            )]
-            if unvalued:
-                raise ValueError(f"Unsafe or missing holding valuation on {', '.join(unvalued)}")
-            receipt["provisional_valuation"] = {
-                "sessions": [point["date"] for point in curve if point.get("valuation_basis") == "provisional"],
-                "legacy_metrics_exclude_provisional": True,
-            }
-            receipt["equity_curve"] = curve
+        if partition_name == "discovery":
+            score_discovery_valuation(receipt, data, evidence_aware=band_policy)
         return RuntimeReplay(decisions, state, platform, receipt)
-
-
-def _has_price_band(row: Mapping) -> bool:
-    limits = row.get("price_limits")
-    if not isinstance(limits, Mapping):
-        return False
-    if not isinstance(limits.get("evidence"), str) or not limits["evidence"].strip():
-        return False
-    low, high = limits.get("lower"), limits.get("upper")
-    opening = row.get("open")
-    return (legacy_v1.valid_price(low) and legacy_v1.valid_price(high)
-            and legacy_v1.valid_price(opening) and low < high and low <= opening <= high)
 
 
 def _replay_transitions(
