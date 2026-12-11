@@ -40,7 +40,12 @@ from prajna_core.contracts.schema import (
     text,
 )
 from prajna_core.contracts.validation import ValidationDataKind
-from prajna_core.data.development import MaterializedDevelopment
+from prajna_core.data.development import (
+    MaterializedDevelopment,
+    dividend_disclosures,
+    project_dividend_disclosures,
+)
+from prajna_core.data.history_build import read_history_build
 from prajna_core.registry import RestrictedRunner, StrategyPackage
 
 from .evidence import RedactedEvidenceSummary, redact_evidence
@@ -98,17 +103,34 @@ class BuildTrailingReader:
 
     def read(self, candidate: CandidateDigest) -> TrailingTables:
         snapshot = candidate.data_snapshot
-        receipt, payload = legacy_v1.read_full_build(self.data_root, snapshot.build_id)
+        if (self.data_root / "auto_history" / "builds" / snapshot.build_id).is_dir():
+            build, payload = read_history_build(self.data_root, snapshot.build_id)
+            source = (build["snapshot_id"], build["data_kind"], build["requirement"]["price_basis"])
+        else:
+            receipt, payload = legacy_v1.read_full_build(self.data_root, snapshot.build_id)
+            source = (receipt["sha256"], receipt["data_kind"], payload["raw_price_basis"])
         if (
-            receipt["sha256"] != snapshot.snapshot_id
-            or receipt["data_kind"] != candidate.runtime_identity["data_kind"]
-            or payload["raw_price_basis"] != "unadjusted"
+            source != (snapshot.snapshot_id, candidate.runtime_identity["data_kind"], "unadjusted")
             or payload["stock_pool"] != json_value(candidate.execution_rules["stock_pool"])
             or tuple(row["date"] for row in payload["calendar"]) != snapshot.trading_calendar
         ):
             raise ValueError("Build does not match the frozen Validation inputs")
         allowed = set(_trailing_sessions(candidate))
-        return {name: [row for row in payload[name] if row["date"] in allowed] for name in _TABLES}
+        tables = {name: [row for row in payload[name] if row["date"] in allowed] for name in _TABLES}
+        split = snapshot.split_descriptor
+        extras = {
+            "dividend_facts": dividend_disclosures(
+                payload.get("dividend_facts", []), split.trailing.end, after=split.development.end,
+            ),
+        }
+        for optional in ("valuation_marks", "dividend_facts"):
+            if digest(tables) == split.trailing_hash:
+                return tables
+            if optional in payload:
+                tables[optional] = extras.get(optional, [row for row in payload[optional] if row["date"] in allowed])
+        if digest(tables) != split.trailing_hash:
+            raise ValueError("Build lacks the exact frozen Trailing tables")
+        return tables
 
 
 class FormalValidation:
@@ -188,7 +210,8 @@ class FormalValidation:
         if (
             declared != set(lots) or not benchmark_symbols <= declared
             or manifest.execution_policy not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES)
-            or (pool is not None and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES)
+            or ((pool is not None or isinstance(benchmark, MonthlyEqualWeightBenchmark))
+                and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES)
             or (policy.trading_cost_policy is not None and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES)
             or (manifest.market != "cn_etf" and policy.valuation_policy_version != legacy_v1.STRICT_CLOSE_VALUATION)
         ):
@@ -410,14 +433,20 @@ def _execute(
     snapshot = candidate.data_snapshot
     split = snapshot.split_descriptor
     sessions = _trailing_sessions(candidate)
+    monthly = isinstance(package.manifest.benchmark, MonthlyEqualWeightBenchmark)
+    extra_tables = payload.keys() - set(_TABLES)
     if (
-        payload.keys() != set(_TABLES) or digest(payload) != split.trailing_hash
+        set(_TABLES) - payload.keys() or extra_tables - {"dividend_facts", "valuation_marks"}
+        or digest(payload) != split.trailing_hash
         or tuple(row["date"] for row in payload["calendar"]) != sessions
-        or any(row["date"] not in sessions for rows in payload.values() for row in rows)
+        or any(row["date"] not in sessions for name, rows in payload.items() if name != "dividend_facts" for row in rows)
+        or payload.get("dividend_facts", []) != dividend_disclosures(
+            payload.get("dividend_facts", []), sessions[-1], after=split.development.end,
+        )
     ):
         raise ValueError("Trailing rows do not match the frozen split")
     universe = {symbol for req in package.manifest.data_requirements for symbol in req.universe}
-    if any(row["symbol"] not in universe for name in _TABLES[1:] for row in payload[name]):
+    if any(row["symbol"] not in universe for name, rows in payload.items() if name != "calendar" for row in rows):
         raise ValueError("Trailing rows do not match the frozen universe")
     history = {**warmup, **authorized_history(
         package, snapshot.trading_calendar, dev, payload, sessions[1:-1],
@@ -436,8 +465,14 @@ def _execute(
         **{key: json_value(value) for key, value in candidate.cost_rules.items()},
     }
 
+    execution = payload
+    if monthly and (dev.tables.get("dividend_facts") or payload.get("dividend_facts")):
+        execution = {**payload, "dividend_facts": [
+            *dev.tables.get("dividend_facts", []),
+            *project_dividend_disclosures(payload.get("dividend_facts", [])),
+        ]}
     strategy, baseline = run_research_comparison(
-        package.manifest.benchmark, decision, payload, snapshot.snapshot_id, split.trailing_hash,
+        package.manifest.benchmark, decision, execution, snapshot.snapshot_id, split.trailing_hash,
         history_by_session=history, options=options,
     )
     for replay in (strategy, baseline):
@@ -461,6 +496,7 @@ def _execute(
             for kind, gaps in replay.receipt["gaps"].items() for gap in gaps
         )
         or metrics["signal_gaps"] or reference["signal_gaps"]
+        or any(replay[key] is None for replay in (metrics, reference) for key in ("total_return", "max_drawdown"))
     ):
         flags.append("data_gap")
     if any(
@@ -470,13 +506,14 @@ def _execute(
         flags.append("low_fill_completion")
     verdict = "insufficient_evidence" if "data_gap" in flags else "failed" if flags else "passed"
     excess = {
-        "excess_return": metrics["total_return"] - reference["total_return"],
-        "excess_max_drawdown": metrics["max_drawdown"] - reference["max_drawdown"],
+        "excess_return": _metric_difference(metrics, reference, "total_return"),
+        "excess_max_drawdown": _metric_difference(metrics, reference, "max_drawdown"),
         "cost_drag": (
             metrics["fees_paid"] + metrics["slippage_paid"]
             - reference["fees_paid"] - reference["slippage_paid"]
         ) / options["initial_cash"],
     }
+    diagnostics = diagnostic_failure_codes(excess) if all(v is not None for v in excess.values()) else ()
     receipt = ValidationReceipt(
         candidate_digest=reservation.candidate_digest, split_identity=reservation.split_identity,
         reservation_id=reservation.reservation_id, direction_id=reservation.direction_id,
@@ -489,9 +526,14 @@ def _execute(
             "strategy_return": metrics["total_return"], "benchmark_return": reference["total_return"],
             **excess,
         },
-        verdict=verdict, failure_codes=(*flags, *diagnostic_failure_codes(excess)), applicability_tags=(package.manifest.market, "1d"),
+        verdict=verdict, failure_codes=(*flags, *diagnostics), applicability_tags=(package.manifest.market, "1d"),
     )
     return _result(receipt)
+
+
+
+def _metric_difference(candidate: Mapping, baseline: Mapping, name: str) -> float | None:
+    return candidate[name] - baseline[name] if candidate[name] is not None and baseline[name] is not None else None
 
 
 def diagnostic_failure_codes(metrics: Mapping[str, float]) -> tuple[str, ...]:

@@ -10,6 +10,7 @@ from prajna_core.adapters.research_replay import (
     research_lot_sizes,
     run_research_comparison,
 )
+from prajna_core.contracts import MonthlyEqualWeightBenchmark
 from prajna_core.contracts.schema import digest, json_value
 from prajna_core.governance import ValidationPolicy
 from prajna_core.registry import RestrictedRunner, StrategyPackage
@@ -51,6 +52,7 @@ def _execution_payload(dev: ML4TResearchAdapter) -> dict:
         "calendar": [{"date": day} for day in dev.projection.dev_calendar],
         "raw_bars": bars,
         "corporate_actions": dev.tables["corporate_actions"],
+        **({"dividend_facts": dev.tables["dividend_facts"]} if "dividend_facts" in dev.tables else {}),
         "derived": [
             {
                 "date": row["date"], "symbol": row["symbol"], "value": row["close"],
@@ -80,7 +82,8 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
     ) or (
         isinstance(manifest.benchmark, str) and manifest.benchmark not in declared
     ) or manifest.execution_policy not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES) or (
-        (pool is not None or policy.trading_cost_policy is not None)
+        (pool is not None or policy.trading_cost_policy is not None
+         or isinstance(manifest.benchmark, MonthlyEqualWeightBenchmark))
         and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES
     ):
         raise ValueError("Discovery execution rules, benchmark and authorized universe do not match")

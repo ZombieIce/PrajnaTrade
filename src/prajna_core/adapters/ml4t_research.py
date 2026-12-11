@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from prajna_core.contracts import DevDataProjection
-from prajna_core.data.development import projection_digest
+from prajna_core.data.development import dividend_disclosures, projection_digest
 
 
 class ML4TResearchAdapter:
@@ -23,8 +23,9 @@ class ML4TResearchAdapter:
         ))
         quality = self.projection.to_json()["quality_metadata"]
         names = ("bars", "trading_status", "corporate_actions")
-        if "valuation_marks" in quality.get("row_counts", {}):
-            names += ("valuation_marks",)
+        for extra in ("valuation_marks", "dividend_facts"):
+            if extra in quality.get("row_counts", {}):
+                names += (extra,)
         if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
             raise ValueError("Development projection identity differs from the requested snapshot")
         if expected_id is not None:
@@ -46,7 +47,14 @@ class ML4TResearchAdapter:
         ):
             raise ValueError("Development auxiliary tables differ from projection metadata")
         allowed = set(self.projection.dev_calendar)
-        if any(row["date"] not in allowed for rows in self.tables.values() for row in rows):
+        if any(
+            row["date"] not in allowed
+            for name, rows in self.tables.items() if name != "dividend_facts"
+            for row in rows
+        ) or (
+            (disclosures := self.tables.get("dividend_facts", []))
+            != dividend_disclosures(disclosures, self.projection.dev_as_of)
+        ):
             raise ValueError("Development artifact contains a cross-cut row")
 
     def frame(self, table: str = "bars") -> pd.DataFrame:

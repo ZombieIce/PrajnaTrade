@@ -11,6 +11,7 @@ from prajna_core.registry import StrategyPackage
 from . import legacy_v1
 from .a_share import PrajnaTradeAShareAdapter
 from .decision_runtime import DailyHistory, RuntimeDecision
+from .etf_dividends import issuer_payment_terms, suppress_incomplete_dividend_metrics
 from .ml4t_research import ML4TResearchAdapter
 from .monthly_benchmark import run_monthly_benchmark
 
@@ -167,11 +168,26 @@ def run_research_comparison(
         return decision(context, state, history=history)
 
     monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
+    if monthly and options.get("stock_pool") is None:
+        # The default legacy ETF universe has no policy artifact. Still use
+        # the native ETF lot account, not the price-only legacy account, for
+        # both sides of a monthly comparison.
+        options = {**options, "stock_pool": {
+            "version": "cn-etf-default-benchmark-v1", "asset_class": "cn_etf",
+            "execution_policy": legacy_v1.ACTUAL_OPEN_LOT_RULES,
+            "securities": [
+                {"symbol": symbol, "exchange": "SZSE" if symbol.startswith("15") else "SSE", "lot_size": lot}
+                for symbol, lot in options["lot_sizes"].items()
+            ],
+        }}
+    if monthly and "dividend_facts" in payload:
+        payload = {**payload, "dividend_facts": issuer_payment_terms(payload["dividend_facts"])}
     strategy = PrajnaTradeAShareAdapter(candidate_at_close).run(
         payload, snapshot_id, content_digest, history_by_session=history_by_session,
         check_open_evidence=monthly, **options,
     )
     if monthly:
+        suppress_incomplete_dividend_metrics(strategy.receipt)
         baseline = run_monthly_benchmark(benchmark, payload, snapshot_id, content_digest, options=options)
     else:
         def benchmark_decision(_context, submitted, *, history):

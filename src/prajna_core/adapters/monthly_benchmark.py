@@ -13,6 +13,7 @@ from prajna_core.market.pit import session_cutoff
 
 from . import legacy_v1
 from .decision_runtime import RuntimeReplay
+from .etf_dividends import valuation_dividend_gaps
 
 _EPSILON = 1e-9
 
@@ -33,6 +34,42 @@ class _Account:
     cash: float
     dividends: dict = field(default_factory=lambda: {"booked": [], "receivables": []})
     close_positions: dict = field(default_factory=dict)
+    dividend_cash_locks: list[dict] = field(default_factory=list)
+
+    @property
+    def restricted_cash(self) -> float:
+        return fsum(row["amount"] for row in self.dividend_cash_locks)
+
+    @property
+    def buying_power(self) -> float:
+        return max(0.0, self.cash - self.restricted_cash)
+
+    def release_for_signal(self, day: str) -> None:
+        # Settlement is confirmed by this signal close, not by an
+        # earlier open. No lock is released for the superseded cycle.
+        self.dividend_cash_locks = [row for row in self.dividend_cash_locks if row["confirmed_on"] > day]
+
+    def credit_dividends(self, payment: float, day: str) -> None:
+        movements = [
+            *self.dividends["payments"],
+            *(row for row in self.dividends["corrections"] if row["target"] == "cash"),
+        ]
+        for movement in movements:
+            event = movement["symbol"], movement["event_id"]
+            amount = movement["amount"]
+            if amount > 0:
+                self.dividend_cash_locks.append({"event": event, "confirmed_on": day, "amount": amount})
+            elif amount < 0:
+                # A reversal can remove unspent locks for this event, not
+                # a different event's cash restricted to a new cycle.
+                remaining = -amount
+                for row in reversed(self.dividend_cash_locks):
+                    if row["event"] == event:
+                        reversed_amount = min(remaining, row["amount"])
+                        row["amount"] -= reversed_amount
+                        remaining -= reversed_amount
+        self.dividend_cash_locks = [row for row in self.dividend_cash_locks if row["amount"] > _EPSILON]
+        self.cash += payment
 
     @property
     def receivables(self) -> list[dict]:
@@ -99,16 +136,18 @@ def _buy_envelopes(day, demands, prices, bars, cash, fee, slip, trading_cost_pol
     return {symbol: min(caps[symbol], deficit * scale) for symbol, deficit in deficits.items()}
 
 
-def _match(account, day, signal, orders, prices, bars, lots, options):
+def _match(account, day, signal, orders, prices, bars, lots, options, *, buying=False):
     if not orders:
         return [], {}
-    attempt, fills, account.cash, account.shares, _ = legacy_v1.match_open_lot_day(
-        day, signal, {}, prices, bars, account.cash, account.shares,
+    capital = account.buying_power if buying else account.cash
+    attempt, fills, remainder, account.shares, _ = legacy_v1.match_open_lot_day(
+        day, signal, {}, prices, bars, capital, account.shares,
         options["transaction_cost_bps"] / 10_000, options["slippage_bps"] / 10_000,
         lot_sizes=lots, symbol_order=tuple(lots), stock_lots=account.lots,
         purpose_orders=orders, cost_policy=options.get("trading_cost_policy"),
     )
-    if account.cash < -_EPSILON:
+    account.cash += remainder - capital
+    if buying and remainder < -_EPSILON:
         raise ValueError("Native execution would borrow from the benchmark account")
     for fill in fills:
         if source := bars[day, fill["symbol"]].get("open_source"):
@@ -176,12 +215,14 @@ def _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, u
 
     sells_filled, sell_orders = _match(account, day, cycle.signal, sells, prices, bars, lots, options)
     envelopes = _buy_envelopes(
-        day, buys, prices, bars, account.cash, options["transaction_cost_bps"] / 10_000,
+        day, buys, prices, bars, account.buying_power, options["transaction_cost_bps"] / 10_000,
         options["slippage_bps"] / 10_000, options.get("trading_cost_policy"),
     )
     buy_orders = {symbol: {"side": "buy", "purpose": "core", "amount": amount}
                   for symbol, amount in envelopes.items() if amount > _EPSILON}
-    buys_filled, buy_evidence = _match(account, day, cycle.signal, buy_orders, prices, bars, lots, options)
+    buys_filled, buy_evidence = _match(
+        account, day, cycle.signal, buy_orders, prices, bars, lots, options, buying=True,
+    )
     fills = sells_filled + buys_filled
     evidence = {**sell_orders, **buy_evidence}
     filled_quantity = {fill["symbol"]: fill["quantity"] for fill in fills}
@@ -292,7 +333,15 @@ def _apply_share_actions(day, account, actions, unresolved):
     return applied
 
 
-def _settle_dividends(day, account, data, actions, options):
+
+def _account_gaps(account, unresolved):
+    by_symbol = {symbol: list(issues) for symbol, issues in unresolved.items()}
+    for gap in valuation_dividend_gaps(account.dividends.get("evidence_gaps", [])):
+        by_symbol[gap["symbol"]].append(gap)
+    return by_symbol
+
+
+def _settle_dividends(day, account, data, actions, options, opening_date):
     cutoff = legacy_v1.dividend_cutoff(day, options["decision_policy"])
     account.close_positions[day] = dict(account.shares)
     facts = legacy_v1.for_decision(
@@ -302,9 +351,10 @@ def _settle_dividends(day, account, data, actions, options):
         day, facts, account.dividends["booked"], account.close_positions,
         [row for row in actions if row["type"] == "cash_dividend"
          and legacy_v1.instant_by(row.get("available_at"), cutoff)],
-        security_classes=("ETF",),
+        security_classes=("ETF",), opening_date=opening_date,
+        opening_assumes_no_entitlements=True,
     )
-    account.cash += payment
+    account.credit_dividends(payment, day)
 
 
 def run_monthly_benchmark(benchmark: MonthlyEqualWeightBenchmark, data, snapshot_id, content_hash, *, options):
@@ -341,18 +391,25 @@ def run_monthly_benchmark(benchmark: MonthlyEqualWeightBenchmark, data, snapshot
                         "reason": "replaced_by_new_month",
                     })
             cycle, scheduled = scheduled, None
+            account.release_for_signal(cycle.signal["date"])
         applied = _apply_share_actions(day, account, actions[day], unresolved)
         if cycle is not None and len(cycle.complete) < len(members):
             opening = _opening_evidence(day, members, bars, options, carries, applied)
-            attempt, daily = _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, unresolved)
+            basis_gaps = _account_gaps(account, unresolved)
+            attempt, daily = _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, basis_gaps)
             attempts.append(attempt)
             fills.extend(daily)
             if built_month is None and cycle.amount is not None:
                 built_month = month
-        _settle_dividends(day, account, data, actions[day], options)
+        _settle_dividends(day, account, data, actions[day], options, days[0])
         dividend_gaps.extend(account.dividends["evidence_gaps"])
-        point, missing = _close_point(day, account, bars, unresolved, carries, applied, options)
-        point["dividends"] = account.dividends
+        point, missing = _close_point(
+            day, account, bars, _account_gaps(account, unresolved), carries, applied, options,
+        )
+        point.update(
+            dividends=account.dividends, buying_power=account.buying_power,
+            restricted_dividend_cash=account.restricted_cash,
+        )
         curve.append(point)
         gaps.extend(missing)
         if index + 1 == len(days):

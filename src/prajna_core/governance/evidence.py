@@ -49,7 +49,7 @@ class RedactedEvidenceSummary(JsonContract):
     scope: EvidenceScope
     data_kind: EvidenceScope
     verdict: EvidenceVerdict
-    metric_buckets: Mapping[str, float]
+    metric_buckets: Mapping[str, float | None]
     failure_codes: Sequence[str]
     applicability_tags: Sequence[str]
 
@@ -68,6 +68,12 @@ class RedactedEvidenceSummary(JsonContract):
             raise ValueError("Invalid evidence metrics")
         metrics = {}
         for name, value in self.metric_buckets.items():
+            if value is None and (
+                self.evidence_level == "E3" and self.data_kind == "synthetic"
+                and self.verdict == "insufficient_evidence" and "data_gap" in self.failure_codes
+            ):
+                metrics[name] = None
+                continue
             if type(value) not in (int, float) or not -float_info.max <= value <= float_info.max:
                 raise ValueError("Invalid evidence metric value")
             metrics[name] = float(Decimal(str(value)).quantize(
@@ -93,7 +99,7 @@ def redact_evidence(
         evidence_level=cast(EvidenceLevel, aggregate["evidence_level"]),
         data_kind=cast(EvidenceScope, aggregate["data_kind"]),
         verdict=cast(EvidenceVerdict, aggregate["verdict"]),
-        metric_buckets=cast(Mapping[str, float], aggregate["metric_buckets"]),
+        metric_buckets=cast(Mapping[str, float | None], aggregate["metric_buckets"]),
         failure_codes=cast(Sequence[str], aggregate["failure_codes"]),
         applicability_tags=cast(Sequence[str], aggregate["applicability_tags"]),
     )

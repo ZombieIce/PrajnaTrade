@@ -55,6 +55,37 @@ def visible_rows(
     return result
 
 
+
+def dividend_disclosures(rows: Sequence[Mapping], ends: str, *, after: str | None = None) -> list[dict]:
+    """Partition disclosures by publication, not the future event's effective date."""
+    cutoff = session_cutoff(ends)
+    return [
+        dict(row) for row in rows
+        if (after is None or after < row["date"]) and session(row["date"], "disclosure date") <= ends
+        and isinstance(row.get("availability_evidence"), str) and row["availability_evidence"].strip()
+        and available_by(row["available_at"], cutoff)
+    ]
+
+
+def project_dividend_disclosures(rows: list[dict]) -> list[dict]:
+    # Reference only Dev-local evidence. Preserve stable link equivalence
+    # without exposing the original article, raw archive or cross-cut metadata.
+    return [
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "available_at", "event_id", "stage",
+                "source_role", "security_class", "currency", "amount", "amount_unit",
+                "cash_per_share_cny", "record_date", "ex_date", "pay_date",
+            )),
+            "source": "development_dividend_disclosure",
+            "availability_evidence": "development_dividend_disclosure",
+            **({"implementation_reference": digest({"reference": row["implementation_reference"]})}
+               if row.get("implementation_reference") else {}),
+        }
+        for row in rows
+    ]
+
+
 def _status_fields(row: Mapping, *, project_execution: bool) -> dict:
     status = scalar_fields(row, (
         "date", "symbol", "trading_status", "available_at", "is_st",
@@ -109,7 +140,10 @@ def materialize_dev_build(
     if payload["raw_price_basis"] != "unadjusted":
         raise ValueError("Development requires point-in-time unadjusted bars")
     return materialize_dev_projection(
-        {name: payload[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived")},
+        {
+            **{name: payload[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived")},
+            **({"dividend_facts": payload["dividend_facts"]} if payload.get("dividend_facts") else {}),
+        },
         dev_snapshots=dev_snapshots, build_id=receipt["build_id"], snapshot_id=receipt["sha256"],
         history_range=history_range, as_of=as_of, data_kind=receipt["data_kind"],
     )
@@ -151,14 +185,18 @@ def materialize_dev_projection(
     raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
     project_execution = any(row.get("execution_price_band_required") for row in raw_statuses)
     statuses = [_status_fields(row, project_execution=project_execution) for row in raw_statuses]
+    disclosures = dividend_disclosures(content.get("dividend_facts", ()), dev_end)
     actions = [
         scalar_fields(row, (
             "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
             "record_date", "pay_date", "ratio", "settlement_basis",
+            *(("event_id",) if disclosures else ()),
         ))
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if disclosures:
+        visible_tables["dividend_facts"] = project_dividend_disclosures(disclosures)
     if "valuation_marks" in content:
         visible_days = set(dev_calendar)
         observed = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
@@ -197,7 +235,8 @@ def materialize_dev_projection(
         trailing=DateRange(calendar[cut], calendar[-1]),
         development_hash=dev_digest,
         trailing_hash=digest({
-            name: [dict(row) for row in rows if row["date"] in calendar[cut:]]
+            name: dividend_disclosures(rows, calendar[-1], after=dev_end) if name == "dividend_facts"
+            else [dict(row) for row in rows if row["date"] in calendar[cut:]]
             for name, rows in content.items()
         }),
     )

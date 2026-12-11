@@ -355,3 +355,142 @@ def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
     assert {row["symbol"]: row["remaining_order_quantity"] for row in attempt["lot_orders"]} == {
         A: 0, B: 300, c: 700,
     }
+
+
+def dividend_fact(day, stage, **terms):
+    return {
+        "date": day, "symbol": A, "event_id": "synthetic-distribution", "stage": stage,
+        "available_at": f"{day}T11:00:00+08:00", "availability_evidence": "synthetic-issuer",
+        "source": "synthetic-issuer", "source_role": "issuer_announcement",
+        "implementation_reference": "synthetic-publication", "security_class": "ETF", **terms,
+    }
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_dividend_is_receivable_then_restricted_cash_until_a_newly_signaled_cycle(workspace):
+    days = (
+        "2024-01-26", "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01",
+        "2024-02-02", "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    prices = {(day, A): (5, 5) for day in days[2:]}
+    prices[days[5], B] = (8, 8)
+    data = panel(days, prices)
+    data["dividend_facts"] = [
+        dividend_fact(days[0], "implementation", record_date=days[1], ex_date=days[2], cash_per_share_cny=5),
+        dividend_fact(days[3], "correction", pay_date=days[3]),
+        # This out-of-slice disclosure must never appear in Development.
+        dividend_fact(days[-1], "correction", pay_date=days[-1], cash_per_share_cny=123456),
+    ]
+    for row in data["raw_bars"]:
+        if (row["date"], row["symbol"]) == (days[1], B):
+            row["open"] = None
+    _, replay = discover(
+        workspace, materialize(workspace, data), "dividend", initial_cash=2000,
+        trading_cost_policy=_MINIMUM_COMMISSION,
+    )
+    benchmark = replay["benchmark"]
+    rows = {row["date"]: row for row in benchmark["equity_curve"]}
+    assert rows[days[2]]["dividend_receivables"] == 500
+    assert rows[days[2]]["nav"] == 1995
+    assert rows[days[3]]["dividend_receivables"] == 0
+    assert rows[days[3]]["cash"] == 1495
+    assert rows[days[3]]["buying_power"] == 995
+    assert rows[days[3]]["restricted_dividend_cash"] == 500
+    assert rows[days[3]]["nav"] == 1995
+    assert rows[days[4]]["holdings"][B]["quantity"] == 0
+    assert rows[days[5]]["holdings"][B]["quantity"] == 100
+    assert rows[days[5]]["cash"] == 690
+    assert rows[days[5]]["restricted_dividend_cash"] == 0
+    assert "123456" not in json.dumps(replay)
+
+
+@pytest.mark.parametrize("amount_known", [True, False], ids=["pay-day-unknown", "amount-unknown"])
+@pytest.mark.isolation
+@MACOS
+def test_discovery_does_not_invent_dividend_amount_or_credit_unconfirmed_vendor_date(workspace, amount_known):
+    days = (
+        "2024-01-26", "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01",
+        "2024-02-02", "2024-02-05",
+    )
+    data = panel(days, {(day, A): (9, 9) for day in days[2:]})
+    terms = {"cash_per_share_cny": 1} if amount_known else {}
+    data["dividend_facts"] = [
+        dividend_fact(days[0], "implementation", record_date=days[1], ex_date=days[2], **terms),
+        {**dividend_fact(days[2], "correction", pay_date=days[2]), "source_role": "vendor"},
+    ]
+    _, replay = discover(workspace, materialize(workspace, data), "unconfirmed-dividend")
+    for account in (replay["benchmark"], replay["candidate"]):
+        close = account["equity_curve"][2]
+        assert close["cash"] == (0 if account is replay["benchmark"] else 5000)
+        if amount_known:
+            assert close["dividend_receivables"] == 500
+            assert close["nav"] == 10000
+            assert account["metrics"]["total_return"] == 0.0
+        else:
+            assert close["nav"] is None
+            assert account["metrics"]["total_return"] is None
+
+
+@pytest.mark.parametrize("amount_known", [True, False], ids=["confirmed-payment", "amount-unknown"])
+@pytest.mark.isolation
+@MACOS
+def test_protected_synthetic_basket_dividends_are_scored_or_explicitly_insufficient(workspace, amount_known):
+    start = date(2024, 1, 4)
+    days = tuple((start + timedelta(days=i)).isoformat() for i in range(31) if (start + timedelta(days=i)).weekday() < 5)
+    split = len(days) * 7 // 10
+    entry, record, ex, pay = days[split:split + 4]
+    assert (entry, record, ex, pay) == ("2024-01-25", "2024-01-26", "2024-01-29", "2024-01-30")
+    prices = {(day, A): (9, 9) for day in days[split + 2:]}
+    data = panel(days, prices)
+    data["dividend_facts"] = [
+        dividend_fact(days[split - 1], "implementation", record_date=record, ex_date=ex,
+                      **({"cash_per_share_cny": 1} if amount_known else {})),
+        dividend_fact(pay, "correction", pay_date=pay),
+    ]
+    dev = materialize(workspace, data)
+    package = load_package(workspace / "PrajnaStrategies/etf_daily")
+    policy = ValidationPolicy(
+        runtime_revision="synthetic-basket-v1", initial_cash=10000, transaction_cost_bps=0, stock_pool=POOL,
+    )
+    formal = FormalValidation(workspace / "PrajnaData/trusted_store")
+    round_ = formal.quota.open_round(direction_key="synthetic-dividend", auto_validation_limit=1, data_snapshot=dev.snapshot)
+
+    class TrustedFixtureReader:
+        def read(self, candidate):
+            return {name: [row for row in rows if row["date"] in days[split:]] for name, rows in data.items()}
+
+    result = formal.run(round_, package, dev, policy, TrustedFixtureReader())
+    if amount_known:
+        assert result.receipt.verdict == "passed"
+        assert result.receipt.metrics["strategy_return"] == pytest.approx(0.0)
+        assert result.receipt.metrics["benchmark_return"] == pytest.approx(0.0)
+    else:
+        assert result.receipt.verdict == "insufficient_evidence"
+        assert result.receipt.metrics["strategy_return"] is None
+        assert result.receipt.metrics["benchmark_return"] is None
+        assert result.summary.metric_buckets["excess_return"] is None
+    assert pay not in json.dumps(result.summary.to_json())
+    assert formal.run(round_, package, dev, policy, TrustedFixtureReader()).receipt == result.receipt
+
+
+@pytest.mark.isolation
+@MACOS
+def test_ex_day_buyer_never_acquires_preopening_record_date_entitlement(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06",
+    )
+    data = panel(days, {})
+    data["dividend_facts"] = [
+        dividend_fact(days[0], "implementation", record_date=days[0], ex_date=days[1], cash_per_share_cny=3),
+        dividend_fact(days[2], "correction", pay_date=days[2]),
+    ]
+    _, replay = discover(workspace, materialize(workspace, data), "after-record")
+    for account in (replay["candidate"], replay["benchmark"]):
+        initial_fill = account["equity_curve"][1]
+        credit_day = account["equity_curve"][2]
+        assert initial_fill["holdings"][A]["quantity"] == 500
+        assert credit_day["dividends"]["booked"] == []
+        assert credit_day["dividend_receivables"] == 0
+        assert credit_day["nav"] == 10000
