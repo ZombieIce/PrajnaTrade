@@ -6,6 +6,7 @@ from typing import Any
 
 from prajna_core.contracts import MonthlyEqualWeightBenchmark, TargetAllocationIntent
 from prajna_core.contracts.schema import text
+from prajna_core.market.etf_valuation import market_status_at_close
 from prajna_core.registry import StrategyPackage
 
 from . import legacy_v1
@@ -181,8 +182,10 @@ def run_research_comparison(
                 for symbol, lot in options["lot_sizes"].items()
             ],
         }}
-    if monthly and "dividend_facts" in payload:
-        payload = {**payload, "dividend_facts": issuer_payment_terms(payload["dividend_facts"])}
+    if monthly:
+        payload = {**payload, "raw_bars": [market_status_at_close(row) for row in payload["raw_bars"]]}
+        if "dividend_facts" in payload:
+            payload["dividend_facts"] = issuer_payment_terms(payload["dividend_facts"])
     strategy = PrajnaTradeAShareAdapter(candidate_at_close).run(
         payload, snapshot_id, content_digest, history_by_session=history_by_session,
         check_open_evidence=monthly, **options,

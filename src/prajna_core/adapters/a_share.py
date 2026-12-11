@@ -8,7 +8,7 @@ from prajna_core.contracts import DecisionContext, DecisionTransitionEvent, Deci
 from prajna_core.contracts.schema import JsonValue, freeze_json, json_value
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
 from prajna_core.market.etf_execution import execution_ineligibility
-from prajna_core.market.etf_valuation import score_discovery_valuation
+from prajna_core.market.etf_valuation import score_discovery_valuation, score_observed_valuation
 
 from . import legacy_v1
 from .decision_runtime import DailyHistory, Decision, DecisionRuntime, RuntimeReplay
@@ -123,7 +123,9 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 for symbol, day in sorted(missing_bands, key=lambda row: (row[1], row[0]))
             ]
         if partition_name == "discovery":
-            score_discovery_valuation(receipt, data, evidence_aware=band_policy)
+            score_discovery_valuation(receipt, data, evidence_aware=band_policy or check_open_evidence)
+        elif check_open_evidence:
+            score_observed_valuation(receipt, data)
         return RuntimeReplay(decisions, state, platform, receipt)
 
 

@@ -105,7 +105,7 @@ def trusted_synthetic_benchmark(monkeypatch):
     def verify_trusted_synthetic_comparison(*args, **kwargs):
         strategy, baseline = compare(*args, **kwargs)
         assert baseline.receipt["data_kind"] == "synthetic"
-        observed.append(baseline.receipt)
+        observed.append({"candidate": strategy.receipt, "benchmark": baseline.receipt})
         return strategy, baseline
 
     monkeypatch.setattr(validation, "run_research_comparison", verify_trusted_synthetic_comparison)
@@ -132,13 +132,13 @@ def protected_benchmark(workspace, data, dev, name, observed, *, initial_cash=10
     assert len(observed) == before + 1
     assert result.receipt.scoring_sessions == tuple(trailing)
     assert not any(day in json.dumps(result.summary.to_json()) for day in trailing)
-    return observed[-1]
+    return observed[-1]["benchmark"]
 
 
-def benchmark_in_stage(workspace, data, name, stage, observed, **policy):
+def benchmark_in_stage(workspace, data, name, stage, observed, *, compare_both=False, **policy):
     if stage == "discovery":
         _, replay = discover(workspace, materialize(workspace, data), name, **policy)
-        return replay["benchmark"]
+        return replay if compare_both else replay["benchmark"]
 
     # Give the protected reader exactly the same six-session hand-calculated
     # scenario as Discovery; an unrelated prefix is projected for Development.
@@ -154,7 +154,8 @@ def benchmark_in_stage(workspace, data, name, stage, observed, **policy):
     prehistory = panel(reversed(prefix), {})
     protected = {name: prehistory.get(name, []) + [row for row in rows if row["date"] in desired]
                  for name, rows in data.items()}
-    return protected_benchmark(workspace, protected, materialize(workspace, protected), name, observed, **policy)
+    baseline = protected_benchmark(workspace, protected, materialize(workspace, protected), name, observed, **policy)
+    return observed[-1] if compare_both else baseline
 
 
 @pytest.mark.parametrize("opening", [20, 10], ids=["gap", "flat"])
@@ -738,3 +739,31 @@ def test_ex_date_open_freezes_only_with_point_in_time_dividend_valuation(
     assert point["dividend_receivables"] == 1000 and point["nav"] == 10000
     assert point["cash"] == point["buying_power"] == 0
     assert len(point["dividends"]["entitlements"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["discovery", "formal"])
+@pytest.mark.parametrize("standalone", [False, True], ids=["unproven", "verified-close"])
+@pytest.mark.isolation
+@MACOS
+def test_late_status_cannot_supply_benchmark_valuation_before_its_session(
+    workspace, stage, standalone, trusted_synthetic_benchmark,
+):
+    days = ("2024-01-24", "2024-01-25", "2024-01-26", "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01")
+    data = panel(days, {(days[2], A): (12, 12)})
+    row = next(row for row in data["raw_bars"] if row["date"] == days[2] and row["symbol"] == A)
+    row.update(
+        open=None, close_available_at=f"{days[2]}T15:03:00+08:00",
+        status_available_at=f"{days[3]}T10:00:00+08:00",
+    )
+    if standalone:
+        row["valuation_basis"] = "observed_close_status_unverified"
+    replay = benchmark_in_stage(
+        workspace, data, "late-status-valuation", stage, trusted_synthetic_benchmark, compare_both=True,
+    )
+    for receipt in (replay["candidate"], replay["benchmark"]):
+        observation = receipt["equity_curve"][2]
+        assert observation["date"] == days[2]
+        assert observation["holdings"][A]["quantity"] == 500
+        assert not [fill for fill in receipt["fills"] if fill["date"] == days[2]]
+        assert observation["nav"] == (11_000 if standalone else None)
+        assert receipt["metrics"]["total_return"] == (0.0 if standalone else None)

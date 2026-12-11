@@ -8,7 +8,7 @@ from statistics import mean, stdev
 from prajna_core.contracts import MonthlyEqualWeightBenchmark, TargetAllocationIntent
 from prajna_core.market.decision_state import initial_transition_state
 from prajna_core.market.etf_execution import execution_ineligibility
-from prajna_core.market.etf_valuation import score_discovery_valuation
+from prajna_core.market.etf_valuation import score_discovery_valuation, score_observed_valuation
 from prajna_core.market.pit import session_cutoff
 
 from . import legacy_v1
@@ -453,5 +453,7 @@ def run_monthly_benchmark(benchmark: MonthlyEqualWeightBenchmark, data, snapshot
         "gaps": {"valuation": gaps, "dividends": dividend_gaps},
     }
     if options["partition_name"] == "discovery":
-        score_discovery_valuation(receipt, data, evidence_aware=False)
+        score_discovery_valuation(receipt, data, evidence_aware=True)
+    else:
+        score_observed_valuation(receipt, data)
     return RuntimeReplay(decisions, None, initial_transition_state(), receipt)

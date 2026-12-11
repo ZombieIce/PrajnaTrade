@@ -196,6 +196,11 @@ def materialize_dev_projection(
             **scalar_fields(row, (
                 "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
             )),
+            # Keep the close's own proof independent of the status table.
+            # A later halt update must neither certify nor hide that price.
+            **(scalar_fields(row, ("close_available_at", "close_conflict")) if execution_evidence else {}),
+            **(scalar_fields(row, ("valuation_basis",)) if execution_evidence and not row.get("status_conflict")
+               else {}),
             **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
         }
         for row in visible_bars

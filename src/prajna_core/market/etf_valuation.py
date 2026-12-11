@@ -11,6 +11,16 @@ from prajna_core.market.pit import available_by, session_cutoff
 PROVISIONAL_BASIS = "provisional_last_trusted_close"
 
 
+def market_status_at_close(row: Mapping) -> Mapping:
+    """Hide later status terms without discarding a separately evidenced close."""
+    stamp = row.get("status_available_at")
+    if stamp is None or available_by(stamp, session_cutoff(row["date"])):
+        return row
+    result = {key: value for key, value in row.items()
+              if key not in ("halt", "status_basis", "status_available_at", "status_evidence_id")}
+    return {**result, "trading_status": "unknown", "open": None}
+
+
 def verify_provisional_marks(data: Mapping) -> dict[tuple[str, str], dict]:
     """Bind any marks to actual visible closes and unambiguous action coverage."""
     if not data.get("valuation_marks"):
@@ -124,9 +134,17 @@ def _set_complete_metrics(receipt, curve):
 
 
 def score_discovery_valuation(receipt: dict, data: Mapping, *, evidence_aware: bool) -> None:
-    """Score reliable closes after execution; never reinterpret unknown status as trading."""
+    """Score reliable closes and expose provisional estimates in Development only."""
+    _score_valuation(receipt, data, verify_provisional_marks(data), evidence_aware=evidence_aware)
+
+
+def score_observed_valuation(receipt: dict, data: Mapping) -> None:
+    """Score a protected comparison using observed marks, never provisional estimates."""
+    _score_valuation(receipt, data, {}, evidence_aware=True)
+
+
+def _score_valuation(receipt, data, provisional, *, evidence_aware):
     observed = _observed_marks(data)
-    provisional = verify_provisional_marks(data)
     if not (observed or provisional or evidence_aware):
         return
     marks = {**provisional, **observed}
