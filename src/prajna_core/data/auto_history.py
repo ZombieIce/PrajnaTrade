@@ -34,6 +34,7 @@ from prajna_core.data.history_build import (
     read_archived_bytes,
     read_history_build,
 )
+from prajna_core.data.history_receipts import publish_snapshot_receipt
 from prajna_core.data.requirement_sync import (
     load_supporting_archive,
     validate_factor_events,
@@ -865,14 +866,21 @@ def sync_history(
             dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
             history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
         )
+        qualification = (
+            "valuation_incomplete" if not ready_quality["full_interval_scoring"] else
+            "scoring_only" if unavailable_halts else "ready"
+        )
+        receipt_id = publish_snapshot_receipt(
+            writer.root, development.snapshot, data_kind=plan.data_kind, qualification=qualification,
+        )
         artifact = {
-            "build_id": build_id, "snapshot_id": build["snapshot_id"],
+            "snapshot_receipt_id": receipt_id, "build_id": build_id, "snapshot_id": build["snapshot_id"],
             "dev_snapshot_id": development.projection.dev_snapshot_id,
             "development": _span(development.projection.dev_calendar),
         }
-        if not ready_quality["full_interval_scoring"]:
-            return report_plan({"status": "valuation_incomplete", **report, "exploratory": artifact})
-        return report_plan({"status": "scoring_only" if unavailable_halts else "ready", **report, **artifact})
+        if qualification == "valuation_incomplete":
+            return report_plan({"status": qualification, **report, "exploratory": artifact})
+        return report_plan({"status": qualification, **report, **artifact})
 
 
 

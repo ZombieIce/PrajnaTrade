@@ -1,6 +1,7 @@
 """Synthetic, transport-level checks of the ETF authority archive."""
 
 import json
+import sys
 from calendar import monthrange
 from datetime import date
 from hashlib import sha256
@@ -738,3 +739,117 @@ def test_missing_holding_valuation_does_not_replace_ready_build(authority, tmp_p
     assert "build_id" not in report and "dev_snapshot_id" not in report
     assert report["exploratory"]["build_id"] != old["build_id"]
     assert projection.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize("discovery", [
+    False,
+    pytest.param(True, marks=[
+        pytest.mark.isolation, pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Discovery identity"),
+    ]),
+])
+def test_operator_snapshot_receipts_keep_each_authorized_split_after_refresh(authority, tmp_path, discovery):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli(
+        "prajna_core.registry.define", "--strategies-root", strategies, "--pool",
+        "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path,
+    )
+    assert define.returncode == 0, define.stderr
+    roots = ("--data-root", data, "--strategies-root", strategies)
+
+    def sync(at):
+        result = module_cli(
+            "prajna_core.data", "sync", *roots, "--strategy", "etf_daily", "--collected-at", at, cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stdout or result.stderr
+        return json.loads(result.stdout)
+
+    def receipt(receipt_id):
+        result = module_cli("prajna_core.data", "receipt", *roots, "--receipt", receipt_id, cwd=tmp_path)
+        assert result.returncode == 0, result.stdout or result.stderr
+        return json.loads(result.stdout)
+
+    old = sync(COLLECTED)
+    old_receipt = receipt(old["snapshot_receipt_id"])
+    assert (old_receipt["scope"], old_receipt["data_kind"]) == ("authority", "synthetic")
+    assert old_receipt["authorized_interval"] == {"start": "2025-01-03", "end": "2025-01-07"}
+    assert old_receipt["development_interval"] == {"start": "2025-01-03", "end": "2025-01-06"}
+    assert old_receipt["development_sessions"] == 2
+    old_build = data / "market_data/auto_history/builds" / old["build_id"] / "manifest.json"
+    old_build_bytes = old_build.read_bytes()
+    old_projection = data / "dev_snapshots" / old["dev_snapshot_id"] / "projection.json"
+    old_projection_bytes = old_projection.read_bytes()
+    for code in ("sh560001", "sh560002", "sh560003", "sh560004", "sz159601"):
+        bars = responses["test_quotes", code]
+        present = {row[0] for row in bars}
+        bars.extend([day, "1.001", "1.002", "1.003", "1.000", "100"]
+                    for day in ("2025-01-08", "2025-01-09") if day not in present)
+    halt_response, = responses["/www.szse.cn/api/report/ShowReport/data"]
+    halt_response["data"].append({
+        "zqdm": "159601", "tpsj": "1小时", "tpkssj": "2025-01-07 开市", "fpkssj": "2025-01-07 10:30",
+    })
+    halt_response["metadata"]["recordcount"] = 2
+    halt_pdf = "/disk03/finalpage/2025-01-08/test-late-halt.PDF"
+    responses[SZSE_QUERY]["data"].append({
+        "title": "基金临时停牌公告", "attachPath": halt_pdf, "publishTime": "2025-01-08 18:00:00",
+        "secCode": ["159601"], "id": "synthetic-late-halt",
+    })
+    responses[SZSE_QUERY]["announceCount"] = 2
+    responses["/disc.static.szse.cn/download" + halt_pdf] = build_test_pdf(
+        "基金代码：159601 本基金将于2025年1月7日开市起至当日10:30停牌。",
+    )
+    updated = sync("2025-01-09T15:45:00+08:00")
+    assert updated["snapshot_receipt_id"] != old["snapshot_receipt_id"]
+    requests.clear()
+    stored = {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
+    assert receipt(old["snapshot_receipt_id"]) == old_receipt
+    new_receipt = receipt(updated["snapshot_receipt_id"])
+    assert new_receipt["authorized_interval"] == {"start": "2025-01-03", "end": "2025-01-09"}
+    assert new_receipt["development_interval"] == {"start": "2025-01-03", "end": "2025-01-07"}
+    assert new_receipt["development_sessions"] == 3
+    assert new_receipt["split_identity"] != old_receipt["split_identity"]
+    for key in ("snapshot_id", "build_id", "dev_snapshot_id"):
+        assert old_receipt[key] == old[key] and new_receipt[key] == updated[key]
+    assert old_build.read_bytes() == old_build_bytes
+    assert old_projection.read_bytes() == old_projection_bytes
+    assert not requests
+    assert stored == {path: path.read_bytes() for path in data.rglob("*") if path.is_file()}
+
+    projection = data / "dev_snapshots" / updated["dev_snapshot_id"]
+    day_key = {"date": "2025-01-07", "symbol": "159601"}
+    assert any(day_key.items() <= row.items() for row in pq.read_table(projection / "bars.parquet").to_pylist())
+    assert not any(day_key.items() <= row.items()
+                   for row in pq.read_table(projection / "trading_status.parquet").to_pylist())
+
+    if discovery:
+        script = tmp_path / "check_refreshed_discovery.py"
+        private = [
+            old_build.relative_to(data).as_posix(),
+            f'market_data/auto_history/snapshot_receipts/{updated["snapshot_receipt_id"]}.json',
+        ]
+        script.write_text(
+            "import errno, json\n"
+            "from pathlib import Path\n"
+            "from prajna_core.adapters.ml4t_research import ML4TResearchAdapter\n"
+            "root = Path(DEV_SNAPSHOT)\n"
+            "bars = ML4TResearchAdapter(root).frame('bars')\n"
+            "denied = []\n"
+            f"for path in {private!r}:\n"
+            "    try:\n"
+            "        (root.parents[1] / path).read_text()\n"
+            "        denied.append(False)\n"
+            "    except OSError as error:\n"
+            "        denied.append(error.errno in (errno.EACCES, errno.EPERM))\n"
+            "print(json.dumps({'dates': sorted(set(bars['date'])), 'trusted_reads_denied': denied}))\n"
+        )
+        result = module_cli(
+            "prajna_core.data", "discover", *roots, "--dev-snapshot", updated["dev_snapshot_id"],
+            "--run", "refreshed-snapshot", "--script", script, cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stdout or result.stderr
+        assert json.loads(json.loads(result.stdout)["stdout"]) == {
+            "dates": ["2025-01-03", "2025-01-06", "2025-01-07"], "trusted_reads_denied": [True, True],
+        }

@@ -43,7 +43,9 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         ineligible = {
             (row["symbol"], row["date"]): execution_ineligibility(
                 row, require_band=automatic_etf or bool(row.get("execution_price_band_required")),
-                check_availability=partition_name == "discovery",
+                # The V2 automatic-history PIT rule applies to both
+                # authorized slices. Leave the frozen non-ETF rules intact.
+                check_availability=partition_name == "discovery" or band_policy,
             )
             for row in data["raw_bars"]
         }

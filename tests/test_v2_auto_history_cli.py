@@ -757,3 +757,39 @@ def test_status_unknown_can_value_a_held_etf_without_filling(workspace, provider
     assert receipt["metrics"]["valued_sessions"] == len(dev_calendar)
     assert receipt["metrics"]["max_drawdown"] is not None
     assert "scoring" not in receipt
+
+
+def test_automatic_etf_late_status_cannot_authorize_an_earlier_open(workspace, provider):
+    from prajna_core.adapters import legacy_v1
+    from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
+    from prajna_core.contracts import TargetAllocationIntent
+    from prajna_core.data.auto_history import strategy_snapshot
+
+    market = Market()
+    source = market.supporting_archive(workspace / "incoming")
+    code, report = sync(workspace, provider(market), source)
+    assert code == 0, report
+    snapshot = strategy_snapshot(workspace / "PrajnaData", report["build_id"])
+    pool = {**snapshot["stock_pool"], "version": "cn-etf-authority-v1"}
+    day = SESSIONS[7]
+    late = next(row for row in snapshot["raw_bars"] if (row["symbol"], row["date"]) == ("511260", day))
+    late["status_available_at"] = f"{SESSIONS[8]}T10:00:00+08:00"
+
+    def decide(context, state, *, history):
+        weights = {"511260": .2, "513300": .2, "CASH": .6} if context.signal_date == SESSIONS[6] else None
+        return TargetAllocationIntent(weights=weights), state
+
+    # Exercise the synthetic authorization adapter only; no formal run, quota,
+    # provider network, or private data. The PIT rule is the same in both slices.
+    for partition in ("discovery", "trailing"):
+        result = PrajnaTradeAShareAdapter(decide).run(
+            snapshot, report["snapshot_id"], report["snapshot_id"], partition_name=partition,
+            transaction_cost_bps=0, decision_policy={"version": "after-close-common-v1", "signal_cutoff": "16:00"},
+            execution_rule_version=legacy_v1.ACTUAL_OPEN_LOT_RULES, stock_pool=pool,
+            symbol_order=tuple(row["symbol"] for row in pool["securities"]),
+            lot_sizes={row["symbol"]: row["lot_size"] for row in pool["securities"]},
+        ).receipt
+        attempted = next(attempt for attempt in result["order_attempts"] if attempt["date"] == day)
+        assert any(order["symbol"] == "511260" and order["status"] == "unfilled"
+                   for order in attempted["lot_orders"]), partition
+        assert {fill["symbol"] for fill in result["fills"] if fill["date"] == day} == {"513300"}, partition

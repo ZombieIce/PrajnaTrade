@@ -15,7 +15,7 @@ from pathlib import Path
 from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
-    "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0,
+    "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
     "pending_publication": 3, "retryable_failure": 3,
 }
 
@@ -81,12 +81,16 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("sync", "Acquire, grade and slice automatic history"),
+                       ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
                        ("discover", "Run a script in isolated Discovery on one Development projection")):
         command = commands.add_parser(name, help=text)
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name == "receipt":
+            command.add_argument("--receipt", required=True, help="Previously reported snapshot_receipt_id")
+            continue
         if name == "rebuild":
             command.add_argument("--build", required=True, help="Previously reported automatic-history Build ID")
             command.add_argument("--replay-data-root", required=True, help="Separate private data root for replay")
@@ -109,6 +113,10 @@ def main(argv: list[str] | None = None) -> int:
         roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "discover":
             report = _discover(roots, args)
+        elif args.command == "receipt":
+            from prajna_core.data.history_receipts import read_snapshot_receipt
+
+            report = read_snapshot_receipt(roots.data, args.receipt)
         elif args.command == "rebuild":
             from prajna_core.data.auto_history import rebuild_history
 

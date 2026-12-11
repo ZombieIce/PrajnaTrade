@@ -68,6 +68,12 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    launch; the script sees only `DEV_SNAPSHOT`, never Trailing. A new authorized
    calendar is split once, while the prior Build and split remain unchanged.
 
+   Reopen an earlier operator snapshot receipt without fetching or writing:
+   `python -m prajna_core.data receipt --receipt <snapshot_receipt_id>`.
+   It pins the authorized interval, Development cut, qualification and identities;
+   it is not Discovery input. For an exploratory result the receipt ID remains
+   under `exploratory`, not a ready result.
+
    Reproduce a published Build in a separate private root without market calls:
    `python -m prajna_core.data rebuild --build <build_id> --replay-data-root <private-path>`.
    The replay receipt names replay scope and preserves the source data kind;
