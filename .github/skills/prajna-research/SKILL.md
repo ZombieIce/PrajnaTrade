@@ -11,9 +11,20 @@ Discovery only. The frozen V1
 skill remains the entrypoint for legacy Campaigns and `prajnatrade-agent`.
 Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
 
-1. **Enter Discovery.** Use the authorized `DiscoveryWorkspace` launcher
-   (`run_discovery`) and open the materialized `dev_snapshots/<dev_snapshot_id>/`
-   with `ML4TResearchAdapter`. Use only its verified `DevDataProjection`:
+1. **Enter Discovery.** Run the research script through the isolated launcher:
+
+   ```bash
+   python -m prajna_core.data discover --dev-snapshot <dev_snapshot_id> --run <run-name> --script research.py
+   ```
+
+   It uses the same roots as `prajna-data sync`, grants read-only
+   `dev_snapshots/` and `knowledge/published/`, read-write
+   `research_runs/<run-name>/`, and no network or process creation. The script
+   receives `DEV_SNAPSHOT`, the projection directory; open it with
+   `ML4TResearchAdapter(Path(DEV_SNAPSHOT))`. The command prints the script's
+   stdout as JSON and exits `2` without running it if the snapshot is unknown or
+   isolation is unavailable. Trusted Python callers may use `run_discovery` with
+   a `DiscoveryWorkspace` directly. Use only its verified `DevDataProjection`:
    the 70% Development segment from a single trading-session cut. Keep features,
    labels, warmup, and replay inputs within that segment. Write artifacts only
    to the assigned external `research_runs/` directory with `scope` and

@@ -19,6 +19,10 @@ class ProviderBuildWriter:
         self._root = root
         self._acquisitions: list[dict] = []
 
+    @property
+    def root(self) -> Path:
+        return self._root
+
     def import_evidence(self, source: Path, descriptors: list[dict]) -> list[legacy_v1.Evidence]:
         if any(not isinstance(row, dict) or "path" not in row for row in descriptors):
             raise ValueError("Provider sync requires archived supporting evidence paths.")
@@ -31,6 +35,10 @@ class ProviderBuildWriter:
         receipt = legacy_v1.archive_acquisition(self._root, descriptor, raw, collected_at)
         self._acquisitions.append(receipt)
         return {field: receipt[field] for field in ("sha256", "archive_path")}
+
+    def archived(self, receipt: dict) -> bytes:
+        """Return verified bytes of an earlier acquisition in this data root."""
+        return _checked_archive(self._root, receipt)
 
     def price_evidence(self, descriptor: dict, raw: bytes, collected_at: str) -> legacy_v1.Evidence:
         if legacy_v1.evidence_instant(descriptor["available_at"], "available_at") > legacy_v1.evidence_instant(

@@ -99,6 +99,49 @@ Snapshot export; Shadow feed export remains ETF-only. Hermetic tests use invente
 provider-format transport responses and pinned audit fixtures, not live-market
 acceptance evidence.
 
+### Automatic ETF history
+
+`python -m prajna_core.data plan|sync|discover` (`prajna-data` when installed)
+is the operator entry point for a `prajna-define` package with
+`history_range: auto` (`cn_etf`, `1d`, `unadjusted`). It resolves roots like
+Setup and loads the package's single `DataRequirement`. The supporting archive
+uses the same contract as provider sync. Its exchange-calendar request window
+bounds the search, capped at the latest session settled (15:31 Shanghai) by
+`--collected-at`. Each symbol's history runs from its evidenced listing date
+through that session. The strategy snapshot is the longest interval every
+symbol covers, and `materialize_dev_projection` cuts it 70/30 once.
+
+`prajna_core.data.auto_history.sync_history` fetches only the unverified head or
+tail of each symbol's history (Tencent daily bars, Sina ETF factors) through
+the V2 provider writer. It records verified chunks in
+`market_data/auto_history/ledger.json` so reruns refetch nothing. A transport
+failure is a per-symbol `retryable_failure`. Expected non-suspended sessions
+missing after the provider's latest bar are `pending_publication`. Neither
+writes a snapshot. Quality comes from the frozen V1 replay and is graded per
+symbol-session:
+
+- `missing` and `zero_volume` sessions stay as non-tradable `unknown` rows, with
+  a `provisional_last_trusted_close` valuation mark.
+- `stale` and `unusual_jump` (>7% close move) are warnings.
+- `suspended` uses V1 carry-forward.
+- Evidence conflicts, sessions the engine cannot express (for example an
+  intraday halt without first-trade timing), and unsafe provisional values
+  (no prior close, or a corporate action inside the gap) block with
+  `symbol`, `date`, `category` and `reason`.
+
+A ready sync writes `market_data/auto_history/builds/<build_id>.json`. Its
+`build_id` digests the evidence IDs, rows and quality, and its `snapshot_id`
+digests the common-interval strategy snapshot. Both are reproducible across data
+roots. This V2-owned snapshot is not a V1 published Build, because V1 export
+refuses retained unknown sessions. `strategy_snapshot(data_root, build_id)`
+returns it verified for `PrajnaTradeAShareAdapter`. Use an after-close
+`signal_cutoff` at or after 15:31 so settled ETF closes are observable.
+`value_unknown_sessions(equity_curve, valuation_marks)` applies the disclosed
+marks to holdings valuation only: fills, orders and cash are unchanged.
+`discover` runs a script under `run_discovery` with `DEV_SNAPSHOT` set to the
+projection directory. Real-run calendar, listing, status and dividend evidence
+is still operator-supplied.
+
 ## 3. Six Core Modules & Skills Boundary
 
 1. **Research Layer:** Reuses native `ml4t-*` skills (`ml4t-strategy-workflow`, `ml4t-research-operator`, `ml4t-engineer`, `ml4t-diagnostic`, `ml4t-backtest`). Custom skills stay minimal:

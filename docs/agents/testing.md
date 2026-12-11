@@ -96,6 +96,26 @@ manifest fields and declared warmup, reject malformed history, and ensure the
 existing provider sync refuses unresolved automatic history before data access.
 No provider network, private research data or Formal Validation is involved.
 
+## V2 automatic ETF history (#174)
+
+`tests/test_v2_auto_history_cli.py` runs the public `python -m prajna_core.data`
+process on a `prajna-define` package. Invented Tencent/Sina responses come from
+a loopback HTTP fixture. The tests cover:
+
+- read-only planning, then per-symbol histories with different listing dates
+  and one 70/30 cut of the common interval;
+- per-symbol retry, zero-fetch reruns, and identical Build and snapshot IDs in
+  a second data root;
+- pending publication;
+- quality classes and provisional marks;
+- blocking conflicts and unrepresentable sessions;
+- A-share replay of open fills, an opening halt and a suspension, plus marked
+  unknown-session valuation;
+- `discover` failing closed for an unknown snapshot.
+
+The `isolation` case proves Discovery reads the projection and is denied
+`market_data/` on macOS.
+
 ## V2 decision runtimes (#166)
 
 `tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1

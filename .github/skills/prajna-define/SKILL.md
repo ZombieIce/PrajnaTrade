@@ -67,10 +67,10 @@ Hand the accepted `manifest.yaml` to `prajna-data`, not a separate list of
 symbols or invented date parameters. Trusted tooling can load its validated
 requirements with `prajna_core.registry.load_package(package_dir)`.
 
-Automatic history is a request, not coverage evidence. The existing
-explicit-range `sync_requirements` refuses unresolved automatic history before
-data access; acquisition must resolve it from evidence first. Report that
-capability gap plainly until the automatic acquisition workflow is available.
+Automatic history is a request, not coverage evidence. Resolve it with
+`python -m prajna_core.data plan|sync --strategy <id> --supporting-archive ...`
+(see [`prajna-data`](../prajna-data/SKILL.md)); the explicit-range
+`sync_requirements` still refuses unresolved automatic history before data access.
 Preserve any explicit dates, warmup and history requirements on existing
 packages. During Discovery, declare any new lookback using genuine authorized
 historical observations and request a materialized Development projection;
