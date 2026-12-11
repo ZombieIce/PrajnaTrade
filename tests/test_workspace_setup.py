@@ -9,18 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from cli_helpers import cli_env, repo_root
+from cli_helpers import module_cli, repo_root
+from test_v2_etf_authority import authority  # noqa: F401 (pytest fixture)
 
 
 def command(*args, cwd=None, env=None):
-    return subprocess.run(
-        [sys.executable, "-m", "prajna_core.workspace", *map(str, args)],
-        cwd=cwd,
-        env=cli_env(env),
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    return module_cli("prajna_core.workspace", *args, cwd=cwd, env=env, timeout=120)
 
 
 @pytest.fixture
@@ -341,3 +335,39 @@ def test_verify_requires_real_os_permission_matrix_on_supported_host(tmp_path, p
     assert receipt["discovery_ready"] is True
     assert receipt["checks"]["isolation"]["discovery"]["permission_matrix"] == "passed"
     assert receipt["checks"]["isolation"]["plugin"]["status"] == "passed"
+
+
+
+@pytest.mark.isolation
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Discovery identity")
+def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, authority):
+    from test_v2_etf_authority import COLLECTED, configure_both_venues
+
+    responses, calls = authority
+    configure_both_venues(responses)
+    workspace = tmp_path / "fresh-research"
+    initialized = initialize(workspace, platform)
+    assert initialized.returncode == 0, initialized.stdout or initialized.stderr
+    assert json.loads(initialized.stdout)["status"] == "ready"
+    defined = module_cli("prajna_core.registry.define", "--workspace", workspace,
+                         "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=workspace)
+    assert defined.returncode == 0, defined.stdout or defined.stderr
+    synced = module_cli("prajna_core.data", "sync", "--workspace", workspace, "--strategy", "etf_daily",
+                        "--collected-at", COLLECTED, cwd=workspace)
+    assert synced.returncode == 0, synced.stdout or synced.stderr
+    report = json.loads(synced.stdout)
+    assert report["status"] == "ready" and report["data_kind"] == "synthetic"
+    assert any(path.endswith("/fqkline/get") for path, _, _ in calls)
+    script = workspace / "research.py"
+    script.write_text(
+        "from __future__ import annotations\n"
+        "from pathlib import Path\n"
+        "from prajna_core.adapters.ml4t_research import ML4TResearchAdapter\n"
+        "view = ML4TResearchAdapter(Path(DEV_SNAPSHOT))\n"
+        "print(len(view.frame()), view.projection.dev_as_of)\n"
+    )
+    discovery = module_cli("prajna_core.data", "discover", "--workspace", workspace,
+                           "--dev-snapshot", report["dev_snapshot_id"], "--run", "first-research",
+                           "--script", script, cwd=workspace)
+    assert discovery.returncode == 0, discovery.stdout or discovery.stderr
+    assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"

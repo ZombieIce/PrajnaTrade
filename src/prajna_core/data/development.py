@@ -125,7 +125,7 @@ def materialize_dev_projection(
         scalar_fields(row, (
             "date", "symbol", "trading_status", "available_at", "is_st",
             "limit_up", "limit_down", "open_available_at", "close_available_at",
-            "status_available_at", "previous_close", "ex_right_reference",
+            "status_available_at", "previous_close", "ex_right_reference", "execution_price_band_required",
         )) | (
             {"halt": scalar_fields(row["halt"], ("start", "end"))}
             if row.get("halt") else {}

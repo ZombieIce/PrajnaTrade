@@ -96,7 +96,10 @@ else:
 sys.path.insert(0, request["source_root"])
 sys.path.extend(request["python_paths"])
 sys.dont_write_bytecode = True
-exec(compile(request["source"], "<discovery>", "exec"), {"__name__": "__main__"})
+namespace = {"__name__": "__main__"}
+if request["snapshot"] is not None:
+    namespace["DEV_SNAPSHOT"] = request["snapshot"]
+exec(compile(request["source"], "<discovery>", "exec"), namespace)
 """
 
 
@@ -153,6 +156,7 @@ def run_discovery(
         request = {
             "library": library, "profile": "".join(rules), "source": source,
             "canary": str(canary), "python_paths": python_paths, "source_root": str(source_root),
+            "snapshot": str(development) if workspace.snapshot_id is not None else None,
         }
         try:
             return subprocess.run(

@@ -612,7 +612,9 @@ def _observations(incoming: _Incoming, history: _History, sessions: list[date], 
             if (cash or shares) and re.search(r"更正|补充|取消", notice.title):
                 raise ValueError("Action amendment requires explicit reconciliation.")
             if halt and exchange == "SZSE":
-                _check_szse_halt_notice(text, notice, history.listing, through, session_set, halts)
+                _check_szse_halt_notice(
+                    text, notice, history, through, session_set, halts, available=available, original_sha=digest,
+                )
             elif halt:
                 for record in legacy_v1.parse_sse_halt_pdf(text, symbol, str(notice.published)):
                     day = _date(record["date"])
@@ -660,7 +662,8 @@ def _prelisting_conversion(text: str, listing: date) -> bool:
 
 
 def _check_szse_halt_notice(
-    text: str, notice: _Notice, listing: date, through: date, sessions: set[date], halts: list[dict],
+    text: str, notice: _Notice, history: _History, through: date, sessions: set[date], halts: list[dict],
+    *, available: str, original_sha: str,
 ) -> None:
     """Check dated issuer halt/resumption terms against the SZSE 1798 enumeration."""
     text = re.sub(r"\s+", "", text)
@@ -674,7 +677,7 @@ def _check_szse_halt_notice(
     for match in matches:
         year, month, number = match.groups()
         day = date(int(year or notice.published.year), int(month), int(number))
-        if not listing <= day <= through:
+        if not history.listing <= day <= through:
             continue
         record = by_day.get(str(day))
         if match[0].endswith("复牌"):
@@ -682,12 +685,24 @@ def _check_szse_halt_notice(
                 raise ValueError(f"SZSE resumption on {day} conflicts with calendar or 1798 halt records.")
         elif record is None:
             raise ValueError(f"SZSE 1798 report lacks the issuer-disclosed halt on {day}.")
-        elif match[0].endswith(("全天停牌", "停牌至收市")) and record["status"] != "suspended":
-            raise ValueError(f"SZSE 1798 report conflicts with the issuer-disclosed full-day halt on {day}.")
-        elif end := re.search(r"(\d{1,2}):(\d{2})停牌$", match[0]):
-            resume_at = f"{day}T{int(end[1]):02d}:{end[2]}:00+08:00"
-            if record["status"] != "partial_halt" or record["halt"]["end"] != resume_at:
-                raise ValueError(f"SZSE 1798 report conflicts with the issuer-disclosed halt end on {day}.")
+        else:
+            exact = False
+            if match[0].endswith(("全天停牌", "停牌至收市")):
+                if record["status"] != "suspended":
+                    raise ValueError(f"SZSE 1798 report conflicts with the issuer-disclosed full-day halt on {day}.")
+                exact = True
+            elif end := re.search(r"(\d{1,2}):(\d{2})停牌$", match[0]):
+                resume_at = f"{day}T{int(end[1]):02d}:{end[2]}:00+08:00"
+                if record["status"] != "partial_halt" or record["halt"] != {
+                    "start": f"{day}T09:30:00+08:00", "end": resume_at,
+                }:
+                    raise ValueError(f"SZSE 1798 report conflicts with the issuer-disclosed halt end on {day}.")
+                exact = True
+            # A matched disclosure proves only the exact exchange-enumerated
+            # session/window. Do not backdate a report that has no matching notice.
+            if exact and (record.get("available_at") is None or
+                          datetime.fromisoformat(available) < datetime.fromisoformat(record["available_at"])):
+                record.update(available_at=available, issuer_disclosure_sha256=original_sha)
 
 
 def _action(

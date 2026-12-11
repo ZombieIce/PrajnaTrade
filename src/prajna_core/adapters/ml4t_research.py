@@ -11,19 +11,28 @@ from prajna_core.data.development import projection_digest
 
 
 class ML4TResearchAdapter:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, expected_id: str | None = None):
         self.path = path.resolve(strict=True)
+        if expected_id is not None and (path.is_symlink() or self.path != path):
+            raise ValueError("Development snapshot must be a direct directory")
+        metadata = self.path / "projection.json"
+        if not metadata.is_file() or metadata.is_symlink():
+            raise ValueError("Development metadata must be a direct regular file")
         self.projection = DevDataProjection(**json.loads(
-            (self.path / "projection.json").read_text(encoding="ascii"),
+            metadata.read_text(encoding="ascii"),
         ))
         quality = self.projection.to_json()["quality_metadata"]
         names = ("bars", "trading_status", "corporate_actions")
         if "valuation_marks" in quality.get("row_counts", {}):
             names += ("valuation_marks",)
-        self.tables = {
-            name: pq.read_table(self.path / f"{name}.parquet").to_pylist()
-            for name in names
-        }
+        if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
+            raise ValueError("Development projection identity differs from the requested snapshot")
+        self.tables = {}
+        for name in names:
+            path = self.path / f"{name}.parquet"
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("Development table must be a direct regular file")
+            self.tables[name] = pq.read_table(path).to_pylist()
         actual = projection_digest(self.projection.dev_calendar, self.tables, quality)
         if actual != self.projection.dev_slice_digest or actual != self.projection.dev_snapshot_id:
             raise ValueError("Development artifact digest does not match its projection")

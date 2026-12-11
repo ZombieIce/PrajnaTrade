@@ -11,7 +11,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from prajna_core.adapters import a_stock_data, legacy_v1
 from prajna_core.contracts.data import DataRequirement, DateRange
@@ -23,18 +22,17 @@ from prajna_core.data.etf_authority import acquire_supporting_archive, replay_su
 from prajna_core.data.history_build import (
     archive_references,
     publish_history_build,
+    read_archived_bytes,
     read_history_build,
 )
 from prajna_core.data.requirement_sync import (
     load_supporting_archive,
     validate_factor_events,
 )
+from prajna_core.market.etf_valuation import PROVISIONAL_BASIS
 
-_SHANGHAI = ZoneInfo("Asia/Shanghai")
-_SETTLED = "15:31:00"
 _STATE = "auto_history"
 _JUMP = 0.07
-PROVISIONAL_BASIS = "provisional_last_trusted_close"
 
 # V1 replay gap reasons, grouped into the observation classes an operator acts on.
 _CATEGORIES = {
@@ -58,13 +56,12 @@ _RETAINABLE = {"missing", "zero_volume"}
 
 def settled_day(collected_at: str) -> str:
     """The latest calendar day whose ETF close had settled at collection."""
-    instant = legacy_v1.evidence_instant(collected_at, "collected_at").astimezone(_SHANGHAI)
-    day = instant.date()
-    return (day if instant.strftime("%H:%M:%S") >= _SETTLED else day - timedelta(days=1)).isoformat()
+    instant = legacy_v1.evidence_instant(collected_at, "collected_at").astimezone(legacy_v1.CN_TZ)
+    return legacy_v1.latest_settled_day(instant)
 
 
 def _settled_at(day: str) -> str:
-    return f"{day}T{_SETTLED}+08:00"
+    return f"{day}T{legacy_v1.FINALIZATION.isoformat()}+08:00"
 
 
 def _shift(day: str, days: int) -> str:
@@ -157,29 +154,42 @@ class _Ledger:
     def factors(self, symbol: str) -> dict | None:
         return self.state["factors"].get(symbol)
 
-    def record(self, symbol: str, chunks: list[dict], factors: dict) -> None:
-        self.state["prices"][symbol] = [*self.chunks(symbol), *chunks]
-        self.state["factors"][symbol] = factors
+    def record(self, symbol: str, chunks: list[dict], factors: dict | None) -> None:
+        known = {(c["sha256"], canonical_json(c["descriptor"])) for c in self.chunks(symbol)}
+        added = [c for c in chunks if (c["sha256"], canonical_json(c["descriptor"])) not in known]
+        self.state["prices"][symbol] = [*self.chunks(symbol), *added]
+        if factors is not None:
+            self.state["factors"][symbol] = factors
         legacy_v1.write_text_atomic(self.path, canonical_json(self.state) + "\n", mode=0o600)
 
 
-def _missing_ranges(days: list[str], chunks: list[dict]) -> list[tuple[str, str]]:
-    if not chunks:
-        return [(days[0], days[-1])]
-    covered = sorted((item["descriptor"]["request"]["start"], item["descriptor"]["request"]["end"])
-                     for item in chunks)
+def _ranges(days: list[str], selected: set[str]) -> list[tuple[str, str]]:
     ranges, start, last = [], None, None
-    for day in days:
-        if any(lo <= day <= hi for lo, hi in covered):
-            if start is not None:
-                ranges.append((start, last))
-                start = None
-        else:
+    for day in [*days, None]:
+        if day in selected:
             start = start or day
             last = day
-    if start is not None:
-        ranges.append((start, last))
+        elif start is not None:
+            ranges.append((start, last))
+            start = None
     return ranges
+
+
+def _verified_days(root: Path, chunks: list[dict], exchange: str, symbol: str) -> set[str]:
+    """A successful timestamp range is not proof of rows at every session in it."""
+    verified = set()
+    for ref in chunks:
+        request = ref["descriptor"]["request"]
+        if request["exchange"] != exchange or request["symbol"] != symbol:
+            raise ValueError("Mismatched price receipt in automatic-history ledger.")
+        for row in a_stock_data.parse_tencent_daily(read_archived_bytes(root, ref), exchange, symbol, etf=True):
+            if not request["start"] <= row["date"] <= request["end"]:
+                raise ValueError("Automatic-history receipt includes an out-of-range quote.")
+            # A zero-volume row is a verified vendor observation, not a trade
+            # and not proof of absence. Remain conservative rather than silently
+            # replacing contradictory prices when a subsequent query differs.
+            verified.add(row["date"])
+    return verified
 
 
 def _suspended(evidence: list, symbol: str) -> set[str]:
@@ -195,16 +205,32 @@ def _suspended(evidence: list, symbol: str) -> set[str]:
 
 
 def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collected_at: str, transport) -> dict:
-    """Fetch only unverified ranges; a failed or unpublished symbol is retried on the next run."""
+    """Fetch outstanding sessions only; retain verified coverage even on a partial response."""
     outcomes = {}
     for symbol, days in plan.histories.items():
         exchange = plan.securities[symbol]
-        ranges = _missing_ranges(days, ledger.chunks(symbol))
+        covered = _verified_days(writer.root, ledger.chunks(symbol), exchange, symbol)
+        suspended = _suspended(evidence, symbol)
+        # Initial acquisition includes known halts to detect a conflicting
+        # positive quote. Once a span was queried, confirmed absences are
+        # reusable, while omitted ordinary sessions remain outstanding.
+        chunks = ledger.chunks(symbol)
+        checked_absence = {
+            day for day in suspended if any(
+                c["descriptor"]["request"]["start"] <= day <= c["descriptor"]["request"]["end"]
+                for c in chunks
+            )
+        }
+        missing = set(days) - covered - checked_absence
+        ranges = _ranges(days, missing)
         factors = ledger.factors(symbol)
-        if not ranges and factors and factors.get("receipts") and (factors["start"], factors["end"]) == (days[0], days[-1]):
-            outcomes[symbol] = {"acquisition": "reused"}
+        factors_ready = factors and factors.get("receipts") and (factors["start"], factors["end"]) == (
+            days[0], days[-1],
+        )
+        if not ranges and factors_ready:
+            outcomes[symbol] = {"acquisition": "reused", "missing_dates": []}
             continue
-        fresh = []
+        fresh, failure = [], None
         try:
             for start, end in ranges:
                 for selected, raw, bars in a_stock_data.acquire_tencent_daily(
@@ -214,31 +240,32 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
                     descriptor = {"provider": selected["provider"], "source": selected["source"],
                                   "request": selected["request"], "available_at": _settled_at(days[-1])}
                     item = writer.price_evidence(descriptor, raw, collected_at)
-                    fresh.append(({"descriptor": descriptor, "collected_at": collected_at,
-                                   "sha256": item.metadata["sha256"],
-                                   "archive_path": item.metadata["archive_path"]}, bars))
-            factor_start = len(writer.acquisitions)
-            events = a_stock_data.acquire_etf_factors(
-                exchange, symbol, days[0], days[-1], collected_at, archive=writer.archive, transport=transport,
-            )
+                    # Empty observations have an acquisition receipt; they do not
+                    # become durable price evidence or suppress a future retry.
+                    if bars:
+                        fresh.append({"descriptor": descriptor, "collected_at": collected_at,
+                                      "sha256": item.metadata["sha256"], "archive_path": item.metadata["archive_path"]})
+                    covered.update(row["date"] for row in bars)
+            if not factors_ready:
+                factor_start = len(writer.acquisitions)
+                events = a_stock_data.acquire_etf_factors(
+                    exchange, symbol, days[0], days[-1], collected_at, archive=writer.archive, transport=transport,
+                )
+                factors = {"start": days[0], "end": days[-1], "events": events,
+                           "receipts": list(writer.acquisitions[factor_start:])}
         except (ValueError, OSError) as error:
-            outcomes[symbol] = {"acquisition": "retryable_failure", "problem": str(error)}
-            continue
-        latest = max((row["date"] for _, bars in fresh for row in bars), default="")
-        suspended = _suspended(evidence, symbol)
-        pending = [
-            day for day in days
-            if day > latest and day not in suspended and any(start <= day <= end for start, end in ranges)
-        ]
-        if pending:
+            failure = str(error)
+        ledger.record(symbol, fresh, factors)
+        missing = sorted(set(days) - covered - suspended)
+        latest = max(covered | suspended, default="")
+        pending = [day for day in missing if day > latest]
+        if failure is not None:
+            outcomes[symbol] = {"acquisition": "retryable_failure", "problem": failure, "missing_dates": missing}
+        elif pending:
             outcomes[symbol] = {"acquisition": "pending_publication", "pending_dates": pending,
-                                "problem": "provider has not published these settled sessions"}
-            continue
-        ledger.record(symbol, [chunk for chunk, _ in fresh], {
-            "start": days[0], "end": days[-1], "events": events,
-            "receipts": list(writer.acquisitions[factor_start:]),
-        })
-        outcomes[symbol] = {"acquisition": "acquired"}
+                                "missing_dates": missing, "problem": "provider has not published these settled sessions"}
+        else:
+            outcomes[symbol] = {"acquisition": "acquired", "missing_dates": missing}
     return outcomes
 
 
@@ -325,14 +352,72 @@ def _require_auto(requirement: DataRequirement) -> None:
         raise ValueError("Automatic history sync supports cn_etf, 1d, unadjusted, history_range: auto.")
 
 
-def preview_history(requirement: DataRequirement, source: Path | None, *, collected_at: str) -> dict:
-    """Read-only plan; a first run cannot know the bounds before gathering evidence."""
+def _plan_record(root: Path, requirement: DataRequirement) -> Path:
+    return root / _STATE / "plans" / f"{digest(requirement.to_json())}.json"
+
+
+def _coverage_report(root: Path, plan: HistoryPlan, evidence: list, ledger: _Ledger | None) -> dict:
+    report = plan.to_json()
+    for symbol, days in plan.histories.items():
+        observed = _verified_days(root, ledger.chunks(symbol), plan.securities[symbol], symbol) if ledger else set()
+        absence = _suspended(evidence, symbol)
+        missing = set(days) - observed - absence
+        report["symbols"][symbol].update(
+            observed=_ranges(days, observed), confirmed_absence=_ranges(days, absence),
+            missing=_ranges(days, missing),
+        )
+    return report
+
+
+def _archived_plan(data_root: Path, requirement: DataRequirement, collected_at: str) -> dict | None:
+    root = data_root / "market_data"
+    record_path = _plan_record(root, requirement)
+    if not record_path.exists():
+        return None
+    root = legacy_v1.store_root(root)
+    saved = json.loads(record_path.read_bytes())
+    receipt = saved["report"]
+    if saved["requirement"] != requirement.to_json():
+        raise ValueError("Planning record belongs to another strategy requirement.")
+    if "build_id" in receipt:
+        build, _ = read_history_build(root, receipt["build_id"])
+        if build["requirement"] != requirement.to_json() or receipt["snapshot_id"] != build["snapshot_id"]:
+            raise ValueError("Planning receipt does not identify the verified Build.")
+    if not saved["evidence"]:
+        return receipt
+    verified = []
+    for ref in saved["evidence"]:
+        if ref["id"] != legacy_v1.evidence_id({k: v for k, v in ref.items() if k != "id"}):
+            raise ValueError("Planning evidence identity differs from its receipt.")
+        verified.append(legacy_v1.Evidence(ref, json.loads(read_archived_bytes(root, ref))))
+    plan = plan_history(saved["manifest"], saved["securities"], verified, collected_at)
+    ledger = _Ledger(root, saved["ledger"]) if saved["ledger"] else None
+    coverage = _coverage_report(root, plan, verified, ledger)
+    for symbol, outcome in coverage["symbols"].items():
+        previous = receipt.get("symbols", {}).get(symbol, {})
+        for key in ("acquisition", "pending_dates", "problem"):
+            if key in previous:
+                outcome[key] = previous[key]
+    unresolved = receipt["blockers"]
+    through = settled_day(collected_at)
+    if through > settled_day(receipt["collected_at"]):
+        coverage["unverified_since"] = settled_day(receipt["collected_at"])
+    return {**receipt, **coverage, "blockers": unresolved}
+
+
+def preview_history(data_root: Path, requirement: DataRequirement, source: Path | None, *, collected_at: str) -> dict:
+    """Read-only: describe archived coverage, unresolved evidence, and the next sync."""
     _require_auto(requirement)
+    archive = _archived_plan(data_root, requirement, collected_at)
     if source is None:
+        if archive is not None:
+            return {**archive, "status": "planned", "last_sync_status": archive["status"],
+                    "settled_through": settled_day(collected_at)}
         return {
-            "status": "planned", "collected_at": collected_at, "settled_through": settled_day(collected_at),
-            "symbols": {symbol: {"history": None} for symbol in requirement.universe},
-            "common_interval": None, "blockers": [],
+            "status": "planned", "scope": "authority", "data_kind": None, "collected_at": collected_at,
+            "settled_through": settled_day(collected_at), "common_interval": None,
+            "symbols": {symbol: {"history": None, "coverage": "unresolved"} for symbol in requirement.universe},
+            "blockers": [],
             "next_action": "sync enumerates exchange listings, calendars, halts/actions, Tencent bars and Sina factors",
         }
     manifest, securities = load_supporting_archive(source, requirement)
@@ -341,9 +426,20 @@ def preview_history(requirement: DataRequirement, source: Path | None, *, collec
             legacy_v1.content_evidence(item)
             for item in legacy_v1.read_evidence_inputs(Path(scratch), source, manifest["evidence"])
         ]
-    plan = plan_history(manifest, securities, evidence, collected_at)
-    return {"status": "blocked" if plan.blockers else "planned", "data_kind": plan.data_kind,
-            "collected_at": collected_at, **plan.to_json(), "blockers": plan.blockers}
+        plan = plan_history(manifest, securities, evidence, collected_at)
+        if archive is not None and archive.get("data_kind") == plan.data_kind:
+            old = archive.get("symbols", {})
+            result = plan.to_json()
+            # An explicitly supplied archive sets the target bounds, never
+            # promoting a later Build outside those bounds to verified coverage.
+            for symbol, bounds in result["symbols"].items():
+                if bounds["history"] == old.get(symbol, {}).get("history"):
+                    bounds.update({k: v for k, v in old.get(symbol, {}).items() if k != "history"})
+            blockers = plan.blockers or archive["blockers"]
+        else:
+            result, blockers = plan.to_json(), plan.blockers
+    return {"status": "blocked" if plan.blockers else "planned", "scope": "authority",
+            "data_kind": plan.data_kind, "collected_at": collected_at, **result, "blockers": blockers}
 
 
 def sync_history(
@@ -355,6 +451,18 @@ def sync_history(
     collected_at = collected_at or datetime.now(UTC).isoformat()
     live = source is None
     with provider_build.provider_build_writer(data_root / "market_data") as writer:
+        manifest, securities, evidence, namespace = {}, {}, [], None
+
+        def report_plan(report: dict) -> dict:
+            record = {
+                "requirement": requirement.to_json(),
+                "manifest": {"stock_pool": manifest["stock_pool"], "data_kind": manifest["data_kind"]} if manifest else {},
+                "securities": securities, "evidence": [item.metadata for item in evidence],
+                "ledger": namespace, "report": report,
+            }
+            legacy_v1.write_text_atomic(_plan_record(writer.root, requirement), canonical_json(record) + "\n", mode=0o600)
+            return report
+
         if live:
             with tempfile.TemporaryDirectory(prefix="prajna-etf-authority-") as incoming:
                 try:
@@ -364,10 +472,13 @@ def sync_history(
                     manifest, securities = load_supporting_archive(source, requirement)
                     evidence = writer.import_evidence(source, manifest["evidence"])
                 except (ValueError, OSError) as error:
-                    return {
-                        "status": "blocked", "stage": "authority", "collected_at": collected_at,
+                    return report_plan({
+                        "status": "blocked", "scope": "authority", "stage": "authority", "collected_at": collected_at,
+                        "data_kind": "synthetic" if legacy_v1.provider_test_url() else "real",
+                        "symbols": {symbol: {"history": None, "coverage": "unresolved"} for symbol in requirement.universe},
+                        "common_interval": None,
                         "blockers": [_diagnostic("*", None, "authority_evidence_unverified", str(error))],
-                    }
+                    })
         else:
             manifest, securities = load_supporting_archive(source, requirement)
             if legacy_v1.provider_test_url() and manifest["data_kind"] != "synthetic":
@@ -375,80 +486,48 @@ def sync_history(
             evidence = writer.import_evidence(source, manifest["evidence"])
         authority_raw = list(writer.acquisitions)
         plan = plan_history(manifest, securities, evidence, collected_at)
-        report = {"data_kind": plan.data_kind, "collected_at": collected_at, **plan.to_json()}
+        report = {"scope": "authority", "data_kind": plan.data_kind, "collected_at": collected_at, **plan.to_json()}
         if plan.blockers:
-            return {"status": "blocked", **report, "blockers": plan.blockers}
+            return report_plan({"status": "blocked", **report, "blockers": plan.blockers})
         origin = legacy_v1.provider_test_url() or ("official" if transport is legacy_v1.fetch_provider_response else None)
         if origin is None and plan.data_kind == "real":
             raise ValueError("Real automatic history requires the official provider transport.")
-        ledger = _Ledger(writer.root, digest({"data_kind": plan.data_kind, "provider": origin or "custom-fixture"}))
-        for symbol, outcome in _acquire(writer, ledger, plan, evidence, collected_at, transport).items():
+        namespace = digest({"data_kind": plan.data_kind, "provider": origin or "custom-fixture"})
+        ledger = _Ledger(writer.root, namespace)
+        acquisitions = _acquire(writer, ledger, plan, evidence, collected_at, transport)
+        report.update(_coverage_report(writer.root, plan, evidence, ledger))
+        for symbol, outcome in acquisitions.items():
             report["symbols"][symbol].update(outcome)
         waiting = {row["acquisition"] for row in report["symbols"].values()} - {"acquired", "reused"}
         if waiting:
             status = "retryable_failure" if "retryable_failure" in waiting else "pending_publication"
-            return {"status": status, **report, "blockers": []}
-        evidence = provider_build.sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
+            return report_plan({"status": status, **report, "blockers": []})
+        all_evidence = provider_build.sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
         factors = {symbol: ledger.factors(symbol) for symbol in plan.histories}
-        rows, quality, marks, blockers = _replay(plan, evidence, factors, live, writer)
+        rows, quality, marks, blockers = _replay(plan, all_evidence, factors, live, writer)
         report.update(quality=quality, valuation_marks=marks, blockers=blockers)
         if blockers:
-            return {"status": "blocked", **report}
+            return report_plan({"status": "blocked", **report})
         snapshot = _strategy_snapshot(plan, rows, marks)
         build = {
-            "schema_version": 2, "requirement": requirement.to_json(), "stock_pool": plan.stock_pool,
+            "schema_version": 3, "scope": "authority", "requirement": requirement.to_json(), "stock_pool": plan.stock_pool,
             "data_kind": plan.data_kind, "histories": plan.histories, "authority_mode": live,
-            "evidence": [item.metadata for item in evidence], "authority_raw": authority_raw,
+            "evidence": [item.metadata for item in all_evidence], "authority_raw": authority_raw,
             "factors": factors, "rows": rows, "quality": quality, "snapshot_id": digest(snapshot),
         }
         build_id = publish_history_build(writer.root, build, snapshot)
-    common = plan.common
-    development = materialize_dev_projection(
-        {name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived", "valuation_marks")},
-        dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
-        history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
-    )
-    return {
-        "status": "ready", **report, "build_id": build_id, "snapshot_id": build["snapshot_id"],
-        "dev_snapshot_id": development.projection.dev_snapshot_id,
-        "development": _span(development.projection.dev_calendar),
-    }
-
-
-def value_unknown_sessions(equity_curve: list[dict], marks: list[dict]) -> list[dict]:
-    """Value held positions on retained unknown sessions at their disclosed provisional marks.
-
-    Only the valuation changes: fills, orders and cash stay exactly as the A-share engine
-    recorded them. A point keeps its unknown NAV unless every unmarked holding has a mark.
-    """
-    by_session = {(mark["symbol"], mark["date"]): mark for mark in marks}
-    points = []
-    for point in equity_curve:
-        unmarked = {
-            symbol: holding for symbol, holding in point["holdings"].items()
-            if holding.get("valuation_basis") == "missing" and holding.get("quantity")
-        }
-        receivable = point.get("dividend_receivables")
-        if (
-            not unmarked or any((symbol, point["date"]) not in by_session for symbol in unmarked)
-            or (receivable is None and point.get("receivables"))
-        ):
-            points.append(point)
-            continue
-        holdings = dict(point["holdings"])
-        for symbol, holding in unmarked.items():
-            mark = by_session[symbol, point["date"]]
-            holdings[symbol] = {
-                **holding, "valuation_price": mark["price"], "market_value": holding["quantity"] * mark["price"],
-                "valuation_basis": mark["basis"],
-                "provisional": {"source_date": mark["source_date"], "price": mark["price"]},
-            }
-        market_value = sum(holding["market_value"] or 0.0 for holding in holdings.values())
-        points.append({
-            **point, "holdings": holdings, "market_value": market_value, "valuation_basis": "provisional",
-            "nav": point["cash"] + market_value + (receivable or 0.0),
+        common = plan.common
+        development = materialize_dev_projection(
+            {name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived", "valuation_marks")},
+            dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
+            history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
+        )
+        return report_plan({
+            "status": "ready", **report, "build_id": build_id, "snapshot_id": build["snapshot_id"],
+            "dev_snapshot_id": development.projection.dev_snapshot_id,
+            "development": _span(development.projection.dev_calendar),
         })
-    return points
+
 
 
 def _replay(plan, evidence, factors, live, writer):
@@ -520,4 +599,8 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
         for ref in archive_references(build):
             legacy_v1.archive_raw(destination.root, source_reader.archived(ref), ref["archive_path"])
         rebuilt = publish_history_build(destination.root, build, snapshot)
-    return {"status": "reproduced", "data_kind": plan.data_kind, "build_id": rebuilt, "snapshot_id": build["snapshot_id"]}
+        report = {"status": "reproduced", "scope": "replay", "data_kind": plan.data_kind,
+                  "build_id": rebuilt, "snapshot_id": build["snapshot_id"]}
+        replay_receipt = destination.root / _STATE / "replays" / f"{rebuilt}.json"
+        legacy_v1.write_text_atomic(replay_receipt, canonical_json(report) + "\n", mode=0o600)
+    return report

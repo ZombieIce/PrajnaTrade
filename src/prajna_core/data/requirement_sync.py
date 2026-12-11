@@ -206,7 +206,7 @@ def sync_requirements(
             for day in sessions:
                 if (symbol, day) not in statuses:
                     raise ValueError(f"Incomplete history for {symbol} on {day}: missing independent trading status.")
-        available_at = sessions[-1] + ("T15:31:00+08:00" if etf else "T15:00:00+08:00")
+        available_at = sessions[-1] + (f"T{legacy_v1.FINALIZATION.isoformat()}+08:00" if etf else "T15:00:00+08:00")
         if legacy_v1.evidence_instant(collected_at, "collected_at") < legacy_v1.evidence_instant(available_at, "available_at"):
             raise ValueError(f"Requested session {sessions[-1]} is not yet available at collection.")
         writer.archive({"kind": "data_requirement", "price_provider": price_provider},

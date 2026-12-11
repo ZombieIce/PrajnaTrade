@@ -7,6 +7,7 @@ from typing import Any
 from prajna_core.contracts import DecisionContext, DecisionTransitionEvent, DecisionTransitionState
 from prajna_core.contracts.schema import JsonValue, freeze_json, json_value
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
+from prajna_core.market.etf_valuation import value_unknown_sessions, verify_provisional_marks
 
 from . import legacy_v1
 from .decision_runtime import DailyHistory, Decision, DecisionRuntime, RuntimeReplay
@@ -34,14 +35,22 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         """Use authorized V1 partition inputs; return native accounting evidence unchanged."""
         if execution_rule_version not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES):
             raise ValueError("A-share decision replay requires an actual-open execution rule")
-        if (
-            stock_pool is not None and stock_pool.get("version") == "cn-etf-authority-v1" and slippage_bps > 0
-            and any(
-                row.get("trading_status") in {"trading", "partial_halt"} and not row.get("price_limits")
-                for row in data["raw_bars"]
-            )
-        ):
-            raise ValueError("Automatic ETF history has no dated price band for a simulated slippage fill.")
+        automatic_etf = stock_pool is not None and stock_pool.get("version") == "cn-etf-authority-v1"
+        band_policy = automatic_etf or any(row.get("execution_price_band_required") for row in data["raw_bars"])
+        if band_policy and (stock_pool is None or execution_rule_version != legacy_v1.ACTUAL_OPEN_LOT_RULES):
+            raise ValueError("Automatic ETF history requires evidence-aware actual-open lots.")
+        marks = verify_provisional_marks(data) if partition_name == "discovery" else {}
+        missing_bands = {
+            (row["symbol"], row["date"]) for row in data["raw_bars"]
+            if (automatic_etf or row.get("execution_price_band_required")) and row.get("trading_status") in {"trading", "partial_halt"}
+            and not _has_price_band(row)
+        }
+        # Leave the actual market panel and valuation closes intact. Only
+        # the execution view has a non-executable open without band evidence.
+        engine_data = {**data, "raw_bars": [
+            {**row, "open": None} if (row["symbol"], row["date"]) in missing_bands else row
+            for row in data["raw_bars"]
+        ]} if missing_bands else data
         policy = legacy_v1.normalize_decision_policy(
             legacy_v1.AFTER_CLOSE_COMMON_POLICY if decision_policy is None else decision_policy,
         )
@@ -76,7 +85,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         # even for a separately authorized V2 Trailing slice.
         replay_mode = "discovery" if stock_pool is not None and partition_name == "trailing" else partition_name
         receipt = legacy_v1.run_partition_strategy(
-            data, snapshot_id, partition_content_hash, on_close, partition_name=replay_mode,
+            engine_data, snapshot_id, partition_content_hash, on_close, partition_name=replay_mode,
             data_kind=data_kind, initial_cash=initial_cash, transaction_cost_bps=transaction_cost_bps,
             slippage_bps=slippage_bps, execution_rule_version=execution_rule_version,
             valuation_policy_version=valuation_policy_version, decision_policy=policy,
@@ -99,7 +108,41 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
             receipt, sorted(calendar), policy, needed, next(iter(decisions), None),
             use_lots=execution_rule_version == legacy_v1.ACTUAL_OPEN_LOT_RULES,
         )
+        if missing_bands:
+            receipt["unverified_price_bands"] = [
+                {"symbol": symbol, "date": day, "reason": "unverified_price_band"}
+                for symbol, day in sorted(missing_bands, key=lambda row: (row[1], row[0]))
+            ]
+        if partition_name == "discovery" and (marks or band_policy):
+            curve = value_unknown_sessions(receipt["equity_curve"], marks)
+            unresolved = {
+                (row["symbol"], row["date"]) for row in data["raw_bars"]
+                if row.get("trading_status") == "unknown"
+            }
+            unvalued = [point["date"] for point in curve if point["nav"] is None and any(
+                holding.get("quantity") and (symbol, point["date"]) in unresolved
+                for symbol, holding in point["holdings"].items()
+            )]
+            if unvalued:
+                raise ValueError(f"Unsafe or missing holding valuation on {', '.join(unvalued)}")
+            receipt["provisional_valuation"] = {
+                "sessions": [point["date"] for point in curve if point.get("valuation_basis") == "provisional"],
+                "legacy_metrics_exclude_provisional": True,
+            }
+            receipt["equity_curve"] = curve
         return RuntimeReplay(decisions, state, platform, receipt)
+
+
+def _has_price_band(row: Mapping) -> bool:
+    limits = row.get("price_limits")
+    if not isinstance(limits, Mapping):
+        return False
+    if not isinstance(limits.get("evidence"), str) or not limits["evidence"].strip():
+        return False
+    low, high = limits.get("lower"), limits.get("upper")
+    opening = row.get("open")
+    return (legacy_v1.valid_price(low) and legacy_v1.valid_price(high)
+            and legacy_v1.valid_price(opening) and low < high and low <= opening <= high)
 
 
 def _replay_transitions(

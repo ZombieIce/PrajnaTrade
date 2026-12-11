@@ -33,18 +33,29 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
    Roots resolve like Setup (`--workspace`, or external root overrides).
    `plan` performs no market calls or persistent writes; before acquisition it
-   names the unresolved coverage. `sync` enumerates independent exchange listings,
+   names the unresolved coverage. On subsequent runs it reads verified archives to
+   identify observed intervals, confirmed suspensions, missing sessions and the
+   last pending or failed acquisition; dates beyond acquired evidence stay unresolved.
+   `sync` enumerates independent exchange listings,
    calendars, and halt/action disclosures before acquiring Tencent unadjusted bars
    and Sina factors. An explicit `--supporting-archive` is available for trusted
    archive-backed input; it is not required for the normal operator route.
-   Preserved price history is reused by provenance and data kind. Exit `3`
+   Preserved observations are reused by provenance and data kind; an omitted
+   interior session stays retryable even when the response includes later bars. Exit `3`
    (`retryable_failure` or `pending_publication`) identifies retry targets; exit
    `2` reports blockers before publishing a Development projection. Market gaps
    never become feature or order inputs. Safe provisional marks are valuations
-   only. On `ready`, use `dev_snapshot_id` for isolated Discovery.
+   only and are marked in the A-share Development replay receipt. An actual open
+   without a dated price band cannot fill an order, even without simulated
+   slippage; the observation remains available for research and valuation.
+   On `ready`, use `dev_snapshot_id` for isolated Discovery, with a new run name.
+   A run name cannot reuse an existing directory. The operator verifies the
+   projection identity before launching; the script reads `DEV_SNAPSHOT`.
 
    Reproduce a published Build in a separate private root without market calls:
    `python -m prajna_core.data rebuild --build <build_id> --replay-data-root <private-path>`.
+   The replay receipt names replay scope and preserves the source data kind;
+   it does not change the original Build identity or assert new market evidence.
 3. **Explicit-range sync (trusted orchestrator only).** From `prajna_core.data.requirement_sync`,
    call `sync_requirements(data_root, requirements, supporting_archive, collected_at=..., price_provider=...)`
    with the manifest's validated requirements, the trusted supporting archive,

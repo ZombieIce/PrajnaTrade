@@ -46,6 +46,7 @@ def publish_history_build(root: Path, build: dict, snapshot: dict) -> str:
             pq.write_table(pa.table(columns), path)
             files[path.name] = sha256(path.read_bytes()).hexdigest()
         receipt = {
+            "scope": build.get("scope", "authority"), "data_kind": build["data_kind"],
             "build_id": build_id, "build": {k: v for k, v in build.items() if k != "rows"},
             "snapshot": snapshot, "files": files,
         }
@@ -66,6 +67,11 @@ def read_history_build(root: Path, build_id: str) -> tuple[dict, dict]:
     manifest = json.loads((target / "manifest.json").read_bytes())
     if manifest["build_id"] != build_id:
         raise ValueError("Automatic-history Build manifest identifies another Build.")
+    body = manifest["build"]
+    if body.get("schema_version") == 3 and (
+        manifest.get("scope") != body.get("scope") or manifest.get("data_kind") != body.get("data_kind")
+    ):
+        raise ValueError("Automatic-history Build authority labels differ from its receipt.")
     rows = {}
     for key in _TABLES:
         filename = f"{key}.parquet"

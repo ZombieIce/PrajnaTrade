@@ -104,17 +104,19 @@ a loopback HTTP fixture. The tests cover:
 
 - read-only planning, then per-symbol histories with different listing dates
   and one 70/30 cut of the common interval;
-- per-symbol retry, zero-fetch reruns, and identical Build and snapshot IDs in
-  a second data root;
-- pending publication;
+- per-session retries for interior omissions and pending publication, read-only
+  planning from archived coverage, zero-fetch reruns, and identical Build and
+  snapshot IDs in a second data root with separate authority and replay receipts;
 - quality classes and provisional marks;
 - blocking conflicts and unrepresentable sessions;
 - A-share replay of open fills, an opening halt and a suspension, plus marked
   unknown-session valuation;
-- `discover` failing closed for an unknown snapshot.
+- `discover` failing closed on an unknown, identity-mismatched, or modified
+  snapshot or a reused run name.
 
 The `isolation` case proves Discovery reads the projection and is denied
-`market_data/` on macOS.
+`market_data/` on macOS. The fresh Phase 2 acceptance also runs Setup, Define,
+Sync, and native isolated Discovery consecutively in one synthetic workspace.
 
 ## V2 decision runtimes (#166)
 

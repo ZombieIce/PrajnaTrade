@@ -281,15 +281,19 @@ def test_empty_szse_halt_report_cannot_override_issuer_halt_notice(authority, tm
             )
 
 
-def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_path):
-    responses, requests = authority
-    # Align both independent venues for this cross-venue experiment.
+def configure_both_venues(responses):
+    """Give the isolated transport fixture one common cross-venue interval."""
     calendar = responses["/www.szse.cn/api/report/exchange/onepersistenthour/monthList"]["data"]
     next(row for row in calendar if row["jyrq"] == "2025-01-07")["jybz"] = "1"
     for code, days in {"sh560001": (2, 3, 6, 7), "sz159601": (3, 6, 7)}.items():
         responses["test_quotes", code] = [
             [f"2025-01-{day:02}", "1.001", "1.002", "1.003", "1.000", "100"] for day in days
         ]
+
+
+def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
@@ -305,6 +309,10 @@ def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_pat
     receipt = json.loads(sync.stdout)
     assert sync.returncode == 0, receipt
     assert receipt["status"] == "ready" and receipt["data_kind"] == "synthetic"
+    assert receipt["scope"] == "authority"
+    archive = data / "market_data/auto_history/builds" / receipt["build_id"] / "manifest.json"
+    original = json.loads(archive.read_bytes())
+    assert (original["scope"], original["data_kind"]) == ("authority", "synthetic")
     assert receipt["symbols"]["560001"]["history"]["sessions"] == 4
     assert receipt["symbols"]["159601"]["history"]["sessions"] == 3
     assert receipt["common_interval"] == {"start": "2025-01-03", "end": "2025-01-07", "sessions": 3}
@@ -325,8 +333,46 @@ def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_pat
                          "--replay-data-root", replay_root, cwd=tmp_path)
     assert rebuilt.returncode == 0, rebuilt.stdout
     assert json.loads(rebuilt.stdout) == {
-        "status": "reproduced", "data_kind": "synthetic",
+        "status": "reproduced", "scope": "replay", "data_kind": "synthetic",
         "build_id": receipt["build_id"], "snapshot_id": receipt["snapshot_id"],
     }
     assert not requests
     assert next((replay_root / "market_data/auto_history/builds").glob("*/raw_bars.parquet")).is_file()
+    saved_replay = replay_root / "market_data/auto_history/replays" / f"{receipt['build_id']}.json"
+    assert json.loads(saved_replay.read_bytes()) == json.loads(rebuilt.stdout)
+
+
+
+@pytest.mark.parametrize(("posted", "visible"), [("2025-01-03 18:00:00", True), ("2025-01-07 18:00:00", False)])
+def test_matched_szse_halt_uses_issuer_availability_only_when_timely(authority, tmp_path, posted, visible):
+    responses, _ = authority
+    configure_both_venues(responses)
+    halt_pdf = "/disk03/finalpage/2025-01-03/test-halt.PDF"
+    responses[SZSE_QUERY]["data"].append({
+        "title": "基金临时停牌公告", "attachPath": halt_pdf, "publishTime": posted,
+        "secCode": ["159601"], "id": "synthetic-halt",
+    })
+    responses[SZSE_QUERY]["announceCount"] = 2
+    responses["/disc.static.szse.cn/download" + halt_pdf] = build_test_pdf(
+        "基金代码：159601 本基金将于2025年1月6日开市起至当日10:30停牌。",
+    )
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    sync = module_cli("prajna_core.data", "sync", "--strategies-root", strategies, "--data-root", data,
+                      "--strategy", "etf_daily", "--collected-at", COLLECTED, cwd=tmp_path)
+    assert sync.returncode == 0, sync.stdout or sync.stderr
+    receipt = json.loads(sync.stdout)
+    root = data / "dev_snapshots" / receipt["dev_snapshot_id"]
+    rows = pq.read_table(root / "bars.parquet").to_pylist()
+    assert any(x["symbol"] == "159601" and x["date"] == "2025-01-06" for x in rows)
+    status = pq.read_table(root / "trading_status.parquet").to_pylist()
+    halt = [x for x in status if x["symbol"] == "159601" and x["date"] == "2025-01-06"]
+    if visible:
+        assert halt[0]["trading_status"] == "partial_halt"
+        assert halt[0]["status_available_at"] == "2025-01-03T18:00:00+08:00"
+        assert halt[0]["halt"]["end"] == "2025-01-06T10:30:00+08:00"
+    else:
+        assert not halt

@@ -35,28 +35,41 @@ def _requirement(roots, strategy_id: str):
 
 
 def _discover(roots, args) -> dict:
+    from prajna_core.adapters.legacy_v1 import write_text_atomic
+    from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+    from prajna_core.contracts.schema import canonical_json
     from prajna_core.data.discovery_workspace import DiscoveryWorkspace, run_discovery
 
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot) or not re.fullmatch(r"[a-z0-9_-]+", args.run):
         raise ValueError("--dev-snapshot must be a Development ID and --run a lower-case run name.")
-    dev = roots.data / "dev_snapshots"
+    data = roots.data.resolve()
+    dev = data / "dev_snapshots"
     selected = dev / args.dev_snapshot
-    projection = selected / "projection.json"
-    if selected.is_symlink() or projection.is_symlink():
-        raise ValueError("Development snapshot must not be a symbolic link.")
-    if not projection.is_file():
+    if not (selected / "projection.json").is_file():
         raise ValueError(f"Unknown Development snapshot: {args.dev_snapshot}")
-    data_kind = json.loads(projection.read_bytes())["quality_metadata"]["data_kind"]
-    run = roots.data / "research_runs" / args.run
-    published = roots.data / "knowledge/published"
-    for path in (run, published):
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    checked = ML4TResearchAdapter(selected, expected_id=args.dev_snapshot)
+    kind = checked.projection.quality_metadata["data_kind"]
+    if kind not in {"synthetic", "real"}:
+        raise ValueError("Invalid Development provenance.")
+    research = data / "research_runs"
+    published = data / "knowledge" / "published"
+    receipts = data / "research_receipts"
+    for parent in (research, published, receipts):
+        if parent.resolve() != parent or any((path / ".git").exists() for path in (parent, *parent.parents)):
+            raise ValueError("Discovery roots must be direct directories outside Git.")
+    source = Path(args.script).read_text(encoding="utf-8")
+    published.mkdir(mode=0o700, parents=True, exist_ok=True)
+    research.mkdir(mode=0o700, parents=True, exist_ok=True)
+    run = research / args.run
+    # A run name grants exclusive authority over a new output directory.
+    run.mkdir(mode=0o700)
     workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
-                                   scope=data_kind, data_kind=data_kind, snapshot_id=args.dev_snapshot)
-    preamble = f"DEV_SNAPSHOT = {str(dev.resolve() / args.dev_snapshot)!r}\n"
-    result = run_discovery(preamble + Path(args.script).read_text(encoding="utf-8"),
-                           workspace=workspace, timeout=args.timeout)
-    return {"status": "completed", "data_kind": data_kind, "research_run": args.run, "stdout": result.stdout}
+                                   scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
+    result = run_discovery(source, workspace=workspace, timeout=args.timeout)
+    receipt = {"status": "completed", "scope": "development", "data_kind": kind,
+               "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
+    write_text_atomic(receipts / f"{args.run}.json", canonical_json(receipt) + "\n", mode=0o600)
+    return {**receipt, "stdout": result.stdout}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             if source is None and args.collected_at and not legacy_v1.provider_test_url():
                 raise ValueError("--collected-at requires a support archive or isolated loopback provider.")
             if args.command == "plan":
-                report = auto_history.preview_history(requirement, source, collected_at=collected_at)
+                report = auto_history.preview_history(roots.data, requirement, source, collected_at=collected_at)
             else:
                 report = auto_history.sync_history(roots.data, requirement, source, collected_at=collected_at)
             report = {"strategy_id": args.strategy, **report}

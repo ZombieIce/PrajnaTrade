@@ -17,6 +17,7 @@ from prajnatrade.decision_window import decision_cutoff as decision_cutoff
 from prajnatrade.decision_window import normalize_decision_policy as normalize_decision_policy
 from prajnatrade.decision_window import scheduled_monthly_session as scheduled_monthly_session
 from prajnatrade.etf_acquisition import CN_TZ as CN_TZ
+from prajnatrade.etf_acquisition import FINALIZATION as FINALIZATION
 from prajnatrade.etf_acquisition import build_szse_trading_status as build_szse_trading_status
 from prajnatrade.etf_acquisition import extract_pdf_text as extract_pdf_text
 from prajnatrade.etf_acquisition import extract_sina_etf_events as extract_sina_etf_events

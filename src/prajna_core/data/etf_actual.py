@@ -99,7 +99,7 @@ def _normalized_day(row, candidates, authority, prior):
         raise ValueError("missing_positive_volume_or_daily_quote")
     if any(Decimal(str(prices[key])) % _TICK for key in _OHLC):
         raise ValueError("off_tick_daily_quote")
-    close_stamp = f"{day}T15:31:00+08:00"
+    close_stamp = f"{day}T{legacy_v1.FINALIZATION.isoformat()}+08:00"
     if legacy_v1.evidence_instant(close_stamp, "close") > legacy_v1.evidence_instant(
         item.metadata["available_at"], "archive",
     ):
@@ -111,6 +111,7 @@ def _normalized_day(row, candidates, authority, prior):
         "available_at": close_stamp, "open_available_at": close_stamp, "close_available_at": close_stamp,
         "open_source": {"source": item.metadata["source"], "evidence_id": item.metadata["id"]},
         "status_basis": "venue_notice" if notice else "actual_trade_no_conflicting_venue_notice",
+        "execution_price_band_required": True,
     }
     if status == "partial_halt":
         result.update(halt=notice["halt"], status_evidence_id=authority.metadata["id"],
