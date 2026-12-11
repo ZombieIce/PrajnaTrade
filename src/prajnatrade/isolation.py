@@ -647,8 +647,8 @@ def _exchange(
                 raise IsolationError("OS-isolated strategy aborted: timeout.", evidence=evidence)
             events = selector.select(min(remaining, 0.1))
             if not events:
-                if process.poll() is not None:
-                    break
+                # Exit can race this empty result. The pipe may still hold
+                # the worker's final evidence, so read through EOF or deadline.
                 continue
             chunk = os.read(process.stdout.fileno(), 4096)
             if not chunk:

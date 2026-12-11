@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import selectors
 import socket
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
+from prajnatrade import isolation
 from prajnatrade.controlled_report_io import publish_controlled_report
 from prajnatrade.isolation import IsolationError, IsolationLimits
 from prajnatrade.strategies import make_strategy
@@ -130,6 +134,50 @@ def test_isolated_python_cannot_create_a_process_and_records_success_evidence() 
     assert evidence[0]["wall_seconds_used"] >= 0
     assert evidence[0]["cpu_seconds_used"] is None
     assert evidence[0]["peak_rss_bytes"] is None
+
+
+def test_probe_drains_worker_output_when_exit_follows_a_read_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = None
+    worker_finished = False
+    real_popen = subprocess.Popen
+
+    def launch_worker(*args, **kwargs):
+        nonlocal worker
+        worker = real_popen(*args, **kwargs)
+        return worker
+
+    class ExitAfterEmptySelect(selectors.DefaultSelector):
+        def __init__(self):
+            super().__init__()
+            self.first_select = True
+
+        def select(self, timeout=None):
+            nonlocal worker_finished
+            if not self.first_select:
+                return super().select(timeout)
+            self.first_select = False
+            # Model the scheduler pausing the controller after an empty
+            # selector result. The real restricted worker finishes before
+            # the controller can observe readiness or process exit.
+            assert worker is not None
+            assert worker.wait(timeout=8) == 0
+            worker_finished = True
+            return []
+
+    monkeypatch.setattr(isolation.subprocess, "Popen", launch_worker)
+    monkeypatch.setattr(
+        isolation, "selectors",
+        SimpleNamespace(DefaultSelector=ExitAfterEmptySelect, EVENT_READ=selectors.EVENT_READ),
+    )
+
+    evidence = isolation.probe_isolation_evidence(IsolationLimits(wall_seconds=15))
+
+    assert worker_finished
+    assert evidence["verified"] is True, evidence
+    assert evidence["sandbox_preflight_verified"] is True
+    assert evidence["opened_protected_input"] is False
 
 
 def test_unenforceable_memory_limit_rejects_before_strategy_starts() -> None:
