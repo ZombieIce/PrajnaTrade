@@ -72,3 +72,25 @@ Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
   write-back through authorized intake for human review. Discovery never
   submits or consumes `E3/E4` feedback, including redacted summaries, and Phase 1
   v0 never publishes it to `Recall`.
+
+## Compare a Strategy Package and its benchmark under A-share execution
+
+Use the verified Development ID from data sync and the frozen, operator-selected
+A-share replay policy. This route is separate from `discover --script`: it does
+not execute an arbitrary script in the trusted process. Strategy code runs in
+the existing restricted plugin worker and receives only the authorized
+point-in-time context from the Development projection.
+
+```sh
+prajna-data discover --strategy etf_daily --dev-snapshot <dev-id> \
+  --run <new-run-name> --policy <operator-policy.json>
+```
+
+The JSON policy uses the same fields as Formal Validation: `runtime_revision`,
+`initial_cash`, `transaction_cost_bps`, and the matching `stock_pool`, with
+optional `slippage_bps`, `valuation_policy_version` and `trading_cost_policy`.
+Use the same policy for the comparison, never one set of assumptions for the
+candidate and another for the benchmark. Read the Development-only
+`comparison.json` in that run's directory; a completed report is replay evidence,
+not a Formal Validation receipt. Monthly ETF Formal acceptance is synthetic
+only.

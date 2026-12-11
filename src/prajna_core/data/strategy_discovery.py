@@ -1,0 +1,124 @@
+"""Operator-side Development replay; only restricted workers execute package code."""
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.adapters.decision_runtime import PackageDecision
+from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+from prajna_core.adapters.research_replay import (
+    authorized_history,
+    decision_policy,
+    history_counts,
+    research_lot_sizes,
+    run_research_comparison,
+)
+from prajna_core.contracts.schema import digest, json_value
+from prajna_core.governance import ValidationPolicy
+from prajna_core.registry import RestrictedRunner, StrategyPackage
+
+
+def _execution_payload(dev: ML4TResearchAdapter) -> dict:
+    """Project only verified Dev rows into the native market vocabulary."""
+    statuses = {(row["date"], row["symbol"]): row for row in dev.tables["trading_status"]}
+    observed = {(row["date"], row["symbol"]): row for row in dev.tables["bars"]}
+    bars = []
+    evidence_id = dev.projection.dev_snapshot_id
+    for day, symbol in sorted(statuses.keys() | observed.keys()):
+        status = statuses.get((day, symbol), {})
+        price = observed.get((day, symbol), {})
+        row = {
+            "date": day, "symbol": symbol, "trading_status": "unknown",
+            "open": None, "high": None, "low": None, "close": None, "volume": None,
+            **price, **{key: value for key, value in status.items()
+                        if value is not None and not key.startswith("has_") and key != "available_at"},
+            "available_at": price.get("available_at") or status["available_at"],
+        }
+        # Receipts cite one checked Development identity, not a raw archive
+        # descriptor or a fabricated original vendor source.
+        row["availability_evidence"] = evidence_id
+        if status.get("has_status_evidence"):
+            row["status_evidence_id"] = evidence_id
+        if status.get("has_opening_evidence"):
+            row["open_source"] = {"source": "development_projection", "evidence_id": evidence_id}
+        if status.get("has_price_band_evidence"):
+            row["price_limits"] = {**row["price_limits"], "evidence": evidence_id}
+        elif row.get("execution_price_band_required"):
+            # Older projections stripped the originating band proof. A pair of
+            # numeric bounds alone cannot authorize an opening order.
+            row.pop("price_limits", None)
+        bars.append(row)
+    # Corporate actions are booked on the native account separately. Price
+    # observations below are unadjusted marks, never a second cash credit.
+    return {
+        "calendar": [{"date": day} for day in dev.projection.dev_calendar],
+        "raw_bars": bars,
+        "corporate_actions": dev.tables["corporate_actions"],
+        "derived": [
+            {
+                "date": row["date"], "symbol": row["symbol"], "value": row["close"],
+                "available_at": row.get("close_available_at") or row["available_at"],
+                "availability_evidence": dev.projection.dev_snapshot_id,
+            }
+            for row in bars if legacy_v1.valid_price(row.get("close"))
+        ],
+        **({"valuation_marks": dev.tables["valuation_marks"]} if "valuation_marks" in dev.tables else {}),
+    }
+
+
+def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy: ValidationPolicy) -> dict:
+    """Replay a sealed package through the same A-share adapter as Formal Validation."""
+    projection = dev.projection
+    kind = projection.quality_metadata["data_kind"]
+    if kind not in ("synthetic", "real"):
+        raise ValueError("Invalid Development provenance")
+    manifest = package.manifest
+    declared = {symbol for req in manifest.data_requirements for symbol in req.universe}
+    symbols = {row["symbol"] for rows in dev.tables.values() for row in rows}
+    pool = json_value(policy.stock_pool)
+    lots = research_lot_sizes(pool, kind, manifest.market)
+    if declared != set(lots) or symbols - declared or manifest.market != "cn_etf" or any(
+        requirement.frequency not in ("1d", "daily") or requirement.price_basis != "unadjusted"
+        for requirement in manifest.data_requirements
+    ) or (
+        isinstance(manifest.benchmark, str) and manifest.benchmark not in declared
+    ) or manifest.execution_policy not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES) or (
+        (pool is not None or policy.trading_cost_policy is not None)
+        and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES
+    ):
+        raise ValueError("Discovery execution rules, benchmark and authorized universe do not match")
+    if history_counts(package).keys() - {"bars", "status", "corporate_actions"}:
+        raise ValueError("Unsupported Discovery history requirement")
+    if len(projection.dev_calendar) < 2:
+        raise ValueError("Discovery comparison needs at least two Development sessions")
+    data = _execution_payload(dev)
+    runner = RestrictedRunner()
+    runner.check_available()
+    decision = PackageDecision(package, runner=runner)
+    options = {
+        "partition_name": "discovery", "data_kind": kind,
+        "execution_rule_version": manifest.execution_policy,
+        "valuation_policy_version": policy.valuation_policy_version,
+        "decision_policy": decision_policy(package), "stock_pool": pool,
+        "symbol_order": tuple(lots), "lot_sizes": lots,
+        "schema_version": 3 if kind == "real" else None,
+        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
+        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
+    }
+    history = authorized_history(
+        package, projection.dev_calendar, dev, None, projection.dev_calendar[:-1],
+        allow_cold_start=True,
+    )
+    candidate, baseline = run_research_comparison(
+        manifest.benchmark, decision, data, projection.dev_snapshot_id, projection.dev_slice_digest,
+        history_by_session=history, options=options, allow_cold_start=True,
+    )
+    return {
+        "scope": "development", "data_kind": kind,
+        "dev_snapshot_id": projection.dev_snapshot_id,
+        "research_identity": digest({
+            "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
+            "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
+            "options": options,
+        }),
+        "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
+        "candidate_state": candidate.strategy_state, "candidate": candidate.receipt,
+        "benchmark": baseline.receipt,
+    }

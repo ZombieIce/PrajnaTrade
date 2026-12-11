@@ -2,8 +2,7 @@
 
 import json
 import sqlite3
-from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from fcntl import LOCK_EX, flock
@@ -11,16 +10,21 @@ from pathlib import Path
 from typing import Any
 
 from prajna_core.adapters import legacy_v1
-from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
 from prajna_core.adapters.decision_runtime import DailyHistory, PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+from prajna_core.adapters.research_replay import (
+    authorized_history,
+    decision_policy,
+    history_counts,
+    research_lot_sizes,
+    run_research_comparison,
+)
 from prajna_core.contracts import (
     CandidateDigest,
     MonthlyEqualWeightBenchmark,
     ReleaseLifecycleEvent,
     StrategyCodeIdentity,
     StrategyRelease,
-    TargetAllocationIntent,
     ValidationReceipt,
 )
 from prajna_core.contracts.data import CN_MARKETS
@@ -44,14 +48,6 @@ from .quota import TrailingReader, ValidationQuotaGate, ValidationReservation, V
 
 type TrailingTables = dict[str, list[dict]]
 _TABLES = ("calendar", "raw_bars", "corporate_actions", "derived")
-_HISTORY_FIELDS = {
-    "bars": ("symbol", "open", "high", "low", "close", "volume"),
-    "status": ("symbol", "trading_status", "is_st", "limit_up", "limit_down"),
-    "corporate_actions": (
-        "symbol", "type", "sequence", "cash_per_share", "record_date", "pay_date",
-        "ratio", "settlement_basis",
-    ),
-}
 
 
 class ValidationExecutionError(ValueError):
@@ -188,7 +184,7 @@ class FormalValidation:
             set(benchmark.constituents) if isinstance(benchmark, MonthlyEqualWeightBenchmark) else {benchmark}
         )
         pool = json_value(policy.stock_pool)
-        lots = _lot_sizes(pool, data_kind, manifest.market)
+        lots = research_lot_sizes(pool, data_kind, manifest.market)
         if (
             declared != set(lots) or not benchmark_symbols <= declared
             or manifest.execution_policy not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES)
@@ -197,13 +193,13 @@ class FormalValidation:
             or (manifest.market != "cn_etf" and policy.valuation_policy_version != legacy_v1.STRICT_CLOSE_VALUATION)
         ):
             raise ValueError("Validation execution rules, benchmark and universe do not match")
-        if _history_counts(package).keys() - _HISTORY_FIELDS.keys():
+        if history_counts(package).keys() - {"bars", "status", "corporate_actions"}:
             raise ValueError("Unsupported Validation history requirement")
         identity = package.identity(parameters)
         if expected_identity is not None and identity != expected_identity:
             raise ValueError("StrategyCodeIdentity changed; submit the new candidate for Validation")
         execution_rules = {
-            "version": manifest.execution_policy, "decision_policy": _decision_policy(package),
+            "version": manifest.execution_policy, "decision_policy": decision_policy(package),
             "stock_pool": policy.stock_pool, "symbol_order": tuple(lots), "lot_sizes": lots,
         }
         if isinstance(benchmark, MonthlyEqualWeightBenchmark):
@@ -235,9 +231,10 @@ class FormalValidation:
         candidate = self.freeze_candidate(
             package, development, policy, parameters=parameters, expected_identity=expected_identity,
         )
-        # Remove this guard only when the basket is actually replayed in both stages (#185).
-        if isinstance(package.manifest.benchmark, MonthlyEqualWeightBenchmark):
-            raise ValueError("Monthly equal-weight benchmark execution is not available")
+        if isinstance(package.manifest.benchmark, MonthlyEqualWeightBenchmark) and (
+            candidate.runtime_identity["data_kind"] != "synthetic"
+        ):
+            raise ValueError("Monthly equal-weight benchmark Formal execution is synthetic-only")
         sessions = _trailing_sessions(candidate)
         if len(sessions) < 2:
             raise ValueError("Validation requires at least two Trailing sessions")
@@ -267,7 +264,7 @@ class FormalValidation:
             dev = ML4TResearchAdapter(development.path)
             if dev.projection != development.projection:
                 raise ValueError("Stored Development projection does not match the candidate")
-            warmup = _history(package, candidate, dev, None, sessions[:1])
+            warmup = authorized_history(package, candidate.data_snapshot.trading_calendar, dev, None, sessions[:1])
             read = round_.validate(candidate, reader, manual_admission_id=manual_admission_id)
             decision = PackageDecision(
                 package, parameters, expected_identity=candidate.strategy_code_identity, runner=runner,
@@ -401,132 +398,9 @@ def _make_release(
     )
 
 
-def _lot_sizes(pool: Any, data_kind: ValidationDataKind, market: str) -> dict[str, int]:
-    if pool is None:
-        if market != "cn_etf":
-            raise ValueError("A-share stock Validation requires a frozen stock pool")
-        return dict.fromkeys(legacy_v1.ETF_SYMBOLS, 100)
-    # Synthetic ETF templates can use invented identifiers; real pools use the native codec.
-    securities = pool.get("securities") if isinstance(pool, dict) else None
-    if data_kind == "synthetic" and isinstance(securities, list) and securities and all(
-        isinstance(row, dict) and type(row.get("symbol")) is str
-        and row["symbol"].isascii() and row["symbol"].isidentifier() and row["symbol"].isupper()
-        for row in securities
-    ):
-        if (
-            market != "cn_etf" or pool.keys() != {"asset_class", "version", "execution_policy", "securities"}
-            or pool["asset_class"] != market or pool["execution_policy"] != legacy_v1.ACTUAL_OPEN_LOT_RULES
-            or any(
-                row.keys() != {"symbol", "exchange", "lot_size"}
-                or row["exchange"] not in ("SZSE", "SSE")
-                or type(row["lot_size"]) is not int or row["lot_size"] <= 0 for row in securities
-            )
-        ):
-            raise ValueError("Invalid synthetic ETF pool")
-        text(pool["version"], "stock pool version")
-        lots = {row["symbol"]: row["lot_size"] for row in securities}
-        if len(lots) != len(securities):
-            raise ValueError("Duplicate synthetic ETF symbol")
-        return lots
-    lots = legacy_v1.stock_pool_lots(pool)
-    if legacy_v1.asset_class(pool) != market:
-        raise ValueError("Validation market differs from the frozen stock pool")
-    return lots
-
-
-def _history_counts(package: StrategyPackage) -> dict[str, int]:
-    counts = dict(package.manifest.history_requirements)
-    if count := package.manifest.warmup_sessions:
-        counts["bars"] = max(count, counts.get("bars", 0))
-    return counts
-
-
-def _decision_policy(package: StrategyPackage) -> dict[str, Any]:
-    schedule = {
-        **(package.manifest.to_json()["schedule_policy"] or {}),
-        "version": legacy_v1.AFTER_CLOSE_COMMON_POLICY,
-    }
-    return {
-        **legacy_v1.normalize_decision_policy(schedule),
-        "monthly_decision_session": legacy_v1.scheduled_monthly_session(schedule),
-    }
-
-
 def _trailing_sessions(candidate: CandidateDigest) -> tuple[str, ...]:
     snapshot = candidate.data_snapshot
     return tuple(day for day in snapshot.trading_calendar if day >= snapshot.split_descriptor.trailing.start)
-
-
-def _history(
-    package: StrategyPackage, candidate: CandidateDigest, dev: ML4TResearchAdapter,
-    trailing: TrailingTables | None, signal_sessions: Sequence[str],
-) -> DailyHistory:
-    counts = _history_counts(package)
-    statuses = {(row["date"], row["symbol"]): row for row in dev.tables["trading_status"]}
-    bars = [
-        dict(row, **{name: status.get(name) for name in (
-            "trading_status", "close_available_at", "status_available_at",
-        )})
-        for row in dev.tables["bars"]
-        if (status := statuses.get((row["date"], row["symbol"]))) is not None
-    ]
-    tables = {
-        "bars": bars,
-        "status": dev.tables["trading_status"],
-        "corporate_actions": dev.tables["corporate_actions"],
-    }
-    if trailing is not None:
-        tables["bars"] = [*bars, *trailing["raw_bars"]]
-        tables["status"] = [*tables["status"], *trailing["raw_bars"]]
-        tables["corporate_actions"] = [*tables["corporate_actions"], *trailing["corporate_actions"]]
-    universe = {symbol for req in package.manifest.data_requirements for symbol in req.universe}
-    # Look up a bounded window in reverse order. A valid common bar never includes a halt carry mark.
-    indexed: dict[str, dict[str, list[dict]]] = {}
-    for name in counts:
-        indexed[name] = {}
-        for row in tables[name]:
-            if row["symbol"] in universe:
-                indexed[name].setdefault(row["date"], []).append(row)
-    history = {}
-    policy = _decision_policy(package)
-    calendar = candidate.data_snapshot.trading_calendar
-    for signal_day in signal_sessions:
-        cutoff = legacy_v1.decision_cutoff(signal_day, policy)
-        prior_index = bisect_left(calendar, signal_day) - 1
-        windows = {}
-        for name, count in counts.items():
-            window = []
-            for index in range(prior_index, -1, -1):
-                day = calendar[index]
-                rows = indexed[name].get(day, [])
-                visible = [
-                    row for row in rows if legacy_v1.instant_by(row["available_at"], cutoff)
-                    and all(
-                        row.get(key) is None or legacy_v1.instant_by(row[key], cutoff)
-                        for key in ("close_available_at", "status_available_at")
-                    )
-                ]
-                if name == "bars":
-                    visible = [
-                        row for row in visible if row.get("trading_status") in ("trading", "partial_halt")
-                        and legacy_v1.valid_price(row.get("close"))
-                        and not any(row.get(key) for key in ("open_conflict", "close_conflict", "status_conflict"))
-                    ]
-                if name != "corporate_actions" and (
-                    len(visible) != len(universe) or {row["symbol"] for row in visible} != universe
-                ):
-                    continue
-                window.append({"session": day, "rows": [
-                    {key: row[key] for key in _HISTORY_FIELDS[name] if key in row}
-                    for row in sorted(visible, key=lambda row: (row["symbol"], row.get("sequence", 0)))
-                ]})
-                if len(window) == count:
-                    break
-            if len(window) < count:
-                raise ValueError("Insufficient authorized Validation warmup")
-            windows[name] = tuple(reversed(window))
-        history[signal_day] = windows
-    return history
 
 
 def _execute(
@@ -545,7 +419,9 @@ def _execute(
     universe = {symbol for req in package.manifest.data_requirements for symbol in req.universe}
     if any(row["symbol"] not in universe for name in _TABLES[1:] for row in payload[name]):
         raise ValueError("Trailing rows do not match the frozen universe")
-    history = {**warmup, **_history(package, candidate, dev, payload, sessions[1:-1])}
+    history = {**warmup, **authorized_history(
+        package, snapshot.trading_calendar, dev, payload, sessions[1:-1],
+    )}
     data_kind = candidate.runtime_identity["data_kind"]
     options = {
         "partition_name": "trailing", "data_kind": data_kind,
@@ -560,15 +436,9 @@ def _execute(
         **{key: json_value(value) for key, value in candidate.cost_rules.items()},
     }
 
-    def benchmark(_context, submitted, *, history):
-        weights = None if submitted else {package.manifest.benchmark: 1.0}
-        return TargetAllocationIntent(weights=weights), True
-
-    strategy = PrajnaTradeAShareAdapter(decision).run(
-        payload, snapshot.snapshot_id, split.trailing_hash, history_by_session=history, **options,
-    )
-    baseline = PrajnaTradeAShareAdapter(benchmark).run(
-        payload, snapshot.snapshot_id, split.trailing_hash, **options,
+    strategy, baseline = run_research_comparison(
+        package.manifest.benchmark, decision, payload, snapshot.snapshot_id, split.trailing_hash,
+        history_by_session=history, options=options,
     )
     for replay in (strategy, baseline):
         if tuple(row["date"] for row in replay.receipt["equity_curve"]) != sessions:

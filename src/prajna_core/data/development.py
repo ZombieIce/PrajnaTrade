@@ -55,7 +55,7 @@ def visible_rows(
     return result
 
 
-def _status_fields(row: Mapping) -> dict:
+def _status_fields(row: Mapping, *, project_execution: bool) -> dict:
     status = scalar_fields(row, (
         "date", "symbol", "trading_status", "available_at", "is_st",
         "limit_up", "limit_down", "open_available_at", "close_available_at",
@@ -67,10 +67,25 @@ def _status_fields(row: Mapping) -> dict:
     ):
         status["previous_close"] = None
         status.pop("previous_close_available_at", None)
+    if project_execution:
+        # Retain only Development-local facts; no identifiers for source archives
+        # that may also cover dates across the cut. Older projections without
+        # this explicit execution policy keep their original wire identities.
+        status.update(scalar_fields(row, ("execution_blocker", "valuation_basis")))
+        for field in ("open_conflict", "close_conflict", "status_conflict"):
+            if row.get(field):
+                status[field] = True
+        if row.get("status_evidence_id"):
+            status["has_status_evidence"] = True
+        opening = row.get("open_source")
+        if isinstance(opening, Mapping) and opening.get("source") and opening.get("evidence_id"):
+            status["has_opening_evidence"] = True
     if row.get("halt"):
         status["halt"] = scalar_fields(row["halt"], ("start", "end"))
     if row.get("price_limits"):
         status["price_limits"] = scalar_fields(row["price_limits"], ("lower", "upper"))
+        if project_execution and row["price_limits"].get("evidence"):
+            status["has_price_band_evidence"] = True
     return status
 
 
@@ -133,7 +148,9 @@ def materialize_dev_projection(
         ))
         for row in visible_bars
     ]
-    statuses = [_status_fields(row) for row in visible_rows(content["raw_bars"], dev_calendar, daily=True)]
+    raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+    project_execution = any(row.get("execution_price_band_required") for row in raw_statuses)
+    statuses = [_status_fields(row, project_execution=project_execution) for row in raw_statuses]
     actions = [
         scalar_fields(row, (
             "date", "symbol", "type", "sequence", "cash_per_share", "available_at",

@@ -275,27 +275,6 @@ def test_formal_freeze_binds_basket_versions_members_and_costs_without_reserving
     assert runner.quota.path.read_bytes() == ledger_before
 
 
-def test_unimplemented_basket_run_rejects_before_any_reservation_or_trailing_read(basket_metadata):
-    basket, development, policy, runner, round_ = basket_metadata
-    ledger_before = runner.quota.path.read_bytes()
-
-    class Reader:
-        reads = 0
-
-        def read(self, candidate):
-            self.reads += 1
-            pytest.fail("Unsupported configuration must not read Trailing")
-
-    reader = Reader()
-    with pytest.raises(ValueError, match="Monthly equal-weight benchmark execution is not available"):
-        runner.run(round_, basket, development, policy, reader)
-    assert reader.reads == 0
-    assert runner.quota.path.read_bytes() == ledger_before
-    single = replace(basket, manifest=replace(basket.manifest, benchmark=SYMBOL))
-    unchanged = runner.freeze_candidate(single, development, policy)
-    assert round_.gate.reserve(round_.round_id, unchanged).candidate_digest == unchanged.identity
-
-
 def test_formal_rejects_benchmark_outside_the_authorized_pool_before_reservation_or_read(scenario):
     package, development, policy, runner, round_, _ = scenario
 
