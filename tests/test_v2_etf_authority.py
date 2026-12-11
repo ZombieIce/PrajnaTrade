@@ -211,6 +211,46 @@ def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conve
                    for e in evidence)
 
 
+def test_sync_restarts_incomplete_mutable_disclosure_enumeration(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "data"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "560002", "560003", "560004", "159601",
+                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+
+    page_one = responses[SSE_QUERY]["pageHelp"]
+    page_one.update(total=2, pageCount=2)
+    responses[SSE_QUERY, "2"] = None
+    failed = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    report = json.loads(failed.stdout)
+    assert failed.returncode == 2 and report["status"] == "blocked", report
+    assert [params["pageHelp.pageNo"] for path, params, _ in requests
+            if path == SSE_QUERY and params["SECURITY_CODE"] == "560001"] == ["1", "2"]
+
+    # A publisher can correct an earlier page without changing metadata.
+    # After the outage the complete enumeration must use the corrected listing.
+    corrected_pdf = SSE_PDF.replace("_listing.pdf", "_corrected_listing.pdf")
+    responses["/www.sse.com.cn" + corrected_pdf] = responses["/www.sse.com.cn" + SSE_PDF]
+    page_one["data"][0]["URL"] = corrected_pdf
+    responses[SSE_QUERY, "2"] = {"pageHelp": {**page_one, "pageNo": 2, "data": [
+        {**page_one["data"][0], "TITLE": "合成基金例行报告", "URL": SSE_PDF},
+    ]}}
+    requests.clear()
+    recovered = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    report = json.loads(recovered.stdout)
+    assert recovered.returncode == 0 and report["status"] == "ready", report
+    assert [params["pageHelp.pageNo"] for path, params, _ in requests
+            if path == SSE_QUERY and params["SECURITY_CODE"] == "560001"] == ["1", "2"]
+    assert any(path == "/www.sse.com.cn" + corrected_pdf for path, _, _ in requests)
+    assert not any(path in {"/www.sse.com.cn" + SSE_PDF, SZSE_QUERY, ANNUAL} for path, _, _ in requests)
+
+
 @pytest.mark.parametrize("failure", ["empty_disclosures", "truncated_disclosures", "missing_sse_year", "missing_szse_day"])
 def test_incomplete_authority_does_not_publish_coverage(authority, tmp_path, failure):
     responses, _ = authority
