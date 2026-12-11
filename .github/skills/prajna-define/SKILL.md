@@ -13,10 +13,13 @@ Do not ask for historical dates, a warmup period, a hypothesis or a brief.
 ## Preview, then confirm
 
 Use the configured workspace Python with PrajnaTrade installed (or `PYTHONPATH`
-pointing to the platform's `src`). Resolve the existing external Strategy
-Workspace from `--strategies-root` / `PRAJNA_STRATEGIES_DIR`; never write private
-strategies in the public platform repository. Workspace initialization and
-client skill registration belong to setup, not this skill.
+pointing to the platform's `src`). Define uses the Strategy Workspace recorded
+by [setup](../../../docs/workspace-setup.md) when run from the outer research
+workspace or one of its subdirectories. Use `--workspace` to select another
+outer workspace. For a standalone external strategies directory, pass
+`--strategies-root` or set `PRAJNA_STRATEGIES_DIR`. Keep private strategies
+outside the public platform repository. Setup handles workspace initialization
+and client skill registration.
 
 Run the public command **without `--confirm` first**, substituting the confirmed
 pool. This reproducible example is synthetic only, not market evidence;

@@ -75,6 +75,46 @@ def test_pool_and_frequency_preview_then_confirm_a_registry_accepted_package(tmp
     assert list(data.iterdir()) == []
 
 
+def test_define_discovers_recorded_strategy_root_from_nested_directory(tmp_path, monkeypatch):
+    workspace = tmp_path / "research"
+    platform = workspace / "PrajnaTrade"
+    nested = platform / "nested"
+    nested.mkdir(parents=True)
+    strategies = tmp_path / "my-strategies"
+    strategies.mkdir()
+    other = tmp_path / "other-strategies"
+    other.mkdir()
+    state = workspace / ".prajna" / "workspace.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({
+        "schema_version": 1,
+        "repository": "synthetic-platform",
+        "revision": "a" * 40,
+        "roots": {
+            "platform": str(platform),
+            "strategies": str(strategies),
+            "data": str(workspace / "PrajnaData"),
+            "environment": str(workspace / ".venv"),
+        },
+    }))
+    monkeypatch.delenv("PRAJNA_WORKSPACE_DIR", raising=False)
+    monkeypatch.setenv("PRAJNA_STRATEGIES_DIR", str(other))
+    args = ("--pool", "SYNTHETIC_ETF_A", "--frequency", "1d")
+
+    preview = module_cli(DEFINE, *args, cwd=nested)
+    assert preview.returncode == 0, preview.stderr
+    assert not list(strategies.iterdir())
+
+    conflict = module_cli(DEFINE, *args, "--strategies-root", str(other), cwd=nested)
+    assert conflict.returncode == 2
+    assert "Cannot change recorded strategies root" in conflict.stderr
+
+    confirmed = module_cli(DEFINE, *args, "--confirm", cwd=nested)
+    assert confirmed.returncode == 0, confirmed.stderr
+    assert (strategies / "etf_daily" / "manifest.yaml").is_file()
+    assert not list(other.iterdir())
+
+
 def test_automatic_history_handoff_never_replaces_explicit_dates_or_warmup(tmp_path):
     strategies = tmp_path / "PrajnaStrategies"
     strategies.mkdir()

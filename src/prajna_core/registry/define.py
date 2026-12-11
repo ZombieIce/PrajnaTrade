@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import yaml
 
 from prajna_core.contracts import DataRequirement, StrategyManifest
+from prajna_core.workspace import resolve_workspace
 
 from .packages import load_package, scan_packages, strategies_root
 
@@ -59,6 +60,7 @@ def define_manifest(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", help="Outer research workspace")
     parser.add_argument("--strategies-root", help="Existing external Strategy Workspace")
     parser.add_argument("--pool", nargs="+", required=True, help="Space-separated ETF symbols")
     parser.add_argument("--frequency", required=True, help="Daily ETF bars: 1d")
@@ -67,7 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--confirm", action="store_true", help="Create the previewed package")
     args = parser.parse_args(argv)
     try:
-        root = strategies_root(args.strategies_root)
+        if args.strategies_root is not None and not args.strategies_root.strip():
+            raise ValueError("--strategies-root must name an existing external directory")
+        workspace = resolve_workspace(args.workspace, strategies_root=args.strategies_root)
+        root = strategies_root(workspace.strategies)
         manifest = define_manifest(args.pool, args.frequency, strategy_id=args.strategy_id)
         destination = root / manifest.strategy_id
         if (
