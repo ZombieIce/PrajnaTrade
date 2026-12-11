@@ -32,6 +32,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         prior_history: tuple[list[str], list[dict]] | None = None,
         scoring_start: str | None = None, schema_version: int | None = None,
         stock_pool: Mapping[str, Any] | None = None, opening_account: dict[str, Any] | None = None,
+        check_open_evidence: bool = False,
     ) -> RuntimeReplay:
         """Use authorized V1 partition inputs; return native accounting evidence unchanged."""
         if execution_rule_version not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES):
@@ -45,7 +46,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 row, require_band=automatic_etf or bool(row.get("execution_price_band_required")),
                 # The V2 automatic-history PIT rule applies to both
                 # authorized slices. Leave the frozen non-ETF rules intact.
-                check_availability=partition_name == "discovery" or band_policy,
+                check_availability=partition_name == "discovery" or band_policy or check_open_evidence,
             )
             for row in data["raw_bars"]
         }

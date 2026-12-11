@@ -72,11 +72,11 @@ def materialize(workspace, data):
     )
 
 
-def discover(workspace, dev, name, *, initial_cash=10000):
+def discover(workspace, dev, name, *, initial_cash=10000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({
         "runtime_revision": "synthetic-basket-v1", "initial_cash": initial_cash,
-        "transaction_cost_bps": 0, "stock_pool": POOL,
+        "transaction_cost_bps": 0, "stock_pool": POOL, "trading_cost_policy": trading_cost_policy,
     }))
     result = module_cli(
         "prajna_core.data", "discover", "--strategies-root", workspace / "PrajnaStrategies",
@@ -186,3 +186,172 @@ def test_month_end_initial_signal_freezes_next_month_and_does_not_rebalance_agai
     assert [(row["date"], row["execution_date"]) for row in replay["benchmark"]["signals"]] == [
         ("2024-01-31", "2024-02-01"),
     ]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_delayed_leg_only_completes_its_frozen_target(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {
+        (days[1], A): (10, 6), (days[2], A): (6, 6), (days[2], B): (5, 5),
+    })
+    for row in data["raw_bars"]:
+        if (row["date"], row["symbol"]) == (days[1], B):
+            row["open"] = None
+    _, replay = discover(workspace, materialize(workspace, data), "delayed")
+    benchmark = replay["benchmark"]
+    first_open, recovered = benchmark["equity_curve"][1:3]
+    assert first_open["holdings"][A]["quantity"] == 500
+    assert first_open["holdings"][B]["quantity"] == 0
+    assert first_open["cash"] == 5000
+    assert recovered["holdings"][A]["quantity"] == 500
+    assert recovered["holdings"][B]["quantity"] == 1000
+    assert recovered["cash"] == 0
+    assert [(row["date"], row["symbol"], row["quantity"]) for row in benchmark["fills"][:2]] == [
+        (days[1], A, 500), (days[2], B, 1000),
+    ]
+
+_MINIMUM_COMMISSION = {
+    "version": "dated-trading-cost-v1",
+    "schedule": [{
+        "policy_id": "synthetic-minimum", "effective_from": "2024-01-01",
+        "minimum_commission": 5, "commission_rate": 0, "transfer_fee_rate": 0,
+        "buy_tax_rate": 0, "sell_tax_rate": 0,
+    }],
+}
+
+
+@pytest.mark.isolation
+@MACOS
+def test_month_end_replaces_old_pending_leg_before_a_blocked_open(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {(days[4], B): (5, 5), (days[5], A): (20, 20), (days[5], B): (5, 5)})
+    for row in data["raw_bars"]:
+        if row["symbol"] == B and row["date"] in days[1:4] or (row["date"], row["symbol"]) == (days[4], A):
+            row["open"] = None
+    _, replay = discover(workspace, materialize(workspace, data), "month-expiry")
+    benchmark = replay["benchmark"]
+    assert benchmark["cancellations"] == [{
+        "date": days[4], "cycle": "2024-01", "symbol": B, "target_amount": 5000,
+        "target_position_quantity": None, "remaining_order_quantity": None,
+        "reason": "replaced_by_new_month",
+    }]
+    assert not [row for row in benchmark["fills"] if row["date"] == days[4]]
+    blocked = next(row for row in benchmark["order_attempts"] if row["date"] == days[4])
+    assert {row["reason"] for row in blocked["lot_orders"]} == {"equity_basis_unknown"}
+    assert [(row["symbol"], row["side"], row["quantity"]) for row in benchmark["fills"]
+            if row["date"] == days[5]] == [(A, "sell", 200), (B, "buy", 1500)]
+    assert benchmark["equity_curve"][5]["cash"] == 1500
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_commission_consumes_buying_power_without_preferential_lots(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {(days[2], A): (5, 5), (days[2], B): (7, 7)})
+    dev = materialize(workspace, data)
+    _, replay = discover(workspace, dev, "commission", initial_cash=2000, trading_cost_policy=_MINIMUM_COMMISSION)
+    package = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
+    source = package.read_text()
+    prefix, separator, benchmark = source.partition("benchmark:\n")
+    package.write_text(prefix + separator + benchmark.replace(f"- {A}\n  - {B}\n", f"- {B}\n  - {A}\n"))
+    assert package.read_text() != source
+    _, reversed_ = discover(workspace, dev, "reversed", initial_cash=2000, trading_cost_policy=_MINIMUM_COMMISSION)
+    benchmark = replay["benchmark"]
+    assert benchmark["fills"] == reversed_["benchmark"]["fills"]
+    first = benchmark["order_attempts"][0]
+    assert first["status"] == "not_filled"
+    assert [(row["symbol"], row["remaining_order_quantity"], row["reason"]) for row in first["lot_orders"]] == [
+        (A, 100, "cash_constrained"), (B, 100, "cash_constrained"),
+    ]
+    assert [(row["date"], row["symbol"], row["quantity"], row["fee"]) for row in benchmark["fills"][:2]] == [
+        (days[2], A, 100, 5), (days[2], B, 100, 5),
+    ]
+    assert benchmark["equity_curve"][2]["cash"] == 790
+
+
+
+@pytest.mark.isolation
+@MACOS
+def test_formal_preserves_target_shares_across_fee_shortfall_and_late_leg(workspace):
+    jan = date(2024, 1, 4)
+    days = tuple((jan + timedelta(days=i)).isoformat() for i in range(31) if (jan + timedelta(days=i)).weekday() < 5)
+    split = len(days) * 7 // 10
+    assert days[split:split + 4] == ("2024-01-25", "2024-01-26", "2024-01-29", "2024-01-30")
+    data = panel(days, {
+        (day, symbol): (price, price) for day in days[split + 2:] for symbol, price in ((A, 5), (B, 7))
+    })
+    for row in data["raw_bars"]:
+        if (row["date"], row["symbol"]) == (days[split + 2], B):
+            row["status_available_at"] = days[split + 2] + "T10:01:00+08:00"
+    for row in data["raw_bars"]:
+        if (row["date"], row["symbol"]) == (days[split + 3], B):
+            row.update(open=8, high=8)
+    dev = materialize(workspace, data)
+    package = load_package(workspace / "PrajnaStrategies/etf_daily")
+    policy = ValidationPolicy(
+        runtime_revision="synthetic-basket-fees", initial_cash=2000, transaction_cost_bps=0,
+        stock_pool=POOL, trading_cost_policy=_MINIMUM_COMMISSION,
+    )
+    formal = FormalValidation(workspace / "PrajnaData/trusted_store")
+    round_ = formal.quota.open_round(direction_key="synthetic-basket-delay", auto_validation_limit=1,
+                                    data_snapshot=dev.snapshot)
+
+    class TrustedFixtureReader:
+        def read(self, candidate):
+            return {name: [row for row in rows if row["date"] in days[split:]] for name, rows in data.items()}
+
+    result = formal.run(round_, package, dev, policy, TrustedFixtureReader())
+    assert result.receipt.metrics["benchmark_return"] == pytest.approx(-0.055)
+    assert result.receipt.metrics["strategy_return"] == pytest.approx(0.0)
+    assert result.receipt.scoring_sessions == days[split:]
+    assert "low_fill_completion" in result.receipt.failure_codes
+    assert "2024-01-30" not in json.dumps(result.summary.to_json())
+
+
+@pytest.mark.isolation
+@MACOS
+def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    c = SYMBOLS[2]
+    prices = {(day, A): (30, 30) for day in days[3:]}
+    prices.update({(day, c): (5, 5) for day in days[3:]})
+    dev = materialize(workspace, panel(days, prices))
+    package = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
+    source = package.read_text()
+    prefix, separator, benchmark = source.partition("benchmark:\n")
+    package.write_text(prefix + separator + benchmark.replace(f"- {B}\n", f"- {B}\n  - {c}\n", 1))
+    cost_rules = {
+        **_MINIMUM_COMMISSION,
+        "schedule": [
+            {**_MINIMUM_COMMISSION["schedule"][0], "minimum_commission": 0},
+            {**_MINIMUM_COMMISSION["schedule"][0], "policy_id": "synthetic-february",
+             "effective_from": days[3], "minimum_commission": 2000},
+        ],
+    }
+    _, replay = discover(workspace, dev, "proportional", initial_cash=30000, trading_cost_policy=cost_rules)
+    baseline = replay["benchmark"]
+    trades = [row for row in baseline["fills"] if row["date"] == days[4]]
+    assert [(row["symbol"], row["side"], row["quantity"], row["fee"]) for row in trades] == [
+        (A, "sell", 500, 2000), (B, "buy", 200, 2000), (c, "buy", 1300, 2000),
+    ]
+    # 13,000 sale funds were split 1:2 over the 5,000 / 10,000 raw deficits.
+    # After minimum commissions and lot truncation, spending is 4,000 + 8,500.
+    point = baseline["equity_curve"][4]
+    assert point["cash"] == 500 and point["nav"] == 39000
+    attempt = next(row for row in baseline["order_attempts"] if row["date"] == days[4])
+    assert {row["symbol"]: row["remaining_order_quantity"] for row in attempt["lot_orders"]} == {
+        A: 0, B: 300, c: 700,
+    }

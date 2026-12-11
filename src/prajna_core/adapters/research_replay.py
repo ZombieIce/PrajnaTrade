@@ -12,6 +12,7 @@ from . import legacy_v1
 from .a_share import PrajnaTradeAShareAdapter
 from .decision_runtime import DailyHistory, RuntimeDecision
 from .ml4t_research import ML4TResearchAdapter
+from .monthly_benchmark import run_monthly_benchmark
 
 _HISTORY_FIELDS = {
     "bars": ("symbol", "open", "high", "low", "close", "volume"),
@@ -165,37 +166,17 @@ def run_research_comparison(
             return TargetAllocationIntent(), state
         return decision(context, state, history=history)
 
-    if isinstance(benchmark, MonthlyEqualWeightBenchmark):
-        benchmark_decision = _MonthlyAllocation(benchmark)
+    monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
+    strategy = PrajnaTradeAShareAdapter(candidate_at_close).run(
+        payload, snapshot_id, content_digest, history_by_session=history_by_session,
+        check_open_evidence=monthly, **options,
+    )
+    if monthly:
+        baseline = run_monthly_benchmark(benchmark, payload, snapshot_id, content_digest, options=options)
     else:
         def benchmark_decision(_context, submitted, *, history):
             weights = None if submitted else {benchmark: 1.0}
             return TargetAllocationIntent(weights=weights), True
 
-    strategy = PrajnaTradeAShareAdapter(candidate_at_close).run(
-        payload, snapshot_id, content_digest, history_by_session=history_by_session, **options,
-    )
-    baseline = PrajnaTradeAShareAdapter(benchmark_decision).run(payload, snapshot_id, content_digest, **options)
+        baseline = PrajnaTradeAShareAdapter(benchmark_decision).run(payload, snapshot_id, content_digest, **options)
     return strategy, baseline
-
-
-class _MonthlyAllocation:
-    """The basket calendar is independent of the candidate's decisions."""
-
-    def __init__(self, benchmark: MonthlyEqualWeightBenchmark):
-        self._weights = {symbol: 1 / len(benchmark.constituents) for symbol in benchmark.constituents}
-
-    def __call__(self, context, state, *, history):
-        if state is None:
-            return TargetAllocationIntent(weights=self._weights, purpose="initial"), {"built_month": None}
-        if state["built_month"] is None:
-            # The all-cash account has a reliable first opening valuation. Record
-            # the actual execution month, not the close that requested building.
-            attempt = context.previous_order_attempted
-            if attempt is None:
-                return TargetAllocationIntent(), state
-            state = {"built_month": attempt["date"][:7]}
-        month = context.signal_date[:7]
-        if context.month_session == 1 and month != state["built_month"]:
-            return TargetAllocationIntent(weights=self._weights, purpose="monthly", cycle=month), state
-        return TargetAllocationIntent(), state
