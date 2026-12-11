@@ -431,7 +431,7 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     args = (*roots, "--strategy", "etf_daily")
     incomplete = module_cli("prajna_core.data", "sync", *args,
                             "--collected-at", "2025-01-11T15:20:00+08:00", cwd=tmp_path)
-    assert incomplete.returncode == 0, incomplete.stdout or incomplete.stderr
+    assert incomplete.returncode == 2, incomplete.stdout or incomplete.stderr
     assert json.loads(incomplete.stdout)["symbols"]["560001"]["missing_dates"] == [day]
 
     responses[key].append(quote)
@@ -439,16 +439,18 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     collected = "2025-01-11T15:29:00+08:00"
     requests.clear()
     recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", collected, cwd=tmp_path)
-    assert recovered.returncode == 0, recovered.stdout or recovered.stderr
+    assert recovered.returncode == 2, recovered.stdout or recovered.stderr
     receipt = json.loads(recovered.stdout)
     assert receipt["symbols"]["560001"]["missing_dates"] == []
+    assert receipt["status"] == "valuation_incomplete"
+    artifact = receipt["exploratory"]
     assert [query["param"].split(",")[:4] for path, query, _ in requests if path.endswith("/fqkline/get")] == [
         ["sh560001", "day", day, day]
     ]
-    build = data / "market_data/auto_history/builds" / receipt["build_id"] / "raw_bars.parquet"
+    build = data / "market_data/auto_history/builds" / artifact["build_id"] / "raw_bars.parquet"
     raw = next(row for row in pq.read_table(build).to_pylist() if row["symbol"] == "560001" and row["date"] == day)
     assert raw["open"] == 1.001 and raw["available_at"] == collected
-    dev = data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet"
+    dev = data / "dev_snapshots" / artifact["dev_snapshot_id"] / "bars.parquet"
     assert not any(row["symbol"] == "560001" and row["date"] == day for row in pq.read_table(dev).to_pylist())
     status = pq.read_table(dev.with_name("trading_status.parquet")).to_pylist()
     next_day = next(row for row in status if row["symbol"] == "560001" and row["date"] == "2025-01-07")
@@ -457,10 +459,10 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
 
     requests.clear()
     replay = tmp_path / "ReplayData"
-    result = module_cli("prajna_core.data", "rebuild", *roots, "--build", receipt["build_id"],
+    result = module_cli("prajna_core.data", "rebuild", *roots, "--build", artifact["build_id"],
                         "--replay-data-root", replay, cwd=tmp_path)
     assert result.returncode == 0, result.stdout or result.stderr
-    assert json.loads(result.stdout)["build_id"] == receipt["build_id"]
+    assert json.loads(result.stdout)["build_id"] == artifact["build_id"]
     replayed = replay / build.relative_to(data)
     assert pq.read_table(replayed).to_pylist() == pq.read_table(build).to_pylist()
     assert not requests
@@ -529,3 +531,87 @@ def test_outage_keeps_incremental_prices_and_existing_build(authority, tmp_path)
     assert unchanged.returncode == 0, unchanged.stdout
     assert json.loads(unchanged.stdout)["build_id"] == latest["build_id"]
     assert not requests
+
+
+def test_complete_calendar_and_traded_closes_survive_a_halt_source_outage(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    pools = ["560001", "560002", "560003", "560004", "159601"]
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", *pools, "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    roots = ("--strategies-root", strategies, "--data-root", data)
+    args = (*roots, "--strategy", "etf_daily")
+    first = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    assert first.returncode == 0, first.stdout
+    old = json.loads(first.stdout)
+    old_manifest = data / "market_data/auto_history/builds" / old["build_id"] / "manifest.json"
+    first_bytes = old_manifest.read_bytes()
+    del responses["/www.szse.cn/api/report/ShowReport/data"]
+    for code in ("sh560001", "sz159601"):
+        responses["test_quotes", code].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+
+    result = module_cli("prajna_core.data", "sync", *args,
+                        "--collected-at", "2025-01-08T15:45:00+08:00", cwd=tmp_path)
+    receipt = json.loads(result.stdout)
+    assert result.returncode == 0, receipt
+    assert receipt["status"] == "scoring_only"
+    assert receipt["evidence_quality"]["full_interval_scoring"] is True
+    assert receipt["previous_ready"]["build_id"] == old["build_id"]
+    assert old_manifest.read_bytes() == first_bytes
+    assert receipt["evidence_quality"]["status_coverage"]["159601"] == "unknown"
+    statuses = data / "dev_snapshots" / receipt["dev_snapshot_id"] / "trading_status.parquet"
+    day = "2025-01-06"
+    szse, = [r for r in pq.read_table(statuses).to_pylist() if r["symbol"] == "159601" and r["date"] == day]
+    assert szse["trading_status"] == "unknown"
+    marks = pq.read_table(statuses.with_name("bars.parquet")).to_pylist()
+    close, = [r for r in marks if r["symbol"] == "159601" and r["date"] == day]
+    assert close["open"] is None and close["close"] == 1.002
+
+    requests.clear()
+    replay = module_cli("prajna_core.data", "rebuild", *roots, "--build", receipt["build_id"],
+                        "--replay-data-root", tmp_path / "replay", cwd=tmp_path)
+    assert replay.returncode == 0, replay.stdout
+    assert json.loads(replay.stdout)["build_id"] == receipt["build_id"]
+    assert not requests
+
+
+
+def test_missing_holding_valuation_does_not_replace_ready_build(authority, tmp_path):
+    responses, _ = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "560002", "560003", "560004", "159601",
+                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    roots = ("--strategies-root", strategies, "--data-root", data)
+    args = (*roots, "--strategy", "etf_daily")
+    first = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    assert first.returncode == 0, first.stdout
+    old = json.loads(first.stdout)
+    projection = data / "dev_snapshots" / old["dev_snapshot_id"] / "projection.json"
+    old_bytes = projection.read_bytes()
+    for code in ("sh560001", "sh560002", "sh560003", "sh560004", "sz159601"):
+        if code in ("sh560001", "sz159601"):
+            responses["test_quotes", code].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+        responses["test_quotes", code].append(["2025-01-09", "1.001", "1.002", "1.003", "1.000", "100"])
+    responses["test_quotes", "sh560001"] = [
+        row for row in responses["test_quotes", "sh560001"] if row[0] != "2025-01-08"
+    ]
+
+    result = module_cli("prajna_core.data", "sync", *args, "--collected-at", "2025-01-09T15:45:00+08:00", cwd=tmp_path)
+    report = json.loads(result.stdout)
+    assert report["status"] == "valuation_incomplete"
+    assert report["previous_ready"]["build_id"] == old["build_id"]
+    assert report["common_interval"]["end"] == "2025-01-09"
+    assert report["symbols"]["560001"]["missing_dates"] == ["2025-01-08"]
+    assert report["evidence_quality"]["full_interval_scoring"] is False
+    assert "build_id" not in report and "dev_snapshot_id" not in report
+    assert report["exploratory"]["build_id"] != old["build_id"]
+    assert projection.read_bytes() == old_bytes

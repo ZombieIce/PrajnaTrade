@@ -117,6 +117,7 @@ def acquire_supporting_archive(
 def replay_supporting_archive(
     requirement: DataRequirement, destination: Path, *, data_kind: str, receipts: list[dict],
     archived: Callable[[dict], bytes], collected_at: str | None = None,
+    unavailable_halts: frozenset[str] = frozenset(),
 ) -> Path:
     """Run the same venue parsers over a frozen, exhaustive request transcript, without transport."""
     if not receipts or data_kind not in ("synthetic", "real"):
@@ -127,18 +128,29 @@ def replay_supporting_archive(
     cutoff = legacy_v1.evidence_instant(collected_at, "authority availability")
 
     def fetch_original(url, params, body, descriptor):
-        if not pending:
-            raise ValueError(f"Archived authority transcript is missing a request to {url}.")
+        if not pending or _request_descriptor(pending[0]) != descriptor:
+            if descriptor["kind"] == "etf_halt_page" and params.get("txtDmorjc") in unavailable_halts:
+                raise ValueError("Trading halt request was unavailable in the frozen transcript.")
+            raise ValueError(f"Archived authority request differs from replay: {url}.")
         receipt = pending.popleft()
-        expected = _request_descriptor(receipt)
         stamp = legacy_v1.evidence_instant(receipt["collected_at"], "authority receipt availability")
-        if expected != descriptor or stamp > cutoff or (not combined and receipt["collected_at"] != collected_at):
+        if stamp > cutoff or (not combined and receipt["collected_at"] != collected_at):
             raise ValueError(f"Archived authority request differs from replay: {url}.")
         return archived(receipt)
 
-    result = _support_archive(requirement, destination, collected_at, data_kind, fetch_original)
-    if pending:
-        raise ValueError("Archived authority transcript contains unused requests.")
+    missing = set()
+
+    def verify_failure(subject, kind, problem):
+        if kind != "trading_halts" or subject not in unavailable_halts:
+            raise ValueError(problem)
+        missing.add(subject)
+
+    result = _support_archive(
+        requirement, destination, collected_at, data_kind, fetch_original,
+        on_failure=verify_failure if unavailable_halts else None,
+    )
+    if pending or missing != unavailable_halts:
+        raise ValueError("Archived authority transcript differs from its recorded coverage.")
     return result
 
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
-    "planned": 0, "ready": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0,
+    "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0,
     "pending_publication": 3, "retryable_failure": 3,
 }
 

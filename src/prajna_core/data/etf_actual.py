@@ -33,7 +33,7 @@ def _quote_rows(evidence):
     return quotes
 
 
-def _coverage(evidence, histories):
+def _coverage(evidence, histories, unavailable_halts):
     authority = {}
     for item in evidence:
         if item.metadata["kind"] != "trading_status":
@@ -48,8 +48,8 @@ def _coverage(evidence, histories):
         ):
             raise ValueError(f"{symbol}: unproven official trading-halt and action coverage.")
         authority[symbol] = item
-    if set(authority) != set(histories):
-        raise ValueError("Actual-open replay requires enumerated venue authority for every symbol.")
+    if set(authority) != set(histories) - unavailable_halts or unavailable_halts - set(histories):
+        raise ValueError("Actual-open replay requires enumerated venue authority except declared halt outages.")
     return authority
 
 
@@ -128,6 +128,19 @@ def _priced_day(row, candidates, prior):
     }
 
 
+def _status_unknown_mark(row, candidates):
+    observed = _priced_day(row, candidates, None)
+    if row.get("status_conflict") or row.get("close_conflict"):
+        raise ValueError("conflicting_trading_status")
+    if not available_by(observed["close_available_at"], session_cutoff(row["date"])):
+        raise ValueError("quote_available_after_session")
+    return {
+        **observed, "trading_status": "unknown", "open": None,
+        "valuation_basis": "observed_close_status_unverified",
+        "availability_evidence": ";".join(observed["evidence_ids"]),
+    }
+
+
 def retain_observed_valuations(rows, quality, evidence):
     """Keep a validated historical close without granting trading eligibility."""
     quotes = _quote_rows(evidence)
@@ -144,15 +157,9 @@ def retain_observed_valuations(rows, quality, evidence):
                       "missing_exchange_price_reference", "missing_raw_previous_close"}:
             continue
         try:
-            observed = _priced_day(row, quotes.get(key, []), None)
+            row.update(_status_unknown_mark(row, quotes.get(key, [])))
         except ValueError:
             continue
-        if not available_by(observed["close_available_at"], session_cutoff(row["date"])):
-            continue
-        # Raw provider bytes retain the OHLC. The normalized row has a close
-        # observation but deliberately no possible execution price.
-        row.update(observed, open=None, valuation_basis="observed_close_status_unverified",
-                   availability_evidence=";".join(observed["evidence_ids"]))
         for name in ("gaps", "market_export_blockers"):
             quality[name][:] = [gap for gap in quality[name] if (gap["symbol"], gap["date"]) != key]
 
@@ -176,9 +183,9 @@ def bind_prior_close_availability(bars: list[dict]) -> None:
             anchors.pop(symbol, None)
 
 
-def replay_actual_etf(pool, evidence, *, data_kind, histories):
+def replay_actual_etf(pool, evidence, *, data_kind, histories, unavailable_halts=frozenset()):
     """Reuse legacy evidence validation, not its requirement for fabricated daily limit/status fields."""
-    authority = _coverage(evidence, histories)
+    authority = _coverage(evidence, histories, unavailable_halts)
     quotes = _quote_rows(evidence)
     first, last = min(v[0] for v in histories.values()), max(v[-1] for v in histories.values())
     calendar, raw_bars, quality = legacy_v1.normalize_provider_market(
@@ -194,7 +201,11 @@ def replay_actual_etf(pool, evidence, *, data_kind, histories):
         candidates = quotes.pop((symbol, day), [])
         if (symbol, day) not in hard:
             try:
-                row, prior[symbol] = _normalized_day(row, candidates, authority[symbol], prior.get(symbol))
+                if symbol in unavailable_halts:
+                    row = _status_unknown_mark(row, candidates)
+                    prior.pop(symbol, None)
+                else:
+                    row, prior[symbol] = _normalized_day(row, candidates, authority[symbol], prior.get(symbol))
             except ValueError as error:
                 gaps.append(_gap(symbol, day, str(error), row["evidence_ids"]))
                 prior.pop(symbol, None)

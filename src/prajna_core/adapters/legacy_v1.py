@@ -65,6 +65,7 @@ from prajnatrade.market_replay import confirmed_sessions as confirmed_sessions
 from prajnatrade.market_replay import normalize_provider_market as normalize_provider_market
 from prajnatrade.report_io import write_text_atomic as write_text_atomic
 from prajnatrade.snapshot import stock_pool_lots as stock_pool_lots
+from prajnatrade.snapshot_baseline import is_executable_open as is_executable_open
 from prajnatrade.snapshot_baseline import run_partition_strategy as run_partition_strategy
 from prajnatrade.trading_status import ACTUAL_OPEN_LOT_RULES as ACTUAL_OPEN_LOT_RULES
 from prajnatrade.trading_status import ACTUAL_OPEN_RULES as ACTUAL_OPEN_RULES

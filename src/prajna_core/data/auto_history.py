@@ -37,6 +37,7 @@ from prajna_core.data.requirement_sync import (
     load_supporting_archive,
     validate_factor_events,
 )
+from prajna_core.market.etf_execution import execution_ineligibility
 from prajna_core.market.etf_valuation import PROVISIONAL_BASIS
 from prajna_core.market.pit import available_by, session_cutoff
 
@@ -453,20 +454,9 @@ def _evidence_quality(plan, rows, quality, marks, *, blocked=False):
         else:
             valuation = "unscorable"
             unscorable.append({"symbol": symbol, "date": day})
-        if status == "unknown":
-            execution = "status_unverified"
-        elif status == "suspended":
-            execution = "suspended"
-        elif not available_by(stamp, session_cutoff(day)):
-            execution = "price_not_available"
-        elif row.get("status_available_at") and not available_by(
-            row["status_available_at"], session_cutoff(day, opening=True),
-        ):
-            execution = "status_not_available"
-        elif row.get("execution_price_band_required") and not row.get("price_limits"):
-            execution = "price_band_unverified"
-        else:
-            execution = "eligible"
+        execution = execution_ineligibility(
+            row, require_band=bool(row.get("execution_price_band_required")), check_availability=True,
+        ) or "eligible"
         execution_counts[execution] += 1
         if execution not in ("eligible", "price_band_unverified") or valuation != "observed_close":
             exceptions.append({"symbol": symbol, "date": day, "valuation": valuation, "execution": execution})
@@ -746,7 +736,14 @@ def sync_history(
                 ) else "unverified" for symbol in plan.histories}
             },
         }
-        if authority_issues or plan.blockers:
+        unavailable_halts = frozenset(
+            item["symbol"] for item in authority_issues if item["source_kind"] == "trading_halts"
+        )
+        if authority_issues:
+            report["source_failures"] = [
+                {**issue, "blocking": issue["source_kind"] != "trading_halts"} for issue in authority_issues
+            ]
+        if plan.blockers or any(item["source_kind"] != "trading_halts" for item in authority_issues):
             return report_plan({"status": "blocked", **report, "stage": "authority" if authority_issues else "coverage",
                                 "blockers": [*authority_issues, *plan.blockers]})
         waiting = {row["acquisition"] for row in report["symbols"].values()} - {"acquired", "reused"}
@@ -757,7 +754,9 @@ def sync_history(
             return {"status": "coverage_updated", **report, "blockers": []}
         all_evidence = provider_build.sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
         factors = {symbol: ledger.factors(symbol) for symbol in plan.histories}
-        rows, quality, marks, blockers = _replay(plan, all_evidence, factors, live, writer, layered=True)
+        rows, quality, marks, blockers = _replay(
+            plan, all_evidence, factors, live, writer, layered=True, unavailable_halts=unavailable_halts,
+        )
         layer = report["evidence_quality"]
         ready_quality = _evidence_quality(plan, rows, quality, marks, blocked=bool(blockers))
         ready_quality["corporate_actions"].update(layer["corporate_actions"])
@@ -779,6 +778,8 @@ def sync_history(
         }
         if live:
             build["authority_collected_at"] = authority_stamp
+        if unavailable_halts:
+            build["unavailable_halts"] = sorted(unavailable_halts)
         build_id = publish_history_build(writer.root, build, snapshot)
         common = plan.common
         development = materialize_dev_projection(
@@ -786,18 +787,22 @@ def sync_history(
             dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
             history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
         )
-        return report_plan({
-            "status": "ready", **report, "build_id": build_id, "snapshot_id": build["snapshot_id"],
+        artifact = {
+            "build_id": build_id, "snapshot_id": build["snapshot_id"],
             "dev_snapshot_id": development.projection.dev_snapshot_id,
             "development": _span(development.projection.dev_calendar),
-        })
+        }
+        if not ready_quality["full_interval_scoring"]:
+            return report_plan({"status": "valuation_incomplete", **report, "exploratory": artifact})
+        return report_plan({"status": "scoring_only" if unavailable_halts else "ready", **report, **artifact})
 
 
 
-def _replay(plan, evidence, factors, live, writer, *, layered=False):
+def _replay(plan, evidence, factors, live, writer, *, layered=False, unavailable_halts=frozenset()):
     if live:
         rows, quality = replay_actual_etf(
             plan.stock_pool, evidence, data_kind=plan.data_kind, histories=plan.histories,
+            unavailable_halts=unavailable_halts,
         )
     else:
         rows, quality = legacy_v1.replay(
@@ -848,6 +853,7 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
                        build["data_kind"], histories, [])
     source_reader = provider_build.ProviderBuildWriter(source)
     evidence = [legacy_v1.Evidence(meta, json.loads(source_reader.archived(meta))) for meta in build["evidence"]]
+    unavailable_halts = frozenset(build.get("unavailable_halts", ()))
     if build["authority_mode"]:
         fields = dict(build["requirement"])
         if isinstance(fields["history_range"], dict):
@@ -858,7 +864,7 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
             replayed = replay_supporting_archive(
                 require, directory / "incoming", data_kind=build["data_kind"],
                 receipts=build["authority_raw"], archived=source_reader.archived,
-                collected_at=build.get("authority_collected_at"),
+                collected_at=build.get("authority_collected_at"), unavailable_halts=unavailable_halts,
             )
             archive, _ = load_supporting_archive(replayed, require)
             rebuilt = [legacy_v1.content_evidence(item) for item in legacy_v1.read_evidence_inputs(
@@ -869,6 +875,7 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
             raise ValueError("Archived original venue responses do not reproduce the authority evidence.")
     rows, quality, marks, blockers = _replay(
         plan, evidence, build["factors"], build["authority_mode"], source_reader, layered=build["schema_version"] >= 4,
+        unavailable_halts=unavailable_halts,
     )
     if blockers or rows != build["rows"] or quality != build["quality"] or _strategy_snapshot(plan, rows, marks) != snapshot:
         raise ValueError("Replayed evidence did not reproduce the immutable automatic-history Build.")

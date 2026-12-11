@@ -269,7 +269,7 @@ def test_missing_latest_bar_waits_for_publication_without_a_snapshot(workspace, 
     del market.quotes["515080", SESSIONS[-1]]
     server.calls.clear()
     code, report = sync(workspace, server, source)
-    assert code == 0, report
+    assert code == 2 and report["status"] == "valuation_incomplete", report
     assert server.calls == [("515080", SESSIONS[-1], SESSIONS[-1])]
 
 
@@ -286,7 +286,7 @@ def test_quality_retains_unknown_sessions_with_disclosed_provisional_marks(works
     source = market.supporting_archive(workspace / "incoming")
 
     code, report = sync(workspace, provider(market), source)
-    assert code == 0, report
+    assert code == 2 and report["status"] == "valuation_incomplete", report
     assert report["quality"]["counts"] == {
         "valid": 86, "zero_volume": 1, "missing": 1, "stale": 1, "unusual_jump": 1, "suspended": 1,
     }
@@ -307,7 +307,7 @@ def test_quality_retains_unknown_sessions_with_disclosed_provisional_marks(works
          "source_available_at": f"{SESSIONS[7]}T15:31:00+08:00"}
         for day in SESSIONS[8:9]
     ]
-    status = pq.read_table(workspace / "PrajnaData/dev_snapshots" / report["dev_snapshot_id"] / "trading_status.parquet")
+    status = pq.read_table(workspace / "PrajnaData/dev_snapshots" / report["exploratory"]["dev_snapshot_id"] / "trading_status.parquet")
     statuses = {(row["symbol"], row["date"]): row["trading_status"] for row in status.to_pylist()}
     assert statuses["511260", SESSIONS[8]] == statuses["511260", SESSIONS[9]] == "unknown"
     assert statuses["513300", SESSIONS[12]] == "suspended"
@@ -361,7 +361,8 @@ def test_strategy_snapshot_replays_open_fills_opening_halts_and_suspensions_in_t
     market.quotes["511260", SESSIONS[12]] = {"lots": 0}
     source = market.supporting_archive(workspace / "incoming")
     code, report = sync(workspace, provider(market), source)
-    assert code == 0, report
+    assert code == 2 and report["status"] == "valuation_incomplete", report
+    artifact = report["exploratory"]
 
     targets = {SESSIONS[7]: {"511260": 0.2, "513300": 0.2, "CASH": 0.6},
                SESSIONS[8]: {"511260": 0.3, "513300": 0.3, "CASH": 0.4}}
@@ -371,15 +372,15 @@ def test_strategy_snapshot_replays_open_fills_opening_halts_and_suspensions_in_t
         return (TargetAllocationIntent(weights=weights) if weights else TargetAllocationIntent()), state
 
     data = workspace / "PrajnaData"
-    snapshot = strategy_snapshot(data, report["build_id"])
-    projection = ML4TResearchAdapter(data / "dev_snapshots" / report["dev_snapshot_id"])
+    snapshot = strategy_snapshot(data, artifact["build_id"])
+    projection = ML4TResearchAdapter(data / "dev_snapshots" / artifact["dev_snapshot_id"])
     authorized = set(projection.projection.dev_calendar)
     dev_data = {name: [row for row in snapshot[name] if row["date"] in authorized]
                 for name in ("calendar", "raw_bars", "derived", "corporate_actions")}
     dev_data["valuation_marks"] = projection.tables["valuation_marks"]
     pool = snapshot["stock_pool"]
     replay = PrajnaTradeAShareAdapter(decide).run(
-        dev_data, report["dev_snapshot_id"], report["dev_snapshot_id"], partition_name="discovery", data_kind="synthetic",
+        dev_data, artifact["dev_snapshot_id"], artifact["dev_snapshot_id"], partition_name="discovery", data_kind="synthetic",
         initial_cash=100_000, transaction_cost_bps=0,
         # ETF closes settle at 15:31, so the after-close policy must observe them before signalling.
         decision_policy={"version": "after-close-common-v1", "signal_cutoff": "16:00"},
@@ -417,6 +418,9 @@ def test_strategy_snapshot_replays_open_fills_opening_halts_and_suspensions_in_t
     assert point["valuation_basis"] == "provisional"
     assert point["nav"] == pytest.approx(
         point["cash"] + sum(row["market_value"] for row in point["holdings"].values()))
+    assert replay.receipt["scoring"]["status"] == "incomplete_valuation"
+    assert SESSIONS[12] in replay.receipt["scoring"]["sessions"]
+    assert all(replay.receipt["metrics"][name] is None for name in ("total_return", "max_drawdown", "sharpe"))
     assert [fill["date"] for fill in replay.receipt["fills"] if fill["date"] >= SESSIONS[12]] == []
 
 
@@ -473,7 +477,8 @@ def test_discover_reads_only_the_development_projection_in_isolation(workspace, 
 
 
 @pytest.mark.parametrize("slippage_bps", [0, 10])
-def test_authority_lots_require_band_evidence_and_preserve_queue_rules(workspace, provider, slippage_bps):
+@pytest.mark.parametrize("malformed_band", [False, True])
+def test_authority_lots_require_band_evidence_and_preserve_queue_rules(workspace, provider, slippage_bps, malformed_band):
     from prajna_core.adapters import legacy_v1
     from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
     from prajna_core.contracts import TargetAllocationIntent
@@ -490,7 +495,10 @@ def test_authority_lots_require_band_evidence_and_preserve_queue_rules(workspace
         if row["date"] not in days or row["symbol"] not in ("511260", "513300"):
             continue
         if row["date"] == days[0] and row["symbol"] == "511260":
-            row.pop("price_limits")  # no historical authority, even at zero slip
+            if malformed_band:
+                row["price_limits"]["evidence"] = ""
+            else:
+                row.pop("price_limits")  # no historical authority, even at zero slip
         if row["date"] == days[0] and row["symbol"] == "513300":
             row["price_limits"]["upper"] = row["open"]  # observed queue, demand unproven
         if row["date"] == days[2] and row["symbol"] == "511260":
@@ -531,16 +539,16 @@ def test_read_only_plan_reuses_archive_and_retries_interior_omission(workspace, 
     source = market.supporting_archive(workspace / "incoming")
     server = provider(market)
     code, before = sync(workspace, server, source)
-    assert code == 0, before
+    assert code == 2 and before["status"] == "valuation_incomplete", before
     assert before["symbols"]["511260"]["missing_dates"] == [missing]
     data = workspace / "PrajnaData"
     prior = {entry.relative_to(data): entry.read_bytes() for entry in data.rglob("*") if entry.is_file()}
     server.calls.clear()
     code, plan = data_cli(workspace, server, "--strategy", "etf_daily", "--collected-at", COLLECTED, command="plan")
     assert code == 0, plan
-    assert plan["last_sync_status"] == "ready"
+    assert plan["last_sync_status"] == "valuation_incomplete"
     assert plan["scope"] == "authority" and plan["data_kind"] == "synthetic"
-    assert plan["build_id"] == before["build_id"]
+    assert plan["exploratory"]["build_id"] == before["exploratory"]["build_id"]
     assert plan["symbols"]["511260"]["missing"] == [[missing, missing]]
     assert plan["symbols"]["159612"]["observed"] == [[SESSIONS[6], SESSIONS[-1]]]
     assert not server.calls
@@ -548,14 +556,14 @@ def test_read_only_plan_reuses_archive_and_retries_interior_omission(workspace, 
 
     del market.quotes["511260", missing]
     code, after = sync(workspace, server, source)
-    assert code == 0, after
+    assert code == 2 and after["status"] == "valuation_incomplete", after
     assert server.calls == [("511260", missing, missing)]
     assert after["symbols"]["511260"]["missing_dates"] == []
-    assert before["dev_snapshot_id"] != after["dev_snapshot_id"]
-    updated = data / "dev_snapshots" / after["dev_snapshot_id"] / "bars.parquet"
+    assert before["exploratory"]["dev_snapshot_id"] != after["exploratory"]["dev_snapshot_id"]
+    updated = data / "dev_snapshots" / after["exploratory"]["dev_snapshot_id"] / "bars.parquet"
     assert not any(row["date"] == missing and row["symbol"] == "511260"
                    for row in pq.read_table(updated).to_pylist())
-    trusted = data / "market_data/auto_history/builds" / after["build_id"] / "raw_bars.parquet"
+    trusted = data / "market_data/auto_history/builds" / after["exploratory"]["build_id"] / "raw_bars.parquet"
     recovered = next(row for row in pq.read_table(trusted).to_pylist()
                      if row["date"] == missing and row["symbol"] == "511260")
     assert recovered["open"] is not None and recovered["available_at"] == COLLECTED
@@ -651,15 +659,15 @@ def test_observation_recovered_after_two_missing_sessions_is_not_a_prior_mark(wo
     source = market.supporting_archive(workspace / "missing_authority")
     server = provider(market)
     code, initial = sync(workspace, server, source)
-    assert code == 0, initial
+    assert code == 2 and initial["status"] == "valuation_incomplete", initial
     assert initial["symbols"]["511260"]["missing_dates"] == [first, following]
 
     del market.quotes["511260", first]
     recovered = "2026-12-01T18:00:00+08:00"
     code, latest = data_cli(workspace, server, "--strategy", "etf_daily", "--supporting-archive", source,
                             "--collected-at", recovered)
-    assert code == 0, latest
-    projected = workspace / "PrajnaData/dev_snapshots" / latest["dev_snapshot_id"] / "valuation_marks.parquet"
+    assert code == 2 and latest["status"] == "valuation_incomplete", latest
+    projected = workspace / "PrajnaData/dev_snapshots" / latest["exploratory"]["dev_snapshot_id"] / "valuation_marks.parquet"
     marks = [r for r in pq.read_table(projected).to_pylist()
              if r["symbol"] == "511260" and r["date"] in (first, following)]
     assert len(marks) == 2
@@ -744,3 +752,8 @@ def test_status_unknown_can_value_a_held_etf_without_filling(workspace, provider
     held = point["holdings"][symbol]
     assert held["quantity"] > 0 and held["valuation_price"] == valuation_bar["close"]
     assert point["nav"] == pytest.approx(point["cash"] + held["quantity"] * valuation_bar["close"])
+    assert held["trading_status"] == "unknown"
+    assert receipt["observed_valuation_without_status"] == {"sessions": [day]}
+    assert receipt["metrics"]["valued_sessions"] == len(dev_calendar)
+    assert receipt["metrics"]["max_drawdown"] is not None
+    assert "scoring" not in receipt
