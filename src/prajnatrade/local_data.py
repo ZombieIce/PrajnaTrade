@@ -162,7 +162,7 @@ def _input_bytes(source: Path, value: object, field: str) -> bytes:
     return (source.parent / value).read_bytes()
 
 
-def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence]:
+def _read_inputs(root: Path | None, source: Path, descriptors: object) -> list[Evidence]:
     if not isinstance(descriptors, list) or not descriptors:
         raise ValueError("Sync input requires an evidence array.")
     evidence = {}
@@ -195,6 +195,8 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
         if "path" in row:
             raw = _input_bytes(source, row["path"], "path")
         else:
+            if root is None:
+                raise ValueError("Read-only evidence inspection requires archived response paths.")
             raw = fetch_market_response(row["kind"], row["provider"], row["request"])
         payload = json.loads(raw)
         if not isinstance(payload, dict):
@@ -209,12 +211,14 @@ def _read_inputs(root: Path, source: Path, descriptors: object) -> list[Evidence
             original = _input_bytes(source, row["original_path"], "original_path")
             original_sha = _sha256(original)
             original_archive = _archive_path(original_sha)
-            _archive(root, original, original_archive)
+            if root is not None:
+                _archive(root, original, original_archive)
             metadata["original"] = {"sha256": original_sha, "archive_path": original_archive}
         item_id = _hash(metadata)
         if item_id in evidence:
             raise ValueError(f"Duplicate evidence {item_id}.")
-        _archive(root, raw, archive_path)
+        if root is not None:
+            _archive(root, raw, archive_path)
         evidence[item_id] = Evidence({"id": item_id, **metadata}, payload)
     return [evidence[item_id] for item_id in sorted(evidence)]
 

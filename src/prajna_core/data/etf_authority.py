@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from html.parser import HTMLParser
 from pathlib import Path
@@ -15,7 +16,7 @@ from urllib.parse import urljoin, urlsplit
 from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.a_stock_data import ArchiveResponse
 from prajna_core.contracts.data import DataRequirement, DateRange
-from prajna_core.contracts.schema import canonical_json
+from prajna_core.contracts.schema import canonical_json, digest
 
 _SSE = "https://www.sse.com.cn"
 _SSE_QUERY = "https://query.sse.com.cn/commonQuery.do"
@@ -37,36 +38,101 @@ _CLOSURE = re.compile(
 _SHARE_DATE = re.compile(r"(?:份额折算日|折算基准日|折算日|拆分日|合并日|除权日)[:：]?" + _ZH_DATE)
 
 
+class AuthorityResume:
+    """Reuse verified venue work within a settled query, not across new sessions."""
+
+    def __init__(self, path: Path, *, archive: ArchiveResponse, archived: Callable[[dict], bytes]):
+        self.path = path
+        self.archive = archive
+        self.archived = archived
+        self.state = json.loads(path.read_bytes()) if path.exists() else {"units": {}, "finished_at": None}
+        self.transcript: list[dict] = []
+        self._known: dict[str, dict] = {}
+
+    def fetch(self, url, params, body, descriptor, collected_at):
+        key = digest(descriptor)
+        receipt = self._known.get(key)
+        if receipt is not None:
+            if any(receipt.get(field) != value for field, value in descriptor.items()):
+                raise ValueError("Venue receipt differs from its requested source.")
+            raw = self.archived(receipt)
+        else:
+            referer = _SSE if descriptor["exchange"] == "SSE" else _SZSE
+            raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
+            receipt = {**descriptor, **self.archive(descriptor, raw, collected_at), "collected_at": collected_at}
+        self.transcript.append(receipt)
+        return raw
+
+    def stage(self, subject, kind, operation):
+        key = f"{kind}:{subject}"
+        self._known = self.state["units"].get(key, {})
+        offset = len(self.transcript)
+        try:
+            result = operation()
+        finally:
+            self._known = {}
+        completed = self.transcript[offset:]
+        fresh = {digest(_request_descriptor(receipt)): receipt for receipt in completed}
+        if fresh != self.state["units"].get(key):
+            self.state["units"][key] = fresh
+            self._save()
+        return result
+
+    def complete(self, stamp):
+        if self.state["finished_at"] is None:
+            self.state["finished_at"] = stamp
+            self._save()
+
+    def _save(self):
+        legacy_v1.write_text_atomic(self.path, canonical_json(self.state) + "\n", mode=0o600)
+
+
+def _request_descriptor(receipt):
+    return {key: value for key, value in receipt.items() if key not in {"archive_path", "sha256", "collected_at"}}
+
+
 def acquire_supporting_archive(
     requirement: DataRequirement, destination: Path, *, collected_at: str, archive: ArchiveResponse,
+    on_failure: Callable[[str, str, str], None] | None = None,
+    resume: AuthorityResume | None = None,
 ) -> Path:
-    """Acquire source originals and normalize the venue's calendar, listing, halt and action evidence."""
+    """Archive originals and retain independent successful venue evidence.
+
+    The strict archive API (without on_failure) remains all or nothing. The
+    update path records per-stage failures and can still use other sources.
+    """
     def fetch_original(url, params, body, descriptor):
+        if resume is not None:
+            return resume.fetch(url, params, body, descriptor, collected_at)
         referer = _SSE if descriptor["exchange"] == "SSE" else _SZSE
         raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
         archive(descriptor, raw, collected_at)
         return raw
 
     data_kind = "synthetic" if legacy_v1.provider_test_url() else "real"
-    return _support_archive(requirement, destination, collected_at, data_kind, fetch_original)
+    return _support_archive(requirement, destination, collected_at, data_kind, fetch_original,
+                            on_failure=on_failure, cache=resume.stage if resume else None)
 
 
 def replay_supporting_archive(
     requirement: DataRequirement, destination: Path, *, data_kind: str, receipts: list[dict],
-    archived: Callable[[dict], bytes],
+    archived: Callable[[dict], bytes], collected_at: str | None = None,
 ) -> Path:
     """Run the same venue parsers over a frozen, exhaustive request transcript, without transport."""
     if not receipts or data_kind not in ("synthetic", "real"):
         raise ValueError("Incomplete automatic ETF authority transcript.")
     pending = deque(receipts)
-    collected_at = pending[0]["collected_at"]
+    combined = collected_at is not None
+    collected_at = collected_at or pending[0]["collected_at"]
+    cutoff = legacy_v1.evidence_instant(collected_at, "authority availability")
 
     def fetch_original(url, params, body, descriptor):
         if not pending:
             raise ValueError(f"Archived authority transcript is missing a request to {url}.")
         receipt = pending.popleft()
-        expected = {key: value for key, value in receipt.items() if key not in {"archive_path", "sha256", "collected_at"}}
-        if expected != descriptor or receipt["collected_at"] != collected_at:
+        expected = _request_descriptor(receipt)
+        stamp = legacy_v1.evidence_instant(receipt["collected_at"], "authority receipt availability")
+        if expected != descriptor or stamp > cutoff or (not combined and receipt["collected_at"] != collected_at):
             raise ValueError(f"Archived authority request differs from replay: {url}.")
         return archived(receipt)
 
@@ -76,7 +142,9 @@ def replay_supporting_archive(
     return result
 
 
-def _support_archive(requirement, destination, collected_at, data_kind, fetch_original):
+def _support_archive(
+    requirement, destination, collected_at, data_kind, fetch_original, *, on_failure=None, cache=None,
+):
     if (
         requirement.market != "cn_etf" or requirement.frequency != "1d"
         or requirement.price_basis != "unadjusted" or "fundamentals" in requirement.data_kinds
@@ -98,20 +166,51 @@ def _support_archive(requirement, destination, collected_at, data_kind, fetch_or
         ],
     }
     incoming = _Incoming(destination, collected_at, data_kind, fetch_original)
-    histories = [
-        _disclosures(incoming, security["exchange"], security["symbol"], through)
-        for security in pool["securities"]
-    ]
-    first = min(history.listing for history in histories)
-    exchanges = {history.exchange for history in histories}
-    calendars = {
-        exchange: _calendar(incoming, exchange, first, through) for exchange in sorted(exchanges)
-    }
-    for history in histories:
+
+    def attempt(subject, kind, operation):
+        try:
+            return cache(subject, kind, operation) if cache is not None else operation()
+        except (ValueError, OSError) as error:
+            if on_failure is None:
+                raise
+            on_failure(subject, kind, str(error))
+            return None
+
+    histories = {}
+    for security in pool["securities"]:
+        exchange, symbol = security["exchange"], security["symbol"]
+        history = attempt(symbol, "listings_and_disclosures", partial(_disclosures, incoming, exchange, symbol, through))
+        if history is not None:
+            histories[symbol] = history
+            _profile(incoming, history, through)
+    starts = [history.listing for history in histories.values()]
+    if isinstance(requirement.history_range, DateRange):
+        starts.append(date.fromisoformat(requirement.history_range.start))
+    calendars = {}
+    if starts:
+        first = min(starts)
+        for exchange in sorted({security["exchange"] for security in pool["securities"]}):
+            value = attempt(exchange, "calendar", partial(_calendar, incoming, exchange, first, through))
+            if value is not None:
+                calendars[exchange] = value
+    for history in histories.values():
+        if history.exchange not in calendars:
+            continue
         sessions = calendars[history.exchange]
         if history.listing not in sessions:
-            raise ValueError(f"{history.label} listing {history.listing} is not an exchange session.")
-        _observations(incoming, history, [d for d in sessions if d >= history.listing], through)
+            problem = f"{history.label} listing {history.listing} is not an exchange session."
+            if on_failure is None:
+                raise ValueError(problem)
+            on_failure(history.symbol, "listings_and_disclosures", problem)
+            continue
+        days = [day for day in sessions if day >= history.listing]
+        venue_halts = ([], ())
+        if history.exchange == "SZSE":
+            venue_halts = attempt(
+                history.symbol, "trading_halts", partial(_szse_halts, incoming, history, through, list(map(str, days))),
+            )
+        attempt(history.symbol, "status_and_actions",
+                partial(_observations, incoming, history, days, through, venue_halts=venue_halts))
     manifest = {"schema_version": 1, "data_kind": data_kind, "stock_pool": pool, "evidence": incoming.evidence}
     path = destination / "supporting-archive.json"
     legacy_v1.write_text_atomic(path, canonical_json(manifest), mode=0o600, reject_symlink=True)
@@ -582,17 +681,23 @@ def _szse_halts(incoming: _Incoming, history: _History, through: date, sessions:
         raise ValueError(f"{context}: {error}") from error
 
 
-def _observations(incoming: _Incoming, history: _History, sessions: list[date], through: date) -> None:
-    exchange, symbol = history.exchange, history.symbol
-    source = _SSE_QUERY if exchange == "SSE" else _SZSE_QUERY
-    request = {**_calendar_request(exchange, history.listing, through), "symbol": symbol}
+def _profile(incoming: _Incoming, history: _History, through: date) -> None:
     incoming.market(
-        "security_profile", history.listing_notice.url, request,
+        "security_profile", history.listing_notice.url,
+        {**_calendar_request(history.exchange, history.listing, through), "symbol": history.symbol},
         {"board": "etf", "listing_date": str(history.listing), "original_sha256": [history.listing_sha256]},
         available_at=history.listing_notice.availability(incoming),
     )
-    session_days = list(map(str, sessions))
-    halts, halt_hashes = _szse_halts(incoming, history, through, session_days) if exchange == "SZSE" else ([], ())
+
+
+def _observations(
+    incoming: _Incoming, history: _History, sessions: list[date], through: date, *,
+    venue_halts: tuple[list[dict], tuple[str, ...]] | None,
+) -> None:
+    exchange, symbol = history.exchange, history.symbol
+    source = _SSE_QUERY if exchange == "SSE" else _SZSE_QUERY
+    request = {**_calendar_request(exchange, history.listing, through), "symbol": symbol}
+    halts, halt_hashes = venue_halts if venue_halts is not None else ([], ())
     originals = list(halt_hashes)
     actions: dict[tuple[str, str], dict] = {}
     sse_halts: dict[str, dict] = {}
@@ -602,7 +707,7 @@ def _observations(incoming: _Incoming, history: _History, sessions: list[date], 
         cash = legacy_v1.is_etf_dividend_title(notice.title) or "除息公告" in notice.title
         shares = legacy_v1.is_etf_share_adjustment_title(notice.title) or "除权公告" in notice.title
         halt = legacy_v1.is_etf_halt_title(notice.title)
-        if not (cash or shares or halt) or "上市交易公告书" in notice.title:
+        if not (cash or shares or halt and venue_halts is not None) or "上市交易公告书" in notice.title:
             continue
         context = f"{history.label} {history.listing}..{through}, {notice.title!r} ({notice.url})"
         try:
@@ -611,11 +716,11 @@ def _observations(incoming: _Incoming, history: _History, sessions: list[date], 
             available = notice.availability(incoming)
             if (cash or shares) and re.search(r"更正|补充|取消", notice.title):
                 raise ValueError("Action amendment requires explicit reconciliation.")
-            if halt and exchange == "SZSE":
+            if halt and exchange == "SZSE" and venue_halts is not None:
                 _check_szse_halt_notice(
                     text, notice, history, through, session_set, halts, available=available, original_sha=digest,
                 )
-            elif halt:
+            elif halt and exchange == "SSE":
                 for record in legacy_v1.parse_sse_halt_pdf(text, symbol, str(notice.published)):
                     day = _date(record["date"])
                     if history.listing <= day <= through:
@@ -644,10 +749,11 @@ def _observations(incoming: _Incoming, history: _History, sessions: list[date], 
         "kinds": ["trading_halts", "cash_dividends", "share_adjustments"],
         "disclosure_sha256": list(history.page_hashes), "original_sha256": sorted(set(originals)),
     }
-    incoming.market(
-        "trading_status", _SZSE_REPORT if exchange == "SZSE" else source, request,
-        {"records": sorted(halts, key=lambda row: row["date"]), "authority_coverage": coverage},
-    )
+    if venue_halts is not None:
+        incoming.market(
+            "trading_status", _SZSE_REPORT if exchange == "SZSE" else source, request,
+            {"records": sorted(halts, key=lambda row: row["date"]), "authority_coverage": coverage},
+        )
     if not any(kind == "dividend_announcement" for kind, _ in actions):
         incoming.emit("dividend_query", source, {
             "symbol": symbol, "start": str(history.listing), "end": str(through),

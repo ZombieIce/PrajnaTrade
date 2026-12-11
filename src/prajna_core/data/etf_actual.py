@@ -91,6 +91,21 @@ def _normalized_day(row, candidates, authority, prior):
             "previous_close": prior, "status_evidence_id": authority.metadata["id"],
             "available_at": notice.get("available_at", authority.metadata["available_at"]),
         }, prior
+    result = _priced_day(row, candidates, prior)
+    evidence_ids = sorted({authority.metadata["id"], *result["evidence_ids"]})
+    result.update(
+        trading_status=status or "trading", evidence_ids=evidence_ids,
+        status_basis="venue_notice" if notice else "actual_trade_no_conflicting_venue_notice",
+        execution_price_band_required=True,
+    )
+    if status == "partial_halt":
+        result.update(halt=notice["halt"], status_evidence_id=authority.metadata["id"],
+                      status_available_at=notice.get("available_at", authority.metadata["available_at"]))
+    return result, result["close"]
+
+
+def _priced_day(row, candidates, prior):
+    day = row["date"]
     if not candidates:
         raise ValueError("missing_price_archive")
     prices, item = candidates[0]
@@ -105,19 +120,41 @@ def _normalized_day(row, candidates, authority, prior):
     if legacy_v1.evidence_instant(settled, "close") > legacy_v1.evidence_instant(observed, "archive"):
         raise ValueError("invalid_daily_quote_availability")
     close_stamp = settled if item.metadata["request"].get("availability_policy") == "etf_after_close_v1" else observed
-    evidence_ids = sorted({item.metadata["id"], authority.metadata["id"], *row["evidence_ids"]})
-    result = {
-        **row, **{k: float(prices[k]) for k in _OHLC}, "volume": int(prices["volume"]),
-        "trading_status": status or "trading", "previous_close": prior, "evidence_ids": evidence_ids,
+    return {
+        **row, **{key: float(prices[key]) for key in _OHLC}, "volume": int(prices["volume"]),
+        "previous_close": prior, "evidence_ids": sorted({item.metadata["id"], *row["evidence_ids"]}),
         "available_at": close_stamp, "open_available_at": close_stamp, "close_available_at": close_stamp,
         "open_source": {"source": item.metadata["source"], "evidence_id": item.metadata["id"]},
-        "status_basis": "venue_notice" if notice else "actual_trade_no_conflicting_venue_notice",
-        "execution_price_band_required": True,
     }
-    if status == "partial_halt":
-        result.update(halt=notice["halt"], status_evidence_id=authority.metadata["id"],
-                      status_available_at=notice.get("available_at", authority.metadata["available_at"]))
-    return result, result["close"]
+
+
+def retain_observed_valuations(rows, quality, evidence):
+    """Keep a validated historical close without granting trading eligibility."""
+    quotes = _quote_rows(evidence)
+    gaps = {(gap["symbol"], gap["date"]): set()
+            for gap in (*quality["gaps"], *quality["market_export_blockers"])}
+    for gap in (*quality["gaps"], *quality["market_export_blockers"]):
+        gaps[gap["symbol"], gap["date"]].add(gap["reason"])
+    for row in rows["raw_bars"]:
+        if row["trading_status"] != "unknown" or row.get("status_conflict") or row.get("close_conflict"):
+            continue
+        key = row["symbol"], row["date"]
+        reasons = gaps.get(key, set())
+        if reasons - {"trading_status_evidence_missing", "missing_etf_price_limit_rule",
+                      "missing_exchange_price_reference", "missing_raw_previous_close"}:
+            continue
+        try:
+            observed = _priced_day(row, quotes.get(key, []), None)
+        except ValueError:
+            continue
+        if not available_by(observed["close_available_at"], session_cutoff(row["date"])):
+            continue
+        # Raw provider bytes retain the OHLC. The normalized row has a close
+        # observation but deliberately no possible execution price.
+        row.update(observed, open=None, valuation_basis="observed_close_status_unverified",
+                   availability_evidence=";".join(observed["evidence_ids"]))
+        for name in ("gaps", "market_export_blockers"):
+            quality[name][:] = [gap for gap in quality[name] if (gap["symbol"], gap["date"]) != key]
 
 
 def bind_prior_close_availability(bars: list[dict]) -> None:

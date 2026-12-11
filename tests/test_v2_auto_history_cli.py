@@ -299,12 +299,13 @@ def test_quality_retains_unknown_sessions_with_disclosed_provisional_marks(works
         ("515080", SESSIONS[11]): ("unusual_jump", False),
         ("513300", SESSIONS[12]): ("suspended", False),
     }
-    # Both unknown sessions are valued at the last trusted close, with that basis disclosed.
+    # The zero-volume gap carries the last trusted close. The day with an
+    # actual close and unknown status uses its own independently evidenced mark.
     assert report["valuation_marks"] == [
         {"symbol": "511260", "date": day, "price": market.closes["511260", SESSIONS[7]],
          "basis": "provisional_last_trusted_close", "source_date": SESSIONS[7],
          "source_available_at": f"{SESSIONS[7]}T15:31:00+08:00"}
-        for day in SESSIONS[8:10]
+        for day in SESSIONS[8:9]
     ]
     status = pq.read_table(workspace / "PrajnaData/dev_snapshots" / report["dev_snapshot_id"] / "trading_status.parquet")
     statuses = {(row["symbol"], row["date"]): row["trading_status"] for row in status.to_pylist()}
@@ -664,3 +665,82 @@ def test_observation_recovered_after_two_missing_sessions_is_not_a_prior_mark(wo
     assert len(marks) == 2
     assert all(r["source_date"] == prior and r["price"] == market.closes["511260", prior] for r in marks)
     assert all(r["source_available_at"] == f"{prior}T15:31:00+08:00" for r in marks)
+
+
+def test_targeted_three_of_eight_is_shared_coverage_only(workspace, provider):
+    symbols = [*EXCHANGES, "560001", "560002", "560003"]
+    original = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
+    # Create a new isolated package at the public Define seam, not by editing its manifest.
+    roots = workspace / "other-strategies"
+    roots.mkdir()
+    defined = module_cli(DEFINE, "--strategies-root", roots, "--pool", *symbols, "--frequency", "1d",
+                         "--confirm", cwd=workspace)
+    assert defined.returncode == 0, defined.stdout or defined.stderr
+    package = roots / "etf_daily/manifest.yaml"
+    manifest = package.read_bytes()
+    before = original.read_bytes()
+    selected = ("511260", "518880", "515080")
+    server = provider(Market(selected))
+    source = server.market.supporting_archive(workspace / "three")
+    result = module_cli(DATA, "sync", "--strategies-root", roots, "--data-root", workspace / "PrajnaData",
+                        "--strategy", "etf_daily", "--symbols", *selected, "--supporting-archive", source,
+                        "--start", SESSIONS[2], "--end", SESSIONS[9], "--collected-at", COLLECTED,
+                        env=server.env(), cwd=workspace)
+    receipt = json.loads(result.stdout)
+    assert result.returncode == 0, receipt
+    assert receipt["status"] == "coverage_updated"
+    assert receipt["request_scope"] == "shared_data_only"
+    assert set(receipt["symbols"]) == set(selected)
+    assert "build_id" not in receipt and "dev_snapshot_id" not in receipt
+    assert sorted(server.calls) == sorted((symbol, SESSIONS[2], SESSIONS[9]) for symbol in selected)
+    assert package.read_bytes() == manifest and original.read_bytes() == before
+    assert not (workspace / "PrajnaData/dev_snapshots").exists()
+
+
+def test_status_unknown_can_value_a_held_etf_without_filling(workspace, provider):
+    from prajna_core.adapters import legacy_v1
+    from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
+    from prajna_core.contracts import TargetAllocationIntent
+    from prajna_core.data.auto_history import strategy_snapshot
+
+    market = Market()
+    symbol, day = "511260", SESSIONS[10]
+    market.status[symbol, day] = None
+    source = market.supporting_archive(workspace / "incoming")
+    code, report = sync(workspace, provider(market), source)
+    assert code == 0, report
+    assert any(row["symbol"] == symbol and row["date"] == day
+               and row["valuation"] == "observed_close" and row["execution"] == "status_unverified"
+               for row in report["evidence_quality"]["exceptions"])
+    root = workspace / "PrajnaData"
+    projection = root / "dev_snapshots" / report["dev_snapshot_id"]
+    statuses = pq.read_table(projection / "trading_status.parquet").to_pylist()
+    assert next(row for row in statuses if (row["symbol"], row["date"]) == (symbol, day))["trading_status"] == "unknown"
+    prices = pq.read_table(projection / "bars.parquet").to_pylist()
+    valuation_bar = next(row for row in prices if (row["symbol"], row["date"]) == (symbol, day))
+    assert valuation_bar["close"] == market.closes[symbol, day] and valuation_bar["open"] is None
+    snap = strategy_snapshot(root, report["build_id"])
+    dev_calendar = json.loads((projection / "projection.json").read_bytes())["dev_calendar"]
+    data = {name: [r for r in snap[name] if r["date"] in dev_calendar]
+            for name in ("calendar", "raw_bars", "corporate_actions", "derived")}
+
+    targets = {SESSIONS[7]: {symbol: 0.40, "CASH": 0.60}, SESSIONS[9]: {symbol: 0.80, "CASH": 0.20}}
+
+    def decide(ctx, state, *, history):
+        return TargetAllocationIntent(weights=targets.get(ctx.signal_date)), state
+
+    pool = snap["stock_pool"]
+    order = tuple(s["symbol"] for s in pool["securities"])
+    receipt = PrajnaTradeAShareAdapter(decide).run(
+        data, report["dev_snapshot_id"], report["dev_snapshot_id"], partition_name="discovery",
+        data_kind="synthetic", execution_rule_version=legacy_v1.ACTUAL_OPEN_LOT_RULES,
+        valuation_policy_version=legacy_v1.CARRY_FORWARD_SUSPENDED_VALUATION, stock_pool=pool,
+        symbol_order=order, lot_sizes=dict.fromkeys(order, 100), transaction_cost_bps=0,
+        decision_policy={"version": "after-close-common-v1", "signal_cutoff": "16:00"},
+    ).receipt
+    assert any(r["symbol"] == symbol and r["date"] == SESSIONS[8] for r in receipt["fills"])
+    assert not any(r["symbol"] == symbol and r["date"] == day for r in receipt["fills"])
+    point = next(r for r in receipt["equity_curve"] if r["date"] == day)
+    held = point["holdings"][symbol]
+    assert held["quantity"] > 0 and held["valuation_price"] == valuation_bar["close"]
+    assert point["nav"] == pytest.approx(point["cash"] + held["quantity"] * valuation_bar["close"])

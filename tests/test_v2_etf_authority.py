@@ -11,11 +11,11 @@ from urllib.parse import parse_qs, urlsplit
 import pyarrow.parquet as pq
 import pytest
 from cli_helpers import module_cli
+from test_etf_sync_cli import build_test_pdf
 
 from prajna_core.contracts.data import DataRequirement
 from prajna_core.data.etf_authority import acquire_supporting_archive
 from prajna_core.data.provider_build import provider_build_writer
-from test_etf_sync_cli import build_test_pdf
 
 COLLECTED = "2025-01-08T15:20:00+08:00"
 SSE_PDF = "/disclosure/fund/announcement/c/2025-01-01/560001_listing.pdf"
@@ -74,7 +74,8 @@ def authority(monkeypatch):
             target = urlsplit(self.path)
             params = {key: values[0] for key, values in parse_qs(target.query).items()}
             requests.append((target.path, params, body))
-            value = responses.get((target.path, params.get("pageHelp.pageNo")), responses.get(target.path))
+            fallback = responses.get((target.path, params.get("pageHelp.pageNo")), responses.get(target.path))
+            value = responses.get((target.path, params.get("SECURITY_CODE")), fallback)
             if target.path.endswith("/fqkline/get") and "param" in params:
                 code, _, start, stop, *_ = params["param"].split(",")
                 days = responses.get(("test_quotes", code), [])
@@ -394,11 +395,12 @@ def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocke
     verified = json.loads(ready.stdout)
 
     del responses[SSE_QUERY]
-    retry = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    refresh_args = (*args[:-2], "--collected-at", "2025-01-08T15:45:00+08:00")
+    retry = module_cli("prajna_core.data", "sync", *refresh_args, cwd=tmp_path)
     assert retry.returncode == 2
     assert json.loads(retry.stdout)["stage"] == "authority"
     requests.clear()
-    planned = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    planned = module_cli("prajna_core.data", "plan", *refresh_args, cwd=tmp_path)
     assert planned.returncode == 0, planned.stdout or planned.stderr
     report = json.loads(planned.stdout)
     assert report["build_id"] == verified["build_id"]
@@ -461,4 +463,69 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     assert json.loads(result.stdout)["build_id"] == receipt["build_id"]
     replayed = replay / build.relative_to(data)
     assert pq.read_table(replayed).to_pylist() == pq.read_table(build).to_pylist()
+    assert not requests
+
+
+def add_three_sse_fixtures(responses):
+    for symbol in ("560002", "560003", "560004"):
+        pdf = f"/disclosure/fund/announcement/c/2025-01-01/{symbol}_listing.pdf"
+        responses[SSE_QUERY, symbol] = {"pageHelp": {"pageNo": 1, "pageCount": 1, "total": 1, "data": [
+            {"TITLE": "合成基金上市交易公告书", "URL": pdf, "SSEDATE": "2025-01-01",
+             "SECURITY_CODE": symbol},
+        ]}}
+        responses["/www.sse.com.cn" + pdf] = build_test_pdf(
+            f"合成基金上市交易公告书 基金代码：{symbol} 上市地点：上海证券交易所 上市交易日期：2025年1月2日",
+        )
+        responses["test_quotes", "sh" + symbol] = [
+            [f"2025-01-{day:02}", "1.001", "1.002", "1.003", "1.000", "100"] for day in (2, 3, 6, 7, 8)
+        ]
+
+
+def test_outage_keeps_incremental_prices_and_existing_build(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily")
+    original = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    assert original.returncode == 0, original.stdout
+    old = json.loads(original.stdout)
+    old_projection = data / "dev_snapshots" / old["dev_snapshot_id"] / "projection.json"
+    old_bytes = old_projection.read_bytes()
+
+    listing = responses.pop(SZSE_QUERY)
+    next_time = "2025-01-08T15:45:00+08:00"
+    # SSE annual calendar also covers Jan 8; no authoritative data for SZSE
+    # Jan 8 are available while the disclosure endpoint is down.
+    responses["test_quotes", "sh560001"].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+    responses["test_quotes", "sz159601"].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+    requests.clear()
+    partial = module_cli("prajna_core.data", "sync", *args, "--collected-at", next_time, cwd=tmp_path)
+    receipt = json.loads(partial.stdout)
+    assert partial.returncode in (2, 3), receipt
+    assert old_projection.read_bytes() == old_bytes
+    assert "dev_snapshot_id" not in receipt
+    assert receipt["previous_ready"]["build_id"] == old["build_id"]
+    price_calls = [query["param"].split(",")[:4] for path, query, _ in requests if path.endswith("/fqkline/get")]
+    assert ["sh560001", "day", "2025-01-08", "2025-01-08"] in price_calls
+    assert receipt["symbols"]["560001"]["observed"][-1][-1] == "2025-01-08"
+    assert any(row["symbol"] == "159601" for row in receipt["blockers"])
+
+    responses[SZSE_QUERY] = listing
+    requests.clear()
+    recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", next_time, cwd=tmp_path)
+    assert recovered.returncode == 0, recovered.stdout
+    latest = json.loads(recovered.stdout)
+    assert latest["common_interval"]["end"] == "2025-01-08"
+    assert not any(query.get("param", "").startswith("sh560001,") for _, query, _ in requests)
+    assert old_projection.read_bytes() == old_bytes
+    assert not any(path == SSE_QUERY or path.startswith("/www.sse.com.cn/") for path, _, _ in requests)
+    requests.clear()
+    unchanged = module_cli("prajna_core.data", "sync", *args, "--collected-at", next_time, cwd=tmp_path)
+    assert unchanged.returncode == 0, unchanged.stdout
+    assert json.loads(unchanged.stdout)["build_id"] == latest["build_id"]
     assert not requests

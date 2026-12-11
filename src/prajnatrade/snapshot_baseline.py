@@ -269,6 +269,7 @@ def run_partition_strategy(
     schema_version: int | None = None,
     stock_pool: Mapping[str, Any] | None = None,
     opening_account: dict[str, Any] | None = None,
+    valuation_only: frozenset[tuple[str, str]] = frozenset(),
 ) -> dict[str, Any]:
     """Run a strategy over one sealed partition with formal accounting.
 
@@ -324,6 +325,11 @@ def run_partition_strategy(
         raise ValueError(f"The {partition_name} partition has no trading sessions.")
 
     raw_bars = _index_rows(data["raw_bars"], "raw_bars")
+    # The V2 adapter can supply independently evidenced markable closes.
+    # The original trading status and price rows remain the execution input.
+    valuation_bars = {
+        **raw_bars, **{key: {**raw_bars[key], "open": None, "trading_status": "trading"} for key in valuation_only},
+    } if valuation_only else raw_bars
     derived = _index_rows(data["derived"], "derived")
     if history_requirements is None:
         if scoring_start is not None:
@@ -771,7 +777,7 @@ def run_partition_strategy(
         if valuation_policy_version == CARRY_FORWARD_SUSPENDED_VALUATION:
             nav_point, gaps = value_carry_forward_session(
                 day,
-                raw_bars,
+                valuation_bars,
                 shares,
                 cash,
                 receivables,
@@ -784,7 +790,7 @@ def run_partition_strategy(
         else:
             nav_point, gaps = _valuation(
                 day,
-                raw_bars,
+                valuation_bars,
                 shares,
                 cash,
                 receivables,

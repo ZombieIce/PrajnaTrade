@@ -22,41 +22,51 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    A cash-only Define starter uses `0` and `{}` without manual input. Any later
    strategy lookback must use genuine authorized observations. A research brief
    is optional and is never a prerequisite for this data workflow.
-2. **Automatic history (operator).** For a `prajna-define` ETF package with
-   `history_range: auto`, run the public entry point (`prajna-data` once
-   installed, or `python -m prajna_core.data`) against the external roots:
+2. **Update (operator).** For an everyday request like “帮我更新一下数据”,
+   resolve the active Strategy Package and run `sync` directly; it plans local
+   coverage internally. Use the Strategy Package the user named or the
+   current package when unambiguous. If several are plausible and none is
+   active, ask which one. Do not require a separate `plan` run:
 
    ```bash
-   python -m prajna_core.data plan --strategy etf_daily
    python -m prajna_core.data sync --strategy etf_daily
    ```
 
-   Roots resolve like Setup (`--workspace`, or external root overrides).
-   `plan` performs no market calls or persistent writes; before acquisition it
-   names the unresolved coverage. On subsequent runs it reads verified archives to
-   identify observed intervals, confirmed suspensions, missing sessions and the
-   last pending or failed acquisition; dates beyond acquired evidence stay unresolved.
-   A venue outage does not erase earlier verified coverage; check the last
-   attempt's blockers separately. An explicit new authority archive does not
-   inherit decisions from a different version with the same calendar.
-   `sync` enumerates independent exchange listings,
-   calendars, and halt/action disclosures before acquiring Tencent unadjusted bars
-   and Sina factors. An explicit `--supporting-archive` is available for trusted
-   archive-backed input; it is not required for the normal operator route.
-   Preserved observations are reused by provenance and data kind; an omitted
-   interior session stays retryable even when the response includes later bars.
-   If a later request recovers it, the original collection time is preserved
-   during archive replay, and the quote is unavailable to earlier decisions.
-   Exit `3`
-   (`retryable_failure` or `pending_publication`) identifies retry targets; exit
-   `2` reports blockers before publishing a Development projection. Market gaps
-   never become feature or order inputs. Safe provisional marks are valuations
-   only and are marked in the A-share Development replay receipt. An actual open
-   without a dated price band cannot fill an order, even without simulated
-   slippage; the observation remains available for research and valuation.
-   On `ready`, use `dev_snapshot_id` for isolated Discovery, with a new run name.
-   A run name cannot reuse an existing directory. The operator verifies the
-   projection identity before launching; the script reads `DEV_SNAPSHOT`.
+   Honor a user-specified ticker list (`--symbols 511260 518880 159612`) or
+   inclusive interval (`--start 2022-05-20 --end 2025-01-07`). An override
+   updates the shared store only; it does not edit the manifest or publish
+   a truncated strategy snapshot. The installed `prajna-data` command exposes
+   the same interface. Roots resolve like Setup (`--workspace` or explicit
+   root overrides). Keep acquisition on the trusted operator side.
+
+   When the user asks only for a preview or expressly says not to download,
+   run `plan` instead. It makes no provider calls and writes no files, even
+   with `--supporting-archive`. It reports verified local coverage, remaining
+   gaps, and the last acquisition attempt without reducing the requested scope.
+
+   `sync` preserves independently fetched Tencent prices, Sina factors and
+   exchange evidence. A provider problem does not erase successful work.
+   With an explicit or evidenced query interval, it can retain prices even
+   when some official evidence is missing. Without a credible interval, leave
+   that symbol unresolved. Report saved coverage and retry causes separately
+   from research readiness. `coverage_updated` means shared coverage only,
+   not strategy readiness. Exit 3 means retryable acquisition or pending
+   publication; exit 2 identifies blockers. A failed refresh does not
+   replace the last ready Build or Development projection.
+
+   Distinguish exchange-calendar coverage, independently observed closes,
+   provisional valuation, trade eligibility, and action/cash evidence. A quote
+   gap is not a suspension. An observed close with unknown trading status
+   can value a holding, but cannot support any fill. A validated provisional
+   mark is disclosed, not a fabricated session observation. If required
+   valuation is missing, do not report full-period results or rank the run.
+   Do not relax price bands, backdate recovered evidence or infer a cash
+   event from factors or an empty provider response.
+
+   Only use `dev_snapshot_id` from a ready result for isolated Discovery.
+   Use a new run name. The operator checks the projection identity before
+   launch; the script sees only `DEV_SNAPSHOT`, never Trailing. A new authorized
+   calendar is split once, while the prior Build and split remain unchanged.
 
    Reproduce a published Build in a separate private root without market calls:
    `python -m prajna_core.data rebuild --build <build_id> --replay-data-root <private-path>`.
