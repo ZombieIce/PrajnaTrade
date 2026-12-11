@@ -5,6 +5,7 @@ interval every symbol covers, and Development is one 70/30 cut of that interval.
 """
 
 import json
+import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -17,6 +18,13 @@ from prajna_core.contracts.data import DataRequirement, DateRange
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import provider_build
 from prajna_core.data.development import materialize_dev_projection
+from prajna_core.data.etf_actual import replay_actual_etf
+from prajna_core.data.etf_authority import acquire_supporting_archive, replay_supporting_archive
+from prajna_core.data.history_build import (
+    archive_references,
+    publish_history_build,
+    read_history_build,
+)
 from prajna_core.data.requirement_sync import (
     _supporting_archive,
     _validate_factor_events,
@@ -77,7 +85,7 @@ class HistoryPlan:
             return []
         start = max(days[0] for days in self.histories.values())
         end = min(days[-1] for days in self.histories.values())
-        return [day for day in next(iter(self.histories.values())) if start <= day <= end] if start <= end else []
+        return sorted(set.intersection(*(set(days) for days in self.histories.values()))) if start <= end else []
 
     def to_json(self) -> dict:
         return {
@@ -102,7 +110,13 @@ def plan_history(manifest: dict, securities: dict[str, str], evidence: list, col
         raise ValueError("Automatic history requires exchange calendar evidence.")
     first = min(item.metadata["request"]["start"] for item in calendars)
     last = min(max(item.metadata["request"]["end"] for item in calendars), settled_day(collected_at))
-    sessions = legacy_v1.confirmed_sessions(manifest["stock_pool"], evidence, first, last)
+    sessions = {
+        exchange: legacy_v1.confirmed_sessions({
+            **manifest["stock_pool"],
+            "securities": [row for row in manifest["stock_pool"]["securities"] if row["exchange"] == exchange],
+        }, [item for item in calendars if item.metadata["request"]["exchange"] == exchange], first, last)
+        for exchange in sorted(set(securities.values()))
+    }
     listings: dict[str, set[str]] = {symbol: set() for symbol in securities}
     for item in evidence:
         meta = item.metadata
@@ -119,7 +133,7 @@ def plan_history(manifest: dict, securities: dict[str, str], evidence: list, col
                 "missing", "etf_listing_profile_missing")
             blockers.append(_diagnostic(symbol, None, category, reason))
         listing = min(found, default=None)
-        histories[symbol] = [day for day in sessions if listing is not None and day >= listing]
+        histories[symbol] = [day for day in sessions[securities[symbol]] if listing is not None and day >= listing]
         if found and not histories[symbol]:
             blockers.append(_diagnostic(symbol, listing, "missing", "no_settled_session_since_listing"))
     plan = HistoryPlan(manifest["stock_pool"], securities, manifest["data_kind"], histories, blockers)
@@ -131,8 +145,8 @@ def plan_history(manifest: dict, securities: dict[str, str], evidence: list, col
 class _Ledger:
     """Verified per-symbol acquisitions that a rerun reuses instead of refetching."""
 
-    def __init__(self, root: Path):
-        self.path = root / _STATE / "ledger.json"
+    def __init__(self, root: Path, namespace: str):
+        self.path = root / _STATE / "ledgers" / f"{namespace}.json"
         self.state = json.loads(self.path.read_bytes()) if self.path.exists() else {
             "schema_version": 1, "prices": {}, "factors": {},
         }
@@ -152,13 +166,19 @@ class _Ledger:
 def _missing_ranges(days: list[str], chunks: list[dict]) -> list[tuple[str, str]]:
     if not chunks:
         return [(days[0], days[-1])]
-    first = min(chunk["descriptor"]["request"]["start"] for chunk in chunks)
-    last = max(chunk["descriptor"]["request"]["end"] for chunk in chunks)
-    ranges = []
-    if days[0] < first:
-        ranges.append((days[0], _shift(first, -1)))
-    if days[-1] > last:
-        ranges.append((_shift(last, 1), days[-1]))
+    covered = sorted((item["descriptor"]["request"]["start"], item["descriptor"]["request"]["end"])
+                     for item in chunks)
+    ranges, start, last = [], None, None
+    for day in days:
+        if any(lo <= day <= hi for lo, hi in covered):
+            if start is not None:
+                ranges.append((start, last))
+                start = None
+        else:
+            start = start or day
+            last = day
+    if start is not None:
+        ranges.append((start, last))
     return ranges
 
 
@@ -181,7 +201,7 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
         exchange = plan.securities[symbol]
         ranges = _missing_ranges(days, ledger.chunks(symbol))
         factors = ledger.factors(symbol)
-        if not ranges and factors and (factors["start"], factors["end"]) == (days[0], days[-1]):
+        if not ranges and factors and factors.get("receipts") and (factors["start"], factors["end"]) == (days[0], days[-1]):
             outcomes[symbol] = {"acquisition": "reused"}
             continue
         fresh = []
@@ -197,6 +217,7 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
                     fresh.append(({"descriptor": descriptor, "collected_at": collected_at,
                                    "sha256": item.metadata["sha256"],
                                    "archive_path": item.metadata["archive_path"]}, bars))
+            factor_start = len(writer.acquisitions)
             events = a_stock_data.acquire_etf_factors(
                 exchange, symbol, days[0], days[-1], collected_at, archive=writer.archive, transport=transport,
             )
@@ -213,7 +234,10 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
             outcomes[symbol] = {"acquisition": "pending_publication", "pending_dates": pending,
                                 "problem": "provider has not published these settled sessions"}
             continue
-        ledger.record(symbol, [chunk for chunk, _ in fresh], {"start": days[0], "end": days[-1], "events": events})
+        ledger.record(symbol, [chunk for chunk, _ in fresh], {
+            "start": days[0], "end": days[-1], "events": events,
+            "receipts": list(writer.acquisitions[factor_start:]),
+        })
         outcomes[symbol] = {"acquisition": "acquired"}
     return outcomes
 
@@ -241,7 +265,9 @@ def grade_quality(plan: HistoryPlan, rows: dict, quality: dict) -> tuple[list[di
     common = set(plan.common)
     issues: dict[tuple[str, str], str] = {}
     for gap in quality["gaps"]:
-        issues.setdefault((gap["symbol"], gap["date"]), gap["reason"])
+        key, reason = (gap["symbol"], gap["date"]), gap["reason"]
+        if key not in issues or _CATEGORIES.get(issues[key]) in _RETAINABLE:
+            issues[key] = reason
     actions = {(row["symbol"], row["date"]) for row in rows["corporate_actions"]}
     observations, counts, marks, seen, trusted = [], Counter(), [], set(), {}
     for row in sorted(rows["raw_bars"], key=lambda item: (item["symbol"], item["date"])):
@@ -267,7 +293,8 @@ def grade_quality(plan: HistoryPlan, rows: dict, quality: dict) -> tuple[list[di
         if row["close"] is not None:
             trusted[symbol] = (day, row["close"])
     for gap in quality["market_export_blockers"]:
-        if (gap["symbol"], gap["date"]) not in seen:
+        key = gap["symbol"], gap["date"]
+        if key not in seen or gap["reason"] != issues.get(key):
             observations.append(_diagnostic(
                 gap["symbol"], gap["date"], _CATEGORIES.get(gap["reason"], "unsupported_gap"), gap["reason"],
             ))
@@ -298,11 +325,16 @@ def _require_auto(requirement: DataRequirement) -> None:
         raise ValueError("Automatic history sync supports cn_etf, 1d, unadjusted, history_range: auto.")
 
 
-def preview_history(requirement: DataRequirement, source: Path, *, collected_at: str) -> dict:
-    """Read-only plan: decode the supporting archive in a scratch root, never the data root."""
-    import tempfile
-
+def preview_history(requirement: DataRequirement, source: Path | None, *, collected_at: str) -> dict:
+    """Read-only plan; a first run cannot know the bounds before gathering evidence."""
     _require_auto(requirement)
+    if source is None:
+        return {
+            "status": "planned", "collected_at": collected_at, "settled_through": settled_day(collected_at),
+            "symbols": {symbol: {"history": None} for symbol in requirement.universe},
+            "common_interval": None, "blockers": [],
+            "next_action": "sync enumerates exchange listings, calendars, halts/actions, Tencent bars and Sina factors",
+        }
     manifest, securities = _supporting_archive(source, requirement)
     with tempfile.TemporaryDirectory(prefix="prajna-history-plan-") as scratch:
         evidence = [
@@ -315,20 +347,41 @@ def preview_history(requirement: DataRequirement, source: Path, *, collected_at:
 
 
 def sync_history(
-    data_root: Path, requirement: DataRequirement, source: Path, *, collected_at: str | None = None,
+    data_root: Path, requirement: DataRequirement, source: Path | None = None, *, collected_at: str | None = None,
     transport: a_stock_data.Transport = legacy_v1.fetch_provider_response,
 ) -> dict:
     """Acquire, grade and snapshot automatic history; materialize Development only when unblocked."""
     _require_auto(requirement)
     collected_at = collected_at or datetime.now(UTC).isoformat()
-    manifest, securities = _supporting_archive(source, requirement)
+    live = source is None
     with provider_build.provider_build_writer(data_root / "market_data") as writer:
-        evidence = writer.import_evidence(source, manifest["evidence"])
+        if live:
+            with tempfile.TemporaryDirectory(prefix="prajna-etf-authority-") as incoming:
+                try:
+                    source = acquire_supporting_archive(
+                        requirement, Path(incoming), collected_at=collected_at, archive=writer.archive,
+                    )
+                    manifest, securities = _supporting_archive(source, requirement)
+                    evidence = writer.import_evidence(source, manifest["evidence"])
+                except (ValueError, OSError) as error:
+                    return {
+                        "status": "blocked", "stage": "authority", "collected_at": collected_at,
+                        "blockers": [_diagnostic("*", None, "authority_evidence_unverified", str(error))],
+                    }
+        else:
+            manifest, securities = _supporting_archive(source, requirement)
+            if legacy_v1.provider_test_url() and manifest["data_kind"] != "synthetic":
+                raise ValueError("Loopback acquisition requires a synthetic supporting archive.")
+            evidence = writer.import_evidence(source, manifest["evidence"])
+        authority_raw = list(writer.acquisitions)
         plan = plan_history(manifest, securities, evidence, collected_at)
         report = {"data_kind": plan.data_kind, "collected_at": collected_at, **plan.to_json()}
         if plan.blockers:
             return {"status": "blocked", **report, "blockers": plan.blockers}
-        ledger = _Ledger(writer.root)
+        origin = legacy_v1.provider_test_url() or ("official" if transport is legacy_v1.fetch_provider_response else None)
+        if origin is None and plan.data_kind == "real":
+            raise ValueError("Real automatic history requires the official provider transport.")
+        ledger = _Ledger(writer.root, digest({"data_kind": plan.data_kind, "provider": origin or "custom-fixture"}))
         for symbol, outcome in _acquire(writer, ledger, plan, evidence, collected_at, transport).items():
             report["symbols"][symbol].update(outcome)
         waiting = {row["acquisition"] for row in report["symbols"].values()} - {"acquired", "reused"}
@@ -336,38 +389,22 @@ def sync_history(
             status = "retryable_failure" if "retryable_failure" in waiting else "pending_publication"
             return {"status": status, **report, "blockers": []}
         evidence = provider_build._sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
-        rows, quality = legacy_v1.replay(
-            plan.stock_pool, evidence, data_kind=plan.data_kind,
-            market_start=min(days[0] for days in plan.histories.values()),
-            market_through=max(days[-1] for days in plan.histories.values()),
-        )
-        observations, counts, marks = grade_quality(plan, rows, quality)
-        for symbol, days in plan.histories.items():
-            try:
-                _validate_factor_events(rows["corporate_actions"], symbol, ledger.factors(symbol)["events"],
-                                        days[0], days[-1])
-            except ValueError as error:
-                observations.append(_diagnostic(symbol, None, "evidence_conflict", str(error)))
-        blockers = [row for row in observations if row["blocking"]]
-        report.update(quality={"counts": dict(sorted(counts.items())), "observations": observations},
-                      valuation_marks=marks, blockers=blockers)
+        factors = {symbol: ledger.factors(symbol) for symbol in plan.histories}
+        rows, quality, marks, blockers = _replay(plan, evidence, factors, live, writer)
+        report.update(quality=quality, valuation_marks=marks, blockers=blockers)
         if blockers:
             return {"status": "blocked", **report}
         snapshot = _strategy_snapshot(plan, rows, marks)
         build = {
-            "schema_version": 1, "requirement": requirement.to_json(), "stock_pool": plan.stock_pool,
-            "data_kind": plan.data_kind, "histories": {symbol: _span(days) for symbol, days in plan.histories.items()},
-            "evidence": [item.metadata["id"] for item in evidence], "rows": rows,
-            "quality": report["quality"], "snapshot_id": digest(snapshot),
+            "schema_version": 2, "requirement": requirement.to_json(), "stock_pool": plan.stock_pool,
+            "data_kind": plan.data_kind, "histories": plan.histories, "authority_mode": live,
+            "evidence": [item.metadata for item in evidence], "authority_raw": authority_raw,
+            "factors": factors, "rows": rows, "quality": quality, "snapshot_id": digest(snapshot),
         }
-        build_id = digest(build)
-        path = writer.root / _STATE / "builds" / f"{build_id}.json"
-        if not path.exists():
-            legacy_v1.write_text_atomic(path, canonical_json({"build": build, "snapshot": snapshot}) + "\n",
-                                        mode=0o600)
+        build_id = publish_history_build(writer.root, build, snapshot)
     common = plan.common
     development = materialize_dev_projection(
-        {name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived")},
+        {name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived", "valuation_marks")},
         dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
         history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
     )
@@ -414,10 +451,73 @@ def value_unknown_sessions(equity_curve: list[dict], marks: list[dict]) -> list[
     return points
 
 
+def _replay(plan, evidence, factors, live, writer):
+    if live:
+        rows, quality = replay_actual_etf(
+            plan.stock_pool, evidence, data_kind=plan.data_kind, histories=plan.histories,
+        )
+    else:
+        rows, quality = legacy_v1.replay(
+            plan.stock_pool, evidence, data_kind=plan.data_kind,
+            market_start=min(days[0] for days in plan.histories.values()),
+            market_through=max(days[-1] for days in plan.histories.values()),
+        )
+    observations, counts, marks = grade_quality(plan, rows, quality)
+    for symbol, days in plan.histories.items():
+        try:
+            receipts = {r["request"]["kind"]: r for r in factors[symbol]["receipts"]}
+            raw = {kind: writer.archived(receipts[kind]) for kind in ("qfq", "hfq")}
+            for kind, payload in raw.items():
+                a_stock_data.parse_sina_factors(payload, plan.securities[symbol], symbol, kind)
+            events = legacy_v1.extract_sina_etf_events(raw["qfq"], raw["hfq"], symbol, days[0], days[-1])
+            if events != factors[symbol]["events"]:
+                raise ValueError("Sina factor event replay differs from its archived receipt.")
+            _validate_factor_events(rows["corporate_actions"], symbol, events, days[0], days[-1])
+        except (KeyError, ValueError) as error:
+            observations.append(_diagnostic(symbol, None, "evidence_conflict", str(error)))
+    return rows, {"counts": dict(sorted(counts.items())), "observations": observations}, marks, [
+        row for row in observations if row["blocking"]
+    ]
+
+
 def strategy_snapshot(data_root: Path, build_id: str) -> dict:
-    """Engine-ready strategy snapshot for trusted A-share replay, verified against its Build."""
+    """Engine-ready strategy snapshot verified against its Build and raw evidence."""
     root = legacy_v1.store_root(data_root / "market_data")
-    stored = json.loads((root / _STATE / "builds" / f"{build_id}.json").read_bytes())
-    if digest(stored["build"]) != build_id or digest(stored["snapshot"]) != stored["build"]["snapshot_id"]:
-        raise ValueError(f"Strategy snapshot for Build {build_id} does not match its identity.")
-    return stored["snapshot"]
+    _, snapshot = read_history_build(root, build_id)
+    return snapshot
+
+
+def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
+    """Recompute an automatic-history Build from its archived responses; never fetch."""
+    source = legacy_v1.store_root(data_root / "market_data")
+    if (replay_root / "market_data").resolve() == source:
+        raise ValueError("Archive replay requires a distinct data root.")
+    build, snapshot = read_history_build(source, build_id)
+    pool, histories = build["stock_pool"], build["histories"]
+    plan = HistoryPlan(pool, {r["symbol"]: r["exchange"] for r in pool["securities"]},
+                       build["data_kind"], histories, [])
+    source_reader = provider_build.ProviderBuildWriter(source)
+    evidence = [legacy_v1.Evidence(meta, json.loads(source_reader.archived(meta))) for meta in build["evidence"]]
+    if build["authority_mode"]:
+        require = DataRequirement(**build["requirement"])
+        with tempfile.TemporaryDirectory(prefix="prajna-authority-rebuild-") as scratch:
+            directory = Path(scratch)
+            replayed = replay_supporting_archive(
+                require, directory / "incoming", data_kind=build["data_kind"],
+                receipts=build["authority_raw"], archived=source_reader.archived,
+            )
+            archive, _ = _supporting_archive(replayed, require)
+            rebuilt = [legacy_v1.content_evidence(item) for item in legacy_v1.read_evidence_inputs(
+                directory, replayed, archive["evidence"],
+            )]
+        expected = sorted((i for i in evidence if i.metadata["kind"] != "price_archive"), key=lambda i: i.metadata["id"])
+        if sorted(rebuilt, key=lambda i: i.metadata["id"]) != expected:
+            raise ValueError("Archived original venue responses do not reproduce the authority evidence.")
+    rows, quality, marks, blockers = _replay(plan, evidence, build["factors"], build["authority_mode"], source_reader)
+    if blockers or rows != build["rows"] or quality != build["quality"] or _strategy_snapshot(plan, rows, marks) != snapshot:
+        raise ValueError("Replayed evidence did not reproduce the immutable automatic-history Build.")
+    with provider_build.provider_build_writer(replay_root / "market_data") as destination:
+        for ref in archive_references(build):
+            legacy_v1.archive_raw(destination.root, source_reader.archived(ref), ref["archive_path"])
+        rebuilt = publish_history_build(destination.root, build, snapshot)
+    return {"status": "reproduced", "data_kind": plan.data_kind, "build_id": rebuilt, "snapshot_id": build["snapshot_id"]}

@@ -27,26 +27,24 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    installed, or `python -m prajna_core.data`) against the external roots:
 
    ```bash
-   python -m prajna_core.data plan --strategy etf_daily --supporting-archive incoming/supporting.json
-   python -m prajna_core.data sync --strategy etf_daily --supporting-archive incoming/supporting.json
+   python -m prajna_core.data plan --strategy etf_daily
+   python -m prajna_core.data sync --strategy etf_daily
    ```
 
-   Roots resolve like Setup (`--workspace`, or `--strategies-root` and
-   `--data-root`). `plan` is read-only: it reports each symbol's evidenced
-   history (listing or first calendar session through the latest session settled
-   at `--collected-at`, default now) and the longest `common_interval`. `sync`
-   fetches only unverified ranges per symbol from Tencent daily bars and Sina ETF
-   factors, records them under `market_data/auto_history/`, and reuses them on
-   reruns. Exit `3` with `retryable_failure` or `pending_publication` names the
-   symbols and dates to retry later; exit `2` with `blocked` lists each blocker's
-   `symbol`, `date`, `category` and `reason`. Quality counts distinguish `valid`,
-   `missing`, `stale`, `zero_volume`, `unusual_jump` (a warning), `suspended`
-   and `evidence_conflict`. Missing and zero-volume sessions stay in the calendar
-   as non-tradable `unknown` rows and get disclosed `valuation_marks`. On
-   `ready` (exit `0`) it reports `build_id`, `snapshot_id`, and the
-   `dev_snapshot_id` of the one 70/30 Development cut of the common interval.
-   The supporting archive still supplies calendar, listing, trading-status and
-   dividend evidence ([contract](../../../docs/architecture/v2-overview.md#automatic-etf-history)).
+   Roots resolve like Setup (`--workspace`, or external root overrides).
+   `plan` performs no market calls or persistent writes; before acquisition it
+   names the unresolved coverage. `sync` enumerates independent exchange listings,
+   calendars, and halt/action disclosures before acquiring Tencent unadjusted bars
+   and Sina factors. An explicit `--supporting-archive` is available for trusted
+   archive-backed input; it is not required for the normal operator route.
+   Preserved price history is reused by provenance and data kind. Exit `3`
+   (`retryable_failure` or `pending_publication`) identifies retry targets; exit
+   `2` reports blockers before publishing a Development projection. Market gaps
+   never become feature or order inputs. Safe provisional marks are valuations
+   only. On `ready`, use `dev_snapshot_id` for isolated Discovery.
+
+   Reproduce a published Build in a separate private root without market calls:
+   `python -m prajna_core.data rebuild --build <build_id> --replay-data-root <private-path>`.
 3. **Explicit-range sync (trusted orchestrator only).** From `prajna_core.data.requirement_sync`,
    call `sync_requirements(data_root, requirements, supporting_archive, collected_at=..., price_provider=...)`
    with the manifest's validated requirements, the trusted supporting archive,

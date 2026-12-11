@@ -1,0 +1,165 @@
+"""Daily actual-open replay backed by archived, enumerated venue observations."""
+
+import json
+from collections import defaultdict
+from decimal import Decimal
+
+from prajna_core.adapters import a_stock_data, legacy_v1
+
+_OHLC = ("open", "high", "low", "close")
+_TICK = Decimal("0.001")
+_AUTHORITY_KINDS = {"trading_halts", "cash_dividends", "share_adjustments"}
+_SUPERSEDED = {
+    "trading_status_evidence_missing", "missing_etf_price_limit_rule", "missing_exchange_price_reference",
+    "missing_raw_previous_close", "missing_positive_volume_or_daily_quote", "missing_price_archive",
+    "dividend_query_coverage_incomplete",
+}
+
+
+def _quote_rows(evidence):
+    quotes = defaultdict(list)
+    for item in evidence:
+        meta = item.metadata
+        if meta["kind"] != "price_archive":
+            continue
+        if meta["provider"] != legacy_v1.TENCENT:
+            raise ValueError("Automatic actual-open replay requires Tencent unadjusted trade observations.")
+        r = meta["request"]
+        raw = item.payload
+        # Run the same price/identity/volume checks during a replay as on acquisition.
+        for row in a_stock_data.parse_tencent_daily(json.dumps(raw).encode(), r["exchange"], r["symbol"], etf=True):
+            quotes[r["symbol"], row["date"]].append((row, item))
+    return quotes
+
+
+def _coverage(evidence, histories):
+    authority = {}
+    for item in evidence:
+        if item.metadata["kind"] != "trading_status":
+            continue
+        req = item.metadata["request"]
+        symbol = req["symbol"]
+        comp = item.payload.get("authority_coverage", {})
+        if (
+            symbol in authority or comp.get("start") != req["start"] or comp.get("through") != req["end"]
+            or set(comp.get("kinds", ())) != _AUTHORITY_KINDS or not comp.get("disclosure_sha256")
+            or req["start"] > histories[symbol][0] or req["end"] < histories[symbol][-1]
+        ):
+            raise ValueError(f"{symbol}: unproven official trading-halt and action coverage.")
+        authority[symbol] = item
+    if set(authority) != set(histories):
+        raise ValueError("Actual-open replay requires enumerated venue authority for every symbol.")
+    return authority
+
+
+def _protected_gaps(gaps, histories):
+    for gap in gaps:
+        # The V1 policy expects explicit day assertions and historical band/reference
+        # fields. This V2 policy replaces only those gates and rechecks observations.
+        if gap["reason"] in _SUPERSEDED and gap["symbol"] in histories:
+            continue
+        if gap["reason"] == "before_listing_date" and gap["symbol"] in histories:
+            continue
+        if gap["reason"] == "exchange_calendar_closed" and gap["date"] not in histories.get(gap["symbol"], ()):
+            continue
+        yield gap
+
+
+def _gap(symbol, day, reason, ids):
+    return {"symbol": symbol, "date": day, "reason": reason,
+            "impacts": ["execution", "valuation", "warmup"], "evidence_ids": ids}
+
+
+def _normalized_day(row, candidates, authority, prior):
+    day = row["date"]
+    records = [item for item in authority.payload["records"] if item["date"] == day]
+    if len(records) > 1:
+        raise ValueError("conflicting_trading_status")
+    notice = records[0] if records else {}
+    status = notice.get("status")
+    if status == "suspended":
+        if any(q["volume"] > 0 for q, _ in candidates):
+            raise ValueError("whole_day_halt_conflicts_with_prices")
+        if row["trading_status"] == "suspended":
+            return {**row, "previous_close": prior}, prior
+        if "halt" not in notice:
+            raise ValueError("invalid_halt_window")
+        # A zero-activity vendor row does not contradict independently observed no-trade.
+        return {
+            **row, "trading_status": "suspended", "halt": notice["halt"],
+            "previous_close": prior, "status_evidence_id": authority.metadata["id"],
+            "available_at": notice.get("available_at", authority.metadata["available_at"]),
+        }, prior
+    if not candidates:
+        raise ValueError("missing_price_archive")
+    prices, item = candidates[0]
+    if any(any(p[key] != prices[key] for key in (*_OHLC, "volume")) for p, _ in candidates[1:]):
+        raise ValueError("conflicting_ohlc")
+    if prices["volume"] <= 0:
+        raise ValueError("missing_positive_volume_or_daily_quote")
+    if any(Decimal(str(prices[key])) % _TICK for key in _OHLC):
+        raise ValueError("off_tick_daily_quote")
+    close_stamp = f"{day}T15:31:00+08:00"
+    if legacy_v1.evidence_instant(close_stamp, "close") > legacy_v1.evidence_instant(
+        item.metadata["available_at"], "archive",
+    ):
+        raise ValueError("invalid_daily_quote_availability")
+    evidence_ids = sorted({item.metadata["id"], authority.metadata["id"], *row["evidence_ids"]})
+    result = {
+        **row, **{k: float(prices[k]) for k in _OHLC}, "volume": int(prices["volume"]),
+        "trading_status": status or "trading", "previous_close": prior, "evidence_ids": evidence_ids,
+        "available_at": close_stamp, "open_available_at": close_stamp, "close_available_at": close_stamp,
+        "open_source": {"source": item.metadata["source"], "evidence_id": item.metadata["id"]},
+        "status_basis": "venue_notice" if notice else "actual_trade_no_conflicting_venue_notice",
+    }
+    if status == "partial_halt":
+        result.update(halt=notice["halt"], status_evidence_id=authority.metadata["id"],
+                      status_available_at=notice.get("available_at", authority.metadata["available_at"]))
+    return result, result["close"]
+
+
+def replay_actual_etf(pool, evidence, *, data_kind, histories):
+    """Reuse legacy evidence validation, not its requirement for fabricated daily limit/status fields."""
+    authority = _coverage(evidence, histories)
+    quotes = _quote_rows(evidence)
+    first, last = min(v[0] for v in histories.values()), max(v[-1] for v in histories.values())
+    calendar, raw_bars, quality = legacy_v1.normalize_provider_market(
+        pool, evidence, market_start=first, market_through=last,
+    )
+    scopes = {s: set(v) for s, v in histories.items()}
+    hard = {(g["symbol"], g["date"]) for g in _protected_gaps(quality["gaps"], histories)}
+    prior, bars, gaps = {}, [], []
+    for row in raw_bars:
+        symbol, day = row["symbol"], row["date"]
+        if day not in scopes[symbol]:
+            continue
+        candidates = quotes.pop((symbol, day), [])
+        if (symbol, day) not in hard:
+            try:
+                row, prior[symbol] = _normalized_day(row, candidates, authority[symbol], prior.get(symbol))
+            except ValueError as error:
+                gaps.append(_gap(symbol, day, str(error), row["evidence_ids"]))
+                prior.pop(symbol, None)
+        else:
+            prior.pop(symbol, None)
+        bars.append(row)
+    for (symbol, day), entries in quotes.items():
+        gaps.append(_gap(symbol, day, "market_record_outside_evidenced_history",
+                         sorted({item.metadata["id"] for _, item in entries})))
+    facts, cash_actions, ex_terms = legacy_v1.normalize_dividends(evidence, data_kind, security_class="ETF")
+    share_actions = legacy_v1.normalize_shares(evidence)
+    actions = sorted(cash_actions + share_actions, key=lambda row: (row["date"], row["symbol"], row["sequence"]))
+    actionable = {(r["symbol"], r["date"]) for r in bars if r["close"] is not None}
+    for event in actions:
+        if (event["symbol"], event["date"]) not in actionable:
+            raise ValueError(f"{event['symbol']} {event['date']}: action requires a trusted ex-date close.")
+    if "dividend_tax_policy" in pool:
+        raise ValueError("Data replay uses gross dividends without a tax policy.")
+    cash_gaps = legacy_v1.dividend_gaps(facts, [r["date"] for r in calendar], security_class="ETF")
+    return {
+        "calendar": calendar, "raw_bars": bars, "dividend_facts": facts, "corporate_actions": actions,
+        "derived": legacy_v1.derive_stock_series(bars, ex_terms, share_actions),
+    }, {
+        "gaps": [*_protected_gaps(quality["gaps"], histories), *gaps, *cash_gaps],
+        "market_export_blockers": [*_protected_gaps(quality["market_export_blockers"], histories), *cash_gaps],
+    }

@@ -74,7 +74,7 @@ class Market:
             previous = close
         return records
 
-    def supporting_archive(self, directory, *, data_kind="real"):
+    def supporting_archive(self, directory, *, data_kind="synthetic"):
         pool = etf_pool(*((symbol, EXCHANGES[symbol]) for symbol in self.symbols))
         evidence = []
 
@@ -373,7 +373,7 @@ def test_strategy_snapshot_replays_open_fills_opening_halts_and_suspensions_in_t
     pool = snapshot["stock_pool"]
     replay = PrajnaTradeAShareAdapter(decide).run(
         {name: snapshot[name] for name in ("calendar", "raw_bars", "derived", "corporate_actions")},
-        report["snapshot_id"], report["snapshot_id"], partition_name="discovery", data_kind="real",
+        report["snapshot_id"], report["snapshot_id"], partition_name="discovery", data_kind="synthetic",
         initial_cash=100_000, transaction_cost_bps=0,
         # ETF closes settle at 15:31, so the after-close policy must observe them before signalling.
         decision_policy={"version": "after-close-common-v1", "signal_cutoff": "16:00"},

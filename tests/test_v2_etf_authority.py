@@ -8,7 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
+import pyarrow.parquet as pq
 import pytest
+from cli_helpers import module_cli
 
 from prajna_core.contracts.data import DataRequirement
 from prajna_core.data.etf_authority import acquire_supporting_archive
@@ -73,6 +75,13 @@ def authority(monkeypatch):
             params = {key: values[0] for key, values in parse_qs(target.query).items()}
             requests.append((target.path, params, body))
             value = responses.get((target.path, params.get("pageHelp.pageNo")), responses.get(target.path))
+            if target.path.endswith("/fqkline/get") and "param" in params:
+                code, _, start, stop, *_ = params["param"].split(",")
+                days = responses.get(("test_quotes", code), [])
+                value = {"code": 0, "data": {code: {"day": [day for day in days if start <= day[0] <= stop]}}}
+            if target.path.endswith(("qfq.js", "hfq.js")):
+                code, kind = target.path.split("/")[-2], target.path.split("/")[-1][:3]
+                value = f'var {code}{kind}={{"total":1,"data":[{{"d":"1900-01-01","f":"1","s":"1","u":"0"}}]}};'
             if value is None:
                 self.send_error(404)
                 return
@@ -270,3 +279,54 @@ def test_empty_szse_halt_report_cannot_override_issuer_halt_notice(authority, tm
             acquire_supporting_archive(
                 _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
             )
+
+
+def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_path):
+    responses, requests = authority
+    # Align both independent venues for this cross-venue experiment.
+    calendar = responses["/www.szse.cn/api/report/exchange/onepersistenthour/monthList"]["data"]
+    next(row for row in calendar if row["jyrq"] == "2025-01-07")["jybz"] = "1"
+    for code, days in {"sh560001": (2, 3, 6, 7), "sz159601": (3, 6, 7)}.items():
+        responses["test_quotes", code] = [
+            [f"2025-01-{day:02}", "1.001", "1.002", "1.003", "1.000", "100"] for day in days
+        ]
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+    plan = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    assert plan.returncode == 0, plan.stderr
+    assert not requests and not data.exists()
+    assert json.loads(plan.stdout)["common_interval"] is None
+    sync = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    receipt = json.loads(sync.stdout)
+    assert sync.returncode == 0, receipt
+    assert receipt["status"] == "ready" and receipt["data_kind"] == "synthetic"
+    assert receipt["symbols"]["560001"]["history"]["sessions"] == 4
+    assert receipt["symbols"]["159601"]["history"]["sessions"] == 3
+    assert receipt["common_interval"] == {"start": "2025-01-03", "end": "2025-01-07", "sessions": 3}
+    bars = pq.read_table(data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet").to_pylist()
+    assert {row["date"] for row in bars} == {"2025-01-03", "2025-01-06"}
+    assert len(bars) == 4
+    assert all(row["open"] == 1.001 and row["volume"] == 10_000 for row in bars)
+    assert any(path.endswith("/fqkline/get") for path, _, _ in requests)
+    requests.clear()
+    again = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert again.returncode == 0, again.stdout
+    assert json.loads(again.stdout)["dev_snapshot_id"] == receipt["dev_snapshot_id"]
+    assert not any(path.endswith("/fqkline/get") for path, _, _ in requests)
+    requests.clear()
+    replay_root = tmp_path / "ReplayData"
+    rebuilt = module_cli("prajna_core.data", "rebuild", "--strategies-root", strategies,
+                         "--data-root", data, "--build", receipt["build_id"],
+                         "--replay-data-root", replay_root, cwd=tmp_path)
+    assert rebuilt.returncode == 0, rebuilt.stdout
+    assert json.loads(rebuilt.stdout) == {
+        "status": "reproduced", "data_kind": "synthetic",
+        "build_id": receipt["build_id"], "snapshot_id": receipt["snapshot_id"],
+    }
+    assert not requests
+    assert next((replay_root / "market_data/auto_history/builds").glob("*/raw_bars.parquet")).is_file()

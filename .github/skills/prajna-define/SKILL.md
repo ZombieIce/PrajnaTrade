@@ -68,7 +68,7 @@ symbols or invented date parameters. Trusted tooling can load its validated
 requirements with `prajna_core.registry.load_package(package_dir)`.
 
 Automatic history is a request, not coverage evidence. Resolve it with
-`python -m prajna_core.data plan|sync --strategy <id> --supporting-archive ...`
+`python -m prajna_core.data plan|sync --strategy <id>`
 (see [`prajna-data`](../prajna-data/SKILL.md)); the explicit-range
 `sync_requirements` still refuses unresolved automatic history before data access.
 Preserve any explicit dates, warmup and history requirements on existing

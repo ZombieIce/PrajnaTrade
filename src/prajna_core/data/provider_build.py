@@ -23,6 +23,11 @@ class ProviderBuildWriter:
     def root(self) -> Path:
         return self._root
 
+    @property
+    def acquisitions(self) -> tuple[dict, ...]:
+        """Captured raw-response receipts in this writer scope, in acquisition order."""
+        return tuple(self._acquisitions)
+
     def import_evidence(self, source: Path, descriptors: list[dict]) -> list[legacy_v1.Evidence]:
         if any(not isinstance(row, dict) or "path" not in row for row in descriptors):
             raise ValueError("Provider sync requires archived supporting evidence paths.")

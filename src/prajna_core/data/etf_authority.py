@@ -3,6 +3,7 @@
 import json
 import re
 from calendar import monthrange
+from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -39,12 +40,43 @@ _SHARE_DATE = re.compile(r"(?:份额折算日|折算基准日|折算日|拆分�
 def acquire_supporting_archive(
     requirement: DataRequirement, destination: Path, *, collected_at: str, archive: ArchiveResponse,
 ) -> Path:
-    """Write an importable support manifest under the trusted destination directory.
+    """Acquire source originals and normalize the venue's calendar, listing, halt and action evidence."""
+    def fetch_original(url, params, body, descriptor):
+        referer = _SSE if descriptor["exchange"] == "SSE" else _SZSE
+        raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
+        archive(descriptor, raw, collected_at)
+        return raw
 
-    `collected_at` is the operator's acquisition clock, not a historical as-of override.
-    The status payload's `authority_coverage` distinguishes enumerated sources from
-    individual observed halts. Listings intentionally carry no execution-band policy.
-    """
+    data_kind = "synthetic" if legacy_v1.provider_test_url() else "real"
+    return _support_archive(requirement, destination, collected_at, data_kind, fetch_original)
+
+
+def replay_supporting_archive(
+    requirement: DataRequirement, destination: Path, *, data_kind: str, receipts: list[dict],
+    archived: Callable[[dict], bytes],
+) -> Path:
+    """Run the same venue parsers over a frozen, exhaustive request transcript, without transport."""
+    if not receipts or data_kind not in ("synthetic", "real"):
+        raise ValueError("Incomplete automatic ETF authority transcript.")
+    pending = deque(receipts)
+    collected_at = pending[0]["collected_at"]
+
+    def fetch_original(url, params, body, descriptor):
+        if not pending:
+            raise ValueError(f"Archived authority transcript is missing a request to {url}.")
+        receipt = pending.popleft()
+        expected = {key: value for key, value in receipt.items() if key not in {"archive_path", "sha256", "collected_at"}}
+        if expected != descriptor or receipt["collected_at"] != collected_at:
+            raise ValueError(f"Archived authority request differs from replay: {url}.")
+        return archived(receipt)
+
+    result = _support_archive(requirement, destination, collected_at, data_kind, fetch_original)
+    if pending:
+        raise ValueError("Archived authority transcript contains unused requests.")
+    return result
+
+
+def _support_archive(requirement, destination, collected_at, data_kind, fetch_original):
     if (
         requirement.market != "cn_etf" or requirement.frequency != "1d"
         or requirement.price_basis != "unadjusted" or "fundamentals" in requirement.data_kinds
@@ -65,8 +97,7 @@ def acquire_supporting_archive(
             for symbol in sorted(requirement.universe)
         ],
     }
-    data_kind = "synthetic" if legacy_v1.provider_test_url() else "real"
-    incoming = _Incoming(destination, collected_at, data_kind, archive)
+    incoming = _Incoming(destination, collected_at, data_kind, fetch_original)
     histories = [
         _disclosures(incoming, security["exchange"], security["symbol"], through)
         for security in pool["securities"]
@@ -98,28 +129,26 @@ def _exchange(symbol: str) -> str:
 
 
 class _Incoming:
-    def __init__(self, directory: Path, collected_at: str, data_kind: str, archive: ArchiveResponse) -> None:
+    def __init__(self, directory: Path, collected_at: str, data_kind: str, fetch_original) -> None:
         self.directory = directory
         self.collected_at = collected_at
         self.stamp = legacy_v1.evidence_instant(collected_at, "collected_at")
         self.data_kind = data_kind
-        self.archive = archive
+        self.fetch_original = fetch_original
         self.evidence: list[dict] = []
 
     def fetch(
         self, url: str, *, kind: str, exchange: str, context: str, params: dict | None = None,
         body: dict | None = None,
     ) -> tuple[bytes, str]:
-        try:
-            raw = legacy_v1.fetch_provider_response(
-                url, params or {}, f"{_SSE if exchange == 'SSE' else _SZSE}/", body=body,
-            )
-        except ValueError as error:
-            raise ValueError(f"{context}: {error}") from error
-        self.archive({
+        descriptor = {
             "kind": kind, "source": url, "exchange": exchange, "data_kind": self.data_kind,
             "request": body if body is not None else (params or {}),
-        }, raw, self.collected_at)
+        }
+        try:
+            raw = self.fetch_original(url, params or {}, body, descriptor)
+        except ValueError as error:
+            raise ValueError(f"{context}: {error}") from error
         return raw, sha256(raw).hexdigest()
 
     def put(self, raw: bytes) -> str:

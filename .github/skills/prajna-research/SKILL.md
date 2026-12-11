@@ -18,7 +18,8 @@ Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
    ```
 
    It uses the same roots as `prajna-data sync`, grants read-only
-   `dev_snapshots/` and `knowledge/published/`, read-write
+   only the selected `dev_snapshots/<dev_snapshot_id>/` and matching published
+   Recall partition, read-write
    `research_runs/<run-name>/`, and no network or process creation. The script
    receives `DEV_SNAPSHOT`, the projection directory; open it with
    `ML4TResearchAdapter(Path(DEV_SNAPSHOT))`. The command prints the script's

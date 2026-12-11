@@ -16,11 +16,14 @@ class ML4TResearchAdapter:
         self.projection = DevDataProjection(**json.loads(
             (self.path / "projection.json").read_text(encoding="ascii"),
         ))
+        quality = self.projection.to_json()["quality_metadata"]
+        names = ("bars", "trading_status", "corporate_actions")
+        if "valuation_marks" in quality.get("row_counts", {}):
+            names += ("valuation_marks",)
         self.tables = {
             name: pq.read_table(self.path / f"{name}.parquet").to_pylist()
-            for name in ("bars", "trading_status", "corporate_actions")
+            for name in names
         }
-        quality = self.projection.to_json()["quality_metadata"]
         actual = projection_digest(self.projection.dev_calendar, self.tables, quality)
         if actual != self.projection.dev_slice_digest or actual != self.projection.dev_snapshot_id:
             raise ValueError("Development artifact digest does not match its projection")

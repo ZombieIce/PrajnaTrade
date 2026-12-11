@@ -35,7 +35,9 @@ def scalar_fields(row: Mapping, fields: Sequence[str]) -> dict:
     return result
 
 
-def visible_rows(rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool) -> list[dict]:
+def visible_rows(
+    rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool, include_status: bool = True,
+) -> list[dict]:
     """Require row-level availability; never inherit a full-Build timestamp."""
     allowed = set(calendar)
     result = []
@@ -50,7 +52,7 @@ def visible_rows(rows: Sequence[Mapping], calendar: Sequence[str], *, daily: boo
         stamps = [row["available_at"]]
         stamps.extend(
             row[key] for key in ("close_available_at", "status_available_at")
-            if row.get(key) is not None
+            if row.get(key) is not None and (include_status or key != "status_available_at")
         )
         instants = [datetime.fromisoformat(stamp) for stamp in stamps]
         if any(stamp.tzinfo is None for stamp in instants):
@@ -110,7 +112,9 @@ def materialize_dev_projection(
         raise ValueError("70/30 needs nonempty Development and Trailing segments")
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+    # Late halt evidence must not hide an independently available real price;
+    # it remains unavailable as a trading-status signal until its own timestamp.
+    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
     bars = [
         scalar_fields(row, (
             "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
@@ -129,7 +133,7 @@ def materialize_dev_projection(
             {"price_limits": scalar_fields(row["price_limits"], ("lower", "upper"))}
             if row.get("price_limits") else {}
         )
-        for row in visible_bars
+        for row in visible_rows(content["raw_bars"], dev_calendar, daily=True)
     ]
     actions = [
         scalar_fields(row, (
@@ -138,11 +142,17 @@ def materialize_dev_projection(
         ))
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
+    visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if "valuation_marks" in content:
+        visible_days = set(dev_calendar)
+        visible_tables["valuation_marks"] = [
+            scalar_fields(row, ("date", "symbol", "price", "basis", "source_date"))
+            for row in content["valuation_marks"]
+            if row["date"] in visible_days and row["source_date"] in visible_days and row["source_date"] < row["date"]
+        ]
     tables = {
         name: arrow_table(sorted(rows, key=canonical_json)).to_pylist()
-        for name, rows in {
-            "bars": bars, "trading_status": statuses, "corporate_actions": actions,
-        }.items()
+        for name, rows in visible_tables.items()
     }
     quality = {
         "scope": "development", "data_kind": data_kind,
