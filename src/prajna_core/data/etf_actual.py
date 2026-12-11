@@ -185,7 +185,7 @@ def bind_prior_close_availability(bars: list[dict]) -> None:
             anchors.pop(symbol, None)
 
 
-def replay_actual_etf(pool, evidence, *, data_kind, histories, unavailable_halts=frozenset()):
+def replay_actual_etf(pool, evidence, *, data_kind, histories, unavailable_halts=frozenset(), scope_actions=False):
     """Reuse legacy evidence validation, not its requirement for fabricated daily limit/status fields."""
     authority = _coverage(evidence, histories, unavailable_halts)
     quotes = _quote_rows(evidence)
@@ -225,6 +225,18 @@ def replay_actual_etf(pool, evidence, *, data_kind, histories, unavailable_halts
     bind_prior_close_availability(bars)
     facts, cash_actions, ex_terms = legacy_v1.normalize_dividends(evidence, data_kind, security_class="ETF")
     share_actions = legacy_v1.normalize_shares(evidence)
+    if scope_actions:
+        # Exchange enumeration covers listing onward, but this Build starts
+        # positions only in the authorized window. Keep the archived notices;
+        # a pre-window entitlement cannot become an in-window cash flow.
+        def outside_history(symbol, day):
+            history = histories.get(symbol)
+            return history and day is not None and not history[0] <= day <= history[-1]
+
+        facts = [row for row in facts if not outside_history(row["symbol"], row.get("ex_date"))]
+        cash_actions = [row for row in cash_actions if not outside_history(row["symbol"], row["date"])]
+        share_actions = [row for row in share_actions if not outside_history(row["symbol"], row["date"])]
+        ex_terms = [event for event in ex_terms if not outside_history(event.symbol, event.ex_date)]
     actions = sorted(cash_actions + share_actions, key=lambda row: (row["date"], row["symbol"], row["sequence"]))
     actionable = {(r["symbol"], r["date"]) for r in bars if r["close"] is not None}
     for event in actions:

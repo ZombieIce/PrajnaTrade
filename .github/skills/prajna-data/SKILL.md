@@ -43,6 +43,10 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    run `plan` instead. It makes no provider calls and writes no files, even
    with `--supporting-archive`. It reports verified local coverage, remaining
    gaps, and the last acquisition attempt without reducing the requested scope.
+   The latest attempt's evidence and snapshot identity stay together. If a
+   refresh was blocked, separately labelled `previous_coverage` and
+   `previous_ready` describe historical coverage and the last usable Build;
+   they do not qualify the current attempt.
    Repeat the same explicit symbols and dates to preview that shared-data
    update; it is separate from the full Strategy Package's readiness.
 

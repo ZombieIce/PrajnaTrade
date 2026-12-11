@@ -405,9 +405,10 @@ def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocke
     planned = module_cli("prajna_core.data", "plan", *refresh_args, cwd=tmp_path)
     assert planned.returncode == 0, planned.stdout or planned.stderr
     report = json.loads(planned.stdout)
-    assert report["build_id"] == verified["build_id"]
-    assert report["common_interval"] == verified["common_interval"]
-    assert report["symbols"]["560001"]["observed"] == [["2025-01-02", "2025-01-07"]]
+    assert "build_id" not in report and "dev_snapshot_id" not in report
+    assert report["previous_ready"]["build_id"] == verified["build_id"]
+    assert report["previous_coverage"]["common_interval"] == verified["common_interval"]
+    assert report["previous_coverage"]["symbols"]["560001"]["observed"] == [["2025-01-02", "2025-01-07"]]
     assert report["last_sync_status"] == "blocked"
     assert report["blockers"][0]["category"] == "authority_evidence_unverified"
     assert not requests
@@ -617,6 +618,58 @@ def test_narrow_package_reuses_cached_bars_without_expanding_authorized_history(
     assert json.loads(rerun.stdout)["build_id"] == result["build_id"]
 
 
+@pytest.mark.parametrize("ex_date", ["2025-01-03", "2025-01-07"])
+def test_explicit_history_scopes_dividend_economics_not_archived_evidence(authority, tmp_path, ex_date):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    original = _sse_notice(
+        responses, "基金分红公告", "2025-01-02",
+        "基金代码：560001 本次分红方案（单位：元/10份）0.5\n"
+        f"权益登记日2025年1月{2 if ex_date.endswith('03') else 6}日 "
+        f"除息日2025年1月{int(ex_date[-2:])}日 现金红利发放日2025年1月8日",
+    )
+    strategies, data = tmp_path / "strategies", tmp_path / "data"
+    strategies.mkdir()
+    defined = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                         "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d",
+                         "--confirm", cwd=tmp_path)
+    assert defined.returncode == 0, defined.stderr
+    manifest = strategies / "etf_daily" / "manifest.yaml"
+    package = yaml.safe_load(manifest.read_text())
+    package["data_requirements"][0]["history_range"] = {"start": "2025-01-06", "end": "2025-01-07"}
+    manifest.write_text(yaml.safe_dump(package))
+    roots = ("--strategies-root", strategies, "--data-root", data)
+    synced = module_cli("prajna_core.data", "sync", *roots, "--strategy", "etf_daily",
+                        "--collected-at", COLLECTED, cwd=tmp_path)
+    result = json.loads(synced.stdout)
+    if ex_date == "2025-01-07":
+        # Neutral-only vendor factors cannot corroborate the in-window issuer terms.
+        assert synced.returncode == 2 and result["status"] == "blocked", result
+        assert any("lacks matching Sina factor evidence" in b["reason"] for b in result["blockers"])
+        assert "build_id" not in result
+        return
+
+    # A pre-start entitlement with an in-window payment is not a cash event
+    # for a portfolio started inside this authorized research interval.
+    assert synced.returncode == 0 and result["status"] == "ready", result
+    # Two authorized sessions only; no quote required for the earlier ex-date.
+    assert result["common_interval"] == {"start": "2025-01-06", "end": "2025-01-07", "sessions": 2}
+    build = data / "market_data/auto_history/builds" / result["build_id"]
+    archive = json.loads((build / "manifest.json").read_bytes())
+    dividend, = [r for r in archive["build"]["evidence"] if r["kind"] == "dividend_announcement"]
+    assert dividend["original"]["sha256"] == sha256(original).hexdigest()
+    assert pq.read_table(build / "corporate_actions.parquet").num_rows == 0
+    assert pq.read_table(build / "dividend_facts.parquet").num_rows == 0
+    assert all(query.get("param", "").split(",")[2] >= "2025-01-06"
+               for path, query, _ in requests if path.endswith("/fqkline/get"))
+    requests.clear()
+    replay = module_cli("prajna_core.data", "rebuild", *roots, "--build", result["build_id"],
+                        "--replay-data-root", tmp_path / "replay", cwd=tmp_path)
+    assert replay.returncode == 0 and json.loads(replay.stdout)["build_id"] == result["build_id"], replay.stdout
+    assert not requests
+
+
 def test_previous_ready_is_bound_to_the_source_corpus(authority, tmp_path):
     responses, _ = authority
     configure_both_venues(responses)
@@ -695,7 +748,22 @@ def test_complete_calendar_and_traded_closes_survive_a_halt_source_outage(author
     close, = [r for r in marks if r["symbol"] == "159601" and r["date"] == day]
     assert close["open"] is None and close["close"] == 1.002
 
+    def data_state():
+        return {path.relative_to(data): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                for path in data.rglob("*")}
+
+    saved = data_state()
     requests.clear()
+    preview = module_cli("prajna_core.data", "plan", *args,
+                         "--collected-at", "2025-01-08T15:45:00+08:00", cwd=tmp_path)
+    report = json.loads(preview.stdout)
+    assert preview.returncode == 0 and report["last_sync_status"] == "scoring_only", report
+    for key in ("scope", "data_kind", "build_id", "snapshot_id", "dev_snapshot_id", "snapshot_receipt_id",
+                "common_interval", "evidence_quality", "symbols", "previous_ready"):
+        assert report[key] == receipt[key], key
+    assert report["build_id"] != old["build_id"] and report["previous_ready"]["build_id"] == old["build_id"]
+    assert not requests and data_state() == saved
+
     replay = module_cli("prajna_core.data", "rebuild", *roots, "--build", receipt["build_id"],
                         "--replay-data-root", tmp_path / "replay", cwd=tmp_path)
     assert replay.returncode == 0, replay.stdout

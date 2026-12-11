@@ -558,7 +558,8 @@ def _previous_ready(root, requirement, stored, namespace, data_kind, authority_m
         or build["requirement"] != requirement.to_json() or build["snapshot_id"] != existing["snapshot_id"]
         or build["authority_mode"] != authority_mode
         or build.get("provider_namespace", namespace) != namespace
-        or prior_report.get("dev_snapshot_id", existing["dev_snapshot_id"]) != existing["dev_snapshot_id"]
+        or (prior_report.get("status") == "ready"
+            and prior_report.get("dev_snapshot_id") != existing["dev_snapshot_id"])
     ):
         return None
     # Validate the referenced Development identity and provenance as well as
@@ -622,13 +623,12 @@ def _archived_plan(
             raise ValueError("Planning evidence identity differs from its receipt.")
         verified.append(legacy_v1.Evidence(ref, json.loads(read_archived_bytes(root, ref))))
     acquisition_was_partial = bool(receipt.get("source_failures"))
-    plan = plan_history(saved["manifest"], saved["securities"], verified,
-                        receipt["collected_at"] if acquisition_was_partial else collected_at,
+    plan = plan_history(saved["manifest"], saved["securities"], verified, receipt["collected_at"],
                         requested=_requested(requirement), partial=acquisition_was_partial)
     ledger = _Ledger(root, saved["ledger"]) if saved["ledger"] else None
     coverage = _coverage_report(root, plan, verified, ledger)
     for symbol, outcome in coverage["symbols"].items():
-        previous = latest.get("symbols", {}).get(symbol, {})
+        previous = receipt.get("symbols", {}).get(symbol, {})
         for key in ("acquisition", "pending_dates", "problem", "sources", "failed_sources", "missing_dates"):
             if key in previous:
                 outcome[key] = previous[key]
@@ -639,15 +639,23 @@ def _archived_plan(
                 day for day in _verified_days(root, ledger.chunks(symbol), plan.securities[symbol], symbol)
                 if window.start <= day <= window.end
             ))
-    unresolved = [*receipt["blockers"]]
-    unresolved.extend(item for item in latest["blockers"] if item not in unresolved)
-    through = settled_day(collected_at)
-    if through > settled_day(receipt["collected_at"]):
-        coverage["unverified_since"] = settled_day(receipt["collected_at"])
-    if "source_failures" in latest:
-        coverage["source_failures"] = latest["source_failures"]
-    return {**receipt, **coverage, "status": latest["status"], "blockers": unresolved,
-            "last_attempt_at": latest["collected_at"], "last_attempt_stage": latest.get("stage")}
+    if latest is not receipt:
+        # A blocked refresh can retain the older calendar and verified observations
+        # as operator context, but may not borrow its artifact or qualification.
+        result = {
+            **latest,
+            "previous_coverage": {
+                "scope": receipt["scope"], "data_kind": data_kind,
+                "collected_at": receipt["collected_at"], "common_interval": coverage["common_interval"],
+                "symbols": coverage["symbols"],
+            },
+        }
+    else:
+        result = {**receipt, **coverage}
+    if settled_day(collected_at) > settled_day(latest["collected_at"]):
+        result["unverified_since"] = settled_day(latest["collected_at"])
+    return {**result, "last_attempt_at": latest["collected_at"], "last_attempt_stage": latest.get("stage")}
+
 
 
 def preview_history(
@@ -715,6 +723,8 @@ def _fallback_windows(plan, requirement, evidence, previous, collected_at):
             continue
         starts = listings.get(symbol, set())
         prior = (previous or {}).get("symbols", {}).get(symbol, {}).get("history")
+        if prior is None:
+            prior = (previous or {}).get("previous_coverage", {}).get("symbols", {}).get(symbol, {}).get("history")
         start = min(starts) if len(starts) == 1 else prior["start"] if not starts and prior else None
         if start is not None and start <= through:
             bounds[symbol] = DateRange(start, through)
@@ -755,7 +765,7 @@ def sync_history(
             ready = report["status"] == "ready"
             if not ready and last_ready:
                 report = {**report, "previous_ready": last_ready}
-            if not ready and stored.get("evidence") and (not evidence or authority_issues):
+            if report["status"] == "blocked" and stored.get("evidence") and (not evidence or authority_issues):
                 record = {**stored, "latest_attempt": report}
             else:
                 record = {
@@ -909,7 +919,7 @@ def _replay(plan, evidence, factors, live, writer, *, layered=False, unavailable
     if live:
         rows, quality = replay_actual_etf(
             plan.stock_pool, evidence, data_kind=plan.data_kind, histories=plan.histories,
-            unavailable_halts=unavailable_halts,
+            unavailable_halts=unavailable_halts, scope_actions=layered,
         )
     else:
         rows, quality = legacy_v1.replay(
