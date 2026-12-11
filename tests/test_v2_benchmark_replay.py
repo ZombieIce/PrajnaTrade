@@ -89,6 +89,68 @@ def discover(workspace, dev, name, *, initial_cash=10000, trading_cost_policy=No
     return status, json.loads((workspace / "PrajnaData/research_runs" / name / "comparison.json").read_text())
 
 
+@pytest.fixture
+def trusted_synthetic_benchmark(monkeypatch):
+    from prajna_core.governance import validation
+
+    compare = validation.run_research_comparison
+    observed = []
+
+    def verify_trusted_synthetic_comparison(*args, **kwargs):
+        strategy, baseline = compare(*args, **kwargs)
+        assert baseline.receipt["data_kind"] == "synthetic"
+        observed.append(baseline.receipt)
+        return strategy, baseline
+
+    monkeypatch.setattr(validation, "run_research_comparison", verify_trusted_synthetic_comparison)
+    return observed
+
+
+def protected_benchmark(workspace, data, dev, name, observed, *, initial_cash=10000, trading_cost_policy=None):
+    policy = ValidationPolicy(
+        runtime_revision="synthetic-basket-v1", initial_cash=initial_cash, transaction_cost_bps=0,
+        stock_pool=POOL, trading_cost_policy=trading_cost_policy,
+    )
+    package = load_package(workspace / "PrajnaStrategies/etf_daily")
+    formal = FormalValidation(workspace / "PrajnaData/trusted_store" / name)
+    round_ = formal.quota.open_round(direction_key=name, auto_validation_limit=1, data_snapshot=dev.snapshot)
+    dates = [row["date"] for row in data["calendar"]]
+    trailing = dates[len(dates) * 7 // 10:]
+
+    class TrustedFixtureReader:
+        def read(self, candidate):
+            return {name: [row for row in rows if row["date"] in trailing] for name, rows in data.items()}
+
+    before = len(observed)
+    result = formal.run(round_, package, dev, policy, TrustedFixtureReader())
+    assert len(observed) == before + 1
+    assert result.receipt.scoring_sessions == tuple(trailing)
+    assert not any(day in json.dumps(result.summary.to_json()) for day in trailing)
+    return observed[-1]
+
+
+def benchmark_in_stage(workspace, data, name, stage, observed, **policy):
+    if stage == "discovery":
+        _, replay = discover(workspace, materialize(workspace, data), name, **policy)
+        return replay["benchmark"]
+
+    # Give the protected reader exactly the same six-session hand-calculated
+    # scenario as Discovery; an unrelated prefix is projected for Development.
+    dates = [row["date"] for row in data["calendar"]]
+    desired = dates[:len(dates) * 7 // 10]
+    first = date.fromisoformat(desired[0])
+    prefix, offset = [], 0
+    while len(prefix) < len(desired) * 10 // 3 - len(desired):
+        offset += 1
+        day = first - timedelta(days=offset)
+        if day.weekday() < 5:
+            prefix.append(day.isoformat())
+    prehistory = panel(reversed(prefix), {})
+    protected = {name: prehistory.get(name, []) + [row for row in rows if row["date"] in desired]
+                 for name, rows in data.items()}
+    return protected_benchmark(workspace, protected, materialize(workspace, protected), name, observed, **policy)
+
+
 @pytest.mark.parametrize("opening", [20, 10], ids=["gap", "flat"])
 @pytest.mark.isolation
 @MACOS
@@ -224,9 +286,10 @@ _MINIMUM_COMMISSION = {
 }
 
 
+@pytest.mark.parametrize("stage", ["discovery", "formal"])
 @pytest.mark.isolation
 @MACOS
-def test_month_end_replaces_old_pending_leg_before_a_blocked_open(workspace):
+def test_month_end_replaces_old_pending_leg_before_a_blocked_open(workspace, stage, trusted_synthetic_benchmark):
     days = (
         "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
         "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
@@ -235,8 +298,7 @@ def test_month_end_replaces_old_pending_leg_before_a_blocked_open(workspace):
     for row in data["raw_bars"]:
         if row["symbol"] == B and row["date"] in days[1:4] or (row["date"], row["symbol"]) == (days[4], A):
             row["open"] = None
-    _, replay = discover(workspace, materialize(workspace, data), "month-expiry")
-    benchmark = replay["benchmark"]
+    benchmark = benchmark_in_stage(workspace, data, "month-expiry", stage, trusted_synthetic_benchmark)
     assert benchmark["cancellations"] == [{
         "date": days[4], "cycle": "2024-01", "symbol": B, "target_amount": 5000,
         "target_position_quantity": None, "remaining_order_quantity": None,
@@ -250,24 +312,24 @@ def test_month_end_replaces_old_pending_leg_before_a_blocked_open(workspace):
     assert benchmark["equity_curve"][5]["cash"] == 1500
 
 
+@pytest.mark.parametrize("stage", ["discovery", "formal"])
 @pytest.mark.isolation
 @MACOS
-def test_discovery_commission_consumes_buying_power_without_preferential_lots(workspace):
+def test_commission_consumes_buying_power_without_preferential_lots(workspace, stage, trusted_synthetic_benchmark):
     days = (
         "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
         "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
     )
     data = panel(days, {(days[2], A): (5, 5), (days[2], B): (7, 7)})
-    dev = materialize(workspace, data)
-    _, replay = discover(workspace, dev, "commission", initial_cash=2000, trading_cost_policy=_MINIMUM_COMMISSION)
+    fees = {"initial_cash": 2000, "trading_cost_policy": _MINIMUM_COMMISSION}
+    benchmark = benchmark_in_stage(workspace, data, "commission", stage, trusted_synthetic_benchmark, **fees)
     package = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
     source = package.read_text()
-    prefix, separator, benchmark = source.partition("benchmark:\n")
-    package.write_text(prefix + separator + benchmark.replace(f"- {A}\n  - {B}\n", f"- {B}\n  - {A}\n"))
+    prefix, separator, benchmark_config = source.partition("benchmark:\n")
+    package.write_text(prefix + separator + benchmark_config.replace(f"- {A}\n  - {B}\n", f"- {B}\n  - {A}\n"))
     assert package.read_text() != source
-    _, reversed_ = discover(workspace, dev, "reversed", initial_cash=2000, trading_cost_policy=_MINIMUM_COMMISSION)
-    benchmark = replay["benchmark"]
-    assert benchmark["fills"] == reversed_["benchmark"]["fills"]
+    reversed_ = benchmark_in_stage(workspace, data, "reversed", stage, trusted_synthetic_benchmark, **fees)
+    assert benchmark["fills"] == reversed_["fills"]
     first = benchmark["order_attempts"][0]
     assert first["status"] == "not_filled"
     assert [(row["symbol"], row["remaining_order_quantity"], row["reason"]) for row in first["lot_orders"]] == [
@@ -318,9 +380,10 @@ def test_formal_preserves_target_shares_across_fee_shortfall_and_late_leg(worksp
     assert "2024-01-30" not in json.dumps(result.summary.to_json())
 
 
+@pytest.mark.parametrize("stage", ["discovery", "formal"])
 @pytest.mark.isolation
 @MACOS
-def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
+def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace, stage, trusted_synthetic_benchmark):
     days = (
         "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
         "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
@@ -328,7 +391,7 @@ def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
     c = SYMBOLS[2]
     prices = {(day, A): (30, 30) for day in days[3:]}
     prices.update({(day, c): (5, 5) for day in days[3:]})
-    dev = materialize(workspace, panel(days, prices))
+    data = panel(days, prices)
     package = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
     source = package.read_text()
     prefix, separator, benchmark = source.partition("benchmark:\n")
@@ -341,8 +404,10 @@ def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
              "effective_from": days[3], "minimum_commission": 2000},
         ],
     }
-    _, replay = discover(workspace, dev, "proportional", initial_cash=30000, trading_cost_policy=cost_rules)
-    baseline = replay["benchmark"]
+    baseline = benchmark_in_stage(
+        workspace, data, "proportional", stage, trusted_synthetic_benchmark,
+        initial_cash=30000, trading_cost_policy=cost_rules,
+    )
     trades = [row for row in baseline["fills"] if row["date"] == days[4]]
     assert [(row["symbol"], row["side"], row["quantity"], row["fee"]) for row in trades] == [
         (A, "sell", 500, 2000), (B, "buy", 200, 2000), (c, "buy", 1300, 2000),
@@ -501,7 +566,7 @@ def test_ex_day_buyer_never_acquires_preopening_record_date_entitlement(workspac
 @pytest.mark.isolation
 @MACOS
 def test_ex_date_open_freezes_only_with_point_in_time_dividend_valuation(
-    workspace, monkeypatch, stage, amount_at_open,
+    workspace, stage, amount_at_open, trusted_synthetic_benchmark,
 ):
     record, ex_date = "2024-02-01", "2024-02-02"
     if stage == "discovery":
@@ -527,39 +592,7 @@ def test_ex_date_open_freezes_only_with_point_in_time_dividend_valuation(
         _, replay = discover(workspace, dev, "ex-date-freeze")
         benchmark = replay["benchmark"]
     else:
-        from prajna_core.governance import validation
-
-        compare = validation.run_research_comparison
-        observed = []
-
-        def verify_trusted_synthetic_comparison(*args, **kwargs):
-            strategy, baseline = compare(*args, **kwargs)
-            assert baseline.receipt["data_kind"] == "synthetic"
-            observed.append(baseline.receipt)
-            return strategy, baseline
-
-        monkeypatch.setattr(validation, "run_research_comparison", verify_trusted_synthetic_comparison)
-        formal = FormalValidation(workspace / "PrajnaData/trusted_store")
-        round_ = formal.quota.open_round(
-            direction_key="synthetic-ex-open", auto_validation_limit=1, data_snapshot=dev.snapshot,
-        )
-        trailing = set(days[len(days) * 7 // 10:])
-
-        class TrustedFixtureReader:
-            def read(self, candidate):
-                return {name: [row for row in rows if row["date"] in trailing] for name, rows in data.items()}
-
-        result = formal.run(
-            round_, load_package(workspace / "PrajnaStrategies/etf_daily"), dev,
-            ValidationPolicy(
-                runtime_revision="synthetic-basket-v1", initial_cash=10000, transaction_cost_bps=0,
-                stock_pool=POOL,
-            ),
-            TrustedFixtureReader(),
-        )
-        assert len(observed) == 1
-        benchmark = observed[0]
-        assert ex_date not in json.dumps(result.summary.to_json())
+        benchmark = protected_benchmark(workspace, data, dev, "synthetic-ex-open", trusted_synthetic_benchmark)
 
     # A goes ex at 8, B remains 10, and both held 500 shares at the record close.
     # The announced 1,000 receivable restores equity to 10,000, not spendable cash.
