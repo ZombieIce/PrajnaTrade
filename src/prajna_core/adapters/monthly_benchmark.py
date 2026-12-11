@@ -174,14 +174,14 @@ def _at_limit(row, open_price, delta):
     return None
 
 
-def _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, unresolved):
+def _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, unresolved, dividend_value):
     prices, blockers, valuation_prices = opening
     starting = account.shares.copy()
-    if cycle.amount is None and not any(
+    if cycle.amount is None and dividend_value is not None and not any(
         unresolved[symbol] or valuation_prices[symbol] is None
         for symbol in members if starting[symbol] > _EPSILON
     ):
-        cycle.amount = (account.cash + fsum(row["amount"] for row in account.receivables) + fsum(
+        cycle.amount = (account.cash + dividend_value + fsum(
             starting[symbol] * valuation_prices[symbol] for symbol in members if starting[symbol] > _EPSILON
         )) / len(members)
 
@@ -334,26 +334,30 @@ def _apply_share_actions(day, account, actions, unresolved):
 
 
 
-def _account_gaps(account, unresolved):
+def _account_gaps(dividend_gaps, unresolved):
     by_symbol = {symbol: list(issues) for symbol, issues in unresolved.items()}
-    for gap in valuation_dividend_gaps(account.dividends.get("evidence_gaps", [])):
+    for gap in dividend_gaps:
         by_symbol[gap["symbol"]].append(gap)
     return by_symbol
 
 
-def _settle_dividends(day, account, data, actions, options, opening_date):
-    cutoff = legacy_v1.dividend_cutoff(day, options["decision_policy"])
-    account.close_positions[day] = dict(account.shares)
+def _dividend_ledger(day, account, data, actions, opening_date, cutoff):
     facts = legacy_v1.for_decision(
         [row for row in data.get("dividend_facts", []) if row["symbol"] in account.shares], cutoff,
     )
-    payment, account.dividends = legacy_v1.settle_stock_dividends(
+    return legacy_v1.settle_stock_dividends(
         day, facts, account.dividends["booked"], account.close_positions,
         [row for row in actions if row["type"] == "cash_dividend"
          and legacy_v1.instant_by(row.get("available_at"), cutoff)],
         security_classes=("ETF",), opening_date=opening_date,
         opening_assumes_no_entitlements=True,
     )
+
+
+def _settle_dividends(day, account, data, actions, options, opening_date):
+    account.close_positions[day] = dict(account.shares)
+    cutoff = legacy_v1.dividend_cutoff(day, options["decision_policy"])
+    payment, account.dividends = _dividend_ledger(day, account, data, actions, opening_date, cutoff)
     account.credit_dividends(payment, day)
 
 
@@ -395,16 +399,30 @@ def run_monthly_benchmark(benchmark: MonthlyEqualWeightBenchmark, data, snapshot
         applied = _apply_share_actions(day, account, actions[day], unresolved)
         if cycle is not None and len(cycle.complete) < len(members):
             opening = _opening_evidence(day, members, bars, options, carries, applied)
-            basis_gaps = _account_gaps(account, unresolved)
-            attempt, daily = _cycle_attempt(cycle, account, day, bars, members, lots, options, opening, basis_gaps)
+            # Recognize the economic value of entitlement on an ex-date open,
+            # using only disclosures already knowable then. The settlement
+            # view is not committed: any modeled payment contributes to
+            # equity here, not to this cycle's purchasing cash.
+            payment, opening_dividends = _dividend_ledger(
+                day, account, data, actions[day], days[0], session_cutoff(day, opening=True),
+            )
+            opening_gaps = valuation_dividend_gaps(opening_dividends["evidence_gaps"])
+            basis_gaps = _account_gaps(opening_gaps, unresolved)
+            dividend_value = (
+                None if opening_gaps else payment + fsum(row["amount"] for row in opening_dividends["receivables"])
+            )
+            attempt, daily = _cycle_attempt(
+                cycle, account, day, bars, members, lots, options, opening, basis_gaps, dividend_value,
+            )
             attempts.append(attempt)
             fills.extend(daily)
             if built_month is None and cycle.amount is not None:
                 built_month = month
         _settle_dividends(day, account, data, actions[day], options, days[0])
         dividend_gaps.extend(account.dividends["evidence_gaps"])
+        closing_gaps = valuation_dividend_gaps(account.dividends["evidence_gaps"])
         point, missing = _close_point(
-            day, account, bars, _account_gaps(account, unresolved), carries, applied, options,
+            day, account, bars, _account_gaps(closing_gaps, unresolved), carries, applied, options,
         )
         point.update(
             dividends=account.dividends, buying_power=account.buying_power,
