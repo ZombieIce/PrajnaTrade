@@ -51,7 +51,7 @@ class AuthorityResume:
         self.stable = self._read(originals, requests={})
         self.transcript: list[dict] = []
         self._known: dict[str, dict] = {}
-        self._failed_fetch = False
+        self._failed_kind: str | None = None
 
     def _read(self, path, **empty):
         if not path.exists():
@@ -87,7 +87,7 @@ class AuthorityResume:
                 raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
                 receipt = {**descriptor, **self.archive(descriptor, raw, collected_at), "collected_at": collected_at}
         except (ValueError, OSError):
-            self._failed_fetch = True
+            self._failed_kind = descriptor["kind"]
             raise
         self.transcript.append(receipt)
         return raw
@@ -95,18 +95,22 @@ class AuthorityResume:
     def stage(self, subject, kind, operation):
         key = f"{kind}:{subject}"
         self._known = dict(self.state["units"].get(key, {}))
-        self._failed_fetch = False
+        self._failed_kind = None
         offset = len(self.transcript)
         try:
             result = operation()
         except (ValueError, OSError):
             completed = self.transcript[offset:]
-            # Transport failure appended no response. A parser/business failure
-            # can invalidate the current pages, so never pin mutable responses
-            # from that attempt or carry the last unverified original forward.
-            valid = completed if self._failed_fetch else [
-                receipt for receipt in completed[:-1] if self._stable_original(receipt)
-            ]
+            if self._failed_kind in {"etf_disclosure_page", "etf_halt_page"}:
+                # An interrupted mutable enumeration has no common revision.
+                # Restart it rather than treating old and new pages as complete.
+                valid = [receipt for receipt in completed if receipt["kind"] != self._failed_kind]
+            elif self._failed_kind is not None:
+                valid = completed
+            else:
+                # A parser/business failure invalidates mutable responses and
+                # the last unverified original, not earlier stable originals.
+                valid = [receipt for receipt in completed[:-1] if self._stable_original(receipt)]
             self._retain(key, valid)
             raise
         else:
