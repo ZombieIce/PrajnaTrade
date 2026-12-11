@@ -4,6 +4,7 @@ import json
 import tempfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 from prajna_core.adapters import legacy_v1
@@ -29,12 +30,10 @@ class ProviderBuildWriter:
         return tuple(self._acquisitions)
 
     def import_evidence(self, source: Path, descriptors: list[dict]) -> list[legacy_v1.Evidence]:
-        if any(not isinstance(row, dict) or "path" not in row for row in descriptors):
-            raise ValueError("Provider sync requires archived supporting evidence paths.")
-        return [
-            legacy_v1.content_evidence(item)
-            for item in legacy_v1.read_evidence_inputs(self._root, source, descriptors)
-        ]
+        def archive(raw: bytes, path: str) -> None:
+            legacy_v1.archive_raw(self._root, raw, path)
+
+        return inspect_supporting_evidence(source, descriptors, archive=archive)
 
     def archive(self, descriptor: dict, raw: bytes, collected_at: str) -> dict:
         receipt = legacy_v1.archive_acquisition(self._root, descriptor, raw, collected_at)
@@ -73,6 +72,58 @@ class ProviderBuildWriter:
         )
         _write_record(self._root, build_id, self._acquisitions)
         return {"status": "synced", "data_kind": request["data_kind"], "build_id": build_id}
+
+
+def _read_archive_file(source: Path, value: object, field: str) -> tuple[bytes, dict]:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Evidence {field} must be a nonempty archived path.")
+    raw = (source.parent / value).read_bytes()
+    sha = sha256(raw).hexdigest()
+    return raw, {"sha256": sha, "archive_path": legacy_v1.raw_archive_path(sha)}
+
+
+def inspect_supporting_evidence(
+    source: Path, descriptors: list[dict], *, archive: Callable[[bytes, str], None] | None = None,
+) -> list[legacy_v1.Evidence]:
+    """Resolve and validate content IDs from local originals; without a sink this is a read-only operation."""
+    if not descriptors:
+        raise ValueError("Sync input requires an evidence array.")
+    evidence = []
+    required = {"kind", "source", "available_at", "collected_at", "path"}
+    optional = {"provider", "request", "original_path", "source_role"}
+    for row in descriptors:
+        if (not isinstance(row, dict) or not required <= row.keys() or row.keys() - required - optional
+                or not all(isinstance(row[key], str) and row[key].strip() for key in required)):
+            raise ValueError("Supporting evidence requires kind, source, available_at, collected_at and an archived path.")
+        kind = row["kind"]
+        if "provider" in row or "request" in row:
+            if (not isinstance(row.get("provider"), str) or not row["provider"].strip()
+                    or not isinstance(row.get("request"), dict) or kind not in legacy_v1.MARKET_EVIDENCE_KINDS):
+                raise ValueError("Provider evidence requires a market kind, provider and request object.")
+        elif kind not in legacy_v1.EVIDENCE_KINDS:
+            raise ValueError(f"Unsupported archived evidence kind {kind!r}.")
+        if "original_path" in row and kind not in legacy_v1.ACTION_KINDS:
+            raise ValueError("original_path is supported for corporate-action announcements.")
+        if "source_role" in row and (kind != "dividend_announcement"
+                                    or row["source_role"] not in (legacy_v1.ISSUER_ANNOUNCEMENT, legacy_v1.VENDOR)):
+            raise ValueError("Dividend source_role must be issuer_announcement or vendor.")
+        if (legacy_v1.evidence_instant(row["available_at"], "available_at")
+                > legacy_v1.evidence_instant(row["collected_at"], "collected_at")):
+            raise ValueError("Evidence availability must be at or before collection.")
+        raw, ref = _read_archive_file(source, row["path"], "path")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("A replay response must be a JSON object.")
+        metadata = {**{key: value for key, value in row.items() if key not in ("path", "original_path")},
+                    **ref, "identity_version": "content-v1"}
+        if "original_path" in row:
+            original, metadata["original"] = _read_archive_file(source, row["original_path"], "original_path")
+            if archive is not None:
+                archive(original, metadata["original"]["archive_path"])
+        if archive is not None:
+            archive(raw, ref["archive_path"])
+        evidence.append(legacy_v1.Evidence({"id": legacy_v1.evidence_id(metadata), **metadata}, payload))
+    return sorted_evidence(evidence)
 
 
 @contextmanager

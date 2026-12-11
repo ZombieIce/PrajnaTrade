@@ -143,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
             if source is None and args.collected_at and not legacy_v1.provider_test_url():
                 raise ValueError("--collected-at requires a support archive or isolated loopback provider.")
             if args.command == "plan":
-                report = auto_history.preview_history(roots.data, requirement, source, collected_at=collected_at)
+                report = auto_history.preview_history(
+                    roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
+                )
             else:
                 report = auto_history.sync_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,

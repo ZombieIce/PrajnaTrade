@@ -43,6 +43,8 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    run `plan` instead. It makes no provider calls and writes no files, even
    with `--supporting-archive`. It reports verified local coverage, remaining
    gaps, and the last acquisition attempt without reducing the requested scope.
+   Repeat the same explicit symbols and dates to preview that shared-data
+   update; it is separate from the full Strategy Package's readiness.
 
    `sync` preserves independently fetched Tencent prices, Sina factors and
    exchange evidence. A provider problem does not erase successful work.
@@ -63,8 +65,11 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    Do not relax price bands, backdate recovered evidence or infer a cash
    event from factors or an empty provider response.
 
-   Only use `dev_snapshot_id` from a ready result for isolated Discovery.
-   Use a new run name. The operator checks the projection identity before
+   Use a `ready` result for ordinary isolated Discovery. For an explicitly
+   scoring-only request, `scoring_only` can supply reliable valuation but
+   cannot authorize fills without verified trading status. Never describe
+   `valuation_incomplete` as complete scoring. Use a new run name.
+   The operator checks the projection identity before
    launch; the script sees only `DEV_SNAPSHOT`, never Trailing. A new authorized
    calendar is split once, while the prior Build and split remain unchanged.
 

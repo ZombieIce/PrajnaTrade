@@ -506,17 +506,27 @@ def _source_namespace(origin: str, data_kind: str) -> str:
     return digest({"data_kind": data_kind, "provider": origin})
 
 
-def _plan_record(root: Path, requirement: DataRequirement, namespace: str | None = None) -> Path:
+def _plan_record(
+    root: Path, requirement: DataRequirement, namespace: str | None = None, *, coverage_only: bool = False,
+) -> Path:
     owner = requirement.to_json() if namespace is None else {"requirement": requirement.to_json(), "ledger": namespace}
-    return root / _STATE / "plans" / f"{digest(owner)}.json"
+    category = "coverage_plans" if coverage_only else "plans"
+    return root / _STATE / category / f"{digest(owner)}.json"
 
 
-def _stored_plan(path: Path, root: Path, requirement: DataRequirement, namespace: str, data_kind: str) -> dict:
-    # Import the prior file layout only after verifying its ledger/corpus.
-    for candidate in (path, _plan_record(root, requirement)):
+def _stored_plan(
+    path: Path, root: Path, requirement: DataRequirement, namespace: str, data_kind: str, *,
+    coverage_only: bool = False,
+) -> dict:
+    # A targeted receipt must never become the strategy-level plan for another package with the same requirement.
+    candidates = (path,) if coverage_only else (path, _plan_record(root, requirement))
+    for candidate in candidates:
         if candidate.exists():
+            legacy_v1.store_root(root)
             record = json.loads(candidate.read_bytes())
-            if record.get("ledger") == namespace and record.get("manifest", {}).get("data_kind") == data_kind:
+            if (record.get("ledger") == namespace and record.get("manifest", {}).get("data_kind") == data_kind
+                    and record.get("requirement") == requirement.to_json()
+                    and record.get("coverage_only", False) == coverage_only):
                 return record
     return {}
 
@@ -587,14 +597,14 @@ def _coverage_report(root: Path, plan: HistoryPlan, evidence: list, ledger: _Led
 
 def _archived_plan(
     data_root: Path, requirement: DataRequirement, collected_at: str, *, expected_evidence: set[str] | None = None,
-    namespace: str | None = None, data_kind: str | None = None,
+    namespace: str | None = None, data_kind: str | None = None, coverage_only: bool = False,
 ) -> dict | None:
     root = data_root / "market_data"
     if data_kind is None:
         data_kind = "synthetic" if legacy_v1.provider_test_url() else "real"
     namespace = namespace or _source_namespace(legacy_v1.provider_test_url() or "official", data_kind)
-    record_path = _plan_record(root, requirement, namespace)
-    saved = _stored_plan(record_path, root, requirement, namespace, data_kind)
+    record_path = _plan_record(root, requirement, namespace, coverage_only=coverage_only)
+    saved = _stored_plan(record_path, root, requirement, namespace, data_kind, coverage_only=coverage_only)
     if not saved:
         return None
     root = legacy_v1.store_root(root)
@@ -602,42 +612,52 @@ def _archived_plan(
     latest = saved.get("latest_attempt", receipt)
     if expected_evidence is not None and {ref["id"] for ref in saved["evidence"]} != expected_evidence:
         return None
-    if saved["requirement"] != requirement.to_json():
-        raise ValueError("Planning record belongs to another strategy requirement.")
     if "build_id" in receipt:
         build, _ = read_history_build(root, receipt["build_id"])
         if build["requirement"] != requirement.to_json() or receipt["snapshot_id"] != build["snapshot_id"]:
             raise ValueError("Planning receipt does not identify the verified Build.")
-    if not saved["evidence"]:
-        return latest
     verified = []
     for ref in saved["evidence"]:
         if ref["id"] != legacy_v1.evidence_id({k: v for k, v in ref.items() if k != "id"}):
             raise ValueError("Planning evidence identity differs from its receipt.")
         verified.append(legacy_v1.Evidence(ref, json.loads(read_archived_bytes(root, ref))))
-    plan = plan_history(saved["manifest"], saved["securities"], verified, collected_at,
-                        requested=_requested(requirement))
+    acquisition_was_partial = bool(receipt.get("source_failures"))
+    plan = plan_history(saved["manifest"], saved["securities"], verified,
+                        receipt["collected_at"] if acquisition_was_partial else collected_at,
+                        requested=_requested(requirement), partial=acquisition_was_partial)
     ledger = _Ledger(root, saved["ledger"]) if saved["ledger"] else None
     coverage = _coverage_report(root, plan, verified, ledger)
     for symbol, outcome in coverage["symbols"].items():
-        previous = receipt.get("symbols", {}).get(symbol, {})
-        for key in ("acquisition", "pending_dates", "problem"):
+        previous = latest.get("symbols", {}).get(symbol, {})
+        for key in ("acquisition", "pending_dates", "problem", "sources", "failed_sources", "missing_dates"):
             if key in previous:
                 outcome[key] = previous[key]
+        if not plan.histories[symbol] and "query_interval" in previous and ledger is not None:
+            # Without an authoritative calendar these are observations, not confirmed coverage.
+            window = DateRange(**previous["query_interval"])
+            outcome.update(query_interval=window.to_json(), observed_dates=sorted(
+                day for day in _verified_days(root, ledger.chunks(symbol), plan.securities[symbol], symbol)
+                if window.start <= day <= window.end
+            ))
     unresolved = [*receipt["blockers"]]
     unresolved.extend(item for item in latest["blockers"] if item not in unresolved)
     through = settled_day(collected_at)
     if through > settled_day(receipt["collected_at"]):
         coverage["unverified_since"] = settled_day(receipt["collected_at"])
+    if "source_failures" in latest:
+        coverage["source_failures"] = latest["source_failures"]
     return {**receipt, **coverage, "status": latest["status"], "blockers": unresolved,
             "last_attempt_at": latest["collected_at"], "last_attempt_stage": latest.get("stage")}
 
 
-def preview_history(data_root: Path, requirement: DataRequirement, source: Path | None, *, collected_at: str) -> dict:
+def preview_history(
+    data_root: Path, requirement: DataRequirement, source: Path | None, *, collected_at: str,
+    coverage_only: bool = False,
+) -> dict:
     """Read-only: describe archived coverage, unresolved evidence, and the next sync."""
     _require_supported(requirement)
     if source is None:
-        archive = _archived_plan(data_root, requirement, collected_at)
+        archive = _archived_plan(data_root, requirement, collected_at, coverage_only=coverage_only)
         if archive is not None:
             return {**archive, "status": "planned", "last_sync_status": archive["status"],
                     "settled_through": settled_day(collected_at)}
@@ -649,13 +669,10 @@ def preview_history(data_root: Path, requirement: DataRequirement, source: Path 
             "next_action": "sync enumerates exchange listings, calendars, halts/actions, Tencent bars and Sina factors",
         }
     manifest, securities = load_supporting_archive(source, requirement)
-    evidence = [
-        legacy_v1.content_evidence(item)
-        for item in legacy_v1.read_evidence_inputs(None, source, manifest["evidence"])
-    ]
+    evidence = provider_build.inspect_supporting_evidence(source, manifest["evidence"])
     plan = plan_history(manifest, securities, evidence, collected_at, requested=_requested(requirement))
     archive = _archived_plan(data_root, requirement, collected_at, data_kind=plan.data_kind,
-                             expected_evidence={item.metadata["id"] for item in evidence})
+                             expected_evidence={item.metadata["id"] for item in evidence}, coverage_only=coverage_only)
     if archive is not None and archive.get("data_kind") == plan.data_kind:
         old = archive.get("symbols", {})
         result = plan.to_json()
@@ -665,6 +682,9 @@ def preview_history(data_root: Path, requirement: DataRequirement, source: Path 
             if bounds["history"] == old.get(symbol, {}).get("history"):
                 bounds.update({k: v for k, v in old.get(symbol, {}).items() if k != "history"})
         blockers = plan.blockers or archive["blockers"]
+        result["last_sync_status"] = archive["status"]
+        if "source_failures" in archive:
+            result["source_failures"] = archive["source_failures"]
     else:
         # With different authority evidence, do not inherit a prior
         # plan's confirmed absences, coverage, or failure verdict.
@@ -721,16 +741,17 @@ def sync_history(
     namespace = _source_namespace(namespace_origin, data_kind)
     with provider_build.provider_build_writer(data_root / "market_data") as writer:
         evidence = []
-        path = _plan_record(writer.root, requirement, namespace)
-        stored = _stored_plan(path, writer.root, requirement, namespace, data_kind)
+        path = _plan_record(writer.root, requirement, namespace, coverage_only=coverage_only)
+        stored = _stored_plan(path, writer.root, requirement, namespace, data_kind, coverage_only=coverage_only)
         previous = _archived_plan(
             data_root, requirement, collected_at, namespace=namespace, data_kind=data_kind,
+            coverage_only=coverage_only,
         ) if stored else None
-        last_ready = _previous_ready(writer.root, requirement, stored, namespace, data_kind, live)
+        last_ready = None if coverage_only else _previous_ready(
+            writer.root, requirement, stored, namespace, data_kind, live,
+        )
 
         def report_plan(report: dict) -> dict:
-            if coverage_only:
-                return report
             ready = report["status"] == "ready"
             if not ready and last_ready:
                 report = {**report, "previous_ready": last_ready}
@@ -741,7 +762,7 @@ def sync_history(
                     "requirement": requirement.to_json(),
                     "manifest": {"stock_pool": manifest["stock_pool"], "data_kind": manifest["data_kind"]},
                     "securities": securities, "evidence": [item.metadata for item in evidence],
-                    "ledger": namespace, "report": report,
+                    "ledger": namespace, "coverage_only": coverage_only, "report": report,
                 }
             record["last_ready"] = _ready_link(report, namespace) if ready else last_ready
             legacy_v1.write_text_atomic(path, canonical_json(record) + "\n", mode=0o600)
@@ -829,7 +850,7 @@ def sync_history(
             status = "retryable_failure" if "retryable_failure" in waiting else "pending_publication"
             return report_plan({"status": status, **report, "blockers": []})
         if coverage_only:
-            return {"status": "coverage_updated", **report, "blockers": []}
+            return report_plan({"status": "coverage_updated", **report, "blockers": []})
         all_evidence = provider_build.sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
         factors = {symbol: ledger.factors(symbol) for symbol in plan.histories}
         rows, quality, marks, blockers = _replay(
@@ -953,9 +974,7 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
                 collected_at=build.get("authority_collected_at"), unavailable_halts=unavailable_halts,
             )
             archive, _ = load_supporting_archive(replayed, require)
-            rebuilt = [legacy_v1.content_evidence(item) for item in legacy_v1.read_evidence_inputs(
-                directory, replayed, archive["evidence"],
-            )]
+            rebuilt = provider_build.inspect_supporting_evidence(replayed, archive["evidence"])
         expected = sorted((i for i in evidence if i.metadata["kind"] != "price_archive"), key=lambda i: i.metadata["id"])
         if sorted(rebuilt, key=lambda i: i.metadata["id"]) != expected:
             raise ValueError("Archived original venue responses do not reproduce the authority evidence.")

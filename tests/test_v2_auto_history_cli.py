@@ -109,6 +109,7 @@ class LoopbackProvider:
 
     def __init__(self, market):
         self.market, self.calls, self.failing = market, [], set()
+        self.requests = 0
         provider = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -116,6 +117,7 @@ class LoopbackProvider:
                 pass
 
             def do_GET(self):
+                provider.requests += 1
                 url = urlsplit(self.path)
                 if url.path.endswith(".js"):
                     code, kind = url.path.split("/")[-2], url.path.rsplit("/", 1)[-1].removesuffix(".js")
@@ -675,7 +677,8 @@ def test_observation_recovered_after_two_missing_sessions_is_not_a_prior_mark(wo
     assert all(r["source_available_at"] == f"{prior}T15:31:00+08:00" for r in marks)
 
 
-def test_targeted_three_of_eight_is_shared_coverage_only(workspace, provider):
+@pytest.mark.parametrize("retry", [False, True])
+def test_targeted_three_of_eight_is_shared_coverage_only(workspace, provider, retry):
     symbols = [*EXCHANGES, "560001", "560002", "560003"]
     original = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
     # Create a new isolated package at the public Define seam, not by editing its manifest.
@@ -690,19 +693,80 @@ def test_targeted_three_of_eight_is_shared_coverage_only(workspace, provider):
     selected = ("511260", "518880", "515080")
     server = provider(Market(selected))
     source = server.market.supporting_archive(workspace / "three")
-    result = module_cli(DATA, "sync", "--strategies-root", roots, "--data-root", workspace / "PrajnaData",
-                        "--strategy", "etf_daily", "--symbols", *selected, "--supporting-archive", source,
-                        "--start", SESSIONS[2], "--end", SESSIONS[9], "--collected-at", COLLECTED,
-                        env=server.env(), cwd=workspace)
-    receipt = json.loads(result.stdout)
-    assert result.returncode == 0, receipt
+    data = workspace / "PrajnaData"
+    target = ("--symbols", *selected, "--supporting-archive", source,
+              "--start", SESSIONS[2], "--end", SESSIONS[9])
+
+    def run(command, *args):
+        result = module_cli(DATA, command, "--strategies-root", roots, "--data-root", data,
+                            "--strategy", "etf_daily", "--collected-at", COLLECTED, *args,
+                            env=server.env(), cwd=workspace)
+        return result.returncode, json.loads(result.stdout)
+
+    def data_state():
+        return {p.relative_to(data): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in data.rglob("*")}
+
+    code, initial = run("plan", *target)
+    assert code == 0 and initial["request_scope"] == "shared_data_only", initial
+    assert all(not row["observed"] for row in initial["symbols"].values())
+    assert not server.requests and not data_state()
+
+    failed = "518880"
+    if retry:
+        server.failing.add(failed)
+        code, partial = run("sync", *target)
+        assert code == 3 and partial["status"] == "retryable_failure", partial
+        assert partial["request_scope"] == "shared_data_only" and "build_id" not in partial
+        saved, requests = data_state(), server.requests
+        code, preview = run("plan", *target)
+        assert code == 0 and preview["last_sync_status"] == "retryable_failure", preview
+        assert "prices" in preview["symbols"][failed]["failed_sources"]
+        assert preview["symbols"][failed]["missing"] == [[SESSIONS[2], SESSIONS[9]]]
+        assert preview["symbols"]["511260"]["observed"] == [[SESSIONS[2], SESSIONS[9]]]
+        assert server.requests == requests and data_state() == saved
+        server.failing.clear()
+        server.calls.clear()
+
+    code, receipt = run("sync", *target)
+    assert code == 0, receipt
     assert receipt["status"] == "coverage_updated"
     assert receipt["request_scope"] == "shared_data_only"
     assert set(receipt["symbols"]) == set(selected)
     assert "build_id" not in receipt and "dev_snapshot_id" not in receipt
-    assert sorted(server.calls) == sorted((symbol, SESSIONS[2], SESSIONS[9]) for symbol in selected)
+    assert sorted(server.calls) == sorted((symbol, SESSIONS[2], SESSIONS[9])
+                                          for symbol in ([failed] if retry else selected))
     assert package.read_bytes() == manifest and original.read_bytes() == before
-    assert not (workspace / "PrajnaData/dev_snapshots").exists()
+    assert not (data / "dev_snapshots").exists()
+
+    saved, requests = data_state(), server.requests
+    code, updated = run("plan", *target)
+    assert code == 0 and updated["last_sync_status"] == "coverage_updated", updated
+    assert updated["request_scope"] == "shared_data_only"
+    assert set(updated["symbols"]) == set(selected)
+    assert all(row["observed"] == [[SESSIONS[2], SESSIONS[9]]] and not row["missing"]
+               for row in updated["symbols"].values())
+    assert "build_id" not in updated and "dev_snapshot_id" not in updated
+    code, local = run("plan", "--symbols", *selected, "--start", SESSIONS[2], "--end", SESSIONS[9])
+    assert code == 0 and local["last_sync_status"] == "coverage_updated", local
+    assert local["symbols"] == updated["symbols"]
+    code, full = run("plan")
+    assert code == 0 and full["common_interval"] is None and set(full["symbols"]) == set(symbols), full
+    assert "last_sync_status" not in full and "build_id" not in full
+    assert server.requests == requests and saved == data_state()
+
+
+def test_preview_rejects_unarchived_provider_descriptors_without_fetching(workspace, provider):
+    market = Market()
+    server = provider(market)
+    source = market.supporting_archive(workspace / "incoming")
+    manifest = json.loads(source.read_bytes())
+    market_descriptor = next(row for row in manifest["evidence"] if row["kind"] == "security_profile")
+    del market_descriptor["path"]
+    write_json(source, manifest)
+    code, preview = sync(workspace, server, source, command="plan")
+    assert code == 2 and preview["stage"] == "plan" and "archived path" in preview["error"], preview
+    assert not server.requests and not list((workspace / "PrajnaData").iterdir())
 
 
 def test_status_unknown_can_value_a_held_etf_without_filling(workspace, provider):
