@@ -430,23 +430,35 @@ def test_discover_reads_only_the_development_projection_in_isolation(workspace, 
     source = market.supporting_archive(workspace / "incoming")
     code, report = sync(workspace, provider(market), source)
     assert code == 0, report
+    data = workspace / "PrajnaData"
+    private_paths = [
+        data / "market_data" / "raw" / "synthetic-raw-canary",
+        data / "trusted_store" / "synthetic-trailing-canary",
+        data / "dev_snapshots" / ("a" * 64) / "other-projection-canary",
+    ]
+    for target in private_paths:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("synthetic isolation test marker")
     script = workspace / "research.py"
+    relative = [str(path.relative_to(data)) for path in private_paths]
     script.write_text(
         "import errno, json\n"
         "from pathlib import Path\n"
         "from prajna_core.adapters.ml4t_research import ML4TResearchAdapter\n"
         "bars = ML4TResearchAdapter(Path(DEV_SNAPSHOT)).frame('bars')\n"
-        "try:\n"
-        "    next((Path(DEV_SNAPSHOT).parents[1] / 'market_data').iterdir())\n"
-        "    blocked = False\n"
-        "except OSError as error:\n"
-        "    blocked = error.errno in (errno.EACCES, errno.EPERM)\n"
-        "print(json.dumps({'rows': len(bars), 'last': max(bars['date']), 'market_data_blocked': blocked}))\n"
+        "denied = []\n"
+        f"for relative in {relative!r}:\n"
+        "    try:\n"
+        "        (Path(DEV_SNAPSHOT).parents[1] / relative).read_text()\n"
+        "        denied.append(False)\n"
+        "    except OSError as error:\n"
+        "        denied.append(error.errno in (errno.EACCES, errno.EPERM))\n"
+        "print(json.dumps({'rows': len(bars), 'last': max(bars['date']), 'private_reads_denied': denied}))\n"
     )
     code, run = data_cli(workspace, None, "--dev-snapshot", report["dev_snapshot_id"], "--run", "etf-daily",
                          "--script", script, command="discover")
     assert code == 0, run
-    assert json.loads(run["stdout"]) == {"rows": 45, "last": SESSIONS[14], "market_data_blocked": True}
+    assert json.loads(run["stdout"]) == {"rows": 45, "last": SESSIONS[14], "private_reads_denied": [True] * 3}
 
 
 def test_automatic_authority_does_not_simulate_slippage_without_dated_bands():
