@@ -57,7 +57,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
             wheel.writestr(path, content)
     return name
 """)
-    for name in ("prajna-data", "prajna-research", "prajna-retro"):
+    for name in ("prajna-data", "prajna-define", "prajna-research", "prajna-retro"):
         skill = root / ".github" / "skills" / name
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(
@@ -128,8 +128,9 @@ def test_bootstrap_installs_locked_environment_and_reuses_private_assets(tmp_pat
     assert installed.returncode == 0, installed.stderr
     assert installed.stdout.strip() == "synthetic installed command"
     for client in (".agents", ".github"):
-        skill = workspace / client / "skills/prajna-data/SKILL.md"
-        assert "Synthetic only" in skill.read_text()
+        for name in ("prajna-data", "prajna-define"):
+            skill = workspace / client / "skills" / name / "SKILL.md"
+            assert "Synthetic only" in skill.read_text()
     private = workspace / "PrajnaStrategies/synthetic"
     shutil.copytree(repo_root() / "examples/strategies/demo_template", private)
     sentinels = [

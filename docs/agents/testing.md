@@ -83,6 +83,19 @@ fail-closed path. Run the file explicitly on macOS to include the OS probes.
 See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
 for the public registry and restricted runner APIs.
 
+## V2 Define skill (#173)
+
+`tests/test_v2_define_cli.py` exercises the public
+`python -m prajna_core.registry.define` process with synthetic ETF symbols:
+read-only preview in an empty workspace, explicit confirmation, Registry
+consumption without a brief, optional editable notes, no overwrite, invalid
+input diagnostics, and rejection of the public repository as a workspace.
+It replays the project skill's example from an unrelated working directory and
+byte-compares the saved synthetic package. Compatibility checks retain dated
+manifest fields and declared warmup, reject malformed history, and ensure the
+existing provider sync refuses unresolved automatic history before data access.
+No provider network, private research data or Formal Validation is involved.
+
 ## V2 decision runtimes (#166)
 
 `tests/test_v2_decision_runtime.py` checks the pure reducer against frozen V1

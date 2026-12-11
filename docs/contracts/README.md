@@ -27,6 +27,18 @@ The schemas are importable from `prajna_core.contracts`, a leaf package that
 does not import other platform packages, V1, or ML4T. Constructors validate
 and freeze their inputs; `to_json()` returns detached JSON primitives.
 
+- `DataRequirement.history_range` accepts a `DateRange` (YAML/JSON
+  `{start, end}`) or the literal `"auto"`. Automatic history requests evidenced
+  per-symbol availability through the latest settled session; it does not
+  supply dates, certify coverage or declare a strategy lookback. The data
+  planner must resolve it before explicit-range provider sync, which fails
+  clearly before data access on unresolved automatic requirements, including
+  mixtures with dated requirements. Existing dated manifests retain identical
+  field values, serialization and identity; omitted, null or malformed ranges
+  remain invalid. `StrategyManifest` fields and cold-start validation are
+  unchanged. Define generates explicit `warmup_sessions: 0` and
+  `history_requirements: {}` for its no-lookback cash starter, without weakening
+  existing positive lookback requirements.
 - `DataSnapshot` uses the first `floor(7 × sessions / 10)` sessions for
   Development and the remainder for Trailing, with both segments nonempty.
   Derived identities use SHA-256 over sorted, compact JSON. Only the trusted

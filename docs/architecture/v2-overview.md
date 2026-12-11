@@ -10,7 +10,7 @@
    ├── src/prajnatrade/            # Frozen V1 reference & verified A-share engine
    ├── examples/strategies/
    │   └── demo_template/        # Synthetic-only template strategy for CI & docs
-   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 prajna-research/data/retro)
+   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 prajna-define/research/data/retro)
    │                               # Upstream ml4t-* & a-stock-data reside in user/env skills outside repo
    └── docs/ & tests/
 
@@ -102,6 +102,7 @@ acceptance evidence.
 ## 3. Six Core Modules & Skills Boundary
 
 1. **Research Layer:** Reuses native `ml4t-*` skills (`ml4t-strategy-workflow`, `ml4t-research-operator`, `ml4t-engineer`, `ml4t-diagnostic`, `ml4t-backtest`). Custom skills stay minimal:
+   - `prajna-define`: pool/frequency confirmation, read-only feasibility preview and a Registry-valid cash-only starter with `history_range: auto`; optional editable brief, no manual dates or warmup. Acquisition resolves automatic history before sync; Define does not access market evidence.
    - `prajna-research`: orchestration (uses minimal read-only `E0–E2` Recall on `knowledge/published/` once shipped — explicitly disabled/no-op until then; 70% Development-only scope, route to `ml4t-*`, run Dev-segment A-share rule precheck via unified decision adapter, hand off frozen `StrategyCodeIdentity` submission to Validation). Coexists cleanly beside frozen V1 `.github/skills/prajnatrade-research/`.
    - `prajna-data`: `DataRequirement` declaration in `manifest.yaml`, deterministic sync/slice commands, capability-gap reporting (no ad-hoc scraping).
    - `prajna-retro`: submits proposals to the authorized knowledge intake writer (`Record / Reflect / Revise`); never writes `knowledge/store/` directly, never reads operator `ShadowResult` or legacy `round detail`, and accepts `E3/E4` feedback exclusively from the trusted `RedactedEvidenceSummary` entrypoint (disabled until that entrypoint ships).

@@ -63,9 +63,9 @@ diagnostics show the required and actual commits. Switching versions is manual.
 Run `prajna-setup init` again to fill missing infrastructure and resynchronize
 the locked environment. It uses recorded roots and pins and preserves strategy,
 data and unrelated user files. It never replaces conflicting skill directories.
-All project skills in the pinned checkout are registered, including the existing
-V2 skills; native `ml4t-*` and `a-stock-data` skills remain environment-provided.
-Setup does not implement `prajna-define` or data acquisition.
+All project skills in the pinned checkout are registered, including
+`prajna-define` where present. Native `ml4t-*` and `a-stock-data` skills remain
+environment-provided. Setup does not define strategies or acquire data.
 New private roots use owner-only directory permissions; existing permissions
 are not changed. These permissions do not replace the OS isolation boundary.
 
@@ -74,7 +74,8 @@ are not changed. These permissions do not replace the OS isolation boundary.
 `from prajna_core.workspace import resolve_workspace` returns immutable
 `WorkspaceRoots` with `root`, `platform`, `strategies`, `data`, `environment`,
 `python` and `state_path`. This is the shared seam for subsequent operator
-commands, including #173; it does not change the existing registry's defaults.
+commands, including `python -m prajna_core.registry.define`. The existing
+Registry scan command retains its explicit root contract.
 
 The outer root resolves in this order: explicit `workspace` argument /
 `--workspace`, `PRAJNA_WORKSPACE_DIR`, nearest ancestor containing
@@ -123,8 +124,9 @@ a nested sandbox is treated as proof of isolation.
 ## Fresh-session discovery checklist (synthetic workspace only)
 
 1. In a new **Codex** session opened at the outer root, confirm `prajna-data`,
-   `prajna-research` and `prajna-retro` are listed from `.agents/skills`, then
-   invoke `prajna-data` asking only for its data-requirement instructions.
+   `prajna-research`, `prajna-retro` and `prajna-define` (if present in the pinned
+   checkout) are listed from `.agents/skills`. Invoke `prajna-data` asking only
+   for its data-requirement instructions.
 2. Separately, in a new **Copilot** session at the same root, confirm those
    skills are listed from `.github/skills`, then invoke `prajna-data` with the
    same read-only request.
