@@ -50,6 +50,7 @@ scripts/test.sh full   # full suite
 
 ## Documentation
 
+- **V2 Workspace Setup:** [Pinned bootstrap, verification and project skills](docs/workspace-setup.md)
 - **V2 Architecture:** [docs/architecture/v2-overview.md](docs/architecture/v2-overview.md)
 - **Architecture Decision (V2):** [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md)
 - **Unified Contracts:** [docs/contracts/README.md](docs/contracts/README.md)

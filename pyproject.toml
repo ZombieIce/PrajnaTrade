@@ -17,12 +17,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9"]
+test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9", "uv>=0.9"]
 ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
 
 [project.scripts]
 prajnatrade = "prajnatrade.cli:main"
 prajnatrade-agent = "prajnatrade.cli:agent_main"
+prajna-setup = "prajna_core.workspace.setup:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
