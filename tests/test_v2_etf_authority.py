@@ -1,0 +1,272 @@
+"""Synthetic, transport-level checks of the ETF authority archive."""
+
+import json
+from calendar import monthrange
+from datetime import date
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from prajna_core.contracts.data import DataRequirement
+from prajna_core.data.etf_authority import acquire_supporting_archive
+from prajna_core.data.provider_build import provider_build_writer
+from test_etf_sync_cli import build_test_pdf
+
+COLLECTED = "2025-01-08T15:20:00+08:00"
+SSE_PDF = "/disclosure/fund/announcement/c/2025-01-01/560001_listing.pdf"
+SZSE_PDF = "/disk03/finalpage/2025-01-02/test-listing.PDF"
+HUB = "/www.sse.com.cn/disclosure/dealinstruc/closed/"
+ANNUAL = "/www.sse.com.cn/disclosure/announcement/general/c/c_20241223_123456.shtml"
+SSE_QUERY = "/query.sse.com.cn/commonQuery.do"
+SZSE_QUERY = "/www.szse.cn/api/disc/announcement/annList"
+
+
+@pytest.fixture
+def authority(monkeypatch):
+    responses = {
+        HUB: '<a href="/disclosure/announcement/general/c/c_20241223_123456.shtml">'
+             '关于上海证券交易所2025年全年休市安排的通知</a>',
+        ANNUAL: "<h1>关于上海证券交易所2025年全年休市安排的通知</h1>"
+                "<p>元旦：1月1日（星期三）休市，1月2日（星期四）起照常开市。</p>"
+                "<p>清明节：4月4日（星期五）至4月6日（星期日）休市，4月7日起照常开市。</p>",
+        SSE_QUERY: {
+            "pageHelp": {"pageNo": 1, "pageCount": 1, "total": 1, "data": [
+                {"TITLE": "合成基金上市交易公告书", "URL": SSE_PDF, "SSEDATE": "2025-01-01",
+                 "SECURITY_CODE": "560001"},
+            ]},
+        },
+        "/www.sse.com.cn" + SSE_PDF: build_test_pdf(
+            "合成基金上市交易公告书 基金代码：560001 上市地点：上海证券交易所 上市交易日期：2025年1月2日",
+        ),
+        SZSE_QUERY: {"announceCount": 1, "data": [
+            {"title": "合成基金上市交易公告书", "attachPath": SZSE_PDF, "publishTime": "2025-01-02 18:00:00",
+             "secCode": ["159601"], "id": "synthetic-listing"},
+        ]},
+        "/disc.static.szse.cn/download" + SZSE_PDF: build_test_pdf(
+            "合成基金上市交易公告书 基金代码：159601 上市地点：深圳证券交易所 上市交易日期：2025年1月3日",
+        ),
+        "/www.szse.cn/api/report/ShowReport/data": [
+            {"metadata": {"catalogid": "1798", "tabkey": "tab1", "pagecount": 1, "recordcount": 1},
+             "data": [{"zqdm": "159601", "tpsj": "1小时", "tpkssj": "2025-01-06 开市",
+                       "fpkssj": "2025-01-06 10:30"}]},
+        ],
+        "/www.szse.cn/api/report/exchange/onepersistenthour/monthList": {"data": [
+            {"jyrq": d.isoformat(), "jybz": str(int(d.weekday() < 5 and i not in (1, 7)))}
+            for i in range(1, monthrange(2025, 1)[1] + 1) if (d := date(2025, 1, i))
+        ]},
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self._reply(body)
+
+        def do_GET(self):
+            self._reply(None)
+
+        def _reply(self, body):
+            target = urlsplit(self.path)
+            params = {key: values[0] for key, values in parse_qs(target.query).items()}
+            requests.append((target.path, params, body))
+            value = responses.get((target.path, params.get("pageHelp.pageNo")), responses.get(target.path))
+            if value is None:
+                self.send_error(404)
+                return
+            if not isinstance(value, bytes):
+                value = (value if isinstance(value, str) else json.dumps(value)).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(value)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("PRAJNATRADE_TEST_PROVIDER_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("PRAJNATRADE_TEST_ISOLATED", "1")
+        try:
+            yield responses, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _requirement():
+    return DataRequirement(
+        universe=["560001", "159601"], market="cn_etf", frequency="1d",
+        price_basis="unadjusted", data_kinds=["bars", "status", "corporate_actions"],
+        history_range="auto",
+    )
+
+
+def test_manifest_only_acquisition_imports_independent_authority_evidence(authority, tmp_path):
+    _, requests = authority
+    archived = []
+    with provider_build_writer(tmp_path / "data") as writer:
+        def archive(descriptor, raw, collected_at):
+            archived.append((descriptor, raw))
+            return writer.archive(descriptor, raw, collected_at)
+
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=archive,
+        )
+        manifest = json.loads(path.read_bytes())
+        evidence = writer.import_evidence(path, manifest["evidence"])
+
+    assert manifest["data_kind"] == "synthetic"
+    assert manifest["stock_pool"]["securities"] == [
+        {"symbol": "159601", "exchange": "SZSE", "lot_size": 100},
+        {"symbol": "560001", "exchange": "SSE", "lot_size": 100},
+    ]
+    profiles = {e.metadata["request"]["symbol"]: e.payload for e in evidence
+                if e.metadata["kind"] == "security_profile"}
+    assert {symbol: row["listing_date"] for symbol, row in profiles.items()} == {
+        "560001": "2025-01-02", "159601": "2025-01-03",
+    }
+    assert all("price_limit_rate" not in row for row in profiles.values())
+    calendars = {e.metadata["request"]["exchange"]: e.payload["sessions"] for e in evidence
+                 if e.metadata["kind"] == "exchange_calendar"}
+    assert calendars == {
+        "SSE": ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"],
+        "SZSE": ["2025-01-02", "2025-01-03", "2025-01-06"],
+    }
+    status = {e.metadata["request"]["symbol"]: e for e in evidence if e.metadata["kind"] == "trading_status"}
+    assert status["560001"].payload["records"] == []
+    assert status["159601"].payload["records"] == [{
+        "date": "2025-01-06", "status": "partial_halt",
+        "halt": {"start": "2025-01-06T09:30:00+08:00", "end": "2025-01-06T10:30:00+08:00"},
+    }]
+    coverage = status["159601"].payload["authority_coverage"]
+    assert coverage["through"] == "2025-01-07"
+    assert len(archived) == len(requests)
+    assert all(descriptor["data_kind"] == "synthetic" for descriptor, _ in archived)
+    assert set(coverage["disclosure_sha256"]) <= {sha256(raw).hexdigest() for _, raw in archived}
+    assert all(body["seDate"][1] == "2025-01-07" for _, _, body in requests if body)
+
+
+def _sse_notice(responses, title, day, text):
+    query = responses[SSE_QUERY]["pageHelp"]
+    filename = f"/disclosure/fund/announcement/c/{day}/560001_{query['total']}.pdf"
+    query["data"].append({"TITLE": title, "URL": filename, "SSEDATE": day, "SECURITY_CODE": "560001"})
+    query["total"] += 1
+    responses["/www.sse.com.cn" + filename] = build_test_pdf(text)
+    return responses["/www.sse.com.cn" + filename]
+
+
+def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conversion_ratio(authority, tmp_path):
+    responses, _ = authority
+    _sse_notice(
+        responses, "基金份额折算公告", "2025-01-01",
+        "基金代码：560001 基金份额折算日：2025年1月1日 折算结果另行公告",
+    )
+    dividend = _sse_notice(
+        responses, "基金分红公告", "2025-01-03",
+        "基金代码：560001 本次分红方案（单位：元/10份）0.5\n"
+        "权益登记日2025年1月6日 除息日2025年1月7日 现金红利发放日2025年1月8日",
+    )
+    split = _sse_notice(
+        responses, "基金份额拆分公告", "2025-01-03",
+        "基金代码：560001 基金份额折算日：2025年1月6日 拆分比例：2.0",
+    )
+    _sse_notice(
+        responses, "基金临时停牌公告", "2025-01-03",
+        "基金代码：560001 本基金将于2025年1月6日全天停牌。",
+    )
+    page = responses[SSE_QUERY]["pageHelp"]
+    page["pageCount"] = 2
+    responses[(SSE_QUERY, "2")] = {"pageHelp": {**page, "pageNo": 2, "data": [page["data"].pop()]}}
+    with provider_build_writer(tmp_path / "data") as writer:
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+        )
+        evidence = writer.import_evidence(path, json.loads(path.read_bytes())["evidence"])
+    cash, = [item for item in evidence if item.metadata["kind"] == "dividend_announcement"]
+    shares, = [item for item in evidence if item.metadata["kind"] == "share_adjustment_announcement"]
+    assert cash.metadata["source_role"] == "issuer_announcement"
+    assert cash.payload["ex_date"] == "2025-01-07"
+    assert cash.payload["pay_date"] == "2025-01-08"
+    assert cash.payload["amount"] == 0.5 and cash.payload["amount_unit"] == "per_10_shares"
+    assert shares.payload["ratio"] == 2 and shares.payload["ex_date"] == "2025-01-06"
+    assert cash.metadata["original"]["sha256"] == sha256(dividend).hexdigest()
+    assert shares.metadata["original"]["sha256"] == sha256(split).hexdigest()
+    sse_status, = [e for e in evidence if e.metadata["kind"] == "trading_status"
+                   and e.metadata["request"]["symbol"] == "560001"]
+    assert sse_status.payload["records"][0]["status"] == "suspended"
+    assert not any(e.payload.get("symbol") == "560001" and e.metadata["kind"] == "dividend_query"
+                   for e in evidence)
+
+
+@pytest.mark.parametrize("failure", ["empty_disclosures", "truncated_disclosures", "missing_sse_year", "missing_szse_day"])
+def test_incomplete_authority_does_not_publish_coverage(authority, tmp_path, failure):
+    responses, _ = authority
+    match = {
+        "empty_disclosures": r"SSE 560001 disclosures.*coverage is unconfirmed",
+        "truncated_disclosures": r"SSE 560001 disclosures.*received 1 of 2",
+        "missing_sse_year": "SSE calendar.*annual closure notice for 2025",
+        "missing_szse_day": "SZSE calendar.*calendar is incomplete",
+    }[failure]
+    if failure == "empty_disclosures":
+        responses[SSE_QUERY]["pageHelp"].update(total=0, pageCount=0, data=[])
+    elif failure == "truncated_disclosures":
+        responses[SSE_QUERY]["pageHelp"]["total"] = 2
+    elif failure == "missing_sse_year":
+        responses[HUB] = "<p>Not a closure index</p>"
+    else:
+        responses["/www.szse.cn/api/report/exchange/onepersistenthour/monthList"]["data"].pop()
+    originals = []
+
+    def archive(descriptor, raw, collected_at):
+        originals.append(descriptor["source"])
+        return {}
+
+    destination = tmp_path / "incoming"
+    with pytest.raises(ValueError, match=match):
+        acquire_supporting_archive(_requirement(), destination, collected_at=COLLECTED, archive=archive)
+    assert "https://query.sse.com.cn/commonQuery.do" in originals
+    assert not (destination / "supporting-archive.json").exists()
+
+
+@pytest.mark.parametrize("is_extension", [False, True])
+def test_sse_supplemental_closure_changes_only_its_own_calendar(authority, tmp_path, is_extension):
+    responses, _ = authority
+    extra = "/disclosure/announcement/general/c/c_20250106_123456.shtml"
+    responses[HUB] += f'<a href="{extra}">关于2025年临时休市安排的通知</a>'
+    if is_extension:
+        responses[ANNUAL] += "<p>春节：1月6日休市。</p>"
+        responses["/www.sse.com.cn" + extra] = "<p>春节休市时间延长至1月7日（星期二）。</p>"
+    else:
+        responses["/www.sse.com.cn" + extra] = "<p>1月6日临时休市。</p>"
+    with provider_build_writer(tmp_path / "data") as writer:
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+        )
+        evidence = writer.import_evidence(path, json.loads(path.read_bytes())["evidence"])
+    calendars = {item.metadata["request"]["exchange"]: item.payload["sessions"] for item in evidence
+                 if item.metadata["kind"] == "exchange_calendar"}
+    assert "2025-01-06" not in calendars["SSE"]
+    assert "2025-01-06" in calendars["SZSE"]
+    assert ("2025-01-07" not in calendars["SSE"]) == is_extension
+
+
+def test_empty_szse_halt_report_cannot_override_issuer_halt_notice(authority, tmp_path):
+    responses, _ = authority
+    halt_pdf = "/disk03/finalpage/2025-01-03/test-halt.PDF"
+    responses[SZSE_QUERY]["data"].append({
+        "title": "基金临时停牌公告", "attachPath": halt_pdf, "publishTime": "2025-01-03 18:00:00",
+        "secCode": ["159601"], "id": "synthetic-halt",
+    })
+    responses[SZSE_QUERY]["announceCount"] = 2
+    responses["/disc.static.szse.cn/download" + halt_pdf] = build_test_pdf(
+        "基金代码：159601 本基金将于2025年1月6日开市起至当日10:30停牌。",
+    )
+    report, = responses["/www.szse.cn/api/report/ShowReport/data"]
+    report["metadata"].update(recordcount=0, pagecount=0)
+    report["data"].clear()
+    with provider_build_writer(tmp_path / "data") as writer:
+        with pytest.raises(ValueError, match="SZSE 159601.*1798 report lacks.*2025-01-06"):
+            acquire_supporting_archive(
+                _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+            )
