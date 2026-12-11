@@ -27,6 +27,10 @@ class ML4TResearchAdapter:
             names += ("valuation_marks",)
         if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
             raise ValueError("Development projection identity differs from the requested snapshot")
+        if expected_id is not None:
+            expected_files = {"projection.json", *(f"{name}.parquet" for name in names)}
+            if {entry.name for entry in self.path.iterdir()} != expected_files:
+                raise ValueError("Development projection contains unexpected or missing files")
         self.tables = {}
         for name in names:
             path = self.path / f"{name}.parquet"

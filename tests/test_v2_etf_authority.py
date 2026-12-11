@@ -376,3 +376,80 @@ def test_matched_szse_halt_uses_issuer_availability_only_when_timely(authority, 
         assert halt[0]["halt"]["end"] == "2025-01-06T10:30:00+08:00"
     else:
         assert not halt
+
+
+
+def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocker(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+    ready = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert ready.returncode == 0, ready.stdout or ready.stderr
+    verified = json.loads(ready.stdout)
+
+    del responses[SSE_QUERY]
+    retry = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert retry.returncode == 2
+    assert json.loads(retry.stdout)["stage"] == "authority"
+    requests.clear()
+    planned = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    assert planned.returncode == 0, planned.stdout or planned.stderr
+    report = json.loads(planned.stdout)
+    assert report["build_id"] == verified["build_id"]
+    assert report["common_interval"] == verified["common_interval"]
+    assert report["symbols"]["560001"]["observed"] == [["2025-01-02", "2025-01-07"]]
+    assert report["last_sync_status"] == "blocked"
+    assert report["blockers"][0]["category"] == "authority_evidence_unverified"
+    assert not requests
+
+
+def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    key = ("test_quotes", "sh560001")
+    day = "2025-01-06"
+    quote = next(row for row in responses[key] if row[0] == day)
+    responses[key].remove(quote)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    roots = ("--strategies-root", strategies, "--data-root", data)
+    args = (*roots, "--strategy", "etf_daily")
+    incomplete = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    assert incomplete.returncode == 0, incomplete.stdout or incomplete.stderr
+    assert json.loads(incomplete.stdout)["symbols"]["560001"]["missing_dates"] == [day]
+
+    responses[key].append(quote)
+    responses[key].sort()
+    collected = "2025-01-08T15:29:00+08:00"
+    requests.clear()
+    recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", collected, cwd=tmp_path)
+    assert recovered.returncode == 0, recovered.stdout or recovered.stderr
+    receipt = json.loads(recovered.stdout)
+    assert receipt["symbols"]["560001"]["missing_dates"] == []
+    assert [query["param"].split(",")[:4] for path, query, _ in requests if path.endswith("/fqkline/get")] == [
+        ["sh560001", "day", day, day]
+    ]
+    build = data / "market_data/auto_history/builds" / receipt["build_id"] / "raw_bars.parquet"
+    raw = next(row for row in pq.read_table(build).to_pylist() if row["symbol"] == "560001" and row["date"] == day)
+    assert raw["open"] == 1.001 and raw["available_at"] == collected
+    dev = data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet"
+    assert not any(row["symbol"] == "560001" and row["date"] == day for row in pq.read_table(dev).to_pylist())
+
+    requests.clear()
+    replay = tmp_path / "ReplayData"
+    result = module_cli("prajna_core.data", "rebuild", *roots, "--build", receipt["build_id"],
+                        "--replay-data-root", replay, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout or result.stderr
+    assert json.loads(result.stdout)["build_id"] == receipt["build_id"]
+    replayed = replay / build.relative_to(data)
+    assert pq.read_table(replayed).to_pylist() == pq.read_table(build).to_pylist()
+    assert not requests

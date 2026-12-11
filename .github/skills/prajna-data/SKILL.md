@@ -36,12 +36,18 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    names the unresolved coverage. On subsequent runs it reads verified archives to
    identify observed intervals, confirmed suspensions, missing sessions and the
    last pending or failed acquisition; dates beyond acquired evidence stay unresolved.
+   A venue outage does not erase earlier verified coverage; check the last
+   attempt's blockers separately. An explicit new authority archive does not
+   inherit decisions from a different version with the same calendar.
    `sync` enumerates independent exchange listings,
    calendars, and halt/action disclosures before acquiring Tencent unadjusted bars
    and Sina factors. An explicit `--supporting-archive` is available for trusted
    archive-backed input; it is not required for the normal operator route.
    Preserved observations are reused by provenance and data kind; an omitted
-   interior session stays retryable even when the response includes later bars. Exit `3`
+   interior session stays retryable even when the response includes later bars.
+   If a later request recovers it, the original collection time is preserved
+   during archive replay, and the quote is unavailable to earlier decisions.
+   Exit `3`
    (`retryable_failure` or `pending_publication`) identifies retry targets; exit
    `2` reports blockers before publishing a Development projection. Market gaps
    never become feature or order inputs. Safe provisional marks are valuations

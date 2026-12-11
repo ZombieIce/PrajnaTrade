@@ -73,4 +73,3 @@ def value_unknown_sessions(equity_curve: list[dict], marks: Mapping[tuple[str, s
             "nav": point["cash"] + market_value + (receivable or 0.0),
         })
     return points
-

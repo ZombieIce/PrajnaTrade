@@ -117,6 +117,9 @@ a loopback HTTP fixture. The tests cover:
 The `isolation` case proves Discovery reads the projection and is denied
 `market_data/` on macOS. The fresh Phase 2 acceptance also runs Setup, Define,
 Sync, and native isolated Discovery consecutively in one synthetic workspace.
+The target environment installs the actual platform modules and already
+available runtime dependencies from a temporary offline wheelhouse; its
+commands do not use the checkout's `PYTHONPATH`.
 
 ## V2 decision runtimes (#166)
 

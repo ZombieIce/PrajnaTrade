@@ -1,11 +1,15 @@
 """Offline synthetic setup acceptance at the public operator process boundary."""
 
+import csv
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 
@@ -17,18 +21,68 @@ def command(*args, cwd=None, env=None):
     return module_cli("prajna_core.workspace", *args, cwd=cwd, env=env, timeout=120)
 
 
+_RUNTIME_DEPS = ("jsonschema", "numpy", "pandas", "pyarrow", "PyYAML")
+_RUNTIME_TRANSITIVE = (
+    "attrs", "jsonschema-specifications", "referencing", "rpds-py",
+    "python-dateutil", "pytz", "tzdata", "six", "typing-extensions",
+)
+
+
+def offline_runtime_wheels(directory):
+    """Repackage already installed test dependencies into a local, no-network wheelhouse."""
+    observed = {}
+    directory.mkdir()
+    for name in (*_RUNTIME_DEPS, *_RUNTIME_TRANSITIVE):
+        try:
+            installed = distribution(name)
+        except PackageNotFoundError:
+            if name in _RUNTIME_DEPS:
+                raise
+            continue
+        files = installed.files or ()
+        info = next(path.parent for path in files if path.name == "WHEEL")
+        wheel_tags = [line.removeprefix("Tag: ") for line in installed.read_text("WHEEL").splitlines()
+                      if line.startswith("Tag: ")]
+        tag = next((tag for tag in wheel_tags if tag.startswith(("py3-", "cp312-"))), wheel_tags[0])
+        with ZipFile(directory / f"{info.name.removesuffix('.dist-info')}-{tag}.whl",
+                     "w", compression=ZIP_DEFLATED, compresslevel=1) as wheel:
+            names = []
+            for file in files:
+                if ".." in file.parts or "__pycache__" in file.parts or file.name in {
+                    "RECORD", "INSTALLER", "REQUESTED", "direct_url.json",
+                }:
+                    continue
+                source = installed.locate_file(file)
+                if source.is_file():
+                    wheel.write(source, file.as_posix())
+                    names.append(file.as_posix())
+            buffer = io.StringIO()
+            csv.writer(buffer).writerows((entry, "", "") for entry in [*names, f"{info}/RECORD"])
+            wheel.writestr(f"{info}/RECORD", buffer.getvalue())
+        observed[name] = installed.version
+    return observed
+
+
 @pytest.fixture
-def platform(tmp_path):
-    """A local pinned repository with a real, network-free PEP 517 wheel build."""
+def platform(tmp_path, request):
+    """A local pinned repository with a network-free PEP 517 wheel build."""
+    production_modules = getattr(request, "param", False)
     root = tmp_path / "synthetic-platform"
     root.mkdir()
     shutil.copy2(repo_root() / ".gitignore", root / ".gitignore")
+    wheelhouse = tmp_path / "wheelhouse"
+    installed = offline_runtime_wheels(wheelhouse) if production_modules else {}
+    requirements = [f"{dep}=={installed[dep]}" for dep in _RUNTIME_DEPS] if production_modules else []
     (root / "pyproject.toml").write_text(
         '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
         '[project]\nname = "prajnatrade"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        f"dependencies = {json.dumps(requirements)}\n"
         "[project.optional-dependencies]\nml4t = []\n"
     )
+    if production_modules:
+        shutil.copytree(repo_root() / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
     (root / "backend.py").write_text("""
+import json
 import pathlib
 import zipfile
 
@@ -38,6 +92,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     (build / "synthetic-output").write_text("synthetic packaging output")
     name = "prajnatrade-0.1.0-py3-none-any.whl"
     info = "prajnatrade-0.1.0.dist-info/"
+    requirements = pathlib.Path(__file__).with_name("dependencies.json").read_text()
     files = {
         "prajna_core/__init__.py": "",
         "prajna_core/synthetic.py": 'def main():\\n    print("synthetic installed command")\\n',
@@ -45,12 +100,19 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         info + "WHEEL": "Wheel-Version: 1.0\\nGenerator: synthetic\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",
         info + "entry_points.txt": "[console_scripts]\\nsynthetic-operator = prajna_core.synthetic:main\\n",
     }
+    files[info + "METADATA"] += "".join("Requires-Dist: " + dep + chr(10) for dep in json.loads(requirements))
     files[info + "RECORD"] = "".join(f"{path},,\\n" for path in [*files, info + "RECORD"])
+    src = pathlib.Path(__file__).with_name("src")
+    if src.is_dir():
+        for source in src.rglob("*.py"):
+            files[source.relative_to(src).as_posix()] = source.read_text()
+        files[info + "entry_points.txt"] += "prajna-data = prajna_core.data.cli:main" + chr(10)
     with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as wheel:
         for path, content in files.items():
             wheel.writestr(path, content)
     return name
 """)
+    (root / "dependencies.json").write_text(json.dumps(requirements))
     for name in ("prajna-data", "prajna-define", "prajna-research", "prajna-retro"):
         skill = root / ".github" / "skills" / name
         skill.mkdir(parents=True)
@@ -63,6 +125,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
         "UV_PYTHON_INSTALL_DIR": str(tmp_path / "uv-python"),
     }
+    if production_modules:
+        env.update(UV_NO_INDEX="1", UV_FIND_LINKS=str(wheelhouse))
     subprocess.run(
         ["uv", "--no-config", "lock", "--project", str(root), "--python", sys.executable],
         cwd=root,
@@ -340,6 +404,7 @@ def test_verify_requires_real_os_permission_matrix_on_supported_host(tmp_path, p
 
 @pytest.mark.isolation
 @pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Discovery identity")
+@pytest.mark.parametrize("platform", [True], indirect=True)
 def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, authority):
     from test_v2_etf_authority import COLLECTED, configure_both_venues
 
@@ -349,11 +414,21 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     initialized = initialize(workspace, platform)
     assert initialized.returncode == 0, initialized.stdout or initialized.stderr
     assert json.loads(initialized.stdout)["status"] == "ready"
-    defined = module_cli("prajna_core.registry.define", "--workspace", workspace,
-                         "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=workspace)
+    python = workspace / ".venv/bin/python"
+    data_cli = workspace / ".venv/bin/prajna-data"
+    child_env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+
+    def run(*args):
+        return subprocess.run([str(arg) for arg in args], cwd=workspace, env=child_env,
+                              capture_output=True, text=True, timeout=120)
+
+    imported = run(python, "-c", "import prajna_core.data.cli; print(prajna_core.data.cli.__file__)")
+    assert imported.returncode == 0, imported.stderr
+    assert Path(imported.stdout.strip()).is_relative_to(workspace / ".venv")
+    defined = run(python, "-m", "prajna_core.registry.define", "--workspace", workspace,
+                  "--pool", "560001", "159601", "--frequency", "1d", "--confirm")
     assert defined.returncode == 0, defined.stdout or defined.stderr
-    synced = module_cli("prajna_core.data", "sync", "--workspace", workspace, "--strategy", "etf_daily",
-                        "--collected-at", COLLECTED, cwd=workspace)
+    synced = run(data_cli, "sync", "--workspace", workspace, "--strategy", "etf_daily", "--collected-at", COLLECTED)
     assert synced.returncode == 0, synced.stdout or synced.stderr
     report = json.loads(synced.stdout)
     assert report["status"] == "ready" and report["data_kind"] == "synthetic"
@@ -366,8 +441,7 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
         "view = ML4TResearchAdapter(Path(DEV_SNAPSHOT))\n"
         "print(len(view.frame()), view.projection.dev_as_of)\n"
     )
-    discovery = module_cli("prajna_core.data", "discover", "--workspace", workspace,
-                           "--dev-snapshot", report["dev_snapshot_id"], "--run", "first-research",
-                           "--script", script, cwd=workspace)
+    discovery = run(data_cli, "discover", "--workspace", workspace, "--dev-snapshot", report["dev_snapshot_id"],
+                    "--run", "first-research", "--script", script)
     assert discovery.returncode == 0, discovery.stdout or discovery.stderr
     assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"

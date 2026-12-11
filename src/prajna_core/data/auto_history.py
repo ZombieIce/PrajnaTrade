@@ -215,14 +215,17 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
         # positive quote. Once a span was queried, confirmed absences are
         # reusable, while omitted ordinary sessions remain outstanding.
         chunks = ledger.chunks(symbol)
-        checked_absence = {
-            day for day in suspended if any(
+        checked_days = {
+            day for day in days if any(
                 c["descriptor"]["request"]["start"] <= day <= c["descriptor"]["request"]["end"]
                 for c in chunks
             )
         }
-        missing = set(days) - covered - checked_absence
-        ranges = _ranges(days, missing)
+        missing = set(days) - covered - (checked_days & suspended)
+        ranges = sorted([
+            *((start, end, False) for start, end in _ranges(days, missing - checked_days)),
+            *((start, end, True) for start, end in _ranges(days, missing & checked_days)),
+        ])
         factors = ledger.factors(symbol)
         factors_ready = factors and factors.get("receipts") and (factors["start"], factors["end"]) == (
             days[0], days[-1],
@@ -232,19 +235,26 @@ def _acquire(writer, ledger: _Ledger, plan: HistoryPlan, evidence: list, collect
             continue
         fresh, failure = [], None
         try:
-            for start, end in ranges:
+            for start, end, previously_missing in ranges:
                 for selected, raw, bars in a_stock_data.acquire_tencent_daily(
                     exchange, symbol, start, end, collected_at, etf=True, archive=writer.archive,
                     transport=transport,
                 ):
+                    request = dict(selected["request"])
+                    timestamp = _settled_at(days[-1])
+                    if previously_missing:
+                        # A market close is not evidence a previously missing
+                        # quote was published then. Preserve actual availability
+                        # for this recovered span, including across offline replay.
+                        request.pop("availability_policy", None)
+                        timestamp = collected_at
                     descriptor = {"provider": selected["provider"], "source": selected["source"],
-                                  "request": selected["request"], "available_at": _settled_at(days[-1])}
+                                  "request": request, "available_at": timestamp}
                     item = writer.price_evidence(descriptor, raw, collected_at)
-                    # Empty observations have an acquisition receipt; they do not
-                    # become durable price evidence or suppress a future retry.
-                    if bars:
-                        fresh.append({"descriptor": descriptor, "collected_at": collected_at,
-                                      "sha256": item.metadata["sha256"], "archive_path": item.metadata["archive_path"]})
+                    # Preserve the fact we queried the range even when no quote
+                    # was delivered; it does not count as observed coverage.
+                    fresh.append({"descriptor": descriptor, "collected_at": collected_at,
+                                  "sha256": item.metadata["sha256"], "archive_path": item.metadata["archive_path"]})
                     covered.update(row["date"] for row in bars)
             if not factors_ready:
                 factor_start = len(writer.acquisitions)
@@ -369,7 +379,9 @@ def _coverage_report(root: Path, plan: HistoryPlan, evidence: list, ledger: _Led
     return report
 
 
-def _archived_plan(data_root: Path, requirement: DataRequirement, collected_at: str) -> dict | None:
+def _archived_plan(
+    data_root: Path, requirement: DataRequirement, collected_at: str, *, expected_evidence: set[str] | None = None,
+) -> dict | None:
     root = data_root / "market_data"
     record_path = _plan_record(root, requirement)
     if not record_path.exists():
@@ -377,6 +389,9 @@ def _archived_plan(data_root: Path, requirement: DataRequirement, collected_at: 
     root = legacy_v1.store_root(root)
     saved = json.loads(record_path.read_bytes())
     receipt = saved["report"]
+    latest = saved.get("latest_attempt", receipt)
+    if expected_evidence is not None and {ref["id"] for ref in saved["evidence"]} != expected_evidence:
+        return None
     if saved["requirement"] != requirement.to_json():
         raise ValueError("Planning record belongs to another strategy requirement.")
     if "build_id" in receipt:
@@ -384,7 +399,7 @@ def _archived_plan(data_root: Path, requirement: DataRequirement, collected_at: 
         if build["requirement"] != requirement.to_json() or receipt["snapshot_id"] != build["snapshot_id"]:
             raise ValueError("Planning receipt does not identify the verified Build.")
     if not saved["evidence"]:
-        return receipt
+        return latest
     verified = []
     for ref in saved["evidence"]:
         if ref["id"] != legacy_v1.evidence_id({k: v for k, v in ref.items() if k != "id"}):
@@ -398,18 +413,20 @@ def _archived_plan(data_root: Path, requirement: DataRequirement, collected_at: 
         for key in ("acquisition", "pending_dates", "problem"):
             if key in previous:
                 outcome[key] = previous[key]
-    unresolved = receipt["blockers"]
+    unresolved = [*receipt["blockers"]]
+    unresolved.extend(item for item in latest["blockers"] if item not in unresolved)
     through = settled_day(collected_at)
     if through > settled_day(receipt["collected_at"]):
         coverage["unverified_since"] = settled_day(receipt["collected_at"])
-    return {**receipt, **coverage, "blockers": unresolved}
+    return {**receipt, **coverage, "status": latest["status"], "blockers": unresolved,
+            "last_attempt_at": latest["collected_at"], "last_attempt_stage": latest.get("stage")}
 
 
 def preview_history(data_root: Path, requirement: DataRequirement, source: Path | None, *, collected_at: str) -> dict:
     """Read-only: describe archived coverage, unresolved evidence, and the next sync."""
     _require_auto(requirement)
-    archive = _archived_plan(data_root, requirement, collected_at)
     if source is None:
+        archive = _archived_plan(data_root, requirement, collected_at)
         if archive is not None:
             return {**archive, "status": "planned", "last_sync_status": archive["status"],
                     "settled_through": settled_day(collected_at)}
@@ -427,6 +444,8 @@ def preview_history(data_root: Path, requirement: DataRequirement, source: Path 
             for item in legacy_v1.read_evidence_inputs(Path(scratch), source, manifest["evidence"])
         ]
         plan = plan_history(manifest, securities, evidence, collected_at)
+        archive = _archived_plan(data_root, requirement, collected_at,
+                                 expected_evidence={item.metadata["id"] for item in evidence})
         if archive is not None and archive.get("data_kind") == plan.data_kind:
             old = archive.get("symbols", {})
             result = plan.to_json()
@@ -437,7 +456,9 @@ def preview_history(data_root: Path, requirement: DataRequirement, source: Path 
                     bounds.update({k: v for k, v in old.get(symbol, {}).items() if k != "history"})
             blockers = plan.blockers or archive["blockers"]
         else:
-            result, blockers = plan.to_json(), plan.blockers
+            # With different authority evidence, do not inherit a prior
+            # plan's confirmed absences, coverage, or failure verdict.
+            result, blockers = _coverage_report(Path(scratch), plan, evidence, None), plan.blockers
     return {"status": "blocked" if plan.blockers else "planned", "scope": "authority",
             "data_kind": plan.data_kind, "collected_at": collected_at, **result, "blockers": blockers}
 
@@ -454,13 +475,20 @@ def sync_history(
         manifest, securities, evidence, namespace = {}, {}, [], None
 
         def report_plan(report: dict) -> dict:
-            record = {
-                "requirement": requirement.to_json(),
-                "manifest": {"stock_pool": manifest["stock_pool"], "data_kind": manifest["data_kind"]} if manifest else {},
-                "securities": securities, "evidence": [item.metadata for item in evidence],
-                "ledger": namespace, "report": report,
-            }
-            legacy_v1.write_text_atomic(_plan_record(writer.root, requirement), canonical_json(record) + "\n", mode=0o600)
+            path = _plan_record(writer.root, requirement)
+            previous = json.loads(path.read_bytes()) if not evidence and path.exists() else {}
+            if previous.get("evidence"):
+                # A failed authority request does not erase independently
+                # verified coverage. Record the current blocker separately.
+                record = {**previous, "latest_attempt": report}
+            else:
+                record = {
+                    "requirement": requirement.to_json(),
+                    "manifest": {"stock_pool": manifest["stock_pool"], "data_kind": manifest["data_kind"]} if manifest else {},
+                    "securities": securities, "evidence": [item.metadata for item in evidence],
+                    "ledger": namespace, "report": report,
+                }
+            legacy_v1.write_text_atomic(path, canonical_json(record) + "\n", mode=0o600)
             return report
 
         if live:

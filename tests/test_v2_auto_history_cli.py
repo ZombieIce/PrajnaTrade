@@ -548,6 +548,13 @@ def test_read_only_plan_reuses_archive_and_retries_interior_omission(workspace, 
     assert server.calls == [("511260", missing, missing)]
     assert after["symbols"]["511260"]["missing_dates"] == []
     assert before["dev_snapshot_id"] != after["dev_snapshot_id"]
+    updated = data / "dev_snapshots" / after["dev_snapshot_id"] / "bars.parquet"
+    assert not any(row["date"] == missing and row["symbol"] == "511260"
+                   for row in pq.read_table(updated).to_pylist())
+    trusted = data / "market_data/auto_history/builds" / after["build_id"] / "raw_bars.parquet"
+    recovered = next(row for row in pq.read_table(trusted).to_pylist()
+                     if row["date"] == missing and row["symbol"] == "511260")
+    assert recovered["open"] is not None and recovered["available_at"] == COLLECTED
 
 
 def test_discover_verifies_identity_and_tables_before_creating_run(workspace, provider):
@@ -567,6 +574,12 @@ def test_discover_verifies_identity_and_tables_before_creating_run(workspace, pr
     code, rejected = data_cli(workspace, None, *command, command="discover")
     assert code == 2 and "identity differs" in rejected["error"]
     metadata.write_bytes(saved)
+    unrelated = selected / "unrelated-fixture.txt"
+    unrelated.write_text("This is not part of the synthetic Development projection.")
+    code, rejected = data_cli(workspace, None, *command, command="discover")
+    assert code == 2 and "unexpected or missing files" in rejected["error"]
+    assert not (data / "research_runs").exists()
+    unrelated.unlink()
     table = selected / "bars.parquet"
     pq.write_table(pq.read_table(table).slice(1), table)
     code, rejected = data_cli(workspace, None, *command, command="discover")
@@ -600,4 +613,26 @@ def test_phase_two_uses_shared_etf_finalization_boundary(workspace, provider, in
     server = provider(Market())
     code, report = data_cli(workspace, server, "--strategy", "etf_daily", "--collected-at", instant, command="plan")
     assert code == 0 and report["settled_through"] == expected
+    assert not server.calls
+
+
+
+def test_plan_with_changed_explicit_halt_evidence_does_not_reuse_stale_absence(workspace, provider):
+    day = SESSIONS[10]
+    market = Market()
+    market.suspend("511260", day)
+    source = market.supporting_archive(workspace / "old_authority")
+    server = provider(market)
+    code, report = sync(workspace, server, source)
+    assert code == 0, report
+    assert report["symbols"]["511260"]["confirmed_absence"] == [[day, day]]
+
+    changed = Market().supporting_archive(workspace / "new_authority")
+    server.calls.clear()
+    code, plan = data_cli(workspace, server, "--strategy", "etf_daily", "--supporting-archive", changed,
+                          "--collected-at", COLLECTED, command="plan")
+    assert code == 0, plan
+    assert plan["symbols"]["511260"]["history"] == report["symbols"]["511260"]["history"]
+    assert plan["symbols"]["511260"]["confirmed_absence"] == []
+    assert any(start <= day <= end for start, end in plan["symbols"]["511260"]["missing"])
     assert not server.calls

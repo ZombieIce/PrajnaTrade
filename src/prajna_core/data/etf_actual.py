@@ -99,11 +99,11 @@ def _normalized_day(row, candidates, authority, prior):
         raise ValueError("missing_positive_volume_or_daily_quote")
     if any(Decimal(str(prices[key])) % _TICK for key in _OHLC):
         raise ValueError("off_tick_daily_quote")
-    close_stamp = f"{day}T{legacy_v1.FINALIZATION.isoformat()}+08:00"
-    if legacy_v1.evidence_instant(close_stamp, "close") > legacy_v1.evidence_instant(
-        item.metadata["available_at"], "archive",
-    ):
+    settled = f"{day}T{legacy_v1.FINALIZATION.isoformat()}+08:00"
+    observed = item.metadata["available_at"]
+    if legacy_v1.evidence_instant(settled, "close") > legacy_v1.evidence_instant(observed, "archive"):
         raise ValueError("invalid_daily_quote_availability")
+    close_stamp = settled if item.metadata["request"].get("availability_policy") == "etf_after_close_v1" else observed
     evidence_ids = sorted({item.metadata["id"], authority.metadata["id"], *row["evidence_ids"]})
     result = {
         **row, **{k: float(prices[k]) for k in _OHLC}, "volume": int(prices["volume"]),
