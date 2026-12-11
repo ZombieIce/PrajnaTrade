@@ -36,9 +36,19 @@ and freeze their inputs; `to_json()` returns detached JSON primitives.
   mixtures with dated requirements. Existing dated manifests retain identical
   field values, serialization and identity; omitted, null or malformed ranges
   remain invalid. `StrategyManifest` fields and cold-start validation are
-  unchanged. Define generates explicit `warmup_sessions: 0` and
+  otherwise unchanged. Define generates explicit `warmup_sessions: 0` and
   `history_requirements: {}` for its no-lookback cash starter, without weakening
   existing positive lookback requirements.
+- `StrategyManifest.benchmark` preserves the old string wire form and identity.
+  For a daily unadjusted ETF package with whole-lot execution, an explicit
+  `{kind: monthly-equal-weight-v1, constituents: [...]}` selects at least two
+  distinct declared symbols. Membership is unordered and serialized in
+  canonical order. `MonthlyEqualWeightBenchmark` freezes the schedule,
+  execution, pending-order, dividend-purchasing-power and cost-basis versions;
+  unknown rule versions are rejected. Trusted `freeze_candidate` binds the
+  basket and the same actual execution/valuation/cost inputs used by the
+  candidate before quota reservation or any Trailing read. This contract
+  alone is not evidence of executable or complete market data.
 - `DataSnapshot` uses the first `floor(7 × sessions / 10)` sessions for
   Development and the remainder for Trailing, with both segments nonempty.
   Derived identities use SHA-256 over sorted, compact JSON. Only the trusted
@@ -238,8 +248,10 @@ Open the trusted round with `validation.quota.open_round(...)` and the
   `rows` for the declared universe. The first window uses only Development.
   Subsequent windows can add prior Trailing observations; neither same-day nor
   future rows enter plugin history. Candidate and benchmark accounting begin
-  with cash on Trailing Day 1; the buy-and-hold benchmark submits at the
-  first eligible close and uses the same execution and cost rules.
+  with cash on Trailing Day 1; the legacy single-symbol buy-and-hold benchmark
+  submits at the first eligible close and uses the same execution and cost rules.
+  Monthly baskets can be frozen from metadata, but this slice does not yet
+  execute them; requests to run one fail before any reservation or read.
 - `result.receipt` is trusted-only. Its metrics are `strategy_return`,
   `benchmark_return`, and the candidate-minus-benchmark deltas
   `excess_return`, `excess_max_drawdown` (both drawdowns are nonpositive, so a

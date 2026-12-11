@@ -22,7 +22,7 @@ class ValidationReceipt(JsonContract):
     data_kind: ValidationDataKind
     scoring_sessions: Sequence[str]
     warmup_sessions: Mapping[str, Sequence[str]]
-    metrics: Mapping[str, float]
+    metrics: Mapping[str, float | None]
     verdict: ValidationVerdict
     failure_codes: Sequence[str]
     applicability_tags: Sequence[str]
@@ -47,8 +47,12 @@ class ValidationReceipt(JsonContract):
             raise ValueError("Invalid Validation metrics")
         object.__setattr__(self, "scoring_sessions", scoring)
         object.__setattr__(self, "warmup_sessions", MappingProxyType(warmup))
+        allow_missing = (
+            self.scope == "synthetic" and self.verdict == "insufficient_evidence" and "data_gap" in self.failure_codes
+        )
         object.__setattr__(self, "metrics", MappingProxyType({
-            name: number(value, name) for name, value in self.metrics.items()
+            name: None if value is None and allow_missing else number(value, name)
+            for name, value in self.metrics.items()
         }))
         for name in ("failure_codes", "applicability_tags"):
             object.__setattr__(self, name, tuple(text(tag, name) for tag in getattr(self, name)))

@@ -13,7 +13,13 @@ import yaml
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
-from prajna_core.contracts import DataRequirement, DateRange, StrategyCodeIdentity, StrategyManifest
+from prajna_core.contracts import (
+    DataRequirement,
+    DateRange,
+    MonthlyEqualWeightBenchmark,
+    StrategyCodeIdentity,
+    StrategyManifest,
+)
 from prajna_core.contracts.schema import FrozenJson, frozen_object, json_value
 
 PUBLIC_ROOT = Path(__file__).resolve().parents[3]
@@ -179,6 +185,8 @@ def load_package(directory: str | Path) -> StrategyPackage:
     if not isinstance(payload, dict):
         raise ValueError("manifest.yaml must be an object")
     payload = dict(payload)
+    if isinstance(payload.get("benchmark"), Mapping):
+        payload["benchmark"] = MonthlyEqualWeightBenchmark.from_json(payload["benchmark"])
     try:
         payload["data_requirements"] = [
             DataRequirement(**{

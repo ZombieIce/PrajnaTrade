@@ -893,7 +893,10 @@ def sync_history(
         build_id = publish_history_build(writer.root, build, snapshot)
         common = plan.common
         development = materialize_dev_projection(
-            {name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived", "valuation_marks")},
+            {
+                **{name: snapshot[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived", "valuation_marks")},
+                **({"dividend_facts": snapshot["dividend_facts"]} if snapshot["dividend_facts"] else {}),
+            },
             dev_snapshots=data_root / "dev_snapshots", build_id=build_id, snapshot_id=build["snapshot_id"],
             history_range=DateRange(common[0], common[-1]), as_of=common[-1], data_kind=plan.data_kind,
         )

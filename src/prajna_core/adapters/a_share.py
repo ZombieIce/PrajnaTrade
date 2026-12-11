@@ -8,7 +8,7 @@ from prajna_core.contracts import DecisionContext, DecisionTransitionEvent, Deci
 from prajna_core.contracts.schema import JsonValue, freeze_json, json_value
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
 from prajna_core.market.etf_execution import execution_ineligibility
-from prajna_core.market.etf_valuation import score_discovery_valuation
+from prajna_core.market.etf_valuation import score_discovery_valuation, score_observed_valuation
 
 from . import legacy_v1
 from .decision_runtime import DailyHistory, Decision, DecisionRuntime, RuntimeReplay
@@ -32,6 +32,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         prior_history: tuple[list[str], list[dict]] | None = None,
         scoring_start: str | None = None, schema_version: int | None = None,
         stock_pool: Mapping[str, Any] | None = None, opening_account: dict[str, Any] | None = None,
+        check_open_evidence: bool = False,
     ) -> RuntimeReplay:
         """Use authorized V1 partition inputs; return native accounting evidence unchanged."""
         if execution_rule_version not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES):
@@ -45,7 +46,7 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 row, require_band=automatic_etf or bool(row.get("execution_price_band_required")),
                 # The V2 automatic-history PIT rule applies to both
                 # authorized slices. Leave the frozen non-ETF rules intact.
-                check_availability=partition_name == "discovery" or band_policy,
+                check_availability=partition_name == "discovery" or band_policy or check_open_evidence,
             )
             for row in data["raw_bars"]
         }
@@ -122,7 +123,9 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 for symbol, day in sorted(missing_bands, key=lambda row: (row[1], row[0]))
             ]
         if partition_name == "discovery":
-            score_discovery_valuation(receipt, data, evidence_aware=band_policy)
+            score_discovery_valuation(receipt, data, evidence_aware=band_policy or check_open_evidence)
+        elif check_open_evidence:
+            score_observed_valuation(receipt, data)
         return RuntimeReplay(decisions, state, platform, receipt)
 
 

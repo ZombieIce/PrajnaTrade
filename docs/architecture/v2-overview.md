@@ -171,3 +171,14 @@ real five-ETF acceptance result.
 | Gate 5: OOS Holdout | **Formal Trailing Validation (`E3`, 30% Trailing)** | **Programmatic hard boundary:** trusted orchestrator reads `trusted_store/`, freezes **`CandidateDigest`**, enforces per-direction overlapping-interval atomic debit-before-read quotas, injects Development prehistory warmup (scoring starts Trailing Day 1) into **restricted plugin identity**, emits bound receipt + redacted summary; **`StrategyRelease`** freezes only after Human Admission |
 | 6. Paper Trade | **Human Admission → Shadow Live (`E4`)** | **Programmatic hard boundary:** engine-by-market (`shadow.py` for A-share Phases 2–5; `ml4t-live` reserved for Phase 6 Crypto), isolated per-release SQLite ledger on verified live feeds with orchestrator-injected historical warmup |
 | 7. Live | **Disabled** | Real broker orders prohibited |
+
+Typed A-share comparison (`prajna-data discover --strategy ...`) requires a
+versioned Development execution-evidence projection. A normal data sync
+materializes the current format from verified sources; it does not rewrite
+older artifacts or prior receipts. Historical projections remain readable for
+research, but missing status, opening or action evidence is not inferred from
+their schema. The current projection retains relevant negative execution
+evidence even when opening price bands are not required. It carries only
+partition-local availability proof, never the trusted archive identifiers.
+A dividend notice first verifiably available after the split is kept on the
+Trailing side even when its original publication date precedes the split.

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-from prajna_core.contracts import DataRequirement, StrategyManifest
+from prajna_core.contracts import DataRequirement, MonthlyEqualWeightBenchmark, StrategyManifest
 from prajna_core.workspace import resolve_workspace
 
 from .packages import load_package, scan_packages, strategies_root
@@ -30,6 +30,7 @@ def define_manifest(
     frequency: str,
     *,
     strategy_id: str = "etf_daily",
+    benchmark: str | MonthlyEqualWeightBenchmark | None = None,
 ) -> StrategyManifest:
     """Declare automatic acquisition history, not a strategy lookback or warmup."""
     if not re.fullmatch(r"[a-z][a-z0-9_]*", strategy_id):
@@ -44,13 +45,15 @@ def define_manifest(
         price_basis="unadjusted",
         history_range="auto",
     )
+    if isinstance(benchmark, str) and benchmark not in requirement.universe:
+        raise ValueError("The benchmark must be declared in the ETF pool")
     return StrategyManifest(
         strategy_id=strategy_id,
         market="cn_etf",
         data_requirements=[requirement],
         warmup_sessions=0,
         history_requirements={},
-        benchmark=requirement.universe[0],
+        benchmark=requirement.universe[0] if benchmark is None else benchmark,
         plugin_entrypoint="strategy.decision:decide",
         parameter_schema={"type": "object", "additionalProperties": False},
         execution_policy="actual-open-lot-v1",
@@ -65,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pool", nargs="+", required=True, help="Space-separated ETF symbols")
     parser.add_argument("--frequency", required=True, help="Daily ETF bars: 1d")
     parser.add_argument("--strategy-id", default="etf_daily")
+    parser.add_argument("--benchmark", nargs="+", help="One benchmark symbol, or multiple for monthly equal weight")
     parser.add_argument("--brief", help="Optional editable research brief text")
     parser.add_argument("--confirm", action="store_true", help="Create the previewed package")
     args = parser.parse_args(argv)
@@ -73,7 +77,11 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--strategies-root must name an existing external directory")
         workspace = resolve_workspace(args.workspace, strategies_root=args.strategies_root)
         root = strategies_root(workspace.strategies)
-        manifest = define_manifest(args.pool, args.frequency, strategy_id=args.strategy_id)
+        benchmark = None
+        if args.benchmark is not None:
+            benchmark = (args.benchmark[0] if len(args.benchmark) == 1 else
+                         MonthlyEqualWeightBenchmark(constituents=args.benchmark))
+        manifest = define_manifest(args.pool, args.frequency, strategy_id=args.strategy_id, benchmark=benchmark)
         destination = root / manifest.strategy_id
         if (
             destination.exists()

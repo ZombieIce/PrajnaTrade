@@ -284,3 +284,86 @@ def test_define_refuses_the_public_repository_as_a_strategy_workspace():
     assert result.returncode == 2
     assert "outside the public" in result.stderr
     assert not (repo_root() / "etf_daily").exists()
+
+
+def test_monthly_equal_weight_define_previews_confirms_and_loads_same_frozen_basket(tmp_path):
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.mkdir()
+    args = (
+        "--strategies-root", str(strategies),
+        "--pool", "SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B", "SYNTHETIC_ETF_C",
+        "--frequency", "1d", "--benchmark", "SYNTHETIC_ETF_C", "SYNTHETIC_ETF_A",
+    )
+    preview = module_cli(DEFINE, *args)
+    assert preview.returncode == 0, preview.stderr
+    benchmark = {
+        "kind": "monthly-equal-weight-v1",
+        "constituents": ["SYNTHETIC_ETF_A", "SYNTHETIC_ETF_C"],
+        "schedule_version": "first-session-close-v1",
+        "execution_version": "actual-open-lot-v1",
+        "pending_version": "frozen-target-next-open-v1",
+        "dividend_cash_version": "confirmed-credit-next-cycle-v1",
+        "cost_basis": "shared-with-candidate-v1",
+    }
+    assert json.loads(preview.stdout)["manifest"]["benchmark"] == benchmark
+    assert list(strategies.iterdir()) == []
+
+    confirmed = module_cli(DEFINE, *args, "--confirm")
+    assert confirmed.returncode == 0, confirmed.stderr
+    assert json.loads(confirmed.stdout)["manifest"] == json.loads(preview.stdout)["manifest"]
+    package = load_package(strategies / "etf_daily")
+    assert package.manifest.to_json()["benchmark"] == benchmark
+
+
+def test_define_can_choose_a_nondefault_single_benchmark(tmp_path):
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.mkdir()
+    result = module_cli(
+        DEFINE, "--strategies-root", str(strategies), "--pool", "SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B",
+        "--frequency", "1d", "--benchmark", "SYNTHETIC_ETF_B", "--confirm",
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["manifest"]["benchmark"] == "SYNTHETIC_ETF_B"
+    assert load_package(strategies / "etf_daily").manifest.benchmark == "SYNTHETIC_ETF_B"
+
+
+@pytest.mark.parametrize(("selection", "diagnostic"), [
+    ((), "expected at least one argument"),
+    (("SYNTHETIC_ETF_A", "SYNTHETIC_ETF_A"), "at least two unique"),
+    (("SYNTHETIC_ETF_A", "OUTSIDE"), "must be declared"),
+    (("OUTSIDE",), "must be declared"),
+])
+def test_define_never_falls_back_on_an_invalid_benchmark(tmp_path, selection, diagnostic):
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.mkdir()
+    rejected = module_cli(
+        DEFINE, "--strategies-root", str(strategies), "--pool", "SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B",
+        "--frequency", "1d", "--confirm", "--benchmark", *selection,
+    )
+    assert rejected.returncode == 2
+    assert diagnostic in rejected.stderr
+    assert not rejected.stdout and not list(strategies.iterdir())
+
+
+@pytest.mark.parametrize(("benchmark", "diagnostic"), [
+    ({"kind": "unknown", "constituents": ["SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B"]}, "rule version"),
+    ({"constituents": ["SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B"]}, "requires a kind"),
+    ({"kind": "monthly-equal-weight-v1", "constituents": []}, "at least two unique"),
+    ({"kind": "monthly-equal-weight-v1", "constituents": ["SYNTHETIC_ETF_A"]}, "at least two unique"),
+    ({
+        "kind": "monthly-equal-weight-v1", "constituents": ["SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B"],
+        "schedule_version": "daily-v1",
+    }, "rule version"),
+])
+def test_registry_rejects_malformed_benchmark_manifest(tmp_path, benchmark, diagnostic):
+    strategies = tmp_path / "PrajnaStrategies"
+    package_dir = strategies / "synthetic_etf"
+    shutil.copytree(repo_root() / "examples/define/etf_daily", package_dir)
+    path = package_dir / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text())
+    manifest["benchmark"] = benchmark
+    path.write_text(yaml.safe_dump(manifest))
+    rejected = module_cli("prajna_core.registry", "--strategies-root", str(strategies))
+    assert rejected.returncode == 2
+    assert diagnostic in rejected.stderr
+    assert not rejected.stdout

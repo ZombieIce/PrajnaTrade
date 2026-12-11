@@ -12,6 +12,8 @@ from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, Sp
 from prajna_core.contracts.schema import canonical_json, digest, session
 from prajna_core.market.pit import available_by, session_cutoff
 
+DEVELOPMENT_EXECUTION_EVIDENCE_V1 = "development-execution-evidence-v1"
+
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
     return digest({"calendar": tuple(calendar), "tables": tables, "quality": quality})
@@ -55,7 +57,45 @@ def visible_rows(
     return result
 
 
-def _status_fields(row: Mapping) -> dict:
+
+def dividend_disclosures(rows: Sequence[Mapping], ends: str, *, after: str | None = None) -> list[dict]:
+    """Return disclosures visible by the endpoint, or the newly visible delta after a cut."""
+    cutoff = session_cutoff(ends)
+    prior_cutoff = None if after is None else session_cutoff(after)
+    return [
+        dict(row) for row in rows
+        if session(row["date"], "disclosure date") <= ends
+        and _has_availability_evidence(row)
+        and available_by(row["available_at"], cutoff)
+        and (prior_cutoff is None or row["date"] > after or not available_by(row["available_at"], prior_cutoff))
+    ]
+
+
+def _has_availability_evidence(row: Mapping) -> bool:
+    evidence = row.get("availability_evidence")
+    return isinstance(evidence, str) and bool(evidence.strip())
+
+
+def project_dividend_disclosures(rows: list[dict]) -> list[dict]:
+    # Reference only Dev-local evidence. Preserve stable link equivalence
+    # without exposing the original article, raw archive or cross-cut metadata.
+    return [
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "available_at", "event_id", "stage",
+                "source_role", "security_class", "currency", "amount", "amount_unit",
+                "cash_per_share_cny", "record_date", "ex_date", "pay_date",
+            )),
+            "source": "development_dividend_disclosure",
+            "availability_evidence": "development_dividend_disclosure",
+            **({"implementation_reference": digest({"reference": row["implementation_reference"]})}
+               if row.get("implementation_reference") else {}),
+        }
+        for row in rows
+    ]
+
+
+def _status_fields(row: Mapping, *, project_execution: bool, execution_evidence: bool) -> dict:
     status = scalar_fields(row, (
         "date", "symbol", "trading_status", "available_at", "is_st",
         "limit_up", "limit_down", "open_available_at", "close_available_at",
@@ -67,10 +107,27 @@ def _status_fields(row: Mapping) -> dict:
     ):
         status["previous_close"] = None
         status.pop("previous_close_available_at", None)
+    if project_execution:
+        # Retain only Development-local facts; no identifiers for source archives
+        # that may also cover dates across the cut. Older projections without
+        # this explicit execution policy keep their original wire identities.
+        status.update(scalar_fields(row, ("execution_blocker", "valuation_basis")))
+        for field in ("open_conflict", "close_conflict", "status_conflict"):
+            if row.get(field):
+                status[field] = True
+        if row.get("status_evidence_id"):
+            status["has_status_evidence"] = True
+        opening = row.get("open_source")
+        if isinstance(opening, Mapping) and opening.get("source") and opening.get("evidence_id"):
+            status["has_opening_evidence"] = True
+    if execution_evidence and _has_availability_evidence(row):
+        status["has_availability_evidence"] = True
     if row.get("halt"):
         status["halt"] = scalar_fields(row["halt"], ("start", "end"))
     if row.get("price_limits"):
         status["price_limits"] = scalar_fields(row["price_limits"], ("lower", "upper"))
+        if project_execution and row["price_limits"].get("evidence"):
+            status["has_price_band_evidence"] = True
     return status
 
 
@@ -94,7 +151,10 @@ def materialize_dev_build(
     if payload["raw_price_basis"] != "unadjusted":
         raise ValueError("Development requires point-in-time unadjusted bars")
     return materialize_dev_projection(
-        {name: payload[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived")},
+        {
+            **{name: payload[name] for name in ("calendar", "raw_bars", "corporate_actions", "derived")},
+            **({"dividend_facts": payload["dividend_facts"]} if payload.get("dividend_facts") else {}),
+        },
         dev_snapshots=dev_snapshots, build_id=receipt["build_id"], snapshot_id=receipt["sha256"],
         history_range=history_range, as_of=as_of, data_kind=receipt["data_kind"],
     )
@@ -104,8 +164,12 @@ def materialize_dev_projection(
     content: Mapping[str, Sequence[Mapping]], *, dev_snapshots: Path,
     build_id: str, snapshot_id: str, history_range: DateRange, as_of: str,
     data_kind: str,
+    execution_evidence_version: str | None = DEVELOPMENT_EXECUTION_EVIDENCE_V1,
 ) -> MaterializedDevelopment:
-    """Cut the full authorized calendar once, then publish only Dev-derived bytes."""
+    """Publish Dev-only evidence; None reproduces a historical non-executable projection."""
+    if execution_evidence_version not in (None, DEVELOPMENT_EXECUTION_EVIDENCE_V1):
+        raise ValueError("Unsupported Development execution-evidence version")
+    execution_evidence = execution_evidence_version is not None
     root = dev_snapshots.resolve()
     if any((parent / ".git").exists() for parent in (root, *root.parents)):
         raise ValueError("Development materialization must stay outside Git")
@@ -128,20 +192,40 @@ def materialize_dev_projection(
     # it remains unavailable as a trading-status signal until its own timestamp.
     visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
     bars = [
-        scalar_fields(row, (
-            "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
-        ))
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
+            )),
+            # Keep the close's own proof independent of the status table.
+            # A later halt update must neither certify nor hide that price.
+            **(scalar_fields(row, ("close_available_at", "close_conflict")) if execution_evidence else {}),
+            **(scalar_fields(row, ("valuation_basis",)) if execution_evidence and not row.get("status_conflict")
+               else {}),
+            **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
+        }
         for row in visible_bars
     ]
-    statuses = [_status_fields(row) for row in visible_rows(content["raw_bars"], dev_calendar, daily=True)]
+    raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+    project_execution = execution_evidence or any(row.get("execution_price_band_required") for row in raw_statuses)
+    statuses = [
+        _status_fields(row, project_execution=project_execution, execution_evidence=execution_evidence)
+        for row in raw_statuses
+    ]
+    disclosures = dividend_disclosures(content.get("dividend_facts", ()), dev_end)
     actions = [
-        scalar_fields(row, (
-            "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
-            "record_date", "pay_date", "ratio", "settlement_basis",
-        ))
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
+                "record_date", "pay_date", "ratio", "settlement_basis",
+                *(("event_id",) if disclosures else ()),
+            )),
+            **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
+        }
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if disclosures:
+        visible_tables["dividend_facts"] = project_dividend_disclosures(disclosures)
     if "valuation_marks" in content:
         visible_days = set(dev_calendar)
         observed = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
@@ -167,6 +251,7 @@ def materialize_dev_projection(
     quality = {
         "scope": "development", "data_kind": data_kind,
         "row_counts": {name: len(rows) for name, rows in tables.items()},
+        **({"execution_evidence_version": execution_evidence_version} if execution_evidence else {}),
     }
     dev_digest = projection_digest(dev_calendar, tables, quality)
     projection = DevDataProjection(
@@ -180,7 +265,8 @@ def materialize_dev_projection(
         trailing=DateRange(calendar[cut], calendar[-1]),
         development_hash=dev_digest,
         trailing_hash=digest({
-            name: [dict(row) for row in rows if row["date"] in calendar[cut:]]
+            name: dividend_disclosures(rows, calendar[-1], after=dev_end) if name == "dividend_facts"
+            else [dict(row) for row in rows if row["date"] in calendar[cut:]]
             for name, rows in content.items()
         }),
     )

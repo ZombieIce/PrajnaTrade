@@ -20,7 +20,7 @@ EXIT_CODES = {
 }
 
 
-def _requirement(roots, strategy_id: str):
+def _package(roots, strategy_id: str):
     from prajna_core.registry.packages import load_package, strategies_root
 
     if not re.fullmatch(r"[a-z][a-z0-9_]*", strategy_id):
@@ -32,7 +32,11 @@ def _requirement(roots, strategy_id: str):
     package = load_package(directory)
     if package.manifest.strategy_id != strategy_id:
         raise ValueError("Strategy Package ID does not match its directory.")
-    requirements = package.manifest.data_requirements
+    return package
+
+
+def _requirement(roots, strategy_id: str):
+    requirements = _package(roots, strategy_id).manifest.data_requirements
     if len(requirements) != 1:
         raise ValueError("Automatic history sync needs exactly one DataRequirement per Strategy Package.")
     return requirements[0]
@@ -61,19 +65,42 @@ def _discover(roots, args) -> dict:
     for parent in (research, published, receipts):
         if parent.resolve() != parent or any((path / ".git").exists() for path in (parent, *parent.parents)):
             raise ValueError("Discovery roots must be direct directories outside Git.")
-    source = Path(args.script).read_text(encoding="utf-8")
-    published.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.strategy is not None:
+        from prajna_core.data.strategy_discovery import discover_strategy
+        from prajna_core.governance import ValidationPolicy
+
+        if args.policy is None:
+            raise ValueError("Strategy Discovery requires --policy")
+        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        if not isinstance(policy_data, dict):
+            raise ValueError("Discovery policy requires a JSON object")
+        try:
+            policy = ValidationPolicy(**policy_data)
+        except TypeError:
+            raise ValueError("Invalid Discovery replay policy fields") from None
+        package = _package(roots, args.strategy)
+        source = None
+    else:
+        if args.policy is not None:
+            raise ValueError("--policy applies only to Strategy Package Discovery")
+        source = Path(args.script).read_text(encoding="utf-8")
+        published.mkdir(mode=0o700, parents=True, exist_ok=True)
     research.mkdir(mode=0o700, parents=True, exist_ok=True)
     run = research / args.run
     # A run name grants exclusive authority over a new output directory.
     run.mkdir(mode=0o700)
-    workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
-                                   scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
-    result = run_discovery(source, workspace=workspace, timeout=args.timeout)
     receipt = {"status": "completed", "scope": "development", "data_kind": kind,
                "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
+    if args.strategy is not None:
+        comparison = discover_strategy(package, checked, policy)
+        write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
+        receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
+    else:
+        workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
+                                       scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
+        result = run_discovery(source, workspace=workspace, timeout=args.timeout)
     write_text_atomic(receipts / f"{args.run}.json", canonical_json(receipt) + "\n", mode=0o600)
-    return {**receipt, "stdout": result.stdout}
+    return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -98,7 +125,10 @@ def main(argv: list[str] | None = None) -> int:
         if name == "discover":
             command.add_argument("--dev-snapshot", required=True, help="dev_snapshot_id reported by sync")
             command.add_argument("--run", required=True, help="Own research run name under research_runs/")
-            command.add_argument("--script", required=True, help="Python research script; reads DEV_SNAPSHOT")
+            mode = command.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
+            mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
             command.add_argument("--timeout", type=float, default=300)
             continue
         command.add_argument("--strategy", required=True, help="Strategy Package ID from prajna-define")
