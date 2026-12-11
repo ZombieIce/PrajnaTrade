@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from test_stateful_rebalance_cli import make_bars_and_derived
 
-from prajna_core.contracts import DateRange
+from prajna_core.contracts import DateRange, MonthlyEqualWeightBenchmark
 from prajna_core.data.development import materialize_dev_projection
 from prajna_core.governance import (
     FormalValidation,
@@ -76,6 +76,9 @@ def test_formal_validation_freezes_debits_and_scores_demo_from_trailing_day_one(
 
     reader = Reader()
     result = runner.run(round_, package, development, policy, reader, parameters=params)
+    # Exact synthetic identities from the pre-basket implementation (eb631ae).
+    assert frozen.identity == "f95faf64eef4391dc8c601b712bbe4d6eee1eee537574b06f88ec6ab92a64676"
+    assert result.receipt.validation_receipt_id == "0aa5a2c629056bdf652d95f630d1361e2e0cea213b8b52299562c7381900aad0"
     assert result.receipt.candidate_digest == frozen.identity
     assert result.receipt.scoring_sessions == DAYS[7:]
     assert result.receipt.warmup_sessions == {"bars": DAYS[5:7]}
@@ -202,3 +205,113 @@ def test_changed_trailing_rows_are_rejected_without_leaking_and_replay_retains_d
 ])
 def test_diagnostic_failure_codes_flag_relative_drawdown_and_cost_consumed_edge(metrics, codes):
     assert diagnostic_failure_codes(metrics) == codes
+
+
+@pytest.fixture
+def basket_metadata(tmp_path):
+    package = load_package(Path(__file__).resolve().parents[1] / "examples/strategies/demo_template")
+    members = (SYMBOL, *(f"SYNTHETIC_ETF_{letter}" for letter in "BCDE"))
+    requirement = replace(package.manifest.data_requirements[0], universe=members, frequency="1d")
+    manifest = replace(
+        package.manifest, data_requirements=[requirement],
+        benchmark=MonthlyEqualWeightBenchmark(constituents=members[:2]),
+    )
+    package = replace(package, manifest=manifest)
+    data = make_bars_and_derived(DAYS)
+    for table in ("raw_bars", "derived"):
+        base = data[table][0]["symbol"]
+        data[table] = [
+            {**row, "symbol": symbol}
+            for row in data[table] if row["symbol"] == base
+            for symbol in members
+        ]
+    development = materialize_dev_projection(
+        data, dev_snapshots=tmp_path / "dev_snapshots", build_id="synthetic-basket-build",
+        snapshot_id="synthetic-basket-snapshot", history_range=DateRange(DAYS[0], DAYS[-1]),
+        as_of=DAYS[-1], data_kind="synthetic",
+    )
+    policy = ValidationPolicy(
+        runtime_revision="synthetic-runtime-v1", initial_cash=10_000, transaction_cost_bps=0,
+        stock_pool={
+            "version": "synthetic-basket", "asset_class": "cn_etf",
+            "execution_policy": "actual-open-lot-v1",
+            "securities": [{"symbol": symbol, "exchange": "SSE", "lot_size": 100} for symbol in members],
+        },
+    )
+    runner = FormalValidation(tmp_path / "trusted_store")
+    round_ = runner.quota.open_round(
+        direction_key="synthetic-basket", auto_validation_limit=1, data_snapshot=development.snapshot,
+    )
+    return package, development, policy, runner, round_
+
+
+def test_formal_freeze_binds_basket_versions_members_and_costs_without_reserving(basket_metadata):
+    package, development, policy, runner, _ = basket_metadata
+    manifest = package.manifest
+    members = manifest.data_requirements[0].universe
+    ledger_before = runner.quota.path.read_bytes()
+    frozen = runner.freeze_candidate(package, development, policy)
+    assert frozen.to_json()["execution_rules"]["benchmark"] == {
+        "kind": "monthly-equal-weight-v1",
+        "constituents": [SYMBOL, "SYNTHETIC_ETF_B"],
+        "schedule_version": "first-session-close-v1",
+        "execution_version": "actual-open-lot-v1",
+        "pending_version": "frozen-target-next-open-v1",
+        "dividend_cash_version": "confirmed-credit-next-cycle-v1",
+        "cost_basis": "shared-with-candidate-v1",
+    }
+
+    reordered = replace(
+        package, manifest=replace(manifest, benchmark=MonthlyEqualWeightBenchmark(constituents=members[:2][::-1])),
+    )
+    changed = replace(
+        package, manifest=replace(manifest, benchmark=MonthlyEqualWeightBenchmark(constituents=members[1:3])),
+    )
+    assert runner.freeze_candidate(reordered, development, policy).identity == frozen.identity
+    assert runner.freeze_candidate(changed, development, policy).identity != frozen.identity
+    assert runner.freeze_candidate(
+        package, development, replace(policy, transaction_cost_bps=20),
+    ).identity != frozen.identity
+    assert runner.quota.path.read_bytes() == ledger_before
+
+
+def test_unimplemented_basket_run_rejects_before_any_reservation_or_trailing_read(basket_metadata):
+    basket, development, policy, runner, round_ = basket_metadata
+    ledger_before = runner.quota.path.read_bytes()
+
+    class Reader:
+        reads = 0
+
+        def read(self, candidate):
+            self.reads += 1
+            pytest.fail("Unsupported configuration must not read Trailing")
+
+    reader = Reader()
+    with pytest.raises(ValueError, match="Monthly equal-weight benchmark execution is not available"):
+        runner.run(round_, basket, development, policy, reader)
+    assert reader.reads == 0
+    assert runner.quota.path.read_bytes() == ledger_before
+    single = replace(basket, manifest=replace(basket.manifest, benchmark=SYMBOL))
+    unchanged = runner.freeze_candidate(single, development, policy)
+    assert round_.gate.reserve(round_.round_id, unchanged).candidate_digest == unchanged.identity
+
+
+def test_formal_rejects_benchmark_outside_the_authorized_pool_before_reservation_or_read(scenario):
+    package, development, policy, runner, round_, _ = scenario
+
+    class Reader:
+        reads = 0
+
+        def read(self, candidate):
+            self.reads += 1
+            pytest.fail("Out-of-pool benchmark must not read Trailing")
+
+    reader = Reader()
+    ledger_before = runner.quota.path.read_bytes()
+    invalid = replace(package, manifest=replace(package.manifest, benchmark="OUTSIDE"))
+    with pytest.raises(ValueError, match="benchmark and universe do not match"):
+        runner.run(round_, invalid, development, policy, reader)
+    assert reader.reads == 0
+    assert runner.quota.path.read_bytes() == ledger_before
+    unchanged = runner.freeze_candidate(package, development, policy)
+    assert round_.gate.reserve(round_.round_id, unchanged).candidate_digest == unchanged.identity

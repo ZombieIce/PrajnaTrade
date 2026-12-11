@@ -14,13 +14,53 @@ type ExecutionPolicy = Literal["actual-open-v1", "actual-open-lot-v1", "fraction
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MonthlyEqualWeightBenchmark(JsonContract):
+    """A fixed v1 ruleset over canonical, unordered ETF membership."""
+
+    constituents: Sequence[str]
+    kind: Literal["monthly-equal-weight-v1"] = "monthly-equal-weight-v1"
+    schedule_version: Literal["first-session-close-v1"] = "first-session-close-v1"
+    execution_version: Literal["actual-open-lot-v1"] = "actual-open-lot-v1"
+    pending_version: Literal["frozen-target-next-open-v1"] = "frozen-target-next-open-v1"
+    dividend_cash_version: Literal["confirmed-credit-next-cycle-v1"] = "confirmed-credit-next-cycle-v1"
+    cost_basis: Literal["shared-with-candidate-v1"] = "shared-with-candidate-v1"
+
+    def __post_init__(self) -> None:
+        if (
+            self.kind != "monthly-equal-weight-v1"
+            or self.schedule_version != "first-session-close-v1"
+            or self.execution_version != "actual-open-lot-v1"
+            or self.pending_version != "frozen-target-next-open-v1"
+            or self.dividend_cash_version != "confirmed-credit-next-cycle-v1"
+            or self.cost_basis != "shared-with-candidate-v1"
+        ):
+            raise ValueError("Unsupported benchmark kind or rule version")
+        if not isinstance(self.constituents, Sequence) or isinstance(self.constituents, (str, bytes)):
+            raise ValueError("Benchmark constituents must be a sequence of symbols")
+        members = tuple(text(symbol, "benchmark constituent") for symbol in self.constituents)
+        if len(members) < 2 or len(members) != len(set(members)):
+            raise ValueError("A monthly benchmark requires at least two unique constituents")
+        object.__setattr__(self, "constituents", tuple(sorted(members)))
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, object]) -> "MonthlyEqualWeightBenchmark":
+        """Require an explicit kind on the wire; never infer a mode from malformed input."""
+        if "kind" not in value:
+            raise ValueError("A benchmark object requires a kind")
+        try:
+            return cls(**value)
+        except TypeError:
+            raise ValueError("Invalid benchmark fields") from None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StrategyManifest(JsonContract):
     strategy_id: str
     market: str
     data_requirements: Sequence[DataRequirement]
     warmup_sessions: int
     history_requirements: Mapping[str, int]
-    benchmark: str
+    benchmark: str | MonthlyEqualWeightBenchmark
     plugin_entrypoint: str
     parameter_schema: Mapping[str, FrozenJson]
     execution_policy: ExecutionPolicy
@@ -29,7 +69,6 @@ class StrategyManifest(JsonContract):
     def __post_init__(self) -> None:
         text(self.strategy_id, "strategy_id")
         validate_market(self.market)
-        text(self.benchmark, "benchmark")
         target, sep, attribute = text(self.plugin_entrypoint, "plugin_entrypoint").rpartition(":")
         if not sep or not target.strip() or ":" in target or not attribute.isidentifier():
             raise ValueError("plugin_entrypoint must use <file_or_module>:<attribute>")
@@ -43,6 +82,19 @@ class StrategyManifest(JsonContract):
         ):
             raise ValueError("data_requirements must contain requirements for the same market")
         object.__setattr__(self, "data_requirements", tuple(self.data_requirements))
+        benchmark = self.benchmark
+        if isinstance(benchmark, MonthlyEqualWeightBenchmark):
+            declared = {symbol for requirement in self.data_requirements for symbol in requirement.universe}
+            if not set(benchmark.constituents) <= declared:
+                raise ValueError("Benchmark constituents must be declared in the Strategy Package")
+            if (
+                self.market != "cn_etf" or self.execution_policy != benchmark.execution_version
+                or any(requirement.frequency not in ("1d", "daily") or requirement.price_basis != "unadjusted"
+                       for requirement in self.data_requirements)
+            ):
+                raise ValueError("Monthly benchmarks require daily unadjusted ETF data and whole-lot execution")
+        else:
+            text(benchmark, "benchmark")
         if type(self.warmup_sessions) is not int or self.warmup_sessions < 0:
             raise ValueError("warmup_sessions must be a nonnegative integer")
         if not isinstance(self.history_requirements, Mapping) or any(

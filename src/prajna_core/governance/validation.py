@@ -16,6 +16,7 @@ from prajna_core.adapters.decision_runtime import DailyHistory, PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 from prajna_core.contracts import (
     CandidateDigest,
+    MonthlyEqualWeightBenchmark,
     ReleaseLifecycleEvent,
     StrategyCodeIdentity,
     StrategyRelease,
@@ -177,15 +178,19 @@ class FormalValidation:
         ):
             raise ValueError("Development projection does not match the trusted snapshot")
         if manifest.market not in CN_MARKETS or any(
-            requirement.frequency != "daily" or requirement.price_basis != "unadjusted"
+            requirement.frequency not in ("1d", "daily") or requirement.price_basis != "unadjusted"
             for requirement in manifest.data_requirements
         ):
             raise ValueError("Formal Validation requires daily unadjusted A-share data")
         declared = {symbol for req in manifest.data_requirements for symbol in req.universe}
+        benchmark = manifest.benchmark
+        benchmark_symbols = (
+            set(benchmark.constituents) if isinstance(benchmark, MonthlyEqualWeightBenchmark) else {benchmark}
+        )
         pool = json_value(policy.stock_pool)
         lots = _lot_sizes(pool, data_kind, manifest.market)
         if (
-            declared != set(lots) or manifest.benchmark not in declared
+            declared != set(lots) or not benchmark_symbols <= declared
             or manifest.execution_policy not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES)
             or (pool is not None and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES)
             or (policy.trading_cost_policy is not None and manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES)
@@ -197,16 +202,19 @@ class FormalValidation:
         identity = package.identity(parameters)
         if expected_identity is not None and identity != expected_identity:
             raise ValueError("StrategyCodeIdentity changed; submit the new candidate for Validation")
+        execution_rules = {
+            "version": manifest.execution_policy, "decision_policy": _decision_policy(package),
+            "stock_pool": policy.stock_pool, "symbol_order": tuple(lots), "lot_sizes": lots,
+        }
+        if isinstance(benchmark, MonthlyEqualWeightBenchmark):
+            execution_rules["benchmark"] = benchmark.to_json()
         return CandidateDigest(
             strategy_code_identity=identity, data_snapshot=snapshot, split_identity=snapshot.split_identity,
             runtime_identity={
                 "engine": "prajna-core-formal-trailing-v1", "revision": policy.runtime_revision,
                 "data_kind": data_kind, "manifest_digest": digest(manifest),
             },
-            execution_rules={
-                "version": manifest.execution_policy, "decision_policy": _decision_policy(package),
-                "stock_pool": policy.stock_pool, "symbol_order": tuple(lots), "lot_sizes": lots,
-            },
+            execution_rules=execution_rules,
             valuation_rules={"version": policy.valuation_policy_version},
             cost_rules={
                 "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
@@ -227,6 +235,9 @@ class FormalValidation:
         candidate = self.freeze_candidate(
             package, development, policy, parameters=parameters, expected_identity=expected_identity,
         )
+        # Remove this guard only when the basket is actually replayed in both stages (#185).
+        if isinstance(package.manifest.benchmark, MonthlyEqualWeightBenchmark):
+            raise ValueError("Monthly equal-weight benchmark execution is not available")
         sessions = _trailing_sessions(candidate)
         if len(sessions) < 2:
             raise ValueError("Validation requires at least two Trailing sessions")

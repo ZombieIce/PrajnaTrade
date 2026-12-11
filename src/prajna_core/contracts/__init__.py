@@ -21,7 +21,12 @@ from .shadow import (
     ShadowResult,
     ShadowStatusEvidence,
 )
-from .strategy import CandidateDigest, StrategyCodeIdentity, StrategyManifest
+from .strategy import (
+    CandidateDigest,
+    MonthlyEqualWeightBenchmark,
+    StrategyCodeIdentity,
+    StrategyManifest,
+)
 from .validation import ValidationReceipt
 
 __all__ = [
@@ -36,6 +41,7 @@ __all__ = [
     "DecisionTransitionEvent",
     "DecisionTransitionState",
     "DevDataProjection",
+    "MonthlyEqualWeightBenchmark",
     "PendingOrder",
     "ReleaseLifecycleEvent",
     "ShadowAlert",

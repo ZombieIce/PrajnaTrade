@@ -1,12 +1,14 @@
 ---
 name: prajna-define
-description: Confirm an ETF pool and daily frequency, preview feasibility without writes, then create a Registry-valid V2 Strategy Package with automatic history and an optional editable brief.
+description: Preview a daily ETF Strategy Package and its optional single or monthly equal-weight benchmark, then create it only after explicit confirmation.
 ---
 
 # Define a V2 Strategy Package
 
 Use this skill when the researcher wants to define or start a strategy from an
-ETF pool. Ask only for **the pool and frequency**. Normalize daily frequency to
+ETF pool. Ask for **the pool and frequency**. Accept an explicit benchmark selection
+when the researcher supplies one; otherwise use the first pool symbol and show
+that default in the preview. Normalize daily frequency to
 `1d`; other markets and frequencies are not supported by this first workflow.
 Do not ask for historical dates, a warmup period, a hypothesis or a brief.
 
@@ -45,10 +47,16 @@ The JSON preview is read-only, including in an empty data workspace. Explain:
   trading strategy. `warmup_sessions: 0` / `history_requirements: {}` mean the
   starter has no lookback, not that future strategy histories may be fabricated.
 
+Use `--benchmark SYMBOL` to select a single member of the pool, or pass two or
+more distinct pool symbols in the same flag for a monthly equal-weight basket.
+A basket preview shows normalized members and frozen rule versions. An invalid
+selection is an error, not a request to choose the first symbol. Define accepts
+the configuration and does not run a benchmark or attest for research readiness.
+
 Show the proposed manifest, defaults and file list. Ask for operator
 confirmation **before any strategy artifact is written**. After confirmation,
 rerun the same command with `--confirm`. If the operator changes the pool,
-frequency, name or brief, preview again before confirming. An existing package
+frequency, benchmark, name or brief, preview again before confirming. An existing package
 is an error; never overwrite it or choose a new name silently. An optional
 `--strategy-id lower_case_name` selects another package name.
 
