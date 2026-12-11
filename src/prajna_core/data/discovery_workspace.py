@@ -2,6 +2,7 @@
 
 import ctypes.util
 import json
+import re
 import subprocess
 import sys
 import sysconfig
@@ -23,6 +24,19 @@ class DiscoveryWorkspace:
     published: Path
     scope: str
     data_kind: str
+    snapshot_id: str | None = None
+
+    @property
+    def development_grant(self) -> Path:
+        """Limit operator-selected runs to one Development projection."""
+        if self.snapshot_id is None:
+            return self.dev_snapshots
+        if not re.fullmatch(r"[0-9a-f]{64}", self.snapshot_id):
+            raise ValueError("Invalid Development snapshot ID")
+        path = self.dev_snapshots / self.snapshot_id
+        if path.is_symlink() or not path.is_dir() or path.resolve() != path:
+            raise ValueError("Development snapshot must be a direct directory")
+        return path
 
     @property
     def recall_partition(self) -> Path:
@@ -41,6 +55,7 @@ class DiscoveryWorkspace:
             object.__setattr__(self, field, path)
         if self.dev_snapshots.name != "dev_snapshots":
             raise ValueError("Development root must be dev_snapshots")
+        _ = self.development_grant
         if self.research_run.parent.name != "research_runs":
             raise ValueError("Grant only an own run beneath research_runs")
         if self.published.name != "published" or self.published.parent.name != "knowledge":
@@ -76,9 +91,15 @@ except OSError as denied:
         raise RuntimeError("Discovery sandbox preflight failed") from denied
 else:
     raise RuntimeError("Discovery sandbox preflight failed: protected read allowed")
+# Use the same pinned platform checkout as the operator, not an unrelated
+# wheel that happens to be installed in the reused workspace environment.
+sys.path.insert(0, request["source_root"])
 sys.path.extend(request["python_paths"])
 sys.dont_write_bytecode = True
-exec(compile(request["source"], "<discovery>", "exec"), {"__name__": "__main__"})
+namespace = {"__name__": "__main__"}
+if request["snapshot"] is not None:
+    namespace["DEV_SNAPSHOT"] = request["snapshot"]
+exec(compile(request["source"], "<discovery>", "exec"), namespace)
 """
 
 
@@ -96,9 +117,10 @@ def run_discovery(
     workspace = DiscoveryWorkspace(
         dev_snapshots=workspace.dev_snapshots,
         research_run=workspace.research_run, published=workspace.published,
-        scope=workspace.scope, data_kind=workspace.data_kind,
+        scope=workspace.scope, data_kind=workspace.data_kind, snapshot_id=workspace.snapshot_id,
     )
     recall = workspace.recall_partition.resolve()
+    development = workspace.development_grant
     python_paths = sorted({
         str(Path(value).resolve()) for key, value in sysconfig.get_paths().items()
         if key in {"stdlib", "platstdlib", "purelib", "platlib"}
@@ -114,11 +136,11 @@ def run_discovery(
         "(deny process-fork)", "(deny process-exec)",
         "(allow system-info)", "(allow sysctl-read)",
     ]
-    for root in (*read_roots, code, workspace.dev_snapshots, recall):
+    for root in (*read_roots, code, development, recall):
         rules.append(f"(allow file-read* (subpath {json.dumps(str(root))}))")
     ancestors = {
         parent for root in (
-            *read_roots, code, workspace.dev_snapshots, recall, workspace.research_run,
+            *read_roots, code, development, recall, workspace.research_run,
         ) for parent in root.parents
     }
     for parent in sorted(ancestors):
@@ -133,7 +155,8 @@ def run_discovery(
         canary.write_text("synthetic isolation canary", encoding="ascii")
         request = {
             "library": library, "profile": "".join(rules), "source": source,
-            "canary": str(canary), "python_paths": [*python_paths, str(source_root)],
+            "canary": str(canary), "python_paths": python_paths, "source_root": str(source_root),
+            "snapshot": str(development) if workspace.snapshot_id is not None else None,
         }
         try:
             return subprocess.run(

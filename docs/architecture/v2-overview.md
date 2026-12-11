@@ -10,7 +10,7 @@
    ├── src/prajnatrade/            # Frozen V1 reference & verified A-share engine
    ├── examples/strategies/
    │   └── demo_template/        # Synthetic-only template strategy for CI & docs
-   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 prajna-research/data/retro)
+   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 prajna-define/research/data/retro)
    │                               # Upstream ml4t-* & a-stock-data reside in user/env skills outside repo
    └── docs/ & tests/
 
@@ -99,9 +99,59 @@ Snapshot export; Shadow feed export remains ETF-only. Hermetic tests use invente
 provider-format transport responses and pinned audit fixtures, not live-market
 acceptance evidence.
 
+### Automatic ETF history
+
+`python -m prajna_core.data plan|sync|rebuild|discover` (`prajna-data` when
+installed) is an operator entry point for one confirmed `prajna-define` package
+(`cn_etf`, unadjusted daily, `history_range: auto`). `plan` is read-only and
+identifies unresolved history without browsing private data or making market
+calls. `sync --strategy <id>` resolves listing dates, exchange calendars and
+authoritative halt/action coverage, then acquires the missing unadjusted
+Tencent history and corroborates actions with archived Sina factors. An
+explicit `--supporting-archive` still selects the strict archive-backed route.
+Unrecognized or incomplete venue evidence fails closed with source, market,
+and date context rather than implying normal trading. The 15:31 Shanghai
+settled boundary is independent of delayed vendor publication.
+
+Each instrument retains its own history. The shared strategy snapshot uses
+the intersection of evidenced sessions, and the Development projection is
+one 70/30 cut. Verified price ranges and factor receipts are tracked in the
+trusted data lake by provenance and data kind. Reports distinguish retryable
+transport failure, pending publication, missing or zero-volume observations,
+confirmed suspension, provisional valuation, suspect quotes and blocking
+evidence conflicts. No fake bar, price-band or positive-volume observation
+is manufactured. A V2 actual-open row requires a trustworthy unadjusted opening
+trade and positive volume, with no contradictory venue evidence. If a halt
+notice's historical availability is unverified, its retrospective status is
+kept in the trusted Build, not backdated into Development inputs.
+
+Ready syncs publish immutable Parquet tables under
+`market_data/auto_history/builds/<build_id>/` in the same external evidence
+lake. The automatic policy's manifest is intentionally distinct from the
+frozen V1 Build format: it permits explicit retained unknown sessions. Both
+market and authority originals are linked to content-addressed evidence; the
+Build, table bytes, archive references and strategy snapshot are checked before
+use. `prajna-data rebuild --build <id> --replay-data-root <separate-path>`
+recomputes the Build and snapshot from that archive without network access.
+
+`strategy_snapshot(data_root, build_id)` verifies and opens the trusted
+A-share input. Use an after-close signal cutoff at or after 15:31. An observed actual open
+can be replayed without inventing a price band, but a nonzero simulated
+slippage fill requires dated band evidence.
+`value_unknown_sessions(equity_curve, valuation_marks)` applies provisional
+marks only to already-held positions; no orders, cash or price series change.
+Development exposes marks only when both the date and the source observation
+are inside its cut. `discover` uses the existing macOS OS isolation, with only
+the selected Development snapshot, the matching published Recall partition,
+and its own writable research-run directory. Raw evidence, full history and
+Trailing are not mounted. Synthetic loopback fixtures establish workflow
+coverage only, not the current production-provider response shapes or a
+real five-ETF acceptance result.
+
 ## 3. Six Core Modules & Skills Boundary
 
 1. **Research Layer:** Reuses native `ml4t-*` skills (`ml4t-strategy-workflow`, `ml4t-research-operator`, `ml4t-engineer`, `ml4t-diagnostic`, `ml4t-backtest`). Custom skills stay minimal:
+   - `prajna-define`: pool/frequency confirmation, read-only feasibility preview and a Registry-valid cash-only starter with `history_range: auto`; optional editable brief, no manual dates or warmup. Acquisition resolves automatic history before sync; Define does not access market evidence.
    - `prajna-research`: orchestration (uses minimal read-only `E0–E2` Recall on `knowledge/published/` once shipped — explicitly disabled/no-op until then; 70% Development-only scope, route to `ml4t-*`, run Dev-segment A-share rule precheck via unified decision adapter, hand off frozen `StrategyCodeIdentity` submission to Validation). Coexists cleanly beside frozen V1 `.github/skills/prajnatrade-research/`.
    - `prajna-data`: `DataRequirement` declaration in `manifest.yaml`, deterministic sync/slice commands, capability-gap reporting (no ad-hoc scraping).
    - `prajna-retro`: submits proposals to the authorized knowledge intake writer (`Record / Reflect / Revise`); never writes `knowledge/store/` directly, never reads operator `ShadowResult` or legacy `round detail`, and accepts `E3/E4` feedback exclusively from the trusted `RedactedEvidenceSummary` entrypoint (disabled until that entrypoint ships).

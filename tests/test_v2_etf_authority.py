@@ -1,0 +1,464 @@
+"""Synthetic, transport-level checks of the ETF authority archive."""
+
+import json
+from calendar import monthrange
+from datetime import date
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import parse_qs, urlsplit
+
+import pyarrow.parquet as pq
+import pytest
+from cli_helpers import module_cli
+
+from prajna_core.contracts.data import DataRequirement
+from prajna_core.data.etf_authority import acquire_supporting_archive
+from prajna_core.data.provider_build import provider_build_writer
+from test_etf_sync_cli import build_test_pdf
+
+COLLECTED = "2025-01-08T15:20:00+08:00"
+SSE_PDF = "/disclosure/fund/announcement/c/2025-01-01/560001_listing.pdf"
+SZSE_PDF = "/disk03/finalpage/2025-01-02/test-listing.PDF"
+HUB = "/www.sse.com.cn/disclosure/dealinstruc/closed/"
+ANNUAL = "/www.sse.com.cn/disclosure/announcement/general/c/c_20241223_123456.shtml"
+SSE_QUERY = "/query.sse.com.cn/commonQuery.do"
+SZSE_QUERY = "/www.szse.cn/api/disc/announcement/annList"
+
+
+@pytest.fixture
+def authority(monkeypatch):
+    responses = {
+        HUB: '<a href="/disclosure/announcement/general/c/c_20241223_123456.shtml">'
+             '关于上海证券交易所2025年全年休市安排的通知</a>',
+        ANNUAL: "<h1>关于上海证券交易所2025年全年休市安排的通知</h1>"
+                "<p>元旦：1月1日（星期三）休市，1月2日（星期四）起照常开市。</p>"
+                "<p>清明节：4月4日（星期五）至4月6日（星期日）休市，4月7日起照常开市。</p>",
+        SSE_QUERY: {
+            "pageHelp": {"pageNo": 1, "pageCount": 1, "total": 1, "data": [
+                {"TITLE": "合成基金上市交易公告书", "URL": SSE_PDF, "SSEDATE": "2025-01-01",
+                 "SECURITY_CODE": "560001"},
+            ]},
+        },
+        "/www.sse.com.cn" + SSE_PDF: build_test_pdf(
+            "合成基金上市交易公告书 基金代码：560001 上市地点：上海证券交易所 上市交易日期：2025年1月2日",
+        ),
+        SZSE_QUERY: {"announceCount": 1, "data": [
+            {"title": "合成基金上市交易公告书", "attachPath": SZSE_PDF, "publishTime": "2025-01-02 18:00:00",
+             "secCode": ["159601"], "id": "synthetic-listing"},
+        ]},
+        "/disc.static.szse.cn/download" + SZSE_PDF: build_test_pdf(
+            "合成基金上市交易公告书 基金代码：159601 上市地点：深圳证券交易所 上市交易日期：2025年1月3日",
+        ),
+        "/www.szse.cn/api/report/ShowReport/data": [
+            {"metadata": {"catalogid": "1798", "tabkey": "tab1", "pagecount": 1, "recordcount": 1},
+             "data": [{"zqdm": "159601", "tpsj": "1小时", "tpkssj": "2025-01-06 开市",
+                       "fpkssj": "2025-01-06 10:30"}]},
+        ],
+        "/www.szse.cn/api/report/exchange/onepersistenthour/monthList": {"data": [
+            {"jyrq": d.isoformat(), "jybz": str(int(d.weekday() < 5 and i not in (1, 7)))}
+            for i in range(1, monthrange(2025, 1)[1] + 1) if (d := date(2025, 1, i))
+        ]},
+    }
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self._reply(body)
+
+        def do_GET(self):
+            self._reply(None)
+
+        def _reply(self, body):
+            target = urlsplit(self.path)
+            params = {key: values[0] for key, values in parse_qs(target.query).items()}
+            requests.append((target.path, params, body))
+            value = responses.get((target.path, params.get("pageHelp.pageNo")), responses.get(target.path))
+            if target.path.endswith("/fqkline/get") and "param" in params:
+                code, _, start, stop, *_ = params["param"].split(",")
+                days = responses.get(("test_quotes", code), [])
+                value = {"code": 0, "data": {code: {"day": [day for day in days if start <= day[0] <= stop]}}}
+            if target.path.endswith(("qfq.js", "hfq.js")):
+                code, kind = target.path.split("/")[-2], target.path.split("/")[-1][:3]
+                value = f'var {code}{kind}={{"total":1,"data":[{{"d":"1900-01-01","f":"1","s":"1","u":"0"}}]}};'
+            if value is None:
+                self.send_error(404)
+                return
+            if not isinstance(value, bytes):
+                value = (value if isinstance(value, str) else json.dumps(value)).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(value)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        monkeypatch.setenv("PRAJNATRADE_TEST_PROVIDER_URL", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("PRAJNATRADE_TEST_ISOLATED", "1")
+        try:
+            yield responses, requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _requirement():
+    return DataRequirement(
+        universe=["560001", "159601"], market="cn_etf", frequency="1d",
+        price_basis="unadjusted", data_kinds=["bars", "status", "corporate_actions"],
+        history_range="auto",
+    )
+
+
+def test_manifest_only_acquisition_imports_independent_authority_evidence(authority, tmp_path):
+    _, requests = authority
+    archived = []
+    with provider_build_writer(tmp_path / "data") as writer:
+        def archive(descriptor, raw, collected_at):
+            archived.append((descriptor, raw))
+            return writer.archive(descriptor, raw, collected_at)
+
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=archive,
+        )
+        manifest = json.loads(path.read_bytes())
+        evidence = writer.import_evidence(path, manifest["evidence"])
+
+    assert manifest["data_kind"] == "synthetic"
+    assert manifest["stock_pool"]["securities"] == [
+        {"symbol": "159601", "exchange": "SZSE", "lot_size": 100},
+        {"symbol": "560001", "exchange": "SSE", "lot_size": 100},
+    ]
+    profiles = {e.metadata["request"]["symbol"]: e.payload for e in evidence
+                if e.metadata["kind"] == "security_profile"}
+    assert {symbol: row["listing_date"] for symbol, row in profiles.items()} == {
+        "560001": "2025-01-02", "159601": "2025-01-03",
+    }
+    assert all("price_limit_rate" not in row for row in profiles.values())
+    calendars = {e.metadata["request"]["exchange"]: e.payload["sessions"] for e in evidence
+                 if e.metadata["kind"] == "exchange_calendar"}
+    assert calendars == {
+        "SSE": ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"],
+        "SZSE": ["2025-01-02", "2025-01-03", "2025-01-06"],
+    }
+    status = {e.metadata["request"]["symbol"]: e for e in evidence if e.metadata["kind"] == "trading_status"}
+    assert status["560001"].payload["records"] == []
+    assert status["159601"].payload["records"] == [{
+        "date": "2025-01-06", "status": "partial_halt",
+        "halt": {"start": "2025-01-06T09:30:00+08:00", "end": "2025-01-06T10:30:00+08:00"},
+    }]
+    coverage = status["159601"].payload["authority_coverage"]
+    assert coverage["through"] == "2025-01-07"
+    assert len(archived) == len(requests)
+    assert all(descriptor["data_kind"] == "synthetic" for descriptor, _ in archived)
+    assert set(coverage["disclosure_sha256"]) <= {sha256(raw).hexdigest() for _, raw in archived}
+    assert all(body["seDate"][1] == "2025-01-07" for _, _, body in requests if body)
+
+
+def _sse_notice(responses, title, day, text):
+    query = responses[SSE_QUERY]["pageHelp"]
+    filename = f"/disclosure/fund/announcement/c/{day}/560001_{query['total']}.pdf"
+    query["data"].append({"TITLE": title, "URL": filename, "SSEDATE": day, "SECURITY_CODE": "560001"})
+    query["total"] += 1
+    responses["/www.sse.com.cn" + filename] = build_test_pdf(text)
+    return responses["/www.sse.com.cn" + filename]
+
+
+def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conversion_ratio(authority, tmp_path):
+    responses, _ = authority
+    _sse_notice(
+        responses, "基金份额折算公告", "2025-01-01",
+        "基金代码：560001 基金份额折算日：2025年1月1日 折算结果另行公告",
+    )
+    dividend = _sse_notice(
+        responses, "基金分红公告", "2025-01-03",
+        "基金代码：560001 本次分红方案（单位：元/10份）0.5\n"
+        "权益登记日2025年1月6日 除息日2025年1月7日 现金红利发放日2025年1月8日",
+    )
+    split = _sse_notice(
+        responses, "基金份额拆分公告", "2025-01-03",
+        "基金代码：560001 基金份额折算日：2025年1月6日 拆分比例：2.0",
+    )
+    _sse_notice(
+        responses, "基金临时停牌公告", "2025-01-03",
+        "基金代码：560001 本基金将于2025年1月6日全天停牌。",
+    )
+    page = responses[SSE_QUERY]["pageHelp"]
+    page["pageCount"] = 2
+    responses[(SSE_QUERY, "2")] = {"pageHelp": {**page, "pageNo": 2, "data": [page["data"].pop()]}}
+    with provider_build_writer(tmp_path / "data") as writer:
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+        )
+        evidence = writer.import_evidence(path, json.loads(path.read_bytes())["evidence"])
+    cash, = [item for item in evidence if item.metadata["kind"] == "dividend_announcement"]
+    shares, = [item for item in evidence if item.metadata["kind"] == "share_adjustment_announcement"]
+    assert cash.metadata["source_role"] == "issuer_announcement"
+    assert cash.payload["ex_date"] == "2025-01-07"
+    assert cash.payload["pay_date"] == "2025-01-08"
+    assert cash.payload["amount"] == 0.5 and cash.payload["amount_unit"] == "per_10_shares"
+    assert shares.payload["ratio"] == 2 and shares.payload["ex_date"] == "2025-01-06"
+    assert cash.metadata["original"]["sha256"] == sha256(dividend).hexdigest()
+    assert shares.metadata["original"]["sha256"] == sha256(split).hexdigest()
+    sse_status, = [e for e in evidence if e.metadata["kind"] == "trading_status"
+                   and e.metadata["request"]["symbol"] == "560001"]
+    assert sse_status.payload["records"][0]["status"] == "suspended"
+    assert not any(e.payload.get("symbol") == "560001" and e.metadata["kind"] == "dividend_query"
+                   for e in evidence)
+
+
+@pytest.mark.parametrize("failure", ["empty_disclosures", "truncated_disclosures", "missing_sse_year", "missing_szse_day"])
+def test_incomplete_authority_does_not_publish_coverage(authority, tmp_path, failure):
+    responses, _ = authority
+    match = {
+        "empty_disclosures": r"SSE 560001 disclosures.*coverage is unconfirmed",
+        "truncated_disclosures": r"SSE 560001 disclosures.*received 1 of 2",
+        "missing_sse_year": "SSE calendar.*annual closure notice for 2025",
+        "missing_szse_day": "SZSE calendar.*calendar is incomplete",
+    }[failure]
+    if failure == "empty_disclosures":
+        responses[SSE_QUERY]["pageHelp"].update(total=0, pageCount=0, data=[])
+    elif failure == "truncated_disclosures":
+        responses[SSE_QUERY]["pageHelp"]["total"] = 2
+    elif failure == "missing_sse_year":
+        responses[HUB] = "<p>Not a closure index</p>"
+    else:
+        responses["/www.szse.cn/api/report/exchange/onepersistenthour/monthList"]["data"].pop()
+    originals = []
+
+    def archive(descriptor, raw, collected_at):
+        originals.append(descriptor["source"])
+        return {}
+
+    destination = tmp_path / "incoming"
+    with pytest.raises(ValueError, match=match):
+        acquire_supporting_archive(_requirement(), destination, collected_at=COLLECTED, archive=archive)
+    assert "https://query.sse.com.cn/commonQuery.do" in originals
+    assert not (destination / "supporting-archive.json").exists()
+
+
+@pytest.mark.parametrize("is_extension", [False, True])
+def test_sse_supplemental_closure_changes_only_its_own_calendar(authority, tmp_path, is_extension):
+    responses, _ = authority
+    extra = "/disclosure/announcement/general/c/c_20250106_123456.shtml"
+    responses[HUB] += f'<a href="{extra}">关于2025年临时休市安排的通知</a>'
+    if is_extension:
+        responses[ANNUAL] += "<p>春节：1月6日休市。</p>"
+        responses["/www.sse.com.cn" + extra] = "<p>春节休市时间延长至1月7日（星期二）。</p>"
+    else:
+        responses["/www.sse.com.cn" + extra] = "<p>1月6日临时休市。</p>"
+    with provider_build_writer(tmp_path / "data") as writer:
+        path = acquire_supporting_archive(
+            _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+        )
+        evidence = writer.import_evidence(path, json.loads(path.read_bytes())["evidence"])
+    calendars = {item.metadata["request"]["exchange"]: item.payload["sessions"] for item in evidence
+                 if item.metadata["kind"] == "exchange_calendar"}
+    assert "2025-01-06" not in calendars["SSE"]
+    assert "2025-01-06" in calendars["SZSE"]
+    assert ("2025-01-07" not in calendars["SSE"]) == is_extension
+
+
+def test_empty_szse_halt_report_cannot_override_issuer_halt_notice(authority, tmp_path):
+    responses, _ = authority
+    halt_pdf = "/disk03/finalpage/2025-01-03/test-halt.PDF"
+    responses[SZSE_QUERY]["data"].append({
+        "title": "基金临时停牌公告", "attachPath": halt_pdf, "publishTime": "2025-01-03 18:00:00",
+        "secCode": ["159601"], "id": "synthetic-halt",
+    })
+    responses[SZSE_QUERY]["announceCount"] = 2
+    responses["/disc.static.szse.cn/download" + halt_pdf] = build_test_pdf(
+        "基金代码：159601 本基金将于2025年1月6日开市起至当日10:30停牌。",
+    )
+    report, = responses["/www.szse.cn/api/report/ShowReport/data"]
+    report["metadata"].update(recordcount=0, pagecount=0)
+    report["data"].clear()
+    with provider_build_writer(tmp_path / "data") as writer:
+        with pytest.raises(ValueError, match="SZSE 159601.*1798 report lacks.*2025-01-06"):
+            acquire_supporting_archive(
+                _requirement(), tmp_path / "incoming", collected_at=COLLECTED, archive=writer.archive,
+            )
+
+
+def configure_both_venues(responses):
+    """Give the isolated transport fixture one common cross-venue interval."""
+    calendar = responses["/www.szse.cn/api/report/exchange/onepersistenthour/monthList"]["data"]
+    next(row for row in calendar if row["jyrq"] == "2025-01-07")["jybz"] = "1"
+    for code, days in {"sh560001": (2, 3, 6, 7), "sz159601": (3, 6, 7)}.items():
+        responses["test_quotes", code] = [
+            [f"2025-01-{day:02}", "1.001", "1.002", "1.003", "1.000", "100"] for day in days
+        ]
+
+
+def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+    plan = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    assert plan.returncode == 0, plan.stderr
+    assert not requests and not data.exists()
+    assert json.loads(plan.stdout)["common_interval"] is None
+    sync = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    receipt = json.loads(sync.stdout)
+    assert sync.returncode == 0, receipt
+    assert receipt["status"] == "ready" and receipt["data_kind"] == "synthetic"
+    assert receipt["scope"] == "authority"
+    archive = data / "market_data/auto_history/builds" / receipt["build_id"] / "manifest.json"
+    original = json.loads(archive.read_bytes())
+    assert (original["scope"], original["data_kind"]) == ("authority", "synthetic")
+    assert receipt["symbols"]["560001"]["history"]["sessions"] == 4
+    assert receipt["symbols"]["159601"]["history"]["sessions"] == 3
+    assert receipt["common_interval"] == {"start": "2025-01-03", "end": "2025-01-07", "sessions": 3}
+    bars = pq.read_table(data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet").to_pylist()
+    assert {row["date"] for row in bars} == {"2025-01-03", "2025-01-06"}
+    assert len(bars) == 4
+    assert all(row["open"] == 1.001 and row["volume"] == 10_000 for row in bars)
+    assert any(path.endswith("/fqkline/get") for path, _, _ in requests)
+    requests.clear()
+    again = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert again.returncode == 0, again.stdout
+    assert json.loads(again.stdout)["dev_snapshot_id"] == receipt["dev_snapshot_id"]
+    assert not any(path.endswith("/fqkline/get") for path, _, _ in requests)
+    requests.clear()
+    replay_root = tmp_path / "ReplayData"
+    rebuilt = module_cli("prajna_core.data", "rebuild", "--strategies-root", strategies,
+                         "--data-root", data, "--build", receipt["build_id"],
+                         "--replay-data-root", replay_root, cwd=tmp_path)
+    assert rebuilt.returncode == 0, rebuilt.stdout
+    assert json.loads(rebuilt.stdout) == {
+        "status": "reproduced", "scope": "replay", "data_kind": "synthetic",
+        "build_id": receipt["build_id"], "snapshot_id": receipt["snapshot_id"],
+    }
+    assert not requests
+    assert next((replay_root / "market_data/auto_history/builds").glob("*/raw_bars.parquet")).is_file()
+    saved_replay = replay_root / "market_data/auto_history/replays" / f"{receipt['build_id']}.json"
+    assert json.loads(saved_replay.read_bytes()) == json.loads(rebuilt.stdout)
+
+
+
+@pytest.mark.parametrize(("posted", "visible"), [("2025-01-03 18:00:00", True), ("2025-01-07 18:00:00", False)])
+def test_matched_szse_halt_uses_issuer_availability_only_when_timely(authority, tmp_path, posted, visible):
+    responses, _ = authority
+    configure_both_venues(responses)
+    halt_pdf = "/disk03/finalpage/2025-01-03/test-halt.PDF"
+    responses[SZSE_QUERY]["data"].append({
+        "title": "基金临时停牌公告", "attachPath": halt_pdf, "publishTime": posted,
+        "secCode": ["159601"], "id": "synthetic-halt",
+    })
+    responses[SZSE_QUERY]["announceCount"] = 2
+    responses["/disc.static.szse.cn/download" + halt_pdf] = build_test_pdf(
+        "基金代码：159601 本基金将于2025年1月6日开市起至当日10:30停牌。",
+    )
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    sync = module_cli("prajna_core.data", "sync", "--strategies-root", strategies, "--data-root", data,
+                      "--strategy", "etf_daily", "--collected-at", COLLECTED, cwd=tmp_path)
+    assert sync.returncode == 0, sync.stdout or sync.stderr
+    receipt = json.loads(sync.stdout)
+    root = data / "dev_snapshots" / receipt["dev_snapshot_id"]
+    rows = pq.read_table(root / "bars.parquet").to_pylist()
+    assert any(x["symbol"] == "159601" and x["date"] == "2025-01-06" for x in rows)
+    status = pq.read_table(root / "trading_status.parquet").to_pylist()
+    halt = [x for x in status if x["symbol"] == "159601" and x["date"] == "2025-01-06"]
+    if visible:
+        assert halt[0]["trading_status"] == "partial_halt"
+        assert halt[0]["status_available_at"] == "2025-01-03T18:00:00+08:00"
+        assert halt[0]["halt"]["end"] == "2025-01-06T10:30:00+08:00"
+    else:
+        assert not halt
+
+
+
+def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocker(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+    ready = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert ready.returncode == 0, ready.stdout or ready.stderr
+    verified = json.loads(ready.stdout)
+
+    del responses[SSE_QUERY]
+    retry = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    assert retry.returncode == 2
+    assert json.loads(retry.stdout)["stage"] == "authority"
+    requests.clear()
+    planned = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    assert planned.returncode == 0, planned.stdout or planned.stderr
+    report = json.loads(planned.stdout)
+    assert report["build_id"] == verified["build_id"]
+    assert report["common_interval"] == verified["common_interval"]
+    assert report["symbols"]["560001"]["observed"] == [["2025-01-02", "2025-01-07"]]
+    assert report["last_sync_status"] == "blocked"
+    assert report["blockers"][0]["category"] == "authority_evidence_unverified"
+    assert not requests
+
+
+def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    for exchange_code in ("sh560001", "sz159601"):
+        responses["test_quotes", exchange_code].extend(
+            [[f"2025-01-{d:02}", "1.001", "1.003", "1.004", "1.000", "100"] for d in (8, 9, 10)]
+        )
+    key = ("test_quotes", "sh560001")
+    day = "2025-01-06"
+    quote = next(row for row in responses[key] if row[0] == day)
+    responses[key].remove(quote)
+    strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    roots = ("--strategies-root", strategies, "--data-root", data)
+    args = (*roots, "--strategy", "etf_daily")
+    incomplete = module_cli("prajna_core.data", "sync", *args,
+                            "--collected-at", "2025-01-11T15:20:00+08:00", cwd=tmp_path)
+    assert incomplete.returncode == 0, incomplete.stdout or incomplete.stderr
+    assert json.loads(incomplete.stdout)["symbols"]["560001"]["missing_dates"] == [day]
+
+    responses[key].append(quote)
+    responses[key].sort()
+    collected = "2025-01-11T15:29:00+08:00"
+    requests.clear()
+    recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", collected, cwd=tmp_path)
+    assert recovered.returncode == 0, recovered.stdout or recovered.stderr
+    receipt = json.loads(recovered.stdout)
+    assert receipt["symbols"]["560001"]["missing_dates"] == []
+    assert [query["param"].split(",")[:4] for path, query, _ in requests if path.endswith("/fqkline/get")] == [
+        ["sh560001", "day", day, day]
+    ]
+    build = data / "market_data/auto_history/builds" / receipt["build_id"] / "raw_bars.parquet"
+    raw = next(row for row in pq.read_table(build).to_pylist() if row["symbol"] == "560001" and row["date"] == day)
+    assert raw["open"] == 1.001 and raw["available_at"] == collected
+    dev = data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet"
+    assert not any(row["symbol"] == "560001" and row["date"] == day for row in pq.read_table(dev).to_pylist())
+    status = pq.read_table(dev.with_name("trading_status.parquet")).to_pylist()
+    next_day = next(row for row in status if row["symbol"] == "560001" and row["date"] == "2025-01-07")
+    assert next_day["previous_close"] is None
+    assert next_day["previous_close_available_at"] is None
+
+    requests.clear()
+    replay = tmp_path / "ReplayData"
+    result = module_cli("prajna_core.data", "rebuild", *roots, "--build", receipt["build_id"],
+                        "--replay-data-root", replay, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout or result.stderr
+    assert json.loads(result.stdout)["build_id"] == receipt["build_id"]
+    replayed = replay / build.relative_to(data)
+    assert pq.read_table(replayed).to_pylist() == pq.read_table(build).to_pylist()
+    assert not requests

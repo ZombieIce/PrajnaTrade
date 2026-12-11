@@ -1,0 +1,447 @@
+"""Offline synthetic setup acceptance at the public operator process boundary."""
+
+import csv
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
+
+from cli_helpers import module_cli, repo_root
+from test_v2_etf_authority import authority  # noqa: F401 (pytest fixture)
+
+
+def command(*args, cwd=None, env=None):
+    return module_cli("prajna_core.workspace", *args, cwd=cwd, env=env, timeout=120)
+
+
+_RUNTIME_DEPS = ("jsonschema", "numpy", "pandas", "pyarrow", "PyYAML")
+_RUNTIME_TRANSITIVE = (
+    "attrs", "jsonschema-specifications", "referencing", "rpds-py",
+    "python-dateutil", "pytz", "tzdata", "six", "typing-extensions",
+)
+
+
+def offline_runtime_wheels(directory):
+    """Repackage already installed test dependencies into a local, no-network wheelhouse."""
+    observed = {}
+    directory.mkdir()
+    for name in (*_RUNTIME_DEPS, *_RUNTIME_TRANSITIVE):
+        try:
+            installed = distribution(name)
+        except PackageNotFoundError:
+            if name in _RUNTIME_DEPS:
+                raise
+            continue
+        files = installed.files or ()
+        info = next(path.parent for path in files if path.name == "WHEEL")
+        wheel_tags = [line.removeprefix("Tag: ") for line in installed.read_text("WHEEL").splitlines()
+                      if line.startswith("Tag: ")]
+        tag = next((tag for tag in wheel_tags if tag.startswith(("py3-", "cp312-"))), wheel_tags[0])
+        with ZipFile(directory / f"{info.name.removesuffix('.dist-info')}-{tag}.whl",
+                     "w", compression=ZIP_DEFLATED, compresslevel=1) as wheel:
+            names = []
+            for file in files:
+                if ".." in file.parts or "__pycache__" in file.parts or file.name in {
+                    "RECORD", "INSTALLER", "REQUESTED", "direct_url.json",
+                }:
+                    continue
+                source = installed.locate_file(file)
+                if source.is_file():
+                    wheel.write(source, file.as_posix())
+                    names.append(file.as_posix())
+            buffer = io.StringIO()
+            csv.writer(buffer).writerows((entry, "", "") for entry in [*names, f"{info}/RECORD"])
+            wheel.writestr(f"{info}/RECORD", buffer.getvalue())
+        observed[name] = installed.version
+    return observed
+
+
+@pytest.fixture
+def platform(tmp_path, request):
+    """A local pinned repository with a network-free PEP 517 wheel build."""
+    production_modules = getattr(request, "param", False)
+    root = tmp_path / "synthetic-platform"
+    root.mkdir()
+    shutil.copy2(repo_root() / ".gitignore", root / ".gitignore")
+    wheelhouse = tmp_path / "wheelhouse"
+    installed = offline_runtime_wheels(wheelhouse) if production_modules else {}
+    requirements = [f"{dep}=={installed[dep]}" for dep in _RUNTIME_DEPS] if production_modules else []
+    (root / "pyproject.toml").write_text(
+        '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
+        '[project]\nname = "prajnatrade"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
+        f"dependencies = {json.dumps(requirements)}\n"
+        "[project.optional-dependencies]\nml4t = []\n"
+    )
+    if production_modules:
+        shutil.copytree(repo_root() / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
+    (root / "backend.py").write_text("""
+import json
+import pathlib
+import zipfile
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    build = pathlib.Path(__file__).parent / "build"
+    build.mkdir(exist_ok=True)
+    (build / "synthetic-output").write_text("synthetic packaging output")
+    name = "prajnatrade-0.1.0-py3-none-any.whl"
+    info = "prajnatrade-0.1.0.dist-info/"
+    requirements = pathlib.Path(__file__).with_name("dependencies.json").read_text()
+    files = {
+        "prajna_core/__init__.py": "",
+        "prajna_core/synthetic.py": 'def main():\\n    print("synthetic installed command")\\n',
+        info + "METADATA": "Metadata-Version: 2.3\\nName: prajnatrade\\nVersion: 0.1.0\\nProvides-Extra: ml4t\\n",
+        info + "WHEEL": "Wheel-Version: 1.0\\nGenerator: synthetic\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",
+        info + "entry_points.txt": "[console_scripts]\\nsynthetic-operator = prajna_core.synthetic:main\\n",
+    }
+    files[info + "METADATA"] += "".join("Requires-Dist: " + dep + chr(10) for dep in json.loads(requirements))
+    files[info + "RECORD"] = "".join(f"{path},,\\n" for path in [*files, info + "RECORD"])
+    src = pathlib.Path(__file__).with_name("src")
+    if src.is_dir():
+        for source in src.rglob("*.py"):
+            files[source.relative_to(src).as_posix()] = source.read_text()
+        files[info + "entry_points.txt"] += "prajna-data = prajna_core.data.cli:main" + chr(10)
+    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as wheel:
+        for path, content in files.items():
+            wheel.writestr(path, content)
+    return name
+""")
+    (root / "dependencies.json").write_text(json.dumps(requirements))
+    for name in ("prajna-data", "prajna-define", "prajna-research", "prajna-retro"):
+        skill = root / ".github" / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Synthetic setup fixture.\n---\nSynthetic only.\n"
+        )
+    env = {
+        **os.environ,
+        "UV_OFFLINE": "1",
+        "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        "UV_PYTHON_INSTALL_DIR": str(tmp_path / "uv-python"),
+    }
+    if production_modules:
+        env.update(UV_NO_INDEX="1", UV_FIND_LINKS=str(wheelhouse))
+    subprocess.run(
+        ["uv", "--no-config", "lock", "--project", str(root), "--python", sys.executable],
+        cwd=root,
+        env=env,
+        check=True,
+    )
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        [
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "-qm",
+            "Synthetic setup platform",
+        ],
+    ):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    revision = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    return root, revision, env
+
+
+def initialize(workspace, platform, *extra):
+    repository, revision, env = platform
+    return command(
+        "init",
+        "--workspace",
+        workspace,
+        "--repository",
+        repository,
+        "--revision",
+        revision,
+        *extra,
+        env=env,
+    )
+
+
+def test_bootstrap_installs_locked_environment_and_reuses_private_assets(tmp_path, platform):
+    workspace = tmp_path / "research"
+    result = initialize(workspace, platform)
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "ready"
+    assert receipt["platform"]["actual_revision"] == platform[1]
+    assert receipt["python"]["prefix"] == str(workspace / ".venv")
+    installed = subprocess.run(
+        [str(workspace / ".venv/bin/synthetic-operator")],
+        cwd=workspace,
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+        capture_output=True,
+        text=True,
+    )
+    assert installed.returncode == 0, installed.stderr
+    assert installed.stdout.strip() == "synthetic installed command"
+    for client in (".agents", ".github"):
+        for name in ("prajna-data", "prajna-define"):
+            skill = workspace / client / "skills" / name / "SKILL.md"
+            assert "Synthetic only" in skill.read_text()
+    private = workspace / "PrajnaStrategies/synthetic"
+    shutil.copytree(repo_root() / "examples/strategies/demo_template", private)
+    sentinels = [
+        workspace / "PrajnaData/market_data/private-synthetic",
+        private / "private-note",
+        workspace / "user-file",
+    ]
+    for path in sentinels:
+        path.write_bytes(b"synthetic sentinel: do not overwrite")
+    rerun = command("init", "--workspace", workspace, env=platform[2])
+    assert rerun.returncode == 0, rerun.stderr
+    assert all(path.read_bytes() == b"synthetic sentinel: do not overwrite" for path in sentinels)
+    assert json.loads(rerun.stdout)["strategies"]["strategy_ids"] == ["demo_template"]
+
+
+def test_verify_is_read_only_and_reports_target_environment_skills_and_isolation(
+    tmp_path, platform
+):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    before = {
+        str(path.relative_to(workspace)): path.read_bytes()
+        for path in workspace.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    result = command("verify", "--workspace", workspace, env=platform[2])
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["checks"]["platform"]["actual_revision"] == platform[1]
+    assert receipt["checks"]["python"]["prefix"] == str(workspace / ".venv")
+    assert receipt["checks"]["dependencies"]["status"] == "passed"
+    assert receipt["checks"]["skills"]["clients"] == ["codex", "copilot"]
+    assert receipt["checks"]["strategies"]["strategy_ids"] == []
+    isolation = receipt["checks"]["isolation"]
+    assert isolation["scope"] == isolation["data_kind"] == "synthetic"
+    assert isolation["status"] in {"passed", "unavailable"}
+    assert receipt["discovery_ready"] == (isolation["status"] == "passed")
+    after = {
+        str(path.relative_to(workspace)): path.read_bytes()
+        for path in workspace.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    }
+    assert after == before
+
+
+def test_existing_custom_roots_and_cwd_defaults_repair_missing_infrastructure(tmp_path, platform):
+    workspace = tmp_path / "existing"
+    strategies = workspace / "assets/strategies"
+    lake = workspace / "assets/lake"
+    shutil.copytree(repo_root() / "examples/strategies/demo_template", strategies / "example")
+    lake.mkdir(parents=True)
+    sentinel = lake / "synthetic-private-data"
+    sentinel.write_bytes(b"synthetic existing asset")
+    result = command(
+        "init",
+        "--repository",
+        platform[0],
+        "--revision",
+        platform[1],
+        "--strategies-root",
+        "assets/strategies",
+        "--data-root",
+        "assets/lake",
+        cwd=workspace,
+        env=platform[2],
+    )
+    assert result.returncode == 0, result.stderr
+    missing = workspace / ".github/skills/prajna-data"
+    missing.unlink()
+    result = command(
+        "init",
+        cwd=workspace / "PrajnaTrade",
+        env={**platform[2], "PRAJNA_STRATEGIES_DIR": str(tmp_path / "not-the-recorded-root")},
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert receipt["roots"]["strategies"] == str(strategies)
+    assert receipt["roots"]["data"] == str(lake)
+    assert receipt["strategies"]["strategy_ids"] == ["demo_template"]
+    assert missing.is_dir()
+    assert sentinel.read_bytes() == b"synthetic existing asset"
+
+
+@pytest.mark.parametrize(
+    "conflict", ["overlap", "skill", "file", "symlink", "unmanaged-environment"]
+)
+def test_bootstrap_refuses_conflicts_without_overwriting_user_files(tmp_path, platform, conflict):
+    workspace = tmp_path / "research"
+    workspace.mkdir()
+    extra = []
+    if conflict == "overlap":
+        extra = ["--data-root", "PrajnaStrategies/private"]
+        sentinel = workspace / "user-file"
+    elif conflict == "skill":
+        sentinel = workspace / ".github/skills/prajna-data/SKILL.md"
+    elif conflict == "file":
+        sentinel = workspace / "PrajnaData"
+    elif conflict == "symlink":
+        sentinel = tmp_path / "external"
+        sentinel.mkdir()
+        (workspace / "PrajnaData").symlink_to(sentinel, target_is_directory=True)
+        sentinel /= "user-file"
+    else:
+        sentinel = workspace / ".venv/user-file"
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_bytes(b"synthetic user content")
+    result = initialize(workspace, platform, *extra)
+    assert result.returncode != 0, result.stdout
+    assert json.loads(result.stdout)["status"] == "failed"
+    assert str(workspace) in result.stderr
+    assert sentinel.read_bytes() == b"synthetic user content"
+
+
+def test_platform_mismatch_reports_both_pins_without_switching_or_installing(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    checkout = workspace / "PrajnaTrade"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(checkout),
+            "-c",
+            "user.name=Synthetic",
+            "-c",
+            "user.email=synthetic@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Other pin",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    actual = subprocess.check_output(
+        ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+    ).strip()
+    metadata = workspace / ".prajna/workspace.json"
+    before = metadata.read_bytes()
+    result = command("init", "--workspace", workspace, env=platform[2])
+    assert result.returncode != 0
+    assert platform[1] in result.stderr and actual in result.stderr
+    assert metadata.read_bytes() == before
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+        ).strip()
+        == actual
+    )
+
+
+@pytest.mark.parametrize("broken", ["python", "dependencies", "skills", "strategies"])
+def test_verify_locates_broken_prerequisites(tmp_path, platform, broken):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    if broken == "python":
+        target = workspace / ".venv/pyvenv.cfg"
+        target.unlink()
+    elif broken == "dependencies":
+        site = next((workspace / ".venv/lib").glob("python*/site-packages"))
+        target = site / "unexpected-1.0.dist-info"
+        target.mkdir()
+        (target / "METADATA").write_text("Metadata-Version: 2.3\nName: unexpected\nVersion: 1.0\n")
+    elif broken == "skills":
+        target = workspace / ".agents/skills/prajna-data"
+        target.unlink()
+    else:
+        target = workspace / "PrajnaStrategies/broken/manifest.yaml"
+        target.parent.mkdir()
+        target.write_text("invalid: synthetic manifest")
+    result = command("verify", "--workspace", workspace, env=platform[2])
+    assert result.returncode != 0, result.stdout
+    receipt = json.loads(result.stdout)
+    assert receipt["status"] == "failed"
+    assert receipt["discovery_ready"] is False
+    assert receipt["checks"][broken]["status"] == "failed"
+    assert str(workspace) in receipt["checks"][broken]["error"]
+
+
+def test_first_init_requires_an_immutable_pin(tmp_path, platform):
+    workspace = tmp_path / "research"
+    result = command("init", "--workspace", workspace, "--repository", platform[0], env=platform[2])
+    assert result.returncode != 0
+    assert "--revision" in result.stderr and "40-character" in result.stderr
+    assert not workspace.exists()
+
+
+def test_private_root_inside_another_platform_is_rejected_before_creation(tmp_path, platform):
+    public = tmp_path / "another-platform"
+    (public / "src/prajna_core").mkdir(parents=True)
+    (public / "src/prajnatrade").mkdir()
+    (public / "pyproject.toml").write_text("# synthetic platform marker\n")
+    private = public / "private-strategies"
+    result = initialize(tmp_path / "workspace", platform, "--strategies-root", str(private))
+    assert result.returncode != 0
+    assert "outside" in result.stderr
+    assert not private.exists()
+
+
+@pytest.mark.isolation
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS setup precheck")
+def test_verify_requires_real_os_permission_matrix_on_supported_host(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    result = command("verify", "--workspace", workspace, "--require-isolation", env=platform[2])
+    assert result.returncode == 0, result.stdout
+    receipt = json.loads(result.stdout)
+    assert receipt["discovery_ready"] is True
+    assert receipt["checks"]["isolation"]["discovery"]["permission_matrix"] == "passed"
+    assert receipt["checks"]["isolation"]["plugin"]["status"] == "passed"
+
+
+
+@pytest.mark.isolation
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Discovery identity")
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, authority):
+    from test_v2_etf_authority import COLLECTED, configure_both_venues
+
+    responses, calls = authority
+    configure_both_venues(responses)
+    workspace = tmp_path / "fresh-research"
+    initialized = initialize(workspace, platform)
+    assert initialized.returncode == 0, initialized.stdout or initialized.stderr
+    assert json.loads(initialized.stdout)["status"] == "ready"
+    python = workspace / ".venv/bin/python"
+    data_cli = workspace / ".venv/bin/prajna-data"
+    child_env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+
+    def run(*args):
+        return subprocess.run([str(arg) for arg in args], cwd=workspace, env=child_env,
+                              capture_output=True, text=True, timeout=120)
+
+    imported = run(python, "-c", "import prajna_core.data.cli; print(prajna_core.data.cli.__file__)")
+    assert imported.returncode == 0, imported.stderr
+    assert Path(imported.stdout.strip()).is_relative_to(workspace / ".venv")
+    defined = run(python, "-m", "prajna_core.registry.define", "--workspace", workspace,
+                  "--pool", "560001", "159601", "--frequency", "1d", "--confirm")
+    assert defined.returncode == 0, defined.stdout or defined.stderr
+    synced = run(data_cli, "sync", "--workspace", workspace, "--strategy", "etf_daily", "--collected-at", COLLECTED)
+    assert synced.returncode == 0, synced.stdout or synced.stderr
+    report = json.loads(synced.stdout)
+    assert report["status"] == "ready" and report["data_kind"] == "synthetic"
+    assert any(path.endswith("/fqkline/get") for path, _, _ in calls)
+    script = workspace / "research.py"
+    script.write_text(
+        "from __future__ import annotations\n"
+        "from pathlib import Path\n"
+        "from prajna_core.adapters.ml4t_research import ML4TResearchAdapter\n"
+        "view = ML4TResearchAdapter(Path(DEV_SNAPSHOT))\n"
+        "print(len(view.frame()), view.projection.dev_as_of)\n"
+    )
+    discovery = run(data_cli, "discover", "--workspace", workspace, "--dev-snapshot", report["dev_snapshot_id"],
+                    "--run", "first-research", "--script", script)
+    assert discovery.returncode == 0, discovery.stdout or discovery.stderr
+    assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"

@@ -1,0 +1,367 @@
+"""Pinned, additive V2 workspace setup; never switches an existing checkout."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from .preflight import isolation_precheck
+from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
+
+DEFAULT_REPOSITORY = "https://github.com/ZombieIce/PrajnaTrade.git"
+REQUIRED_SKILLS = ("prajna-data", "prajna-research", "prajna-retro")
+CLIENTS = (".agents", ".github")
+
+
+def _run(args: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str:
+    completed = subprocess.run(
+        args,
+        cwd=cwd,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=600,
+    )
+    if completed.returncode:
+        raise ValueError(f"{args[0]} failed ({completed.returncode}): {completed.stderr.strip()}")
+    return completed.stdout.strip()
+
+
+def _git(platform: Path, *args: str) -> str:
+    return _run(["git", "--no-optional-locks", "-C", str(platform), *args], cwd=platform)
+
+
+def _safe_directory(path: Path) -> None:
+    for parent in (path, *path.parents):
+        if parent.is_symlink():
+            # /var -> /private/var is an OS alias on macOS, not a workspace link.
+            if parent == Path("/var"):
+                continue
+            raise ValueError(f"Workspace paths cannot contain symlinks: {parent}")
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"Path conflict: expected directory: {parent}")
+
+
+def _validate_roots(roots: WorkspaceRoots) -> None:
+    for path in (roots.root, roots.platform, roots.strategies, roots.data, roots.environment):
+        _safe_directory(path)
+    if any((parent / ".git").exists() for parent in (roots.root, *roots.root.parents)):
+        raise ValueError(f"Outer research workspace must be outside Git: {roots.root}")
+    paths = (roots.platform, roots.strategies, roots.data, roots.environment)
+    for index, first in enumerate(paths):
+        if first.resolve() == roots.root.resolve() or roots.root.resolve().is_relative_to(
+            first.resolve()
+        ):
+            raise ValueError(f"Asset root cannot contain the outer workspace: {first}")
+        for second in paths[index + 1 :]:
+            if first.resolve().is_relative_to(second.resolve()) or second.resolve().is_relative_to(
+                first.resolve()
+            ):
+                raise ValueError(f"Workspace roots must not overlap: {first}, {second}")
+    for path in (roots.strategies, roots.data):
+        if any(
+            (parent / "src/prajna_core").is_dir() and (parent / "pyproject.toml").is_file()
+            for parent in (path, *path.parents)
+        ):
+            raise ValueError(f"Private assets must be outside the platform: {path}")
+    if any((parent / ".git").exists() for parent in (roots.data, *roots.data.parents)):
+        raise ValueError(f"Shared Data Lake must be outside Git: {roots.data}")
+    if roots.environment.resolve() != (roots.root / ".venv").resolve():
+        raise ValueError(f"Workspace environment must be {roots.root / '.venv'}")
+    _safe_directory(roots.state_path.parent)
+    if roots.state_path.is_symlink() or (
+        roots.state_path.exists() and not roots.state_path.is_file()
+    ):
+        raise ValueError(f"Path conflict: {roots.state_path}")
+
+
+def _platform_check(roots: WorkspaceRoots, repository: str, revision: str) -> dict:
+    actual = _git(roots.platform, "rev-parse", "HEAD")
+    if actual != revision:
+        raise ValueError(
+            f"Platform revision mismatch: required={revision}; actual={actual}; switch manually"
+        )
+    origin = _git(roots.platform, "remote", "get-url", "origin")
+    if origin.rstrip("/").removesuffix(".git") != repository.rstrip("/").removesuffix(".git"):
+        raise ValueError(f"Platform repository mismatch: required={repository}; actual={origin}")
+    if (
+        Path(_git(roots.platform, "rev-parse", "--show-toplevel")).resolve()
+        != roots.platform.resolve()
+    ):
+        raise ValueError(f"Not a platform checkout root: {roots.platform}")
+    if _git(roots.platform, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError(
+            f"Platform checkout has local changes; leave them intact: {roots.platform}"
+        )
+    for name in ("pyproject.toml", "uv.lock"):
+        if not (roots.platform / name).is_file():
+            raise ValueError(f"Pinned platform is missing {name}: {roots.platform}")
+    return {"repository": origin, "required_revision": revision, "actual_revision": actual}
+
+
+def _skill_targets(roots: WorkspaceRoots) -> list[tuple[Path, Path]]:
+    sources = roots.platform / ".github/skills"
+    names = sorted(path.name for path in sources.iterdir() if (path / "SKILL.md").is_file())
+    missing = set(REQUIRED_SKILLS) - set(names)
+    if missing:
+        raise ValueError(f"Pinned platform is missing V2 skills: {sorted(missing)}")
+    targets = []
+    for client in CLIENTS:
+        directory = roots.root / client / "skills"
+        _safe_directory(directory)
+        for name in names:
+            target = sources / name
+            link = directory / name
+            if link.is_symlink() and link.resolve() == target.resolve():
+                targets.append((link, target))
+            elif link.exists() or link.is_symlink():
+                raise ValueError(f"Skill path conflict: {link}; required target={target}")
+            else:
+                targets.append((link, target))
+    return targets
+
+
+def _skill_links(roots: WorkspaceRoots, *, create: bool) -> dict:
+    targets = _skill_targets(roots)
+    for link, target in targets:
+        if not link.is_symlink():
+            if not create:
+                raise ValueError(f"Missing skill registration: {link}; required target={target}")
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=True)
+    return {
+        "status": "passed",
+        "links": [str(link) for link, _ in targets],
+        "clients": ["codex", "copilot"],
+    }
+
+
+def _hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _python_check(roots: WorkspaceRoots) -> dict:
+    if not roots.python.is_file() or not (roots.environment / "pyvenv.cfg").is_file():
+        raise ValueError(f"Missing workspace Python environment: {roots.python}")
+    source = """
+import importlib.metadata, json, pathlib, sys
+import prajna_core
+print(json.dumps({
+    "prefix": sys.prefix, "base_prefix": sys.base_prefix,
+    "version": list(sys.version_info[:3]), "executable": sys.executable,
+    "module": str(pathlib.Path(prajna_core.__file__).resolve()),
+    "packages": {d.metadata["Name"].lower().replace("_", "-"): d.version
+                 for d in importlib.metadata.distributions()},
+}))
+"""
+    result = json.loads(_run([str(roots.python), "-I", "-B", "-c", source], cwd=roots.root))
+    if (
+        Path(result["prefix"]).resolve() != roots.environment.resolve()
+        or result["prefix"] == result["base_prefix"]
+        or not Path(result["module"]).is_relative_to(roots.environment.resolve())
+        or result["version"][:2] < [3, 12]
+        or "prajnatrade" not in result["packages"]
+    ):
+        raise ValueError(
+            f"Wrong target Python environment: {roots.python}; prefix={result['prefix']}"
+        )
+    return result
+
+
+def _scan(roots: WorkspaceRoots) -> dict:
+    try:
+        from prajna_core.registry.packages import scan_packages
+
+        packages = scan_packages(roots.strategies)
+    except (ValueError, ImportError) as error:
+        raise ValueError(f"Strategy scan failed at {roots.strategies}: {error}") from error
+    return {
+        "status": "passed",
+        "strategy_ids": [package.manifest.strategy_id for package in packages],
+    }
+
+
+def initialize(args: argparse.Namespace) -> dict:
+    roots = resolve_workspace(
+        args.workspace,
+        platform_root=args.platform_root,
+        strategies_root=args.strategies_root,
+        data_root=args.data_root,
+    )
+    _validate_roots(roots)
+    if roots.environment.exists() and not (roots.environment / "pyvenv.cfg").is_file():
+        raise ValueError(f"Path conflict: not a virtual environment: {roots.environment}")
+    state = read_workspace_state(roots.root)
+    repository = args.repository or state.get("repository", DEFAULT_REPOSITORY)
+    revision = args.revision or state.get("revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError(
+            "First init requires --revision with a full lowercase 40-character commit SHA"
+        )
+    if state and (revision != state["revision"] or repository != state["repository"]):
+        raise ValueError(
+            f"Workspace pin mismatch: required={state['revision']}; requested={revision}; "
+            "version switching is manual",
+        )
+    roots.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not roots.platform.exists():
+        _run(
+            ["git", "clone", "--no-checkout", "--", repository, str(roots.platform)], cwd=roots.root
+        )
+        _git(roots.platform, "checkout", "--detach", revision)
+    platform = _platform_check(roots, repository, revision)
+    _skill_targets(roots)
+    for path in (
+        roots.strategies,
+        roots.data,
+        roots.data / "market_data",
+        roots.data / "trusted_store",
+        roots.data / "shadow_ledgers",
+        roots.data / "knowledge/store",
+    ):
+        _safe_directory(path)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    strategies = _scan(roots)
+    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(roots.environment)}
+    env.pop("VIRTUAL_ENV", None)
+    _run(
+        [
+            "uv",
+            "--no-config",
+            "sync",
+            "--locked",
+            "--no-default-groups",
+            "--no-editable",
+            "--extra",
+            "ml4t",
+            "--project",
+            str(roots.platform),
+            "--python",
+            args.python or sys.executable,
+        ],
+        cwd=roots.platform,
+        env=env,
+    )
+    python = _python_check(roots)
+    skills = _skill_links(roots, create=True)
+    state = {
+        "schema_version": 1,
+        "repository": repository,
+        "revision": revision,
+        "roots": roots.to_json(),
+        "installation": {
+            "lock_sha256": _hash(roots.platform / "uv.lock"),
+            "project_sha256": _hash(roots.platform / "pyproject.toml"),
+            "packages": python["packages"],
+            "extras": ["ml4t"],
+        },
+    }
+    roots.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    roots.state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    return {
+        "status": "ready",
+        "workspace": str(roots.root),
+        "roots": roots.to_json(),
+        "platform": platform,
+        "python": python,
+        "skills": skills,
+        "strategies": strategies,
+        "dependencies": {"status": "passed", **state["installation"]},
+    }
+
+
+def verify(args: argparse.Namespace) -> dict:
+    roots = resolve_workspace(args.workspace)
+    _validate_roots(roots)
+    state = read_workspace_state(roots.root)
+    if not state:
+        raise ValueError(f"Workspace is not initialized: {roots.state_path}")
+    checks = {}
+
+    def check(name, operation):
+        try:
+            checks[name] = {"status": "passed", **operation()}
+        except (ValueError, OSError, ImportError, subprocess.TimeoutExpired) as error:
+            checks[name] = {"status": "failed", "error": str(error)}
+
+    check("platform", lambda: _platform_check(roots, state["repository"], state["revision"]))
+    check("python", lambda: _python_check(roots))
+
+    def dependencies():
+        installation = state.get("installation", {})
+        for filename, key in (("uv.lock", "lock_sha256"), ("pyproject.toml", "project_sha256")):
+            if _hash(roots.platform / filename) != installation.get(key):
+                raise ValueError(f"Installed dependency input changed: {roots.platform / filename}")
+        if checks["python"]["status"] != "passed":
+            raise ValueError(f"Cannot inspect dependencies in target environment: {roots.python}")
+        if checks["python"]["packages"] != installation.get("packages"):
+            raise ValueError(
+                f"Installed packages differ from locked installation: {roots.environment}"
+            )
+        return {
+            "lock_sha256": installation["lock_sha256"],
+            "installer": "uv sync --locked",
+            "extras": installation.get("extras", []),
+        }
+
+    check("dependencies", dependencies)
+    check("skills", lambda: _skill_links(roots, create=False))
+    check("strategies", lambda: _scan(roots))
+    check("isolation", isolation_precheck)
+    failed = any(value["status"] == "failed" for value in checks.values())
+    unavailable = checks["isolation"]["status"] == "unavailable"
+    return {
+        "schema_version": 1,
+        "status": "failed"
+        if failed
+        else "blocked"
+        if args.require_isolation and unavailable
+        else "ready",
+        "discovery_ready": not failed and not unavailable,
+        "workspace": str(roots.root),
+        "roots": roots.to_json(),
+        "checks": checks,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="Initialize or repair a compatible pinned workspace")
+    init.add_argument(
+        "--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata, or cwd"
+    )
+    init.add_argument("--repository", help=f"Pinned repository; default {DEFAULT_REPOSITORY}")
+    init.add_argument(
+        "--revision", help="Full commit SHA; required on first init, then recorded pin"
+    )
+    init.add_argument("--platform-root", help="Default PrajnaTrade under outer root")
+    init.add_argument("--strategies-root", help="Existing compatible Strategy Workspace")
+    init.add_argument("--data-root", help="Existing compatible Shared Data Lake")
+    init.add_argument(
+        "--python", help="Interpreter for the outer .venv; default invoking interpreter"
+    )
+    verify_parser = commands.add_parser(
+        "verify", help="Read-only JSON verification with synthetic OS probes"
+    )
+    verify_parser.add_argument(
+        "--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata, or cwd"
+    )
+    verify_parser.add_argument(
+        "--require-isolation",
+        action="store_true",
+        help="Exit nonzero if OS isolation is unavailable",
+    )
+    args = parser.parse_args(argv)
+    try:
+        receipt = initialize(args) if args.command == "init" else verify(args)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"status": "failed", "error": str(error)}, sort_keys=True))
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(receipt, sort_keys=True))
+    return 0 if receipt["status"] == "ready" else 1

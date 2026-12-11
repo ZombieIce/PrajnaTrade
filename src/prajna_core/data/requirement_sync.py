@@ -17,6 +17,11 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
     """Use the union of symbols and kinds over one common enclosing history range."""
     if not requirements:
         raise ValueError("Provider sync requires at least one DataRequirement.")
+    explicit_ranges = []
+    for item in requirements:
+        if not isinstance(item.history_range, DateRange):
+            raise ValueError("Automatic history must be resolved from evidence before provider sync.")
+        explicit_ranges.append(item.history_range)
     first = requirements[0]
     for field in ("market", "price_basis", "frequency"):
         if any(getattr(item, field) != getattr(first, field) for item in requirements[1:]):
@@ -26,13 +31,14 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
         universe=sorted({symbol for item in requirements for symbol in item.universe}),
         data_kinds=sorted({kind for item in requirements for kind in item.data_kinds}),
         history_range=DateRange(
-            min(item.history_range.start for item in requirements),
-            max(item.history_range.end for item in requirements),
+            min(history.start for history in explicit_ranges),
+            max(history.end for history in explicit_ranges),
         ),
     )
 
 
-def _supporting_archive(source: Path, requirement: DataRequirement) -> tuple[dict, dict[str, str]]:
+def load_supporting_archive(source: Path, requirement: DataRequirement) -> tuple[dict, dict[str, str]]:
+    """Check an operator-side archive and bind it to the declared market and universe."""
     manifest = json.loads(source.read_bytes())
     if (
         not isinstance(manifest, dict)
@@ -82,7 +88,8 @@ def _status_dates(evidence: list[legacy_v1.Evidence], *, etf: bool) -> set[tuple
     return confirmed
 
 
-def _validate_factor_events(actions: list[dict], symbol: str, events: list[dict], start: str, end: str) -> None:
+def validate_factor_events(actions: list[dict], symbol: str, events: list[dict], start: str, end: str) -> None:
+    """Require agreement between vendor factor events and trusted issuer terms."""
     trusted = {
         (row["date"], row["type"]): row for row in actions
         if row["symbol"] == symbol and start <= row["date"] <= end
@@ -179,11 +186,14 @@ def sync_requirements(
     acquire_prices = _PRICE_ACQUIRERS.get(price_provider)
     if acquire_prices is None:
         raise ValueError("Provider sync price_provider must be tencent or tdx.")
-    manifest, securities = _supporting_archive(source, requirement)
+    manifest, securities = load_supporting_archive(source, requirement)
     if collected_at is None:
         collected_at = datetime.now(UTC).isoformat()
     legacy_v1.evidence_instant(collected_at, "collected_at")
-    start, end = requirement.history_range.start, requirement.history_range.end
+    history = requirement.history_range
+    if not isinstance(history, DateRange):
+        raise ValueError("Automatic history must be resolved from evidence before provider sync.")
+    start, end = history.start, history.end
     etf = requirement.market == "cn_etf"
 
     with provider_build.provider_build_writer(root) as writer:
@@ -196,7 +206,7 @@ def sync_requirements(
             for day in sessions:
                 if (symbol, day) not in statuses:
                     raise ValueError(f"Incomplete history for {symbol} on {day}: missing independent trading status.")
-        available_at = sessions[-1] + ("T15:31:00+08:00" if etf else "T15:00:00+08:00")
+        available_at = sessions[-1] + (f"T{legacy_v1.FINALIZATION.isoformat()}+08:00" if etf else "T15:00:00+08:00")
         if legacy_v1.evidence_instant(collected_at, "collected_at") < legacy_v1.evidence_instant(available_at, "available_at"):
             raise ValueError(f"Requested session {sessions[-1]} is not yet available at collection.")
         writer.archive({"kind": "data_requirement", "price_provider": price_provider},
@@ -221,6 +231,6 @@ def sync_requirements(
             }]:
                 raise ValueError("Incomplete history across the merged universe.")
             for symbol, events in factors.items():
-                _validate_factor_events(rows["corporate_actions"], symbol, events, start, end)
+                validate_factor_events(rows["corporate_actions"], symbol, events, start, end)
 
         return writer.publish(manifest, evidence, start, sessions[-1], validate=validate)

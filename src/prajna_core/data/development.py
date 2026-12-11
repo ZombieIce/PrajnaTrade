@@ -3,15 +3,14 @@
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, time
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, SplitDescriptor
 from prajna_core.contracts.schema import canonical_json, digest, session
+from prajna_core.market.pit import available_by, session_cutoff
 
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
@@ -35,7 +34,9 @@ def scalar_fields(row: Mapping, fields: Sequence[str]) -> dict:
     return result
 
 
-def visible_rows(rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool) -> list[dict]:
+def visible_rows(
+    rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool, include_status: bool = True,
+) -> list[dict]:
     """Require row-level availability; never inherit a full-Build timestamp."""
     allowed = set(calendar)
     result = []
@@ -43,21 +44,34 @@ def visible_rows(rows: Sequence[Mapping], calendar: Sequence[str], *, daily: boo
         day = session(row["date"], "row date")
         if day not in allowed:
             continue
-        cutoff = datetime.combine(
-            datetime.fromisoformat(day if daily else calendar[-1]).date(),
-            time.max, ZoneInfo("Asia/Shanghai"),
-        )
+        cutoff = session_cutoff(day if daily else calendar[-1])
         stamps = [row["available_at"]]
         stamps.extend(
             row[key] for key in ("close_available_at", "status_available_at")
-            if row.get(key) is not None
+            if row.get(key) is not None and (include_status or key != "status_available_at")
         )
-        instants = [datetime.fromisoformat(stamp) for stamp in stamps]
-        if any(stamp.tzinfo is None for stamp in instants):
-            raise ValueError("row availability must include a timezone")
-        if max(instants) <= cutoff:
+        if all(available_by(stamp, cutoff) for stamp in stamps):
             result.append(dict(row))
     return result
+
+
+def _status_fields(row: Mapping) -> dict:
+    status = scalar_fields(row, (
+        "date", "symbol", "trading_status", "available_at", "is_st",
+        "limit_up", "limit_down", "open_available_at", "close_available_at",
+        "status_available_at", "previous_close", "previous_close_available_at",
+        "ex_right_reference", "execution_price_band_required",
+    ))
+    if row.get("previous_close_available_at") and not available_by(
+        row["previous_close_available_at"], session_cutoff(row["date"], opening=True),
+    ):
+        status["previous_close"] = None
+        status.pop("previous_close_available_at", None)
+    if row.get("halt"):
+        status["halt"] = scalar_fields(row["halt"], ("start", "end"))
+    if row.get("price_limits"):
+        status["price_limits"] = scalar_fields(row["price_limits"], ("lower", "upper"))
+    return status
 
 
 @dataclass(frozen=True)
@@ -110,27 +124,16 @@ def materialize_dev_projection(
         raise ValueError("70/30 needs nonempty Development and Trailing segments")
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+    # Late halt evidence must not hide an independently available real price;
+    # it remains unavailable as a trading-status signal until its own timestamp.
+    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
     bars = [
         scalar_fields(row, (
             "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
         ))
         for row in visible_bars
     ]
-    statuses = [
-        scalar_fields(row, (
-            "date", "symbol", "trading_status", "available_at", "is_st",
-            "limit_up", "limit_down", "open_available_at", "close_available_at",
-            "status_available_at", "previous_close", "ex_right_reference",
-        )) | (
-            {"halt": scalar_fields(row["halt"], ("start", "end"))}
-            if row.get("halt") else {}
-        ) | (
-            {"price_limits": scalar_fields(row["price_limits"], ("lower", "upper"))}
-            if row.get("price_limits") else {}
-        )
-        for row in visible_bars
-    ]
+    statuses = [_status_fields(row) for row in visible_rows(content["raw_bars"], dev_calendar, daily=True)]
     actions = [
         scalar_fields(row, (
             "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
@@ -138,11 +141,28 @@ def materialize_dev_projection(
         ))
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
+    visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if "valuation_marks" in content:
+        visible_days = set(dev_calendar)
+        observed = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
+        visible_tables["valuation_marks"] = []
+        for mark in content["valuation_marks"]:
+            day, source = mark["date"], mark["source_date"]
+            anchor = observed.get((mark["symbol"], source))
+            if day not in visible_days or anchor is None or source >= day:
+                continue
+            stamp = anchor.get("close_available_at") or anchor["available_at"]
+            if (
+                mark["price"] == anchor.get("close") and mark.get("source_available_at") in (None, stamp)
+                and available_by(stamp, session_cutoff(day))
+            ):
+                visible_tables["valuation_marks"].append(scalar_fields(
+                    {**mark, "source_available_at": stamp},
+                    ("date", "symbol", "price", "basis", "source_date", "source_available_at"),
+                ))
     tables = {
         name: arrow_table(sorted(rows, key=canonical_json)).to_pylist()
-        for name, rows in {
-            "bars": bars, "trading_status": statuses, "corporate_actions": actions,
-        }.items()
+        for name, rows in visible_tables.items()
     }
     quality = {
         "scope": "development", "data_kind": data_kind,

@@ -48,6 +48,17 @@ server, run that test on the host or use the full CI result for the same commit.
 
 ## V2 import boundaries and packaging
 
+V2 setup coverage lives in `tests/test_workspace_setup.py` at
+`python -m prajna_core.workspace init|verify` (installed as `prajna-setup`).
+Offline fixtures use a pinned local Git repository and a real synthetic
+PEP 517 wheel with `uv sync --locked`; no market data or external network is
+required. Cases cover fresh bootstrap, compatible private sentinels, root and
+skill conflicts, revision mismatch, target environment corruption and read-only
+JSON verification. Its `isolation` case requires a non-nested macOS host.
+See [workspace setup](../workspace-setup.md) for root precedence, receipt semantics
+and separate Codex/Copilot fresh-session discovery checks. `uv` is required for
+these tests.
+
 `tests/test_import_boundaries.py` runs in `scripts/test.sh fast` and CI. It
 checks static `import` and `from ... import ...` statements in both source
 packages without loading them. V1 cannot import V2; V2 can import V1 only
@@ -71,6 +82,46 @@ and reject stale approval identities. The fast suite includes the Linux
 fail-closed path. Run the file explicitly on macOS to include the OS probes.
 See the [synthetic package guide](../../examples/strategies/demo_template/README.md)
 for the public registry and restricted runner APIs.
+
+## V2 Define skill (#173)
+
+`tests/test_v2_define_cli.py` exercises the public
+`python -m prajna_core.registry.define` process with synthetic ETF symbols:
+read-only preview in an empty workspace, explicit confirmation, Registry
+consumption without a brief, optional editable notes, no overwrite, invalid
+input diagnostics, and rejection of the public repository as a workspace.
+It replays the project skill's example from an unrelated working directory and
+byte-compares the saved synthetic package. Compatibility checks retain dated
+manifest fields and declared warmup, reject malformed history, and ensure the
+existing provider sync refuses unresolved automatic history before data access.
+No provider network, private research data or Formal Validation is involved.
+
+## V2 automatic ETF history (#174)
+
+`tests/test_v2_auto_history_cli.py` runs the public `python -m prajna_core.data`
+process on a `prajna-define` package. Invented Tencent/Sina responses come from
+a loopback HTTP fixture. The tests cover:
+
+- read-only planning, then per-symbol histories with different listing dates
+  and one 70/30 cut of the common interval;
+- per-session retries for interior omissions and pending publication, read-only
+  planning from archived coverage, zero-fetch reruns, and identical Build and
+  snapshot IDs in a second data root with separate authority and replay receipts;
+- late recovered quotes retain actual availability during archive replay; a
+  later quote cannot supply an earlier session's previous close or provisional mark;
+- quality classes and provisional marks;
+- blocking conflicts and unrepresentable sessions;
+- A-share replay of open fills, an opening halt and a suspension, plus marked
+  unknown-session valuation;
+- `discover` failing closed on an unknown, identity-mismatched, or modified
+  snapshot or a reused run name.
+
+The `isolation` case proves Discovery reads the projection and is denied
+`market_data/` on macOS. The fresh Phase 2 acceptance also runs Setup, Define,
+Sync, and native isolated Discovery consecutively in one synthetic workspace.
+The target environment installs the actual platform modules and already
+available runtime dependencies from a temporary offline wheelhouse; its
+commands do not use the checkout's `PYTHONPATH`.
 
 ## V2 decision runtimes (#166)
 

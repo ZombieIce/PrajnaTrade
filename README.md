@@ -10,7 +10,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 
 | Module | Responsibility | Implementation |
 | --- | --- | --- |
-| **Research Layer** | Hypothesis, factors, CV/diagnostics, backtest exploration | Native `ml4t-*` skills & libraries + 3 thin `prajna-*` skills |
+| **Research Layer** | Hypothesis, factors, CV/diagnostics, backtest exploration | Native `ml4t-*` skills & libraries + thin `prajna-*` skills |
 | **Shared Data Lake** | Evidence archiving, immutable Parquet builds, Dev slicing | `local_data.py` Parquet kernel + `a-stock-data` adapters |
 | **Strategy Packages** | Self-contained strategies (`manifest.yaml`, code, configs) | External `PrajnaStrategies/` + synthetic template in repo |
 | **Research Knowledge Base** | Cumulative `E0–E4` hypotheses, findings & playbooks | External non-Git store; strict `E3/E4` programmatic redaction |
@@ -29,6 +29,16 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 
 - **Single-cut 70/30 boundary:** Discovery runs freely on materialized Development views; Validation & Shadow execute under a trusted orchestrator with plugins isolated in a restricted execution identity.
 - **A-share invariants:** Preserves [ADR 0002](docs/adr/0002-actual-daily-open-execution.md) (`actual-open-v1`) and [ADR 0003](docs/adr/0003-suspended-holding-carry-forward-valuation.md) (`carry-forward-suspended-v1`); whole-lot sizing applies strictly to A-share markets.
+
+### Define a strategy
+
+Start with the project [prajna-define skill](.github/skills/prajna-define/SKILL.md):
+confirm an ETF pool and daily frequency (`1d`), preview the manifest, then
+explicitly confirm creation in an external Strategy Workspace. No manual dates,
+warmup or research brief are required. The cash-only starter requests automatic
+history; coverage stays unknown until evidence-based acquisition resolves it.
+A [reproducible synthetic package](examples/define/etf_daily/manifest.yaml)
+demonstrates the public command and Registry handoff without market data.
 
 ## Roadmap
 
@@ -50,6 +60,7 @@ scripts/test.sh full   # full suite
 
 ## Documentation
 
+- **V2 Workspace Setup:** [Pinned bootstrap, verification and project skills](docs/workspace-setup.md)
 - **V2 Architecture:** [docs/architecture/v2-overview.md](docs/architecture/v2-overview.md)
 - **Architecture Decision (V2):** [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md)
 - **Unified Contracts:** [docs/contracts/README.md](docs/contracts/README.md)

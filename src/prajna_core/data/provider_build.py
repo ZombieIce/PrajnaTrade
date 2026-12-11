@@ -19,6 +19,15 @@ class ProviderBuildWriter:
         self._root = root
         self._acquisitions: list[dict] = []
 
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    @property
+    def acquisitions(self) -> tuple[dict, ...]:
+        """Captured raw-response receipts in this writer scope, in acquisition order."""
+        return tuple(self._acquisitions)
+
     def import_evidence(self, source: Path, descriptors: list[dict]) -> list[legacy_v1.Evidence]:
         if any(not isinstance(row, dict) or "path" not in row for row in descriptors):
             raise ValueError("Provider sync requires archived supporting evidence paths.")
@@ -31,6 +40,10 @@ class ProviderBuildWriter:
         receipt = legacy_v1.archive_acquisition(self._root, descriptor, raw, collected_at)
         self._acquisitions.append(receipt)
         return {field: receipt[field] for field in ("sha256", "archive_path")}
+
+    def archived(self, receipt: dict) -> bytes:
+        """Return verified bytes of an earlier acquisition in this data root."""
+        return _checked_archive(self._root, receipt)
 
     def price_evidence(self, descriptor: dict, raw: bytes, collected_at: str) -> legacy_v1.Evidence:
         if legacy_v1.evidence_instant(descriptor["available_at"], "available_at") > legacy_v1.evidence_instant(
@@ -49,7 +62,7 @@ class ProviderBuildWriter:
         validate: Callable[[dict, dict], None],
     ) -> dict:
         """Validate the replayed Build before V1 publishes it, then link its acquisitions."""
-        ordered = _sorted_evidence(evidence)
+        ordered = sorted_evidence(evidence)
         rows, quality = legacy_v1.replay(
             request["stock_pool"], ordered, data_kind=request["data_kind"],
             market_start=start, market_through=through,
@@ -163,7 +176,8 @@ def _checked_archive(root: Path, ref: dict) -> bytes:
     return legacy_v1.checked_bytes(root / ref["archive_path"], sha, f"archived acquisition {sha}")
 
 
-def _sorted_evidence(evidence: list[legacy_v1.Evidence]) -> list[legacy_v1.Evidence]:
+def sorted_evidence(evidence: list[legacy_v1.Evidence]) -> list[legacy_v1.Evidence]:
+    """Enforce unique receipt identities and return a stable order for replay."""
     by_id = {item.metadata["id"]: item for item in evidence}
     if len(by_id) != len(evidence):
         raise ValueError("Duplicate provider replay evidence.")
