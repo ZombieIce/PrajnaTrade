@@ -107,6 +107,8 @@ a loopback HTTP fixture. The tests cover:
 - per-session retries for interior omissions and pending publication, read-only
   planning from archived coverage, zero-fetch reruns, and identical Build and
   snapshot IDs in a second data root with separate authority and replay receipts;
+- late recovered quotes retain actual availability during archive replay; a
+  later quote cannot supply an earlier session's previous close or provisional mark;
 - quality classes and provisional marks;
 - blocking conflicts and unrepresentable sessions;
 - A-share replay of open fills, an opening halt and a suspension, plus marked

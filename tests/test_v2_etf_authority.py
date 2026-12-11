@@ -412,6 +412,10 @@ def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocke
 def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, tmp_path):
     responses, requests = authority
     configure_both_venues(responses)
+    for exchange_code in ("sh560001", "sz159601"):
+        responses["test_quotes", exchange_code].extend(
+            [[f"2025-01-{d:02}", "1.001", "1.003", "1.004", "1.000", "100"] for d in (8, 9, 10)]
+        )
     key = ("test_quotes", "sh560001")
     day = "2025-01-06"
     quote = next(row for row in responses[key] if row[0] == day)
@@ -423,13 +427,14 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     assert define.returncode == 0, define.stderr
     roots = ("--strategies-root", strategies, "--data-root", data)
     args = (*roots, "--strategy", "etf_daily")
-    incomplete = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    incomplete = module_cli("prajna_core.data", "sync", *args,
+                            "--collected-at", "2025-01-11T15:20:00+08:00", cwd=tmp_path)
     assert incomplete.returncode == 0, incomplete.stdout or incomplete.stderr
     assert json.loads(incomplete.stdout)["symbols"]["560001"]["missing_dates"] == [day]
 
     responses[key].append(quote)
     responses[key].sort()
-    collected = "2025-01-08T15:29:00+08:00"
+    collected = "2025-01-11T15:29:00+08:00"
     requests.clear()
     recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", collected, cwd=tmp_path)
     assert recovered.returncode == 0, recovered.stdout or recovered.stderr
@@ -443,6 +448,10 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     assert raw["open"] == 1.001 and raw["available_at"] == collected
     dev = data / "dev_snapshots" / receipt["dev_snapshot_id"] / "bars.parquet"
     assert not any(row["symbol"] == "560001" and row["date"] == day for row in pq.read_table(dev).to_pylist())
+    status = pq.read_table(dev.with_name("trading_status.parquet")).to_pylist()
+    next_day = next(row for row in status if row["symbol"] == "560001" and row["date"] == "2025-01-07")
+    assert next_day["previous_close"] is None
+    assert next_day["previous_close_available_at"] is None
 
     requests.clear()
     replay = tmp_path / "ReplayData"

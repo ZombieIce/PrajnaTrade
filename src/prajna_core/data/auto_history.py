@@ -17,7 +17,7 @@ from prajna_core.contracts.data import DataRequirement, DateRange
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import provider_build
 from prajna_core.data.development import materialize_dev_projection
-from prajna_core.data.etf_actual import replay_actual_etf
+from prajna_core.data.etf_actual import bind_prior_close_availability, replay_actual_etf
 from prajna_core.data.etf_authority import acquire_supporting_archive, replay_supporting_archive
 from prajna_core.data.history_build import (
     archive_references,
@@ -30,6 +30,7 @@ from prajna_core.data.requirement_sync import (
     validate_factor_events,
 )
 from prajna_core.market.etf_valuation import PROVISIONAL_BASIS
+from prajna_core.market.pit import available_by, session_cutoff
 
 _STATE = "auto_history"
 _JUMP = 0.07
@@ -314,8 +315,12 @@ def grade_quality(plan: HistoryPlan, rows: dict, quality: dict) -> tuple[list[di
         seen.add((symbol, day))
         reason = issues.get((symbol, day))
         category = _CATEGORIES.get(reason, "unsupported_gap") if reason else None
+        stamp = row.get("close_available_at") or row.get("available_at")
+        known = row.get("close") is not None and available_by(stamp, session_cutoff(day))
         if reason is None:
             category, reason = _clean_category(row)
+            if row.get("close") is not None and not known:
+                category, reason = "missing", "quote_available_after_session"
         blocking = (symbol, day) in issues and category not in _RETAINABLE and day in common
         counts[category] += 1
         if category != "valid":
@@ -326,9 +331,9 @@ def grade_quality(plan: HistoryPlan, rows: dict, quality: dict) -> tuple[list[di
                 observations.append(_diagnostic(symbol, day, "unsafe_valuation", "unsafe_provisional_valuation"))
             else:
                 marks.append({"symbol": symbol, "date": day, "price": source[1], "basis": PROVISIONAL_BASIS,
-                              "source_date": source[0]})
-        if row["close"] is not None:
-            trusted[symbol] = (day, row["close"])
+                              "source_date": source[0], "source_available_at": source[2]})
+        if known and row.get("trading_status") in ("trading", "partial_halt") and (symbol, day) not in issues:
+            trusted[symbol] = (day, row["close"], stamp)
     for gap in quality["market_export_blockers"]:
         key = gap["symbol"], gap["date"]
         if key not in seen or gap["reason"] != issues.get(key):
@@ -569,6 +574,7 @@ def _replay(plan, evidence, factors, live, writer):
             market_start=min(days[0] for days in plan.histories.values()),
             market_through=max(days[-1] for days in plan.histories.values()),
         )
+        bind_prior_close_availability(rows["raw_bars"])
     observations, counts, marks = grade_quality(plan, rows, quality)
     for symbol, days in plan.histories.items():
         try:

@@ -302,7 +302,8 @@ def test_quality_retains_unknown_sessions_with_disclosed_provisional_marks(works
     # Both unknown sessions are valued at the last trusted close, with that basis disclosed.
     assert report["valuation_marks"] == [
         {"symbol": "511260", "date": day, "price": market.closes["511260", SESSIONS[7]],
-         "basis": "provisional_last_trusted_close", "source_date": SESSIONS[7]}
+         "basis": "provisional_last_trusted_close", "source_date": SESSIONS[7],
+         "source_available_at": f"{SESSIONS[7]}T15:31:00+08:00"}
         for day in SESSIONS[8:10]
     ]
     status = pq.read_table(workspace / "PrajnaData/dev_snapshots" / report["dev_snapshot_id"] / "trading_status.parquet")
@@ -408,7 +409,9 @@ def test_strategy_snapshot_replays_open_fills_opening_halts_and_suspensions_in_t
     held = point["holdings"]["511260"]
     price = market.closes["511260", SESSIONS[11]]
     assert held["valuation_basis"] == "provisional_last_trusted_close"
-    assert held["provisional"] == {"source_date": SESSIONS[11], "price": price}
+    assert held["provisional"] == {
+        "source_date": SESSIONS[11], "source_available_at": f"{SESSIONS[11]}T15:31:00+08:00", "price": price,
+    }
     assert held["market_value"] == pytest.approx(held["quantity"] * price)
     assert point["valuation_basis"] == "provisional"
     assert point["nav"] == pytest.approx(
@@ -636,3 +639,28 @@ def test_plan_with_changed_explicit_halt_evidence_does_not_reuse_stale_absence(w
     assert plan["symbols"]["511260"]["confirmed_absence"] == []
     assert any(start <= day <= end for start, end in plan["symbols"]["511260"]["missing"])
     assert not server.calls
+
+
+
+def test_observation_recovered_after_two_missing_sessions_is_not_a_prior_mark(workspace, provider):
+    market = Market()
+    prior, first, following = SESSIONS[9:12]
+    market.quotes["511260", first] = None
+    market.quotes["511260", following] = None
+    source = market.supporting_archive(workspace / "missing_authority")
+    server = provider(market)
+    code, initial = sync(workspace, server, source)
+    assert code == 0, initial
+    assert initial["symbols"]["511260"]["missing_dates"] == [first, following]
+
+    del market.quotes["511260", first]
+    recovered = "2026-12-01T18:00:00+08:00"
+    code, latest = data_cli(workspace, server, "--strategy", "etf_daily", "--supporting-archive", source,
+                            "--collected-at", recovered)
+    assert code == 0, latest
+    projected = workspace / "PrajnaData/dev_snapshots" / latest["dev_snapshot_id"] / "valuation_marks.parquet"
+    marks = [r for r in pq.read_table(projected).to_pylist()
+             if r["symbol"] == "511260" and r["date"] in (first, following)]
+    assert len(marks) == 2
+    assert all(r["source_date"] == prior and r["price"] == market.closes["511260", prior] for r in marks)
+    assert all(r["source_available_at"] == f"{prior}T15:31:00+08:00" for r in marks)

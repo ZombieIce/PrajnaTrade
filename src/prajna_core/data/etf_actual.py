@@ -5,6 +5,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from prajna_core.adapters import a_stock_data, legacy_v1
+from prajna_core.market.pit import available_by, session_cutoff
 
 _OHLC = ("open", "high", "low", "close")
 _TICK = Decimal("0.001")
@@ -119,6 +120,25 @@ def _normalized_day(row, candidates, authority, prior):
     return result, result["close"]
 
 
+def bind_prior_close_availability(bars: list[dict]) -> None:
+    """Retain a carried quote reference only when known by the receiving open."""
+    anchors = {}
+    for row in sorted(bars, key=lambda row: (row["symbol"], row["date"])):
+        symbol = row["symbol"]
+        prior = anchors.get(symbol)
+        if prior is not None and row.get("previous_close") == prior[0]:
+            if available_by(prior[1], session_cutoff(row["date"], opening=True)):
+                row["previous_close_available_at"] = prior[1]
+            else:
+                row["previous_close"] = None
+        close = row.get("close")
+        stamp = row.get("close_available_at") or row.get("available_at")
+        if close is not None and stamp and row["trading_status"] in ("trading", "partial_halt"):
+            anchors[symbol] = close, stamp
+        elif row["trading_status"] != "suspended":
+            anchors.pop(symbol, None)
+
+
 def replay_actual_etf(pool, evidence, *, data_kind, histories):
     """Reuse legacy evidence validation, not its requirement for fabricated daily limit/status fields."""
     authority = _coverage(evidence, histories)
@@ -147,6 +167,7 @@ def replay_actual_etf(pool, evidence, *, data_kind, histories):
     for (symbol, day), entries in quotes.items():
         gaps.append(_gap(symbol, day, "market_record_outside_evidenced_history",
                          sorted({item.metadata["id"] for _, item in entries})))
+    bind_prior_close_availability(bars)
     facts, cash_actions, ex_terms = legacy_v1.normalize_dividends(evidence, data_kind, security_class="ETF")
     share_actions = legacy_v1.normalize_shares(evidence)
     actions = sorted(cash_actions + share_actions, key=lambda row: (row["date"], row["symbol"], row["sequence"]))

@@ -115,12 +115,9 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
             ]
         if partition_name == "discovery" and (marks or band_policy):
             curve = value_unknown_sessions(receipt["equity_curve"], marks)
-            unresolved = {
-                (row["symbol"], row["date"]) for row in data["raw_bars"]
-                if row.get("trading_status") == "unknown"
-            }
+            status = {(row["symbol"], row["date"]): row.get("trading_status") for row in data["raw_bars"]}
             unvalued = [point["date"] for point in curve if point["nav"] is None and any(
-                holding.get("quantity") and (symbol, point["date"]) in unresolved
+                holding.get("quantity") and status.get((symbol, point["date"])) in (None, "unknown")
                 for symbol, holding in point["holdings"].items()
             )]
             if unvalued:

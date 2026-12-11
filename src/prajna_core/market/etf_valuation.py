@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from math import fsum, isfinite
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.market.pit import available_by, session_cutoff
 
 PROVISIONAL_BASIS = "provisional_last_trusted_close"
 
@@ -17,22 +18,29 @@ def verify_provisional_marks(data: Mapping) -> dict[tuple[str, str], dict]:
     closes: dict[str, list[str]] = {}
     for (symbol, day), row in rows.items():
         if (row.get("trading_status") in {"trading", "partial_halt"}
-                and legacy_v1.valid_price(row.get("close")) and not row.get("status_conflict")):
+                and legacy_v1.valid_price(row.get("close")) and not row.get("status_conflict")
+                and available_by(row.get("close_available_at") or row.get("available_at"), session_cutoff(day))):
             closes.setdefault(symbol, []).append(day)
     result = {}
     for mark in data["valuation_marks"]:
         symbol, day, source = mark["symbol"], mark["date"], mark["source_date"]
         key = symbol, day
         target, anchor = rows.get(key, {}), rows.get((symbol, source), {})
+        stamp = anchor.get("close_available_at") or anchor.get("available_at")
+        unseen_at_close = not available_by(
+            target.get("close_available_at") or target.get("available_at"), session_cutoff(day),
+        )
         if (
             key in result or day not in calendar or source not in calendar or source >= day
             or mark["basis"] != PROVISIONAL_BASIS or not legacy_v1.valid_price(mark.get("price"))
-            or mark["price"] != anchor.get("close") or target.get("trading_status") not in (None, "unknown")
+            or mark["price"] != anchor.get("close") or mark.get("source_available_at") not in (None, stamp)
+            or not available_by(stamp, session_cutoff(day))
+            or (target.get("trading_status") not in (None, "unknown") and not unseen_at_close)
             or source != max((d for d in closes.get(symbol, []) if d < day), default=None)
             or any(action["symbol"] == symbol and source < action["date"] <= day for action in data["corporate_actions"])
         ):
             raise ValueError(f"{symbol} {day}: unsafe provisional holding valuation evidence")
-        result[key] = dict(mark)
+        result[key] = {**mark, "source_available_at": stamp}
     return result
 
 
@@ -61,7 +69,8 @@ def value_unknown_sessions(equity_curve: list[dict], marks: Mapping[tuple[str, s
             holdings[symbol] = {
                 **holding, "valuation_price": mark["price"], "market_value": holding["quantity"] * mark["price"],
                 "valuation_basis": mark["basis"],
-                "provisional": {"source_date": mark["source_date"], "price": mark["price"]},
+                "provisional": {"source_date": mark["source_date"], "source_available_at": mark["source_available_at"],
+                                "price": mark["price"]},
             }
         valued = [holding.get("market_value") for holding in holdings.values() if holding.get("quantity")]
         if not all(type(value) in (int, float) and isfinite(value) for value in valued):
