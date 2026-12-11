@@ -135,7 +135,9 @@ use. `prajna-data rebuild --build <id> --replay-data-root <separate-path>`
 recomputes the Build and snapshot from that archive without network access.
 
 `strategy_snapshot(data_root, build_id)` verifies and opens the trusted
-A-share input. Use an after-close signal cutoff at or after 15:31.
+A-share input. Use an after-close signal cutoff at or after 15:31. An observed actual open
+can be replayed without inventing a price band, but a nonzero simulated
+slippage fill requires dated band evidence.
 `value_unknown_sessions(equity_curve, valuation_marks)` applies provisional
 marks only to already-held positions; no orders, cash or price series change.
 Development exposes marks only when both the date and the source observation

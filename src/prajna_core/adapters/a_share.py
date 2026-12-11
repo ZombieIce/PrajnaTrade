@@ -34,6 +34,14 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
         """Use authorized V1 partition inputs; return native accounting evidence unchanged."""
         if execution_rule_version not in (legacy_v1.ACTUAL_OPEN_RULES, legacy_v1.ACTUAL_OPEN_LOT_RULES):
             raise ValueError("A-share decision replay requires an actual-open execution rule")
+        if (
+            stock_pool is not None and stock_pool.get("version") == "cn-etf-authority-v1" and slippage_bps > 0
+            and any(
+                row.get("trading_status") in {"trading", "partial_halt"} and not row.get("price_limits")
+                for row in data["raw_bars"]
+            )
+        ):
+            raise ValueError("Automatic ETF history has no dated price band for a simulated slippage fill.")
         policy = legacy_v1.normalize_decision_policy(
             legacy_v1.AFTER_CLOSE_COMMON_POLICY if decision_policy is None else decision_policy,
         )

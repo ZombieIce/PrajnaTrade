@@ -447,3 +447,16 @@ def test_discover_reads_only_the_development_projection_in_isolation(workspace, 
                          "--script", script, command="discover")
     assert code == 0, run
     assert json.loads(run["stdout"]) == {"rows": 45, "last": SESSIONS[14], "market_data_blocked": True}
+
+
+def test_automatic_authority_does_not_simulate_slippage_without_dated_bands():
+    from prajna_core.adapters.a_share import PrajnaTradeAShareAdapter
+
+    def decide(*_):
+        raise AssertionError("unsupported hypothetical fill must fail before calling strategy")
+
+    adapter = PrajnaTradeAShareAdapter(decide)
+    with pytest.raises(ValueError, match="no dated price band"):
+        adapter.run({"raw_bars": [{"date": "2025-01-03", "trading_status": "trading", "open": 1.001}]},
+                    "build", "snapshot", partition_name="discovery", slippage_bps=10,
+                    stock_pool={"version": "cn-etf-authority-v1"})
