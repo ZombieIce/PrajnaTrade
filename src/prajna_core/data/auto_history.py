@@ -26,8 +26,8 @@ from prajna_core.data.history_build import (
     read_history_build,
 )
 from prajna_core.data.requirement_sync import (
-    _supporting_archive,
-    _validate_factor_events,
+    load_supporting_archive,
+    validate_factor_events,
 )
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -335,7 +335,7 @@ def preview_history(requirement: DataRequirement, source: Path | None, *, collec
             "common_interval": None, "blockers": [],
             "next_action": "sync enumerates exchange listings, calendars, halts/actions, Tencent bars and Sina factors",
         }
-    manifest, securities = _supporting_archive(source, requirement)
+    manifest, securities = load_supporting_archive(source, requirement)
     with tempfile.TemporaryDirectory(prefix="prajna-history-plan-") as scratch:
         evidence = [
             legacy_v1.content_evidence(item)
@@ -361,7 +361,7 @@ def sync_history(
                     source = acquire_supporting_archive(
                         requirement, Path(incoming), collected_at=collected_at, archive=writer.archive,
                     )
-                    manifest, securities = _supporting_archive(source, requirement)
+                    manifest, securities = load_supporting_archive(source, requirement)
                     evidence = writer.import_evidence(source, manifest["evidence"])
                 except (ValueError, OSError) as error:
                     return {
@@ -369,7 +369,7 @@ def sync_history(
                         "blockers": [_diagnostic("*", None, "authority_evidence_unverified", str(error))],
                     }
         else:
-            manifest, securities = _supporting_archive(source, requirement)
+            manifest, securities = load_supporting_archive(source, requirement)
             if legacy_v1.provider_test_url() and manifest["data_kind"] != "synthetic":
                 raise ValueError("Loopback acquisition requires a synthetic supporting archive.")
             evidence = writer.import_evidence(source, manifest["evidence"])
@@ -388,7 +388,7 @@ def sync_history(
         if waiting:
             status = "retryable_failure" if "retryable_failure" in waiting else "pending_publication"
             return {"status": status, **report, "blockers": []}
-        evidence = provider_build._sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
+        evidence = provider_build.sorted_evidence([*evidence, *_ledger_prices(writer, ledger, plan)])
         factors = {symbol: ledger.factors(symbol) for symbol in plan.histories}
         rows, quality, marks, blockers = _replay(plan, evidence, factors, live, writer)
         report.update(quality=quality, valuation_marks=marks, blockers=blockers)
@@ -472,7 +472,7 @@ def _replay(plan, evidence, factors, live, writer):
             events = legacy_v1.extract_sina_etf_events(raw["qfq"], raw["hfq"], symbol, days[0], days[-1])
             if events != factors[symbol]["events"]:
                 raise ValueError("Sina factor event replay differs from its archived receipt.")
-            _validate_factor_events(rows["corporate_actions"], symbol, events, days[0], days[-1])
+            validate_factor_events(rows["corporate_actions"], symbol, events, days[0], days[-1])
         except (KeyError, ValueError) as error:
             observations.append(_diagnostic(symbol, None, "evidence_conflict", str(error)))
     return rows, {"counts": dict(sorted(counts.items())), "observations": observations}, marks, [
@@ -506,7 +506,7 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
                 require, directory / "incoming", data_kind=build["data_kind"],
                 receipts=build["authority_raw"], archived=source_reader.archived,
             )
-            archive, _ = _supporting_archive(replayed, require)
+            archive, _ = load_supporting_archive(replayed, require)
             rebuilt = [legacy_v1.content_evidence(item) for item in legacy_v1.read_evidence_inputs(
                 directory, replayed, archive["evidence"],
             )]

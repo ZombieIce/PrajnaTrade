@@ -62,7 +62,7 @@ class ProviderBuildWriter:
         validate: Callable[[dict, dict], None],
     ) -> dict:
         """Validate the replayed Build before V1 publishes it, then link its acquisitions."""
-        ordered = _sorted_evidence(evidence)
+        ordered = sorted_evidence(evidence)
         rows, quality = legacy_v1.replay(
             request["stock_pool"], ordered, data_kind=request["data_kind"],
             market_start=start, market_through=through,
@@ -176,7 +176,8 @@ def _checked_archive(root: Path, ref: dict) -> bytes:
     return legacy_v1.checked_bytes(root / ref["archive_path"], sha, f"archived acquisition {sha}")
 
 
-def _sorted_evidence(evidence: list[legacy_v1.Evidence]) -> list[legacy_v1.Evidence]:
+def sorted_evidence(evidence: list[legacy_v1.Evidence]) -> list[legacy_v1.Evidence]:
+    """Enforce unique receipt identities and return a stable order for replay."""
     by_id = {item.metadata["id"]: item for item in evidence}
     if len(by_id) != len(evidence):
         raise ValueError("Duplicate provider replay evidence.")

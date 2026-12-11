@@ -37,7 +37,8 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
     )
 
 
-def _supporting_archive(source: Path, requirement: DataRequirement) -> tuple[dict, dict[str, str]]:
+def load_supporting_archive(source: Path, requirement: DataRequirement) -> tuple[dict, dict[str, str]]:
+    """Check an operator-side archive and bind it to the declared market and universe."""
     manifest = json.loads(source.read_bytes())
     if (
         not isinstance(manifest, dict)
@@ -87,7 +88,8 @@ def _status_dates(evidence: list[legacy_v1.Evidence], *, etf: bool) -> set[tuple
     return confirmed
 
 
-def _validate_factor_events(actions: list[dict], symbol: str, events: list[dict], start: str, end: str) -> None:
+def validate_factor_events(actions: list[dict], symbol: str, events: list[dict], start: str, end: str) -> None:
+    """Require agreement between vendor factor events and trusted issuer terms."""
     trusted = {
         (row["date"], row["type"]): row for row in actions
         if row["symbol"] == symbol and start <= row["date"] <= end
@@ -184,7 +186,7 @@ def sync_requirements(
     acquire_prices = _PRICE_ACQUIRERS.get(price_provider)
     if acquire_prices is None:
         raise ValueError("Provider sync price_provider must be tencent or tdx.")
-    manifest, securities = _supporting_archive(source, requirement)
+    manifest, securities = load_supporting_archive(source, requirement)
     if collected_at is None:
         collected_at = datetime.now(UTC).isoformat()
     legacy_v1.evidence_instant(collected_at, "collected_at")
@@ -229,6 +231,6 @@ def sync_requirements(
             }]:
                 raise ValueError("Incomplete history across the merged universe.")
             for symbol, events in factors.items():
-                _validate_factor_events(rows["corporate_actions"], symbol, events, start, end)
+                validate_factor_events(rows["corporate_actions"], symbol, events, start, end)
 
         return writer.publish(manifest, evidence, start, sessions[-1], validate=validate)
