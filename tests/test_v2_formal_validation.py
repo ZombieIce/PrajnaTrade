@@ -37,7 +37,7 @@ def scenario(tmp_path):
     development = materialize_dev_projection(
         data, dev_snapshots=tmp_path / "dev_snapshots", build_id="synthetic-build",
         snapshot_id="synthetic-snapshot", history_range=DateRange(DAYS[0], DAYS[-1]),
-        as_of=DAYS[-1], data_kind="synthetic",
+        as_of=DAYS[-1], data_kind="synthetic", execution_evidence_version=None,
     )
     policy = ValidationPolicy(
         runtime_revision="synthetic-runtime-v1", initial_cash=10_000, transaction_cost_bps=0,

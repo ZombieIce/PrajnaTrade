@@ -2,7 +2,6 @@
 
 import json
 from copy import deepcopy
-from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -108,9 +107,10 @@ def test_pre_sliced_or_future_calendars_are_rejected(tmp_path):
 
 
 def test_existing_verified_parquet_build_is_materialized_without_legacy_partitioning(tmp_path):
+    from test_issue127_data_golden_cli import write_market_response
+
     from prajna_core.data.development import materialize_dev_build
     from prajnatrade.local_data import sync
-    from test_issue127_data_golden_cli import write_market_response
 
     source, days = write_market_response(tmp_path / "synthetic-incoming")
     data_root = tmp_path / "market_data"
@@ -161,3 +161,23 @@ def test_materializer_refuses_to_publish_private_data_inside_git(tmp_path):
         materialize(repo / "dev_snapshots", full_interval())
     assert not (repo / "dev_snapshots").exists()
 
+
+
+def test_dated_disclosure_first_available_after_cut_enters_only_trailing(tmp_path):
+    from prajna_core.contracts.schema import digest
+
+    original = full_interval(10)
+    days = [row["date"] for row in original["calendar"]]
+    baseline = materialize(tmp_path / "first", original)
+    fact = {
+        "date": days[6], "symbol": "510300", "event_id": "synthetic-dividend",
+        "available_at": days[7] + "T09:00:00+08:00", "availability_evidence": "synthetic-notice",
+    }
+    changed = {**original, "dividend_facts": [fact]}
+    actual = materialize(tmp_path / "second", changed)
+    assert directory_bytes(actual.path) == directory_bytes(baseline.path)
+    expected_trailing = {
+        **{name: [row for row in rows if row["date"] in days[7:]] for name, rows in original.items()},
+        "dividend_facts": [fact],
+    }
+    assert actual.snapshot.split_descriptor.trailing_hash == digest(expected_trailing)

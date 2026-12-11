@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import pytest
 from cli_helpers import module_cli
 
+from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 from prajna_core.contracts import DateRange
 from prajna_core.data.development import materialize_dev_projection
 from prajna_core.governance import FormalValidation, ValidationPolicy
@@ -63,27 +64,32 @@ def panel(calendar, prices):
     return result
 
 
-def materialize(workspace, data):
+def materialize(workspace, data, **options):
     calendar = [row["date"] for row in data["calendar"]]
     return materialize_dev_projection(
         data, dev_snapshots=workspace / "PrajnaData/dev_snapshots",
         build_id="trusted-full-build", snapshot_id="trusted-full-snapshot",
         history_range=DateRange(calendar[0], calendar[-1]), as_of=calendar[-1], data_kind="synthetic",
+        **options,
     )
 
 
-def discover(workspace, dev, name, *, initial_cash=10000, trading_cost_policy=None):
+def discovery_cli(workspace, dev, name, *, initial_cash=10000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({
         "runtime_revision": "synthetic-basket-v1", "initial_cash": initial_cash,
         "transaction_cost_bps": 0, "stock_pool": POOL, "trading_cost_policy": trading_cost_policy,
     }))
-    result = module_cli(
+    return module_cli(
         "prajna_core.data", "discover", "--strategies-root", workspace / "PrajnaStrategies",
         "--data-root", workspace / "PrajnaData", "--strategy", "etf_daily", "--policy", policy,
         "--dev-snapshot", dev.projection.dev_snapshot_id, "--run", name,
         cwd=workspace, timeout=120,
     )
+
+
+def discover(workspace, dev, name, **options):
+    result = discovery_cli(workspace, dev, name, **options)
     assert result.returncode == 0, (result.stdout, result.stderr)
     status = json.loads(result.stdout)
     return status, json.loads((workspace / "PrajnaData/research_runs" / name / "comparison.json").read_text())
@@ -355,6 +361,124 @@ def test_rebalance_buys_share_only_net_sell_proceeds_proportionally(workspace):
     assert {row["symbol"]: row["remaining_order_quantity"] for row in attempt["lot_orders"]} == {
         A: 0, B: 300, c: 700,
     }
+
+
+
+@pytest.mark.parametrize("field", ["open_conflict", "status_conflict", "execution_blocker"])
+@pytest.mark.isolation
+@MACOS
+def test_band_optional_development_retains_negative_open_evidence(workspace, field):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {})
+    row = next(row for row in data["raw_bars"] if (row["date"], row["symbol"]) == (days[1], A))
+    row[field] = "quote_available_after_session" if field == "execution_blocker" else True
+    _, replay = discover(workspace, materialize(workspace, data), "conflicting-open")
+    for account in (replay["candidate"], replay["benchmark"]):
+        assert not [fill for fill in account["fills"] if (fill["date"], fill["symbol"]) == (days[1], A)]
+    fills = replay["benchmark"]["fills"]
+    assert [(fill["date"], fill["symbol"], fill["quantity"]) for fill in fills[:2]] == [
+        (days[1], B, 500), (days[2], A, 500),
+    ]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_band_optional_development_does_not_certify_a_conflicting_held_close(workspace):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {})
+    row = next(row for row in data["raw_bars"] if (row["date"], row["symbol"]) == (days[2], A))
+    row.update(close_conflict=True)
+    _, replay = discover(workspace, materialize(workspace, data), "conflicting-close")
+    assert replay["benchmark"]["equity_curve"][2]["nav"] is None
+    assert replay["benchmark"]["metrics"]["total_return"] is None
+
+
+@pytest.mark.parametrize("timely", [True, False], ids=["timely", "after-open"])
+@pytest.mark.isolation
+@MACOS
+def test_band_optional_development_preserves_share_adjustment_proof_and_cutoff(workspace, timely):
+    days = (
+        "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        "2024-02-05", "2024-02-06", "2024-02-07", "2024-02-08",
+    )
+    data = panel(days, {(day, A): (5, 5) for day in days[2:]})
+    data["corporate_actions"] = [{
+        "date": days[2], "symbol": A, "type": "share_adjustment", "sequence": 1, "ratio": 2,
+        "available_at": days[2] + ("T09:00:00+08:00" if timely else "T09:31:00+08:00"),
+        "availability_evidence": "synthetic-original-action-proof-never-in-development",
+    }]
+    dev = materialize(workspace, data)
+    _, replay = discover(workspace, dev, "split-proof")
+    assert "synthetic-original-action-proof-never-in-development" not in json.dumps(replay)
+    assert "synthetic-original-action-proof-never-in-development" not in json.dumps(dev.projection.to_json())
+    point = replay["benchmark"]["equity_curve"][2]
+    assert point["holdings"][A]["quantity"] == (1000 if timely else 500)
+    assert point["nav"] == (10000 if timely else None)
+
+
+
+@pytest.mark.isolation
+@MACOS
+def test_formal_and_development_replay_the_same_band_optional_evidence(workspace):
+    start = date(2024, 1, 2)
+    days = tuple((start + timedelta(days=i)).isoformat() for i in range(24)
+                 if (start + timedelta(days=i)).weekday() < 5)
+    first_trailing = len(days) * 7 // 10
+    # At first opening A must wait because its open is in conflict. Meanwhile
+    # B buys 500 shares and then receives a timely 2-for-1 split without a gain.
+    prices = {(day, B): (5, 5) for begin, end in ((0, first_trailing), (first_trailing, len(days)))
+              for day in days[begin + 2:end]}
+    prices.update({(days[begin + 1], A): (1, 10) for begin in (0, first_trailing)})
+    data = panel(days, prices)
+    for begin in (0, first_trailing):
+        opened, split_day = days[begin + 1:begin + 3]
+        next(row for row in data["raw_bars"] if (row["date"], row["symbol"]) == (opened, A))[
+            "open_conflict"
+        ] = True
+        data["corporate_actions"].append({
+            "date": split_day, "symbol": B, "type": "share_adjustment", "sequence": 1, "ratio": 2,
+            "available_at": split_day + "T09:00:00+08:00",
+            "availability_evidence": "synthetic-action-with-authoritative-proof",
+        })
+    dev = materialize(workspace, data)
+    _, visible = discover(workspace, dev, "band-optional-parity")
+    account = visible["benchmark"]
+    assert account["equity_curve"][1]["holdings"][A]["quantity"] == 0
+    assert account["equity_curve"][2]["holdings"][B]["quantity"] == 1000
+    assert account["metrics"]["total_return"] == 0.0
+    package = load_package(workspace / "PrajnaStrategies/etf_daily")
+    policy = ValidationPolicy(
+        runtime_revision="synthetic-band-optional-parity", initial_cash=10000, transaction_cost_bps=0, stock_pool=POOL,
+    )
+    formal = FormalValidation(workspace / "PrajnaData/trusted_store")
+    round_ = formal.quota.open_round(direction_key="synthetic-evidence-parity", auto_validation_limit=1,
+                                    data_snapshot=dev.snapshot)
+
+    class TrustedFixtureReader:
+        def read(self, candidate):
+            return {name: [row for row in rows if row["date"] in days[first_trailing:]] for name, rows in data.items()}
+
+    protected = formal.run(round_, package, dev, policy, TrustedFixtureReader())
+    assert protected.receipt.metrics["benchmark_return"] == 0.0
+
+
+@pytest.mark.isolation
+@MACOS
+def test_typed_discovery_cannot_certify_historical_projection_evidence(workspace):
+    days = ("2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02")
+    data = panel(days, {})
+    dev = materialize(workspace, data, execution_evidence_version=None)
+    assert len(ML4TResearchAdapter(dev.path).frame()) == 3 * len(SYMBOLS)
+    result = discovery_cli(workspace, dev, "legacy-projection")
+    assert result.returncode == 2
+    assert "lacks execution evidence" in json.loads(result.stdout)["error"]
+    assert not (workspace / "PrajnaData/research_runs/legacy-projection/comparison.json").exists()
 
 
 def dividend_fact(day, stage, **terms):

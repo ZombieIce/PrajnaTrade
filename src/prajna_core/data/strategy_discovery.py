@@ -12,6 +12,7 @@ from prajna_core.adapters.research_replay import (
 )
 from prajna_core.contracts import MonthlyEqualWeightBenchmark
 from prajna_core.contracts.schema import digest, json_value
+from prajna_core.data.development import DEVELOPMENT_EXECUTION_EVIDENCE_V1
 from prajna_core.governance import ValidationPolicy
 from prajna_core.registry import RestrictedRunner, StrategyPackage
 
@@ -28,13 +29,15 @@ def _execution_payload(dev: ML4TResearchAdapter) -> dict:
         row = {
             "date": day, "symbol": symbol, "trading_status": "unknown",
             "open": None, "high": None, "low": None, "close": None, "volume": None,
-            **price, **{key: value for key, value in status.items()
-                        if value is not None and not key.startswith("has_") and key != "available_at"},
+            **{key: value for key, value in price.items() if not key.startswith("has_")},
+            **{key: value for key, value in status.items()
+               if value is not None and not key.startswith("has_") and key != "available_at"},
             "available_at": price.get("available_at") or status["available_at"],
         }
         # Receipts cite one checked Development identity, not a raw archive
         # descriptor or a fabricated original vendor source.
-        row["availability_evidence"] = evidence_id
+        if (price or status).get("has_availability_evidence"):
+            row["availability_evidence"] = evidence_id
         if status.get("has_status_evidence"):
             row["status_evidence_id"] = evidence_id
         if status.get("has_opening_evidence"):
@@ -51,7 +54,13 @@ def _execution_payload(dev: ML4TResearchAdapter) -> dict:
     return {
         "calendar": [{"date": day} for day in dev.projection.dev_calendar],
         "raw_bars": bars,
-        "corporate_actions": dev.tables["corporate_actions"],
+        "corporate_actions": [
+            {
+                **{key: value for key, value in row.items() if key != "has_availability_evidence"},
+                **({"availability_evidence": evidence_id} if row.get("has_availability_evidence") else {}),
+            }
+            for row in dev.tables["corporate_actions"]
+        ],
         **({"dividend_facts": dev.tables["dividend_facts"]} if "dividend_facts" in dev.tables else {}),
         "derived": [
             {
@@ -71,6 +80,8 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
     kind = projection.quality_metadata["data_kind"]
     if kind not in ("synthetic", "real"):
         raise ValueError("Invalid Development provenance")
+    if projection.quality_metadata.get("execution_evidence_version") != DEVELOPMENT_EXECUTION_EVIDENCE_V1:
+        raise ValueError("Development projection lacks execution evidence; refresh the authorized data projection")
     manifest = package.manifest
     declared = {symbol for req in manifest.data_requirements for symbol in req.universe}
     symbols = {row["symbol"] for rows in dev.tables.values() for row in rows}

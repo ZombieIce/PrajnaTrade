@@ -85,6 +85,7 @@ def authorized_history(
     bars = [
         dict(row, **{name: status.get(name) for name in (
             "trading_status", "close_available_at", "status_available_at",
+            "open_conflict", "close_conflict", "status_conflict",
         )})
         for row in dev.tables["bars"]
         if (status := statuses.get((row["date"], row["symbol"]))) is not None

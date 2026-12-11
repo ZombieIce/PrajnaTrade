@@ -12,6 +12,8 @@ from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, Sp
 from prajna_core.contracts.schema import canonical_json, digest, session
 from prajna_core.market.pit import available_by, session_cutoff
 
+DEVELOPMENT_EXECUTION_EVIDENCE_V1 = "development-execution-evidence-v1"
+
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
     return digest({"calendar": tuple(calendar), "tables": tables, "quality": quality})
@@ -57,14 +59,21 @@ def visible_rows(
 
 
 def dividend_disclosures(rows: Sequence[Mapping], ends: str, *, after: str | None = None) -> list[dict]:
-    """Partition disclosures by publication, not the future event's effective date."""
+    """Return disclosures visible by the endpoint, or the newly visible delta after a cut."""
     cutoff = session_cutoff(ends)
+    prior_cutoff = None if after is None else session_cutoff(after)
     return [
         dict(row) for row in rows
-        if (after is None or after < row["date"]) and session(row["date"], "disclosure date") <= ends
-        and isinstance(row.get("availability_evidence"), str) and row["availability_evidence"].strip()
+        if session(row["date"], "disclosure date") <= ends
+        and _has_availability_evidence(row)
         and available_by(row["available_at"], cutoff)
+        and (prior_cutoff is None or row["date"] > after or not available_by(row["available_at"], prior_cutoff))
     ]
+
+
+def _has_availability_evidence(row: Mapping) -> bool:
+    evidence = row.get("availability_evidence")
+    return isinstance(evidence, str) and bool(evidence.strip())
 
 
 def project_dividend_disclosures(rows: list[dict]) -> list[dict]:
@@ -86,7 +95,7 @@ def project_dividend_disclosures(rows: list[dict]) -> list[dict]:
     ]
 
 
-def _status_fields(row: Mapping, *, project_execution: bool) -> dict:
+def _status_fields(row: Mapping, *, project_execution: bool, execution_evidence: bool) -> dict:
     status = scalar_fields(row, (
         "date", "symbol", "trading_status", "available_at", "is_st",
         "limit_up", "limit_down", "open_available_at", "close_available_at",
@@ -111,6 +120,8 @@ def _status_fields(row: Mapping, *, project_execution: bool) -> dict:
         opening = row.get("open_source")
         if isinstance(opening, Mapping) and opening.get("source") and opening.get("evidence_id"):
             status["has_opening_evidence"] = True
+    if execution_evidence and _has_availability_evidence(row):
+        status["has_availability_evidence"] = True
     if row.get("halt"):
         status["halt"] = scalar_fields(row["halt"], ("start", "end"))
     if row.get("price_limits"):
@@ -153,8 +164,12 @@ def materialize_dev_projection(
     content: Mapping[str, Sequence[Mapping]], *, dev_snapshots: Path,
     build_id: str, snapshot_id: str, history_range: DateRange, as_of: str,
     data_kind: str,
+    execution_evidence_version: str | None = DEVELOPMENT_EXECUTION_EVIDENCE_V1,
 ) -> MaterializedDevelopment:
-    """Cut the full authorized calendar once, then publish only Dev-derived bytes."""
+    """Publish Dev-only evidence; None reproduces a historical non-executable projection."""
+    if execution_evidence_version not in (None, DEVELOPMENT_EXECUTION_EVIDENCE_V1):
+        raise ValueError("Unsupported Development execution-evidence version")
+    execution_evidence = execution_evidence_version is not None
     root = dev_snapshots.resolve()
     if any((parent / ".git").exists() for parent in (root, *root.parents)):
         raise ValueError("Development materialization must stay outside Git")
@@ -177,21 +192,30 @@ def materialize_dev_projection(
     # it remains unavailable as a trading-status signal until its own timestamp.
     visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
     bars = [
-        scalar_fields(row, (
-            "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
-        ))
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
+            )),
+            **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
+        }
         for row in visible_bars
     ]
     raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
-    project_execution = any(row.get("execution_price_band_required") for row in raw_statuses)
-    statuses = [_status_fields(row, project_execution=project_execution) for row in raw_statuses]
+    project_execution = execution_evidence or any(row.get("execution_price_band_required") for row in raw_statuses)
+    statuses = [
+        _status_fields(row, project_execution=project_execution, execution_evidence=execution_evidence)
+        for row in raw_statuses
+    ]
     disclosures = dividend_disclosures(content.get("dividend_facts", ()), dev_end)
     actions = [
-        scalar_fields(row, (
-            "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
-            "record_date", "pay_date", "ratio", "settlement_basis",
-            *(("event_id",) if disclosures else ()),
-        ))
+        {
+            **scalar_fields(row, (
+                "date", "symbol", "type", "sequence", "cash_per_share", "available_at",
+                "record_date", "pay_date", "ratio", "settlement_basis",
+                *(("event_id",) if disclosures else ()),
+            )),
+            **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
+        }
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
@@ -222,6 +246,7 @@ def materialize_dev_projection(
     quality = {
         "scope": "development", "data_kind": data_kind,
         "row_counts": {name: len(rows) for name, rows in tables.items()},
+        **({"execution_evidence_version": execution_evidence_version} if execution_evidence else {}),
     }
     dev_digest = projection_digest(dev_calendar, tables, quality)
     projection = DevDataProjection(
