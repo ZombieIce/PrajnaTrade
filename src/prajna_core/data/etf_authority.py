@@ -39,52 +39,100 @@ _SHARE_DATE = re.compile(r"(?:份额折算日|折算基准日|折算日|拆分�
 
 
 class AuthorityResume:
-    """Reuse verified venue work within a settled query, not across new sessions."""
+    """Retry unfinished venue requests, reusing verified immutable originals across windows."""
 
-    def __init__(self, path: Path, *, archive: ArchiveResponse, archived: Callable[[dict], bytes]):
-        self.path = path
-        self.archive = archive
-        self.archived = archived
-        self.state = json.loads(path.read_bytes()) if path.exists() else {"units": {}, "finished_at": None}
+    def __init__(
+        self, path: Path, originals: Path, *, data_kind: str,
+        archive: ArchiveResponse, archived: Callable[[dict], bytes],
+    ):
+        self.path, self.originals = path, originals
+        self.data_kind, self.archive, self.archived = data_kind, archive, archived
+        self.state = self._read(path, units={}, finished_at=None)
+        self.stable = self._read(originals, requests={})
         self.transcript: list[dict] = []
         self._known: dict[str, dict] = {}
+        self._failed_fetch = False
+
+    def _read(self, path, **empty):
+        if not path.exists():
+            return {"scope": "authority", "data_kind": self.data_kind, **empty}
+        value = json.loads(path.read_bytes())
+        if value.get("scope") != "authority" or value.get("data_kind") != self.data_kind:
+            raise ValueError("Venue resume cache provenance differs from the acquisition scope.")
+        return value
+
+    @property
+    def finished_at(self) -> str | None:
+        return self.state["finished_at"]
+
+    @staticmethod
+    def _stable_original(receipt):
+        kind = receipt["kind"]
+        return kind in {"etf_disclosure_pdf", "etf_calendar_notice"} or (
+            kind == "etf_calendar_month" and receipt["request"]["month"] < receipt["collected_at"][:7]
+        )
 
     def fetch(self, url, params, body, descriptor, collected_at):
         key = digest(descriptor)
-        receipt = self._known.get(key)
-        if receipt is not None:
-            if any(receipt.get(field) != value for field, value in descriptor.items()):
-                raise ValueError("Venue receipt differs from its requested source.")
-            raw = self.archived(receipt)
-        else:
-            referer = _SSE if descriptor["exchange"] == "SSE" else _SZSE
-            raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
-            receipt = {**descriptor, **self.archive(descriptor, raw, collected_at), "collected_at": collected_at}
+        receipt = self._known.get(key) or self.stable["requests"].get(key)
+        try:
+            if receipt is not None:
+                if _request_descriptor(receipt) != descriptor or legacy_v1.evidence_instant(
+                    receipt["collected_at"], "venue receipt collection",
+                ) > legacy_v1.evidence_instant(collected_at, "venue acquisition"):
+                    raise ValueError("Venue receipt differs from its requested source or acquisition cutoff.")
+                raw = self.archived(receipt)
+            else:
+                referer = _SSE if descriptor["exchange"] == "SSE" else _SZSE
+                raw = legacy_v1.fetch_provider_response(url, params, f"{referer}/", body=body)
+                receipt = {**descriptor, **self.archive(descriptor, raw, collected_at), "collected_at": collected_at}
+        except (ValueError, OSError):
+            self._failed_fetch = True
+            raise
         self.transcript.append(receipt)
         return raw
 
     def stage(self, subject, kind, operation):
         key = f"{kind}:{subject}"
-        self._known = self.state["units"].get(key, {})
+        self._known = dict(self.state["units"].get(key, {}))
+        self._failed_fetch = False
         offset = len(self.transcript)
         try:
             result = operation()
+        except (ValueError, OSError):
+            completed = self.transcript[offset:]
+            # Transport failure appended no response. A parser/business failure
+            # can invalidate the current pages, so never pin mutable responses
+            # from that attempt or carry the last unverified original forward.
+            valid = completed if self._failed_fetch else [
+                receipt for receipt in completed[:-1] if self._stable_original(receipt)
+            ]
+            self._retain(key, valid)
+            raise
+        else:
+            self._retain(key, self.transcript[offset:])
+            return result
         finally:
             self._known = {}
-        completed = self.transcript[offset:]
-        fresh = {digest(_request_descriptor(receipt)): receipt for receipt in completed}
-        if fresh != self.state["units"].get(key):
-            self.state["units"][key] = fresh
-            self._save()
-        return result
+
+    def _retain(self, unit, receipts):
+        retained = {digest(_request_descriptor(receipt)): receipt for receipt in receipts}
+        if retained != self.state["units"].get(unit):
+            self.state["units"][unit] = retained
+            self._save(self.path, self.state)
+        stable = {key: receipt for key, receipt in retained.items() if self._stable_original(receipt)}
+        if any(self.stable["requests"].get(key) != receipt for key, receipt in stable.items()):
+            self.stable["requests"].update(stable)
+            self._save(self.originals, self.stable)
 
     def complete(self, stamp):
-        if self.state["finished_at"] is None:
+        if self.finished_at is None:
             self.state["finished_at"] = stamp
-            self._save()
+            self._save(self.path, self.state)
 
-    def _save(self):
-        legacy_v1.write_text_atomic(self.path, canonical_json(self.state) + "\n", mode=0o600)
+    @staticmethod
+    def _save(path, state):
+        legacy_v1.write_text_atomic(path, canonical_json(state) + "\n", mode=0o600)
 
 
 def _request_descriptor(receipt):

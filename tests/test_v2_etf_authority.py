@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pyarrow.parquet as pq
 import pytest
+import yaml
 from cli_helpers import module_cli
 from test_etf_sync_cli import build_test_pdf
 
@@ -510,6 +511,8 @@ def test_outage_keeps_incremental_prices_and_existing_build(authority, tmp_path)
     assert old_projection.read_bytes() == old_bytes
     assert "dev_snapshot_id" not in receipt
     assert receipt["previous_ready"]["build_id"] == old["build_id"]
+    assert receipt["previous_ready"]["scope"] == "authority"
+    assert receipt["previous_ready"]["data_kind"] == "synthetic"
     price_calls = [query["param"].split(",")[:4] for path, query, _ in requests if path.endswith("/fqkline/get")]
     assert ["sh560001", "day", "2025-01-08", "2025-01-08"] in price_calls
     assert receipt["symbols"]["560001"]["observed"][-1][-1] == "2025-01-08"
@@ -529,3 +532,123 @@ def test_outage_keeps_incremental_prices_and_existing_build(authority, tmp_path)
     assert unchanged.returncode == 0, unchanged.stdout
     assert json.loads(unchanged.stdout)["build_id"] == latest["build_id"]
     assert not requests
+
+
+def test_sync_resume_reuses_verified_venue_downloads(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "data"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "560002", "560003", "560004", "159601",
+                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily")
+    first_pdf = "/www.sse.com.cn" + SSE_PDF
+    later_pdf = first_pdf.replace("_listing.pdf", "_listing2.pdf")
+    page = responses[SSE_QUERY]["pageHelp"]
+    page["total"] = 2
+    page["data"].append({**page["data"][0], "URL": later_pdf.removeprefix("/www.sse.com.cn")})
+    failed = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    receipt = json.loads(failed.stdout)
+    assert failed.returncode == 2 and receipt["status"] == "blocked", receipt
+    assert all(any(path == expected for path, _, _ in requests) for expected in (first_pdf, later_pdf))
+
+    responses[later_pdf] = responses[first_pdf]
+    requests.clear()
+    recovered = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
+    assert recovered.returncode == 0, recovered.stdout or recovered.stderr
+    assert [path for path, _, _ in requests if path.startswith(("/www.sse.com.cn/", "/query.sse.com.cn/"))] == [later_pdf]
+
+    responses["test_quotes", "sh560001"].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+    responses["test_quotes", "sz159601"].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+    requests.clear()
+    advanced = module_cli("prajna_core.data", "sync", *args, "--collected-at", "2025-01-08T15:45:00+08:00", cwd=tmp_path)
+    assert advanced.returncode == 0, advanced.stdout or advanced.stderr
+    assert any(path == SSE_QUERY for path, _, _ in requests), "Mutable listings still require revalidation"
+    assert not any(path in {first_pdf, later_pdf, ANNUAL} for path, _, _ in requests)
+
+
+def test_narrow_package_reuses_cached_bars_without_expanding_authorized_history(authority, tmp_path):
+    responses, requests = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "data"
+    strategies.mkdir()
+    args = ("--strategies-root", strategies, "--data-root", data, "--collected-at", COLLECTED)
+    for name in ("wide", "narrow"):
+        define = module_cli("prajna_core.registry.define", "--strategies-root", strategies, "--strategy-id", name,
+                            "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d",
+                            "--confirm", cwd=tmp_path)
+        assert define.returncode == 0, define.stderr
+
+    wide = module_cli("prajna_core.data", "sync", *args, "--strategy", "wide", cwd=tmp_path)
+    assert wide.returncode == 0, wide.stdout or wide.stderr
+    manifest = strategies / "narrow" / "manifest.yaml"
+    version = yaml.safe_load(manifest.read_text())
+    version["data_requirements"][0]["history_range"] = {"start": "2025-01-03", "end": "2025-01-06"}
+    manifest.write_text(yaml.safe_dump(version))
+    requests.clear()
+    narrow = module_cli("prajna_core.data", "sync", *args, "--strategy", "narrow", cwd=tmp_path)
+    result = json.loads(narrow.stdout)
+    assert narrow.returncode == 0, result
+    assert result["common_interval"] == {"start": "2025-01-03", "end": "2025-01-06", "sessions": 2}
+    assert not any(path.endswith("/fqkline/get") for path, _, _ in requests)
+    rows = pq.read_table(data / "market_data/auto_history/builds" / result["build_id"] / "raw_bars.parquet")
+    assert set(rows.column("date").to_pylist()) == {"2025-01-03", "2025-01-06"}
+    replay = module_cli("prajna_core.data", "rebuild", "--strategies-root", strategies, "--data-root", data,
+                        "--build", result["build_id"], "--replay-data-root", tmp_path / "replayed", cwd=tmp_path)
+    assert replay.returncode == 0, replay.stdout or replay.stderr
+    assert json.loads(replay.stdout)["build_id"] == result["build_id"]
+
+    # A later refresh adds a new disjoint cache fragment. Nothing in the
+    # narrow package changed, so its archive identity must remain stable.
+    for code in ("sh560001", "sz159601"):
+        responses["test_quotes", code].append(["2025-01-08", "1.001", "1.002", "1.003", "1.000", "100"])
+    advanced = module_cli("prajna_core.data", "sync", *args[:-2], "--collected-at", "2025-01-08T15:45:00+08:00",
+                          "--strategy", "wide", cwd=tmp_path)
+    assert advanced.returncode == 0, advanced.stdout or advanced.stderr
+    rerun = module_cli("prajna_core.data", "sync", *args, "--strategy", "narrow", cwd=tmp_path)
+    assert rerun.returncode == 0, rerun.stdout or rerun.stderr
+    assert json.loads(rerun.stdout)["build_id"] == result["build_id"]
+
+
+def test_previous_ready_is_bound_to_the_source_corpus(authority, tmp_path):
+    responses, _ = authority
+    configure_both_venues(responses)
+    add_three_sse_fixtures(responses)
+    strategies, data = tmp_path / "strategies", tmp_path / "data"
+    strategies.mkdir()
+    define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
+                        "--pool", "560001", "560002", "560003", "560004", "159601",
+                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert define.returncode == 0, define.stderr
+    args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
+            "--collected-at", COLLECTED)
+    initial = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path)
+    ready = json.loads(initial.stdout)
+    assert initial.returncode == 0 and ready["status"] == "ready", ready
+
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_error(503)
+
+        def do_POST(self):
+            self.send_error(503)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Unavailable) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            unavailable = module_cli("prajna_core.data", "sync", *args, cwd=tmp_path, env={
+                "PRAJNATRADE_TEST_PROVIDER_URL": f"http://127.0.0.1:{server.server_port}",
+            })
+        finally:
+            server.shutdown()
+            thread.join()
+    blocked = json.loads(unavailable.stdout)
+    assert unavailable.returncode == 2 and blocked["status"] == "blocked", blocked
+    assert "previous_ready" not in blocked
+    original = module_cli("prajna_core.data", "plan", *args, cwd=tmp_path)
+    assert original.returncode == 0 and json.loads(original.stdout)["build_id"] == ready["build_id"]

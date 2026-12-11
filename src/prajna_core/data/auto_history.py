@@ -5,6 +5,7 @@ interval every symbol covers, and Development is one 70/30 cut of that interval.
 """
 
 import json
+import re
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
@@ -367,7 +368,9 @@ def _acquire(
 def _ledger_prices(writer, ledger: _Ledger, plan: HistoryPlan) -> list:
     return [
         writer.price_evidence(chunk["descriptor"], writer.archived(chunk), chunk["collected_at"])
-        for symbol in plan.histories for chunk in ledger.chunks(symbol)
+        for symbol, days in plan.histories.items() for chunk in ledger.chunks(symbol)
+        if chunk["descriptor"]["request"]["start"] <= days[-1]
+        and chunk["descriptor"]["request"]["end"] >= days[0]
     ]
 
 
@@ -508,8 +511,74 @@ def _require_supported(requirement: DataRequirement) -> None:
         raise ValueError("ETF history sync supports cn_etf, 1d, unadjusted, without fundamentals.")
 
 
-def _plan_record(root: Path, requirement: DataRequirement) -> Path:
-    return root / _STATE / "plans" / f"{digest(requirement.to_json())}.json"
+def _source_namespace(origin: str, data_kind: str) -> str:
+    return digest({"data_kind": data_kind, "provider": origin})
+
+
+def _plan_record(root: Path, requirement: DataRequirement, namespace: str | None = None) -> Path:
+    owner = requirement.to_json() if namespace is None else {"requirement": requirement.to_json(), "ledger": namespace}
+    return root / _STATE / "plans" / f"{digest(owner)}.json"
+
+
+def _stored_plan(path: Path, root: Path, requirement: DataRequirement, namespace: str, data_kind: str) -> dict:
+    # Import the prior file layout only after verifying its ledger/corpus.
+    for candidate in (path, _plan_record(root, requirement)):
+        if candidate.exists():
+            record = json.loads(candidate.read_bytes())
+            if record.get("ledger") == namespace and record.get("manifest", {}).get("data_kind") == data_kind:
+                return record
+    return {}
+
+
+def _ready_link(report: dict, namespace: str) -> dict:
+    return {
+        **{key: report[key] for key in ("scope", "data_kind", "build_id", "snapshot_id", "dev_snapshot_id")},
+        "provider_namespace": namespace,
+    }
+
+
+def _previous_ready(root, requirement, stored, namespace, data_kind, authority_mode):
+    existing = stored.get("last_ready")
+    prior_report = stored.get("report", {})
+    if not existing or "provider_namespace" not in existing:
+        if prior_report.get("status") != "ready" or not {
+            "scope", "data_kind", "build_id", "snapshot_id", "dev_snapshot_id",
+        } <= prior_report.keys():
+            return None
+        existing = _ready_link(prior_report, namespace)
+    if (
+        existing.get("scope") != "authority" or existing.get("data_kind") != data_kind
+        or existing.get("provider_namespace") != namespace
+    ):
+        return None
+    build, snapshot = read_history_build(root, existing["build_id"])
+    if (
+        build.get("scope") != "authority" or build.get("data_kind") != data_kind
+        or build["requirement"] != requirement.to_json() or build["snapshot_id"] != existing["snapshot_id"]
+        or build["authority_mode"] != authority_mode
+        or build.get("provider_namespace", namespace) != namespace
+        or prior_report.get("dev_snapshot_id", existing["dev_snapshot_id"]) != existing["dev_snapshot_id"]
+    ):
+        return None
+    # Validate the referenced Development identity and provenance as well as
+    # the trusted Build. These are operator links, never Discovery inputs.
+    from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+
+    dev_id = existing["dev_snapshot_id"]
+    if not isinstance(dev_id, str) or not re.fullmatch(r"[a-f0-9]{64}", dev_id):
+        return None
+    path = root.parent / "dev_snapshots" / dev_id
+    if not (path / "projection.json").is_file():
+        return None
+    projection = ML4TResearchAdapter(path, expected_id=dev_id).projection
+    sessions = tuple(row["date"] for row in snapshot["calendar"])
+    if (
+        projection.quality_metadata.get("scope") != "development"
+        or projection.quality_metadata.get("data_kind") != data_kind
+        or projection.dev_calendar != sessions[:len(sessions) * 7 // 10]
+    ):
+        return None
+    return existing
 
 
 def _coverage_report(root: Path, plan: HistoryPlan, evidence: list, ledger: _Ledger | None) -> dict:
@@ -527,13 +596,17 @@ def _coverage_report(root: Path, plan: HistoryPlan, evidence: list, ledger: _Led
 
 def _archived_plan(
     data_root: Path, requirement: DataRequirement, collected_at: str, *, expected_evidence: set[str] | None = None,
+    namespace: str | None = None, data_kind: str | None = None,
 ) -> dict | None:
     root = data_root / "market_data"
-    record_path = _plan_record(root, requirement)
-    if not record_path.exists():
+    if data_kind is None:
+        data_kind = "synthetic" if legacy_v1.provider_test_url() else "real"
+    namespace = namespace or _source_namespace(legacy_v1.provider_test_url() or "official", data_kind)
+    record_path = _plan_record(root, requirement, namespace)
+    saved = _stored_plan(record_path, root, requirement, namespace, data_kind)
+    if not saved:
         return None
     root = legacy_v1.store_root(root)
-    saved = json.loads(record_path.read_bytes())
     receipt = saved["report"]
     latest = saved.get("latest_attempt", receipt)
     if expected_evidence is not None and {ref["id"] for ref in saved["evidence"]} != expected_evidence:
@@ -590,7 +663,7 @@ def preview_history(data_root: Path, requirement: DataRequirement, source: Path 
         for item in legacy_v1.read_evidence_inputs(None, source, manifest["evidence"])
     ]
     plan = plan_history(manifest, securities, evidence, collected_at, requested=_requested(requirement))
-    archive = _archived_plan(data_root, requirement, collected_at,
+    archive = _archived_plan(data_root, requirement, collected_at, data_kind=plan.data_kind,
                              expected_evidence={item.metadata["id"] for item in evidence})
     if archive is not None and archive.get("data_kind") == plan.data_kind:
         old = archive.get("symbols", {})
@@ -645,16 +718,24 @@ def sync_history(
     _require_supported(requirement)
     collected_at = collected_at or datetime.now(UTC).isoformat()
     live = source is None
-    origin = legacy_v1.provider_test_url() or ("official" if transport is legacy_v1.fetch_provider_response else None)
+    fixture_url = legacy_v1.provider_test_url()
+    origin = fixture_url or ("official" if transport is legacy_v1.fetch_provider_response else None)
     namespace_origin = origin or "custom-fixture"
+    manifest, securities = ({}, {}) if live else load_supporting_archive(source, requirement)
+    data_kind = ("synthetic" if fixture_url else "real") if live else manifest["data_kind"]
+    if fixture_url and data_kind != "synthetic":
+        raise ValueError("Loopback acquisition requires a synthetic supporting archive.")
+    if origin is None and data_kind == "real":
+        raise ValueError("Real history requires the official provider transport.")
+    namespace = _source_namespace(namespace_origin, data_kind)
     with provider_build.provider_build_writer(data_root / "market_data") as writer:
-        manifest, securities, evidence = {}, {}, []
-        path = _plan_record(writer.root, requirement)
-        stored = json.loads(path.read_bytes()) if path.exists() else {}
-        previous = _archived_plan(data_root, requirement, collected_at) if stored else None
-        last_ready = stored.get("last_ready")
-        if last_ready is None and "build_id" in stored.get("report", {}):
-            last_ready = {key: stored["report"][key] for key in ("build_id", "snapshot_id", "dev_snapshot_id")}
+        evidence = []
+        path = _plan_record(writer.root, requirement, namespace)
+        stored = _stored_plan(path, writer.root, requirement, namespace, data_kind)
+        previous = _archived_plan(
+            data_root, requirement, collected_at, namespace=namespace, data_kind=data_kind,
+        ) if stored else None
+        last_ready = _previous_ready(writer.root, requirement, stored, namespace, data_kind, live)
 
         def report_plan(report: dict) -> dict:
             if coverage_only:
@@ -671,9 +752,7 @@ def sync_history(
                     "securities": securities, "evidence": [item.metadata for item in evidence],
                     "ledger": namespace, "report": report,
                 }
-            record["last_ready"] = (
-                {key: report[key] for key in ("build_id", "snapshot_id", "dev_snapshot_id")} if ready else last_ready
-            )
+            record["last_ready"] = _ready_link(report, namespace) if ready else last_ready
             legacy_v1.write_text_atomic(path, canonical_json(record) + "\n", mode=0o600)
             return report
 
@@ -685,11 +764,15 @@ def sync_history(
             if window > settled_day(collected_at):
                 raise ValueError("Requested history end exceeds the settled bound.")
             resume_key = digest({"origin": namespace_origin, "requirement": requirement.to_json(), "through": window})
-            resume = AuthorityResume(writer.root / _STATE / "authority" / f"{resume_key}.json",
-                                     archive=writer.archive, archived=writer.archived)
+            original_key = namespace
+            resume_root = writer.root / _STATE / "authority"
+            resume = AuthorityResume(
+                resume_root / f"{resume_key}.json", resume_root / "originals" / f"{original_key}.json",
+                data_kind=data_kind, archive=writer.archive, archived=writer.archived,
+            )
             # Once this exact settled window is complete, preserve the stamp
             # that produced its verified transcript on unchanged reruns.
-            authority_stamp = resume.state["finished_at"] or collected_at
+            authority_stamp = resume.finished_at or collected_at
             def failed(subject, kind, problem):
                 authority_issues.append({**_diagnostic(subject, None, "authority_evidence_unverified", problem),
                                          "source_kind": kind})
@@ -703,17 +786,11 @@ def sync_history(
             if not authority_issues:
                 resume.complete(authority_stamp)
         else:
-            manifest, securities = load_supporting_archive(source, requirement)
-            if legacy_v1.provider_test_url() and manifest["data_kind"] != "synthetic":
-                raise ValueError("Loopback acquisition requires a synthetic supporting archive.")
             evidence = writer.import_evidence(source, manifest["evidence"])
         authority_raw = resume.transcript if live else []
         plan = plan_history(manifest, securities, evidence, collected_at, requested=_requested(requirement),
                             partial=live)
         report = {"scope": "authority", "data_kind": plan.data_kind, "collected_at": collected_at, **plan.to_json()}
-        if origin is None and plan.data_kind == "real":
-            raise ValueError("Real history requires the official provider transport.")
-        namespace = digest({"data_kind": plan.data_kind, "provider": namespace_origin})
         ledger = _Ledger(writer.root, namespace)
         windows = _fallback_windows(plan, requirement, evidence, previous, collected_at)
         acquisitions = _acquire(writer, ledger, plan, evidence, collected_at, transport, fallback_windows=windows)
@@ -774,6 +851,7 @@ def sync_history(
         build = {
             "schema_version": 4, "scope": "authority", "requirement": requirement.to_json(), "stock_pool": plan.stock_pool,
             "data_kind": plan.data_kind, "histories": plan.histories, "authority_mode": live,
+            "provider_namespace": namespace,
             "evidence": [item.metadata for item in all_evidence], "authority_raw": authority_raw,
             "factors": factors, "rows": rows, "quality": quality, "snapshot_id": digest(snapshot),
         }
