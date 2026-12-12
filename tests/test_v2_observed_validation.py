@@ -169,3 +169,26 @@ def test_protected_execution_failure_retains_use_and_cannot_publish_success(tmp_
     assert error["status"] == "error" and error["stage"] == "validation_execution"
     assert error["authorization_id"] == "synthetic-fault" and error["use_retained"] is True
     assert "validation_receipt_id" not in error and "synthetic private exception" not in str(error)
+
+
+def test_interrupted_use_resumes_once_with_the_same_operator_authorization(tmp_path):
+    cycle, _ = research(tmp_path)
+    identity = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")["candidate_digest"]
+    target = ("--candidate", identity)
+    args = ("run", *target, "--authorization-id", "synthetic-offline")
+    build = tmp_path / "PrajnaData/market_data/observed_history/builds" / cycle["build_id"]
+    hidden = build.rename(build.with_name("offline"))
+    assert operator(tmp_path, *args, code=2)["use_retained"] is True
+    pending = operator(tmp_path, "history", *target)
+    assert pending["use_count"] == 1 and pending["uses"][0]["status"] == "reserved"
+    hidden.rename(build)
+    result = operator(tmp_path, *args)
+    assert result["use_number"] == 1 and not result["warnings"]
+    assert operator(tmp_path, *args) == result
+    history = operator(tmp_path, "history", *target)
+    assert history["use_count"] == 1
+    completed, = history["uses"]
+    assert completed["authorization_id"] == "synthetic-offline"
+    assert completed["status"] == "completed"
+    assert completed["validation_receipt_id"] == result["validation_receipt_id"]
+    assert completed["scoring_sessions"] == DAYS[14:]

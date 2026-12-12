@@ -22,6 +22,9 @@ def main(argv=None):
     run.add_argument("--workspace")
     run.add_argument("--candidate", required=True)
     run.add_argument("--authorization-id", required=True)
+    history = commands.add_parser("history")
+    history.add_argument("--workspace")
+    history.add_argument("--candidate", required=True)
     report = commands.add_parser("report")
     report.add_argument("--workspace")
     report.add_argument("--receipt", required=True)
@@ -31,6 +34,8 @@ def main(argv=None):
         store = ObservedStore(roots.data)
         if args.command == "freeze":
             result = store.freeze(selected_candidate(roots, args.strategy, args.run))
+        elif args.command == "history":
+            result = store.history(args.candidate)
         elif args.command == "run":
             result = validate(roots, store, args.candidate, args.authorization_id)
         else:

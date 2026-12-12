@@ -71,18 +71,58 @@ class ObservedStore:
             raise ValueError("Frozen candidate failed its identity check")
         return bundle
 
+    def _uses(self, db, summary):
+        """Only the selected strategy's operator records; no market or report payloads."""
+        rows = db.execute("""
+            SELECT u.authorization_id, u.candidate_digest, u.started_at,
+                   r.receipt_id, json_extract(r.payload, '$.status')
+            FROM uses u JOIN frozen f USING(candidate_digest)
+            LEFT JOIN reports r USING(authorization_id)
+            WHERE json_extract(f.bundle, '$.strategy_id') = ?
+              AND json_extract(f.bundle, '$.candidate.runtime_identity.data_kind') = ?
+            ORDER BY u.rowid
+        """, (summary["strategy_id"], summary["data_kind"]))
+        candidates = {}
+        for number, (authorization, identity, started_at, receipt, status) in enumerate(rows, 1):
+            if identity not in candidates:
+                candidates[identity] = frozen_summary(self.bundle(identity))
+            prior = candidates[identity]
+            use = {
+                "authorization_id": authorization, "candidate_digest": identity, "started_at": started_at,
+                "use_number": number, "status": status or "reserved", "cycle_id": prior["cycle_id"],
+                "variant": prior["variant"], "scoring_sessions": prior["scoring_sessions"],
+            }
+            if receipt:
+                use["validation_receipt_id" if status == "completed" else "report_id"] = receipt
+            yield use
+
+    def history(self, identity):
+        summary = frozen_summary(self.bundle(identity))
+        with closing(self.connect()) as db:
+            uses = list(self._uses(db, summary))
+        return {
+            "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
+            "strategy_id": summary["strategy_id"], "candidate_digest": identity,
+            "use_count": len(uses), "uses": uses,
+        }
+
     def reserve(self, identity, authorization_id):
         """Commit one use before opening the Build. A retry retains the same authorization."""
+        summary = frozen_summary(self.bundle(identity))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute("INSERT OR IGNORE INTO uses VALUES (?, ?, ?)",
+            number = 1
+            for use in self._uses(db, summary):
+                if use["authorization_id"] == authorization_id:
+                    if use["candidate_digest"] != identity:
+                        raise ValueError("Authorization already bound to another frozen candidate")
+                    return use.get("validation_receipt_id") or use.get("report_id"), {
+                        "use_number": number, "warnings": [],
+                    }
+                number += 1
+            db.execute("INSERT INTO uses VALUES (?, ?, ?)",
                        (authorization_id, identity, datetime.now(UTC).isoformat()))
-            selected, = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
-                                   (authorization_id,)).fetchone()
-            if selected != identity:
-                raise ValueError("Authorization already bound to another frozen candidate")
-            return db.execute("SELECT receipt_id FROM reports WHERE authorization_id = ?",
-                              (authorization_id,)).fetchone()
+            return None, {"use_number": number, "warnings": []}
 
     def publish(self, report):
         receipt = digest(report)
