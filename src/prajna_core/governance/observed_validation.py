@@ -94,7 +94,7 @@ def _compare(panel, package, bundle, runner, authorization_id):
     }
 
 
-def validate(roots, store, identity, authorization_id, *, limits=None):
+def validate(roots, store, identity, authorization_id, *, limits=None, acknowledge_overlap=False):
     text(authorization_id, "authorization_id")
     bundle = store.bundle(identity)
     package = restore_package(roots.root, bundle)
@@ -108,9 +108,11 @@ def validate(roots, store, identity, authorization_id, *, limits=None):
             "status": "error", "stage": "strategy_preflight", "error": str(error),
             "next_action": "Retry this command on an authorized host; keep OS isolation enabled.",
         }
-    cached = store.reserve(identity, authorization_id)
+    cached, usage = store.reserve(bundle, authorization_id, acknowledge_overlap=acknowledge_overlap)
+    if usage.get("status") == "warning":
+        return usage
     if cached:
-        report = store.report(cached[0])
+        report = store.report(cached)
     else:
         stage = "validation_read"
         try:
@@ -119,7 +121,7 @@ def validate(roots, store, identity, authorization_id, *, limits=None):
             result = _compare(panel, package, bundle, runner, authorization_id)
         except WorkerLimitExceeded as error:
             return {
-                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True,
+                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True, **usage,
                 "error": str(error), "worker_limit": error.detail,
                 "next_action": "Review --worker-limits, then retry with the same authorization ID.",
             }
@@ -127,12 +129,12 @@ def validate(roots, store, identity, authorization_id, *, limits=None):
             # Strategy failures are already sanitized by the restricted runner.
             # Do not turn underlying Build rows or internal exceptions into CLI diagnostics.
             return {
-                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True,
+                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True, **usage,
                 "error": str(error) if isinstance(error, PluginExecutionError) else "Frozen Validation inputs or replay failed",
                 "next_action": "Restore verified inputs and retry with the same authorization ID.",
             }
-        report = store.publish(result)
+        report = store.publish({**result, **usage})
     return {key: report[key] for key in (
         "status", "scope", "data_kind", "candidate_digest", "strategy_id", "variant", "cycle_id",
-        "authorization_id", "validation_receipt_id", "report_id", "comparison",
+        "authorization_id", "validation_receipt_id", "report_id", "comparison", "use_number", "warnings",
     ) if key in report}

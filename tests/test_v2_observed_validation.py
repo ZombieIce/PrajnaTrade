@@ -153,6 +153,9 @@ def test_missing_held_valuation_blocks_the_entire_period_even_after_recovery(tmp
     assert result["comparison"] == {"relative_return": None, "rank_eligible": False}
     report = operator(tmp_path, "report", "--receipt", result["report_id"])
     assert report["status"] == "blocked" and "validation_receipt_id" not in report
+    denied = operator(tmp_path, "admit", "--candidate", frozen["candidate_digest"], "--receipt", result["report_id"],
+                      "--approved-by", "synthetic-reviewer", "--admission-id", "gap", "--confirm", code=2)
+    assert "completed" in denied["error"]
     for side in ("candidate", "benchmark"):
         curve = report[side]["equity_curve"]
         assert curve[5]["nav"] == curve[-1]["nav"] == 30000
@@ -169,3 +172,104 @@ def test_protected_execution_failure_retains_use_and_cannot_publish_success(tmp_
     assert error["status"] == "error" and error["stage"] == "validation_execution"
     assert error["authorization_id"] == "synthetic-fault" and error["use_retained"] is True
     assert "validation_receipt_id" not in error and "synthetic private exception" not in str(error)
+
+
+def test_interrupted_use_resumes_once_with_the_same_operator_authorization(tmp_path):
+    cycle, _ = research(tmp_path)
+    identity = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")["candidate_digest"]
+    target = ("--candidate", identity)
+    args = ("run", *target, "--authorization-id", "synthetic-offline")
+    build = tmp_path / "PrajnaData/market_data/observed_history/builds" / cycle["build_id"]
+    hidden = build.rename(build.with_name("offline"))
+    assert operator(tmp_path, *args, code=2)["use_retained"] is True
+    pending = operator(tmp_path, "history", *target)
+    assert pending["use_count"] == 1 and pending["uses"][0]["status"] == "reserved"
+    hidden.rename(build)
+    result = operator(tmp_path, *args)
+    assert result["use_number"] == 1 and not result["warnings"]
+    assert operator(tmp_path, *args) == result
+    history = operator(tmp_path, "history", *target)
+    assert history["use_count"] == 1
+    completed, = history["uses"]
+    assert completed["authorization_id"] == "synthetic-offline"
+    assert completed["status"] == "completed"
+    assert completed["validation_receipt_id"] == result["validation_receipt_id"]
+    assert completed["scoring_sessions"] == DAYS[14:]
+
+
+def test_operator_sees_partial_overlaps_and_can_repeat_without_moving_the_cut(tmp_path):
+    cycle, _ = research(tmp_path, days=DAYS[:17])
+    first = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")["candidate_digest"]
+    args = ("run", "--candidate", first, "--authorization-id", "synthetic-original")
+    original = operator(tmp_path, *args)
+    market = ETFMarket(DAYS)
+    market.closes = dict.fromkeys(market.closes, 10)
+    server = LoopbackProvider(market)
+    try:
+        sync = module_cli(DATA, "sync", "--strategy", "funds", "--new-cycle", "--start", DAYS[0], "--end", DAYS[-1],
+                          "--collected-at", COLLECTED, cwd=tmp_path, env=server.env())
+        assert sync.returncode == 0, sync.stdout
+    finally:
+        server.close()
+    new = module_cli(DATA, "discover", "--strategy", "funds", "--run", "later", "--cycle",
+                     json.loads(sync.stdout)["cycle_id"], cwd=tmp_path, timeout=120)
+    assert new.returncode == 0, new.stdout
+    later = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "later")["candidate_digest"]
+    assert later != first
+    target = ("--candidate", later)
+    history = operator(tmp_path, "history", *target)
+    overlap, = history["warnings"]
+    assert overlap["cycle_id"] == cycle["cycle_id"]
+    assert overlap["dates"] == DAYS[14:17] and overlap["now_in_discovery"] == DAYS[11:14]
+    assert overlap["authorization_id"] == "synthetic-original"
+    retry = ("run", *target, "--authorization-id", "synthetic-repeat")
+    warning = operator(tmp_path, *retry, code=3)
+    assert warning["status"] == "warning" and warning["warnings"] == [overlap]
+    assert operator(tmp_path, "history", *target) == history
+    repeated = operator(tmp_path, *retry, "--acknowledge-overlap")
+    assert repeated["use_number"] == 2 and repeated["warnings"] == [overlap]
+    assert operator(tmp_path, *retry) == repeated
+    assert operator(tmp_path, *args) == original
+    assert operator(tmp_path, "run", *target, "--authorization-id", "synthetic-original", code=2)["status"] == "error"
+    history = operator(tmp_path, "history", *target)
+    assert history["use_count"] == 2
+    assert history["warnings"][1]["dates"] == DAYS[14:]
+
+
+def test_underperformer_needs_human_admission_and_code_changes_need_fresh_evidence(tmp_path):
+    research(tmp_path, closes={("518880", DAYS[-1]): 20})
+    digest = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")["candidate_digest"]
+    original = operator(tmp_path, "run", "--candidate", digest, "--authorization-id", "synthetic-v1")
+    assert original["comparison"]["relative_return"] == pytest.approx(-1/3)
+    receipt = original["validation_receipt_id"]
+    human = ("--approved-by", "synthetic-reviewer", "--admission-id", "approval-1")
+    admit = ("admit", "--candidate", digest, "--receipt", receipt, *human)
+    assert operator(tmp_path, "release", "--release", receipt, code=2)["status"] == "error"
+    assert operator(tmp_path, *admit, code=2)["status"] == "error"
+    release = operator(tmp_path, *admit, "--confirm")
+    assert_hex(release["release_id"])
+    assert release["scope"] == release["data_kind"] == "synthetic"
+    assert release["candidate_digest"] == digest and release["validation_receipt_id"] == receipt
+    assert release["admission_record"]["approved_by"] == "synthetic-reviewer"
+    assert release["admission_record"]["admission_id"] == "approval-1"
+    assert release["admission_record"]["approved_at"]
+    assert operator(tmp_path, *admit, "--confirm") == release
+    decision = tmp_path / "PrajnaStrategies/funds/strategy/decision.py"
+    decision.write_text(decision.read_text().replace("'511260': .5, '513300': .5", "'511260': 1"))
+    new = module_cli(DATA, "discover", "--strategy", "funds", "--run", "revise", "--variant", "half",
+                     "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
+                     cwd=tmp_path, timeout=120)
+    assert new.returncode == 0, new.stdout
+    changed = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "revise")["candidate_digest"]
+    assert changed != digest
+    request = ("admit", "--candidate", changed, "--confirm", "--receipt")
+    fresh = ("--approved-by", "synthetic-reviewer", "--admission-id", "approval-2")
+    assert operator(tmp_path, *request, receipt, *fresh, code=2)["status"] == "error"
+    revised = operator(tmp_path, "run", "--candidate", changed, "--authorization-id", "synthetic-v2",
+                       "--acknowledge-overlap")
+    assert revised["warnings"][0]["dates"] == DAYS[14:]
+    new_receipt = revised["validation_receipt_id"]
+    assert operator(tmp_path, *request, new_receipt, *human, code=2)["status"] == "error"
+    second = operator(tmp_path, *request, new_receipt, *fresh)
+    assert second["release_id"] != release["release_id"]
+    assert operator(tmp_path, "release", "--release", release["release_id"]) == release

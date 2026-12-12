@@ -57,3 +57,35 @@ After authorization, a retry may adjust just the operator budget with
 `run --worker-limits '{"init_seconds":150}'` and the **same** candidate and
 authorization ID. Never allocate another use to work around an overrun.
 See [worker budgets](../../../docs/contracts/strategy-compute.md#one-restricted-process-per-independent-replay).
+
+### Repeated uses and Human Admission
+
+Before a new observed run, inspect the operator history:
+
+```bash
+prajna-validation history --candidate <candidate-digest>
+```
+
+Review each prior use, including interrupted ones. Explain which earlier
+Validation sessions overlap this Validation (`dates`) or are now in
+Discovery (`now_in_discovery`). They are not independent evidence.
+For a new use with overlap, the initial `run` returns `warning` (exit 3)
+without charging or opening the Build. Only after the operator accepts
+the overlap, repeat that command with `--acknowledge-overlap`. Reuse a
+reserved ID after an interruption. Never invent permission or silently
+allocate a new authorization ID to retry an existing run.
+
+Review the full report with the operator. A completed candidate may
+underperform the benchmark. Completion is **not** approval. Only after
+the human explicitly admits that exact candidate and receipt for
+simulation, record their decision and verify the resulting release:
+
+```bash
+prajna-validation admit --candidate <candidate-digest> --receipt <validation-receipt-id> --admission-id <approval-id> --approved-by <operator> --confirm
+prajna-validation release --release <release-id>
+```
+
+Keep these records private. A repeat of the same approval returns the
+original release. Changed strategy code, parameters, dependencies, data
+cut or execution rules require a new freeze, Validation and approval.
+Never transfer an approval to a strategy by name or use it for real orders.
