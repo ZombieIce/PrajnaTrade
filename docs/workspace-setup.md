@@ -37,7 +37,11 @@ outer workspace/                 # outside Git; never initialize Git here
     market_data/
     trusted_store/
     shadow_ledgers/
+    dev_snapshots/
+    research_runs/
+    research_receipts/
     knowledge/store/
+    knowledge/published/
   .venv/                         # actual locked runtime, including the ml4t extra
   .agents/skills/<skill>/         # Codex project skill links
   .github/skills/<skill>/         # Copilot project skill links
@@ -66,8 +70,28 @@ data and unrelated user files. It never replaces conflicting skill directories.
 All project skills in the pinned checkout are registered, including
 `prajna-define` where present. Native `ml4t-*` and `a-stock-data` skills remain
 environment-provided. Setup does not define strategies or acquire data.
-New private roots use owner-only directory permissions; existing permissions
-are not changed. These permissions do not replace the OS isolation boundary.
+
+## Storage drift and repair (#198)
+
+Use `prajna-setup verify --workspace "$PWD"` to inspect an initialized
+workspace. If a private storage directory is missing or still uses 0755,
+run `prajna-setup repair --workspace "$PWD"`. Repair checks the recorded pin
+and skill conflicts first, fills missing directories and skill links, then
+verifies again. It does **not** install packages, rewrite the pin or repair
+strategy code and snapshots. A second repair of a healthy workspace leaves
+files and permissions untouched. Use `init` for the first installation.
+
+Both init and repair create missing private directories and tighten current-user
+owned, direct directories to 0700. Only `.prajna`, the designated strategy and
+data roots, and the listed storage directories (including `knowledge`) are
+managed. They do not recursively chmod contents, custom parent directories or
+the outer workspace. Use dedicated private roots, never a general home or
+documents directory. Ownership conflicts, special or restricted owner modes,
+symlinks and path collisions require operator review at the reported location:
+restore the intended direct directory as its owner, or move a conflicting
+registration aside yourself. Unrelated links and files are never replaced.
+New installation records include a root digest to detect accidental edits;
+older records remain readable. Permissions do not replace OS isolation.
 
 ## Shared root contract for V2 commands
 
@@ -101,11 +125,15 @@ env -u PYTHONPATH .venv/bin/prajna-setup verify \
 ```
 
 Verification emits JSON with individual `platform`, `python`, `dependencies`,
-`skills`, `strategies` and `isolation` checks. It is read-only with respect to the
+`storage`, `snapshots`, `skills`, `strategies` and `isolation` checks. It is read-only with respect to the
 workspace: no repair, installation, metadata refresh or research execution.
 Only metadata/source scanning is used for Strategy Packages; plugins are not
 imported or executed. Dependency verification compares the current target
 inventory and lock/project hashes with the successful locked installation.
+The operator checks saved authority and observed split receipts and verifies
+the content identity of their Discovery projections and other content-addressed
+projections in `dev_snapshots`. Zero verified snapshots is normal before first
+sync. This does not re-acquire evidence, replay a Build or validate a strategy.
 
 The isolation check uses disposable, explicitly synthetic canaries, never real
 workspace data. It exercises the existing Discovery and plugin boundaries:

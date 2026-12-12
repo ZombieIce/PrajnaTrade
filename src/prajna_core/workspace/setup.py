@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .preflight import isolation_precheck
 from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
+from .storage import private_storage
 
 DEFAULT_REPOSITORY = "https://github.com/ZombieIce/PrajnaTrade.git"
 REQUIRED_SKILLS = ("prajna-data", "prajna-research", "prajna-retro")
@@ -41,9 +42,16 @@ def _safe_directory(path: Path) -> None:
             # /var -> /private/var is an OS alias on macOS, not a workspace link.
             if parent == Path("/var"):
                 continue
-            raise ValueError(f"Workspace paths cannot contain symlinks: {parent}")
+            raise ValueError(
+                f"Workspace paths cannot contain symlinks: {parent}; "
+                "select a direct, owner-managed directory"
+            )
         if parent.exists() and not parent.is_dir():
             raise ValueError(f"Path conflict: expected directory: {parent}")
+
+
+def _roots_hash(roots: WorkspaceRoots) -> str:
+    return hashlib.sha256(json.dumps(roots.to_json(), sort_keys=True).encode()).hexdigest()
 
 
 def _validate_roots(roots: WorkspaceRoots) -> None:
@@ -77,6 +85,14 @@ def _validate_roots(roots: WorkspaceRoots) -> None:
         roots.state_path.exists() and not roots.state_path.is_file()
     ):
         raise ValueError(f"Path conflict: {roots.state_path}")
+    if roots.state_path.exists():
+        info = roots.state_path.lstat()
+        if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022:
+            raise ValueError(f"Review ownership and permissions of setup metadata: {roots.state_path}")
+        # Older pins predate this drift check. Keep those records readable.
+        installation = read_workspace_state(roots.root).get("installation", {})
+        if "roots_sha256" in installation and installation["roots_sha256"] != _roots_hash(roots):
+            raise ValueError(f"Managed roots changed; restore the recorded paths: {roots.state_path}")
 
 
 def _platform_check(roots: WorkspaceRoots, repository: str, revision: str) -> dict:
@@ -119,7 +135,7 @@ def _skill_targets(roots: WorkspaceRoots) -> list[tuple[Path, Path]]:
             if link.is_symlink() and link.resolve() == target.resolve():
                 targets.append((link, target))
             elif link.exists() or link.is_symlink():
-                raise ValueError(f"Skill path conflict: {link}; required target={target}")
+                raise ValueError(f"Skill path conflict: {link}; review manually; required target={target}")
             else:
                 targets.append((link, target))
     return targets
@@ -215,16 +231,7 @@ def initialize(args: argparse.Namespace) -> dict:
         _git(roots.platform, "checkout", "--detach", revision)
     platform = _platform_check(roots, repository, revision)
     _skill_targets(roots)
-    for path in (
-        roots.strategies,
-        roots.data,
-        roots.data / "market_data",
-        roots.data / "trusted_store",
-        roots.data / "shadow_ledgers",
-        roots.data / "knowledge/store",
-    ):
-        _safe_directory(path)
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    storage = private_storage(roots, repair=True)
     strategies = _scan(roots)
     env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(roots.environment)}
     env.pop("VIRTUAL_ENV", None)
@@ -254,6 +261,7 @@ def initialize(args: argparse.Namespace) -> dict:
         "revision": revision,
         "roots": roots.to_json(),
         "installation": {
+            "roots_sha256": _roots_hash(roots),
             "lock_sha256": _hash(roots.platform / "uv.lock"),
             "project_sha256": _hash(roots.platform / "pyproject.toml"),
             "packages": python["packages"],
@@ -270,8 +278,44 @@ def initialize(args: argparse.Namespace) -> dict:
         "python": python,
         "skills": skills,
         "strategies": strategies,
+        "storage": storage,
         "dependencies": {"status": "passed", **state["installation"]},
     }
+
+
+def _snapshots(roots: WorkspaceRoots) -> dict:
+    """Verify operator split receipts and materialized projections without rebuilding them."""
+    from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+    from prajna_core.data.history_receipts import read_snapshot_receipt
+
+    dev = roots.data.resolve() / "dev_snapshots"
+    expected = {p.name for p in dev.iterdir() if re.fullmatch("[0-9a-f]{64}", p.name)}
+    lake = roots.data / "market_data"
+    directories = [lake / name / "snapshot_receipts" for name in ("auto_history", "observed_history")]
+    for directory in directories:
+        _safe_directory(directory)
+    for directory in directories:
+        if not directory.exists():
+            continue
+        for path in directory.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+                continue
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Expected a direct snapshot receipt: {path}")
+            try:
+                receipt = read_snapshot_receipt(roots.data, path.stem)
+                identity = receipt["dev_snapshot_id"]
+                if not re.fullmatch("[0-9a-f]{64}", identity):
+                    raise ValueError("Invalid projection ID")
+                expected.add(identity)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise ValueError(f"Check snapshot receipt {path}: {error}") from error
+    for identity in sorted(expected):
+        try:
+            ML4TResearchAdapter(dev / identity, expected_id=identity)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError) as error:
+            raise ValueError(f"Check saved projection {dev / identity}: {error}") from error
+    return {"verified": len(expected)}
 
 
 def verify(args: argparse.Namespace) -> dict:
@@ -309,6 +353,11 @@ def verify(args: argparse.Namespace) -> dict:
         }
 
     check("dependencies", dependencies)
+    check("storage", lambda: private_storage(roots, repair=False))
+    if checks["storage"]["status"] == "passed":
+        check("snapshots", lambda: _snapshots(roots))
+    else:
+        checks["snapshots"] = {"status": "blocked", "error": "Check private storage first"}
     check("skills", lambda: _skill_links(roots, create=False))
     check("strategies", lambda: _scan(roots))
     check("isolation", isolation_precheck)
@@ -326,6 +375,22 @@ def verify(args: argparse.Namespace) -> dict:
         "roots": roots.to_json(),
         "checks": checks,
     }
+
+
+def repair(args: argparse.Namespace) -> dict:
+    """Recover managed directories and links without reinstalling or rewriting state."""
+    roots = resolve_workspace(args.workspace)
+    _validate_roots(roots)
+    state = read_workspace_state(roots.root)
+    if not state:
+        raise ValueError(f"Workspace is not initialized: {roots.state_path}; run init first")
+    _platform_check(roots, state["repository"], state["revision"])
+    _skill_targets(roots)
+    storage = private_storage(roots, repair=True)
+    _skill_links(roots, create=True)
+    receipt = verify(args)
+    receipt["repaired_storage"] = storage["repaired"]
+    return receipt
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -356,9 +421,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit nonzero if OS isolation is unavailable",
     )
+    repair_parser = commands.add_parser(
+        "repair", help="Restore private directories and missing skill links at the recorded pin"
+    )
+    repair_parser.add_argument("--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
+    repair_parser.set_defaults(require_isolation=False)
     args = parser.parse_args(argv)
     try:
-        receipt = initialize(args) if args.command == "init" else verify(args)
+        receipt = {"init": initialize, "verify": verify, "repair": repair}[args.command](args)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, sort_keys=True))
         print(str(error), file=sys.stderr)
