@@ -42,6 +42,11 @@ It checks distinct boundary diagnostics, empty-run cleanup, protected partial
 outputs, and byte-identical monthly comparisons across authorized runs. Keep
 the permission-matrix and trailing-perturbation checks above in the same gate.
 
+For #202, the same file's `replays_legacy_policy` and `explicit_flat_fee`
+tests compare old stdlib-only Discovery against explicit zero slippage and
+check the new locked defaults separately. They reconcile both synthetic
+ledgers against a CNY 20 minimum fee and a one-run flat zero override.
+
 A single test file, without the wrapper:
 
 ```bash

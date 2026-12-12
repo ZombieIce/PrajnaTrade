@@ -74,6 +74,14 @@ def sync_observed(workspace, provider, name, *options):
     return json.loads(result.stdout)
 
 
+def observed_fee_schedule(minimum_commission):
+    return {"version": "dated-trading-cost-v1", "schedule": [{
+        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
+        "minimum_commission": minimum_commission, "commission_rate": 0, "transfer_fee_rate": 0,
+        "buy_tax_rate": 0, "sell_tax_rate": 0,
+    }]}
+
+
 def discover_observed(workspace, manifest_id, dev_id, name, *, initial_cash=10_000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "observed-fixture-v1",
@@ -498,11 +506,7 @@ def test_observed_weight_orders_use_exact_costs_and_settle_only_complete_targets
         "    state[context.signal_date] = context.rebalance_anchor_date\n"
         f"    return TargetAllocationIntent(weights={{{ETF!r}: {etf_weight!r}, {SSE!r}: {1 - etf_weight!r}}}), state\n"
     )
-    fees = {"version": "dated-trading-cost-v1", "schedule": [{
-        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
-        "minimum_commission": minimum_commission, "commission_rate": 0, "transfer_fee_rate": 0,
-        "buy_tax_rate": 0, "sell_tax_rate": 0,
-    }]}
+    fees = observed_fee_schedule(minimum_commission)
     sync = sync_observed(workspace, provider, "monthly")
     _, report = discover_observed(
         workspace, "monthly", sync["dev_snapshot_id"], "fees", initial_cash=cash, trading_cost_policy=fees,
@@ -539,11 +543,7 @@ def test_observed_rebalance_buys_only_with_net_realized_sale_cash(observed_disco
         f"        return TargetAllocationIntent(weights={{{SSE!r}: 1}}), state\n"
         "    return TargetAllocationIntent(), state\n"
     )
-    fees = {"version": "dated-trading-cost-v1", "schedule": [{
-        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
-        "minimum_commission": 5, "commission_rate": 0, "transfer_fee_rate": 0,
-        "buy_tax_rate": 0, "sell_tax_rate": 0,
-    }]}
+    fees = observed_fee_schedule(5)
     sync = sync_observed(workspace, provider, "monthly")
     _, report = discover_observed(
         workspace, "monthly", sync["dev_snapshot_id"], "net-sale", trading_cost_policy=fees,
@@ -756,3 +756,68 @@ def test_default_basket_discovery_applies_cash_settings_without_rewriting_strate
         assert len(report["benchmark"]["fills"]) >= 3
         assert report["benchmark"]["equity_curve"][1]["nav"] == (29_986.5 if fee else 30_000)
     assert before == {p.name: p.read_bytes() for p in package.rglob("*") if p.is_file()}
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_replays_legacy_policy_without_inheriting_new_slippage(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    # A pre-defaults package did not write an explicit date axis. The
+    # observed projection was selected independently by the operator.
+    manifest = workspace / "PrajnaStrategies/monthly/manifest.yaml"
+    manifest.write_text("".join(line for line in manifest.read_text().splitlines(True) if "date_axis:" not in line))
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    _, reference = discover_observed(workspace, "monthly", snapshot, "explicit-zero")
+    policy = workspace / "policy.json"
+    old = json.loads(policy.read_bytes())
+    del old["slippage_bps"]
+    policy.write_text(json.dumps(old))
+    command = (DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot)
+    default = module_cli(*command, "--run", "new", cwd=workspace)
+    assert default.returncode == 0, default.stdout
+    runs = workspace / "PrajnaData/research_runs"
+    current = json.loads((runs / "new/comparison.json").read_bytes())
+    assert current["effective_config"]["slippage_bps"] == 5
+    assert current["environment_lock"]
+    (workspace / ".prajna").mkdir(mode=0o700, exist_ok=True)
+    (workspace / ".prajna/defaults.json").write_text('{"slippage_bps": 9}')
+    replay = module_cli(*command, "--policy", policy, "--run", "replay", cwd=workspace)
+    assert replay.returncode == 0, replay.stdout
+    report = json.loads((runs / "replay/comparison.json").read_bytes())
+    assert report["effective_config"]["slippage_bps"] == 0
+    assert report["config_sources"]["slippage_bps"] == "legacy_policy"
+    assert report["environment_lock"] is None
+    assert report["research_identity"] == reference["research_identity"]
+    for side in ("candidate", "benchmark"):
+        assert report[side] == reference[side]
+        assert report[side]["equity_curve"][1]["nav"] == 10_000
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_explicit_flat_fee_replaces_entire_dated_schedule(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    fees = observed_fee_schedule(20)
+    _, dated = discover_observed(workspace, "monthly", snapshot, "dated", trading_cost_policy=fees)
+    policy = workspace / "policy.json"
+    before = policy.read_bytes()
+    run = module_cli(
+        DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot, "--policy", policy,
+        "--run", "flat", "--transaction-cost-bps", "0", "--slippage-bps", "0", cwd=workspace,
+    )
+    assert run.returncode == 0, run.stdout
+    flat = json.loads((workspace / "PrajnaData/research_runs/flat/comparison.json").read_bytes())
+    for side in ("candidate", "benchmark"):
+        assert {fill["fee"] for fill in dated[side]["fills"]} == {20}
+        assert {fill["fee"] for fill in flat[side]["fills"]} == {0}
+        assert flat[side]["equity_curve"][1]["nav"] == 10_000
+    assert dated["effective_config"]["trading_cost_policy"] == fees
+    assert dated["config_sources"]["trading_cost_policy"] == "request"
+    assert "transaction_cost_bps" not in dated["effective_config"]
+    assert "trading_cost_policy" not in flat["effective_config"]
+    assert flat["effective_config"]["transaction_cost_bps"] == 0
+    assert dated["research_identity"] != flat["research_identity"]
+    assert policy.read_bytes() == before

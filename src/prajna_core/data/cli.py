@@ -72,6 +72,59 @@ def _preflight_failure(receipt: dict, boundary: str, error: Exception, *, unavai
     }
 
 
+def _discovery_policy(root, package, axis, args):
+    """Resolve one execution policy and report the cost model actually used by both sides."""
+    from prajna_core.contracts.schema import json_value
+    from prajna_core.data.development import OBSERVED_AXIS
+    from prajna_core.governance import ValidationPolicy
+    from prajna_core.registry.defaults import STRATEGY_DEFAULTS
+
+    if args.policy is None and axis != OBSERVED_AXIS:
+        raise ValueError("Authority Strategy Discovery requires --policy")
+    policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8")) if args.policy else {}
+    if not isinstance(policy_data, dict):
+        raise ValueError("Discovery policy requires a JSON object")
+    request = {key: policy_data[key] for key in CASH_SETTINGS if key in policy_data}
+    overrides = {key: vars(args)[key] for key in CASH_SETTINGS if vars(args)[key] is not None}
+    request.update(overrides)
+    # A complete pre-defaults ValidationPolicy pinned zero slippage by
+    # omission. Partial settings and new runs use modern defaults instead.
+    complete_policy = {"runtime_revision", "initial_cash", "transaction_cost_bps"} <= policy_data.keys()
+    legacy_slip = complete_policy and "slippage_bps" not in request
+    if legacy_slip:
+        request["slippage_bps"] = 0
+    config, sources = package_defaults(root, package, request)
+    if legacy_slip:
+        sources["slippage_bps"] = "legacy_policy"
+    # Pre-defaults packages omitted the date axis. Their original isolated
+    # stdlib runtime had no library lock. Never fall back from a requested lock.
+    legacy_stdlib = (
+        complete_policy and not overrides and args.environment_lock is None
+        and sources["date_axis"] != "strategy"
+        and not {"requirements.txt", STRATEGY_DEFAULTS}.intersection(package.sources)
+    )
+    if config["date_axis"] != axis:
+        config["date_axis"], sources["date_axis"] = axis, "projection"
+    policy_data.update({key: config[key] for key in CASH_SETTINGS})
+    if axis == OBSERVED_AXIS:
+        policy_data.setdefault("runtime_revision", "observed-open-lot-v1")
+    try:
+        policy = ValidationPolicy(**policy_data)
+    except TypeError:
+        raise ValueError("Invalid Discovery replay policy fields") from None
+    if policy.trading_cost_policy is not None:
+        if args.transaction_cost_bps is not None:
+            # The CLI selects a flat fee instead of the entire dated fee/tax schedule.
+            policy = replace(policy, trading_cost_policy=None)
+        else:
+            # Preserve the original policy for replay identity, but its scalar
+            # fallback does not apply to fills when a schedule is active.
+            del config["transaction_cost_bps"], sources["transaction_cost_bps"]
+            config["trading_cost_policy"] = json_value(policy.trading_cost_policy)
+            sources["trading_cost_policy"] = "request"
+    return policy, config, sources, legacy_stdlib
+
+
 def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
@@ -108,32 +161,14 @@ def _discover(roots, args) -> dict:
             raise ValueError("Discovery roots must be direct directories outside Git.")
     if args.strategy is not None:
         from prajna_core.data.strategy_discovery import discover_strategy
-        from prajna_core.governance import ValidationPolicy
         from prajna_core.registry.compute import prepare_environment
 
         package = _package(roots, args.strategy)
         axis = checked.projection.quality_metadata.get("date_axis", "authority")
-        if args.policy is None and axis != OBSERVED_AXIS:
-            raise ValueError("Authority Strategy Discovery requires --policy")
-        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8")) if args.policy else {}
-        if not isinstance(policy_data, dict):
-            raise ValueError("Discovery policy requires a JSON object")
-        request = {key: policy_data[key] for key in CASH_SETTINGS if key in policy_data}
-        request.update({key: vars(args)[key] for key in CASH_SETTINGS if vars(args)[key] is not None})
-        config, sources = package_defaults(roots.root, package, request)
-        if config["date_axis"] != axis:
-            config["date_axis"], sources["date_axis"] = axis, "projection"
-        policy_data.update({key: config[key] for key in CASH_SETTINGS})
-        if axis == OBSERVED_AXIS:
-            policy_data.setdefault("runtime_revision", "observed-open-lot-v1")
+        policy, config, sources, legacy_stdlib = _discovery_policy(roots.root, package, axis, args)
         try:
-            policy = ValidationPolicy(**policy_data)
-        except TypeError:
-            raise ValueError("Invalid Discovery replay policy fields") from None
-        try:
-            package, prepared = prepare_environment(
-                roots.root, package, environment_lock=args.environment_lock,
-            )
+            if not legacy_stdlib:
+                package, _ = prepare_environment(roots.root, package, environment_lock=args.environment_lock)
         except (ValueError, OSError) as error:
             return {
                 "status": "error", "stage": "environment_preparation", "error": str(error),
@@ -167,8 +202,8 @@ def _discover(roots, args) -> dict:
         with _new_run(run):
             if args.strategy is not None:
                 comparison = discover_strategy(package, checked, policy)
-                comparison["environment_lock"] = prepared["environment_lock"]
-                receipt["environment_lock"] = prepared["environment_lock"]
+                comparison["environment_lock"] = package.environment.key if package.environment else None
+                receipt["environment_lock"] = comparison["environment_lock"]
                 comparison.update(effective_config=config, config_sources=sources, **labels)
                 receipt.update(comparison_digest=digest(comparison), completed_at=datetime.now(UTC).isoformat())
                 write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
