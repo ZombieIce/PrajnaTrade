@@ -165,10 +165,13 @@ def _discover_observed(package, dev, policy, kind):
     raw = dev.tables["bars"] + dev.tables.get("recovered_bars", [])
     bars = {(row["date"], row["symbol"]): row for row in raw}
     adjusted = {(row["date"], row["symbol"]): row["adjusted_close"] for row in dev.tables["adjusted_marks"]}
+    adjusted_opens = {(row["date"], row["symbol"]): row["adjusted_open"] for row in dev.tables["adjusted_marks"]
+                      if row.get("adjusted_open") is not None}
     if (
         len(bars) != len(raw) or len(adjusted) != len(dev.tables["adjusted_marks"])
         or any(symbol not in declared for _, symbol in bars) or adjusted.keys() - bars.keys()
         or not all(legacy_v1.valid_price(level) for level in adjusted.values())
+        or not all(legacy_v1.valid_price(level) for level in adjusted_opens.values())
         or any(row.get("availability_basis") not in ("assumed_initial_settlement", "observed_at_collection")
                for row in bars.values())
     ):
@@ -183,7 +186,7 @@ def _discover_observed(package, dev, policy, kind):
     schedule = decision_policy(package)
     if "signal_cutoff" not in (manifest.schedule_policy or {}):
         schedule["signal_cutoff"] = legacy_v1.FINALIZATION.strftime("%H:%M")
-    panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted)
+    panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted, adjusted_opens)
     options = {
         "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
         "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
@@ -204,7 +207,7 @@ def _discover_observed(package, dev, policy, kind):
         "scope": "development", "data_kind": kind, "date_axis": OBSERVED_AXIS,
         "formal_validation_eligible": False, "limits": list(quality["limits"]),
         "development_quality": json_value(quality["observed_gaps"]),
-        "return_basis": "retrospective_backward_adjusted_held_share_difference",
+        "return_basis": "retrospective_backward_adjusted_holding_endpoint_difference",
         "execution_basis": "observed_open_proxy", "opening_eligibility": "unverified",
         "corporate_actions_basis": "factor_only_no_inferred_cash_or_entitlement",
         "dev_snapshot_id": projection.dev_snapshot_id,
@@ -212,6 +215,7 @@ def _discover_observed(package, dev, policy, kind):
             "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
             "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
             "options": options, "execution": "observed-open-lot-v1",
+            "valuation": "observed-adjusted-endpoints-v1",
         }),
         "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
         "candidate_state": candidate["strategy_state"], "candidate": candidate, "benchmark": baseline,

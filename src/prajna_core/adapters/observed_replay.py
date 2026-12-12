@@ -35,6 +35,7 @@ class ObservedPanel:
     symbols: Sequence[str]
     bars: Mapping[tuple[str, str], dict]
     adjustments: Mapping[tuple[str, str], float]
+    adjusted_opens: Mapping[tuple[str, str], float] = field(default_factory=dict)
 
     def openings(self, day):
         cutoff = session_cutoff(day, opening=True)
@@ -216,23 +217,39 @@ class _Account:
         return attempt, fills
 
 
-def _retrospective_adjustment(starting, before, after):
-    """Recognize held-share close-to-close adjustment differences, never cash.
+def _adjustment_delta(start, end, amount):
+    return amount * (start["price"] * end["adjusted_close"] / start["adjusted_close"] - end["price"])
 
-    The observable account and its raw prices still determine every decision
-    and order. This optional report-only bridge does not assume new lots or
-    dividend entitlements, or announce real total return.
-    """
-    changes = []
-    for symbol, amount in starting.items():
-        if amount <= _EPSILON:
+
+def _retrospective_adjustment(starting, before, after, fills, adjusted_opens):
+    """Bridge held intervals at their actual endpoints, never the cash ledger."""
+    changes, gaps = [], set()
+    sold = Counter()
+    for fill in fills:
+        symbol, amount = fill["symbol"], fill["quantity"]
+        opening = {"price": fill["raw_open"], "adjusted_close": adjusted_opens.get((fill["date"], symbol))}
+        if fill["side"] == "sell":
+            sold[symbol] += amount
+            start, end = before[symbol], opening
+        else:
+            start, end = opening, after[symbol]
+            if end["source_date"] != fill["date"]:
+                gaps.add(symbol)
+                continue
+        if any(point["price"] is None or point["adjusted_close"] is None for point in (start, end)):
+            gaps.add(symbol)
+        else:
+            changes.append(_adjustment_delta(start, end, amount))
+    for symbol, starting_shares in starting.items():
+        retained = starting_shares - sold[symbol]
+        if retained <= _EPSILON:
             continue
         old, new = before[symbol], after[symbol]
         if any(point["price"] is None or point["adjusted_close"] is None for point in (old, new)):
-            return None
-        if old["source_date"] != new["source_date"]:
-            changes.append(amount * (old["price"] * new["adjusted_close"] / old["adjusted_close"] - new["price"]))
-    return fsum(changes)
+            gaps.add(symbol)
+        elif old["source_date"] != new["source_date"]:
+            changes.append(_adjustment_delta(old, new, retained))
+    return fsum(changes), gaps
 
 
 def _close_marks(panel, index, cutoff):
@@ -256,6 +273,7 @@ def run_observed(
     monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
     for index, day in enumerate(panel.dates):
         starting = account.shares.copy()
+        daily_fills = []
         if open_next is not None:
             attempt, daily_fills = account.match(panel, index, *open_next)
             attempts.append(attempt)
@@ -268,20 +286,23 @@ def run_observed(
         cutoff = legacy_v1.decision_cutoff(day, schedule)
         marks = _close_marks(panel, index, cutoff)
         nav = account.equity({symbol: row["price"] for symbol, row in marks.items()})
-        if adjustment is not None and previous_marks is not None:
-            step = _retrospective_adjustment(starting, previous_marks, marks)
-            adjustment = None if step is None else adjustment + step
+        adjustment_gaps = {
+            s for s, quantity in account.shares.items()
+            if quantity > _EPSILON and marks[s]["adjusted_close"] is None
+        }
+        if previous_marks is not None:
+            step, endpoint_gaps = _retrospective_adjustment(
+                starting, previous_marks, marks, daily_fills, panel.adjusted_opens,
+            )
+            adjustment_gaps.update(endpoint_gaps)
+            adjustment = None if adjustment_gaps or adjustment is None else adjustment + step
         previous_marks = marks
-        factors_complete = all(
-            marks[s]["adjusted_close"] is not None for s, quantity in account.shares.items() if quantity > _EPSILON
-        )
-        reviewed_nav = nav + adjustment if nav is not None and adjustment is not None and factors_complete else None
+        reviewed_nav = nav + adjustment if nav is not None and adjustment is not None and not adjustment_gaps else None
         series.append({"date": day, "nav": nav, "retrospective_nav": reviewed_nav,
                        "cash": account.cash, "shares": account.shares.copy(), "marks": marks,
                        "valuation_gaps": sorted(s for s, n in account.shares.items()
                                                 if n > _EPSILON and marks[s]["price"] is None),
-                       "adjustment_gaps": sorted(s for s, n in account.shares.items()
-                                      if n > _EPSILON and marks[s]["adjusted_close"] is None)})
+                       "adjustment_gaps": sorted(adjustment_gaps)})
         month = day[:7]
         months[month] += 1
         if index + 1 == len(panel.dates):

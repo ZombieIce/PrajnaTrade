@@ -117,9 +117,14 @@ date can appear in the optional `recovered_bars` table only if it was known by
 Development's end. Its actual `available_at` is mandatory; only the typed
 observed replay merges it into decision windows, at or after that timestamp.
 The default ML4T frames, feature/label helpers, and data feed never merge this
-table. The observed-only `adjusted_marks` table supplies retrospective marks
-without source IDs or full-interval series and is not a signal input. Observed
-projections remain ineligible for Formal Validation.
+table. The observed-only `adjusted_marks` table supplies retrospective opening
+and closing levels from the same dated adjustment terms, without source IDs or
+full-interval series. They never enter signals, sizing or cash. The report
+bridges sold holdings to the sale open, retained holdings to the close, and
+new holdings from their purchase open to the close, without crediting cash
+distributions. If an endpoint lacks adjustment evidence (including a legacy
+close-only projection), the affected full return and ranking stay unavailable.
+Observed projections remain ineligible for Formal Validation.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
 Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset,

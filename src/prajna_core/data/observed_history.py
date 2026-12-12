@@ -23,6 +23,7 @@ from prajna_core.data.observed_archive import (
 from prajna_core.data.provider_build import ProviderBuildWriter, provider_build_writer
 
 DATE_AXIS = "observed_union"
+_OBSERVED_BUILD_VERSION = 3
 # A finite search floor for the supported modern Shanghai/Shenzhen securities,
 # not a listing date and not proof of coverage from the vendor.
 PROBE_START = "1990-01-01"
@@ -124,7 +125,10 @@ def _symbol_rows(
     return rows, visits
 
 
-def _adjusted(rows: list[dict], factors: list[dict], factor_receipt: dict, *, etf: bool) -> list[dict]:
+def _adjusted(
+    rows: list[dict], factors: list[dict], factor_receipt: dict, *,
+    etf: bool, build_version: int = _OBSERVED_BUILD_VERSION,
+) -> list[dict]:
     effective = [row["date"] for row in factors]
     adjusted = []
     for row in rows:
@@ -132,10 +136,14 @@ def _adjusted(rows: list[dict], factors: list[dict], factor_receipt: dict, *, et
         if choice < 0:
             continue
         terms = factors[choice]
-        close = (row["close"] + terms["dividend"]) * terms["split"] if etf else row["close"] * terms["factor"]
+        multiplier = terms["split"] if etf else terms["factor"]
+        offset = terms["dividend"] if etf else 0.0
+        close = (row["close"] + offset) * multiplier
         if 0 < close < float("inf"):
+            opening = (row["open"] + offset) * multiplier
             adjusted.append({
                 "symbol": row["symbol"], "date": row["date"], "adjusted_close": close,
+                **({"adjusted_open": opening} if build_version >= 3 and 0 < opening < float("inf") else {}),
                 "price_basis": "backward_adjusted", "role": "retrospective_valuation_only",
                 "factor_effective_date": terms["date"], "factor_sha256": factor_receipt["sha256"],
                 "available_at": max(
@@ -218,7 +226,7 @@ def _symbol_summary(summary, rows, windows, adjusted, *, factors_available):
 
 def _assemble(
     requirement: DataRequirement, report: dict, bars: list[dict], derived: list[dict], *,
-    price_refs: list[dict], factors: dict, namespace: str,
+    price_refs: list[dict], factors: dict, namespace: str, build_version: int = _OBSERVED_BUILD_VERSION,
 ) -> tuple[dict, dict] | None:
     histories = [row["history"] for row in report["symbols"].values()]
     common = []
@@ -243,7 +251,7 @@ def _assemble(
         "formal_validation_eligible": False,
     }
     build = {
-        "schema_version": 2, "scope": "observed", "data_kind": report["data_kind"], "namespace": namespace,
+        "schema_version": build_version, "scope": "observed", "data_kind": report["data_kind"], "namespace": namespace,
         "requirement": requirement.to_json(), "query_interval": report["query_interval"],
         "coverage": report["symbols"], "limits": report["limits"], "snapshot_id": digest(snapshot),
         "evidence": [], "authority_raw": [],
@@ -326,6 +334,9 @@ def rebuild_observed_history(source: Path, replay_root: Path, build_id: str) -> 
     requirement = DataRequirement(**fields)
     target = tuple(frozen["query_interval"][key] for key in ("start", "end"))
     namespace, data_kind = frozen["namespace"], frozen["data_kind"]
+    build_version = frozen["schema_version"]
+    if build_version not in (2, _OBSERVED_BUILD_VERSION):
+        raise ValueError("Unsupported observed history Build version.")
     report = {"query_interval": frozen["query_interval"], "data_kind": data_kind,
               "limits": list(_LIMITS), "symbols": {}}
     reader = ProviderBuildWriter(source)
@@ -340,7 +351,7 @@ def rebuild_observed_history(source: Path, replay_root: Path, build_id: str) -> 
         )
         factor, = frozen["factors"][symbol]["receipts"]
         terms = _parse_factors(reader, factor, exchange, symbol, etf=etf, namespace=namespace, data_kind=data_kind)
-        adjusted = _adjusted(price_rows, terms, factor, etf=etf)
+        adjusted = _adjusted(price_rows, terms, factor, etf=etf, build_version=build_version)
         bars.extend(price_rows)
         derived.extend(adjusted)
         refs.extend(sources)
@@ -349,7 +360,10 @@ def rebuild_observed_history(source: Path, replay_root: Path, build_id: str) -> 
             {"exchange": exchange, "security_type": "etf" if etf else "stock"},
             price_rows, windows, adjusted, factors_available=True,
         )
-    rebuilt = _assemble(requirement, report, bars, derived, price_refs=refs, factors=factors, namespace=namespace)
+    rebuilt = _assemble(
+        requirement, report, bars, derived, price_refs=refs, factors=factors, namespace=namespace,
+        build_version=build_version,
+    )
     if rebuilt != (frozen, snapshot):
         raise ValueError("Replayed evidence did not reproduce the immutable observed Build.")
     with provider_build_writer(replay_root / "market_data") as destination:

@@ -249,7 +249,7 @@ def materialize_dev_projection(
         # Adjustment levels are retrospective valuation inputs only, not
         # decision data. Omit factor time/archives and all cross-cut rows.
         visible_tables["adjusted_marks"] = [
-            scalar_fields(row, ("date", "symbol", "adjusted_close"))
+            scalar_fields(row, ("date", "symbol", "adjusted_close", "adjusted_open"))
             for row in content["derived"]
             if (row["date"], row["symbol"]) in visible_keys
             and row.get("role") == "retrospective_valuation_only"
