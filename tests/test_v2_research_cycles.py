@@ -117,3 +117,25 @@ def test_three_etfs_require_timely_inputs_before_freezing_the_calendar(tmp_path)
         assert cycle["development"] == {"start": SESSIONS[3], "end": SESSIONS[13], "sessions": 11}
     finally:
         provider.close()
+
+
+def test_resume_reuses_a_single_explicit_cycle_request(observed_discovery):
+    workspace, provider = observed_discovery
+    first = sync(workspace, provider, DAYS[16])
+    args = (DATA, "sync", "--strategy", "single", "--collected-at", COLLECTED)
+    kwargs = {"cwd": workspace, "env": provider.env()}
+    provider.failing.add("513300")
+    failed = module_cli(*args, "--start", DAYS[0], "--end", DAYS[-1], "--new-cycle", **kwargs)
+    assert failed.returncode == 3, failed.stdout
+    task = json.loads(failed.stdout)["task_id"]
+    provider.failing.clear()
+    created = module_cli(*args, "--resume", task, **kwargs)
+    assert created.returncode == 0, created.stdout
+    second = json.loads(created.stdout)
+    assert second["previous_cycle_id"] == first["cycle_id"]
+    progress = module_cli(DATA, "progress", "--task", second["task_id"], **kwargs)
+    assert json.loads(progress.stdout)["cycle_id"] == second["cycle_id"]
+    retry = module_cli(*args, "--resume", task, **kwargs)
+    assert retry.returncode == 0 and json.loads(retry.stdout)["cycle_id"] == second["cycle_id"]
+    listing = module_cli(DATA, "cycles", "--strategy", "single", cwd=workspace)
+    assert len(json.loads(listing.stdout)["cycles"]) == 2

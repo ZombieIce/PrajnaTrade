@@ -220,7 +220,13 @@ def test_observed_archive_reuses_across_strategies_extends_and_rebuilds_old_byte
                           cwd=workspace, env=provider.env())
     assert extended.returncode == 0, extended.stdout
     assert provider.calls == [(symbol, added, added) for symbol in SYMBOLS]
-    new_id = json.loads(extended.stdout)["build_id"]
+    updated = json.loads(extended.stdout)
+    new_id = updated["build_id"]
+    change, = updated["revisions"]
+    assert (change["source"], change["symbol"], change["changed_dates"]) == ("sina", "600015", ["2026-10-15"])
+    assert (change["previous_collected_at"], change["collected_at"]) == (COLLECTED, later)
+    history = module_cli(DATA, "progress", "--task", updated["task_id"], cwd=workspace, env=provider.env())
+    assert json.loads(history.stdout)["revisions"] == [change]
     assert new_id != old_id
     price_rows = [json.loads(s) for s in pq.read_table(paths / new_id / "derived.parquet")["row_json"].to_pylist()]
     revised = next(row for row in price_rows if row["symbol"] == "600015" and row["date"] == "2026-10-15")
@@ -240,4 +246,129 @@ def test_observed_archive_reuses_across_strategies_extends_and_rebuilds_old_byte
     )
     copied = replay_root / "market_data" / "observed_history" / "builds" / old_id
     assert {p.name: p.read_bytes() for p in copied.iterdir()} == old
+    assert provider.requests == 0
+
+
+def test_cancel_observed_sync_and_resume_verified_windows_in_another_session(observed_workspace):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    workspace, provider = observed_workspace
+    reached, release = Event(), Event()
+    original = provider.market.factor_response
+
+    def pause_first_factor(code, kind):
+        reached.set()
+        release.wait(12)
+        return original(code, kind)
+
+    provider.market.factor_response = pause_first_factor
+    kwargs = {"cwd": workspace, "env": provider.env()}
+    args = ("--strategy", "etf_daily", "--date-axis", "observed_union", "--start", FIRST, "--end", END)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(module_cli, DATA, "sync", *args, "--collected-at", COLLECTED, **kwargs)
+        try:
+            assert reached.wait(15)
+            active = module_cli(DATA, "progress", **kwargs)
+            assert active.returncode == 0, active.stderr
+            task, = json.loads(active.stdout)["tasks"]
+            assert (task["state"], task["strategy_id"], task["data_kind"]) == ("running", "etf_daily", "synthetic")
+            task_id = task["task_id"]
+            detail = json.loads(module_cli(DATA, "progress", "--task", task_id, **kwargs).stdout)
+            assert detail["current"] == {
+                "symbol": "513300", "source": "sina", "start": FIRST, "end": END, "retry": 0,
+            }
+            saved, = detail["saved"]
+            assert (saved["symbol"], saved["source"], saved["start"], saved["end"], saved["rows"]) == (
+                "513300", "tencent", FIRST, END, 6,
+            )
+            cancel = module_cli(DATA, "cancel", "--task", task_id, **kwargs)
+            assert json.loads(cancel.stdout)["status"] == "cancel_requested"
+        finally:
+            release.set()
+        interrupted = first.result()
+    assert interrupted.returncode == 3 and provider.requests == 2
+    receipt = json.loads(interrupted.stdout)
+    assert receipt["status"] == "cancelled" and "build_id" not in receipt
+    assert receipt["task_id"] == task_id
+    provider.calls.clear()
+    provider.requests = 0
+    resumed = module_cli(DATA, "sync", "--strategy", "etf_daily", "--resume", task_id,
+                         "--collected-at", COLLECTED, **kwargs)
+    assert resumed.returncode == 0, resumed.stdout
+    assert provider.calls == [(s, FIRST, END) for s in SYMBOLS[1:]] and provider.requests == 4
+    report = json.loads(resumed.stdout)
+    assert report["status"] == "observed_ready"
+    assert report["task_id"] != task_id
+    history = json.loads(module_cli(DATA, "progress", **kwargs).stdout)["tasks"]
+    assert {t["state"]: t["saved_count"] for t in history} == {"cancelled": 2, "observed_ready": 6}
+    assert history[0]["resumed_from"] == task_id
+
+
+def test_progress_counts_repeated_price_and_factor_failures_without_repeating_successes(observed_workspace):
+    workspace, provider = observed_workspace
+    args = ("--strategy", "etf_daily", "--date-axis", "observed_union", "--start", FIRST, "--end", END)
+    kwargs = {"cwd": workspace, "env": provider.env()}
+    original = provider.market.factor_response
+    provider.market.factor_response = lambda code, kind: b"broken" if code == "sz000066" else original(code, kind)
+    provider.failing.add("600015")
+    for retry in (0, 1):
+        result = module_cli(DATA, "sync", *args, "--collected-at", COLLECTED, **kwargs)
+        assert result.returncode == 3, result.stdout
+        task = json.loads(result.stdout)["task_id"]
+        detail = json.loads(module_cli(DATA, "progress", "--task", task, **kwargs).stdout)
+        assert detail["state"] == "retryable_failure" and detail["saved_count"] == 3
+        assert [(r["symbol"], r["source"], r["retry"]) for r in detail["failed"]] == [
+            ("600015", "tencent", retry), ("000066", "sina", retry),
+        ]
+    provider.failing.clear()
+    provider.market.factor_response = original
+    provider.requests = 0
+    later = "2026-12-02T18:00:00+08:00"
+    recovery = module_cli(DATA, "sync", *args, "--collected-at", later, **kwargs)
+    assert provider.requests == 3
+    task = json.loads(recovery.stdout)["task_id"]
+    detail = json.loads(module_cli(DATA, "progress", "--task", task, **kwargs).stdout)
+    assert [(r["symbol"], r["source"], r["retry"], r["collected_at"]) for r in detail["saved"] if r["retry"]] == [
+        ("600015", "tencent", 2, later), ("000066", "sina", 2, later),
+    ]
+
+
+def test_explicit_bounded_revision_preserves_original_and_labels_only_changed_rows_late(observed_workspace):
+    workspace, provider = observed_workspace
+    kwargs = {"cwd": workspace, "env": provider.env()}
+    args = ("--strategy", "etf_daily", "--date-axis", "observed_union")
+    full = (*args, "--start", FIRST, "--end", END)
+    old = json.loads(module_cli(DATA, "sync", *full, "--collected-at", COLLECTED, **kwargs).stdout)
+    builds = workspace / "PrajnaData" / "market_data" / "observed_history" / "builds"
+    old_files = {p.name: p.read_bytes() for p in (builds / old["build_id"]).iterdir()}
+    provider.calls.clear()
+    corrected, later = "2026-10-15", "2026-12-03T18:00:00+08:00"
+    provider.market.quotes["600015", corrected] = {"close": 2.002}
+    revision = module_cli(DATA, "sync", *args, "--symbols", "600015", "--start", corrected, "--end", "2026-10-16",
+                          "--refresh", "--collected-at", later, **kwargs)
+    assert revision.returncode == 0, (revision.stdout, revision.stderr)
+    report = json.loads(revision.stdout)
+    assert report["request_scope"] == "shared_data_only" and "build_id" not in report
+    assert provider.calls == [("600015", corrected, "2026-10-16")]
+    change, = report["revisions"]
+    assert (change["source"], change["symbol"], change["changed_dates"]) == ("tencent", "600015", [corrected])
+    assert change["previous_sha256"] != change["sha256"] and change["collected_at"] == later
+    provider.requests = 0
+    retained = json.loads(module_cli(DATA, "sync", *full, "--collected-at", later, **kwargs).stdout)
+    assert retained["build_id"] == old["build_id"] and retained["cycle_id"] == old["cycle_id"]
+    assert retained["revisions"] == report["revisions"] and provider.requests == 0
+    new = json.loads(module_cli(DATA, "sync", *full, "--new-cycle", "--collected-at", later, **kwargs).stdout)
+    assert new["build_id"] != old["build_id"] and provider.requests == 0
+    rows = pq.read_table(builds / new["build_id"] / "raw_bars.parquet").to_pylist()
+    stock = {r["date"]: r for r in rows if r["symbol"] == "600015"}
+    assert sorted(stock) == OBSERVATIONS["600015"]
+    assert (stock[corrected]["close"], stock[corrected]["available_at"]) == (2.002, later)
+    assert stock["2026-10-16"]["available_at"] == "2026-10-16T15:00:00+08:00"
+    assert {p.name: p.read_bytes() for p in (builds / old["build_id"]).iterdir()} == old_files
+    assert new["revisions"] == report["revisions"]
+    for build in (old, new):
+        replay = module_cli(DATA, "rebuild", "--build", build["build_id"], "--replay-data-root", workspace / "copy",
+                            **kwargs)
+        assert replay.returncode == 0, replay.stdout
     assert provider.requests == 0

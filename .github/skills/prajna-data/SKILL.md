@@ -166,3 +166,22 @@ credentials, full Build IDs, and Trailing information from Discovery reports.
 Treat a blocked requirement as blocked: do not shorten its interval, silently
 change vendors or price basis, fill missing observations, or add ad-hoc scraping
 or provider fallbacks to research scripts.
+
+## Observed acquisition tasks (trusted operator)
+
+- In the same external workspace, run `prajna-data progress` to find the
+  strategy, task ID, query interval and state. Inspect
+  `prajna-data progress --task ID` for the current symbol, Tencent/Sina
+  source, window, retry count, saved coverage, failed attempts and revisions.
+  Saved windows are query receipts, **not** proof that every date traded.
+- `prajna-data cancel --task ID` requests a stop at the next window boundary.
+  Check the state again: a request is not a completed cancellation. Resume
+  with `prajna-data sync --strategy etf_daily --resume ID` (use the original
+  strategy and source). Report the new task ID and the prior one. Do not
+  treat cancelled, interrupted or failed tasks as strategy-ready.
+- Ordinary observed sync reuses compatible saved windows. Only to explicitly
+  check a correction, use e.g. `prajna-data sync --strategy etf_daily --date-axis observed_union --symbols 513300 --start 2026-10-12 --end 2026-10-20 --refresh`.
+  This updates the shared archive only. Report revision dates and acquisition
+  timestamps to the operator; compare versions by separate replay, never
+  change an existing account or research result. Do not give the task journal
+  or trusted archive to Discovery.

@@ -53,7 +53,7 @@ def _overlap(data, records, projection):
             }
 
 
-def publish_cycle(lake, assembled, report, *, strategy_id, clock, new_cycle):
+def publish_cycle(lake, assembled, report, *, strategy_id, clock, cycle_request_id):
     """Caller holds the same writer lock from acquisition through projection and publication."""
     records = cycle_records(lake, strategy_id)
     universe = assembled[1]["universe"]
@@ -61,7 +61,11 @@ def publish_cycle(lake, assembled, report, *, strategy_id, clock, new_cycle):
         latest = records[-1]
         if latest["data_kind"] != report["data_kind"]:
             raise ValueError("Cannot use synthetic and real data in the same research cycle.")
-        if not new_cycle:
+        if cycle_request_id is not None:
+            for prior in records:
+                if prior["cycle_request_id"] == cycle_request_id:
+                    return {**prior, "cycle_action": "resumed"}
+        else:
             retained = {**latest, "cycle_action": "retained", "clock_changed": latest["observed_signal_clock"] != clock}
             if retained["clock_changed"] or set(universe) != set(latest["universe"]):
                 retained.update(
@@ -76,6 +80,7 @@ def publish_cycle(lake, assembled, report, *, strategy_id, clock, new_cycle):
         return {"build_id": build_id, **projection}
     body = {
         "scope": "observed", "data_kind": report["data_kind"], "strategy_id": strategy_id,
+        "cycle_request_id": cycle_request_id,
         "created_at": report["collected_at"], "previous_cycle_id": records[-1]["cycle_id"] if records else None,
         "validation_overlap": list(_overlap(lake.parent, records, projection)),
         "build_id": build_id, "universe": universe, **projection,
