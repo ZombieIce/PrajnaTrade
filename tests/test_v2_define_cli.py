@@ -34,6 +34,9 @@ def test_pool_and_frequency_preview_then_confirm_a_registry_accepted_package(tmp
     assert preview.returncode == 0, preview.stderr
     plan = json.loads(preview.stdout)
     assert plan["status"] == "preview"
+    for term in ("Discovery 数据", "Validation 数据", "策略代码"):
+        assert term in preview.stdout
+    assert "display_labels" not in plan["manifest"]
     assert plan["manifest"]["data_requirements"][0]["date_axis"] == "observed_union"
     assert plan["effective_config"]["initial_cash"] == 1_000_000
     assert plan["effective_config"]["transaction_cost_bps"] == 5

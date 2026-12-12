@@ -83,7 +83,9 @@ def test_simulated_step_is_funded_from_the_approved_release_and_never_becomes_fo
     assert step["as_of_session"] == "2026-11-26"
     assert step["release_id"] == release["release_id"]
     assert step["candidate_digest"] == release["candidate_digest"]
-    day, = shadow(tmp_path, "report", *replay)["days"]
+    report = shadow(tmp_path, "report", *replay)
+    assert report["display_labels"]["strategy_code"] == "策略代码"
+    day, = report["days"]
     assert day["candidate"]["strategy_state"] == DAYS[-1]
     for side, lots in (("candidate", [1500, 1500, 0]), ("benchmark", [1000, 1000, 1000])):
         assert day[side]["attempt"]["signal_date"] == DAYS[-1]

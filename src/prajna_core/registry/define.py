@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import yaml
 
 from prajna_core.contracts import DataRequirement, MonthlyEqualWeightBenchmark, StrategyManifest
+from prajna_core.display import daily_report_json
 from prajna_core.workspace import resolve_workspace
 
 from .defaults import (
@@ -135,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(
-        json.dumps(
+        daily_report_json(
             {
                 "status": "created" if args.confirm else "preview",
                 "manifest": declaration,
@@ -157,7 +158,6 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 },
             },
-            sort_keys=True,
         )
     )
     return 0

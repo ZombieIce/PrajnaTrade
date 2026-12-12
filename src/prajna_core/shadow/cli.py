@@ -4,6 +4,7 @@ import argparse
 import sqlite3
 
 from prajna_core.contracts.schema import canonical_json
+from prajna_core.display import daily_report_json
 from prajna_core.registry import IsolationUnavailable, RunnerLimits
 from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 from prajna_core.workspace import resolve_workspace
@@ -40,7 +41,7 @@ def main(argv=None):
                                     limits=RunnerLimits.parse_overrides(args.worker_limits))
         else:
             result = account.advance(args.build, through=args.through, limits=RunnerLimits.parse_overrides(args.worker_limits))
-        print(canonical_json(result))
+        print(daily_report_json(result) if args.command == "report" else canonical_json(result))
         return 3 if result.get("update_status") == "market_incomplete" else 0
     except (IsolationUnavailable, WorkerLimitExceeded) as error:
         print(canonical_json({

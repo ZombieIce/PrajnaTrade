@@ -435,7 +435,7 @@ def test_discover_refuses_an_unknown_development_snapshot_before_running_researc
     code, report = data_cli(workspace, None, "--dev-snapshot", "0" * 64, "--run", "etf-daily", "--script", script,
                             command="discover")
     assert code == 2, report
-    assert report["status"] == "error" and "Unknown Development snapshot" in report["error"]
+    assert report["status"] == "error" and "找不到 Discovery 数据快照" in report["error"]
     assert not (workspace / "PrajnaData/research_runs").exists()
 
 

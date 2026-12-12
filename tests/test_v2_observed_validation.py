@@ -134,6 +134,12 @@ def test_validation_cold_accounts_preserve_prior_close_history_and_normal_expiri
     assert result["status"] == "completed" and result["data_kind"] == "synthetic"
     assert_hex(result["validation_receipt_id"])
     report = operator(tmp_path, "report", "--receipt", result["validation_receipt_id"])
+    lookup = module_cli(DATA, "runs", "--strategy", "funds", cwd=tmp_path)
+    assert json.loads(lookup.stdout)["display_labels"] == report["display_labels"] == {
+        "development": "Discovery 数据", "trailing": "Validation 数据", "strategy_code": "策略代码",
+    }
+    for path in ("research_receipts/first.json", "research_runs/first/comparison.json"):
+        assert "display_labels" not in json.loads((tmp_path / "PrajnaData" / path).read_bytes())
     assert report["scoring_sessions"] == days[21:]
     assert report["warmup_sessions"] == {"bars": days[18:20]}
     assert report["candidate"]["strategy_state"] == days[20]
@@ -156,7 +162,6 @@ def test_validation_cold_accounts_preserve_prior_close_history_and_normal_expiri
     assert report["comparison"]["relative_return"] == pytest.approx(-4/30)
     assert report["candidate_digest"] == frozen["candidate_digest"]
     assert operator(tmp_path, *args) == result
-    lookup = module_cli(DATA, "runs", "--strategy", "funds", cwd=tmp_path)
     assert json.loads(lookup.stdout)["runs"] == [discovery]
     # Discovery remains unable to read the operator's persisted Validation report.
     probe = tmp_path / "probe.py"

@@ -97,6 +97,7 @@ def test_saved_observed_choice_previews_bounded_search_without_contacting_source
                          cwd=workspace, env=provider.env())
     assert preview.returncode == 0, (preview.stdout, preview.stderr)
     report = json.loads(preview.stdout)
+    assert report["display_labels"]["development"] == "Discovery 数据"
     assert report["query_interval"] == {"start": "1990-01-01", "end": "2026-11-30"}
     assert report["query_basis"] == "provider_probe"
     assert report["query_is_coverage_evidence"] is False

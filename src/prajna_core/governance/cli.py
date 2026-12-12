@@ -4,6 +4,7 @@ import argparse
 import sqlite3
 
 from prajna_core.contracts.schema import canonical_json
+from prajna_core.display import daily_report_json
 from prajna_core.registry import RunnerLimits
 from prajna_core.workspace import resolve_workspace
 
@@ -62,7 +63,7 @@ def main(argv=None):
             else:
                 release = store.release(args.release)
             result = {"status": "approved_tracking", **release.to_json()}
-        print(canonical_json(result))
+        print(daily_report_json(result) if args.command == "report" else canonical_json(result))
         if result["status"] == "error":
             return 2
         return 3 if args.command == "run" and result["status"] in {"blocked", "warning"} else 0

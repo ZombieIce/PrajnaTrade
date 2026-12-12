@@ -1,7 +1,7 @@
 """Operator CLI for automatic Strategy Package history and isolated Discovery.
 
 ``plan`` is read-only. ``sync`` acquires missing history, grades it, and
-materializes one Development projection. ``discover`` runs a research script
+materializes Discovery data. ``discover`` runs a research script
 in the OS-isolated Discovery boundary over that projection only.
 """
 
@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from prajna_core.display import daily_display
 from prajna_core.registry.defaults import CASH_SETTINGS, package_defaults
 from prajna_core.workspace.roots import resolve_workspace
 
@@ -169,18 +170,18 @@ def _discover(roots, args) -> dict:
     if args.variant is not None and not re.fullmatch(r"[a-z0-9_-]+", args.variant):
         raise ValueError("--variant must be a lower-case research name.")
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot or "") or not re.fullmatch(r"[a-z0-9_-]+", args.run):
-        raise ValueError("--dev-snapshot must be a Development ID and --run a lower-case run name.")
+        raise ValueError("--dev-snapshot 须为 Discovery 数据 ID，--run 须为小写运行名。")
     if args.replay_run is not None and (args.strategy is None or args.cycle is not None or args.run == args.replay_run):
         raise ValueError("--replay-run requires --strategy, the exact --dev-snapshot and a new --run, not --cycle.")
     data = roots.data.resolve()
     dev = data / "dev_snapshots"
     selected = dev / args.dev_snapshot
     if not (selected / "projection.json").is_file():
-        raise ValueError(f"Unknown Development snapshot: {args.dev_snapshot}")
+        raise ValueError(f"找不到 Discovery 数据快照： {args.dev_snapshot}")
     checked = ML4TResearchAdapter(selected, expected_id=args.dev_snapshot)
     kind = checked.projection.quality_metadata["data_kind"]
     if kind not in {"synthetic", "real"}:
-        raise ValueError("Invalid Development provenance.")
+        raise ValueError("Discovery 数据来源无效。")
     research = data / "research_runs"
     published = data / "knowledge" / "published"
     receipts = data / "research_receipts"
@@ -313,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
                        ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
-                       ("discover", "Run isolated Discovery on one Development projection")):
+                       ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
         command = commands.add_parser(name, help=text)
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
@@ -356,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--run", required=True, help="Own research run name under research_runs/")
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
-            mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            mode.add_argument("--strategy", help="用 Discovery 数据回放策略代码和基准")
             command.add_argument("--resume", action="store_true", help="Resume this --run with the same grid and inputs")
             command.add_argument("--max-variants", type=int, help="Pause after attempting this many queued variants")
             command.add_argument("--jobs", type=int, help="Concurrent Discovery workers (default cap: 2)")
@@ -407,10 +408,13 @@ def main(argv: list[str] | None = None) -> int:
                     roots.data, args.strategy, args.cycle, args.dev_snapshot,
                 )
             report = _discover(roots, args)
+            if args.grid is not None and report["status"] != "error":
+                report = daily_display(report)
         elif args.command == "runs":
             from prajna_core.data.research_cycles import find_runs
 
             report = find_runs(roots.data, args.strategy, variant=args.variant, cycle_id=args.cycle, run=args.run)
+            report = daily_display(report)
         elif args.command == "cycles":
             from prajna_core.data.research_cycles import cycle_records
 
@@ -496,12 +500,14 @@ def main(argv: list[str] | None = None) -> int:
                 report = auto_history.sync_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
                 )
-            report = {"strategy_id": args.strategy, "effective_config": config, "config_sources": sources, **report}
+            report = daily_display({
+                "strategy_id": args.strategy, "effective_config": config, "config_sources": sources, **report,
+            })
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
         report = {"status": "error", "stage": args.command, "error": str(error)}
-    print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii="display_labels" not in report))
     return EXIT_CODES.get(report["status"], 2)
 
 

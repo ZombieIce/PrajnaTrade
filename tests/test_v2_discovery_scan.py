@@ -34,6 +34,7 @@ def test_preview_validates_explicit_names_and_cartesian_parameters_before_execut
     names = [f"pct{i}_rebalance" for i in range(2, 21, 2)]
     result = scan(workspace, "sweep", RANGE, "--preview", "--names", *names)
     assert result["status"] == "planned" and result["count"] == 10
+    assert result["display_labels"]["strategy_code"] == "策略代码"
     assert [v["variant"] for v in result["variants"]] == names
     assert result["variants"][-1]["parameters"] == {"threshold_pct": 20, "max_retries": 3}
     grid = {"threshold_pct": [5, 10, 15], "max_retries": [0, 1, 2], "window": [1, 3, 7]}
