@@ -44,7 +44,7 @@ def observed_workspace(tmp_path):
 
 def test_mixed_basket_build_uses_observations_not_an_exchange_calendar(observed_workspace):
     workspace, provider = observed_workspace
-    result = module_cli(DATA, "sync", "--strategy", "etf_daily", "--date-axis", "observed_union",
+    result = module_cli(DATA, "sync", "--strategy", "etf_daily",
                         "--start", FIRST, "--end", END, "--collected-at", COLLECTED,
                         cwd=workspace, env=provider.env())
     assert result.returncode == 0, (result.stdout, result.stderr)

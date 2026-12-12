@@ -56,13 +56,16 @@ the path. Never use recursive chmod or replace a user link.
    Repeat the same explicit symbols and dates to preview that shared-data
    update; it is separate from the full Strategy Package's readiness.
 
-   **Explicit exploratory mode.** If the user chooses the observed-day axis,
-   append `--date-axis observed_union` to `plan` or `sync`. To keep that choice
-   for the strategy, set `date_axis: observed_union` on its `DataRequirement`
-   with the user's approval. Do not enable it automatically after an authority
-   failure. This mode accepts supported Shanghai/Shenzhen ETFs and main-board
-   stocks in one daily basket; the declared market and legacy authority
-   requirements are not silently changed.
+   **Date axis.** New daily definitions and new requests without a selection
+   default to `observed_union`: collect quotes and factors without querying
+   exchange disclosures. Check `effective_config` and `config_sources`.
+   `--date-axis authority` or `--date-axis observed_union` overrides the
+   manifest for this request only, then the workspace and platform defaults
+   apply if unset. Do not switch axes as error recovery, or rewrite existing
+   packages. A missing selector on an archived requirement still means
+   authority; use `receipt` or `rebuild` to read that original evidence.
+   Observed requests accept supported Shanghai/Shenzhen ETFs and main-board
+   stocks in one daily basket.
 
    ```bash
    python -m prajna_core.data sync --strategy mixed_daily --date-axis observed_union \

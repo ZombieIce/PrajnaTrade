@@ -13,6 +13,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
+from prajna_core.registry.defaults import CASH_SETTINGS, package_defaults
 from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
@@ -104,20 +105,29 @@ def _discover(roots, args) -> dict:
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.governance import ValidationPolicy
 
-        if args.policy is None:
-            raise ValueError("Strategy Discovery requires --policy")
-        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        package = _package(roots, args.strategy)
+        axis = checked.projection.quality_metadata.get("date_axis", "authority")
+        if args.policy is None and axis != OBSERVED_AXIS:
+            raise ValueError("Authority Strategy Discovery requires --policy")
+        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8")) if args.policy else {}
         if not isinstance(policy_data, dict):
             raise ValueError("Discovery policy requires a JSON object")
+        request = {key: policy_data[key] for key in CASH_SETTINGS if key in policy_data}
+        request.update({key: vars(args)[key] for key in CASH_SETTINGS if vars(args)[key] is not None})
+        config, sources = package_defaults(roots.root, package, request)
+        if config["date_axis"] != axis:
+            config["date_axis"], sources["date_axis"] = axis, "projection"
+        policy_data.update({key: config[key] for key in CASH_SETTINGS})
+        if axis == OBSERVED_AXIS:
+            policy_data.setdefault("runtime_revision", "observed-open-lot-v1")
         try:
             policy = ValidationPolicy(**policy_data)
         except TypeError:
             raise ValueError("Invalid Discovery replay policy fields") from None
-        package = _package(roots, args.strategy)
         source = None
     else:
-        if args.policy is not None:
-            raise ValueError("--policy applies only to Strategy Package Discovery")
+        if args.policy is not None or any(vars(args)[key] is not None for key in CASH_SETTINGS):
+            raise ValueError("--policy and cost settings apply only to Strategy Package Discovery")
         source = Path(args.script).read_text(encoding="utf-8")
         published.mkdir(mode=0o700, parents=True, exist_ok=True)
     research.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -131,6 +141,7 @@ def _discover(roots, args) -> dict:
         with _new_run(run):
             if args.strategy is not None:
                 comparison = discover_strategy(package, checked, policy)
+                comparison.update(effective_config=config, config_sources=sources)
                 write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
                 receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
             else:
@@ -188,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
+            for key in CASH_SETTINGS:
+                command.add_argument("--" + key.replace("_", "-"), type=float)
             command.add_argument("--timeout", type=float, default=300)
             continue
         command.add_argument("--strategy", required=True, help="Strategy Package ID from prajna-define")
@@ -195,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="Optional archived authority evidence for offline/replay use (JSON)")
         command.add_argument("--symbols", nargs="+", help="Target these symbols without changing the Strategy Package")
         command.add_argument("--date-axis", choices=("authority", "observed_union"),
-                             help="Choose observed sessions explicitly; defaults to the Strategy Package")
+                             help="Override the Strategy Package for this request; unselected new requests use observed_union")
         command.add_argument("--start", help="Inclusive target start, YYYY-MM-DD (requires --end)")
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
@@ -242,7 +255,11 @@ def main(argv: list[str] | None = None) -> int:
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
-            axis = args.date_axis or declared.date_axis
+            request = {"date_axis": args.date_axis} if args.date_axis is not None else {}
+            config, sources = package_defaults(roots.root, package, request)
+            if args.start is not None:
+                config["history_range"], sources["history_range"] = target.to_json(), "request"
+            axis = config["date_axis"]
             requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target, date_axis=axis)
             if refresh and (axis != "observed_union" or not args.start):
                 raise ValueError("--refresh requires observed_union and explicit --start and --end.")
@@ -286,7 +303,7 @@ def main(argv: list[str] | None = None) -> int:
                 report = auto_history.sync_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
                 )
-            report = {"strategy_id": args.strategy, **report}
+            report = {"strategy_id": args.strategy, "effective_config": config, "config_sources": sources, **report}
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
