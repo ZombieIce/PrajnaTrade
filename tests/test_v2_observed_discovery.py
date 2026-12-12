@@ -297,7 +297,7 @@ def test_observed_monthly_axis_does_not_acquire_a_new_session_from_a_late_only_b
         "from prajna_core.contracts import TargetAllocationIntent\n"
         "def decide(context, state, params):\n"
         f"    signal = context.signal_date == {DAYS[1]!r}\n"
-        f"    return TargetAllocationIntent(weights={{{SZSE!r}: .5}} if signal else None), state\n"
+        f"    return TargetAllocationIntent(weights={{{SZSE!r}: .5, 'CASH': .5}} if signal else None), state\n"
     )
     updated = _recovered_session(workspace, provider, "monthly", only_late=True, same_day=same_day)
     assert updated["common_interval"]["sessions"] == 20  # trusted retrospective union remains inspectable
