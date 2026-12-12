@@ -83,6 +83,8 @@ class PrajnaTradeAShareAdapter(DecisionRuntime):
                 monthly_deferral=observed.get("monthly_deferral"),
             )
             intent, state = self.decide(context, state, history=(history_by_session or {}).get(day))
+            if intent.target_amounts is not None:
+                raise ValueError("Absolute money targets require observed_union")
             if (
                 intent.fixed_amounts is not None or intent.purpose_orders is not None
             ) and execution_rule_version != legacy_v1.ACTUAL_OPEN_LOT_RULES:

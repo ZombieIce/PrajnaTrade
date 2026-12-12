@@ -189,11 +189,7 @@ class RestrictedRunner:
         except (KeyError, TypeError, ValueError):
             raise PluginExecutionError("invalid_decision_response") from None
         symbols = {symbol for item in package.manifest.data_requirements for symbol in item.universe}
-        if (
-            (intent.weights and set(intent.weights) - {*symbols, "CASH"})
-            or (intent.fixed_amounts and set(intent.fixed_amounts) - symbols)
-            or (intent.purpose_orders and set(intent.purpose_orders) - symbols)
-        ):
+        if intent.assets - symbols:
             raise PluginExecutionError("decision_outside_universe")
         return intent, state
 

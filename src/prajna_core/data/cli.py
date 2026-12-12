@@ -109,7 +109,9 @@ def _discovery_policy(root, package, axis, args):
         config["date_axis"], sources["date_axis"] = axis, "projection"
     policy_data.update({key: config[key] for key in CASH_SETTINGS})
     if axis == OBSERVED_AXIS:
-        policy_data.setdefault("runtime_revision", "observed-open-lot-v1")
+        from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION
+
+        policy_data.setdefault("runtime_revision", OBSERVED_EXECUTION)
     try:
         policy = ValidationPolicy(**policy_data)
     except TypeError:

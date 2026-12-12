@@ -4,7 +4,12 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 from prajna_core.adapters.observed_decisions import ObservedDecisionGroups
-from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
+from prajna_core.adapters.observed_replay import (
+    OBSERVED_EXECUTION,
+    OBSERVED_VALUATION,
+    ObservedPanel,
+    run_observed,
+)
 from prajna_core.adapters.research_replay import (
     authorized_history,
     decision_policy,
@@ -86,7 +91,9 @@ def _checked_identity(decision, manifest, projection, policy, options, expected)
         "options": options,
     }
     if projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
-        binding.update(execution="observed-open-lot-v1", valuation="observed-adjusted-endpoints-v1")
+        # Only a checked archival replay requests a pre-daily-feedback identity.
+        execution = "observed-open-lot-v1" if expected is not None else OBSERVED_EXECUTION
+        binding.update(execution=execution, valuation=OBSERVED_VALUATION)
     identity = digest(binding)
     if expected is not None and identity != expected:
         raise ValueError("Research identity differs from the original run; restore the original package and policy.")
@@ -210,6 +217,7 @@ def _discover_observed(package, dev, policy, kind, expected_identity):
     }
     identity = _checked_identity(decision, manifest, projection, policy, options, expected_identity)
     runner.check_available()
+    options["legacy"] = expected_identity is not None
     candidate = run_observed(
         panel, decision=decision, benchmark=None, history_counts=history_counts(package),
         decision_groups=groups, **options,

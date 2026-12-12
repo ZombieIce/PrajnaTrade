@@ -48,6 +48,7 @@ class ObservedDecisionGroups:
         next_state = {} if state is None else dict(state)
         evaluated = False
         allocations, orders, fixed, decision_targets = {}, {}, {}, set()
+        amounts = {}
         rule = None
         for group in self._groups:
             missing_current = sorted(group.inputs - current.keys())
@@ -74,14 +75,12 @@ class ObservedDecisionGroups:
             intent, next_state[group.name] = decision(group_context, next_state.get(group.name),
                                                      history=group_history)
             evaluated = True
-            if intent.weights is None and intent.purpose_orders is None:
+            if intent.to_legacy() is None:
                 continue
-            assets = (set(intent.weights or {}) - {"CASH"}) | set(intent.fixed_amounts or {}) | set(
-                intent.purpose_orders or {}
-            )
-            if assets - group.targets:
+            if intent.assets - group.targets:
                 raise ValueError("Observed decision returned a target outside its group")
-            intent_rule = intent.weights is not None, intent.purpose, intent.cycle
+            mode = "weights" if intent.weights is not None else "targets" if intent.target_amounts else "orders"
+            intent_rule = mode, intent.purpose, intent.cycle
             if rule is not None and rule != intent_rule:
                 raise ValueError("Observed decision groups returned incompatible intent types or schedules")
             rule = intent_rule
@@ -89,7 +88,10 @@ class ObservedDecisionGroups:
             allocations.update((s, w) for s, w in (intent.weights or {}).items() if s != "CASH")
             fixed.update(intent.fixed_amounts or {})
             orders.update(intent.purpose_orders or {})
-        if orders:
+            amounts.update(intent.target_amounts or {})
+        if amounts:
+            combined = TargetAllocationIntent(target_amounts=amounts, purpose=rule[1], cycle=rule[2])
+        elif orders:
             combined = TargetAllocationIntent(purpose_orders=orders)
         elif rule is not None:
             invested = fsum(allocations.values())

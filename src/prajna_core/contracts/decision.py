@@ -106,12 +106,30 @@ class TargetAllocationIntent:
     cycle: str | None = None
     fixed_amounts: Mapping[str, float] | None = None
     purpose_orders: Mapping[str, FrozenJson] | None = None
+    target_amounts: Mapping[str, float] | None = None
+    clear: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.purpose, str) or self.purpose not in PURPOSES or (
             self.cycle is not None and not isinstance(self.cycle, str)
         ):
             raise ValueError("Invalid allocation purpose or cycle")
+        if type(self.clear) is not bool:
+            raise ValueError("clear must be a boolean")
+        if self.target_amounts is not None or self.clear:
+            if any(item is not None for item in (self.weights, self.fixed_amounts, self.purpose_orders)):
+                raise ValueError("Amount targets and clear are independent allocation instructions")
+            if self.clear:
+                if self.target_amounts is not None:
+                    raise ValueError("Cannot combine clear with amount targets")
+                # A full exit has the existing canonical cash-only representation.
+                object.__setattr__(self, "weights", MappingProxyType({"CASH": 1.0}))
+                return
+            amounts = _amounts(self.target_amounts, "target_amounts", allow_cash=False)
+            if not amounts:
+                raise ValueError("target_amounts must name at least one asset")
+            object.__setattr__(self, "target_amounts", amounts)
+            return
         if self.purpose_orders is not None:
             if (
                 self.weights is not None or self.fixed_amounts is not None
@@ -146,6 +164,14 @@ class TargetAllocationIntent:
         elif self.fixed_amounts is not None or self.cycle is not None or self.purpose != "rebalance":
             raise ValueError("A hold has no allocation fields")
 
+    @property
+    def assets(self) -> set[str]:
+        """Every explicit asset reference, including zero targets and reductions."""
+        return (
+            (set(self.weights or {}) - {"CASH"}) | set(self.fixed_amounts or {})
+            | set(self.target_amounts or {}) | set(self.purpose_orders or {})
+        )
+
     @classmethod
     def from_legacy(
         cls, output: object, *, signal_date: str, symbols: Sequence[str]
@@ -155,6 +181,12 @@ class TargetAllocationIntent:
             return cls()
         if not isinstance(output, Mapping):
             raise ValueError("Strategy output must be a mapping or None")
+        if "target_amounts" in output:
+            amounts = output["target_amounts"]
+            if (set(output) - {"target_amounts", "purpose", "cycle", "plugin_state"}
+                    or not isinstance(amounts, Mapping) or set(amounts) - set(symbols)):
+                raise ValueError("Invalid target_amounts or assets outside the pool")
+            return cls(target_amounts=amounts, purpose=output.get("purpose", "rebalance"), cycle=output.get("cycle"))
         if "purpose_orders" in output:
             orders = output["purpose_orders"]
             if set(output) - {"purpose_orders", "plugin_state"} or not isinstance(orders, Mapping):
@@ -187,6 +219,8 @@ class TargetAllocationIntent:
     def to_legacy(self) -> dict[str, JsonValue] | None:
         if self.purpose_orders is not None:
             return {"purpose_orders": json_value(self.purpose_orders)}
+        if self.target_amounts is not None:
+            return {"target_amounts": dict(self.target_amounts), "purpose": self.purpose, "cycle": self.cycle}
         if self.weights is None:
             return None
         result: dict[str, JsonValue] = {"weights": dict(self.weights), "purpose": self.purpose}

@@ -72,6 +72,45 @@ and freeze their inputs; `to_json()` returns detached JSON primitives.
   deadline/provenance evidence and any blocking alerts, including when a higher
   priority lifecycle status takes precedence.
 
+### Observed daily ledger
+
+For `observed_union`, the trusted caller supplies only authorized sessions and
+bars to `ObservedPanel`. Each fresh `ObservedReplay` owns one empty account and
+one decision state. Pass the same prices, costs, clock and capital to the
+candidate and the independent benchmark. `run_observed` runs these same
+`step()` transitions to completion. A step returns the settled `equity` point,
+`attempt`, `fills`, next `signal`, `strategy_state` and skipped decisions.
+A failed step invalidates the instance; start again with the same frozen
+inputs. `result()` refuses an interrupted or unfinished interval.
+
+By default the first signal comes from the first eligible scoring close.
+When `score_start` is given, preceding dates in the **already authorized**
+panel are history, not scored days. Only the immediately preceding close, if
+timely at the frozen cutoff, can submit an intent for the first scoring
+opening. No trades, holdings or strategy state carry from another account.
+Without a next authorized opening the batch does not solicit another order.
+
+`observed-open-lot-v2` converts target weights and sparse absolute
+`target_amounts` at raw opening prices, flooring to 100-share lots. An omitted
+amount target leaves that position alone; zero exits it. `clear=True` is
+canonical CASH-only allocation. Portfolio reductions sell core then swing
+lots; native fees and slippage apply per order. Incremental `purpose_orders`
+still select one book per symbol and amount; legacy `fixed_amounts` remain buy
+budgets, not desired position values. An amount remainder below one lot is
+not a failed executable target. A missing opening, an unfunded lot or an
+unfilled executable quantity never qualifies as a completed group. Orders
+expire after this single attempt. A partial basket can still have a complete
+return series. Missing required marks or adjusted endpoints suppress complete
+performance. The adjusted ledger never contributes spendable cash.
+
+Read `context.previous_order_attempted` once per distinct `date`: it includes
+`signal_date`, actual `fills`, `shares`, `cash`, `lot_orders`, `expired`,
+`batch_complete` and raw `opening_prices` for the requested legs with quotes,
+**including legs already at their target**. The last attempt remains visible
+on a hold. Never substitute a carried close for an absent open. Strategies,
+not the matcher, own retry counts and anchor policy. Checked pre-cycle
+replays preserve the historical v1 feedback and receipt layout.
+
 ### Development materialization and Discovery research
 
 `prajna_core.data.development.materialize_dev_build(data_root, build_id=...,

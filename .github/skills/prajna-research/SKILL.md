@@ -185,6 +185,22 @@ not carry into a later session. A held valuation may carry a known close at
 most five observed sessions. Missing inputs are not zeros, and an incomplete
 curve does not report a full-interval return or relative score.
 
+For these daily runs, return one `TargetAllocationIntent` per close:
+`()` to hold, `(weights={"513300": .5, "CASH": .5})` for portfolio weights,
+`(target_amounts={"513300": 20000})` for an absolute position value, or
+`(purpose_orders={"513300": {"side": "buy", "amount": 5000, "purpose": "core"}})`
+for an incremental order (use `sell` for a reduction). Amount targets leave
+omitted assets alone; zero exits that asset. `(clear=True)` exits all owned
+legs. Do not use legacy `fixed_amounts` as target values. The platform sizes
+whole lots at the opening; fees and slippage reduce purchasing power.
+
+Read `context.previous_order_attempted` by distinct attempt `date`, not by
+decision count. Check `batch_complete`, `expired`, `lot_orders`, actual
+`fills`, `cash`, `shares` and `opening_prices` (including satisfied legs).
+A normal sub-lot remainder can be complete. Missing quotes cannot reset
+reference prices. A hold may see the same attempt again. Compare both
+accounts in `comparison.json`; only the strategy can decide to resubmit.
+
 Observed decisions receive PIT raw bars only. The restricted context has
 `calendar_cursors["observed_inputs"]` (actual bars visible on that common
 signal date, missing same-session symbols, and per-symbol history shortfalls).
