@@ -164,3 +164,25 @@ def test_strategies_cannot_select_installation_sources(tmp_path, unsafe):
     result = prepare(tmp_path)
     assert result.returncode == 2 and "version ranges" in json.loads(result.stdout)["error"]
     assert not (tmp_path / ".prajna/environments").exists()
+
+
+@pytest.mark.parametrize(("parent_mode", "cache_mode"), [(0o777, None), (0o700, 0o755)])
+def test_preparation_refuses_untrusted_storage_without_changing_permissions(tmp_path, parent_mode, cache_mode):
+    (tmp_path / "PrajnaStrategies").mkdir()
+    result = module_cli(DEFINE, "--pool", "511260", "--frequency", "1d", "--confirm", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    parent = tmp_path / ".prajna"
+    parent.mkdir()
+    parent.chmod(parent_mode)
+    cache = parent / "environments"
+    if cache_mode:
+        cache.mkdir()
+        cache.chmod(cache_mode)
+    rejected = prepare(tmp_path)
+    assert rejected.returncode == 2 and "permissions" in json.loads(rejected.stdout)["error"]
+    assert parent.stat().st_mode & 0o777 == parent_mode
+    if cache_mode:
+        assert cache.stat().st_mode & 0o777 == cache_mode
+        assert not list(cache.iterdir())
+    else:
+        assert not cache.exists()

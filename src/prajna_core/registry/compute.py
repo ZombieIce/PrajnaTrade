@@ -141,8 +141,16 @@ def _store(root, *, create):
         if create:
             directory.mkdir(mode=0o700, exist_ok=True)
         info = directory.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError(f"Expected a private, operator-owned directory: {directory}")
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError(f"Expected a direct, operator-owned directory: {directory}")
+        # A standalone defaults.json can predate Setup. Its parent may be
+        # readable, never writable by others. Do not change user permissions.
+        allowed = 0o700
+        if directory == store.parent and not (directory / "workspace.json").exists():
+            allowed = 0o755
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & ~allowed or mode & 0o700 != 0o700:
+            raise ValueError(f"Unsafe compute storage permissions: {directory}; check prajna-setup verify")
     return store
 
 
