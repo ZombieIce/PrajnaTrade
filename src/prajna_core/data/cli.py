@@ -96,13 +96,15 @@ def _discovery_policy(root, package, axis, args):
     config, sources = package_defaults(root, package, request)
     if legacy_slip:
         sources["slippage_bps"] = "legacy_policy"
-    # Pre-defaults packages omitted the date axis. Their original isolated
-    # stdlib runtime had no library lock. Never fall back from a requested lock.
-    legacy_stdlib = (
+    # Only an explicit, verified pre-cycle replay can disambiguate an old
+    # observed declaration from an otherwise identical new definition.
+    stdlib_compatible = (
         complete_policy and not overrides and args.environment_lock is None
-        and sources["date_axis"] != "strategy"
         and not {"requirements.txt", STRATEGY_DEFAULTS}.intersection(package.sources)
     )
+    if args.replay_run is not None and not stdlib_compatible:
+        raise ValueError("--replay-run requires the original complete policy, no overrides, dependencies or lock.")
+    legacy_stdlib = stdlib_compatible and (sources["date_axis"] != "strategy" or args.replay_run is not None)
     if config["date_axis"] != axis:
         config["date_axis"], sources["date_axis"] = axis, "projection"
     policy_data.update({key: config[key] for key in CASH_SETTINGS})
@@ -144,6 +146,8 @@ def _discover(roots, args) -> dict:
         raise ValueError("--variant must be a lower-case research name.")
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot or "") or not re.fullmatch(r"[a-z0-9_-]+", args.run):
         raise ValueError("--dev-snapshot must be a Development ID and --run a lower-case run name.")
+    if args.replay_run is not None and (args.strategy is None or args.cycle is not None or args.run == args.replay_run):
+        raise ValueError("--replay-run requires --strategy, the exact --dev-snapshot and a new --run, not --cycle.")
     data = roots.data.resolve()
     dev = data / "dev_snapshots"
     selected = dev / args.dev_snapshot
@@ -159,14 +163,20 @@ def _discover(roots, args) -> dict:
     for parent in (research, published, receipts):
         if parent.resolve() != parent or any((path / ".git").exists() for path in (parent, *parent.parents)):
             raise ValueError("Discovery roots must be direct directories outside Git.")
+    target_receipt = receipts / f"{args.run}.json"
+    if target_receipt.exists() or target_receipt.is_symlink():
+        raise ValueError("Existing research receipt: select a fresh --run.")
     if args.strategy is not None:
-        from prajna_core.data.research_cycles import selection_digest
+        from prajna_core.data.research_cycles import legacy_comparison, selection_digest
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.registry.compute import prepare_environment
 
         package = _package(roots, args.strategy)
         axis = checked.projection.quality_metadata.get("date_axis", "authority")
         policy, config, sources, legacy_stdlib = _discovery_policy(roots.root, package, axis, args)
+        original = None
+        if args.replay_run is not None:
+            original = legacy_comparison(data, args.strategy, args.replay_run, checked.projection)
         try:
             if not legacy_stdlib:
                 package, _ = prepare_environment(roots.root, package, environment_lock=args.environment_lock)
@@ -203,7 +213,14 @@ def _discover(roots, args) -> dict:
     try:
         with _new_run(run):
             if args.strategy is not None:
-                comparison = discover_strategy(package, checked, policy)
+                comparison = discover_strategy(
+                    package, checked, policy,
+                    expected_identity=original["research_identity"] if original is not None else None,
+                )
+                if original is not None:
+                    if canonical_json(comparison) != canonical_json(original):
+                        raise ValueError("Replay result differs from the original legacy comparison.")
+                    receipt["replay_of"] = args.replay_run
                 comparison["environment_lock"] = package.environment.key if package.environment else None
                 receipt["environment_lock"] = comparison["environment_lock"]
                 comparison.update(effective_config=config, config_sources=sources, **labels)
@@ -217,7 +234,7 @@ def _discover(roots, args) -> dict:
                 result = run_discovery(source, workspace=workspace, timeout=args.timeout)
             receipt.update(status="completed", preflight={boundary: "passed"}, environment_ready=True,
                            backtest_completed=args.strategy is not None)
-            write_text_atomic(receipts / f"{args.run}.json", canonical_json(receipt) + "\n", mode=0o600)
+            write_text_atomic(target_receipt, canonical_json(receipt) + "\n", mode=0o600)
             return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
     except (IsolationUnavailable, DiscoveryPreflightError) as error:
         unavailable = isinstance(error, IsolationUnavailable) or error.unavailable
@@ -284,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--replay-run", help="Reproduce a pre-cycle strategy run with its original policy")
             command.add_argument("--environment-lock", help="Require this exact previously prepared lock")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
             for key in CASH_SETTINGS:
@@ -314,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
 
             report = acquisition_progress(roots.data, args.task, cancel=args.command == "cancel")
         elif args.command == "discover":
-            if args.strategy is not None:
+            if args.strategy is not None and args.replay_run is None:
                 from prajna_core.data.research_cycles import resolve_projection
 
                 args.cycle, args.dev_snapshot = resolve_projection(

@@ -46,6 +46,15 @@ For #202, the same file's `replays_legacy_policy` and `explicit_flat_fee`
 tests compare old stdlib-only Discovery against explicit zero slippage and
 check the new locked defaults separately. They reconcile both synthetic
 ledgers against a CNY 20 minimum fee and a one-run flat zero override.
+`tests/test_v2_legacy_discovery.py` checks the explicit-axis case against
+`tests/fixtures/issue202/{base,comparison}.json` from `6d95dbf`. To regenerate
+on that revision, use its Define with the test pool as both universe and
+benchmark and `--frequency 1d`; append `date_axis: observed_union` to the
+first requirement. Use the test's synthetic loopback, interval and collection
+instant with `sync --date-axis observed_union`; run its original policy under
+`discover --run base` on the reported projection. Keep the operator receipt
+and comparison unedited. The test also checks that a normal new run remains
+lock-bound and that divergent results do not publish.
 
 A single test file, without the wrapper:
 

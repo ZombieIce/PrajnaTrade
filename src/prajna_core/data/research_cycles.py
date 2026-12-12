@@ -109,7 +109,10 @@ def resolve_projection(data, strategy_id, cycle_id, dev_snapshot):
 
 def selection_digest(receipt):
     """Keep the run-to-cycle binding on the operator side, outside the Development report."""
-    return digest({key: receipt[key] for key in ("research_run", "cycle_id", "comparison_digest")})
+    fields = ("research_run", "cycle_id", "comparison_digest")
+    if "replay_of" in receipt:
+        fields += ("replay_of",)
+    return digest({key: receipt[key] for key in fields})
 
 
 def _legacy_run(record, comparison):
@@ -127,6 +130,32 @@ def _legacy_run(record, comparison):
         **record, "strategy_id": comparison["strategy_id"], "strategy_id_source": "comparison.json",
         "not_recorded": list(missing),
     }
+
+
+def legacy_comparison(data: Path, strategy_id: str, run: str, projection) -> dict:
+    """Match a pre-cycle operator receipt to its own report and the checked projection."""
+    if not re.fullmatch(r"[a-z0-9_-]+", run):
+        raise ValueError("--replay-run requires an original run name, not a path.")
+    receipt = data / "research_receipts" / f"{run}.json"
+    report = data / "research_runs" / run / "comparison.json"
+    if any(path.resolve() != path or not path.is_file() for path in (receipt, report)):
+        raise ValueError("Missing or unsafe legacy research receipt or comparison.")
+    record, comparison = json.loads(receipt.read_bytes()), json.loads(report.read_bytes())
+    if not isinstance(record, dict) or not isinstance(comparison, dict):
+        raise ValueError("Invalid legacy research receipt or comparison.")
+    quality = projection.quality_metadata
+    expected = {
+        "scope": "development", "status": "completed", "data_kind": quality["data_kind"],
+        "dev_snapshot_id": projection.dev_snapshot_id, "research_run": run,
+        "report": "comparison.json", "research_identity": comparison.get("research_identity"),
+    }
+    if quality.get("date_axis") == "observed_union":
+        expected.update(date_axis="observed_union", formal_validation_eligible=False)
+    if (canonical_json(record) != canonical_json(expected)
+            or _legacy_run(record, comparison)["strategy_id"] != strategy_id
+            or comparison["scoring_sessions"] != list(projection.dev_calendar)):
+        raise ValueError("Original pre-cycle receipt must match the strategy and Discovery projection.")
+    return comparison
 
 
 def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):

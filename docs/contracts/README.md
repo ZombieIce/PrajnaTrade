@@ -142,6 +142,19 @@ projection and provenance, listing absent metadata in `not_recorded`. This
 does not verify an unrecorded report digest. Legacy projections remain usable
 by exact ID. These commands do not mutate legacy packages, Builds or receipts.
 
+For a pre-cycle standard-library run, use `discover --strategy <id>
+--dev-snapshot <original-id> --policy <original.json> --replay-run <old-name>
+--run <new-name>`. This is an operator-side reference to the original completed
+receipt and comparison, not a path or a switch to ignore a lock. It also works
+for older packages that explicitly persisted `observed_union`. The exact
+original inputs must reconstruct the recorded research identity before worker
+startup. OS isolation and projection checks still apply. Only a complete
+canonical match to the old report may publish a fresh receipt. Its selection
+digest binds `replay_of`, and `cycle_id` remains null: no later cycle is
+inferred from a shared projection. The old format did not record an interpreter
+fingerprint or full-report digest; this is reproduction, not an assertion of
+historical authenticity. Runs recorded with a lock require that original lock.
+
 Observed sync freezes the Strategy Package's `observed_signal_clock` into the
 Development identity and split receipt. The default is 15:31 Asia/Shanghai;
 configured after-close cutoffs from 15:00 to 23:59 in Asia/Shanghai are

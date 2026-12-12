@@ -143,6 +143,22 @@ or a lock to use its original restricted standard-library runtime
 New observed runs without a policy use the normal compute stack and layered
 defaults (platform slippage 5 bps).
 
+For an exact pre-cycle replay (including packages that already declared
+`date_axis: observed_union`), select the original operator receipt by name:
+
+```sh
+prajna-data discover --strategy etf_daily --dev-snapshot <original-dev-id> \
+  --policy <original-policy.json> --replay-run base --run replay_01
+```
+
+Use the unchanged package, full original policy and a fresh run name. Do not
+pass a cycle, lock, or cost overrides. The operator checks the old receipt
+and research identity before running the restricted standard-library worker,
+then compares the entire original result before publishing. Report
+`replay_of` from the new receipt. If evidence differs or is missing, restore
+the archive; do not substitute a fresh run. Without this selection an explicit
+observed declaration uses the normal locked environment, even with a policy.
+
 A dated fee schedule replaces the policy's scalar transaction fee. In that
 case the report shows the effective `trading_cost_policy`, not the unused
 scalar. Passing `--transaction-cost-bps` selects a flat fee **instead of the
