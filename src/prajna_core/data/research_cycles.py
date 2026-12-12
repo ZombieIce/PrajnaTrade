@@ -129,6 +129,7 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
         comparison = json.loads(report.read_bytes())
         bound = ("strategy_id", "variant", "cycle_id", "research_identity", "dev_snapshot_id", "data_kind", "scope")
         if (digest(comparison) != record["comparison_digest"]
+                or comparison.get("environment_lock") != record.get("environment_lock")
                 or any(comparison.get(key) != record[key] for key in bound)):
             raise ValueError("Research report does not match its original receipt.")
         matches.append(record)
