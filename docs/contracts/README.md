@@ -214,7 +214,9 @@ open; retained units keep their basis. This leaves the raw cash and holdings
 unchanged and preserves execution costs without crediting a second cash
 distribution. If an endpoint lacks adjustment evidence (including a legacy
 close-only projection), the affected full return and ranking stay unavailable.
-Observed projections remain ineligible for Formal Validation.
+An observed projection alone is never authority evidence. The legacy
+`formal_validation_eligible: false` flag still excludes it from the
+authority runner. See the separate observed Validation policy below.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
 Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset returns
@@ -336,6 +338,38 @@ completed-receipt replay. The schema alone does not establish trusted origin:
 knowledge intake must authenticate its caller. Phase 1 summaries are for human
 retrospective review in `knowledge/store/`, **not** Discovery Recall or
 automatic publication to `knowledge/published/`.
+
+### Observed Validation (V2 daily, #205)
+
+Use [the operator workflow](../../.github/skills/prajna-validation/SKILL.md)
+only in the private external workspace. This path supports both real and
+synthetic observed ETF Builds, including a monthly equal-weight benchmark.
+Synthetic evidence stays synthetic. Historical authority contracts below
+are unchanged. The operator authorizes access; an ID records which use was
+authorized and is not itself proof of the caller's identity.
+
+- **Freeze:** verify the exact run receipt, comparison, trusted cycle,
+  70/30 snapshot metadata and Discovery projection. Recompute the research
+  identity from sealed code, selected parameters, effective clock, actual
+  date axis, benchmark, dependencies, valuation and execution versions and
+  costs. Save the source bytes and immutable binding privately. No Validation
+  bars are opened. A changed live package cannot replace the frozen bytes.
+- **Run:** restore the recorded dependency lock and preflight strategy
+  isolation. Durably record the use before reading the exact verified
+  Build and checking its Validation slice digest. Use only the frozen
+  research calendar and the shared daily observed replay. Both accounts
+  start flat with independent initial cash. The final authorized Discovery
+  close can signal for the first scoring open; the strategy only receives
+  its declared point-in-time history and current raw inputs. Only Validation
+  dates appear in the scored curves.
+- **Report:** keep full, content-addressed operator records in
+  `PrajnaData/trusted_store/`, never in Discovery or knowledge intake.
+  A completed receipt binds the candidate, split, authorization and both
+  explanatory ledgers. Normal expiries and underperformance do not veto
+  completion. Missing holding marks or retrospective adjustments prevent
+  a complete comparison, including when a later day recovers. A diagnostic
+  report ID is not a completed receipt. A failed execution retains its use
+  without publishing a success. Retry with the same authorization ID.
 
 ### Formal Trailing Validation and Human Admission (P1-T7)
 

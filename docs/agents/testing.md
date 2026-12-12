@@ -177,6 +177,13 @@ last-slot race; all state and data are synthetic and owned by each test.
 
 ## V2 Formal Trailing Validation and Human Admission (#168)
 
+`tests/test_v2_observed_validation.py` exercises #205's operator CLI on an
+isolated synthetic three-ETF workspace. It covers metadata-only freeze, locked
+prior-close warmup, expired legs, actual monthly rebalancing, incomplete
+valuation after a six-session gap, a failed restricted worker and denial of
+Discovery access to operator records. No real ETF archive or operator
+Validation authorization is used.
+
 `tests/test_v2_formal_validation.py` exercises the demo package through the
 real macOS restricted runner and A-share replay. It verifies debit-before-read,
 Development-only cold-start warmup, exact Trailing Day 1 scoring, E3 redaction,

@@ -75,7 +75,9 @@ the path. Never use recursive chmod or replace a user link.
    With an explicit interval query those bounds; with `auto`, disclose the
    bounded provider search separately from the evidence. `observed_ready`
    identifies an exploratory Build; it is not verified exchange history or
-   eligible for Formal Validation. Report the query, each symbol's observed
+   eligible for the authority Validation pipeline. The separate
+   [observed Validation workflow](../prajna-validation/SKILL.md) requires a
+   selected Discovery candidate. Report the query, each symbol's observed
    first/last day, the common interval, and the first date with a valid adjusted
    close for all symbols as separate values. A day missed by every symbol
    cannot be detected from the union. Missing prices and adjustment evidence

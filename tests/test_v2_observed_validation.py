@@ -1,0 +1,171 @@
+"""Synthetic operator-only observed Validation through an external workspace."""
+
+import json
+
+import pytest
+from cli_helpers import assert_hex, module_cli
+from test_etf_pool_cli import weekdays
+from test_v2_auto_history_cli import COLLECTED, DATA, DEFINE, LoopbackProvider, Market
+from test_v2_observed_discovery import DAYS, MACOS
+
+VALIDATION = "prajna_core.governance.cli"
+POOL = ("511260", "513300", "518880")
+pytestmark = [pytest.mark.isolation, MACOS]
+
+
+class ETFMarket(Market):
+    def __init__(self, days):
+        self.days = days
+        super().__init__(POOL)
+
+    def sessions(self, symbol):
+        return self.days
+
+
+def operator(root, *args, code=0):
+    result = module_cli(VALIDATION, *args, cwd=root, timeout=120)
+    assert result.returncode == code, (result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def research(root, *, gaps=(), days=DAYS, fail_on=None, closes=None):
+    strategies = root / "PrajnaStrategies"
+    strategies.mkdir()
+    defined = module_cli(DEFINE, "--strategies-root", strategies, "--strategy-id", "funds",
+                         "--pool", *POOL, "--frequency", "1d", "--confirm", cwd=root)
+    assert defined.returncode == 0, defined.stderr
+    package = strategies / "funds"
+    manifest = package / "manifest.yaml"
+    manifest.write_text(manifest.read_text().replace("warmup_sessions: 0", "warmup_sessions: 2").replace(
+        "schedule_policy: {}", "schedule_policy: {signal_cutoff: '16:05'}",
+    ))
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        f"    if context.signal_date == {fail_on!r}: raise ValueError('synthetic private exception')\n"
+        "    if state is None:\n"
+        "        return TargetAllocationIntent(weights={'511260': .5, '513300': .5}), context.signal_date\n"
+        "    return TargetAllocationIntent(), state\n"
+    )
+    market = ETFMarket(days)
+    for symbol in POOL:
+        for day in days:
+            market.closes[symbol, day] = 10
+    market.closes.update(closes or {})
+    for day in gaps:
+        market.quotes["513300", day] = None
+    server = LoopbackProvider(market)
+    try:
+        sync = module_cli(DATA, "sync", "--strategy", "funds", "--start", days[0], "--end", days[-1],
+                          "--collected-at", COLLECTED, cwd=root, env=server.env())
+        assert sync.returncode == 0, sync.stdout
+    finally:
+        server.close()
+    discovered = module_cli(DATA, "discover", "--strategy", "funds", "--run", "first", "--variant", "half",
+                            "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
+                            cwd=root, timeout=120)
+    assert discovered.returncode == 0, (discovered.stdout, discovered.stderr)
+    return json.loads(sync.stdout), json.loads(discovered.stdout)
+
+
+def test_freeze_binds_the_selected_observed_run_before_opening_validation(tmp_path):
+    cycle, discovery = research(tmp_path)
+    build = tmp_path / "PrajnaData/market_data/observed_history/builds" / cycle["build_id"]
+    build.rename(build.with_name("unavailable"))
+    frozen = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")
+    assert_hex(frozen["candidate_digest"])
+    assert frozen["status"] == "frozen" and frozen["data_kind"] == "synthetic"
+    assert frozen["variant"] == "half" and frozen["cycle_id"] == cycle["cycle_id"]
+    assert frozen["environment_lock"] == discovery["environment_lock"]
+    assert frozen["execution_rules"]["schedule"]["signal_cutoff"] == "16:05"
+    assert frozen["execution_rules"]["date_axis"] == "observed_union"
+    assert frozen["execution_rules"]["benchmark"]["constituents"] == list(POOL)
+    assert frozen["cost_rules"]["transaction_cost_bps"] == frozen["cost_rules"]["slippage_bps"] == 0
+    assert frozen["cost_rules"]["initial_cash"] == 30000
+    assert frozen["scoring_sessions"] == DAYS[14:]
+    strategy = tmp_path / "PrajnaStrategies/funds/strategy/decision.py"
+    strategy.write_text(strategy.read_text() + "# changed\n")
+    changed = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first", code=2)
+    assert "identity" in changed["error"]
+
+
+def test_validation_cold_accounts_preserve_prior_close_history_and_normal_expiries(tmp_path):
+    days = weekdays(30, "2026-10-01")
+    _, discovery = research(tmp_path, days=days, gaps=[days[21]], closes={
+        ("518880", "2026-11-02"): 20, ("518880", "2026-11-03"): 20,
+    })
+    frozen = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")
+    # Editing the live package or mutable defaults cannot silently change this selected version.
+    (tmp_path / "PrajnaStrategies/funds/strategy/decision.py").write_text("raise AssertionError()")
+    (tmp_path / ".prajna/defaults.json").write_text('{"initial_cash": 7}')
+    args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-trial")
+    result = operator(tmp_path, *args)
+    assert result["status"] == "completed" and result["data_kind"] == "synthetic"
+    assert_hex(result["validation_receipt_id"])
+    report = operator(tmp_path, "report", "--receipt", result["validation_receipt_id"])
+    assert report["scoring_sessions"] == days[21:]
+    assert report["warmup_sessions"] == {"bars": days[18:20]}
+    assert report["candidate"]["strategy_state"] == days[20]
+    for side, lots, cash in (("candidate", [1500, 0, 0], 15000), ("benchmark", [1000, 0, 1000], 10000)):
+        account = report[side]
+        assert [point["date"] for point in account["equity_curve"]] == days[21:]
+        attempt = account["order_attempts"][0]
+        assert (attempt["signal_date"], attempt["date"]) == (days[20], days[21])
+        assert attempt["expired"] == {"513300": "missing_observed_bar"}
+        assert attempt["shares"] == dict(zip(POOL, lots, strict=True))
+        assert attempt["cash"] == cash
+    # Oct 30: partial initial entry. Nov 2 close: the third ETF doubled.
+    # Nov 3 opening NAV 40k; round each 13,333 target down to 100-share lots.
+    _, rebalance = report["benchmark"]["order_attempts"]
+    assert (rebalance["signal_date"], rebalance["date"]) == ("2026-11-02", "2026-11-03")
+    assert rebalance["shares"] == {"511260": 1300, "513300": 1300, "518880": 600}
+    assert rebalance["cash"] == 2000
+    assert report["benchmark"]["equity_curve"][-1]["nav"] == 34000
+    assert report["candidate"]["metrics"]["total_return"] == 0
+    assert report["comparison"]["relative_return"] == pytest.approx(-4/30)
+    assert report["candidate_digest"] == frozen["candidate_digest"]
+    assert operator(tmp_path, *args) == result
+    lookup = module_cli(DATA, "runs", "--strategy", "funds", cwd=tmp_path)
+    assert json.loads(lookup.stdout)["runs"] == [discovery]
+    # Discovery remains unable to read the operator's persisted Validation report.
+    probe = tmp_path / "probe.py"
+    store = tmp_path / "PrajnaData/trusted_store"
+    assert store.is_dir()
+    probe.write_text(
+        "import os\n"
+        "try:\n"
+        f"    os.listdir({str(store)!r})\n"
+        "except PermissionError:\n"
+        "    print('denied')\n"
+    )
+    check = module_cli(DATA, "discover", "--script", probe, "--run", "probe",
+                       "--dev-snapshot", discovery["dev_snapshot_id"], cwd=tmp_path)
+    assert check.returncode == 0 and json.loads(check.stdout)["stdout"].strip() == "denied"
+
+
+def test_missing_held_valuation_blocks_the_entire_period_even_after_recovery(tmp_path):
+    days = weekdays(30)
+    research(tmp_path, days=days, gaps=days[22:28])
+    frozen = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")
+    args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-gap")
+    result = operator(tmp_path, *args, code=3)
+    assert result["status"] == "blocked" and "validation_receipt_id" not in result
+    assert result["comparison"] == {"relative_return": None, "rank_eligible": False}
+    report = operator(tmp_path, "report", "--receipt", result["report_id"])
+    assert report["status"] == "blocked" and "validation_receipt_id" not in report
+    for side in ("candidate", "benchmark"):
+        curve = report[side]["equity_curve"]
+        assert curve[5]["nav"] == curve[-1]["nav"] == 30000
+        assert curve[6]["date"] == days[27]
+        assert curve[6]["nav"] is None and curve[6]["valuation_gaps"] == ["513300"]
+        assert report[side]["metrics"]["total_return"] is None
+
+
+def test_protected_execution_failure_retains_use_and_cannot_publish_success(tmp_path):
+    research(tmp_path, fail_on=DAYS[15])
+    frozen = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")
+    args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-fault")
+    error = operator(tmp_path, *args, code=2)
+    assert error["status"] == "error" and error["stage"] == "validation_execution"
+    assert error["authorization_id"] == "synthetic-fault" and error["use_retained"] is True
+    assert "validation_receipt_id" not in error and "synthetic private exception" not in str(error)

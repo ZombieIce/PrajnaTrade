@@ -191,6 +191,11 @@ def load_package(directory: str | Path) -> StrategyPackage:
     No Python is imported, evaluated, or executed here.
     """
     sources = _read_sources(Path(directory).resolve(strict=True))
+    return package_from_sources(sources)
+
+
+def package_from_sources(sources: Mapping[str, bytes]) -> StrategyPackage:
+    """Parse the exact sealed bytes, whether from a directory or a trusted freeze."""
     if "manifest.yaml" not in sources:
         raise ValueError("Strategy Package requires manifest.yaml")
     manifest_source = sources["manifest.yaml"]

@@ -22,3 +22,32 @@ report the missing capability. Never substitute V1 Campaign or a Discovery run.
   completion. Performance alone does not establish release authority.
 - Obtain human admission for the exact validated candidate before handing an
   immutable release ID to [Shadow Live](../prajna-shadow/SKILL.md).
+
+## Observed daily Validation
+
+In the external workspace, select an exact completed Discovery run with a
+research cycle and compute lock. Use the operator entry point from the
+pinned environment (`python -m prajna_core.governance.cli` also works):
+
+```bash
+prajna-data runs --strategy etf_daily --variant pct5_rebalance
+prajna-validation freeze --strategy etf_daily --run <exact-run>
+prajna-validation run --candidate <candidate-digest> --authorization-id <operator-use-id>
+prajna-validation report --receipt <validation-receipt-id-or-blocked-report-id>
+```
+
+Stop after freeze unless the operator explicitly authorized Validation.
+Check the selected cycle, first scoring day, inputs, costs, clock, package
+identity and environment. A pre-cycle or unlocked Discovery run needs a
+fresh locked run. Never submit a Development projection as a full Build.
+An older `formal_validation_eligible: false` refers to the **authority**
+pipeline. Observed Validation is a distinct policy, not an upgrade of
+price evidence or a claim of exchange eligibility.
+
+Use one operator authorization ID per use; reuse it on retry. A normal
+unfilled or partial opening does not itself block completion. Inspect
+`order_attempts` (including expired legs, fills and remaining cash) and
+`equity_curve` on **both** accounts. A blocked report (run exit 3) is
+diagnostic only; it is not a Validation receipt. Execution failures (exit
+2) cannot authorize release. Restore original inputs or retry on an
+authorized host with isolation enabled; never relax the sandbox.
