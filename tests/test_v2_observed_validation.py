@@ -61,11 +61,42 @@ def research(root, *, gaps=(), days=DAYS, fail_on=None, closes=None):
         assert sync.returncode == 0, sync.stdout
     finally:
         server.close()
-    discovered = module_cli(DATA, "discover", "--strategy", "funds", "--run", "first", "--variant", "half",
+    return json.loads(sync.stdout), discover(root, "first", "half")
+
+
+def discover(root, run, variant):
+    discovered = module_cli(DATA, "discover", "--strategy", "funds", "--run", run, "--variant", variant,
                             "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
                             cwd=root, timeout=120)
     assert discovered.returncode == 0, (discovered.stdout, discovered.stderr)
-    return json.loads(sync.stdout), json.loads(discovered.stdout)
+    return json.loads(discovered.stdout)
+
+
+def test_freeze_rejects_equivalent_run_without_rebinding_validation_history(tmp_path):
+    _, first = research(tmp_path)
+    freeze = ("freeze", "--strategy", "funds", "--run")
+    frozen = operator(tmp_path, *freeze, "first")
+    assert operator(tmp_path, *freeze, "first") == frozen
+    target = ("--candidate", frozen["candidate_digest"])
+    result = operator(tmp_path, "run", *target, "--authorization-id", "synthetic-first")
+    history = operator(tmp_path, "history", *target)
+
+    second = discover(tmp_path, "second", "equivalent")
+    assert second["research_identity"] == first["research_identity"]
+    assert second["comparison_digest"] != first["comparison_digest"]
+    conflict = operator(tmp_path, *freeze, "second", code=2)
+    assert conflict["stage"] == "freeze"
+    assert "first" in conflict["error"] and "half" in conflict["error"]
+    assert frozen["candidate_digest"] in conflict["error"]
+    assert first["comparison_digest"] in conflict["error"]
+    assert operator(tmp_path, *freeze, "first") == frozen
+    assert operator(tmp_path, "history", *target) == history
+    use, = history["uses"]
+    assert (use["research_run"], use["variant"]) == ("first", "half")
+    assert use["comparison_digest"] == first["comparison_digest"]
+    assert use["validation_receipt_id"] == result["validation_receipt_id"]
+    report = operator(tmp_path, "report", "--receipt", use["validation_receipt_id"])
+    assert (report["research_run"], report["variant"]) == ("first", "half")
 
 
 def test_freeze_binds_the_selected_observed_run_before_opening_validation(tmp_path):
@@ -170,6 +201,7 @@ def test_protected_execution_failure_retains_use_and_cannot_publish_success(tmp_
     args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-fault")
     error = operator(tmp_path, *args, code=2)
     assert error["status"] == "error" and error["stage"] == "validation_execution"
+    assert (error["scope"], error["data_kind"]) == ("validation", "synthetic")
     assert error["authorization_id"] == "synthetic-fault" and error["use_retained"] is True
     assert "validation_receipt_id" not in error and "synthetic private exception" not in str(error)
 
@@ -256,10 +288,7 @@ def test_underperformer_needs_human_admission_and_code_changes_need_fresh_eviden
     assert operator(tmp_path, *admit, "--confirm") == release
     decision = tmp_path / "PrajnaStrategies/funds/strategy/decision.py"
     decision.write_text(decision.read_text().replace("'511260': .5, '513300': .5", "'511260': 1"))
-    new = module_cli(DATA, "discover", "--strategy", "funds", "--run", "revise", "--variant", "half",
-                     "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
-                     cwd=tmp_path, timeout=120)
-    assert new.returncode == 0, new.stdout
+    discover(tmp_path, "revise", "half")
     changed = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "revise")["candidate_digest"]
     assert changed != digest
     request = ("admit", "--candidate", changed, "--confirm", "--receipt")

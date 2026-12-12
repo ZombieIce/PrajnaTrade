@@ -78,10 +78,19 @@ class ObservedStore:
 
     def freeze(self, bundle):
         identity = bundle["candidate"]["identity"]
+        fingerprint = digest(bundle)
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO frozen VALUES (?, ?, ?)",
-                       (identity, digest(bundle), canonical_json(bundle)))
-        return frozen_summary(self.bundle(identity))
+            db.execute("INSERT INTO frozen VALUES (?, ?, ?) ON CONFLICT(candidate_digest) DO NOTHING",
+                       (identity, fingerprint, canonical_json(bundle)))
+        # Equal economic inputs do not imply the same Discovery evidence.
+        bound = self.bundle(identity)
+        if digest(bound) != fingerprint:
+            raise ValueError(
+                f"Candidate {identity} already frozen from run {bound['research_run']!r} "
+                f"(variant {bound['variant']!r}, comparison {bound['comparison_digest']}); "
+                "cannot replace the original binding"
+            )
+        return frozen_summary(bound)
 
     def bundle(self, identity):
         sha256_text(identity, "candidate_digest")
@@ -109,12 +118,15 @@ class ObservedStore:
         candidates = {}
         for number, (authorization, identity, started_at, receipt, status) in enumerate(rows, 1):
             if identity not in candidates:
-                candidates[identity] = frozen_summary(self.bundle(identity))
-            prior = candidates[identity]
+                bound = self.bundle(identity)
+                prior = frozen_summary(bound)
+                candidates[identity] = {
+                    "cycle_id": prior["cycle_id"], "scoring_sessions": prior["scoring_sessions"],
+                    **{key: bound[key] for key in ("variant", "research_run", "comparison_digest")},
+                }
             use = {
                 "authorization_id": authorization, "candidate_digest": identity, "started_at": started_at,
-                "use_number": number, "status": status or "reserved", "cycle_id": prior["cycle_id"],
-                "variant": prior["variant"], "scoring_sessions": prior["scoring_sessions"],
+                "use_number": number, "status": status or "reserved", **candidates[identity],
             }
             if receipt:
                 use["validation_receipt_id" if status == "completed" else "report_id"] = receipt

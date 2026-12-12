@@ -1111,3 +1111,12 @@ the native isolation host. It compares byte-identical daily ledgers from
 independent serial/parallel workspaces, exercises live progress and cancellation,
 resumes 70/100 with exactly 30 new launches, and rejects policy drift, a
 damaged ledger and impossible memory admission.
+
+## Observed simulated accounts (#213)
+
+`tests/test_v2_shadow_account.py` runs the operator CLI with loopback synthetic
+data, two separately approved versions, and actual restricted workers. It
+checks denied starts, flat funding, independent benchmark and strategy lots,
+old code restoration, replay provenance, undated pending intent and committed
+state. `tests/test_v2_observed_daily.py` covers an unauthorized prior close.
+These are not real forward performance or real ETF acceptance.
