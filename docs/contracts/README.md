@@ -369,6 +369,10 @@ authorized and is not itself proof of the caller's identity.
   date axis, benchmark, dependencies, valuation and execution versions and
   costs. Save the source bytes and immutable binding privately. No Validation
   bars are opened. A changed live package cannot replace the frozen bytes.
+  The same binding is idempotent. Run and variant names do not change
+  economic identity. If another run maps to that candidate, reject the
+  conflicting freeze and identify the original run, variant and comparison
+  digest. Never relabel a candidate, receipt or release.
 - **Run:** restore the recorded dependency lock and preflight strategy
   isolation. Durably record the use before reading the exact verified
   Build and checking its Validation slice digest. Use only the frozen
@@ -390,6 +394,7 @@ authorized and is not itself proof of the caller's identity.
 
 For the observed policy only, `history --candidate` lists uses in reservation
 order within the same strategy and data kind, across variants and cycles.
+Each use identifies its frozen Discovery run, variant and comparison digest.
 Unlike a calendar-only cycle overlap, this history includes only committed
 uses, including reserved failures. Exact intersections are sets of observed
 sessions, not elapsed days. `run` checks this history and reserves under a

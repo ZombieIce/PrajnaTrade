@@ -36,6 +36,11 @@ prajna-validation run --candidate <candidate-digest> --authorization-id <operato
 prajna-validation report --receipt <validation-receipt-id-or-blocked-report-id>
 ```
 
+Repeating the same freeze is safe. If an equivalent candidate is already
+bound to a different run, freeze stops (exit 2). Check the reported original
+run, variant and comparison digest against `prajna-data runs`. Do not treat
+the selected run as frozen or silently substitute the earlier one.
+
 Stop after freeze unless the operator explicitly authorized Validation.
 Check the selected cycle, first scoring day, inputs, costs, clock, package
 identity and environment. A pre-cycle or unlocked Discovery run needs a
