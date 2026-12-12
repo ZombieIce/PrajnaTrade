@@ -16,6 +16,7 @@ from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
+    "observed_ready": 0,
     "pending_publication": 3, "retryable_failure": 3,
 }
 
@@ -135,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--supporting-archive",
                              help="Optional archived authority evidence for offline/replay use (JSON)")
         command.add_argument("--symbols", nargs="+", help="Target these symbols without changing the Strategy Package")
+        command.add_argument("--date-axis", choices=("authority", "observed_union"),
+                             help="Choose observed sessions explicitly; defaults to the Strategy Package")
         command.add_argument("--start", help="Inclusive target start, YYYY-MM-DD (requires --end)")
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
@@ -162,17 +165,33 @@ def main(argv: list[str] | None = None) -> int:
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
-            requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target)
+            axis = args.date_axis or declared.date_axis
+            requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target, date_axis=axis)
             coverage_only = (
-                set(requirement.universe) != set(declared.universe) or target != declared.history_range
+                set(requirement.universe) != set(declared.universe)
+                or (axis == "authority" and target != declared.history_range)
             )
-            if not coverage_only:
-                requirement = declared
+            if not coverage_only and requirement.universe != declared.universe:
+                requirement = replace(requirement, universe=declared.universe)
             collected_at = args.collected_at or datetime.now(UTC).isoformat()
             source = Path(args.supporting_archive).resolve() if args.supporting_archive else None
             if source is None and args.collected_at and not legacy_v1.provider_test_url():
                 raise ValueError("--collected-at requires a support archive or isolated loopback provider.")
-            if args.command == "plan":
+            if axis == "observed_union":
+                from prajna_core.data.observed_history import (
+                    preview_observed_history,
+                    sync_observed_history,
+                )
+
+                if source is not None:
+                    raise ValueError("Observed history does not take a supporting authority archive.")
+                if args.command == "plan":
+                    report = preview_observed_history(requirement, collected_at=collected_at)
+                else:
+                    report = sync_observed_history(
+                        roots.data, requirement, collected_at=collected_at, coverage_only=coverage_only,
+                    )
+            elif args.command == "plan":
                 report = auto_history.preview_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
                 )

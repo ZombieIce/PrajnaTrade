@@ -19,6 +19,8 @@ def merge_requirements(requirements: Sequence[DataRequirement]) -> DataRequireme
         raise ValueError("Provider sync requires at least one DataRequirement.")
     explicit_ranges = []
     for item in requirements:
+        if item.date_axis != "authority":
+            raise ValueError("Observed history cannot use the authority provider sync.")
         if not isinstance(item.history_range, DateRange):
             raise ValueError("Automatic history must be resolved from evidence before provider sync.")
         explicit_ranges.append(item.history_range)

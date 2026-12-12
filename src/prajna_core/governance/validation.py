@@ -103,6 +103,8 @@ class BuildTrailingReader:
 
     def read(self, candidate: CandidateDigest) -> TrailingTables:
         snapshot = candidate.data_snapshot
+        if (self.data_root / "observed_history" / "builds" / snapshot.build_id).is_dir():
+            raise ValueError("Observed history is not eligible for Formal Validation")
         if (self.data_root / "auto_history" / "builds" / snapshot.build_id).is_dir():
             build, payload = read_history_build(self.data_root, snapshot.build_id)
             source = (build["snapshot_id"], build["data_kind"], build["requirement"]["price_basis"])
@@ -187,6 +189,11 @@ class FormalValidation:
         """Bind the actual runtime inputs; identity computation executes no plugin code."""
         manifest = package.manifest
         snapshot, projection = development.snapshot, development.projection
+        if (
+            any(item.date_axis != "authority" for item in manifest.data_requirements)
+            or projection.quality_metadata.get("date_axis") == "observed_union"
+        ):
+            raise ValueError("Observed history is not eligible for Formal Validation")
         data_kind = projection.quality_metadata.get("data_kind")
         cut = len(snapshot.trading_calendar) * 7 // 10
         if (

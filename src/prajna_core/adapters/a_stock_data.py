@@ -122,14 +122,16 @@ def _eastmoney_date(value: object) -> str | None:
     return session(day, "Eastmoney dividend date")
 
 
-def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str) -> list[dict]:
+def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str, *, etf: bool = True) -> list[dict]:
     """Parse ETF factor evidence; never infer issuer terms or adjust OHLC here."""
-    prefixed = legacy_v1.stock_code(exchange, symbol, etf=True)
+    prefixed = legacy_v1.stock_code(exchange, symbol, etf=etf)
     text = raw.decode("utf-8").lstrip()
     prefix = re.match(rf"var\s+{prefixed}{kind}\s*=\s*(?=\{{)", text) if kind in ("qfq", "hfq") else None
     if prefix is None:
         raise ValueError(f"Sina factor response does not identify {prefixed} {kind}.")
     payload, _ = json.JSONDecoder().raw_decode(text, prefix.end())
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid Sina factor response for {prefixed} {kind}.")
     rows = payload.get("data")
     if (
         not isinstance(rows, list)
@@ -141,6 +143,17 @@ def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str) -> lis
         )
     ):
         raise ValueError(f"Sina factor response is incomplete or malformed for {prefixed} {kind}.")
+    if not etf:
+        parsed = []
+        for row in rows:
+            day = session(row.get("d"), "Sina factor date")
+            factor = float(_decimal(row.get("f"), "Sina stock factor"))
+            if not 0 < factor < float("inf") or "s" in row or "u" in row:
+                raise ValueError(f"Invalid stock factor for {prefixed} {kind} on {day}.")
+            parsed.append({"date": day, "factor": factor, "price_basis": canonical_price_basis(kind)})
+        if not parsed or len({row["date"] for row in parsed}) != len(parsed):
+            raise ValueError(f"Empty or duplicate Sina stock factors for {prefixed} {kind}.")
+        return sorted(parsed, key=lambda row: row["date"])
     try:
         parsed = sorted(legacy_v1.parse_sina_adjust_js(raw, symbol, kind), key=lambda row: row["date"])
     except (TypeError, OverflowError) as error:

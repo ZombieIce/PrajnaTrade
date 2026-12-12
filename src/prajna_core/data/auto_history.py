@@ -496,7 +496,7 @@ def _strategy_snapshot(plan: HistoryPlan, rows: dict, marks: list[dict]) -> dict
 
 def _require_supported(requirement: DataRequirement) -> None:
     if (
-        requirement.market != "cn_etf" or requirement.frequency != "1d"
+        requirement.date_axis != "authority" or requirement.market != "cn_etf" or requirement.frequency != "1d"
         or requirement.price_basis != "unadjusted" or "fundamentals" in requirement.data_kinds
     ):
         raise ValueError("ETF history sync supports cn_etf, 1d, unadjusted, without fundamentals.")
