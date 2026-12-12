@@ -122,10 +122,13 @@ without source IDs or full-interval series and is not a signal input. Observed
 projections remain ineligible for Formal Validation.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
-Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset,
-calendar-aligned returns without filling missing sessions.
+Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset returns
+without filling missing sessions. On the authority axis lookback counts calendar
+sessions; on the observed axis it counts each symbol's real timely bars strictly
+before the feature date. Observed features are still keyed to their actual dates
+and missing symbols are not inserted into a cross-section.
 `training_set(horizon=..., lookback=...)` uses calendar-session label endpoints
-and excludes missing targets or labels crossing the cut. Native
+on either axis and excludes missing targets or labels crossing the cut. Native
 `polars(table=...)` and `ml4t_prices()` views require `pip install -e '.[ml4t]'`;
 `ml4t_prices()` maps session dates/symbols to timezone-aware
 `timestamp`/`asset` and raw OHLCV for `ml4t.backtest.DataFeed`. This is a research
