@@ -86,6 +86,119 @@ def discover_observed(workspace, manifest_id, dev_id, name):
     )
 
 
+def declare_observed_groups(package, independent_target=SZSE):
+    manifest = package / "manifest.yaml"
+    manifest.write_text(manifest.read_text().replace(
+        "schedule_policy: {}",
+        f"""schedule_policy:
+  observed_decision_groups:
+    pair:
+      inputs: ['{ETF}', '{SSE}']
+      targets: ['{ETF}', '{SSE}']
+    independent:
+      inputs: ['{SZSE}']
+      targets: ['{independent_target}']
+""",
+    ))
+
+
+@pytest.mark.isolation
+@MACOS
+def test_observed_dependencies_skip_only_the_group_with_missing_session_input(observed_discovery):
+    workspace, provider = observed_discovery
+    package = workspace / "PrajnaStrategies/single"
+    declare_observed_groups(package)
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    view = context.calendar_cursors['observed_inputs']\n"
+        "    current = view['same_session_bars']\n"
+        "    days = [] if state is None else state\n"
+        "    if view['decision_group'] == 'pair':\n"
+        f"        assert current[{ETF!r}]['close'] == current[{SSE!r}]['close']\n"
+        f"        weights = {{{ETF!r}: .5, 'CASH': .5}} if not days else None\n"
+        "    else:\n"
+        f"        assert set(current) == {{{SZSE!r}}}\n"
+        f"        weights = ({{{SZSE!r}: .2, 'CASH': .8}} if not days else\n"
+        f"                   {{{SZSE!r}: .5, 'CASH': .5}} if len(days) == 1 else None)\n"
+        "    return TargetAllocationIntent(weights=weights), days + [context.signal_date]\n"
+    )
+
+    sync = sync_observed(workspace, provider, "single")
+    _, report = discover_observed(workspace, "single", sync["dev_snapshot_id"], "grouped")
+    candidate = report["candidate"]
+    assert {"date": DAYS[1], "reason": "declared_group_input_unavailable", "group": "pair",
+            "missing_same_session": [SSE], "missing_history_bars": {}} in candidate["skipped_decisions"]
+    assert report["candidate_state"]["pair"][:2] == [DAYS[0], DAYS[2]]
+    assert report["candidate_state"]["independent"][:2] == [DAYS[0], DAYS[1]]
+    assert candidate["signals"][1]["decision_targets"] == [SZSE]
+    second_open = [fill for fill in candidate["fills"] if fill["date"] == DAYS[2]]
+    assert [(f["symbol"], f["quantity"]) for f in second_open] == [(SZSE, 200)]
+    point = next(row for row in candidate["equity_curve"] if row["date"] == DAYS[2])
+    assert point["shares"] == {ETF: 200, SSE: 0, SZSE: 400}
+
+
+@pytest.mark.isolation
+@MACOS
+def test_observed_dependency_history_counts_only_actual_rows_for_the_group(observed_discovery):
+    workspace, provider = observed_discovery
+    package = workspace / "PrajnaStrategies/single"
+    declare_observed_groups(package)
+    manifest = package / "manifest.yaml"
+    manifest.write_text(manifest.read_text().replace("history_requirements: {}", "history_requirements: {bars: 1}"))
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    entries = {} if state is None else state\n"
+        "    entries[context.signal_date] = {bar['symbol']: group['session']\n"
+        "        for group in context.warmup_windows['bars'] for bar in group['rows']}\n"
+        "    return TargetAllocationIntent(), entries\n"
+    )
+    sync = sync_observed(workspace, provider, "single")
+    _, report = discover_observed(workspace, "single", sync["dev_snapshot_id"], "group-history")
+    assert report["candidate_state"]["independent"][DAYS[1]] == {SZSE: DAYS[0]}
+    assert report["candidate_state"]["pair"][DAYS[2]] == {ETF: DAYS[1], SSE: DAYS[0]}
+    assert {"date": DAYS[0], "reason": "declared_group_input_unavailable", "group": "pair",
+            "missing_same_session": [], "missing_history_bars": {ETF: 1, SSE: 1}} in (
+                report["candidate"]["skipped_decisions"]
+            )
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(
+    ("independent_target", "returned_target", "error"),
+    [
+        (ETF, SZSE, "Observed decision groups cannot share order targets"),
+        (SZSE, ETF, "Observed decision returned a target outside its group"),
+        (SZSE, SZSE, "Observed decision groups exceed full-account weights"),
+    ],
+)
+def test_observed_group_weights_and_target_ownership_are_not_repaired(
+    observed_discovery, independent_target, returned_target, error,
+):
+    workspace, provider = observed_discovery
+    package = workspace / "PrajnaStrategies/single"
+    declare_observed_groups(package, independent_target)
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    group = context.calendar_cursors['observed_inputs']['decision_group']\n"
+        f"    symbol = {ETF!r} if group == 'pair' else {returned_target!r}\n"
+        "    return TargetAllocationIntent(weights={symbol: .6, 'CASH': .4}), state\n"
+    )
+    data = sync_observed(workspace, provider, "single")
+    policy = workspace / "policy.json"
+    policy.write_text(json.dumps({"runtime_revision": "group-targets-fixture",
+                                 "initial_cash": 10_000, "transaction_cost_bps": 0}))
+    result = module_cli(
+        DATA, "discover", "--strategy", "single", "--dev-snapshot", data["dev_snapshot_id"],
+        "--run", "invalid-groups", "--policy", policy, cwd=workspace,
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["error"] == error
+
+
 @pytest.mark.isolation
 @MACOS
 @pytest.mark.parametrize("manifest_id", ["single", "monthly"])

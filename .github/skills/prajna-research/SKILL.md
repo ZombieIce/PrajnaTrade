@@ -111,9 +111,40 @@ Observed decisions receive PIT raw bars only. The restricted context has
 signal date, missing same-session symbols, and per-symbol history shortfalls).
 Declared `bars` lookbacks are sparse actual observations in
 `warmup_windows["bars"]`; symbol counts, not calendar carries, determine
-sufficiency. Cross-sectional decisions should use the same-session inputs
-without replacing missing members with yesterday's quote. The comparison
-separately reports raw account marks and a labelled, retrospective adjustment
+sufficiency. For independent cross-sectional decisions, declare each
+group's inputs and owned order targets under the Strategy Package's
+`schedule_policy`:
+
+```yaml
+schedule_policy:
+  observed_decision_groups:
+    pair:
+      inputs: ["513300", "600015"]
+      targets: ["513300", "600015"]
+    independent:
+      inputs: ["000066"]
+      targets: ["000066"]
+```
+
+The existing restricted entrypoint is called once for each eligible group and
+identifies it through `calendar_cursors["observed_inputs"]["decision_group"]`.
+Each group has its own prior state and receives only its declared symbols'
+current and historical bars. If a required same-session bar or declared
+lookback is unavailable, that group is not called; the report explains its
+skip and other eligible groups continue. No target from a skipped or holding
+group is implicitly sold. Output targets must be declared, with only one owner
+per symbol. Simultaneous non-hold intents must use the same intent type,
+purpose and cycle. Combined asset weights are full-account fractions: unused
+budget becomes a nominal cash target and an overweight combination is
+rejected, not rescaled. The receipt's `decision_targets` identifies which
+legs the combined target may change; holdings outside them are not sold to
+reach the nominal cash fraction. Account and execution feedback remain shared;
+use each group's own strategy state for group-specific scheduling.
+Packages without groups keep their single decision call and must handle the
+reported missing inputs themselves. Do not replace one group's missing
+members with stale prices.
+
+The comparison separately reports raw account marks and a labelled, retrospective adjustment
 difference on held shares; no modelled dividends increase purchase cash and
 no factor participates in historical signals. Do not submit this mode's
 projection or results to Formal Validation or Shadow.

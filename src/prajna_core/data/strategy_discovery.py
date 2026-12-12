@@ -3,6 +3,7 @@
 from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+from prajna_core.adapters.observed_decisions import ObservedDecisionGroups
 from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
 from prajna_core.adapters.research_replay import (
     authorized_history,
@@ -171,6 +172,10 @@ def _discover_observed(package, dev, policy, kind):
                for row in bars.values())
     ):
         raise ValueError("Invalid observed market or adjustment rows")
+    groups = (
+        ObservedDecisionGroups(manifest.schedule_policy["observed_decision_groups"], symbols)
+        if "observed_decision_groups" in manifest.schedule_policy else None
+    )
     runner = RestrictedRunner()
     runner.check_available()
     decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
@@ -184,7 +189,8 @@ def _discover_observed(package, dev, policy, kind):
         "schedule": schedule,
     }
     candidate = run_observed(
-        panel, decision=decision, benchmark=None, history_counts=history_counts(package), **options,
+        panel, decision=decision, benchmark=None, history_counts=history_counts(package),
+        decision_groups=groups, **options,
     )
     baseline = run_observed(
         panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,

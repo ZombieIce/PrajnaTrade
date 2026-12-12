@@ -112,7 +112,7 @@ class _Account:
             amount * marks[symbol] for symbol, amount in self.shares.items() if amount > _EPSILON
         )
 
-    def match(self, panel, index, signal, intent, dependency_gaps):
+    def match(self, panel, index, signal, intent, dependency_gaps, decision_targets):
         day = panel.dates[index]
         prices, blocked = panel.openings(day)
         opening_equity = self.equity({
@@ -126,6 +126,8 @@ class _Account:
         required = set(intent.purpose_orders or {}) if intent.purpose_orders else {
             s for s in panel.symbols if weights.get(s, 0) or self.shares[s] > _EPSILON or s in fixed
         }
+        if decision_targets is not None:
+            required &= decision_targets
         orders = {}
         for symbol in sorted(required):
             if symbol in dependency_gaps:
@@ -202,7 +204,7 @@ def _close_marks(panel, index, cutoff):
 
 def run_observed(
     panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
-    transaction_cost_bps, slippage_bps, trading_cost_policy,
+    transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None,
 ):
     """Replay one independent candidate or benchmark account on the same observed dates."""
     account = _Account(initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
@@ -246,6 +248,7 @@ def run_observed(
         months[month] += 1
         if index + 1 == len(panel.dates):
             continue
+        decision_targets = None
         if benchmark is not None:
             emit = not signals or (monthly and months[month] == 1 and month != construction_month)
             if not emit:
@@ -257,7 +260,7 @@ def run_observed(
         else:
             history, inputs = panel.decision_inputs(index, cutoff, count)
             missing = inputs["missing_history_bars"]
-            if other_inputs or (count and len(missing) == len(panel.symbols)):
+            if other_inputs or (decision_groups is None and count and len(missing) == len(panel.symbols)):
                 skipped.append({"date": day, "reason": "declared_input_unavailable",
                                 "unavailable": other_inputs or sorted(missing)})
                 continue
@@ -278,12 +281,22 @@ def run_observed(
                 } if nav else None,
                 calendar_cursors={"observed_inputs": inputs},
             )
-            intent, state = decision(context, state, history=history)
+            if decision_groups is None:
+                intent, state = decision(context, state, history=history)
+            else:
+                evaluated, intent, state, decision_targets = decision_groups.decide(
+                    decision, context, state, history, inputs, skipped,
+                )
+                if not evaluated:
+                    continue
+                missing = {}  # Required per-group history was already checked.
         if intent.to_legacy() is not None:
             signal = {"date": day, "decision_date": day, "execution_date": panel.dates[index + 1],
                       **intent.to_legacy(), "target_weights": dict(intent.weights or {})}
+            if decision_targets is not None:
+                signal["decision_targets"] = sorted(decision_targets)
             signals.append(signal)
-            open_next = signal, intent, missing
+            open_next = signal, intent, missing, decision_targets
     raw_complete = all(row["nav"] is not None for row in series)
     complete = all(row["retrospective_nav"] is not None for row in series)
     return {
