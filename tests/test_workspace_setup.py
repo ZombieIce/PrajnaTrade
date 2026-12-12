@@ -445,3 +445,129 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
                     "--run", "first-research", "--script", script)
     assert discovery.returncode == 0, discovery.stdout or discovery.stderr
     assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"
+
+
+def test_existing_shared_storage_is_private_and_supports_first_synthetic_sync(
+    tmp_path, platform, authority
+):
+    from test_v2_etf_authority import COLLECTED, configure_both_venues
+
+    responses, calls = authority
+    configure_both_venues(responses)
+    workspace = tmp_path / "research"
+    data = workspace / "PrajnaData"
+    market = data / "market_data"
+    notes = market / "private-notes"
+    notes.mkdir(parents=True)
+    for path in (data, market, notes):
+        path.chmod(0o755)
+    init = initialize(workspace, platform)
+    assert init.returncode == 0, init.stderr
+    defined = module_cli(
+        "prajna_core.registry.define", "--pool", "560001", "159601",
+        "--frequency", "1d", "--confirm", cwd=workspace,
+    )
+    assert defined.returncode == 0, defined.stderr
+    synced = module_cli(
+        "prajna_core.data", "sync", "--strategy", "etf_daily", "--date-axis", "authority",
+        "--collected-at", COLLECTED, cwd=workspace,
+    )
+    assert synced.returncode == 0, synced.stdout or synced.stderr
+    report = json.loads(synced.stdout)
+    assert report["status"] == "ready" and report["data_kind"] == "synthetic"
+    assert calls and (data / "dev_snapshots" / report["dev_snapshot_id"]).is_dir()
+    assert notes.stat().st_mode & 0o777 == 0o755
+    for path in (data, market, data / "knowledge", data / "dev_snapshots"):
+        assert path.stat().st_mode & 0o777 == 0o700
+    calls.clear()
+    checked = command("verify", cwd=workspace, env=platform[2])
+    assert checked.returncode == 0, checked.stdout
+    assert json.loads(checked.stdout)["checks"]["snapshots"]["verified"] == 1
+    projection = data / "dev_snapshots" / report["dev_snapshot_id"] / "projection.json"
+    projection.write_text("{}")
+    for action in ("verify", "repair"):
+        result = command(action, cwd=workspace, env=platform[2])
+        assert result.returncode != 0
+        assert str(projection.parent) in json.loads(result.stdout)["checks"]["snapshots"]["error"]
+        assert projection.read_text() == "{}"
+    assert not calls
+
+
+def test_verify_reports_storage_drift_and_repair_restores_only_managed_paths(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    market = workspace / "PrajnaData/market_data"
+    market.chmod(0o755)
+    missing = workspace / "PrajnaData/shadow_ledgers"
+    missing.rmdir()
+    absent_link = workspace / ".agents/skills/prajna-data"
+    absent_link.unlink()
+    note = market / "user-note"
+    note.write_text("synthetic local note")
+    note.chmod(0o644)
+    user_link = workspace / ".github/skills/custom"
+    user_link.symlink_to(note)
+
+    def snapshot():
+        return {
+            path: (path.lstat().st_mode, path.lstat().st_ctime_ns, path.lstat().st_ino)
+            for path in workspace.rglob("*")
+        }
+
+    before = snapshot()
+    result = command("verify", cwd=workspace, env=platform[2])
+    assert result.returncode != 0
+    receipt = json.loads(result.stdout)
+    assert receipt["discovery_ready"] is False
+    diagnostic = receipt["checks"]["storage"]["error"]
+    assert str(market) in diagnostic and str(missing) in diagnostic and "repair" in diagnostic
+    assert snapshot() == before
+    repaired = command("repair", cwd=workspace, env=platform[2])
+    assert repaired.returncode == 0, repaired.stdout or repaired.stderr
+    assert market.stat().st_mode & 0o777 == missing.stat().st_mode & 0o777 == 0o700
+    assert absent_link.is_symlink() and absent_link.is_dir()
+    after = snapshot()
+    assert note.read_text() == "synthetic local note"
+    for path in (note, user_link, workspace / ".prajna/workspace.json", workspace / ".venv"):
+        assert after[path] == before[path]
+    again = command("repair", cwd=workspace, env=platform[2])
+    assert again.returncode == 0, again.stdout or again.stderr
+    assert command("verify", cwd=workspace, env=platform[2]).returncode == 0
+    assert snapshot() == after
+
+
+@pytest.mark.parametrize("conflict", ["storage-link", "skill-link", "changed-root", "file"])
+def test_repair_stops_before_touching_user_assets(tmp_path, platform, conflict):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    lake = workspace / "PrajnaData"
+    lake.chmod(0o755)
+    external = tmp_path / "user-directory"
+    external.mkdir()
+    external.chmod(0o755)
+    sentinel = external / "user-file"
+    sentinel.write_text("user data")
+    if conflict == "changed-root":
+        target = workspace / ".prajna/workspace.json"
+        state = json.loads(target.read_text())
+        state["roots"]["data"] = str(external)
+        target.write_text(json.dumps(state))
+    elif conflict == "skill-link":
+        target = workspace / ".agents/skills/prajna-data"
+        target.unlink()
+        target.symlink_to(external)
+    else:
+        target = lake / "market_data"
+        target.rmdir()
+        if conflict == "file":
+            target.write_text("user file")
+        else:
+            target.symlink_to(external)
+    original = target.lstat()
+    result = command("repair", cwd=workspace, env=platform[2])
+    assert result.returncode != 0, result.stdout
+    assert str(target) in json.loads(result.stdout)["error"]
+    assert target.lstat().st_ctime_ns == original.st_ctime_ns
+    assert lake.stat().st_mode & 0o777 == external.stat().st_mode & 0o777 == 0o755
+    assert list(external.iterdir()) == [sentinel]
+    assert sentinel.read_text() == "user data"

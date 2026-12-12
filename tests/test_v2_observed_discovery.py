@@ -10,6 +10,8 @@ from test_v2_auto_history_cli import COLLECTED, DATA, DEFINE, LoopbackProvider, 
 from test_v2_observed_history_cli import SYMBOLS
 
 MACOS = pytest.mark.skipif(sys.platform != "darwin", reason="macOS restricted Discovery required")
+# A real second seatbelt profile cannot be installed in this client.
+NESTED_CLIENT = ("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)")
 ETF, SSE, SZSE = SYMBOLS
 DAYS = [
     str(date(2026, 10, 29) + timedelta(days=n)) for n in range(28)
@@ -628,3 +630,90 @@ def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(ob
         "signal_cutoff": "15:31", "signal_timezone": "Asia/Shanghai",
     }
     assert second["observed_signal_clock"]["signal_cutoff"] == "15:30"
+
+
+@pytest.mark.isolation
+@MACOS
+def test_authorized_host_repeats_strategy_preflight_and_publishes_once(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    data = workspace / "PrajnaData"
+    policy = workspace / "policy.json"
+    policy.write_text(json.dumps({"runtime_revision": "synthetic-host-v1", "initial_cash": 10_000,
+                                  "transaction_cost_bps": 0}))
+    command = (DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot,
+               "--run", "first", "--policy", policy)
+    for _ in range(2):
+        refused = module_cli(*command, cwd=workspace, launcher=NESTED_CLIENT)
+        assert refused.returncode == 2, (refused.stdout, refused.stderr)
+        blocked = json.loads(refused.stdout)
+        assert not (data / "research_runs/first").exists(), blocked
+        assert not (data / "research_receipts/first.json").exists()
+        assert blocked["stage"] == "strategy_preflight"
+        assert blocked["data_ready"] and not blocked["environment_ready"]
+        assert not blocked["backtest_completed"]
+        assert "isolation" in blocked["error"].lower()
+        assert "client-authorized host" in blocked["next_action"]
+    # Only the caller chooses to start the same command on the authorized host.
+    result = module_cli(*command, cwd=workspace)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    receipt = json.loads(result.stdout)
+    assert receipt["data_ready"] and receipt["environment_ready"] and receipt["backtest_completed"]
+    assert receipt["preflight"] == {"strategy": "passed"}
+    report = json.loads((data / "research_runs/first/comparison.json").read_text())
+    assert report["dev_snapshot_id"] == snapshot
+    assert report["comparison"]["relative_return"] == 0
+    assert report["candidate"]["equity_curve"][-1]["nav"] == 10_000
+    assert json.loads((data / "research_receipts/first.json").read_text()) == receipt
+    repeated = module_cli(*(arg if arg != "first" else "repeat" for arg in command), cwd=workspace)
+    assert repeated.returncode == 0, repeated.stdout
+    assert (data / "research_runs/repeat/comparison.json").read_bytes() == (
+        data / "research_runs/first/comparison.json"
+    ).read_bytes()
+
+
+@pytest.mark.isolation
+@MACOS
+def test_script_preflight_is_distinct_from_strategy_and_never_a_comparison(observed_discovery):
+    workspace, provider = observed_discovery
+    snapshot = sync_observed(workspace, provider, "single")["dev_snapshot_id"]
+    script = workspace / "research.py"
+    script.write_text("print('synthetic result')\n")
+    command = (DATA, "discover", "--script", script, "--dev-snapshot", snapshot, "--run", "script")
+    refused = module_cli(*command, cwd=workspace, launcher=NESTED_CLIENT)
+    assert refused.returncode == 2
+    failed = json.loads(refused.stdout)
+    assert failed["stage"] == "script_preflight"
+    assert failed["preflight"] == {"script": "unavailable"}
+    assert "client-authorized host" in failed["next_action"]
+    assert not (workspace / "PrajnaData/research_runs/script").exists()
+    host = module_cli(*command, cwd=workspace)
+    assert host.returncode == 0, host.stdout
+    receipt = json.loads(host.stdout)
+    assert receipt["stdout"] == "synthetic result\n"
+    assert receipt["preflight"] == {"script": "passed"}
+    assert receipt["environment_ready"] and not receipt["backtest_completed"]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_script_error_never_requests_host_retry_or_clobbers_partial_work(observed_discovery):
+    workspace, provider = observed_discovery
+    snapshot = sync_observed(workspace, provider, "single")["dev_snapshot_id"]
+    script = workspace / "research.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "Path('note').write_text('synthetic partial')\n"
+        "raise RuntimeError('Discovery sandbox installation failed')\n"
+    )
+    command = (DATA, "discover", "--script", script, "--dev-snapshot", snapshot, "--run", "partial")
+    refused = module_cli(*command, cwd=workspace)
+    assert refused.returncode == 2
+    failed = json.loads(refused.stdout)
+    assert failed["stage"] == "script_execution"
+    assert failed["environment_ready"] and not failed["backtest_completed"]
+    assert "host" not in failed["next_action"]
+    assert not (workspace / "PrajnaData/research_receipts/partial.json").exists()
+    assert module_cli(*command, cwd=workspace).returncode == 2
+    assert (workspace / "PrajnaData/research_runs/partial/note").read_text() == "synthetic partial"

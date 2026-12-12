@@ -9,6 +9,7 @@ import argparse
 import json
 import re
 import sys
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
@@ -43,12 +44,44 @@ def _requirement(package):
     return requirements[0]
 
 
+@contextmanager
+def _new_run(run: Path):
+    """Claim only a fresh run. Never reuse an older directory or erase partial work."""
+    run.mkdir(mode=0o700)
+    try:
+        yield
+    except BaseException:
+        with suppress(OSError):
+            run.rmdir()  # Only succeeds if this attempt left no artifacts.
+        raise
+
+
+def _preflight_failure(receipt: dict, boundary: str, error: Exception, *, unavailable: bool) -> dict:
+    return {
+        **receipt, "status": "error", "stage": f"{boundary}_preflight", "error": str(error),
+        "preflight": {boundary: "unavailable" if unavailable else "failed"}, "environment_ready": False,
+        "backtest_completed": False,
+        "next_action": (
+            "Retry the identical platform command on a client-authorized host (supported macOS); "
+            "the isolation preflight must pass there. If it still fails, stop and run "
+            "prajna-setup verify --require-isolation. Never disable isolation."
+            if unavailable else "Stop. Inspect prajna-setup verify --require-isolation before retrying."
+        ),
+    }
+
+
 def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
     from prajna_core.contracts.schema import canonical_json
     from prajna_core.data.development import OBSERVED_AXIS
-    from prajna_core.data.discovery_workspace import DiscoveryWorkspace, run_discovery
+    from prajna_core.data.discovery_workspace import (
+        DiscoveryIsolationError,
+        DiscoveryPreflightError,
+        DiscoveryWorkspace,
+        run_discovery,
+    )
+    from prajna_core.registry import IsolationUnavailable, PluginExecutionError
 
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot) or not re.fullmatch(r"[a-z0-9_-]+", args.run):
         raise ValueError("--dev-snapshot must be a Development ID and --run a lower-case run name.")
@@ -89,22 +122,36 @@ def _discover(roots, args) -> dict:
         published.mkdir(mode=0o700, parents=True, exist_ok=True)
     research.mkdir(mode=0o700, parents=True, exist_ok=True)
     run = research / args.run
-    # A run name grants exclusive authority over a new output directory.
-    run.mkdir(mode=0o700)
-    receipt = {"status": "completed", "scope": "development", "data_kind": kind,
+    boundary = "strategy" if args.strategy is not None else "script"
+    receipt = {"data_ready": True, "scope": "development", "data_kind": kind,
                "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
     if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
         receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
-    if args.strategy is not None:
-        comparison = discover_strategy(package, checked, policy)
-        write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
-        receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
-    else:
-        workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
-                                       scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
-        result = run_discovery(source, workspace=workspace, timeout=args.timeout)
-    write_text_atomic(receipts / f"{args.run}.json", canonical_json(receipt) + "\n", mode=0o600)
-    return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
+    try:
+        with _new_run(run):
+            if args.strategy is not None:
+                comparison = discover_strategy(package, checked, policy)
+                write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
+                receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
+            else:
+                workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
+                                               scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
+                result = run_discovery(source, workspace=workspace, timeout=args.timeout)
+            receipt.update(status="completed", preflight={boundary: "passed"}, environment_ready=True,
+                           backtest_completed=args.strategy is not None)
+            write_text_atomic(receipts / f"{args.run}.json", canonical_json(receipt) + "\n", mode=0o600)
+            return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
+    except (IsolationUnavailable, DiscoveryPreflightError) as error:
+        unavailable = isinstance(error, IsolationUnavailable) or error.unavailable
+        return _preflight_failure(receipt, boundary, error, unavailable=unavailable)
+    except (DiscoveryIsolationError, PluginExecutionError) as error:
+        return {
+            **receipt, "status": "error", "stage": f"{boundary}_execution", "error": str(error),
+            "preflight": {boundary: "passed"}, "environment_ready": True, "backtest_completed": False,
+            "next_action": (
+                f"Inspect the {boundary} and retry. Use a new run name if partial artifacts remain."
+            ),
+        }
 
 
 def main(argv: list[str] | None = None) -> int:
