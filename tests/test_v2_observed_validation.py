@@ -201,6 +201,7 @@ def test_protected_execution_failure_retains_use_and_cannot_publish_success(tmp_
     args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-fault")
     error = operator(tmp_path, *args, code=2)
     assert error["status"] == "error" and error["stage"] == "validation_execution"
+    assert (error["scope"], error["data_kind"]) == ("validation", "synthetic")
     assert error["authorization_id"] == "synthetic-fault" and error["use_retained"] is True
     assert "validation_receipt_id" not in error and "synthetic private exception" not in str(error)
 
