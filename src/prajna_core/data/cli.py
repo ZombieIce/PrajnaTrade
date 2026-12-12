@@ -20,7 +20,7 @@ from prajna_core.workspace.roots import resolve_workspace
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
     "observed_ready": 0, "progress": 0, "cancel_requested": 0, "cancelled": 3,
-    "partial": 3, "pending_publication": 3, "retryable_failure": 3,
+    "paused": 3, "partial": 3, "pending_publication": 3, "retryable_failure": 3,
 }
 
 
@@ -151,6 +151,14 @@ def _discover(roots, args) -> dict:
     if args.grid is not None:
         if args.strategy is None or args.replay_run is not None or args.variant is not None:
             raise ValueError("--grid requires --strategy and cannot use --variant or --replay-run")
+        if args.jobs is not None and args.jobs <= 0:
+            raise ValueError("--jobs must be a positive integer")
+        if args.max_variants is not None and args.max_variants <= 0:
+            raise ValueError("--max-variants must be a positive integer")
+        if args.resume and args.preview:
+            raise ValueError("--resume requires execution, not --preview")
+    elif args.jobs is not None or args.resume or args.max_variants is not None:
+        raise ValueError("--jobs, --max-variants and --resume require --grid")
     elif args.names is not None or args.preview:
         raise ValueError("--names and --preview require --grid")
     if args.worker_limits is not None and args.strategy is None:
@@ -244,7 +252,8 @@ def _discover(roots, args) -> dict:
             limits = replace(RunnerLimits.compute_defaults(), **worker_overrides)
             runner = RestrictedRunner()
             runner.check_available()
-            return run_scan(data, plan, package, checked, policy, receipt, sources, limits)
+            return run_scan(data, plan, package, checked, policy, receipt, sources, limits,
+                            jobs=args.jobs or 2, resume=args.resume, maximum=args.max_variants)
         with _new_run(run):
             if args.strategy is not None:
                 defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
@@ -325,7 +334,11 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--strategy", required=True)
             continue
         if name in {"progress", "cancel"}:
-            command.add_argument("--task", required=name == "cancel", help="Observed acquisition task ID")
+            target = command.add_mutually_exclusive_group(required=name == "cancel")
+            target.add_argument("--task", help="Observed acquisition task ID")
+            target.add_argument("--batch", help="Discovery --run batch name")
+            if name == "progress":
+                target.add_argument("--batches", action="store_true", help="Discovery batch history")
             continue
         if name == "sync":
             command.add_argument("--new-cycle", action="store_true", help="Explicitly open a fresh observed 70/30 cut")
@@ -344,6 +357,9 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--resume", action="store_true", help="Resume this --run with the same grid and inputs")
+            command.add_argument("--max-variants", type=int, help="Pause after attempting this many queued variants")
+            command.add_argument("--jobs", type=int, help="Concurrent Discovery workers (default cap: 2)")
             command.add_argument("--grid", help="Discovery-only JSON map of lists or inclusive integer ranges")
             command.add_argument("--names", nargs="+", help="One nickname per combination in product order")
             command.add_argument("--preview", action="store_true", help="List combinations without executing")
@@ -377,7 +393,12 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command in {"progress", "cancel"}:
             from prajna_core.data.acquisition_progress import acquisition_progress
 
-            report = acquisition_progress(roots.data, args.task, cancel=args.command == "cancel")
+            if args.batch is not None or getattr(args, "batches", False):
+                from prajna_core.data.scan_schedule import batch_progress
+
+                report = batch_progress(roots.data, args.batch, cancel=args.command == "cancel")
+            else:
+                report = acquisition_progress(roots.data, args.task, cancel=args.command == "cancel")
         elif args.command == "discover":
             if args.strategy is not None and args.replay_run is None:
                 from prajna_core.data.research_cycles import resolve_projection

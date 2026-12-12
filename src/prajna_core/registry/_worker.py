@@ -4,6 +4,7 @@ import ctypes
 import errno
 import importlib
 import json
+import random
 import resource
 import socket
 import subprocess
@@ -82,6 +83,8 @@ def main():
     try:
         replay = request["operation"] == "replay"
         if replay:
+            # Each independent replay starts from the same stdlib seed, regardless of scheduling.
+            random.seed(0)
             emit({"status": "ready"})
             if json.loads(sys.stdin.buffer.readline()) != {"operation": "load"}:
                 return

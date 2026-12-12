@@ -11,11 +11,11 @@ from test_v2_threshold import A
 from test_v2_threshold import threshold as threshold
 
 
-def scan(workspace, batch, grid, *options, code=0):
+def scan(workspace, batch, grid, *options, code=0, timeout=240):
     result = module_cli(
         DATA, "discover", "--strategy", "etf_daily", "--run", batch, "--grid", json.dumps(grid),
         "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
-        *options, cwd=workspace, timeout=240,
+        *options, cwd=workspace, timeout=timeout,
     )
     assert result.returncode == code, (result.stdout, result.stderr)
     return json.loads(result.stdout)

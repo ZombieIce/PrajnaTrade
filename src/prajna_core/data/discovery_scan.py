@@ -11,6 +11,7 @@ from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, OBSERVED_VA
 from prajna_core.contracts.schema import canonical_json, digest, json_value
 from prajna_core.data.development import OBSERVED_AXIS
 from prajna_core.data.research_cycles import find_runs, publish_comparison
+from prajna_core.data.scan_schedule import batch_session, capacity, dispatch, remaining, save_batch
 from prajna_core.data.strategy_discovery import discover_strategy
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.worker_protocol import WorkerLimitExceeded
@@ -168,7 +169,7 @@ def bind_scan(plan, package, policy, limits):
         "policy": {f.name: json_value(getattr(policy, f.name)) for f in fields(policy)},
         "engine": [OBSERVED_EXECUTION, OBSERVED_VALUATION] if plan["effective_config"]["date_axis"] == OBSERVED_AXIS
         else [package.manifest.execution_policy, policy.valuation_policy_version],
-        "worker_limits": asdict(limits),
+        "worker_limits": asdict(limits), "random_seed": 0,
         "environment_lock": package.environment.key,
     }
     for item in plan["variants"]:
@@ -176,26 +177,26 @@ def bind_scan(plan, package, policy, limits):
         item["scan_identity"] = digest({**options, "strategy": code.to_json()})
 
 
-def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
+def run_scan(data, plan, package, checked, policy, receipt, sources, limits, *, jobs, resume, maximum):
     """One independent Discovery ledger per combination; only receipts see the operator cycle."""
-    runs = data / "research_runs"
-    directory = runs / plan["batch"]
-    for item in plan["variants"]:
-        run = item["research_run"]
-        for path in (runs / run, data / "research_receipts" / f"{run}.json"):
-            if path.exists() or path.is_symlink():
-                raise ValueError("Existing research run or receipt: select a fresh --run")
-    plan.update(environment_lock=package.environment.key, config_sources=sources, worker_limits=asdict(limits))
+    plan.update(random_seed=0, environment_lock=package.environment.key, config_sources=sources, worker_limits=asdict(limits))
     if plan["effective_config"]["date_axis"] == OBSERVED_AXIS:
         plan.update(limits=list(checked.projection.quality_metadata["limits"]), opening_eligibility="unverified",
                     return_basis="retrospective_backward_adjusted_holding_endpoint_difference")
     bind_scan(plan, package, policy, limits)
-    directory.mkdir(mode=0o700)
-    _write(directory / "plan.json", plan)
+    schedule = capacity(plan["count"], jobs, limits)
+    with batch_session(data, plan, receipt["cycle_id"], resume) as (state, path):
+        return _run(data, plan, package, checked, policy, {**receipt, "batch_id": state["batch_id"]},
+                    sources, limits, state, path, schedule, maximum)
+
+
+def _run(data, plan, package, checked, policy, receipt, sources, limits, state, path, schedule, maximum):
+    runs = data / "research_runs"
+    directory = runs / plan["batch"]
     cache = _cache_index(data, plan)
     sessions = list(checked.projection.dev_calendar)
 
-    def evaluate(item, runner):
+    def evaluate(item, runner, checkpoint):
         run = item["research_run"]
         selected = replace(package, parameters=item["parameters"])
         comparison, reused = _reuse(
@@ -203,6 +204,7 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
         )
         if comparison is None:
             comparison = discover_strategy(selected, checked, policy, runner=runner)
+        checkpoint()
         comparison.update(scan_identity=item["scan_identity"], parameters=item["parameters"], reused_from=reused)
         (runs / run).mkdir(mode=0o700)
         try:
@@ -217,16 +219,33 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
                                "reused_from": reused},
             plan["effective_config"], sources, selected.environment,
         )
+        return completed(item, record, metrics)
+
+    def completed(item, record, metrics):
+        run = item["research_run"]
         return {
-            **item, "status": "completed", "ledger": f"{run}/comparison.json", **metrics, "reused_from": reused,
+            **item, "status": "completed", "ledger": f"{run}/comparison.json", **metrics, "reused_from": record["reused_from"],
             "relative_return": metrics["candidate"]["total_return"] - metrics["benchmark"]["total_return"],
             "research_identity": record["research_identity"], "comparison_digest": record["comparison_digest"],
         }
 
-    def execute(item):
-        runner = RestrictedRunner(limits)
+    def recover(item):
+        run = item["research_run"]
+        records = find_runs(data, plan["strategy_id"], run=run)["runs"]
+        expected = {**item, "batch_id": state["batch_id"], "cycle_id": receipt["cycle_id"],
+                    "backtest_completed": True, "environment_lock": plan["environment_lock"],
+                    "dev_snapshot_id": plan["dev_snapshot_id"], "scope": plan["scope"], "data_kind": plan["data_kind"]}
+        if len(records) != 1 or any(records[0].get(k) != v for k, v in expected.items()):
+            raise ValueError("Discovery receipt does not match the original batch plan")
+        comparison = json.loads((runs / run / "comparison.json").read_bytes())
+        if digest(comparison) != records[0]["comparison_digest"] or "cycle_id" in comparison:
+            raise ValueError("Discovery comparison changed during recovery")
+        return completed(item, records[0], _metrics(comparison, sessions, policy.initial_cash))
+
+    def execute(item, checkpoint):
+        runner = RestrictedRunner(limits, on_decision=checkpoint)
         try:
-            result = evaluate(item, runner)
+            result = evaluate(item, runner, checkpoint)
         except (ValueError, OSError, RuntimeError) as error:
             result = {**item, "status": "failed", "stage": "strategy_execution", "error": str(error)}
             if isinstance(error, WorkerLimitExceeded):
@@ -236,12 +255,27 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
         })
         return result
 
-    results = list(map(execute, plan["variants"]))
+    done, waiting = remaining(data, plan, state, recover)
+    selected = waiting[:maximum]
+    state.update(attempt=state["attempt"] + 1, state="running", schedule=schedule, completed=len(done))
+    state.update(session_count=len(sessions), last_decision_date=None)
+    attempts, cancelled = dispatch(selected, state, path, execute)
+    for row in attempts:
+        done[row["research_run"]] = row
+    for item in waiting:
+        done.setdefault(item["research_run"], {**item, "status": "queued"})
+    results = [done[run] for run in state["runs"]]
+    count = sum(row["status"] == "completed" for row in results)
     failures = [row for row in results if row["status"] == "failed"]
+    status = "paused" if len(selected) < len(waiting) else "partial" if failures else "completed"
+    if cancelled and count + len(failures) < plan["count"]:
+        status = "cancelled"
     report = {
-        **plan, "status": "partial" if failures else "completed", "completed": len(results) - len(failures),
+        **plan, "schedule": schedule, "status": status, "completed": count,
         "results": results, "failures": failures, "reused": sum(bool(r.get("reused_from")) for r in results),
         "sensitivity": {axis: list(_sensitivity(results, axis)) for axis in plan["axes"]},
     }
     _write(directory / "scan.json", report)
+    state.update(state=status, completed=count)
+    save_batch(path, state)
     return {**report, "cycle_id": receipt["cycle_id"]}

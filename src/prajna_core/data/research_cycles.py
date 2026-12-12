@@ -164,9 +164,15 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
     if receipts.resolve() != receipts:
         raise ValueError("Unsafe research receipt directory.")
     matches = []
-    for path in sorted(receipts.glob("*.json")):
-        if run is not None and run != path.stem:
-            continue
+    # Resume and cache validation issue one exact lookup per variant, not one directory scan each.
+    if run is not None:
+        if not re.fullmatch(r"[a-z0-9_-]+", run):
+            raise ValueError("Invalid research run name.")
+        selected = receipts / f"{run}.json"
+        paths = [selected] if selected.is_symlink() or selected.exists() else []
+    else:
+        paths = sorted(receipts.glob("*.json"))
+    for path in paths:
         if path.is_symlink():
             raise ValueError("Unsafe research receipt link.")
         record = json.loads(path.read_bytes())

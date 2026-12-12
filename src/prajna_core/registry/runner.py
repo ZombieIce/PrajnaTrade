@@ -152,7 +152,8 @@ def _profile(stage: Path, output: Path | None, library: Path | None) -> str:
 
 
 class RestrictedRunner:
-    def __init__(self, limits: RunnerLimits | None = None):
+    def __init__(self, limits: RunnerLimits | None = None, *, on_decision=None):
+        self.on_decision = on_decision
         self.limits = limits or RunnerLimits()
         self._compute_limits = limits or RunnerLimits.compute_defaults()
         self.stats = {}
@@ -295,6 +296,8 @@ class RestrictedRunner:
                         raise PluginExecutionError("plugin_execution_failed")
 
                     def decide(context, state, *, history=None):
+                        if self.on_decision is not None:
+                            self.on_decision(context.signal_date)
                         context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
                         state = json_value(freeze_json(state))
                         channel.check_state(state)
