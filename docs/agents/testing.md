@@ -1103,3 +1103,12 @@ replay commands and scope of the result.
 ETF bars and native isolated workers. It covers 10 values, a 27-point grid,
 the four threshold ledgers, one failed sibling, incomplete marks, selected
 parameter freezing and exact reuse versus tampered evidence or changed fees.
+
+## Observed simulated accounts (#213)
+
+`tests/test_v2_shadow_account.py` runs the operator CLI with loopback synthetic
+data, two separately approved versions, and actual restricted workers. It
+checks denied starts, flat funding, independent benchmark and strategy lots,
+old code restoration, replay provenance, undated pending intent and committed
+state. `tests/test_v2_observed_daily.py` covers an unauthorized prior close.
+These are not real forward performance or real ETF acceptance.

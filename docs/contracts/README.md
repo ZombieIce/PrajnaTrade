@@ -408,6 +408,8 @@ cannot become real. An admission ID cannot move to another version.
 the approved version. Shadow must restore its frozen bundle, never resolve
 the latest mutable strategy by name. A Validation or release ID records an
 operator decision, not authentication. Discovery receives neither.
+See [observed Shadow accounts](observed-shadow.md) for the operator-only
+release-to-ledger handoff and separate replay and forward projections.
 
 ### Formal Trailing Validation and Human Admission (P1-T7)
 
