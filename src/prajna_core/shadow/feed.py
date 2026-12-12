@@ -1,16 +1,26 @@
 """Join a verified warmup prefix to committed observations and a new, bounded feed."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
 
+from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.observed_replay import ObservedPanel
 from prajna_core.contracts.schema import session
 from prajna_core.data.development import OBSERVED_AXIS, visible_rows
 from prajna_core.data.history_build import read_history_build
 from prajna_core.market.pit import (
     OBSERVED_INITIAL_AVAILABILITY,
+    available_by,
     observed_signal_cutoff,
     session_cutoff,
 )
+
+
+def last_closed_day(now, schedule):
+    """Never sync or evaluate a panel before both settlement and its signal cutoff."""
+    day = legacy_v1.latest_settled_day(now)
+    if now < observed_signal_cutoff(day, schedule):
+        return (now.date() - timedelta(days=1)).isoformat()
+    return day
 
 
 def observations(lake, build_id, release, bundle, mode, through):
@@ -37,9 +47,24 @@ def observations(lake, build_id, release, bundle, mode, through):
         or source["calendar"][0] > bound or build["query_interval"]["start"] > bound
     ):
         raise ValueError("Supply a matching observed Build covering the frozen final session through the update")
-    now = datetime.now(UTC)
-    calendar = [day for day in source["calendar"] if day > bound and (through is None or day <= through)
-                and (mode == "replay" or observed_signal_cutoff(day, schedule) <= now)]
+    queried = build["query_interval"]["end"]
+    now = datetime.now(legacy_v1.CN_TZ)
+    target = (through or queried) if mode == "replay" else last_closed_day(now, schedule)
+    if target < bound:
+        raise ValueError("Update clock predates the frozen history")
+    # A later end to the full Build must not lend the historical replay
+    # a future observation to extend today's common coverage.
+    cutoff = session_cutoff(target) if mode == "replay" else now
+    latest = dict.fromkeys(symbols, bound)
+    reported = set()
+    for row in tables["raw_bars"]:
+        day, symbol = row["date"], row["symbol"]
+        if bound < day <= target:
+            reported.add(day)
+            if available_by(row["available_at"], cutoff):
+                latest[symbol] = max(latest[symbol], day)
+    common_end = min(latest.values())
+    calendar = [day for day in source["calendar"] if bound < day <= common_end]
     initial = [row for row in tables["raw_bars"] if row["availability_basis"] == OBSERVED_INITIAL_AVAILABILITY]
     timely = visible_rows(initial, calendar, daily=True, include_status=False, observed_clock=schedule)
     days = {row["date"]: {"date": row["date"], "bars": {}, "levels": {}} for row in timely}
@@ -54,7 +79,14 @@ def observations(lake, build_id, release, bundle, mode, through):
     warmup, tradable = [], []
     for day in sorted(days):
         (tradable if session_cutoff(day, opening=True) > approved else warmup).append(days[day])
-    return approved, warmup, tradable
+    # A query can succeed but end with a partial pool. Those dates are
+    # outside the common interval, not evidence for a day with no activity.
+    coverage = {
+        "queried_through": queried, "requested_through": target,
+        "awaiting_common_interval": sorted(day for day in reported if day > common_end),
+        "no_timely_signal_input": sorted(set(calendar) - days.keys()),
+    }
+    return approved, warmup, tradable, coverage
 
 
 def extend_panel(prefix, records):

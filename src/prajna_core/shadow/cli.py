@@ -9,32 +9,43 @@ from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 from prajna_core.workspace import resolve_workspace
 
 from .account import ShadowAccount
+from .update import update_account
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-shadow", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     step = commands.add_parser("step")
+    update = commands.add_parser("update", help="Run once, catching up all outstanding observations")
     step.add_argument("--build", required=True, help="Checked observed market Build, not a new research cycle")
-    step.add_argument("--through", help="Historical replay only: inclusive simulated date")
-    step.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
-    for command in (step, commands.add_parser("report")):
+    source = update.add_mutually_exclusive_group(required=True)
+    source.add_argument("--build", help="Use an immutable market Build offline")
+    source.add_argument("--sync", action="store_true", help="Update the shared observed market archive")
+    for command in (step, update):
+        command.add_argument("--through", help="Historical replay only: inclusive simulated date")
+        command.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
+    for command in (step, update, commands.add_parser("report")):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
         command.add_argument("--mode", required=True, choices=("replay", "forward"))
     args = parser.parse_args(argv)
+    account = None
     try:
         roots = resolve_workspace(args.workspace)
         account = ShadowAccount(roots, args.release, args.mode)
         if args.command == "report":
             result = account.report()
+        elif args.command == "update":
+            result = update_account(account, build_id=args.build, through=args.through,
+                                    limits=RunnerLimits.parse_overrides(args.worker_limits))
         else:
             result = account.advance(args.build, through=args.through, limits=RunnerLimits.parse_overrides(args.worker_limits))
         print(canonical_json(result))
-        return 0
+        return 3 if result.get("update_status") == "market_incomplete" else 0
     except (IsolationUnavailable, WorkerLimitExceeded) as error:
         print(canonical_json({
             "status": "error", "stage": "shadow_worker", "error": str(error),
+            "last_committed_session": account.report(include_days=False)["as_of_session"] if account else None,
             "next_action": ("Review --worker-limits and retry the same release." if isinstance(error, WorkerLimitExceeded)
                             else "Retry the same command on an authorized host with OS isolation enabled."),
             **({"worker_limit": error.detail} if isinstance(error, WorkerLimitExceeded) else {}),

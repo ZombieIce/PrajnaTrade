@@ -45,3 +45,27 @@ restore it or retry on the authorized host; never run strategy code here.
 
 See the [account contract](../../../docs/contracts/observed-shadow.md) for
 ledger boundaries and interpretation of pending intent versus actual fills.
+
+### Daily update or catch-up
+
+For approved **simulated forward** tracking only, use one external scheduled
+invocation per release, after both market settlement and the configured
+Shanghai decision clock. Use the verified workspace executable:
+
+```sh
+prajna-shadow update --workspace "$WORKSPACE" --release "$RELEASE" --mode forward --sync
+```
+
+This runs once, with no resident service. It reuses market windows and
+catches up in order without changing the frozen research split. For offline
+historical replay in a separate workspace, use `--mode replay --build "$BUILD"
+--through YYYY-MM-DD` instead of `--mode forward --sync`. Never supply
+a historical clock for forward updates. A replay sync is for isolated
+synthetic loopback tests only.
+
+Report `update_status`, actual `as_of_session`, and `advanced`. Do not call
+`market_incomplete` (exit 3) or `no_timely_signal_input` an empty trading
+day. Inspect coverage and `prajna-data progress --task ID` for a sync. After
+a failure, inspect `report`, fix the data or environment and rerun the same
+update. Leave committed days and retry counters intact. No new research
+cycle, Validation or admission is needed to recover.

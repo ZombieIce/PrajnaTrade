@@ -19,8 +19,8 @@ from test_v2_observed_validation import (
 SHADOW = "prajna_core.shadow.cli"
 
 
-def shadow(root, *args, code=0):
-    result = module_cli(SHADOW, *args, cwd=root, timeout=120)
+def shadow(root, *args, code=0, env=None):
+    result = module_cli(SHADOW, *args, cwd=root, timeout=120, env=env)
     assert result.returncode == code, (result.stdout, result.stderr)
     return json.loads(result.stdout)
 
@@ -33,14 +33,14 @@ def test_shadow_rejects_unapproved_release_before_reading_a_build_or_starting_an
     assert not (tmp_path / "PrajnaData/shadow_ledgers").exists()
 
 
-def approve(root, run="first"):
-    identity = operator(root, "freeze", "--strategy", "funds", "--run", run)["candidate_digest"]
+def approve(root, run="first", strategy="funds"):
+    identity = operator(root, "freeze", "--strategy", strategy, "--run", run)["candidate_digest"]
     tested = operator(root, "run", "--candidate", identity, "--authorization-id", run, "--acknowledge-overlap")
     return operator(root, "admit", "--candidate", identity, "--receipt", tested["validation_receipt_id"],
                     "--approved-by", "synthetic-reviewer", "--admission-id", run, "--confirm")
 
 
-def observed_feed(root, days):
+def observed_feed(root, days, *, gaps=()):
     # A separate source strategy publishes a checked Build without touching funds' research cycle.
     from test_v2_auto_history_cli import DEFINE
 
@@ -51,6 +51,8 @@ def observed_feed(root, days):
     for symbol in POOL:
         for day in days:
             market.closes[symbol, day] = 10
+    for day in gaps:
+        market.quotes["513300", day] = None
     server = LoopbackProvider(market)
     try:
         sync = module_cli(DATA, "sync", "--strategy", "feed", "--start", days[0], "--end", days[-1],

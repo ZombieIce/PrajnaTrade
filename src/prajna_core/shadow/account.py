@@ -96,12 +96,14 @@ class ShadowAccount:
         committed, head = self.ledger.days()
         if committed and through is not None and through < committed[-1]["date"]:
             raise ValueError("Replay clock predates this ledger; select an independent replay workspace")
-        approved, warmup, available = observations(self.lake, build_id, self.release, self.bundle, self.mode, through)
+        approved, warmup, available, coverage = observations(
+            self.lake, build_id, self.release, self.bundle, self.mode, through,
+        )
         fresh = [row for row in available if not committed or row["date"] > committed[-1]["date"]]
         if one_day:
             fresh = fresh[:1]
         if not fresh:
-            return {**self.report(include_days=False), "advanced": []}
+            return {**self.report(include_days=False), "coverage": coverage, "advanced": []}
         if committed:
             warmup = committed[0]["warmup"]
         # Reconstruct from the exact recorded observations, not today's revisions.
@@ -148,4 +150,4 @@ class ShadowAccount:
                     row.update(warmup=warmup, prior_close=prior, prior_authorized=options["prior_authorized"],
                                initial_intents=initial)
                 head = self.ledger.append(head, row)
-        return {**self.report(include_days=False), "advanced": [row["date"] for row in fresh]}
+        return {**self.report(include_days=False), "coverage": coverage, "advanced": [row["date"] for row in fresh]}

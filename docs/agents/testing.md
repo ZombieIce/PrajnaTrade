@@ -1120,3 +1120,15 @@ checks denied starts, flat funding, independent benchmark and strategy lots,
 old code restoration, replay provenance, undated pending intent and committed
 state. `tests/test_v2_observed_daily.py` covers an unauthorized prior close.
 These are not real forward performance or real ETF acceptance.
+
+## Observed daily catch-up (#214)
+
+Run `scripts/test.sh tests/test_v2_shadow_update.py -q` on a native isolation
+host. Synthetic 511260 / 513300 / 518880 start in a November-only workspace.
+A simulated 2026-11-30 admission precedes nine daily observation releases
+through December 11. December 12 repeats without an invented session. Compare
+both account ledgers with missed-run catch-up. Two identical state-budget
+faults after two partial openings must leave exactly one A5 retry and pending
+intent; recovery must match the uninterrupted ledger digest. Also check stale
+Builds, missing common coverage, historical cutoffs, provider retries and
+the unchanged research cycle. No real market or forward evidence is produced.

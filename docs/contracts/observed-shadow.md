@@ -41,3 +41,53 @@ markets, place broker orders or reserve Validation uses.
   fabricated execution date. Missing marks remain null; no complete return
   or ranking is inferred. `report` adds the full paired day records. Neither
   these records nor account projections belong in Discovery or Recall.
+
+## Scheduled update and recovery (#214)
+
+The trusted operator can run one non-interactive job per admitted release,
+once a day after market settlement **and** its frozen Shanghai signal cutoff:
+
+```sh
+prajna-shadow update --workspace "$WORKSPACE" --release "$RELEASE" --mode forward --sync
+```
+
+Use the verified environment's absolute executable and an external scheduler.
+This command exits; it does not register a schedule, start a daemon, trade
+with a broker or approve anything. Schedule each release separately. A failed
+release does not require re-running another. Forward sync uses the trusted
+clock only. It requests the frozen pool from the last fully marked frozen
+observation through the most recent closed date. This includes the frozen
+endpoint even when that date is sparse. Verified Tencent windows and Sina
+evidence are shared under the market writer lock. No new research cycle,
+70/30 split, candidate or Validation use is created. The operator can query
+`prajna-data progress --task ID` using `market.task_id`.
+
+For historical simulation in an independent workspace use
+`update --release ID --mode replay --build BUILD --through YYYY-MM-DD`.
+This offline operation does not contact a provider. Without `--through` it
+uses the Build's query end. It clips the pool's common interval to the
+simulated date before selecting eligible observations. The original archive
+may include later data; only contemporary raw inputs enter strategy signals.
+Backward-adjusted values are retrospective. Historical acquisition with
+`--mode replay --sync --through YYYY-MM-DD` is limited to an explicitly
+isolated synthetic loopback provider and a synthetic release. It cannot
+be used as a simulated clock against production sources.
+
+- Read `update_status` alongside the ledger's `status`, `advanced` dates
+  and actual `as_of_session`. A complete query without another observation
+  returns `no_new_observation`; it does **not** certify an exchange holiday.
+  `no_timely_signal_input` distinguishes dates without timely opening-axis
+  evidence. Missing data across the entire pool can be undetectable.
+- Failed or cancelled acquisition, an insufficient query horizon or observed
+  dates outside common coverage give `market_incomplete` (exit 3). Inspect
+  `market.failures`, `coverage.queried_through` and
+  `coverage.awaiting_common_interval` as applicable. An eligible prefix can
+  already have committed. Retry with extended evidence; do not manufacture
+  a session. Once coverage resumes, interior missing openings still expire
+  normally, and late revisions cannot insert or alter prior committed days.
+- A worker or runtime error (exit 2) never undoes prior committed days. Check
+  `report` and retry the same release and mode after restoring the worker.
+  Each update deterministically reconstructs both accounts from the saved
+  observations, verifies prior transitions and commits outstanding dates in
+  order. A concurrent writer changing the head requires retry. Only a new
+  opening can consume an A5 retry, not a repeated invocation or process restart.
