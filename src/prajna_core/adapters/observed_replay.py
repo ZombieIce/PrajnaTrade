@@ -22,7 +22,7 @@ from prajna_core.market.pit import (
 )
 
 from . import legacy_v1
-from .lot_buying import buy_envelopes
+from .lot_buying import buy_costs, buy_envelopes
 
 OBSERVED_EXECUTION = "observed-open-lot-v2"
 OBSERVED_VALUATION = "observed-adjusted-endpoints-v1"
@@ -204,10 +204,18 @@ class _Account:
                 sold_orders.extend(rows)
                 sold.extend(fills)
                 sold_complete = sold_complete and ok
-            envelopes = buy_envelopes(
-                day, desired_buys, prices, panel.bars, self.cash, self.cost, self.slippage, self.policy,
-                amount_budgets=amount_budgets,
-            )
+            if amount_budgets and not self.legacy:
+                # The native matcher must see original buy budgets to distinguish
+                # unfunded lots from rounding. Let it scale the entire batch once.
+                envelopes = buy_costs(
+                    day, desired_buys, prices, panel.bars, self.cost, self.slippage, self.policy,
+                )
+                envelopes.update(amount_budgets)
+            else:
+                envelopes = buy_envelopes(
+                    day, desired_buys, prices, panel.bars, self.cash, self.cost, self.slippage, self.policy,
+                    amount_budgets=amount_budgets,
+                )
             buys = {symbol: {"purpose": "core", "side": "buy", "amount": amount}
                     for symbol, amount in envelopes.items() if amount > _EPSILON}
             bought_orders, bought, bought_complete = self._match_native(day, signal, buys, prices, panel)

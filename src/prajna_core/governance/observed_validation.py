@@ -119,20 +119,19 @@ def validate(roots, store, identity, authorization_id, *, limits=None, acknowled
             panel = validation_panel(roots.data.resolve() / "market_data", bundle)
             stage = "validation_execution"
             result = _compare(panel, package, bundle, runner, authorization_id)
-        except WorkerLimitExceeded as error:
-            return {
-                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True, **usage,
-                "error": str(error), "worker_limit": error.detail,
-                "next_action": "Review --worker-limits, then retry with the same authorization ID.",
-            }
         except (ArithmeticError, LookupError, OSError, RuntimeError, TypeError, ValueError) as error:
-            # Strategy failures are already sanitized by the restricted runner.
-            # Do not turn underlying Build rows or internal exceptions into CLI diagnostics.
-            return {
+            # Only the restricted runner's sanitized errors may cross the operator boundary.
+            failure = {
                 "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True, **usage,
+                "scope": "validation", "data_kind": bundle["candidate"]["runtime_identity"]["data_kind"],
                 "error": str(error) if isinstance(error, PluginExecutionError) else "Frozen Validation inputs or replay failed",
-                "next_action": "Restore verified inputs and retry with the same authorization ID.",
             }
+            if isinstance(error, WorkerLimitExceeded):
+                return {
+                    **failure, "worker_limit": error.detail,
+                    "next_action": "Review --worker-limits, then retry with the same authorization ID.",
+                }
+            return {**failure, "next_action": "Restore verified inputs and retry with the same authorization ID."}
         report = store.publish({**result, **usage})
     return {key: report[key] for key in (
         "status", "scope", "data_kind", "candidate_digest", "strategy_id", "variant", "cycle_id",

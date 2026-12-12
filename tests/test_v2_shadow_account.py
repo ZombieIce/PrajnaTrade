@@ -11,6 +11,7 @@ from test_v2_observed_validation import (
     POOL,
     ETFMarket,
     LoopbackProvider,
+    discover,
     operator,
     research,
 )
@@ -103,10 +104,7 @@ def test_two_releases_have_independent_pending_intents_states_and_ledgers(tmp_pa
         "    if state == 1: return TargetAllocationIntent(weights={'518880': 1}), 2\n"
         "    return TargetAllocationIntent(), state + 1\n"
     )
-    result = module_cli(DATA, "discover", "--strategy", "funds", "--run", "changed", "--variant", "half",
-                        "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0",
-                        cwd=tmp_path, timeout=120)
-    assert result.returncode == 0, result.stdout
+    discover(tmp_path, "changed", "half")
     second = approve(tmp_path, "changed")
     build = observed_feed(tmp_path, [*DAYS, "2026-11-26", "2026-11-27"])
     old = ("--release", first["release_id"], "--mode", "replay")

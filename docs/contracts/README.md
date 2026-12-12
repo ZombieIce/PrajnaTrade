@@ -106,12 +106,16 @@ amount target leaves that position alone; zero exits it. `clear=True` is
 canonical CASH-only allocation. Portfolio reductions sell core then swing
 lots; native fees and slippage apply per order. Incremental `purpose_orders`
 still select one book per symbol and amount; legacy `fixed_amounts` remain buy
-budgets, not desired position values. An amount remainder below one lot is
-not a failed executable target. A missing opening, an unfunded lot or an
-unfilled executable quantity never qualifies as a completed group. Orders
-expire after this single attempt. A partial basket can still have a complete
-return series. Missing required marks or adjusted endpoints suppress complete
-performance. The adjusted ledger never contributes spendable cash.
+budgets, not desired position values. For these buys, `lot_orders` retain
+the original `target_amount` and the pro-rata `allocated_amount`, even at
+zero cash. The executable lot count includes fees and slippage **before**
+cash scaling. A funding shortfall is `cash_constrained`; a
+remainder below one lot is not a failed executable target. A missing opening,
+an unfunded lot or an unfilled executable quantity never qualifies as a
+completed group. Orders expire after this single attempt.
+A partial basket can still have a complete return series. Missing required
+marks or adjusted endpoints suppress complete performance. The adjusted
+ledger never contributes spendable cash.
 
 Read `context.previous_order_attempted` once per distinct `date`: it includes
 `signal_date`, actual `fills`, `shares`, `cash`, `lot_orders`, `expired`,
@@ -369,6 +373,10 @@ authorized and is not itself proof of the caller's identity.
   date axis, benchmark, dependencies, valuation and execution versions and
   costs. Save the source bytes and immutable binding privately. No Validation
   bars are opened. A changed live package cannot replace the frozen bytes.
+  The same binding is idempotent. Run and variant names do not change
+  economic identity. If another run maps to that candidate, reject the
+  conflicting freeze and identify the original run, variant and comparison
+  digest. Never relabel a candidate, receipt or release.
 - **Run:** restore the recorded dependency lock and preflight strategy
   isolation. Durably record the use before reading the exact verified
   Build and checking its Validation slice digest. Use only the frozen
@@ -390,6 +398,7 @@ authorized and is not itself proof of the caller's identity.
 
 For the observed policy only, `history --candidate` lists uses in reservation
 order within the same strategy and data kind, across variants and cycles.
+Each use identifies its frozen Discovery run, variant and comparison digest.
 Unlike a calendar-only cycle overlap, this history includes only committed
 uses, including reserved failures. Exact intersections are sets of observed
 sessions, not elapsed days. `run` checks this history and reserves under a
