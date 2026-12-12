@@ -184,3 +184,18 @@ def decide(context, state, params):
     assert json.loads(failed.stdout)["worker_limit"] == {
         "stage": "decision", "resource": "state_bytes", "limit": 30, "used": 44,
     }
+
+
+def test_observed_validation_budget_failure_retries_with_same_authorization(tmp_path):
+    from test_v2_observed_validation import operator, research
+
+    research(tmp_path)
+    frozen = operator(tmp_path, "freeze", "--strategy", "funds", "--run", "first")
+    args = ("run", "--candidate", frozen["candidate_digest"], "--authorization-id", "synthetic-budget")
+    failed = operator(tmp_path, *args, "--worker-limits", '{"state_bytes":8}', code=2)
+    assert failed["stage"] == "validation_execution" and failed["use_retained"]
+    assert failed["worker_limit"] == {"stage": "decision", "resource": "state_bytes", "limit": 8, "used": 12}
+    assert "validation_receipt_id" not in failed
+    completed = operator(tmp_path, *args)
+    assert completed["status"] == "completed"
+    assert operator(tmp_path, *args) == completed

@@ -51,6 +51,18 @@ class RunnerLimits:
         # The first decision can still lazily load scientific libraries.
         return cls(wall_seconds=100, cpu_seconds=12)
 
+    @classmethod
+    def parse_overrides(cls, raw: str | None) -> dict:
+        """Accept only explicit resource settings, never arbitrary worker options."""
+        if raw is None:
+            return {}
+        try:
+            settings = json.loads(raw)
+            cls(**settings)
+            return settings
+        except (TypeError, ValueError):
+            raise ValueError("Invalid --worker-limits: use a JSON object of positive worker limits") from None
+
     def __post_init__(self):
         if (
             any(type(value) not in (int, float) or not 0 < value <= 86_400 for value in (

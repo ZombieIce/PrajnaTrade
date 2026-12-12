@@ -75,7 +75,8 @@ slowest day and total elapsed seconds, CPU, sampled peak RSS and budgets).
 Do not mix local timings into the comparison, research identity or frozen
 Validation evidence.
 
-Configure optional operator limits on `prajna-data discover --strategy` with
+Configure optional operator limits on `prajna-data discover --strategy` or
+`prajna-validation run` with
 `--worker-limits '{"init_seconds":150,"wall_seconds":15,"total_seconds":900}'`.
 The same field names are available on `RunnerLimits` in trusted Python.
 All limits must be positive; time limits are in seconds (at most 86400).
@@ -93,7 +94,8 @@ The operator enforces sampled RSS, not an address-space reservation. Total
 time is checked during worker I/O, between decisions and before accepting a
 completed replay. On a measured overrun inspect `worker_limit.stage`,
 `resource`, `limit`, `used` and `next_action`. Reduce the workload or change
-only the relevant budget and rerun. No budget permits added history, network,
+only the relevant budget and rerun. After a Validation reservation retry
+with the **same** authorization ID. No budget permits added history, network,
 subprocesses or writes. These limits are distinct from the research script
 `--timeout`. See `tests/test_v2_replay_worker.py` for synthetic operator
 acceptance, including a comparison with individual daily calls.

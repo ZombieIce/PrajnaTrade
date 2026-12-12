@@ -148,15 +148,9 @@ def _discover(roots, args) -> dict:
     )
     from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 
-    worker_overrides = {}
-    if args.worker_limits is not None:
-        if args.strategy is None:
-            raise ValueError("--worker-limits requires --strategy")
-        try:
-            worker_overrides = json.loads(args.worker_limits)
-            RunnerLimits(**worker_overrides)
-        except (TypeError, ValueError):
-            raise ValueError("Invalid --worker-limits: use a JSON object of positive worker limits") from None
+    if args.worker_limits is not None and args.strategy is None:
+        raise ValueError("--worker-limits requires --strategy")
+    worker_overrides = RunnerLimits.parse_overrides(args.worker_limits)
     if args.strategy is None and (args.cycle is not None or args.variant is not None):
         raise ValueError("Only strategy Discovery supports --cycle and --variant.")
     if args.variant is not None and not re.fullmatch(r"[a-z0-9_-]+", args.variant):
