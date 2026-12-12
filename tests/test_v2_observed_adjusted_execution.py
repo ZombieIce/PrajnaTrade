@@ -81,8 +81,8 @@ def test_retrospective_purchase_starts_at_its_affine_adjusted_open(observed_disc
         if code != f"sh{ETF}":
             return original_factors(code, kind)
         payload = {"total": 2, "data": [
-            {"d": buy_day, "s": "1.5", "u": "2"},
-            {"d": "1900-01-01", "s": "1", "u": "0"},
+            {"d": buy_day, "f": "1", "s": "1.5", "u": "2"},
+            {"d": "1900-01-01", "f": "1", "s": "1", "u": "0"},
         ]}
         return f"var {code}{kind}={json.dumps(payload)};".encode()
 
