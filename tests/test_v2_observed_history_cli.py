@@ -216,7 +216,7 @@ def test_observed_archive_reuses_across_strategies_extends_and_rebuilds_old_byte
     provider.market.bars = extended_bars
     provider.market.factor_response = revised_factor
     provider.calls.clear()
-    extended = module_cli(DATA, "sync", *selected, "--end", added, "--collected-at", later,
+    extended = module_cli(DATA, "sync", *selected, "--new-cycle", "--end", added, "--collected-at", later,
                           cwd=workspace, env=provider.env())
     assert extended.returncode == 0, extended.stdout
     assert provider.calls == [(symbol, added, added) for symbol in SYMBOLS]

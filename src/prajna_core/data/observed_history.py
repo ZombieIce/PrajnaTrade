@@ -263,6 +263,7 @@ def _assemble(
 
 def sync_observed_history(
     data_root: Path, requirement: DataRequirement, *, collected_at: str | None = None,
+    cycle: dict | None = None,
     coverage_only: bool = False, transport: a_stock_data.Transport = legacy_v1.fetch_provider_response,
 ) -> dict:
     """Archive independent windows and publish only a completed, coherent observed Build."""
@@ -321,6 +322,11 @@ def sync_observed_history(
                     "reason": "no_common_interval" if report["common_interval"] is None else "no_nav_anchor", **report}
         if coverage_only:
             return {"status": "coverage_updated", **report}
+        if cycle is not None:
+            from prajna_core.data.research_cycles import publish_cycle
+
+            frozen = publish_cycle(writer.root, assembled, report, **cycle)
+            return {"status": "observed_ready", **report, **frozen}
         build_id = publish_history_build(writer.root, *assembled, observed=True)
         return {"status": "observed_ready", "build_id": build_id, **report}
 
