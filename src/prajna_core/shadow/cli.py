@@ -31,9 +31,11 @@ def main(argv=None):
         command.add_argument("--mode", required=True, choices=("replay", "forward"))
     args = parser.parse_args(argv)
     account = None
+    provenance = {}
     try:
         roots = resolve_workspace(args.workspace)
         account = ShadowAccount(roots, args.release, args.mode)
+        provenance = {key: account.identity[key] for key in ("scope", "data_kind", "mode", "release_id")}
         if args.command == "report":
             result = account.report()
         elif args.command == "update":
@@ -45,7 +47,7 @@ def main(argv=None):
         return 3 if result.get("update_status") == "market_incomplete" else 0
     except (IsolationUnavailable, WorkerLimitExceeded) as error:
         print(canonical_json({
-            "status": "error", "stage": "shadow_worker", "error": str(error),
+            **provenance, "status": "error", "stage": "shadow_worker", "error": str(error),
             "last_committed_session": account.report(include_days=False)["as_of_session"] if account else None,
             "next_action": ("Review --worker-limits and retry the same release." if isinstance(error, WorkerLimitExceeded)
                             else "Retry the same command on an authorized host with OS isolation enabled."),
@@ -53,7 +55,7 @@ def main(argv=None):
         }))
         return 2
     except (ArithmeticError, LookupError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, sqlite3.Error) as error:
-        print(canonical_json({"status": "error", "stage": args.command, "error": str(error)}))
+        print(canonical_json({**provenance, "status": "error", "stage": args.command, "error": str(error)}))
         return 2
 
 

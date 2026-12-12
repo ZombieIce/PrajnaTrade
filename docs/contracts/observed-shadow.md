@@ -91,3 +91,14 @@ be used as a simulated clock against production sources.
   observations, verifies prior transitions and commits outstanding dates in
   order. A concurrent writer changing the head requires retry. Only a new
   opening can consume an A5 retry, not a repeated invocation or process restart.
+- After release verification, errors carry the account's `scope`,
+  `data_kind`, `mode` and `release_id`. Worker interruptions also give
+  `last_committed_session`. Unresolved requests never imply provenance.
+- The threshold example signals a rebalancing pause through the committed
+  candidate state (`phase: paused`, `warning.code: retry_limit_exhausted`).
+  When its date, purpose and expired legs match the last incomplete opening,
+  `candidate.alerts` retains one such alert with that opening's date and
+  engine reasons, including on later catch-up, duplicate and report calls.
+  Accounting continues with `committed_with_anomalies`; this is not a release
+  lifecycle change. The platform neither imposes a retry limit on other
+  strategies nor applies this warning to the benchmark.

@@ -30,6 +30,7 @@ def test_shadow_rejects_unapproved_release_before_reading_a_build_or_starting_an
     (tmp_path / "PrajnaStrategies").mkdir()
     denied = shadow(tmp_path, "step", "--release", "a" * 64, "--mode", "replay", "--build", "b" * 64, code=2)
     assert "approved release" in denied["error"]
+    assert {"scope", "data_kind", "mode", "release_id"}.isdisjoint(denied)
     assert not (tmp_path / "PrajnaData/shadow_ledgers").exists()
 
 
