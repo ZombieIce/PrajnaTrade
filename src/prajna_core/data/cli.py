@@ -140,8 +140,23 @@ def _discover(roots, args) -> dict:
         DiscoveryWorkspace,
         run_discovery,
     )
-    from prajna_core.registry import IsolationUnavailable, PluginExecutionError
+    from prajna_core.registry import (
+        IsolationUnavailable,
+        PluginExecutionError,
+        RestrictedRunner,
+        RunnerLimits,
+    )
+    from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 
+    worker_overrides = {}
+    if args.worker_limits is not None:
+        if args.strategy is None:
+            raise ValueError("--worker-limits requires --strategy")
+        try:
+            worker_overrides = json.loads(args.worker_limits)
+            RunnerLimits(**worker_overrides)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid --worker-limits: use a JSON object of positive worker limits") from None
     if args.strategy is None and (args.cycle is not None or args.variant is not None):
         raise ValueError("Only strategy Discovery supports --cycle and --variant.")
     if args.variant is not None and not re.fullmatch(r"[a-z0-9_-]+", args.variant):
@@ -215,10 +230,13 @@ def _discover(roots, args) -> dict:
     try:
         with _new_run(run):
             if args.strategy is not None:
+                defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
+                runner = RestrictedRunner(replace(defaults, **worker_overrides))
                 comparison = discover_strategy(
-                    package, checked, policy,
+                    package, checked, policy, runner=runner,
                     expected_identity=original["research_identity"] if original is not None else None,
                 )
+                receipt["worker"] = runner.stats
                 if original is not None:
                     if canonical_json(comparison) != canonical_json(original):
                         raise ValueError("Replay result differs from the original legacy comparison.")
@@ -241,7 +259,19 @@ def _discover(roots, args) -> dict:
     except (IsolationUnavailable, DiscoveryPreflightError) as error:
         unavailable = isinstance(error, IsolationUnavailable) or error.unavailable
         return _preflight_failure(receipt, boundary, error, unavailable=unavailable)
+    except WorkerLimitExceeded as error:
+        return {
+            **receipt, "status": "error", "stage": "strategy_execution", "error": str(error),
+            "worker_limit": error.detail, "worker": runner.stats,
+            "preflight": {"strategy": "passed" if runner.preflight_passed else "incomplete"},
+            "environment_ready": runner.preflight_passed, "backtest_completed": False,
+            "next_action": "Reduce workload or revise --worker-limits and replay from the start.",
+        }
     except (DiscoveryIsolationError, PluginExecutionError) as error:
+        if boundary == "strategy":
+            receipt["worker"] = runner.stats
+            if not runner.preflight_passed:
+                return _preflight_failure(receipt, boundary, error, unavailable=False)
         return {
             **receipt, "status": "error", "stage": f"{boundary}_execution", "error": str(error),
             "preflight": {boundary: "passed"}, "environment_ready": True, "backtest_completed": False,
@@ -309,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             for key in CASH_SETTINGS:
                 command.add_argument("--" + key.replace("_", "-"), type=float)
             command.add_argument("--timeout", type=float, default=300)
+            command.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
             continue
         command.add_argument("--strategy", required=True, help="Strategy Package ID from prajna-define")
         command.add_argument("--supporting-archive",

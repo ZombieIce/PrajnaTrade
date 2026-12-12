@@ -268,3 +268,16 @@ restore the recorded interpreter and lock directory, then verify with
 `prajna-data prepare --strategy etf_daily --environment-lock <environment_lock>`.
 A verified environment is not a completed run. See the
 [compute environment contract](../../../docs/contracts/strategy-compute.md).
+
+## Diagnose a restricted strategy replay
+
+Use one Discovery run per independent account and parameter set. Keep all
+cross-day state in the JSON returned by the strategy. Check the operator's
+`worker.starts` (one per replay), `decisions`, `init_seconds`,
+`max_day_seconds` and `total_seconds`. A failed run is not a comparison.
+For `worker_limit`, report the stage, resource, limit and measured use. Reduce
+the workload or set the relevant operator budget, for example
+`--worker-limits '{"init_seconds":150,"total_seconds":900}'`, then replay
+from the authorized start with the same lock. Never broaden data access,
+skip isolation or change a frozen lock to fix a timeout. See the
+[worker budget fields](../../../docs/contracts/strategy-compute.md#one-restricted-process-per-independent-replay).

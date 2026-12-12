@@ -102,15 +102,16 @@ def _checked_identity(decision, manifest, projection, policy, options, expected)
 
 def discover_strategy(
     package: StrategyPackage, dev: ML4TResearchAdapter, policy: ValidationPolicy, *,
-    expected_identity: str | None = None,
+    expected_identity: str | None = None, runner: RestrictedRunner | None = None,
 ) -> dict:
     """Replay a sealed package through the same A-share adapter as Formal Validation."""
+    runner = runner or RestrictedRunner()
     projection = dev.projection
     kind = projection.quality_metadata["data_kind"]
     if kind not in ("synthetic", "real"):
         raise ValueError("Invalid Development provenance")
     if projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
-        return _discover_observed(package, dev, policy, kind, expected_identity)
+        return _discover_observed(package, dev, policy, kind, expected_identity, runner)
     if projection.quality_metadata.get("execution_evidence_version") != DEVELOPMENT_EXECUTION_EVIDENCE_V1:
         raise ValueError("Development projection lacks execution evidence; refresh the authorized data projection")
     manifest = package.manifest
@@ -134,7 +135,6 @@ def discover_strategy(
     if len(projection.dev_calendar) < 2:
         raise ValueError("Discovery comparison needs at least two Development sessions")
     data = _execution_payload(dev)
-    runner = RestrictedRunner()
     decision = PackageDecision(package, runner=runner)
     options = {
         "partition_name": "discovery", "data_kind": kind,
@@ -147,15 +147,15 @@ def discover_strategy(
         "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
     }
     identity = _checked_identity(decision, manifest, projection, policy, options, expected_identity)
-    runner.check_available()
     history = authorized_history(
         package, projection.dev_calendar, dev, None, projection.dev_calendar[:-1],
         allow_cold_start=True,
     )
-    candidate, baseline = run_research_comparison(
-        manifest.benchmark, decision, data, projection.dev_snapshot_id, projection.dev_slice_digest,
-        history_by_session=history, options=options, allow_cold_start=True,
-    )
+    with decision.replay() as worker:
+        candidate, baseline = run_research_comparison(
+            manifest.benchmark, worker, data, projection.dev_snapshot_id, projection.dev_slice_digest,
+            history_by_session=history, options=options, allow_cold_start=True,
+        )
     return {
         "scope": "development", "data_kind": kind,
         "dev_snapshot_id": projection.dev_snapshot_id,
@@ -167,7 +167,7 @@ def discover_strategy(
 
 
 
-def _discover_observed(package, dev, policy, kind, expected_identity):
+def _discover_observed(package, dev, policy, kind, expected_identity, runner):
     projection, manifest = dev.projection, package.manifest
     quality = projection.quality_metadata
     symbols = tuple(quality["symbols"])
@@ -207,7 +207,6 @@ def _discover_observed(package, dev, policy, kind, expected_identity):
     if clock != quality.get("observed_signal_clock"):
         raise ValueError("Observed strategy clock differs from its Development projection; restore it or authorize sync --new-cycle")
     schedule = {**decision_policy(package), **clock}
-    runner = RestrictedRunner()
     decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
     panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted, adjusted_opens)
     options = {
@@ -216,15 +215,15 @@ def _discover_observed(package, dev, policy, kind, expected_identity):
         "schedule": schedule,
     }
     identity = _checked_identity(decision, manifest, projection, policy, options, expected_identity)
-    runner.check_available()
     options["legacy"] = expected_identity is not None
-    candidate = run_observed(
-        panel, decision=decision, benchmark=None, history_counts=history_counts(package),
-        decision_groups=groups, **options,
-    )
-    baseline = run_observed(
-        panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,
-    )
+    with decision.replay() as worker:
+        candidate = run_observed(
+            panel, decision=worker, benchmark=None, history_counts=history_counts(package),
+            decision_groups=groups, **options,
+        )
+        baseline = run_observed(
+            panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,
+        )
     a, b = (result["metrics"]["total_return"] for result in (candidate, baseline))
     for result in (candidate, baseline):
         result.update(scope="development", data_kind=kind, date_axis=OBSERVED_AXIS,
