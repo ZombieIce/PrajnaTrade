@@ -252,11 +252,11 @@ def materialize_dev_projection(
         visible_tables["dividend_facts"] = project_dividend_disclosures(disclosures)
     if "valuation_marks" in content:
         visible_days = set(dev_calendar)
-        observed = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
+        observed_marks = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
         visible_tables["valuation_marks"] = []
         for mark in content["valuation_marks"]:
             day, source = mark["date"], mark["source_date"]
-            anchor = observed.get((mark["symbol"], source))
+            anchor = observed_marks.get((mark["symbol"], source))
             if day not in visible_days or anchor is None or source >= day:
                 continue
             stamp = anchor.get("close_available_at") or anchor["available_at"]
