@@ -197,3 +197,29 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
             raise ValueError("Research report does not match its original receipt.")
         matches.append(record)
     return {"status": "recorded", "runs": matches, "selection_required": len(matches) > 1}
+
+
+def publish_comparison(data, comparison, receipt, config, sources, environment):
+    """Publish a finished Development ledger before its separate operator-side binding."""
+    from datetime import UTC, datetime
+
+    run = receipt["research_run"]
+    lock = environment.key if environment else None
+    comparison.update(
+        effective_config=config, config_sources=sources, environment_lock=lock,
+        strategy_id=receipt["strategy_id"], variant=receipt["variant"],
+    )
+    result = {
+        **receipt, "environment_lock": lock, "comparison_digest": digest(comparison),
+        "completed_at": datetime.now(UTC).isoformat(), "research_identity": comparison["research_identity"],
+        "report": "comparison.json", "status": "completed", "preflight": {"strategy": "passed"},
+        "environment_ready": True, "backtest_completed": True,
+    }
+    result["selection_digest"] = selection_digest(result)
+    legacy_v1.write_text_atomic(
+        data / "research_runs" / run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600,
+    )
+    legacy_v1.write_text_atomic(
+        data / "research_receipts" / f"{run}.json", canonical_json(result) + "\n", mode=0o600,
+    )
+    return result

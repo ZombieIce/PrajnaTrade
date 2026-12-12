@@ -6,7 +6,8 @@ import pytest
 import yaml
 from cli_helpers import module_cli
 from test_v2_auto_history_cli import DATA
-from test_v2_observed_discovery import sync_observed
+from test_v2_observed_discovery import DAYS, MACOS, sync_observed
+from test_v2_threshold import A
 from test_v2_threshold import threshold as threshold
 
 
@@ -47,3 +48,45 @@ def test_preview_validates_explicit_names_and_cartesian_parameters_before_execut
     invalid = scan(workspace, "invalid", {"threshold_pct": [5, -1]}, code=2)
     assert "parameter_schema" in invalid["error"]
     assert not list((workspace / "PrajnaData/research_runs").glob("*"))
+
+
+@pytest.mark.isolation
+@MACOS
+def test_selected_threshold_runs_compare_actual_ledgers_and_freeze_exact_parameters(threshold):
+    from test_v2_observed_validation import operator
+
+    workspace, provider = threshold
+    for i, close in [(2, 10.6), (4, 11.1), (6, 11.6), (8, 12.1)]:
+        provider.market.closes[A, DAYS[i]] = close
+    synced = sync_observed(workspace, provider, "etf_daily")
+    levels = [5, 10, 15, 20]
+    names = [f"pct{p}_rebalance" for p in levels]
+    report = scan(workspace, "sweep", {"threshold_pct": levels}, "--names", *names)
+    runs = workspace / "PrajnaData/research_runs"
+    assert report["status"] == "completed" and report["completed"] == 4 and not report["failures"]
+    assert report["data_kind"] == "synthetic" and report["scope"] == "development"
+    assert report["cycle_id"] == synced["cycle_id"]
+    assert synced["cycle_id"] not in (runs / "sweep/scan.json").read_text()
+    assert json.loads((runs / "sweep/plan.json").read_bytes())["count"] == 4
+    assert [row["trigger_count"] for row in report["sensitivity"]["threshold_pct"]] == [4, 3, 2, 1]
+    assert len({row["research_identity"] for row in report["results"]}) == 4
+    for n, item in enumerate(report["results"]):
+        assert item["variant"] == names[n]
+        assert item["candidate"]["trigger_count"] == 4 - n
+        for side in ("candidate", "benchmark"):
+            metrics = item[side]
+            assert metrics["net_value"] == 30000 and metrics["total_return"] == 0
+            assert metrics["max_drawdown"] == pytest.approx(30000 / 32100 - 1)
+            assert metrics["turnover"] == 1 and metrics["fill_count"] == 3
+        comparison = json.loads((runs / item["ledger"]).read_bytes())
+        assert synced["cycle_id"] not in str(comparison)
+        assert comparison["freeze_inputs"]["parameters"] == {"threshold_pct": levels[n], "max_retries": 3}
+        assert comparison["candidate"]["fills"][0]["quantity"] == 1000
+        assert comparison["candidate"]["signals"][1]["strategy_note"]["date"] == DAYS[2 + 2 * n]
+    selected = report["results"][2]
+    frozen = operator(workspace, "freeze", "--strategy", "etf_daily", "--run", selected["research_run"])
+    assert frozen["parameters"] == {"threshold_pct": 15, "max_retries": 3}
+    assert frozen["variant"] == "pct15_rebalance"
+    assert not (workspace / "PrajnaStrategies/etf_daily/config/parameters.json").exists() or (
+        json.loads((workspace / "PrajnaStrategies/etf_daily/config/parameters.json").read_bytes()) == {}
+    )

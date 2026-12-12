@@ -132,7 +132,7 @@ def _discovery_policy(root, package, axis, args):
 def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
-    from prajna_core.contracts.schema import canonical_json, digest
+    from prajna_core.contracts.schema import canonical_json
     from prajna_core.data.development import OBSERVED_AXIS
     from prajna_core.data.discovery_workspace import (
         DiscoveryIsolationError,
@@ -174,7 +174,7 @@ def _discover(roots, args) -> dict:
     if target_receipt.exists() or target_receipt.is_symlink():
         raise ValueError("Existing research receipt: select a fresh --run.")
     if args.strategy is not None:
-        from prajna_core.data.research_cycles import legacy_comparison, selection_digest
+        from prajna_core.data.research_cycles import legacy_comparison, publish_comparison
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.registry.compute import prepare_environment
 
@@ -191,12 +191,12 @@ def _discover(roots, args) -> dict:
             }
             if args.preview:
                 return plan
-            raise ValueError("Scan unavailable")
+
         original = None
         if args.replay_run is not None:
             original = legacy_comparison(data, args.strategy, args.replay_run, checked.projection)
         try:
-            if not legacy_stdlib:
+            if not legacy_stdlib or args.grid is not None:
                 package, _ = prepare_environment(roots.root, package, environment_lock=args.environment_lock)
         except (ValueError, OSError) as error:
             return {
@@ -229,6 +229,10 @@ def _discover(roots, args) -> dict:
     if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
         receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
     try:
+        if args.grid is not None:
+            from prajna_core.data.discovery_scan import run_scan
+
+            return run_scan(data, plan, package, checked, policy, receipt, sources)
         with _new_run(run):
             if args.strategy is not None:
                 comparison = discover_strategy(
@@ -239,21 +243,15 @@ def _discover(roots, args) -> dict:
                     if canonical_json(comparison) != canonical_json(original):
                         raise ValueError("Replay result differs from the original legacy comparison.")
                     receipt["replay_of"] = args.replay_run
-                comparison["environment_lock"] = package.environment.key if package.environment else None
-                receipt["environment_lock"] = comparison["environment_lock"]
-                comparison.update(effective_config=config, config_sources=sources, **labels)
-                receipt.update(comparison_digest=digest(comparison), completed_at=datetime.now(UTC).isoformat())
-                receipt["selection_digest"] = selection_digest(receipt)
-                write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
-                receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
+                return publish_comparison(data, comparison, receipt, config, sources, package.environment)
             else:
                 workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
                                                scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
                 result = run_discovery(source, workspace=workspace, timeout=args.timeout)
             receipt.update(status="completed", preflight={boundary: "passed"}, environment_ready=True,
-                           backtest_completed=args.strategy is not None)
+                           backtest_completed=False)
             write_text_atomic(target_receipt, canonical_json(receipt) + "\n", mode=0o600)
-            return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
+            return {**receipt, "stdout": result.stdout}
     except (IsolationUnavailable, DiscoveryPreflightError) as error:
         unavailable = isinstance(error, IsolationUnavailable) or error.unavailable
         return _preflight_failure(receipt, boundary, error, unavailable=unavailable)
