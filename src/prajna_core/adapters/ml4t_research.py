@@ -113,6 +113,11 @@ class ML4TResearchAdapter:
         bars = self.frame()
         if bars.empty:
             raise ValueError("No Development bars available for features")
+        if self.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+            # Sparse observed signals count each symbol's own timely bars,
+            # never an empty union slot or the current row's close.
+            close = bars.groupby("symbol", sort=False)["close"]
+            return bars.assign(past_return=close.shift(1) / close.shift(lookback + 1) - 1)
         closes = bars.pivot(index="date", columns="symbol", values="close").reindex(
             self.projection.dev_calendar,
         )

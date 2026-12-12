@@ -312,11 +312,37 @@ def test_observed_monthly_axis_does_not_acquire_a_new_session_from_a_late_only_b
     assert (fill["date"], fill["symbol"], fill["quantity"]) == (DAYS[3], SZSE, 500)
 
 
+def test_generic_ml4t_observed_lookback_counts_real_bars_and_keeps_calendar_labels(observed_discovery):
+    from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+
+    workspace, provider = observed_discovery
+    for index, close in ((2, 12), (3, 13), (4, 14), (6, 16), (7, 17)):
+        provider.market.closes[SSE, DAYS[index]] = close
+    provider.market.quotes[SSE, DAYS[5]] = None
+    sync = sync_observed(workspace, provider, "single")
+    adapter = ML4TResearchAdapter(workspace / "PrajnaData/dev_snapshots" / sync["dev_snapshot_id"])
+    features = adapter.features(lookback=2).set_index(["date", "symbol"])
+    stock = features.xs(SSE, level="symbol")
+    assert DAYS[1] not in stock.index
+    assert stock["past_return"].isna().loc[DAYS[3]]  # only two preceding real bars
+    assert stock.loc[DAYS[4], "past_return"] == pytest.approx(0.30)
+    assert features.loc[(DAYS[4], SZSE), "past_return"] == pytest.approx(0)
+
+    training = adapter.training_set(lookback=2, horizon=1).set_index(["date", "symbol"])
+    assert (DAYS[4], SSE) not in training.index  # next session lacks a label, not shifted to day 6
+    assert training.loc[(DAYS[4], SZSE), "label_end"] == DAYS[5]
+    assert training.loc[(DAYS[6], SSE), "label_end"] == DAYS[7]
+    assert training.loc[(DAYS[6], SSE), "past_return"] == pytest.approx(1 / 6)
+    assert training.loc[(DAYS[6], SSE), "forward_return"] == pytest.approx(0.0625)
+
+
 @pytest.mark.parametrize("same_day", [False, True])
 def test_recovered_bar_is_not_backdated_in_generic_ml4t_features(observed_discovery, same_day):
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 
     workspace, provider = observed_discovery
+    provider.market.closes[SSE, DAYS[0]] = 8
+    provider.market.closes[SSE, DAYS[2]] = 99
     updated = _recovered_session(workspace, provider, "single", only_late=False, same_day=same_day)
     path = workspace / "PrajnaData/dev_snapshots" / updated["dev_snapshot_id"]
     projection = ML4TResearchAdapter(path, expected_id=updated["dev_snapshot_id"])
@@ -324,7 +350,7 @@ def test_recovered_bar_is_not_backdated_in_generic_ml4t_features(observed_discov
     features = projection.features()
     stock = features.loc[features["symbol"] == SSE].set_index("date")
     assert DAYS[2] not in stock.index
-    assert stock["past_return"].isna().loc[DAYS[3]]
+    assert stock.loc[DAYS[3], "past_return"] == pytest.approx(0.25)  # timely 8 → 10, not recovered 99
 
 
 def test_recovered_entire_leg_has_retrospective_build_but_no_executable_anchor(observed_discovery):
