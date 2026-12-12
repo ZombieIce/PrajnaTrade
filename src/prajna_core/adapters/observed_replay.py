@@ -222,39 +222,50 @@ class _Account:
         return attempt, fills
 
 
-def _adjustment_delta(start, end, amount):
-    return amount * (start["price"] * end["adjusted_close"] / start["adjusted_close"] - end["price"])
+@dataclass
+class _RetrospectiveAccount:
+    """Carry adjusted units alongside, not inside, the native cash ledger."""
 
+    units: dict[str, float] = field(default_factory=dict)
+    cash_bridge: float = 0.0
+    trade_gaps: set[str] = field(default_factory=set)
 
-def _retrospective_adjustment(starting, before, after, fills, adjusted_opens):
-    """Bridge held intervals at their actual endpoints, never the cash ledger."""
-    changes, gaps = [], set()
-    sold = Counter()
-    for fill in fills:
-        symbol, amount = fill["symbol"], fill["quantity"]
-        opening = {"price": fill["raw_open"], "adjusted_close": adjusted_opens.get((fill["date"], symbol))}
-        if fill["side"] == "sell":
-            sold[symbol] += amount
-            start, end = before[symbol], opening
-        else:
-            start, end = opening, after[symbol]
-            if end["source_date"] != fill["date"]:
-                gaps.add(symbol)
-                continue
-        if any(point["price"] is None or point["adjusted_close"] is None for point in (start, end)):
-            gaps.add(symbol)
-        else:
-            changes.append(_adjustment_delta(start, end, amount))
-    for symbol, starting_shares in starting.items():
-        retained = starting_shares - sold[symbol]
-        if retained <= _EPSILON:
-            continue
-        old, new = before[symbol], after[symbol]
-        if any(point["price"] is None or point["adjusted_close"] is None for point in (old, new)):
-            gaps.add(symbol)
-        elif old["source_date"] != new["source_date"]:
-            changes.append(_adjustment_delta(old, new, retained))
-    return fsum(changes), gaps
+    def apply(self, starting, fills, adjusted_opens):
+        for fill in fills:
+            symbol, quantity = fill["symbol"], fill["quantity"]
+            adjusted_open = adjusted_opens.get((fill["date"], symbol))
+            raw_value = quantity * fill["raw_open"]
+            units = self.units.get(symbol, 0.0)
+            if adjusted_open is None:
+                self.trade_gaps.add(symbol)
+            if fill["side"] == "buy":
+                if adjusted_open is not None:
+                    # Use the opening quote, not the slippage-adjusted execution
+                    # price: native cash already bears fees and slippage.
+                    self.units[symbol] = units + raw_value / adjusted_open
+                starting[symbol] += quantity
+            else:
+                remaining = max(0.0, starting[symbol] - quantity)
+                retained_units = units * remaining / starting[symbol]
+                if adjusted_open is not None:
+                    self.cash_bridge += (units - retained_units) * adjusted_open - raw_value
+                self.units[symbol] = retained_units
+                starting[symbol] = remaining
+
+    def close(self, account, day, marks, fills):
+        held = [symbol for symbol, quantity in account.shares.items() if quantity > _EPSILON]
+        gaps = self.trade_gaps | {symbol for symbol in held if marks[symbol]["adjusted_close"] is None}
+        gaps.update(
+            fill["symbol"] for fill in fills
+            if fill["side"] == "buy" and marks[fill["symbol"]]["source_date"] != day
+        )
+        if gaps:
+            return None, gaps
+        return fsum((
+            account.cash,
+            self.cash_bridge,
+            *(self.units[symbol] * marks[symbol]["adjusted_close"] for symbol in held),
+        )), gaps
 
 
 def _close_marks(panel, index, cutoff):
@@ -273,9 +284,9 @@ def run_observed(
     other_inputs = sorted(history_counts.keys() - {"bars"})
     series, signals, fills, attempts, skipped = [], [], [], [], []
     months: Counter[str] = Counter()
-    adjustment = 0.0
+    retrospective = _RetrospectiveAccount()
     evaluated_decisions = 0
-    open_next = previous_marks = state = construction_month = None
+    open_next = state = construction_month = None
     monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
     for index, day in enumerate(panel.dates):
         starting = account.shares.copy()
@@ -291,18 +302,8 @@ def run_observed(
         # strategy's earlier signal clock. This ledger is never plugin input.
         marks = _close_marks(panel, index, session_cutoff(day))
         nav = account.equity({symbol: row["price"] for symbol, row in marks.items()})
-        adjustment_gaps = {
-            s for s, quantity in account.shares.items()
-            if quantity > _EPSILON and marks[s]["adjusted_close"] is None
-        }
-        if previous_marks is not None:
-            step, endpoint_gaps = _retrospective_adjustment(
-                starting, previous_marks, marks, daily_fills, panel.adjusted_opens,
-            )
-            adjustment_gaps.update(endpoint_gaps)
-            adjustment = None if adjustment_gaps or adjustment is None else adjustment + step
-        previous_marks = marks
-        reviewed_nav = nav + adjustment if nav is not None and adjustment is not None and not adjustment_gaps else None
+        retrospective.apply(starting, daily_fills, panel.adjusted_opens)
+        reviewed_nav, adjustment_gaps = retrospective.close(account, day, marks, daily_fills)
         series.append({"date": day, "nav": nav, "retrospective_nav": reviewed_nav,
                        "cash": account.cash, "shares": account.shares.copy(), "marks": marks,
                        "valuation_gaps": sorted(s for s, n in account.shares.items()

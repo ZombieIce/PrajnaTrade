@@ -124,12 +124,14 @@ separate end of that Shanghai day. The default ML4T frames, feature/label
 helpers and data feed never merge `recovered_bars`. The observed-only
 `adjusted_marks` table supplies retrospective opening and closing levels from
 the same dated adjustment terms, without source IDs or full-interval series.
-They never enter signals, sizing or cash. The report bridges sold holdings to
-the sale open, retained holdings to the close, and new holdings from their
-purchase open to the close, without crediting cash distributions. If an endpoint
-lacks adjustment evidence (including a legacy close-only projection), the
-affected full return and ranking stay unavailable. Observed projections remain
-ineligible for Formal Validation.
+They never enter signals, sizing or cash. The report carries separately
+tracked adjusted units from the purchase open through successive closes. A
+sale disposes of the corresponding proportion of these units at the sale
+open; retained units keep their basis. This leaves the raw cash and holdings
+unchanged and preserves execution costs without crediting a second cash
+distribution. If an endpoint lacks adjustment evidence (including a legacy
+close-only projection), the affected full return and ranking stay unavailable.
+Observed projections remain ineligible for Formal Validation.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
 Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset returns
