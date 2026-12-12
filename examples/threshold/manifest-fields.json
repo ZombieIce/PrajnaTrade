@@ -1,0 +1,11 @@
+{
+  "schedule_policy": {"settle_last_open": true, "signal_note_key": "last_trigger"},
+  "parameter_schema": {
+    "type": "object",
+    "properties": {
+      "threshold_pct": {"type": "number", "exclusiveMinimum": 0, "default": 5},
+      "max_retries": {"type": "integer", "minimum": 0, "default": 3}
+    },
+    "additionalProperties": false
+  }
+}
