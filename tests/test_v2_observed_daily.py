@@ -8,6 +8,7 @@ from test_v2_observed_discovery import (
     SSE,
     SZSE,
     discover_observed,
+    observed_fee_schedule,
     sync_observed,
 )
 from test_v2_observed_discovery import observed_discovery as observed_fixture
@@ -219,3 +220,66 @@ def test_daily_replay_rejects_unknown_benchmark_or_money_target_instead_of_holdi
 
     with pytest.raises(ValueError, match="outside"):
         run_observed(panel, **{**replay_options(), "decision": unknown})
+
+
+@pytest.mark.isolation
+@MACOS
+def test_fixed_buy_budgets_settle_against_original_lots_not_scaled_cash(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    package = workspace / "PrajnaStrategies/monthly/strategy/decision.py"
+    package.write_text(
+        "from prajna_core.contracts import TargetAllocationIntent as Intent\n"
+        "def decide(context, state, params):\n"
+        "    if state is None:\n"
+        f"        budgets = {{{ETF!r}: 5000, {SSE!r}: 5000}}\n"
+        "        return Intent(weights={'CASH': 1}, fixed_amounts=budgets), {}\n"
+        "    return Intent(), {'anchor': context.rebalance_anchor_date}\n"
+    )
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    for cash, allocation, shares, balance, complete in (
+        (1500, 750, 0, 1500, False), (2500, 1250, 100, 500, False), (10000, 5000, 500, 0, True),
+    ):
+        _, report = discover_observed(workspace, "monthly", snapshot, f"fixed{cash}", initial_cash=cash)
+        attempt, = report["candidate"]["order_attempts"]
+        assert attempt["batch_complete"] is complete
+        assert not attempt["zero_trade_satisfied"]
+        assert report["candidate_state"]["anchor"] == (DAYS[0] if complete else None)
+        assert attempt["cash"] == balance
+        assert attempt["shares"] == {ETF: shares, SSE: shares, SZSE: 0}
+        assert {order["symbol"] for order in attempt["lot_orders"]} == {ETF, SSE}
+        for order in attempt["lot_orders"]:
+            assert order["target_amount"] == 5000
+            assert order["allocated_amount"] == allocation
+            assert order["target_executable_quantity"] == 500
+            assert order["actual_filled_quantity"] == shares
+            assert order["shortfall_lots"] == (500 - shares) / 100
+            assert order["reason"] == (None if complete else "cash_constrained")
+
+
+def test_fixed_budget_at_zero_cash_distinguishes_fee_inclusive_lots_from_residue():
+    from prajna_core.adapters.observed_replay import run_observed
+    from prajna_core.contracts import TargetAllocationIntent
+
+    def buy(context, state, *, history):
+        # At 10 plus 10 bps slippage and a minimum fee of 5, one lot costs 1006.
+        budget = (1006, 1006, 1005)[state or 0]
+        return TargetAllocationIntent(weights={"CASH": 1}, fixed_amounts={ETF: budget}), (state or 0) + 1
+
+    options = {
+        **replay_options(), "decision": buy, "initial_cash": 1006,
+        "slippage_bps": 10, "trading_cost_policy": observed_fee_schedule(5),
+    }
+    result = run_observed(synthetic_panel(DAYS[:4], {}), **options)
+    first, unfunded, residue = result["order_attempts"]
+    assert first["batch_complete"] and first["cash"] == pytest.approx(0)
+    assert first["fills"][0]["fee"] == 5
+    assert not unfunded["batch_complete"] and not unfunded["zero_trade_satisfied"]
+    order, = unfunded["lot_orders"]
+    assert order["reason"] == "cash_constrained" and order["shortfall_lots"] == 1
+    assert order["target_amount"] == 1006 and order["allocated_amount"] == pytest.approx(0)
+    assert residue["batch_complete"] and residue["zero_trade_satisfied"]
+    assert residue["lot_orders"][0]["target_executable_quantity"] == 0
+    assert residue["lot_orders"][0]["reason"] == "lot_rounding_residual"
+    assert residue["shares"][ETF] == 100
+    assert result["metrics"]["complete_interval"]
