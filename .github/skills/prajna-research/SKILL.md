@@ -11,6 +11,19 @@ Discovery only. The frozen V1
 skill remains the entrypoint for legacy Campaigns and `prajnatrade-agent`.
 Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
 
+For an observed strategy, select the exact cycle and give each variant a
+nickname separate from the unique run name:
+
+```bash
+prajna-data discover --strategy etf_daily --cycle <cycle_id> --variant pct5_rebalance --run trial_01
+prajna-data runs --strategy etf_daily --variant pct5_rebalance
+```
+
+When several runs match, show cycle, run and completion time; ask which one
+to use. Narrow with `--cycle` and `--run`. Verify the research identity, not
+just the nickname. Do not silently switch cycles or open a new one. Existing
+projections can still be selected with `--dev-snapshot`.
+
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash

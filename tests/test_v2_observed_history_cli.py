@@ -216,7 +216,7 @@ def test_observed_archive_reuses_across_strategies_extends_and_rebuilds_old_byte
     provider.market.bars = extended_bars
     provider.market.factor_response = revised_factor
     provider.calls.clear()
-    extended = module_cli(DATA, "sync", *selected, "--end", added, "--collected-at", later,
+    extended = module_cli(DATA, "sync", *selected, "--new-cycle", "--end", added, "--collected-at", later,
                           cwd=workspace, env=provider.env())
     assert extended.returncode == 0, extended.stdout
     assert provider.calls == [(symbol, added, added) for symbol in SYMBOLS]
@@ -355,7 +355,10 @@ def test_explicit_bounded_revision_preserves_original_and_labels_only_changed_ro
     assert (change["source"], change["symbol"], change["changed_dates"]) == ("tencent", "600015", [corrected])
     assert change["previous_sha256"] != change["sha256"] and change["collected_at"] == later
     provider.requests = 0
-    new = json.loads(module_cli(DATA, "sync", *full, "--collected-at", later, **kwargs).stdout)
+    retained = json.loads(module_cli(DATA, "sync", *full, "--collected-at", later, **kwargs).stdout)
+    assert retained["build_id"] == old["build_id"] and retained["cycle_id"] == old["cycle_id"]
+    assert retained["revisions"] == report["revisions"] and provider.requests == 0
+    new = json.loads(module_cli(DATA, "sync", *full, "--new-cycle", "--collected-at", later, **kwargs).stdout)
     assert new["build_id"] != old["build_id"] and provider.requests == 0
     rows = pq.read_table(builds / new["build_id"] / "raw_bars.parquet").to_pylist()
     stock = {r["date"]: r for r in rows if r["symbol"] == "600015"}

@@ -65,9 +65,9 @@ def observed_discovery(tmp_path):
         server.close()
 
 
-def sync_observed(workspace, provider, name):
+def sync_observed(workspace, provider, name, *options):
     result = module_cli(
-        DATA, "sync", "--strategy", name, "--date-axis", "observed_union", "--start", DAYS[0],
+        DATA, "sync", "--strategy", name, *options, "--date-axis", "observed_union", "--start", DAYS[0],
         "--end", DAYS[-1], "--collected-at", COLLECTED, cwd=workspace, env=provider.env(),
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -621,7 +621,11 @@ def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(ob
         "--run", "incompatible-clock", "--policy", policy, cwd=workspace,
     )
     assert mismatch.returncode == 2 and "clock differs" in json.loads(mismatch.stdout)["error"]
-    second = sync_observed(workspace, provider, "single")
+    retained = sync_observed(workspace, provider, "single")
+    assert retained["clock_changed"] and retained["cycle_id"] == first["cycle_id"]
+    assert retained["dev_snapshot_id"] == first["dev_snapshot_id"]
+    assert retained["discovery_status"] == "blocked" and "new-cycle" in retained["discovery_reason"]
+    second = sync_observed(workspace, provider, "single", "--new-cycle")
     assert first["build_id"] == second["build_id"]
     assert first["dev_snapshot_id"] != second["dev_snapshot_id"]
     original = module_cli(DATA, "receipt", "--receipt", first["snapshot_receipt_id"], cwd=workspace)

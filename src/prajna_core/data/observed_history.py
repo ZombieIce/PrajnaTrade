@@ -318,6 +318,7 @@ def _assemble(
 
 def sync_observed_history(
     data_root: Path, requirement: DataRequirement, *, collected_at: str | None = None,
+    cycle_clock: dict | None = None, new_cycle: bool = False,
     strategy_id: str | None = None, resume: str | None = None, refresh: bool = False,
     coverage_only: bool = False, transport: a_stock_data.Transport = legacy_v1.fetch_provider_response,
 ) -> dict:
@@ -335,6 +336,10 @@ def sync_observed_history(
         raise ValueError("Revision checks must be bounded shared archive requests.")
     request = {"namespace": namespace, "requirement": requirement.to_json(),
                "coverage_only": coverage_only, "refresh": refresh}
+    if new_cycle:
+        if coverage_only or cycle_clock is None or strategy_id is None:
+            raise ValueError("New cycles require a full observed strategy request.")
+        request["new_cycle_clock"] = cycle_clock
     report["revisions"] = []
     if resume:
         previous = acquisition_progress(data_root, resume)
@@ -350,16 +355,21 @@ def sync_observed_history(
         if refresh:
             task.refresh_id = previous["refresh_id"] if resume else task.task_id
             task.detail["refresh_id"] = task.refresh_id
+        if new_cycle:
+            task.detail["cycle_request_id"] = previous["cycle_request_id"] if resume else task.task_id
         report["task_id"] = task.task_id
         with task.active():
             result = _collect(writer, task, requirement, report, target, coverage_only, transport, namespace, data_kind,
-                              collected_at)
+                              collected_at, cycle_clock)
+            if "cycle_id" in result:
+                task.detail["cycle_id"] = result["cycle_id"]
             task.finish(result["status"])
             return result
         return {"status": "cancelled", **report}
 
 
-def _collect(writer, task, requirement, report, target, coverage_only, transport, namespace, data_kind, collected_at):
+def _collect(writer, task, requirement, report, target, coverage_only, transport, namespace, data_kind,
+             collected_at, cycle_clock):
     bars, derived, failures, price_refs, factors = [], [], [], [], {}
     for symbol, summary in report["symbols"].items():
         exchange, etf = summary["exchange"], summary["security_type"] == "etf"
@@ -414,6 +424,14 @@ def _collect(writer, task, requirement, report, target, coverage_only, transport
                 "reason": "no_common_interval" if report["common_interval"] is None else "no_nav_anchor", **report}
     if coverage_only:
         return {"status": "coverage_updated", **report}
+    if cycle_clock is not None:
+        from prajna_core.data.research_cycles import publish_cycle
+
+        frozen = publish_cycle(
+            writer.root, assembled, report, strategy_id=task.detail["strategy_id"], clock=cycle_clock,
+            cycle_request_id=task.detail.get("cycle_request_id"),
+        )
+        return {"status": "observed_ready", **report, **frozen}
     build_id = publish_history_build(writer.root, *assembled, observed=True)
     return {"status": "observed_ready", "build_id": build_id, **report}
 

@@ -84,6 +84,15 @@ the path. Never use recursive chmod or replace a user link.
    An interrupted window is listed as failed or suspected truncated; completed
    windows, including valid empty vendor responses, are reused without implying
    exchange coverage. Recovered quotes retain their later capture time.
+   **Fixed research cycle.** Keep the `cycle_id` from the first usable
+   full-pool observed sync. Ordinary sync can extend shared coverage without
+   moving the pinned Build, research interval or 70/30 split. Report coverage
+   separately from the frozen interval. Inspect `prajna-data cycles --strategy
+   etf_daily` on the trusted side. Only with the user's explicit request for
+   another research cycle use `prajna-data sync --strategy etf_daily --new-cycle`.
+   Report previous Validation dates shared with the new Validation or now
+   in Discovery. Do not infer a completed Validation from calendar overlap.
+
    Reproduce a historical observed Build offline with the same
    `rebuild --build <id> --replay-data-root <separate-private-root>` entry;
    a replay is not authority evidence.

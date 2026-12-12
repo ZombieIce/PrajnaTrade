@@ -15,10 +15,10 @@ def project_observed_build(data_root: Path, build_id: str, *, schedule: Mapping 
     """Export an anchor-bounded 70/30 view but persist split proof only in the trusted lake."""
     lake = legacy_v1.store_root(data_root / "market_data")
     with legacy_v1.writer_lock(lake):
-        return _project(data_root, lake, build_id, observed_signal_clock(schedule))
+        return project_observed_locked(data_root, lake, build_id, observed_signal_clock(schedule))
 
 
-def _project(data_root: Path, lake: Path, build_id: str, clock: Mapping) -> dict:
+def project_observed_locked(data_root: Path, lake: Path, build_id: str, clock: Mapping) -> dict:
     build, snapshot = read_history_build(lake, build_id, observed=True)
     if snapshot.get("date_axis") != OBSERVED_AXIS or snapshot.get("formal_validation_eligible") is not False:
         raise ValueError("Invalid observed Build research policy")
