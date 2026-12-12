@@ -46,7 +46,12 @@ def publish_snapshot_receipt(root: Path, snapshot: DataSnapshot, *, data_kind: s
 def read_snapshot_receipt(data_root: Path, receipt_id: str) -> dict:
     """Return the exact checked operator receipt without network or writes."""
     root = legacy_v1.store_root(data_root / "market_data")
-    body = json.loads(_receipt_path(root, receipt_id).read_bytes())
-    if not isinstance(body, dict) or digest(body) != receipt_id:
+    path = _receipt_path(root, receipt_id)
+    scope = "authority"
+    if not path.exists():
+        path = root / "observed_history" / "snapshot_receipts" / f"{receipt_id}.json"
+        scope = "observed"
+    body = json.loads(path.read_bytes())
+    if not isinstance(body, dict) or body.get("scope") != scope or digest(body) != receipt_id:
         raise ValueError("Automatic-history snapshot receipt differs from its identity.")
     return {**body, "status": "recorded", "snapshot_receipt_id": receipt_id}

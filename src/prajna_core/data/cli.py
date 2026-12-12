@@ -47,6 +47,7 @@ def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
     from prajna_core.contracts.schema import canonical_json
+    from prajna_core.data.development import OBSERVED_AXIS
     from prajna_core.data.discovery_workspace import DiscoveryWorkspace, run_discovery
 
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot) or not re.fullmatch(r"[a-z0-9_-]+", args.run):
@@ -92,6 +93,8 @@ def _discover(roots, args) -> dict:
     run.mkdir(mode=0o700)
     receipt = {"status": "completed", "scope": "development", "data_kind": kind,
                "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
+    if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+        receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
     if args.strategy is not None:
         comparison = discover_strategy(package, checked, policy)
         write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
@@ -191,6 +194,10 @@ def main(argv: list[str] | None = None) -> int:
                     report = sync_observed_history(
                         roots.data, requirement, collected_at=collected_at, coverage_only=coverage_only,
                     )
+                    if report["status"] == "observed_ready":
+                        from prajna_core.data.observed_development import project_observed_build
+
+                        report = {**report, **project_observed_build(roots.data, report["build_id"])}
             elif args.command == "plan":
                 report = auto_history.preview_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,

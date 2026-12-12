@@ -94,3 +94,26 @@ candidate and another for the benchmark. Read the Development-only
 `comparison.json` in that run's directory; a completed report is replay evidence,
 not a Formal Validation receipt. Monthly ETF Formal acceptance is synthetic
 only.
+
+### Exploratory observed-date comparison
+
+If you explicitly selected `observed_union` in Prajna Data, use the same
+`prajna-data discover --strategy ... --dev-snapshot ... --run ... --policy ...`
+command with the resulting **Development** ID. No exchange calendar or trusted
+trading status is inferred. Unlike the authority policy, a leg without an
+eligible observed opening quote expires at the next observed session; it does
+not carry into a later session. A held valuation may carry a known close at
+most five observed sessions. Missing inputs are not zeros, and an incomplete
+curve does not report a full-interval return or relative score.
+
+Observed decisions receive PIT raw bars only. The restricted context has
+`calendar_cursors["observed_inputs"]` (actual bars visible on that common
+signal date, missing same-session symbols, and per-symbol history shortfalls).
+Declared `bars` lookbacks are sparse actual observations in
+`warmup_windows["bars"]`; symbol counts, not calendar carries, determine
+sufficiency. Cross-sectional decisions should use the same-session inputs
+without replacing missing members with yesterday's quote. The comparison
+separately reports raw account marks and a labelled, retrospective adjustment
+difference on held shares; no modelled dividends increase purchase cash and
+no factor participates in historical signals. Do not submit this mode's
+projection or results to Formal Validation or Shadow.

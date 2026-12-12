@@ -13,6 +13,13 @@ from prajna_core.contracts.schema import canonical_json, digest, session
 from prajna_core.market.pit import available_by, session_cutoff
 
 DEVELOPMENT_EXECUTION_EVIDENCE_V1 = "development-execution-evidence-v1"
+OBSERVED_AXIS = "observed_union"
+OBSERVED_LIMITS = (
+    "observed_axis_is_not_an_exchange_calendar",
+    "all_symbols_missing_same_day_is_undetectable",
+    "opening_fill_eligibility_unverified",
+    "backward_adjustment_is_retrospective_only",
+)
 
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
@@ -165,6 +172,7 @@ def materialize_dev_projection(
     build_id: str, snapshot_id: str, history_range: DateRange, as_of: str,
     data_kind: str,
     execution_evidence_version: str | None = DEVELOPMENT_EXECUTION_EVIDENCE_V1,
+    observed_symbols: Sequence[str] | None = None,
 ) -> MaterializedDevelopment:
     """Publish Dev-only evidence; None reproduces a historical non-executable projection."""
     if execution_evidence_version not in (None, DEVELOPMENT_EXECUTION_EVIDENCE_V1):
@@ -188,13 +196,17 @@ def materialize_dev_projection(
         raise ValueError("70/30 needs nonempty Development and Trailing segments")
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
+    observed = observed_symbols is not None
+    # A recovered bar can be useful to a later signal, but never before its
+    # recorded availability. Entirely cross-cut observations stay trusted.
     # Late halt evidence must not hide an independently available real price;
     # it remains unavailable as a trading-status signal until its own timestamp.
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
+    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=not observed, include_status=False)
     bars = [
         {
             **scalar_fields(row, (
                 "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
+                *(("availability_basis",) if observed else ()),
             )),
             # Keep the close's own proof independent of the status table.
             # A later halt update must neither certify nor hide that price.
@@ -205,7 +217,7 @@ def materialize_dev_projection(
         }
         for row in visible_bars
     ]
-    raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+    raw_statuses = [] if observed else visible_rows(content["raw_bars"], dev_calendar, daily=True)
     project_execution = execution_evidence or any(row.get("execution_price_band_required") for row in raw_statuses)
     statuses = [
         _status_fields(row, project_execution=project_execution, execution_evidence=execution_evidence)
@@ -224,6 +236,18 @@ def materialize_dev_projection(
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if observed:
+        visible_keys = {(row["date"], row["symbol"]) for row in bars}
+        # Adjustment levels are retrospective valuation inputs only, not
+        # decision data. Omit factor time/archives and all cross-cut rows.
+        visible_tables["adjusted_marks"] = [
+            scalar_fields(row, ("date", "symbol", "adjusted_close"))
+            for row in content["derived"]
+            if (row["date"], row["symbol"]) in visible_keys
+            and row.get("role") == "retrospective_valuation_only"
+        ]
+        if statuses or actions or disclosures:
+            raise ValueError("Observed projections cannot claim authoritative execution evidence")
     if disclosures:
         visible_tables["dividend_facts"] = project_dividend_disclosures(disclosures)
     if "valuation_marks" in content:
@@ -252,7 +276,26 @@ def materialize_dev_projection(
         "scope": "development", "data_kind": data_kind,
         "row_counts": {name: len(rows) for name, rows in tables.items()},
         **({"execution_evidence_version": execution_evidence_version} if execution_evidence else {}),
+        **({"date_axis": OBSERVED_AXIS, "symbols": list(observed_symbols),
+            "formal_validation_eligible": False, "limits": list(OBSERVED_LIMITS)}
+           if observed else {}),
     }
+    if observed:
+        if len(observed_symbols) != len(set(observed_symbols)):
+            raise ValueError("Observed research requires unique declared symbols")
+        raw_counts = {
+            symbol: sum(row["symbol"] == symbol for row in tables["bars"]) for symbol in observed_symbols
+        }
+        adjusted_counts = {
+            symbol: sum(row["symbol"] == symbol for row in tables["adjusted_marks"]) for symbol in observed_symbols
+        }
+        quality["observed_gaps"] = {
+            symbol: {
+                "missing_bars": len(dev_calendar) - raw_counts[symbol],
+                "missing_adjustment_on_observed_bars": raw_counts[symbol] - adjusted_counts[symbol],
+            }
+            for symbol in observed_symbols
+        }
     dev_digest = projection_digest(dev_calendar, tables, quality)
     projection = DevDataProjection(
         dev_snapshot_id=dev_digest, dev_slice_digest=dev_digest,

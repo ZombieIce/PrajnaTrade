@@ -1,0 +1,297 @@
+"""Exploratory observed-axis decision timing over the frozen native lot matcher."""
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date
+from math import floor, fsum
+
+from prajna_core.contracts import (
+    DecisionContext,
+    MonthlyEqualWeightBenchmark,
+    TargetAllocationIntent,
+)
+from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
+from prajna_core.market.pit import available_by, session_cutoff
+
+from . import legacy_v1
+
+_CLOSE_FIELDS = ("symbol", "open", "high", "low", "close", "volume")
+_EPSILON = 1e-9
+_MAX_MARK_AGE = 5
+_PROVISIONAL_AVAILABILITY = "assumed_initial_settlement"
+
+
+def _signal_bar(row):
+    return {key: row[key] for key in _CLOSE_FIELDS}
+
+
+@dataclass(frozen=True)
+class ObservedPanel:
+    """Only local Development rows; knowledge times remain distinct from dates."""
+
+    dates: Sequence[str]
+    symbols: Sequence[str]
+    bars: Mapping[tuple[str, str], dict]
+    adjustments: Mapping[tuple[str, str], float]
+
+    def openings(self, day):
+        cutoff = session_cutoff(day, opening=True)
+        prices, blocked = {}, {}
+        for symbol in self.symbols:
+            row = self.bars.get((day, symbol))
+            if row is None:
+                blocked[symbol] = "missing_observed_bar"
+            elif row["availability_basis"] != _PROVISIONAL_AVAILABILITY and not available_by(
+                row["available_at"], cutoff,
+            ):
+                blocked[symbol] = "opening_observation_not_yet_available"
+            elif not legacy_v1.valid_price(row["open"]) or not legacy_v1.valid_price(row["volume"]):
+                blocked[symbol] = "invalid_observed_open"
+            else:
+                prices[symbol] = row["open"]
+        return prices, blocked
+
+    def mark(self, symbol, index, cutoff):
+        for pos in range(index, -1, -1):
+            source = self.dates[pos]
+            row = self.bars.get((source, symbol))
+            if row is not None and available_by(row["available_at"], cutoff):
+                age = index - pos
+                return {
+                    "source_date": source, "age_observed_days": age,
+                    "price": row["close"] if age <= _MAX_MARK_AGE else None,
+                    "adjusted_close": self.adjustments.get((source, symbol)) if age <= _MAX_MARK_AGE else None,
+                }
+        return {"source_date": None, "age_observed_days": None, "price": None, "adjusted_close": None}
+
+    def decision_inputs(self, index, cutoff, count):
+        day = self.dates[index]
+        current = {}
+        for symbol in self.symbols:
+            row = self.bars.get((day, symbol))
+            if row is not None and available_by(row["available_at"], cutoff):
+                current[symbol] = _signal_bar(row)
+        windows, left = {}, dict.fromkeys(self.symbols, count)
+        if count:
+            grouped = []
+            for prior in reversed(self.dates[:index]):
+                rows = []
+                for symbol in self.symbols:
+                    row = self.bars.get((prior, symbol))
+                    if left[symbol] and row is not None and available_by(row["available_at"], cutoff):
+                        rows.append(_signal_bar(row))
+                        left[symbol] -= 1
+                if rows:
+                    grouped.append({"session": prior, "rows": rows})
+                if not any(left.values()):
+                    break
+            windows["bars"] = list(reversed(grouped))
+        excepted = {symbol: n for symbol, n in left.items() if n}
+        return windows, {
+            "date_axis": "observed_union", "same_session_bars": current,
+            "missing_same_session": sorted(set(self.symbols) - current.keys()),
+            "missing_history_bars": excepted,
+        }
+
+
+@dataclass
+class _Account:
+    cash: float
+    shares: dict[str, float]
+    lots: legacy_v1.StockLots
+    cost: float
+    slippage: float
+    policy: Mapping | None
+    transition: dict = field(default_factory=initial_transition_state)
+
+    def equity(self, marks):
+        if any(marks[symbol] is None for symbol, amount in self.shares.items() if amount > _EPSILON):
+            return None
+        return self.cash + fsum(
+            amount * marks[symbol] for symbol, amount in self.shares.items() if amount > _EPSILON
+        )
+
+    def match(self, panel, index, signal, intent, dependency_gaps):
+        day = panel.dates[index]
+        prices, blocked = panel.openings(day)
+        opening_equity = self.equity({
+            symbol: prices[symbol] if symbol in prices else (
+                panel.mark(symbol, index, session_cutoff(day, opening=True))["price"]
+                if index else None
+            )
+            for symbol in panel.symbols
+        })
+        weights, fixed = intent.weights or {}, intent.fixed_amounts or {}
+        required = set(intent.purpose_orders or {}) if intent.purpose_orders else {
+            s for s in panel.symbols if weights.get(s, 0) or self.shares[s] > _EPSILON or s in fixed
+        }
+        orders = {}
+        for symbol in sorted(required):
+            if symbol in dependency_gaps:
+                blocked[symbol] = "declared_history_input_missing"
+            if symbol in blocked:
+                continue
+            price = prices[symbol]
+            held = self.shares[symbol]
+            if intent.purpose_orders:
+                orders[symbol] = dict(intent.purpose_orders[symbol])
+                continue
+            if symbol in fixed:
+                delta = fixed[symbol]
+            elif not weights.get(symbol, 0):
+                delta = -held * price
+            elif opening_equity is None:
+                blocked[symbol] = "opening_equity_unavailable"
+                continue
+            else:
+                target = 100 * floor(opening_equity * weights[symbol] / price / 100 + _EPSILON)
+                delta = (target - held) * price
+            if abs(delta) > _EPSILON:
+                orders[symbol] = {"purpose": "core", "side": "buy" if delta > 0 else "sell",
+                                  "amount": abs(delta)}
+        if orders:
+            result, fills, cash, shares, _ = legacy_v1.match_open_lot_day(
+                day, signal, {}, prices, panel.bars, self.cash, self.shares, self.cost, self.slippage,
+                symbol_order=tuple(panel.symbols), lot_sizes=dict.fromkeys(panel.symbols, 100),
+                cost_policy=self.policy, stock_lots=self.lots, purpose_orders=orders,
+            )
+            if cash < 0:
+                raise ValueError("Observed native account would borrow cash")
+            self.cash, self.shares = cash, shares
+            lot_orders = result["lot_orders"]
+        else:
+            lot_orders, fills = [], []
+        for fill in fills:
+            fill["opening_eligibility"] = "unverified"
+            fill["execution_basis"] = "observed_open_proxy"
+        expired = {symbol: blocked[symbol] for symbol in sorted(required & blocked.keys())}
+        attempt = {"date": day, "signal_date": signal["date"], "purpose": intent.purpose,
+                   "lot_orders": lot_orders, "expired": expired, "opening_eligibility": "unverified"}
+        self.transition = reduce_decision_state(self.transition, {
+            "kind": "settled", "attempt": attempt, "signal_date": signal["date"],
+            "target_weights": dict(weights), "purpose": intent.purpose,
+            "batch_ok": bool(fills) and not expired and not intent.purpose_orders
+            and all(order["status"] != "unfilled" for order in lot_orders),
+        })["state"]
+        return attempt, fills
+
+
+def _retrospective_adjustment(starting, before, after):
+    """Recognize held-share close-to-close adjustment differences, never cash.
+
+    The observable account and its raw prices still determine every decision
+    and order. This optional report-only bridge does not assume new lots or
+    dividend entitlements, or announce real total return.
+    """
+    changes = []
+    for symbol, amount in starting.items():
+        if amount <= _EPSILON:
+            continue
+        old, new = before[symbol], after[symbol]
+        if any(point["price"] is None or point["adjusted_close"] is None for point in (old, new)):
+            return None
+        if old["source_date"] != new["source_date"]:
+            changes.append(amount * (old["price"] * new["adjusted_close"] / old["adjusted_close"] - new["price"]))
+    return fsum(changes)
+
+
+def _close_marks(panel, index, cutoff):
+    return {symbol: panel.mark(symbol, index, cutoff) for symbol in panel.symbols}
+
+
+def run_observed(
+    panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
+    transaction_cost_bps, slippage_bps, trading_cost_policy,
+):
+    """Replay one independent candidate or benchmark account on the same observed dates."""
+    account = _Account(initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
+                       transaction_cost_bps / 10_000, slippage_bps / 10_000, trading_cost_policy)
+    count = history_counts.get("bars", 0)
+    other_inputs = sorted(history_counts.keys() - {"bars"})
+    series, signals, fills, attempts, skipped = [], [], [], [], []
+    months: Counter[str] = Counter()
+    adjustment = 0.0
+    open_next = previous_marks = state = construction_month = None
+    monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
+    for index, day in enumerate(panel.dates):
+        starting = account.shares.copy()
+        if open_next is not None:
+            attempt, daily_fills = account.match(panel, index, *open_next)
+            attempts.append(attempt)
+            fills.extend(daily_fills)
+            if monthly and construction_month is None and daily_fills:
+                construction_month = day[:7]
+            open_next = None  # Every signal has exactly one opening attempt.
+        # Closing marks relevant for decisions use the configured cutoff; a
+        # later acquisition may be known to subsequent signals but not this one.
+        cutoff = legacy_v1.decision_cutoff(day, schedule)
+        marks = _close_marks(panel, index, cutoff)
+        nav = account.equity({symbol: row["price"] for symbol, row in marks.items()})
+        if adjustment is not None and previous_marks is not None:
+            step = _retrospective_adjustment(starting, previous_marks, marks)
+            adjustment = None if step is None else adjustment + step
+        previous_marks = marks
+        factors_complete = all(
+            marks[s]["adjusted_close"] is not None for s, quantity in account.shares.items() if quantity > _EPSILON
+        )
+        reviewed_nav = nav + adjustment if nav is not None and adjustment is not None and factors_complete else None
+        series.append({"date": day, "nav": nav, "retrospective_nav": reviewed_nav,
+                       "cash": account.cash, "shares": account.shares.copy(), "marks": marks,
+                       "valuation_gaps": sorted(s for s, n in account.shares.items()
+                                                if n > _EPSILON and marks[s]["price"] is None),
+                       "adjustment_gaps": sorted(s for s, n in account.shares.items()
+                                      if n > _EPSILON and marks[s]["adjusted_close"] is None)})
+        month = day[:7]
+        months[month] += 1
+        if index + 1 == len(panel.dates):
+            continue
+        if benchmark is not None:
+            emit = not signals or (monthly and months[month] == 1 and month != construction_month)
+            if not emit:
+                continue
+            members = benchmark.constituents if monthly else (benchmark,)
+            intent = TargetAllocationIntent(weights=dict.fromkeys(members, 1 / len(members)),
+                                            purpose="monthly" if signals else "initial", cycle=month)
+            missing = {}
+        else:
+            history, inputs = panel.decision_inputs(index, cutoff, count)
+            missing = inputs["missing_history_bars"]
+            if other_inputs or (count and len(missing) == len(panel.symbols)):
+                skipped.append({"date": day, "reason": "declared_input_unavailable",
+                                "unavailable": other_inputs or sorted(missing)})
+                continue
+            native = account.transition
+            week_start = index == 0 or date.fromisoformat(day).isocalendar()[:2] != date.fromisoformat(
+                panel.dates[index - 1]
+            ).isocalendar()[:2]
+            context = DecisionContext(
+                signal_date=day, cash=account.cash, shares=account.shares, equity=nav,
+                month_session=months[month], week_start=week_start,
+                rebalance_anchor_date=native["rebalance_anchor_date"],
+                previous_order_attempted=native["previous_order_attempted"],
+                last_filled_target=native["last_filled_target"],
+                last_monthly_filled_target=native["last_monthly_filled_target"],
+                prior_close_weights={
+                    **{s: n * marks[s]["price"] / nav for s, n in account.shares.items() if n > _EPSILON},
+                    "CASH": account.cash / nav,
+                } if nav else None,
+                calendar_cursors={"observed_inputs": inputs},
+            )
+            intent, state = decision(context, state, history=history)
+        if intent.to_legacy() is not None:
+            signal = {"date": day, "decision_date": day, "execution_date": panel.dates[index + 1],
+                      **intent.to_legacy(), "target_weights": dict(intent.weights or {})}
+            signals.append(signal)
+            open_next = signal, intent, missing
+    raw_complete = all(row["nav"] is not None for row in series)
+    complete = all(row["retrospective_nav"] is not None for row in series)
+    return {
+        "signals": signals, "order_attempts": attempts, "fills": fills, "equity_curve": series,
+        "skipped_decisions": skipped, "strategy_state": state,
+        "metrics": {
+            "raw_price_return": series[-1]["nav"] / initial_cash - 1 if raw_complete else None,
+            "total_return": series[-1]["retrospective_nav"] / initial_cash - 1 if complete else None,
+            "complete_interval": complete,
+        },
+    }

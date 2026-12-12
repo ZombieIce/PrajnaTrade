@@ -3,6 +3,7 @@
 from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
 from prajna_core.adapters.research_replay import (
     authorized_history,
     decision_policy,
@@ -11,8 +12,9 @@ from prajna_core.adapters.research_replay import (
     run_research_comparison,
 )
 from prajna_core.contracts import MonthlyEqualWeightBenchmark
+from prajna_core.contracts.data import CN_MARKETS
 from prajna_core.contracts.schema import digest, json_value
-from prajna_core.data.development import DEVELOPMENT_EXECUTION_EVIDENCE_V1
+from prajna_core.data.development import DEVELOPMENT_EXECUTION_EVIDENCE_V1, OBSERVED_AXIS
 from prajna_core.governance import ValidationPolicy
 from prajna_core.registry import RestrictedRunner, StrategyPackage
 
@@ -80,6 +82,8 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
     kind = projection.quality_metadata["data_kind"]
     if kind not in ("synthetic", "real"):
         raise ValueError("Invalid Development provenance")
+    if projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+        return _discover_observed(package, dev, policy, kind)
     if projection.quality_metadata.get("execution_evidence_version") != DEVELOPMENT_EXECUTION_EVIDENCE_V1:
         raise ValueError("Development projection lacks execution evidence; refresh the authorized data projection")
     manifest = package.manifest
@@ -135,4 +139,77 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
         "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
         "candidate_state": candidate.strategy_state, "candidate": candidate.receipt,
         "benchmark": baseline.receipt,
+    }
+
+
+
+def _discover_observed(package, dev, policy, kind):
+    projection, manifest = dev.projection, package.manifest
+    quality = projection.quality_metadata
+    symbols = tuple(quality["symbols"])
+    declared = {symbol for req in manifest.data_requirements for symbol in req.universe}
+    members = (manifest.benchmark,) if isinstance(manifest.benchmark, str) else manifest.benchmark.constituents
+    if (
+        set(symbols) != declared or set(members) - declared or manifest.market not in CN_MARKETS
+        or manifest.execution_policy != legacy_v1.ACTUAL_OPEN_LOT_RULES
+        or any(req.frequency not in ("1d", "daily") or req.price_basis != "unadjusted"
+               for req in manifest.data_requirements)
+        or policy.stock_pool is not None
+        or policy.valuation_policy_version != legacy_v1.STRICT_CLOSE_VALUATION
+        or quality.get("formal_validation_eligible") is not False
+    ):
+        raise ValueError("Observed Discovery needs the declared universe and built-in observed lot/mark policy")
+    if len(projection.dev_calendar) < 2:
+        raise ValueError("Observed Discovery needs at least two Development sessions")
+    bars = {(row["date"], row["symbol"]): row for row in dev.tables["bars"]}
+    adjusted = {(row["date"], row["symbol"]): row["adjusted_close"] for row in dev.tables["adjusted_marks"]}
+    if (
+        len(bars) != len(dev.tables["bars"]) or len(adjusted) != len(dev.tables["adjusted_marks"])
+        or any(symbol not in declared for _, symbol in bars) or adjusted.keys() - bars.keys()
+        or not all(legacy_v1.valid_price(level) for level in adjusted.values())
+        or any(row.get("availability_basis") not in ("assumed_initial_settlement", "observed_at_collection")
+               for row in bars.values())
+    ):
+        raise ValueError("Invalid observed market or adjustment rows")
+    runner = RestrictedRunner()
+    runner.check_available()
+    decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
+    schedule = decision_policy(package)
+    if "signal_cutoff" not in (manifest.schedule_policy or {}):
+        schedule["signal_cutoff"] = legacy_v1.FINALIZATION.strftime("%H:%M")
+    panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted)
+    options = {
+        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
+        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
+        "schedule": schedule,
+    }
+    candidate = run_observed(
+        panel, decision=decision, benchmark=None, history_counts=history_counts(package), **options,
+    )
+    baseline = run_observed(
+        panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,
+    )
+    a, b = (result["metrics"]["total_return"] for result in (candidate, baseline))
+    for result in (candidate, baseline):
+        result.update(scope="development", data_kind=kind, date_axis=OBSERVED_AXIS,
+                      formal_validation_eligible=False)
+    return {
+        "scope": "development", "data_kind": kind, "date_axis": OBSERVED_AXIS,
+        "formal_validation_eligible": False, "limits": list(quality["limits"]),
+        "development_quality": json_value(quality["observed_gaps"]),
+        "return_basis": "retrospective_backward_adjusted_held_share_difference",
+        "execution_basis": "observed_open_proxy", "opening_eligibility": "unverified",
+        "corporate_actions_basis": "factor_only_no_inferred_cash_or_entitlement",
+        "dev_snapshot_id": projection.dev_snapshot_id,
+        "research_identity": digest({
+            "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
+            "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
+            "options": options, "execution": "observed-open-lot-v1",
+        }),
+        "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
+        "candidate_state": candidate["strategy_state"], "candidate": candidate, "benchmark": baseline,
+        "comparison": {
+            "relative_return": a - b if a is not None and b is not None else None,
+            "rank_eligible": a is not None and b is not None,
+        },
     }

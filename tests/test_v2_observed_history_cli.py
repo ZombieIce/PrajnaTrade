@@ -74,7 +74,17 @@ def test_mixed_basket_build_uses_observations_not_an_exchange_calendar(observed_
     assert stock_mark["adjusted_close"] == 4.002
     assert stock_mark["available_at"] == COLLECTED
     assert stock_mark["role"] == "retrospective_valuation_only"
-    assert "dev_snapshot_id" not in report
+    assert report["development"] == {"start": "2026-10-15", "end": "2026-10-16", "sessions": 2}
+    projection = workspace / "PrajnaData" / "dev_snapshots" / report["dev_snapshot_id"]
+    safe = json.loads((projection / "projection.json").read_bytes())
+    assert safe["dev_calendar"] == ["2026-10-15", "2026-10-16"]
+    assert safe["quality_metadata"]["date_axis"] == "observed_union"
+    assert safe["quality_metadata"]["formal_validation_eligible"] is False
+    visible = pq.read_table(projection / "bars.parquet").to_pylist()
+    assert len(visible) == 5
+    assert "2026-10-19" not in json.dumps(safe)
+    assert report["build_id"] not in json.dumps(safe)
+    assert all("price_sha256" not in row for row in visible)
 
 
 def test_saved_observed_choice_previews_bounded_search_without_contacting_sources(observed_workspace):

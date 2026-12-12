@@ -23,7 +23,7 @@ class ML4TResearchAdapter:
         ))
         quality = self.projection.to_json()["quality_metadata"]
         names = ("bars", "trading_status", "corporate_actions")
-        for extra in ("valuation_marks", "dividend_facts"):
+        for extra in ("valuation_marks", "dividend_facts", "adjusted_marks"):
             if extra in quality.get("row_counts", {}):
                 names += (extra,)
         if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
