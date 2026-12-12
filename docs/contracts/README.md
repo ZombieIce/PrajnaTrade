@@ -88,7 +88,17 @@ When `score_start` is given, preceding dates in the **already authorized**
 panel are history, not scored days. Only the immediately preceding close, if
 timely at the frozen cutoff, can submit an intent for the first scoring
 opening. No trades, holdings or strategy state carry from another account.
-Without a next authorized opening the batch does not solicit another order.
+Without a next authorized opening the batch emits no further orders.
+Two optional observed `schedule_policy` fields support the
+[three-ETF threshold example](../../examples/threshold/README.md):
+
+- `settle_last_open: true` lets the candidate consume a final opening
+  attempt at that close. Preserve the returned state, discard any prospective
+  order, and never extend the calendar. By default there is no terminal call.
+- `signal_note_key` names a top-level strategy state field to copy, when
+  non-null, into each emitted signal as `strategy_note`. This is a strategy
+  explanation, **not** execution evidence. It cannot update the ledger or
+  replace an opening price. No note is copied by default.
 
 `observed-open-lot-v2` converts target weights and sparse absolute
 `target_amounts` at raw opening prices, flooring to 100-share lots. An omitted

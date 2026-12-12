@@ -325,6 +325,8 @@ class ObservedReplay:
         )
         self.decision, self.groups, self.benchmark = decision, decision_groups, benchmark
         self.clock = observed_signal_clock(schedule)
+        self.signal_note_key = None if legacy else (schedule or {}).get("signal_note_key")
+        self.settle_last_open = not legacy and (schedule or {}).get("settle_last_open") is True
         self.count = history_counts.get("bars", 0)
         self.other_inputs = sorted(history_counts.keys() - {"bars"})
         self.series, self.signals, self.fills, self.attempts, self.skipped = [], [], [], [], []
@@ -400,10 +402,13 @@ class ObservedReplay:
         monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
         month = day[:7]
         self.months[month] += 1
-        if index + 1 == len(panel.dates):
+        terminal = index + 1 == len(panel.dates)
+        if terminal and not (
+            self.settle_last_open and decision is not None and self.attempts and self.attempts[-1]["date"] == day
+        ):
             return
         cutoff = observed_signal_cutoff(day, self.clock)
-        if cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
+        if not terminal and cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
             raise ValueError("Observed signals must precede the next proxy opening")
         decision_targets = None
         if benchmark is not None:
@@ -453,10 +458,20 @@ class ObservedReplay:
         if intent.assets - set(panel.symbols):
             raise ValueError("Observed target outside the authorized universe")
         self.evaluated += 1
+        if terminal:
+            # Consume the actual final opening feedback, but never fabricate
+            # a next session or emit an order beyond the authorized calendar.
+            return
         order = intent.to_legacy()
         if order is not None:
             signal = {"date": day, "decision_date": day, "execution_date": panel.dates[index + 1],
                       **order, "target_weights": dict(intent.weights or {})}
+            # Optional, non-authoritative explanation. Do not append a trace to
+            # the worker's bounded state or copy arbitrary state by default.
+            if self.signal_note_key and isinstance(self.state, Mapping):
+                note = self.state.get(self.signal_note_key)
+                if note is not None:
+                    signal["strategy_note"] = deepcopy(note)
             if decision_targets is not None:
                 signal["decision_targets"] = sorted(decision_targets)
             self.signals.append(signal)

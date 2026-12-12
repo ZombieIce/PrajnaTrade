@@ -71,8 +71,15 @@ def decision_policy(package: StrategyPackage) -> dict[str, Any]:
         **(package.manifest.to_json()["schedule_policy"] or {}),
         "version": legacy_v1.AFTER_CLOSE_COMMON_POLICY,
     }
+    if type(schedule.get("settle_last_open", False)) is not bool:
+        raise ValueError("settle_last_open must be a boolean")
+    if "signal_note_key" in schedule and not (isinstance(schedule["signal_note_key"], str)
+                                              and schedule["signal_note_key"].strip()):
+        raise ValueError("signal_note_key must name a strategy state field")
     return {
         **legacy_v1.normalize_decision_policy(schedule),
+        **({"signal_note_key": schedule["signal_note_key"]} if "signal_note_key" in schedule else {}),
+        **({"settle_last_open": True} if schedule.get("settle_last_open") else {}),
         "monthly_decision_session": legacy_v1.scheduled_monthly_session(schedule),
     }
 
