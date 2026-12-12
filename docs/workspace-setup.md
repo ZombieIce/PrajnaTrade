@@ -126,7 +126,11 @@ to preceding generations). `previous_strategies`, when present, is a private
 registry root with sealed pre-edit sources for the selected packages. Use
 `python -m prajna_core.registry --strategies-root <previous_strategies>` with
 the previous interpreter to compare identities, and replay the recorded
-snapshot with the original lock, not newly resolved defaults. Never move
+snapshot with the original lock, not newly resolved defaults. To verify a
+strategy compute lock, run the original environment’s `prajna-data prepare
+--strategy <id> --environment-lock <key>` on the original package. If the
+interpreter changed, use the previous runtime; do not replace or alter
+`.prajna/environments/<key>`. Never move
 these archives into Discovery, a public checkout or a new active data root.
 
 A failed checkout or locked install never switches the active metadata.

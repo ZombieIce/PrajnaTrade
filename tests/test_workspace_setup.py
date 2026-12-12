@@ -446,6 +446,13 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     assert discovery.returncode == 0, discovery.stdout or discovery.stderr
     assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"
 
+    prepared = module_cli("prajna_core.data", "prepare", "--strategy", "etf_daily",
+                          cwd=workspace, timeout=120)
+    assert prepared.returncode == 0, prepared.stdout or prepared.stderr
+    sealed = json.loads(prepared.stdout)
+    lock = workspace / ".prajna/environments" / sealed["environment_lock"] / "lock.json"
+    fingerprint = lock.read_bytes()
+
     # A new process from the next installed wheel can locate the same frozen
     # snapshot and reproduce the original Discovery output without reacquisition.
     calls.clear()
@@ -453,6 +460,15 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     upgraded = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
     assert upgraded.returncode == 0, upgraded.stderr
     active = Path(json.loads(upgraded.stdout)["python"])
+    # Both pinned runtimes use the same Python binary. Neither may silently
+    # resolve dependencies again instead of opening the exact archived lock.
+    for installed_cli in (data_cli, active.parent / "prajna-data"):
+        restored = run(installed_cli, "prepare", "--strategy", "etf_daily",
+                       "--environment-lock", sealed["environment_lock"])
+        assert restored.returncode == 0, restored.stdout or restored.stderr
+        replayed = json.loads(restored.stdout)
+        assert replayed["reused"] and replayed["strategy_code_identity"] == sealed["strategy_code_identity"]
+        assert lock.read_bytes() == fingerprint and not lock.stat().st_mode & 0o222
     verified = run(active, "-m", "prajna_core.workspace", "verify", "--require-isolation")
     assert verified.returncode == 0, verified.stdout or verified.stderr
     assert json.loads(verified.stdout)["checks"]["snapshots"]["verified"] == 1
