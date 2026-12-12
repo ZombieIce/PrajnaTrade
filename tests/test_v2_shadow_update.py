@@ -193,3 +193,28 @@ def test_sparse_frozen_last_day_preserves_the_intervening_opening(threshold):
     before, after = shadow(workspace, "report", *account)["days"]
     assert before["candidate"]["attempt"]["expired"] == {"513300": "missing_observed_bar"}
     assert after["candidate"]["strategy_state"]["reference_date"] == "2026-12-01"
+
+
+def test_catch_up_keeps_one_exhausted_retry_alert_after_the_market_recovers(threshold):
+    workspace, provider = threshold
+    _, account = november_release(workspace, provider)
+    for day in DECEMBER:
+        reveal(provider.market, day)
+    for day in DECEMBER[:4]:
+        provider.market.quotes["513300", day] = None
+    args = ("update", *account, "--sync", "--through", "2026-12-12")
+    caught_up = shadow(workspace, *args, env=provider.env())
+    assert caught_up["as_of_session"] == "2026-12-11"
+    candidate = caught_up["candidate"]
+    alert, = candidate["alerts"]
+    assert (alert["code"], alert["session"]) == ("retry_limit_exhausted", "2026-12-04")
+    assert "513300" in alert["message"] and "missing_observed_bar" in alert["message"]
+    assert candidate["run_status"] == "committed_with_anomalies"
+    assert candidate["nav"] == 30000 and candidate["cash"] == 10000
+    assert caught_up["benchmark"]["alerts"] == []
+    duplicate = shadow(workspace, *args, env=provider.env())
+    report = shadow(workspace, "report", *account)
+    assert duplicate["advanced"] == []
+    assert duplicate["ledger_digest"] == report["ledger_digest"] == caught_up["ledger_digest"]
+    assert duplicate["candidate"]["alerts"] == report["candidate"]["alerts"] == [alert]
+    assert [d["date"] for d in report["days"] if d["candidate"]["attempt"]] == DECEMBER[:4]

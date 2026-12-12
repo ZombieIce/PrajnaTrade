@@ -25,6 +25,27 @@ from .feed import extend_panel, observations
 from .ledger import ShadowLedger
 
 
+def _retry_alert(days):
+    """Only an explicit candidate pause backed by its last failed opening is reportable."""
+    state = days[-1]["candidate"]["strategy_state"]
+    if not isinstance(state, dict) or state.get("phase") != "paused":
+        return None
+    warning = state.get("warning")
+    if not isinstance(warning, dict) or warning.get("code") != "retry_limit_exhausted":
+        return None
+    attempt = next((row["candidate"]["attempt"] for row in reversed(days) if row["candidate"]["attempt"]), None)
+    if not attempt or attempt["batch_complete"] or any(
+        warning.get(key) != attempt[key] for key in ("date", "purpose", "expired")
+    ):
+        return None
+    # Only engine-owned reasons enter the alert, never arbitrary strategy text.
+    reasons = ", ".join(f"{symbol}: {reason}" for symbol, reason in sorted(attempt["expired"].items()))
+    return ShadowAlert(
+        source="strategy", category="candidate", code="retry_limit_exhausted", session=attempt["date"],
+        message=f"Rebalancing paused after incomplete opening ({reasons or 'incomplete batch'}).",
+    )
+
+
 def _projection(identity, days, side):
     """A dated order is not knowable yet. Report pending intent separately."""
     latest = days[-1][side] if days else None
@@ -50,7 +71,9 @@ def _projection(identity, days, side):
     if latest["skipped_decisions"]:
         warnings.append("skipped_decision")
     alerts = [ShadowAlert(source="observed", session=day, code=code, category=side) for code in warnings]
-    status = "committed_with_anomalies" if warnings else "committed"
+    if side == "candidate" and (alert := _retry_alert(days)):
+        alerts.append(alert)
+    status = "committed_with_anomalies" if alerts else "committed"
     return ShadowResult(
         **binding, as_of_session=day, status_evidence=ShadowStatusEvidence(committed_status=status),
         cash=equity["cash"], nav=equity["nav"], positions=positions, fills=fills,
