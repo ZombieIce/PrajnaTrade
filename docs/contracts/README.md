@@ -103,34 +103,42 @@ their full-evidence references are removed.
 
 **Observed-union exception.** An observed Build keeps the retrospective union
 and its all-symbol adjusted-close anchor, but the executable research axis is
-separate: only dates with a same-session raw observation qualify, and the
-starting date also requires same-session observations and retrospective
-adjusted closes for every symbol. If no such starting date exists, Discovery is
-blocked rather than presented as complete. The executable axis is cut once;
-a late-only row cannot introduce a past signal or opening attempt. The operator
-report separates `research_interval` from the Build's retrospective
-`common_interval` and `nav_start`.
+separate: a date needs at least one originally settled raw observation visible
+by the frozen signal clock. A recovered-only date cannot introduce a past
+signal or opening attempt. The starting date also needs original settled raw
+and retrospective adjusted closes for every symbol; ledger marks need not all
+predate the strategy signal. If no such starting date exists, Discovery is
+blocked. The executable axis is cut once; the operator report separates
+`research_interval` from the Build's retrospective `common_interval` and `nav_start`.
 
-The observed Development projection keeps timely raw rows in `bars`, just as
-the authority path does. A recovered raw row on an already eligible Development
-date can appear in the optional `recovered_bars` table only if it was known by
-Development's end. Its actual `available_at` is mandatory; only the typed
-observed replay merges it into decision windows, at or after that timestamp.
-The default ML4T frames, feature/label helpers, and data feed never merge this
-table. The observed-only `adjusted_marks` table supplies retrospective opening
-and closing levels from the same dated adjustment terms, without source IDs or
-full-interval series. They never enter signals, sizing or cash. The report
-bridges sold holdings to the sale open, retained holdings to the close, and
-new holdings from their purchase open to the close, without crediting cash
-distributions. If an endpoint lacks adjustment evidence (including a legacy
-close-only projection), the affected full return and ranking stay unavailable.
-Observed projections remain ineligible for Formal Validation.
+Observed sync freezes the Strategy Package's `observed_signal_clock` into the
+Development identity and split receipt. The default is 15:31 Asia/Shanghai;
+configured after-close cutoffs from 15:00 to 23:59 in Asia/Shanghai are
+supported. Refresh the projection when changing this clock. Timely raw rows go
+in `bars`. Later-known raw data on an already eligible Development date can
+appear in `recovered_bars` only if known by Development's end. This table also
+holds ordinary same-day closes published after an explicitly earlier strategy
+cutoff; only typed replay uses such prices as they become available. Strategy
+inputs and weights use the signal clock; the public closing ledger uses the
+separate end of that Shanghai day. The default ML4T frames, feature/label
+helpers and data feed never merge `recovered_bars`. The observed-only
+`adjusted_marks` table supplies retrospective opening and closing levels from
+the same dated adjustment terms, without source IDs or full-interval series.
+They never enter signals, sizing or cash. The report bridges sold holdings to
+the sale open, retained holdings to the close, and new holdings from their
+purchase open to the close, without crediting cash distributions. If an endpoint
+lacks adjustment evidence (including a legacy close-only projection), the
+affected full return and ranking stay unavailable. Observed projections remain
+ineligible for Formal Validation.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
-Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset,
-calendar-aligned returns without filling missing sessions.
+Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset returns
+without filling missing sessions. On the authority axis lookback counts calendar
+sessions; on the observed axis it counts each symbol's real timely bars strictly
+before the feature date. Observed features are still keyed to their actual dates
+and missing symbols are not inserted into a cross-section.
 `training_set(horizon=..., lookback=...)` uses calendar-session label endpoints
-and excludes missing targets or labels crossing the cut. Native
+on either axis and excludes missing targets or labels crossing the cut. Native
 `polars(table=...)` and `ml4t_prices()` views require `pip install -e '.[ml4t]'`;
 `ml4t_prices()` maps session dates/symbols to timezone-aware
 `timestamp`/`asset` and raw OHLCV for `ml4t.backtest.DataFeed`. This is a research

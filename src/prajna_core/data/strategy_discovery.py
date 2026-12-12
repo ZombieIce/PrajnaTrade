@@ -17,6 +17,7 @@ from prajna_core.contracts.data import CN_MARKETS
 from prajna_core.contracts.schema import digest, json_value
 from prajna_core.data.development import DEVELOPMENT_EXECUTION_EVIDENCE_V1, OBSERVED_AXIS
 from prajna_core.governance import ValidationPolicy
+from prajna_core.market.pit import observed_signal_clock
 from prajna_core.registry import RestrictedRunner, StrategyPackage
 
 
@@ -180,12 +181,13 @@ def _discover_observed(package, dev, policy, kind):
         ObservedDecisionGroups(manifest.schedule_policy["observed_decision_groups"], symbols)
         if "observed_decision_groups" in manifest.schedule_policy else None
     )
+    clock = observed_signal_clock(manifest.schedule_policy)
+    if clock != quality.get("observed_signal_clock"):
+        raise ValueError("Observed strategy clock differs from its Development projection; refresh with observed sync")
+    schedule = {**decision_policy(package), **clock}
     runner = RestrictedRunner()
     runner.check_available()
     decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
-    schedule = decision_policy(package)
-    if "signal_cutoff" not in (manifest.schedule_policy or {}):
-        schedule["signal_cutoff"] = legacy_v1.FINALIZATION.strftime("%H:%M")
     panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted, adjusted_opens)
     options = {
         "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
