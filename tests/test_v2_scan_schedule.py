@@ -14,6 +14,8 @@ from test_v2_threshold import threshold as threshold
 @MACOS
 def test_parallel_and_serial_replay_identical_daily_ledgers_without_cache(threshold):
     workspace, provider = threshold
+    code = workspace / "PrajnaStrategies/etf_daily/strategy/decision.py"
+    code.write_text(code.read_text() + "\nimport random\nassert random.random() == 0.8444218515250481\n")
     provider.market.closes[A, DAYS[2]] = 10.6
     sync_observed(workspace, provider, "etf_daily")
     independent = workspace / "independent"

@@ -309,11 +309,11 @@ def main(argv: list[str] | None = None) -> int:
                        ("sync", "Acquire, grade and slice automatic history"),
                        ("runs", "Find completed research by strategy, variant, cycle or run"),
                        ("cycles", "List frozen observed cycles and Validation overlap"),
-                       ("progress", "List observed acquisitions or inspect one task"),
-                       ("cancel", "Stop an observed acquisition after the current window"),
+                       ("progress", "List observed acquisitions or inspect Discovery batches"),
+                       ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
-                       ("discover", "Run a script in isolated Discovery on one Development projection")):
+                       ("discover", "Run isolated Discovery on one Development projection")):
         command = commands.add_parser(name, help=text)
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")

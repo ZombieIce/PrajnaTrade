@@ -54,3 +54,52 @@ Do not copy private results, full cycle IDs or Validation details into the repo.
   effective cost rules. `reused_from` identifies the source run and digest;
   a nickname is never the cache key. A damaged source is ignored, not
   overwritten. Resource measurements remain in the operator receipt.
+
+## Bounded scheduling, progress and recovery
+
+A single operator scheduler runs per workspace. It admits at most the smaller
+of the combination count, `--jobs` (default 2), host CPU count and the number
+of per-worker memory budgets that fit in the Darwin free + inactive memory
+estimate at launch. Missing estimates fall back to one worker; an estimate
+below one budget blocks launch. Neither parallelism nor a worker budget
+increases access to files, network or Validation. Each fresh replay gets a
+new restricted process, the same Python random seed (0), and chronological
+decision inputs. Strategies must still explicitly seed any library-specific
+random generators. A failed sibling cannot cancel another replay. Report
+order is grid order, not finish order.
+
+For a synthetic 100-combination launch in the external workspace:
+
+```bash
+GRID='{"threshold_pct":{"start":1,"stop":100,"step":1}}'
+prajna-data discover --strategy etf_daily --run hundred --cycle "$CYCLE" \
+  --grid "$GRID" --jobs 2 --max-variants 70
+# From a separate session, locate the batch or inspect it in flight.
+prajna-data progress --batches
+prajna-data progress --batch hundred
+# Optional while running only:
+prajna-data cancel --batch hundred
+# Restore the original strategy, locked environment, grid, names, cycle and policy.
+prajna-data discover --strategy etf_daily --run hundred --cycle "$CYCLE" \
+  --grid "$GRID" --resume --jobs 2
+```
+
+- A launch limit pauses after that many **attempts**. After 70 successful
+  commits in this example the next launch schedules only 30. Jobs and
+  launch limit can change. The original plan, execution settings, worker
+  budgets, package, projection, dependency lock and selected cycle cannot.
+- Operator progress shows strategy, cycle, batch, completed count, current
+  variant names, latest decision dates (null until a decision), elapsed
+  dispatch seconds and attempt number. The estimated seconds **for this
+  launch** appear only after two freshly completed replays. The estimate
+  multiplies mean elapsed replay time by remaining waves at admitted
+  concurrency; it is not a deadline. The full cycle ID stays outside the
+  Development report. A lost launcher lease means interrupted, not success.
+- Cancellation is cooperative: stop scheduling, stop active replays at a
+  decision or before publication, preserve commits already in progress.
+  A paused, cancelled or partial command exits 3. Only completed variants
+  contribute to sensitivity means. Resume verifies operator receipts and
+  comparison digests, including commits made just before interruption.
+  Missing or damaged committed evidence is not silently overwritten. Incomplete
+  replays restart from day one; a prior diagnostic or abandoned ledger results
+  in a fresh retry name. Consult the resulting exact run name before freezing.

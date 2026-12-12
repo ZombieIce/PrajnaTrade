@@ -36,6 +36,18 @@ Select the exact cycle if needed, then remove `--preview`. Show both accounts,
 sensitivity, failed attempts and reuse sources. Resolve the chosen variant
 with `runs`; hand off only one exact run, never a grid, to Validation.
 
+Limit independent replays with `--jobs N` (default cap 2). To stage a long
+scan, use `--max-variants N` for this launch. Locate batches with
+`prajna-data progress --batches`; inspect `progress --batch sweep` from
+another session for cycle, active nicknames, dates and completed count.
+Report estimated time only when available. Use `cancel --batch sweep`
+for a cooperative stop. A cancellation request is not a completed stop.
+For a paused, interrupted, cancelled or partial scan, repeat the **same**
+Discovery command and inputs with `--resume`, omitting any launch limit
+unless another pause is intended. Do not switch the cycle, rewrite an old
+ledger or infer completion from a directory. Show actual scheduled and
+completed counts separately; use the new exact run name on a retry.
+
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash

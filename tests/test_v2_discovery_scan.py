@@ -114,6 +114,12 @@ def test_record_independent_failure_without_losing_later_results(threshold):
         record = json.loads((receipts / f"fault_{index:05}.json").read_bytes())
         assert record["worker"]["starts"] == 1 and record["worker"]["decisions"] == 13
     assert "synthetic failure" not in str(result)
+    previous = workspace / "PrajnaData/research_runs/fault/fault_00002.json"
+    original = previous.read_bytes()
+    retry = scan(workspace, "fault", {"threshold_pct": [5, 10, 15]}, "--resume", code=3)
+    assert retry["schedule"]["scheduled"] == 1 and retry["completed"] == 2
+    assert retry["failures"][0]["research_run"] != "fault_00002"
+    assert previous.read_bytes() == original
 
 
 @pytest.mark.isolation

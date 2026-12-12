@@ -1103,3 +1103,11 @@ replay commands and scope of the result.
 ETF bars and native isolated workers. It covers 10 values, a 27-point grid,
 the four threshold ledgers, one failed sibling, incomplete marks, selected
 parameter freezing and exact reuse versus tampered evidence or changed fees.
+
+## Discovery scheduling (#211)
+
+`tests/test_v2_scan_schedule.py` uses only synthetic public CLI flows on
+the native isolation host. It compares byte-identical daily ledgers from
+independent serial/parallel workspaces, exercises live progress and cancellation,
+resumes 70/100 with exactly 30 new launches, and rejects policy drift, a
+damaged ledger and impossible memory admission.
