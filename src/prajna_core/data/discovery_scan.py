@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
 from itertools import product
 from math import fsum, prod
 
@@ -10,6 +10,8 @@ from prajna_core.adapters.legacy_v1 import write_text_atomic
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.research_cycles import publish_comparison
 from prajna_core.data.strategy_discovery import discover_strategy
+from prajna_core.registry import RestrictedRunner
+from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 
 _MAX_VARIANTS = 10_000
 
@@ -103,11 +105,8 @@ def _write(path, body):
     write_text_atomic(path, canonical_json(body) + "\n", mode=0o600)
 
 
-def run_scan(data, plan, package, checked, policy, receipt, sources):
+def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
     """One independent Discovery ledger per combination; only receipts see the operator cycle."""
-    from prajna_core.registry import RestrictedRunner
-
-    RestrictedRunner().check_available()
     runs = data / "research_runs"
     directory = runs / plan["batch"]
     for item in plan["variants"]:
@@ -116,20 +115,20 @@ def run_scan(data, plan, package, checked, policy, receipt, sources):
             if path.exists() or path.is_symlink():
                 raise ValueError("Existing research run or receipt: select a fresh --run")
     directory.mkdir(mode=0o700)
-    plan.update(environment_lock=package.environment.key, config_sources=sources)
+    plan.update(environment_lock=package.environment.key, config_sources=sources, worker_limits=asdict(limits))
     _write(directory / "plan.json", plan)
 
-    def execute(item):
+    def evaluate(item, runner):
         run = item["research_run"]
         selected = replace(package, parameters=item["parameters"])
-        comparison = discover_strategy(selected, checked, policy)
+        comparison = discover_strategy(selected, checked, policy, runner=runner)
         sessions = list(checked.projection.dev_calendar)
         metrics = {
             side: _performance(comparison[side], sessions, policy.initial_cash)
             for side in ("candidate", "benchmark")
         }
         (runs / run).mkdir(mode=0o700)
-        record = publish_comparison(data, comparison, {**receipt, **item}, plan["effective_config"],
+        record = publish_comparison(data, comparison, {**receipt, **item, "worker": runner.stats}, plan["effective_config"],
                                     sources, selected.environment)
         return {
             **item, "status": "completed", "ledger": f"{run}/comparison.json", **metrics,
@@ -137,9 +136,24 @@ def run_scan(data, plan, package, checked, policy, receipt, sources):
             "research_identity": record["research_identity"], "comparison_digest": record["comparison_digest"],
         }
 
+    def execute(item):
+        runner = RestrictedRunner(limits)
+        try:
+            result = evaluate(item, runner)
+        except (ValueError, OSError, RuntimeError) as error:
+            result = {**item, "status": "failed", "stage": "strategy_execution", "error": str(error)}
+            if isinstance(error, WorkerLimitExceeded):
+                result.update(worker_limit=error.detail)
+        _write(directory / f"{item['research_run']}.json", {
+            "scope": plan["scope"], "data_kind": plan["data_kind"], **result,
+        })
+        return result
+
     results = list(map(execute, plan["variants"]))
+    failures = [row for row in results if row["status"] == "failed"]
     report = {
-        **plan, "status": "completed", "completed": len(results), "results": results, "failures": [],
+        **plan, "status": "partial" if failures else "completed", "completed": len(results) - len(failures),
+        "results": results, "failures": failures,
         "sensitivity": {axis: list(_sensitivity(results, axis)) for axis in plan["axes"]},
     }
     _write(directory / "scan.json", report)

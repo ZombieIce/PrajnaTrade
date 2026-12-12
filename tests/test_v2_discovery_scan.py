@@ -90,3 +90,27 @@ def test_selected_threshold_runs_compare_actual_ledgers_and_freeze_exact_paramet
     assert not (workspace / "PrajnaStrategies/etf_daily/config/parameters.json").exists() or (
         json.loads((workspace / "PrajnaStrategies/etf_daily/config/parameters.json").read_bytes()) == {}
     )
+
+
+@pytest.mark.isolation
+@MACOS
+def test_record_independent_failure_without_losing_later_results(threshold):
+    workspace, provider = threshold
+    code = workspace / "PrajnaStrategies/etf_daily/strategy/decision.py"
+    code.write_text(code.read_text().replace(
+        "    symbols = sorted(context.shares)",
+        "    if params['threshold_pct'] == 10: raise ValueError('synthetic failure')\n"
+        "    symbols = sorted(context.shares)",
+    ))
+    sync_observed(workspace, provider, "etf_daily")
+    result = scan(workspace, "fault", {"threshold_pct": [5, 10, 15]}, code=3)
+    assert result["status"] == "partial" and result["completed"] == 2
+    assert [row["status"] for row in result["results"]] == ["completed", "failed", "completed"]
+    assert result["failures"][0]["parameters"]["threshold_pct"] == 10
+    assert result["sensitivity"]["threshold_pct"][1]["total_return"] is None
+    receipts = workspace / "PrajnaData/research_receipts"
+    assert not (receipts / "fault_00002.json").exists()
+    for index in (1, 3):
+        record = json.loads((receipts / f"fault_{index:05}.json").read_bytes())
+        assert record["worker"]["starts"] == 1 and record["worker"]["decisions"] == 13
+    assert "synthetic failure" not in str(result)

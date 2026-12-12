@@ -20,7 +20,7 @@ from prajna_core.workspace.roots import resolve_workspace
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
     "observed_ready": 0, "progress": 0, "cancel_requested": 0, "cancelled": 3,
-    "pending_publication": 3, "retryable_failure": 3,
+    "partial": 3, "pending_publication": 3, "retryable_failure": 3,
 }
 
 
@@ -241,7 +241,10 @@ def _discover(roots, args) -> dict:
         if args.grid is not None:
             from prajna_core.data.discovery_scan import run_scan
 
-            return run_scan(data, plan, package, checked, policy, receipt, sources)
+            limits = replace(RunnerLimits.compute_defaults(), **worker_overrides)
+            runner = RestrictedRunner()
+            runner.check_available()
+            return run_scan(data, plan, package, checked, policy, receipt, sources, limits)
         with _new_run(run):
             if args.strategy is not None:
                 defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
