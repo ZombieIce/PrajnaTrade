@@ -166,8 +166,7 @@ entire schedule**, including minimums, taxes and transfer fees. Slippage is
 separate. Use the same policy for the comparison, never one set of assumptions
 for the candidate and another for the benchmark. Read the Development-only
 `comparison.json` in that run's directory; a completed report is replay evidence,
-not a Formal Validation receipt. Monthly ETF Formal acceptance is synthetic
-only.
+not a Formal Validation receipt. The authority monthly ETF path remains synthetic only.
 
 ### Exploratory observed-date comparison
 
@@ -250,8 +249,10 @@ members with stale prices.
 
 The comparison separately reports raw account marks and a labelled, retrospective adjustment
 difference on held shares; no modelled dividends increase purchase cash and
-no factor participates in historical signals. Do not submit this mode's
-projection or results to Formal Validation or Shadow.
+no factor participates in historical signals. Do not pass this projection to
+the authority pipeline or directly to Shadow. For observed Validation,
+give the authorized operator the exact completed run name for
+[freeze](../prajna-validation/SKILL.md), not a research-side report copy.
 
 ## Lock strategy dependencies before a run
 

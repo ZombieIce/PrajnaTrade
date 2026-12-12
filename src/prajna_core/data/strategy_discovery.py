@@ -83,7 +83,7 @@ def _execution_payload(dev: ML4TResearchAdapter) -> dict:
     }
 
 
-def _checked_identity(decision, manifest, projection, policy, options, expected):
+def research_identity(decision, manifest, projection, policy, options, expected):
     """Check the same binding we publish, before starting either restricted replay."""
     binding = {
         "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
@@ -146,7 +146,7 @@ def discover_strategy(
         "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
         "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
     }
-    identity = _checked_identity(decision, manifest, projection, policy, options, expected_identity)
+    identity = research_identity(decision, manifest, projection, policy, options, expected_identity)
     history = authorized_history(
         package, projection.dev_calendar, dev, None, projection.dev_calendar[:-1],
         allow_cold_start=True,
@@ -209,12 +209,8 @@ def _discover_observed(package, dev, policy, kind, expected_identity, runner):
     schedule = {**decision_policy(package), **clock}
     decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
     panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted, adjusted_opens)
-    options = {
-        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
-        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
-        "schedule": schedule,
-    }
-    identity = _checked_identity(decision, manifest, projection, policy, options, expected_identity)
+    options = observed_options(schedule, policy)
+    identity = research_identity(decision, manifest, projection, policy, options, expected_identity)
     options["legacy"] = expected_identity is not None
     with decision.replay() as worker:
         candidate = run_observed(
@@ -230,6 +226,10 @@ def _discover_observed(package, dev, policy, kind, expected_identity, runner):
                       formal_validation_eligible=False)
     return {
         "scope": "development", "data_kind": kind, "date_axis": OBSERVED_AXIS,
+        **({"freeze_inputs": {
+            "runtime_revision": policy.runtime_revision, "parameters": package.normalized_parameters(),
+            "transaction_cost_bps": policy.transaction_cost_bps,
+        }} if expected_identity is None else {}),
         "formal_validation_eligible": False, "limits": list(quality["limits"]),
         "development_quality": json_value(quality["observed_gaps"]),
         "return_basis": "retrospective_backward_adjusted_holding_endpoint_difference",
@@ -243,4 +243,13 @@ def _discover_observed(package, dev, policy, kind, expected_identity, runner):
             "relative_return": a - b if a is not None and b is not None else None,
             "rank_eligible": a is not None and b is not None,
         },
+    }
+
+
+def observed_options(schedule, policy):
+    """Exact observed-account inputs shared by Discovery and operator freeze."""
+    return {
+        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
+        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
+        "schedule": schedule,
     }

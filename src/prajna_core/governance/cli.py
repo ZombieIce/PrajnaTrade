@@ -1,0 +1,48 @@
+"""Operator-only Validation for a selected observed research cycle."""
+
+import argparse
+import sqlite3
+
+from prajna_core.contracts.schema import canonical_json
+from prajna_core.workspace import resolve_workspace
+
+from .observed_freeze import selected_candidate
+from .observed_store import ObservedStore
+from .observed_validation import validate
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="prajna-validation", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    freeze = commands.add_parser("freeze")
+    freeze.add_argument("--workspace")
+    freeze.add_argument("--strategy", required=True)
+    freeze.add_argument("--run", required=True, help="Exact completed Discovery run")
+    run = commands.add_parser("run")
+    run.add_argument("--workspace")
+    run.add_argument("--candidate", required=True)
+    run.add_argument("--authorization-id", required=True)
+    report = commands.add_parser("report")
+    report.add_argument("--workspace")
+    report.add_argument("--receipt", required=True)
+    args = parser.parse_args(argv)
+    try:
+        roots = resolve_workspace(args.workspace)
+        store = ObservedStore(roots.data)
+        if args.command == "freeze":
+            result = store.freeze(selected_candidate(roots, args.strategy, args.run))
+        elif args.command == "run":
+            result = validate(roots, store, args.candidate, args.authorization_id)
+        else:
+            result = store.report(args.receipt)
+        print(canonical_json(result))
+        if result["status"] == "error":
+            return 2
+        return 3 if args.command == "run" and result["status"] == "blocked" else 0
+    except (ArithmeticError, LookupError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, sqlite3.Error) as error:
+        print(canonical_json({"status": "error", "stage": args.command, "error": str(error)}))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

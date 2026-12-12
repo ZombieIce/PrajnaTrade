@@ -27,6 +27,7 @@ ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
 [project.scripts]
 prajnatrade = "prajnatrade.cli:main"
 prajnatrade-agent = "prajnatrade.cli:agent_main"
+prajna-validation = "prajna_core.governance.cli:main"
 prajna-data = "prajna_core.data.cli:main"
 prajna-setup = "prajna_core.workspace.setup:main"
 
