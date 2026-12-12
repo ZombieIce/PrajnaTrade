@@ -73,9 +73,14 @@ def _inspect(path: Path, *, create: bool = False) -> bool:
         os.close(fd)
 
 
+def pending_storage(roots: WorkspaceRoots) -> list[Path]:
+    """Report additive directory changes without performing any maintenance."""
+    return [path for path in _managed(roots) if not _inspect(path)]
+
+
 def private_storage(roots: WorkspaceRoots, *, repair: bool) -> dict:
     """Check the entire fixed layout before creating or tightening any directory."""
-    pending = [path for path in _managed(roots) if not _inspect(path)]
+    pending = pending_storage(roots)
     if pending and not repair:
         raise ValueError(
             "Missing or non-private storage (expected 0700); run prajna-setup repair: "

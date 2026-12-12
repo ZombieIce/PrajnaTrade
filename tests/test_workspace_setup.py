@@ -21,7 +21,7 @@ def command(*args, cwd=None, env=None):
     return module_cli("prajna_core.workspace", *args, cwd=cwd, env=env, timeout=120)
 
 
-_RUNTIME_DEPS = ("jsonschema", "numpy", "pandas", "pyarrow", "PyYAML")
+_RUNTIME_DEPS = ("jsonschema", "numpy", "pandas", "pyarrow", "PyYAML", "packaging")
 _RUNTIME_TRANSITIVE = (
     "attrs", "jsonschema-specifications", "referencing", "rpds-py",
     "python-dateutil", "pytz", "tzdata", "six", "typing-extensions",
@@ -446,6 +446,22 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     assert discovery.returncode == 0, discovery.stdout or discovery.stderr
     assert json.loads(discovery.stdout)["stdout"].strip() == "4 2025-01-06"
 
+    # A new process from the next installed wheel can locate the same frozen
+    # snapshot and reproduce the original Discovery output without reacquisition.
+    calls.clear()
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    upgraded = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert upgraded.returncode == 0, upgraded.stderr
+    active = Path(json.loads(upgraded.stdout)["python"])
+    verified = run(active, "-m", "prajna_core.workspace", "verify", "--require-isolation")
+    assert verified.returncode == 0, verified.stdout or verified.stderr
+    assert json.loads(verified.stdout)["checks"]["snapshots"]["verified"] == 1
+    replay = run(active.parent / "prajna-data", "discover", "--workspace", workspace,
+                 "--dev-snapshot", report["dev_snapshot_id"], "--run", "after-upgrade", "--script", script)
+    assert replay.returncode == 0, replay.stdout or replay.stderr
+    assert json.loads(replay.stdout)["stdout"] == json.loads(discovery.stdout)["stdout"]
+    assert not calls
+
 
 def test_existing_shared_storage_is_private_and_supports_first_synthetic_sync(
     tmp_path, platform, authority
@@ -571,3 +587,216 @@ def test_repair_stops_before_touching_user_assets(tmp_path, platform, conflict):
     assert lake.stat().st_mode & 0o777 == external.stat().st_mode & 0o777 == 0o755
     assert list(external.iterdir()) == [sentinel]
     assert sentinel.read_text() == "user data"
+
+
+def publish_skills(platform, *names):
+    repository, _, env = platform
+    for name in names:
+        target = repository / ".github/skills" / name
+        target.mkdir()
+        (target / "SKILL.md").write_text(f"---\nname: {name}\n---\nSynthetic only.\n")
+    subprocess.run(["git", "add", "."], cwd=repository, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "--allow-empty", "-qm", "Synthetic release"],
+        cwd=repository, check=True,
+    )
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repository, text=True)
+    return repository, revision.strip(), env
+
+
+def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platform):
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow", "prajnatrade-research", "other")
+    expected = {"prajna-define", "prajna-research", "prajna-data", "prajna-validation", "prajna-shadow"}
+    for name, flags in (("default", []), ("retro", ["--with-retro"])):
+        workspace = tmp_path / name
+        result = initialize(workspace, release, *flags)
+        assert result.returncode == 0, result.stderr
+        assert command("verify", cwd=workspace, env=release[2]).returncode == 0
+        for client in (".agents", ".github"):
+            registered = {p.name for p in (workspace / client / "skills").iterdir()}
+            assert registered == (expected | {"prajna-retro"} if flags else expected)
+        assert (workspace / "PrajnaTrade/.github/skills/prajnatrade-research/SKILL.md").is_file()
+
+
+def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_v1(tmp_path, platform):
+    old = publish_skills(platform, "prajnatrade-research")
+    workspace = tmp_path / "research"
+    assert initialize(workspace, old).returncode == 0
+    # #172 metadata and exact relative registration, before the V2 allowlist.
+    state = workspace / ".prajna/workspace.json"
+    legacy = json.loads(state.read_text())
+    legacy["installation"].pop("skills")
+    legacy["installation"].pop("roots_sha256")
+    state.write_text(json.dumps(legacy))
+    managed = workspace / ".agents/skills/prajnatrade-research"
+    managed.symlink_to("../../PrajnaTrade/.github/skills/prajnatrade-research")
+    custom = workspace / ".github/skills/prajnatrade-research"
+    custom.symlink_to(tmp_path / "private-v1")
+    lock = workspace / "PrajnaTrade/uv.lock"
+    evidence = workspace / "PrajnaData/trusted_store/sealed.json"
+    evidence.write_bytes(b"synthetic frozen receipt")
+    before = {p: p.read_bytes() for p in (lock, evidence, state)}
+    release = publish_skills(old, "prajna-validation", "prajna-shadow")
+    args = ("upgrade", "--revision", release[1])
+    preview = command(*args, cwd=workspace, env=release[2])
+    assert preview.returncode == 0, preview.stderr
+    plan = json.loads(preview.stdout)
+    assert plan["status"] == "preview" and plan["from_revision"] == old[1]
+    assert plan["to_revision"] == release[1] and plan["remove"] == [str(managed)]
+    assert managed.is_symlink() and state.read_bytes() == before[state]
+    assert not (workspace / ".prajna/releases").exists()
+    result = command(*args, "--confirm", cwd=workspace, env=release[2])
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout)
+    assert Path(receipt["previous_state"]).read_bytes() == before[state]
+    assert lock.read_bytes() == before[lock] and evidence.read_bytes() == before[evidence]
+    assert not managed.is_symlink() and custom.readlink() == tmp_path / "private-v1"
+    new = json.loads(state.read_text())
+    assert new["revision"] == release[1]
+    for name in ("platform", "environment"):
+        assert new["roots"][name] != legacy["roots"][name]
+    for pin in (legacy, new):
+        executable = Path(pin["roots"]["environment"]) / "bin/synthetic-operator"
+        clean = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+        assert subprocess.check_output([executable], env=clean, text=True).strip() == "synthetic installed command"
+    for client in (".agents", ".github"):
+        link = workspace / client / "skills/prajna-shadow"
+        assert link.resolve() == Path(new["roots"]["platform"]) / ".github/skills/prajna-shadow"
+    checked = command("verify", cwd=workspace, env=release[2])
+    assert checked.returncode == 0, checked.stdout
+    assert json.loads(checked.stdout)["checks"]["platform"]["actual_revision"] == release[1]
+
+
+def test_old_manifest_changes_only_on_named_migration_and_archived_code_replays(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    strategies = workspace / "PrajnaStrategies"
+    defined = module_cli(
+        "prajna_core.registry.define", "--pool", "560001", "159601", "--benchmark", "159601",
+        "--confirm", cwd=workspace,
+    )
+    assert defined.returncode == 0, defined.stderr
+    manifest = strategies / "etf_daily/manifest.yaml"
+    original = "# Synthetic author's note\n" + "".join(
+        line for line in manifest.read_text().splitlines(True) if "date_axis" not in line
+    )
+    manifest.write_text(original)
+
+    def identity(directory):
+        result = module_cli("prajna_core.registry", "--strategies-root", directory, cwd=workspace)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)[0]["code_identity"]
+
+    previous = identity(strategies)
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    plain = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert plain.returncode == 0, plain.stderr
+    assert manifest.read_text() == original and identity(strategies) == previous
+    revision = publish_skills(release)[1]
+    args = ("upgrade", "--revision", revision, "--migrate-strategy", "etf_daily")
+    preview = command(*args, cwd=workspace, env=release[2])
+    assert preview.returncode == 0, preview.stderr
+    change, = json.loads(preview.stdout)["strategies"]
+    assert change["before"] == "authority" and change["after"] == "observed_union"
+    assert change["benchmark"] == "159601" and change["selected"]
+    assert manifest.read_text() == original
+    result = command(*args, "--confirm", cwd=workspace, env=release[2])
+    assert result.returncode == 0, result.stderr
+    saved = Path(json.loads(result.stdout)["previous_strategies"])
+    assert identity(saved) == previous and identity(strategies) != previous
+    assert (saved / "etf_daily/manifest.yaml").read_text() == original
+    assert manifest.read_text().startswith("# Synthetic author's note")
+    assert "date_axis: observed_union" in manifest.read_text()
+    assert command("verify", cwd=workspace, env=release[2]).returncode == 0
+
+
+def test_failed_install_does_not_switch_or_break_legacy_workspace_and_another_attempt_works(
+    tmp_path, platform,
+):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    state = workspace / ".prajna/workspace.json"
+    # Legacy setups did not create every new managed directory.
+    (workspace / "PrajnaData/research_receipts").rmdir()
+    user = workspace / ".github/skills/research-note"
+    user.write_text("synthetic private file")
+    original = state.read_bytes()
+    before = {path: path.readlink() for path in workspace.glob(".*/skills/*") if path.is_symlink()}
+    lock = platform[0] / "uv.lock"
+    valid = lock.read_bytes()
+    lock.write_text("invalid synthetic lock")
+    broken = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    result = command("upgrade", "--confirm", "--revision", broken[1], cwd=workspace, env=broken[2])
+    assert result.returncode == 1 and "uv" in json.loads(result.stdout)["error"]
+    assert state.read_bytes() == original
+    assert {path: path.readlink() for path in workspace.glob(".*/skills/*") if path.is_symlink()} == before
+    lock.write_bytes(valid)
+    fixed = publish_skills(broken)
+    result = command("upgrade", "--confirm", "--revision", fixed[1], cwd=workspace, env=fixed[2])
+    assert result.returncode == 0, result.stdout
+    assert user.read_text() == "synthetic private file"
+    checked = command("verify", cwd=workspace, env=fixed[2])
+    assert checked.returncode == 0, checked.stdout
+
+
+def test_upgrade_rejects_user_skill_collisions_before_publishing(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    state = workspace / ".prajna/workspace.json"
+    original = state.read_bytes()
+    custom = workspace / ".github/skills/prajna-validation"
+    custom.symlink_to(tmp_path / "owner-skill")
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    result = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert result.returncode == 1 and str(custom) in json.loads(result.stdout)["error"]
+    assert custom.readlink() == tmp_path / "owner-skill"
+    assert state.read_bytes() == original and not (workspace / ".prajna/releases").exists()
+
+
+def test_partial_legacy_retro_registration_is_restored_consistently(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    state = workspace / ".prajna/workspace.json"
+    legacy = json.loads(state.read_text())
+    legacy["installation"].pop("skills")
+    state.write_text(json.dumps(legacy))
+    link = workspace / ".github/skills/prajna-retro"
+    link.symlink_to("../../PrajnaTrade/.github/skills/prajna-retro")
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    result = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert result.returncode == 0, result.stderr
+    assert command("verify", cwd=workspace, env=release[2]).returncode == 0
+
+
+def test_release_staging_cannot_overlap_a_custom_private_root(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform, "--strategies-root", ".prajna/releases").returncode == 0
+    private = workspace / ".prajna/releases"
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    result = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert result.returncode == 1 and str(private) in json.loads(result.stdout)["error"]
+    assert not list(private.iterdir())
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="requires ordinary directory write permissions")
+def test_second_client_failure_rolls_back_first_client_and_same_revision_can_retry(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    arguments = ("upgrade", "--confirm", "--revision", release[1])
+    state = workspace / ".prajna/workspace.json"
+    previous = state.read_bytes()
+    links = {path: path.readlink() for path in workspace.glob(".*/skills/*")}
+    directory = workspace / ".github/skills"
+    directory.chmod(0o500)
+    try:
+        result = command(*arguments, cwd=workspace, env=release[2])
+        assert result.returncode == 1 and str(directory) in json.loads(result.stdout)["error"]
+        assert state.read_bytes() == previous
+        assert {path: path.readlink() for path in workspace.glob(".*/skills/*")} == links
+    finally:
+        directory.chmod(0o700)
+    assert command("verify", cwd=workspace, env=release[2]).returncode == 0
+    assert command(*arguments, cwd=workspace, env=release[2]).returncode == 0
+    assert command("verify", cwd=workspace, env=release[2]).returncode == 0

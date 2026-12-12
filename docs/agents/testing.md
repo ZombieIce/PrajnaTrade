@@ -58,7 +58,7 @@ server, run that test on the host or use the full CI result for the same commit.
 ## V2 import boundaries and packaging
 
 V2 setup coverage lives in `tests/test_workspace_setup.py` at
-`python -m prajna_core.workspace init|verify|repair` (installed as `prajna-setup`).
+`python -m prajna_core.workspace init|verify|repair|upgrade` (installed as `prajna-setup`).
 Offline fixtures use a pinned local Git repository and a real synthetic
 PEP 517 wheel with `uv sync --locked`; no market data or external network is
 required. Cases cover fresh bootstrap, compatible private sentinels, root and
@@ -66,7 +66,10 @@ skill conflicts, revision mismatch, target environment corruption and read-only
 JSON verification. A synthetic loopback covers first sync after tightening
 existing 0755 storage, plus saved projection checks. Repair tests compare
 permissions and file identities, and protect unrelated links and modified paths.
-Its `isolation` case requires a non-nested macOS host.
+Upgrade covers allowlisted registrations, preservation of user links and old
+locks, failed install and retry, and opt-in migration with registry identity
+reproduction. Its `isolation` case uses two installed wheels to replay one
+synthetic Discovery projection on a non-nested macOS host.
 See [workspace setup](../workspace-setup.md) for root precedence, receipt semantics
 and separate Codex/Copilot fresh-session discovery checks. `uv` is required for
 these tests.

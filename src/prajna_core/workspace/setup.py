@@ -9,13 +9,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .migration import migration_plan
 from .preflight import isolation_precheck
 from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
-from .storage import private_storage
+from .storage import pending_storage, private_storage
+from .upgrade import (
+    BASE_SKILLS,
+    CLIENTS,
+    LEGACY,
+    RETRO,
+    V2_SKILLS,
+    activate,
+    registrations,
+    release_directory,
+    safe_directory,
+    stage,
+)
 
 DEFAULT_REPOSITORY = "https://github.com/ZombieIce/PrajnaTrade.git"
-REQUIRED_SKILLS = ("prajna-data", "prajna-research", "prajna-retro")
-CLIENTS = (".agents", ".github")
 
 
 def _run(args: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str:
@@ -36,27 +47,13 @@ def _git(platform: Path, *args: str) -> str:
     return _run(["git", "--no-optional-locks", "-C", str(platform), *args], cwd=platform)
 
 
-def _safe_directory(path: Path) -> None:
-    for parent in (path, *path.parents):
-        if parent.is_symlink():
-            # /var -> /private/var is an OS alias on macOS, not a workspace link.
-            if parent == Path("/var"):
-                continue
-            raise ValueError(
-                f"Workspace paths cannot contain symlinks: {parent}; "
-                "select a direct, owner-managed directory"
-            )
-        if parent.exists() and not parent.is_dir():
-            raise ValueError(f"Path conflict: expected directory: {parent}")
-
-
 def _roots_hash(roots: WorkspaceRoots) -> str:
     return hashlib.sha256(json.dumps(roots.to_json(), sort_keys=True).encode()).hexdigest()
 
 
 def _validate_roots(roots: WorkspaceRoots) -> None:
     for path in (roots.root, roots.platform, roots.strategies, roots.data, roots.environment):
-        _safe_directory(path)
+        safe_directory(path)
     if any((parent / ".git").exists() for parent in (roots.root, *roots.root.parents)):
         raise ValueError(f"Outer research workspace must be outside Git: {roots.root}")
     paths = (roots.platform, roots.strategies, roots.data, roots.environment)
@@ -78,9 +75,16 @@ def _validate_roots(roots: WorkspaceRoots) -> None:
             raise ValueError(f"Private assets must be outside the platform: {path}")
     if any((parent / ".git").exists() for parent in (roots.data, *roots.data.parents)):
         raise ValueError(f"Shared Data Lake must be outside Git: {roots.data}")
-    if roots.environment.resolve() != (roots.root / ".venv").resolve():
+    generation = roots.environment.parent
+    staged = (
+        generation.parent == roots.state_path.parent / "releases"
+        and re.fullmatch(r"[0-9a-f]{40}-[a-z0-9_]+", generation.name)
+        and roots.platform == generation / "PrajnaTrade"
+        and roots.environment.name == ".venv"
+    )
+    if not staged and roots.environment.resolve() != (roots.root / ".venv").resolve():
         raise ValueError(f"Workspace environment must be {roots.root / '.venv'}")
-    _safe_directory(roots.state_path.parent)
+    safe_directory(roots.state_path.parent)
     if roots.state_path.is_symlink() or (
         roots.state_path.exists() and not roots.state_path.is_file()
     ):
@@ -119,16 +123,30 @@ def _platform_check(roots: WorkspaceRoots, repository: str, revision: str) -> di
     return {"repository": origin, "required_revision": revision, "actual_revision": actual}
 
 
-def _skill_targets(roots: WorkspaceRoots) -> list[tuple[Path, Path]]:
+def _skill_names(roots: WorkspaceRoots, *, retro: bool = False) -> tuple[str, ...]:
     sources = roots.platform / ".github/skills"
-    names = sorted(path.name for path in sources.iterdir() if (path / "SKILL.md").is_file())
-    missing = set(REQUIRED_SKILLS) - set(names)
-    if missing:
-        raise ValueError(f"Pinned platform is missing V2 skills: {sorted(missing)}")
+    safe_directory(sources)
+    saved = read_workspace_state(roots.root).get("installation", {}).get("skills", [])
+    # Historical pins may predate both new operator skills.
+    defaults = V2_SKILLS if any((sources / name).exists() for name in V2_SKILLS[3:]) else BASE_SKILLS
+    return (*defaults, RETRO) if retro or RETRO in saved else defaults
+
+
+def _check_sources(sources: Path, names: tuple[str, ...]) -> None:
+    for name in names:
+        safe_directory(sources / name)
+        skill = sources / name / "SKILL.md"
+        if not skill.is_file() or skill.is_symlink():
+            raise ValueError(f"Pinned platform is missing a direct V2 skill: {skill}")
+
+
+def _skill_targets(roots: WorkspaceRoots, names: tuple[str, ...]) -> list[tuple[Path, Path]]:
+    sources = roots.platform / ".github/skills"
+    _check_sources(sources, names)
     targets = []
     for client in CLIENTS:
         directory = roots.root / client / "skills"
-        _safe_directory(directory)
+        safe_directory(directory)
         for name in names:
             target = sources / name
             link = directory / name
@@ -141,8 +159,8 @@ def _skill_targets(roots: WorkspaceRoots) -> list[tuple[Path, Path]]:
     return targets
 
 
-def _skill_links(roots: WorkspaceRoots, *, create: bool) -> dict:
-    targets = _skill_targets(roots)
+def _skill_links(roots: WorkspaceRoots, *, create: bool, names: tuple[str, ...] = ()) -> dict:
+    targets = _skill_targets(roots, names or _skill_names(roots))
     for link, target in targets:
         if not link.is_symlink():
             if not create:
@@ -201,6 +219,47 @@ def _scan(roots: WorkspaceRoots) -> dict:
     }
 
 
+def _install(
+    roots: WorkspaceRoots, repository: str, revision: str, names: tuple[str, ...], interpreter: str | None,
+) -> tuple[dict, dict]:
+    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(roots.environment)}
+    env.pop("VIRTUAL_ENV", None)
+    _run(
+        [
+            "uv",
+            "--no-config",
+            "sync",
+            "--locked",
+            "--no-default-groups",
+            "--no-editable",
+            "--extra",
+            "ml4t",
+            "--project",
+            str(roots.platform),
+            "--python",
+            interpreter or sys.executable,
+        ],
+        cwd=roots.platform,
+        env=env,
+    )
+    python = _python_check(roots)
+    state = {
+        "schema_version": 1,
+        "repository": repository,
+        "revision": revision,
+        "roots": roots.to_json(),
+        "installation": {
+            "roots_sha256": _roots_hash(roots),
+            "lock_sha256": _hash(roots.platform / "uv.lock"),
+            "project_sha256": _hash(roots.platform / "pyproject.toml"),
+            "packages": python["packages"],
+            "extras": ["ml4t"],
+            "skills": list(names),
+        },
+    }
+    return state, python
+
+
 def initialize(args: argparse.Namespace) -> dict:
     roots = resolve_workspace(
         args.workspace,
@@ -221,7 +280,7 @@ def initialize(args: argparse.Namespace) -> dict:
     if state and (revision != state["revision"] or repository != state["repository"]):
         raise ValueError(
             f"Workspace pin mismatch: required={state['revision']}; requested={revision}; "
-            "version switching is manual",
+            "use prajna-setup upgrade to review a version change",
         )
     roots.root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not roots.platform.exists():
@@ -230,44 +289,16 @@ def initialize(args: argparse.Namespace) -> dict:
         )
         _git(roots.platform, "checkout", "--detach", revision)
     platform = _platform_check(roots, repository, revision)
-    _skill_targets(roots)
+    names = _skill_names(roots, retro=args.with_retro)
+    _skill_targets(roots, names)
     storage = private_storage(roots, repair=True)
     strategies = _scan(roots)
-    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(roots.environment)}
-    env.pop("VIRTUAL_ENV", None)
-    _run(
-        [
-            "uv",
-            "--no-config",
-            "sync",
-            "--locked",
-            "--no-default-groups",
-            "--no-editable",
-            "--extra",
-            "ml4t",
-            "--project",
-            str(roots.platform),
-            "--python",
-            args.python or sys.executable,
-        ],
-        cwd=roots.platform,
-        env=env,
-    )
-    python = _python_check(roots)
-    skills = _skill_links(roots, create=True)
-    state = {
-        "schema_version": 1,
-        "repository": repository,
-        "revision": revision,
-        "roots": roots.to_json(),
-        "installation": {
-            "roots_sha256": _roots_hash(roots),
-            "lock_sha256": _hash(roots.platform / "uv.lock"),
-            "project_sha256": _hash(roots.platform / "pyproject.toml"),
-            "packages": python["packages"],
-            "extras": ["ml4t"],
-        },
-    }
+    previous = state
+    state, python = _install(roots, repository, revision, names, args.python)
+    for key in ("previous_state", "previous_strategies"):
+        if key in previous:
+            state[key] = previous[key]
+    skills = _skill_links(roots, create=True, names=names)
     roots.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     roots.state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
     return {
@@ -293,7 +324,7 @@ def _snapshots(roots: WorkspaceRoots) -> dict:
     lake = roots.data / "market_data"
     directories = [lake / name / "snapshot_receipts" for name in ("auto_history", "observed_history")]
     for directory in directories:
-        _safe_directory(directory)
+        safe_directory(directory)
     for directory in directories:
         if not directory.exists():
             continue
@@ -385,12 +416,68 @@ def repair(args: argparse.Namespace) -> dict:
     if not state:
         raise ValueError(f"Workspace is not initialized: {roots.state_path}; run init first")
     _platform_check(roots, state["repository"], state["revision"])
-    _skill_targets(roots)
+    _skill_targets(roots, _skill_names(roots))
     storage = private_storage(roots, repair=True)
     _skill_links(roots, create=True)
     receipt = verify(args)
     receipt["repaired_storage"] = storage["repaired"]
     return receipt
+
+
+def upgrade(args: argparse.Namespace) -> dict:
+    """Stage a new runtime without moving old Python scripts, locks or checkout paths."""
+    if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+        raise ValueError("Upgrade requires a full lowercase 40-character commit SHA")
+    roots = resolve_workspace(args.workspace)
+    _validate_roots(roots)
+    state = read_workspace_state(roots.root)
+    if not state or not state.get("installation"):
+        raise ValueError(f"Missing installation evidence: {roots.state_path}")
+    before = roots.state_path.read_bytes()
+    repository = state["repository"]
+    _platform_check(roots, repository, state["revision"])
+    names, changes = registrations(roots, state, args.with_retro)
+    pending = pending_storage(roots)
+    if roots.state_path.parent in pending:
+        raise ValueError("Restore private setup metadata with prajna-setup repair before upgrading")
+    strategies, edits = migration_plan(roots, args.migrate_strategy)
+    receipt = {
+        "status": "preview",
+        "from_revision": state["revision"],
+        "to_revision": args.revision,
+        "register": list(names),
+        "remove": [str(link) for link in changes if link.name == LEGACY],
+        "preserve": roots.to_json(),
+        "new_generation_under": str(release_directory(roots)),
+        "repair_storage": list(map(str, pending)),
+        "strategies": strategies,
+    }
+    if not args.confirm:
+        return receipt
+    staged = stage(roots, args.revision)
+    saved = staged.platform.parent / "previous.json"
+    saved.write_bytes(before)
+    _run(["git", "clone", "--no-local", "--no-checkout", "--", repository, str(staged.platform)],
+         cwd=roots.root)
+    _git(staged.platform, "checkout", "--detach", args.revision)
+    _platform_check(staged, repository, args.revision)
+    _check_sources(staged.platform / ".github/skills", names)
+    new, _ = _install(staged, repository, args.revision, names, args.python)
+    new["previous_state"] = str(saved)
+    if edits:
+        archive = saved.parent / "previous_strategies"
+        for edit in edits:
+            edit.archive(archive)
+        new["previous_strategies"] = receipt["previous_strategies"] = str(archive)
+    _platform_check(staged, repository, args.revision)
+    private_storage(roots, repair=True)
+    _snapshots(roots)
+    after = (json.dumps(new, indent=2, sort_keys=True) + "\n").encode()
+    activate(roots, staged, changes, before, after, edits)
+    return {
+        **receipt, "status": "ready", "previous_state": str(saved),
+        "roots": staged.to_json(), "python": str(staged.python),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument(
         "--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata, or cwd"
     )
+    init.add_argument("--with-retro", action="store_true", help="Register optional prajna-retro")
     init.add_argument("--repository", help=f"Pinned repository; default {DEFAULT_REPOSITORY}")
     init.add_argument(
         "--revision", help="Full commit SHA; required on first init, then recorded pin"
@@ -426,12 +514,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     repair_parser.add_argument("--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
     repair_parser.set_defaults(require_isolation=False)
+    update = commands.add_parser("upgrade", help="Preview or explicitly activate a new release")
+    update.add_argument("--workspace")
+    update.add_argument("--revision", required=True, help="Full reviewed target commit SHA")
+    update.add_argument("--python", help="Interpreter for the new environment")
+    update.add_argument("--with-retro", action="store_true")
+    update.add_argument(
+        "--migrate-strategy", action="append", default=[], metavar="ID",
+        help="Make the effective date axis explicit for this editable legacy strategy (repeatable)",
+    )
+    update.add_argument("--confirm", action="store_true", help="Stage and activate; default preview only")
     args = parser.parse_args(argv)
     try:
-        receipt = {"init": initialize, "verify": verify, "repair": repair}[args.command](args)
+        receipt = {"init": initialize, "verify": verify, "repair": repair, "upgrade": upgrade}[args.command](args)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, sort_keys=True))
         print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(receipt, sort_keys=True))
-    return 0 if receipt["status"] == "ready" else 1
+    return 0 if receipt["status"] in ("ready", "preview") else 1

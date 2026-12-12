@@ -111,3 +111,13 @@ never read raw Builds, retained Trailing data or trusted stores.
 The saved [synthetic package](../../../examples/define/etf_daily/manifest.yaml)
 is reproduced by the example command plus `--confirm`. It needs no brief,
 manual dates or manual warmup.
+
+## Existing workspaces
+
+Do not recreate an existing package to change its date axis. Use the reviewed
+[upgrade procedure](../../../docs/workspace-setup.md) as the workspace operator:
+preview `prajna-setup upgrade --revision <full-sha> --migrate-strategy <id>`,
+show old and proposed settings, then add `--confirm` only after explicit approval.
+Omitting the strategy flag leaves editable manifests unchanged; a temporary
+request override does not migrate anything. Frozen packages and receipts keep
+their original identities. Switch to the environment in the upgrade receipt.
