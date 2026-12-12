@@ -142,6 +142,11 @@ def _discover(roots, args) -> dict:
     )
     from prajna_core.registry import IsolationUnavailable, PluginExecutionError
 
+    if args.grid is not None:
+        if args.strategy is None or args.replay_run is not None or args.variant is not None:
+            raise ValueError("--grid requires --strategy and cannot use --variant or --replay-run")
+    elif args.names is not None or args.preview:
+        raise ValueError("--names and --preview require --grid")
     if args.strategy is None and (args.cycle is not None or args.variant is not None):
         raise ValueError("Only strategy Discovery supports --cycle and --variant.")
     if args.variant is not None and not re.fullmatch(r"[a-z0-9_-]+", args.variant):
@@ -176,6 +181,17 @@ def _discover(roots, args) -> dict:
         package = _package(roots, args.strategy)
         axis = checked.projection.quality_metadata.get("date_axis", "authority")
         policy, config, sources, legacy_stdlib = _discovery_policy(roots.root, package, axis, args)
+        if args.grid is not None:
+            from prajna_core.data.discovery_scan import preview_scan
+
+            plan = {
+                "scope": "development", "data_kind": kind, "strategy_id": args.strategy,
+                "dev_snapshot_id": args.dev_snapshot, "batch": args.run, "effective_config": config,
+                **preview_scan(package, args.grid, args.names, args.run),
+            }
+            if args.preview:
+                return plan
+            raise ValueError("Scan unavailable")
         original = None
         if args.replay_run is not None:
             original = legacy_comparison(data, args.strategy, args.replay_run, checked.projection)
@@ -303,6 +319,9 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--grid", help="Discovery-only JSON map of lists or inclusive integer ranges")
+            command.add_argument("--names", nargs="+", help="One nickname per combination in product order")
+            command.add_argument("--preview", action="store_true", help="List combinations without executing")
             command.add_argument("--replay-run", help="Reproduce a pre-cycle strategy run with its original policy")
             command.add_argument("--environment-lock", help="Require this exact previously prepared lock")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
