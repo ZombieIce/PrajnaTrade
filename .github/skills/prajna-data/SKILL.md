@@ -50,6 +50,35 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    Repeat the same explicit symbols and dates to preview that shared-data
    update; it is separate from the full Strategy Package's readiness.
 
+   **Explicit exploratory mode.** If the user chooses the observed-day axis,
+   append `--date-axis observed_union` to `plan` or `sync`. To keep that choice
+   for the strategy, set `date_axis: observed_union` on its `DataRequirement`
+   with the user's approval. Do not enable it automatically after an authority
+   failure. This mode accepts supported Shanghai/Shenzhen ETFs and main-board
+   stocks in one daily basket; the declared market and legacy authority
+   requirements are not silently changed.
+
+   ```bash
+   python -m prajna_core.data sync --strategy mixed_daily --date-axis observed_union \
+     --start 2020-01-01 --end 2025-01-07
+   ```
+
+   With an explicit interval query those bounds; with `auto`, disclose the
+   bounded provider search separately from the evidence. `observed_ready`
+   identifies an exploratory Build; it is not verified exchange history or
+   eligible for Formal Validation. Report the query, each symbol's observed
+   first/last day, the common interval, and the first date with a valid adjusted
+   close for all symbols as separate values. A day missed by every symbol
+   cannot be detected from the union. Missing prices and adjustment evidence
+   are never filled with invented quotes. Retrospective adjusted closes are
+   separate from raw prices; do not treat them as inputs known at the time.
+   An interrupted window is listed as failed or suspected truncated; completed
+   windows, including valid empty vendor responses, are reused without implying
+   exchange coverage. Recovered quotes retain their later capture time.
+   Reproduce a historical observed Build offline with the same
+   `rebuild --build <id> --replay-data-root <separate-private-root>` entry;
+   a replay is not authority evidence.
+
    `sync` preserves independently fetched Tencent prices, Sina factors and
    exchange evidence. A provider problem does not erase successful work.
    With an explicit or evidenced query interval, it can retain prices even

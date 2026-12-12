@@ -55,6 +55,21 @@ def scenario(tmp_path):
     return package, development, policy, runner, round_, payload
 
 
+def test_observed_axis_is_rejected_before_validation_reserves_or_reads(scenario):
+    package, development, policy, runner, round_, _ = scenario
+    requirements = [replace(item, date_axis="observed_union") for item in package.manifest.data_requirements]
+    observed = replace(package, manifest=replace(package.manifest, data_requirements=requirements))
+
+    class Reader:
+        def read(self, candidate):
+            pytest.fail("Observed history must not open Trailing.")
+
+    with pytest.raises(ValueError, match="Observed history is not eligible"):
+        runner.run(round_, observed, development, policy, Reader())
+    authority = runner.freeze_candidate(package, development, policy)
+    assert round_.gate.reserve(round_.round_id, authority).candidate_digest == authority.identity
+
+
 @pytest.mark.isolation
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS restricted plugin runner required")
 def test_formal_validation_freezes_debits_and_scores_demo_from_trailing_day_one(scenario):

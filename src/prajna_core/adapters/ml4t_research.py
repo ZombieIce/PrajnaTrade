@@ -7,7 +7,13 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from prajna_core.contracts import DevDataProjection
-from prajna_core.data.development import dividend_disclosures, projection_digest
+from prajna_core.data.development import (
+    OBSERVED_AXIS,
+    dividend_disclosures,
+    projection_digest,
+    visible_rows,
+)
+from prajna_core.market.pit import OBSERVED_INITIAL_AVAILABILITY, observed_signal_clock
 
 
 class ML4TResearchAdapter:
@@ -23,7 +29,7 @@ class ML4TResearchAdapter:
         ))
         quality = self.projection.to_json()["quality_metadata"]
         names = ("bars", "trading_status", "corporate_actions")
-        for extra in ("valuation_marks", "dividend_facts"):
+        for extra in ("valuation_marks", "dividend_facts", "adjusted_marks", "recovered_bars"):
             if extra in quality.get("row_counts", {}):
                 names += (extra,)
         if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
@@ -56,6 +62,23 @@ class ML4TResearchAdapter:
             != dividend_disclosures(disclosures, self.projection.dev_as_of)
         ):
             raise ValueError("Development artifact contains a cross-cut row")
+        if quality.get("date_axis") == OBSERVED_AXIS:
+            calendar = self.projection.dev_calendar
+            bars = self.tables["bars"]
+            recovered = self.tables.get("recovered_bars", [])
+            clock = quality.get("observed_signal_clock")
+            if not isinstance(clock, dict) or clock != observed_signal_clock(clock):
+                raise ValueError("Observed Development requires a frozen signal clock; refresh with observed sync")
+            if (
+                bars != visible_rows(bars, calendar, daily=True, observed_clock=clock)
+                or recovered != visible_rows(recovered, calendar, daily=False)
+                or visible_rows(recovered, calendar, daily=True, observed_clock=clock)
+                or any(row.get("availability_basis") not in (OBSERVED_INITIAL_AVAILABILITY, "observed_at_collection")
+                       for row in recovered)
+                or {row["date"] for row in bars if row.get("availability_basis") == OBSERVED_INITIAL_AVAILABILITY}
+                != allowed
+            ):
+                raise ValueError("Observed Development axis or bar availability does not match its tables")
 
     def frame(self, table: str = "bars") -> pd.DataFrame:
         if table not in self.tables:
@@ -90,6 +113,11 @@ class ML4TResearchAdapter:
         bars = self.frame()
         if bars.empty:
             raise ValueError("No Development bars available for features")
+        if self.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+            # Sparse observed signals count each symbol's own timely bars,
+            # never an empty union slot or the current row's close.
+            close = bars.groupby("symbol", sort=False)["close"]
+            return bars.assign(past_return=close.shift(1) / close.shift(lookback + 1) - 1)
         closes = bars.pivot(index="date", columns="symbol", values="close").reindex(
             self.projection.dev_calendar,
         )

@@ -16,6 +16,7 @@ from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
+    "observed_ready": 0,
     "pending_publication": 3, "retryable_failure": 3,
 }
 
@@ -35,8 +36,8 @@ def _package(roots, strategy_id: str):
     return package
 
 
-def _requirement(roots, strategy_id: str):
-    requirements = _package(roots, strategy_id).manifest.data_requirements
+def _requirement(package):
+    requirements = package.manifest.data_requirements
     if len(requirements) != 1:
         raise ValueError("Automatic history sync needs exactly one DataRequirement per Strategy Package.")
     return requirements[0]
@@ -46,6 +47,7 @@ def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
     from prajna_core.contracts.schema import canonical_json
+    from prajna_core.data.development import OBSERVED_AXIS
     from prajna_core.data.discovery_workspace import DiscoveryWorkspace, run_discovery
 
     if not re.fullmatch(r"[0-9a-f]{64}", args.dev_snapshot) or not re.fullmatch(r"[a-z0-9_-]+", args.run):
@@ -91,6 +93,8 @@ def _discover(roots, args) -> dict:
     run.mkdir(mode=0o700)
     receipt = {"status": "completed", "scope": "development", "data_kind": kind,
                "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
+    if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+        receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
     if args.strategy is not None:
         comparison = discover_strategy(package, checked, policy)
         write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
@@ -135,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--supporting-archive",
                              help="Optional archived authority evidence for offline/replay use (JSON)")
         command.add_argument("--symbols", nargs="+", help="Target these symbols without changing the Strategy Package")
+        command.add_argument("--date-axis", choices=("authority", "observed_union"),
+                             help="Choose observed sessions explicitly; defaults to the Strategy Package")
         command.add_argument("--start", help="Inclusive target start, YYYY-MM-DD (requires --end)")
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
@@ -158,21 +164,45 @@ def main(argv: list[str] | None = None) -> int:
             from prajna_core.contracts.data import DateRange
             from prajna_core.data import auto_history
 
-            declared = _requirement(roots, args.strategy)
+            package = _package(roots, args.strategy)
+            declared = _requirement(package)
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
-            requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target)
+            axis = args.date_axis or declared.date_axis
+            requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target, date_axis=axis)
             coverage_only = (
-                set(requirement.universe) != set(declared.universe) or target != declared.history_range
+                set(requirement.universe) != set(declared.universe)
+                or (axis == "authority" and target != declared.history_range)
             )
-            if not coverage_only:
-                requirement = declared
+            if not coverage_only and requirement.universe != declared.universe:
+                requirement = replace(requirement, universe=declared.universe)
             collected_at = args.collected_at or datetime.now(UTC).isoformat()
             source = Path(args.supporting_archive).resolve() if args.supporting_archive else None
             if source is None and args.collected_at and not legacy_v1.provider_test_url():
                 raise ValueError("--collected-at requires a support archive or isolated loopback provider.")
-            if args.command == "plan":
+            if axis == "observed_union":
+                from prajna_core.data.observed_history import (
+                    preview_observed_history,
+                    sync_observed_history,
+                )
+                from prajna_core.market.pit import observed_signal_clock
+
+                if source is not None:
+                    raise ValueError("Observed history does not take a supporting authority archive.")
+                clock = observed_signal_clock(package.manifest.schedule_policy)
+                if args.command == "plan":
+                    report = preview_observed_history(requirement, collected_at=collected_at)
+                else:
+                    report = sync_observed_history(
+                        roots.data, requirement, collected_at=collected_at, coverage_only=coverage_only,
+                    )
+                    if report["status"] == "observed_ready":
+                        from prajna_core.data.observed_development import project_observed_build
+
+                        report = {**report, **project_observed_build(roots.data, report["build_id"], schedule=clock)}
+                report = {**report, "observed_signal_clock": clock}
+            elif args.command == "plan":
                 report = auto_history.preview_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
                 )

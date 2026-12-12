@@ -122,14 +122,16 @@ def _eastmoney_date(value: object) -> str | None:
     return session(day, "Eastmoney dividend date")
 
 
-def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str) -> list[dict]:
+def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str, *, etf: bool = True) -> list[dict]:
     """Parse ETF factor evidence; never infer issuer terms or adjust OHLC here."""
-    prefixed = legacy_v1.stock_code(exchange, symbol, etf=True)
+    prefixed = legacy_v1.stock_code(exchange, symbol, etf=etf)
     text = raw.decode("utf-8").lstrip()
     prefix = re.match(rf"var\s+{prefixed}{kind}\s*=\s*(?=\{{)", text) if kind in ("qfq", "hfq") else None
     if prefix is None:
         raise ValueError(f"Sina factor response does not identify {prefixed} {kind}.")
     payload, _ = json.JSONDecoder().raw_decode(text, prefix.end())
+    if not isinstance(payload, dict):
+        raise ValueError(f"Invalid Sina factor response for {prefixed} {kind}.")
     rows = payload.get("data")
     if (
         not isinstance(rows, list)
@@ -141,6 +143,17 @@ def parse_sina_factors(raw: bytes, exchange: str, symbol: str, kind: str) -> lis
         )
     ):
         raise ValueError(f"Sina factor response is incomplete or malformed for {prefixed} {kind}.")
+    if not etf:
+        parsed = []
+        for row in rows:
+            day = session(row.get("d"), "Sina factor date")
+            factor = float(_decimal(row.get("f"), "Sina stock factor"))
+            if not 0 < factor < float("inf") or "s" in row or "u" in row:
+                raise ValueError(f"Invalid stock factor for {prefixed} {kind} on {day}.")
+            parsed.append({"date": day, "factor": factor, "price_basis": canonical_price_basis(kind)})
+        if not parsed or len({row["date"] for row in parsed}) != len(parsed):
+            raise ValueError(f"Empty or duplicate Sina stock factors for {prefixed} {kind}.")
+        return sorted(parsed, key=lambda row: row["date"])
     try:
         parsed = sorted(legacy_v1.parse_sina_adjust_js(raw, symbol, kind), key=lambda row: row["date"])
     except (TypeError, OverflowError) as error:
@@ -174,33 +187,55 @@ def parse_tdx_daily(
     return rows
 
 
+class TencentWindowError(ValueError):
+    """The provider returned bars inconsistent with the requested window."""
+
+
+def tencent_daily_windows(start: str, end: str):
+    """Split inclusive date bounds below the provider's practical request limit."""
+    cursor, last = date.fromisoformat(start), date.fromisoformat(end)
+    while cursor <= last:
+        stop = cursor + timedelta(days=min(699, (last - cursor).days))
+        yield cursor.isoformat(), stop.isoformat()
+        if stop == last:
+            break
+        cursor = stop + timedelta(days=1)
+
+
+def parse_tencent_window(
+    raw: bytes, exchange: str, symbol: str, start: str, end: str, *, etf: bool,
+) -> list[dict]:
+    """Validate a captured window before either caching or replaying it."""
+    bars = parse_tencent_daily(raw, exchange, symbol, etf=etf)
+    if len(bars) >= 640 or any(not start <= row["date"] <= end for row in bars):
+        raise TencentWindowError("Tencent response is truncated or outside its requested interval.")
+    return bars
+
+
 def acquire_tencent_daily(
     exchange: str, symbol: str, start: str, end: str, collected_at: str, *,
     etf: bool, transport: Transport, archive: ArchiveResponse,
 ):
     """Select the first valid Tencent endpoint for each disjoint date request."""
     prefixed = legacy_v1.stock_code(exchange, symbol, etf=etf)
-    cursor, last = date.fromisoformat(start), date.fromisoformat(end)
-    while cursor <= last:
-        stop = cursor + timedelta(days=min(699, (last - cursor).days))
+    for cursor, stop in tencent_daily_windows(start, end):
         request = {
-            "exchange": exchange, "symbol": symbol, "start": cursor.isoformat(), "end": stop.isoformat(),
+            "exchange": exchange, "symbol": symbol, "start": cursor, "end": stop,
             "availability_policy": "etf_after_close_v1" if etf else "session_close",
         }
         params = {"param": f"{prefixed},day,{cursor},{stop},640,"}
-        errors = []
+        errors, inconsistent = [], False
         for host in legacy_v1.TENCENT_HOSTS:
             url = host + "/appstock/app/fqkline/get"
             descriptor = {"provider": legacy_v1.TENCENT, "source": url, "request": request, "params": params}
             raw = None
             try:
                 raw = transport(url, params, "https://gu.qq.com/")
-                bars = parse_tencent_daily(raw, exchange, symbol, etf=etf)
-                if len(bars) >= 640 or any(not request["start"] <= row["date"] <= request["end"] for row in bars):
-                    raise ValueError("Tencent response is truncated or outside its requested interval.")
+                bars = parse_tencent_window(raw, exchange, symbol, cursor, stop, etf=etf)
             except (ValueError, OSError) as error:
                 reason = str(error)
                 errors.append(f"{url}: {reason}")
+                inconsistent |= isinstance(error, TencentWindowError)
                 archive(
                     {**descriptor, "kind": "provider_selection", "outcome": "rejected", "reason": reason,
                      "has_response": raw is not None},
@@ -211,11 +246,9 @@ def acquire_tencent_daily(
             yield descriptor, raw, bars
             break
         else:
-            raise ValueError(f"Tencent unadjusted daily acquisition failed for {symbol} {cursor}–{stop}: "
-                             + "; ".join(errors))
-        if stop == last:
-            break
-        cursor = stop + timedelta(days=1)
+            error_class = TencentWindowError if inconsistent else ValueError
+            raise error_class(f"Tencent unadjusted daily acquisition failed for {symbol} {cursor}–{stop}: "
+                              + "; ".join(errors))
 
 
 def acquire_etf_factors(

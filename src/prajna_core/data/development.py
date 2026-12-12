@@ -10,9 +10,21 @@ import pyarrow.parquet as pq
 
 from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, SplitDescriptor
 from prajna_core.contracts.schema import canonical_json, digest, session
-from prajna_core.market.pit import available_by, session_cutoff
+from prajna_core.market.pit import (
+    available_by,
+    observed_signal_clock,
+    observed_signal_cutoff,
+    session_cutoff,
+)
 
 DEVELOPMENT_EXECUTION_EVIDENCE_V1 = "development-execution-evidence-v1"
+OBSERVED_AXIS = "observed_union"
+OBSERVED_LIMITS = (
+    "observed_axis_is_not_an_exchange_calendar",
+    "all_symbols_missing_same_day_is_undetectable",
+    "opening_fill_eligibility_unverified",
+    "backward_adjustment_is_retrospective_only",
+)
 
 
 def projection_digest(calendar: Sequence[str], tables: Mapping, quality: Mapping) -> str:
@@ -38,6 +50,7 @@ def scalar_fields(row: Mapping, fields: Sequence[str]) -> dict:
 
 def visible_rows(
     rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool, include_status: bool = True,
+    observed_clock: Mapping | None = None,
 ) -> list[dict]:
     """Require row-level availability; never inherit a full-Build timestamp."""
     allowed = set(calendar)
@@ -46,7 +59,8 @@ def visible_rows(
         day = session(row["date"], "row date")
         if day not in allowed:
             continue
-        cutoff = session_cutoff(day if daily else calendar[-1])
+        cutoff = (observed_signal_cutoff(day, observed_clock) if daily and observed_clock is not None
+                  else session_cutoff(day if daily else calendar[-1]))
         stamps = [row["available_at"]]
         stamps.extend(
             row[key] for key in ("close_available_at", "status_available_at")
@@ -165,6 +179,8 @@ def materialize_dev_projection(
     build_id: str, snapshot_id: str, history_range: DateRange, as_of: str,
     data_kind: str,
     execution_evidence_version: str | None = DEVELOPMENT_EXECUTION_EVIDENCE_V1,
+    observed_symbols: Sequence[str] | None = None,
+    observed_clock: Mapping | None = None,
 ) -> MaterializedDevelopment:
     """Publish Dev-only evidence; None reproduces a historical non-executable projection."""
     if execution_evidence_version not in (None, DEVELOPMENT_EXECUTION_EVIDENCE_V1):
@@ -188,13 +204,23 @@ def materialize_dev_projection(
         raise ValueError("70/30 needs nonempty Development and Trailing segments")
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
-    # Late halt evidence must not hide an independently available real price;
-    # it remains unavailable as a trading-status signal until its own timestamp.
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
-    bars = [
-        {
+    observed = observed_symbols is not None
+    if observed:
+        observed_clock = observed_signal_clock(observed_clock)
+    elif observed_clock is not None:
+        raise ValueError("Only observed projections define an observed signal clock")
+    # The canonical daily table feeds date-indexed feature and price
+    # adapters: it must never contain bars first recovered after their session.
+    # Late halt evidence must not hide an independently available real price.
+    visible_bars = visible_rows(
+        content["raw_bars"], dev_calendar, daily=True, include_status=False, observed_clock=observed_clock,
+    )
+
+    def bar_fields(row: Mapping) -> dict:
+        return {
             **scalar_fields(row, (
                 "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
+                *(("availability_basis",) if observed else ()),
             )),
             # Keep the close's own proof independent of the status table.
             # A later halt update must neither certify nor hide that price.
@@ -203,9 +229,9 @@ def materialize_dev_projection(
                else {}),
             **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
         }
-        for row in visible_bars
-    ]
-    raw_statuses = visible_rows(content["raw_bars"], dev_calendar, daily=True)
+
+    bars = [bar_fields(row) for row in visible_bars]
+    raw_statuses = [] if observed else visible_rows(content["raw_bars"], dev_calendar, daily=True)
     project_execution = execution_evidence or any(row.get("execution_price_band_required") for row in raw_statuses)
     statuses = [
         _status_fields(row, project_execution=project_execution, execution_evidence=execution_evidence)
@@ -224,15 +250,35 @@ def materialize_dev_projection(
         for row in visible_rows(content["corporate_actions"], dev_calendar, daily=False)
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
+    if observed:
+        timely_keys = {(row["date"], row["symbol"]) for row in bars}
+        recovered = [
+            bar_fields(row)
+            for row in visible_rows(content["raw_bars"], dev_calendar, daily=False, include_status=False)
+            if (row["date"], row["symbol"]) not in timely_keys
+        ]
+        if recovered:
+            visible_tables["recovered_bars"] = recovered
+        visible_keys = timely_keys | {(row["date"], row["symbol"]) for row in recovered}
+        # Adjustment levels are retrospective valuation inputs only, not
+        # decision data. Omit factor time/archives and all cross-cut rows.
+        visible_tables["adjusted_marks"] = [
+            scalar_fields(row, ("date", "symbol", "adjusted_close", "adjusted_open"))
+            for row in content["derived"]
+            if (row["date"], row["symbol"]) in visible_keys
+            and row.get("role") == "retrospective_valuation_only"
+        ]
+        if statuses or actions or disclosures:
+            raise ValueError("Observed projections cannot claim authoritative execution evidence")
     if disclosures:
         visible_tables["dividend_facts"] = project_dividend_disclosures(disclosures)
     if "valuation_marks" in content:
         visible_days = set(dev_calendar)
-        observed = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
+        observed_marks = {(bar["symbol"], bar["date"]): bar for bar in visible_bars}
         visible_tables["valuation_marks"] = []
         for mark in content["valuation_marks"]:
             day, source = mark["date"], mark["source_date"]
-            anchor = observed.get((mark["symbol"], source))
+            anchor = observed_marks.get((mark["symbol"], source))
             if day not in visible_days or anchor is None or source >= day:
                 continue
             stamp = anchor.get("close_available_at") or anchor["available_at"]
@@ -252,7 +298,30 @@ def materialize_dev_projection(
         "scope": "development", "data_kind": data_kind,
         "row_counts": {name: len(rows) for name, rows in tables.items()},
         **({"execution_evidence_version": execution_evidence_version} if execution_evidence else {}),
+        **({"date_axis": OBSERVED_AXIS, "symbols": list(observed_symbols),
+            "formal_validation_eligible": False, "limits": list(OBSERVED_LIMITS),
+            "observed_signal_clock": observed_clock}
+           if observed else {}),
     }
+    if observed:
+        if len(observed_symbols) != len(set(observed_symbols)):
+            raise ValueError("Observed research requires unique declared symbols")
+        raw_counts = {
+            symbol: sum(row["symbol"] == symbol for row in tables["bars"]) for symbol in observed_symbols
+        }
+        adjusted_counts = {
+            symbol: sum(
+                row["symbol"] == symbol and (row["date"], symbol) in timely_keys
+                for row in tables["adjusted_marks"]
+            ) for symbol in observed_symbols
+        }
+        quality["observed_gaps"] = {
+            symbol: {
+                "missing_bars": len(dev_calendar) - raw_counts[symbol],
+                "missing_adjustment_on_observed_bars": raw_counts[symbol] - adjusted_counts[symbol],
+            }
+            for symbol in observed_symbols
+        }
     dev_digest = projection_digest(dev_calendar, tables, quality)
     projection = DevDataProjection(
         dev_snapshot_id=dev_digest, dev_slice_digest=dev_digest,

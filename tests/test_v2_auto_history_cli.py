@@ -43,6 +43,9 @@ class Market:
     def sessions(self, symbol):
         return [day for day in SESSIONS if day >= LATE.get(symbol, SESSIONS[0])]
 
+    def factor_response(self, code, kind):
+        return f'var {code}{kind}={{"total":1,"data":[{{"d":"1900-01-01","f":"1","s":"1","u":"0"}}]}};'.encode()
+
     def suspend(self, symbol, day):
         days = self.sessions(symbol)
         self.closes[symbol, day] = self.closes[symbol, days[days.index(day) - 1]]
@@ -109,6 +112,7 @@ class LoopbackProvider:
 
     def __init__(self, market):
         self.market, self.calls, self.failing = market, [], set()
+        self.failing_windows = set()
         self.requests = 0
         provider = self
 
@@ -121,12 +125,11 @@ class LoopbackProvider:
                 url = urlsplit(self.path)
                 if url.path.endswith(".js"):
                     code, kind = url.path.split("/")[-2], url.path.rsplit("/", 1)[-1].removesuffix(".js")
-                    body = f'var {code}{kind}={{"total":1,"data":[{{"d":"1900-01-01","f":"1","s":"1","u":"0"}}]}};'
-                    return self.reply(200, body.encode())
+                    return self.reply(200, provider.market.factor_response(code, kind))
                 code, _, start, end, *_ = parse_qs(url.query)["param"][0].split(",")
                 symbol = code[2:]
                 provider.calls.append((symbol, start, end))
-                if symbol in provider.failing:
+                if symbol in provider.failing or (symbol, start, end) in provider.failing_windows:
                     return self.reply(404, b"not found")
                 payload = {"code": 0, "data": {code: {"day": provider.market.bars(symbol, start, end)}}}
                 return self.reply(200, json.dumps(payload).encode())

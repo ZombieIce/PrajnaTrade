@@ -56,6 +56,7 @@ class RunnerLimits:
 def inject_history(
     package: StrategyPackage, context: DecisionContext,
     history: Mapping[str, Sequence[Mapping[str, FrozenJson]]] | None,
+    *, observed_sparse_bars: bool = False,
 ) -> DecisionContext:
     """Slice orchestrator-supplied prehistory; plugins receive no lake paths."""
     counts = dict(package.manifest.history_requirements)
@@ -76,10 +77,25 @@ def inject_history(
         sessions = [session(row.get("session"), "history session") for row in clean]
         if sessions != sorted(set(sessions)) or any(day >= context.signal_date for day in sessions):
             raise ValueError("Warmup must be ordered, unique, and strictly before signal_date")
-        if len(clean) < count:
-            raise ValueError("Insufficient declared cold-start history")
-        windows[name] = clean[-count:]
-        dates[name] = sessions[-count:]
+        if observed_sparse_bars and name == "bars":
+            symbols = {symbol for req in package.manifest.data_requirements for symbol in req.universe}
+            per_symbol = dict.fromkeys(symbols, 0)
+            for group in clean:
+                seen = set()
+                for row in group["rows"]:
+                    symbol = row["symbol"]
+                    if symbol not in symbols or symbol in seen:
+                        raise ValueError("Observed history contains an unauthorized or duplicate bar")
+                    seen.add(symbol)
+                    per_symbol[symbol] += 1
+            if any(value > count for value in per_symbol.values()):
+                raise ValueError("Observed history exceeds its per-symbol window")
+            windows[name], dates[name] = clean, sessions
+        else:
+            if len(clean) < count:
+                raise ValueError("Insufficient declared cold-start history")
+            windows[name] = clean[-count:]
+            dates[name] = sessions[-count:]
     return replace(context, history_windows=dates, warmup_windows=windows)
 
 
@@ -141,12 +157,13 @@ class RestrictedRunner:
         parameters: Mapping[str, FrozenJson] | None = None, *,
         history: Mapping[str, Sequence[Mapping[str, FrozenJson]]] | None = None,
         expected_identity: StrategyCodeIdentity | None = None,
+        observed_sparse_bars: bool = False,
     ) -> tuple[TargetAllocationIntent, JsonValue]:
         _require_backend()
         if expected_identity is not None and package.identity(parameters) != expected_identity:
             raise ValueError("StrategyCodeIdentity changed; prior approval cannot be reused")
         canonical = package.normalized_parameters(parameters)
-        context = inject_history(package, context, history)
+        context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
         response = self._invoke(package, {
             "operation": "decide", "parameters": canonical, "context": context.to_json(),
             "state": json_value(freeze_json(strategy_state)),

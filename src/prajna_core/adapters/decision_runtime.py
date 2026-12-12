@@ -39,6 +39,7 @@ class PackageDecision:
         self, package: StrategyPackage, parameters: Mapping[str, FrozenJson] | None = None, *,
         expected_identity: StrategyCodeIdentity | None = None,
         runner: RestrictedRunner | None = None,
+        observed_sparse_bars: bool = False,
     ):
         self._package = package
         self._parameters = frozen_object(package.normalized_parameters(parameters), "parameters")
@@ -46,6 +47,7 @@ class PackageDecision:
         if expected_identity is not None and expected_identity != self._identity:
             raise ValueError("StrategyCodeIdentity changed; prior approval cannot be reused")
         self._runner = runner if runner is not None else RestrictedRunner()
+        self._observed_sparse_bars = observed_sparse_bars
 
     @property
     def identity(self) -> StrategyCodeIdentity:
@@ -58,6 +60,7 @@ class PackageDecision:
         return self._runner.decide(
             self._package, context, strategy_state, self._parameters,
             history=history, expected_identity=self._identity,
+            **({"observed_sparse_bars": True} if self._observed_sparse_bars else {}),
         )
 
 

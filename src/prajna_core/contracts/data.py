@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .schema import FrozenJson, JsonContract, digest, frozen_object, session, text
+from .schema import FrozenJson, JsonContract, JsonValue, digest, frozen_object, session, text
 
 type DataKind = Literal["bars", "status", "corporate_actions", "dividends", "fundamentals"]
 type PriceBasis = Literal["unadjusted", "forward_adjusted", "backward_adjusted"]
@@ -52,6 +52,7 @@ class DataRequirement(JsonContract):
     frequency: str
     price_basis: PriceBasis
     history_range: DateRange | Literal["auto"]
+    date_axis: Literal["authority", "observed_union"] = "authority"
 
     def __post_init__(self) -> None:
         validate_market(self.market)
@@ -65,6 +66,15 @@ class DataRequirement(JsonContract):
             raise ValueError("Unsupported price_basis")
         if not isinstance(self.history_range, DateRange) and self.history_range != "auto":
             raise ValueError("history_range must be a DateRange or 'auto'")
+        if self.date_axis not in ("authority", "observed_union"):
+            raise ValueError("Unsupported date_axis")
+
+    def to_json(self) -> dict[str, JsonValue]:
+        # The absence of the selector is the historical authority wire form.
+        result = JsonContract.to_json(self)
+        if self.date_axis == "authority":
+            del result["date_axis"]
+        return result
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

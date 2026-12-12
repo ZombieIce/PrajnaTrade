@@ -23,14 +23,16 @@ def read_archived_bytes(root: Path, ref: dict) -> bytes:
     return legacy_v1.checked_bytes(root / expected, ref["sha256"], "history Build evidence")
 
 
-def publish_history_build(root: Path, build: dict, snapshot: dict) -> str:
+def publish_history_build(root: Path, build: dict, snapshot: dict, *, observed: bool = False) -> str:
     """Publish atomically under the caller's data-lake writer lock."""
     build_id = digest(build)
-    root = root / "auto_history" / "builds"
+    if observed != (build.get("scope") == "observed"):
+        raise ValueError("History Build scope does not match its store.")
+    root = root / ("observed_history" if observed else "auto_history") / "builds"
     root.mkdir(parents=True, exist_ok=True)
     destination = root / build_id
     if destination.exists():
-        read_history_build(root.parents[1], build_id)
+        read_history_build(root.parents[1], build_id, observed=observed)
         return build_id
     with tempfile.TemporaryDirectory(dir=root, prefix=".staging-") as stage:
         staged = Path(stage)
@@ -60,15 +62,17 @@ def publish_history_build(root: Path, build: dict, snapshot: dict) -> str:
     return build_id
 
 
-def read_history_build(root: Path, build_id: str) -> tuple[dict, dict]:
+def read_history_build(root: Path, build_id: str, *, observed: bool = False) -> tuple[dict, dict]:
     if not re.fullmatch(r"[a-f0-9]{64}", build_id):
         raise ValueError("Invalid automatic-history Build ID.")
-    target = root / "auto_history" / "builds" / build_id
+    target = root / ("observed_history" if observed else "auto_history") / "builds" / build_id
     manifest = json.loads((target / "manifest.json").read_bytes())
     if manifest["build_id"] != build_id:
         raise ValueError("Automatic-history Build manifest identifies another Build.")
     body = manifest["build"]
-    if body.get("schema_version", 0) >= 3 and (
+    if observed != (body.get("scope") == "observed"):
+        raise ValueError("History Build scope does not match its store.")
+    if (observed or body.get("schema_version", 0) >= 3) and (
         manifest.get("scope") != body.get("scope") or manifest.get("data_kind") != body.get("data_kind")
     ):
         raise ValueError("Automatic-history Build authority labels differ from its receipt.")
@@ -96,7 +100,7 @@ def read_history_build(root: Path, build_id: str) -> tuple[dict, dict]:
 
 def archive_references(build: dict):
     unique = {}
-    all_refs = [*build["evidence"], *build["authority_raw"]]
+    all_refs = [*build["evidence"], *build["authority_raw"], *build.get("observed_raw", [])]
     for scope in build["factors"].values():
         all_refs.extend(scope["receipts"])
     for ref in all_refs:

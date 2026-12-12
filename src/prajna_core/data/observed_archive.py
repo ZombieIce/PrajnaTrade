@@ -1,0 +1,89 @@
+"""Mutable provider-query index; published observed Builds pin immutable receipts."""
+
+import json
+from collections.abc import Iterable, Iterator
+from datetime import date, timedelta
+from pathlib import Path
+
+from prajna_core.adapters import a_stock_data, legacy_v1
+from prajna_core.contracts.schema import canonical_json, digest, session
+
+Range = tuple[str, str]
+
+
+def requested_range(ref: dict) -> Range:
+    return session(ref["request"]["start"], "window start"), session(ref["request"]["end"], "window end")
+
+
+def overlaps(left: Range, right: Range) -> bool:
+    return left[0] <= right[1] and right[0] <= left[1]
+
+
+def missing_windows(target: Range, completed: Iterable[Range]) -> Iterator[Range]:
+    """Cover only uncovered dates, irrespective of which request originally covered them."""
+    cursor, through = map(date.fromisoformat, target)
+    for first, last in sorted(completed):
+        start, end = map(date.fromisoformat, (first, last))
+        if end < cursor:
+            continue
+        if start > through:
+            break
+        if start > cursor:
+            yield from a_stock_data.tencent_daily_windows(cursor.isoformat(), (start - timedelta(days=1)).isoformat())
+        if end >= through:
+            return
+        cursor = end + timedelta(days=1)
+    yield from a_stock_data.tencent_daily_windows(cursor.isoformat(), through.isoformat())
+
+
+class ObservedArchive:
+    """An origin-, symbol- and scope-bound resume index, under the provider writer lock."""
+
+    def __init__(self, root: Path, *, origin: str, data_kind: str, exchange: str, symbol: str, etf: bool):
+        self.identity = {
+            "scope": "observed", "data_kind": data_kind, "origin": origin,
+            "exchange": exchange, "symbol": symbol, "security_type": "etf" if etf else "stock",
+        }
+        self.path = root / "observed_history" / "requests" / f"{digest(self.identity)}.json"
+        self.state = self._read() if self.path.exists() else {
+            "identity": self.identity, "windows": [], "failed": [], "factors": None,
+        }
+
+    def _read(self) -> dict:
+        record = json.loads(self.path.read_bytes())
+        state = record["state"]
+        if state["identity"] != self.identity or record["sha256"] != digest(state):
+            raise ValueError("Observed provider index does not match its declared identity.")
+        return state
+
+    def _save(self) -> None:
+        record = {"state": self.state, "sha256": digest(self.state)}
+        legacy_v1.write_text_atomic(self.path, canonical_json(record) + "\n", mode=0o600)
+
+    @property
+    def windows(self) -> list[dict]:
+        return self.state["windows"]
+
+    @property
+    def factors(self) -> dict | None:
+        return self.state["factors"]
+
+    def failed(self, target: Range) -> list[list[str]]:
+        """Return clipped, previously interrupted ranges so resumed bars are never backdated."""
+        return sorted([max(first, target[0]), min(last, target[1])] for first, last in self.state["failed"]
+                      if overlaps((first, last), target))
+
+    def start_window(self, target: Range) -> None:
+        """Record an in-flight query before requesting it, including crash recovery."""
+        if list(target) not in self.state["failed"]:
+            self.state["failed"].append(list(target))
+            self._save()
+
+    def finish_window(self, receipt: dict) -> None:
+        self.state["windows"].append(receipt)
+        self.state["failed"] = [r for r in self.state["failed"] if tuple(r) != requested_range(receipt)]
+        self._save()
+
+    def finish_factors(self, receipt: dict) -> None:
+        self.state["factors"] = receipt
+        self._save()
