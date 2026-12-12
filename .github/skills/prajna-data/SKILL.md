@@ -72,6 +72,12 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    cannot be detected from the union. Missing prices and adjustment evidence
    are never filled with invented quotes. Retrospective adjusted closes are
    separate from raw prices; do not treat them as inputs known at the time.
+   An interrupted window is listed as failed or suspected truncated; completed
+   windows, including valid empty vendor responses, are reused without implying
+   exchange coverage. Recovered quotes retain their later capture time.
+   Reproduce a historical observed Build offline with the same
+   `rebuild --build <id> --replay-data-root <separate-private-root>` entry;
+   a replay is not authority evidence.
 
    `sync` preserves independently fetched Tencent prices, Sina factors and
    exchange evidence. A provider problem does not erase successful work.

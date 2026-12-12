@@ -967,6 +967,11 @@ def rebuild_history(data_root: Path, replay_root: Path, build_id: str) -> dict:
     source = legacy_v1.store_root(data_root / "market_data")
     if (replay_root / "market_data").resolve() == source:
         raise ValueError("Archive replay requires a distinct data root.")
+    if (re.fullmatch(r"[a-f0-9]{64}", build_id)
+            and (source / "observed_history" / "builds" / build_id / "manifest.json").is_file()):
+        from prajna_core.data.observed_history import rebuild_observed_history
+
+        return rebuild_observed_history(source, replay_root, build_id)
     build, snapshot = read_history_build(source, build_id)
     pool, histories = build["stock_pool"], build["histories"]
     plan = HistoryPlan(pool, {r["symbol"]: r["exchange"] for r in pool["securities"]},

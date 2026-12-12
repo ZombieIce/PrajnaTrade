@@ -112,6 +112,7 @@ class LoopbackProvider:
 
     def __init__(self, market):
         self.market, self.calls, self.failing = market, [], set()
+        self.failing_windows = set()
         self.requests = 0
         provider = self
 
@@ -128,7 +129,7 @@ class LoopbackProvider:
                 code, _, start, end, *_ = parse_qs(url.query)["param"][0].split(",")
                 symbol = code[2:]
                 provider.calls.append((symbol, start, end))
-                if symbol in provider.failing:
+                if symbol in provider.failing or (symbol, start, end) in provider.failing_windows:
                     return self.reply(404, b"not found")
                 payload = {"code": 0, "data": {code: {"day": provider.market.bars(symbol, start, end)}}}
                 return self.reply(200, json.dumps(payload).encode())
