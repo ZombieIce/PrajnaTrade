@@ -219,7 +219,7 @@ def test_sync_restarts_incomplete_mutable_disclosure_enumeration(authority, tmp_
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
                         "--pool", "560001", "560002", "560003", "560004", "159601",
-                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
             "--collected-at", COLLECTED)
@@ -340,7 +340,7 @@ def test_public_manifest_to_dev_without_handcrafted_authority(authority, tmp_pat
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", "560001", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
             "--collected-at", COLLECTED)
@@ -402,7 +402,7 @@ def test_matched_szse_halt_uses_issuer_availability_only_when_timely(authority, 
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", "560001", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     sync = module_cli("prajna_core.data", "sync", "--strategies-root", strategies, "--data-root", data,
                       "--strategy", "etf_daily", "--collected-at", COLLECTED, cwd=tmp_path)
@@ -428,7 +428,7 @@ def test_failed_authority_retry_keeps_prior_verified_coverage_and_current_blocke
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", "560001", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
             "--collected-at", COLLECTED)
@@ -468,7 +468,7 @@ def test_manifest_recovery_and_archive_replay_preserve_observed_time(authority, 
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", "560001", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", "560001", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     roots = ("--strategies-root", strategies, "--data-root", data)
     args = (*roots, "--strategy", "etf_daily")
@@ -533,7 +533,7 @@ def test_outage_keeps_incremental_prices_and_existing_build(authority, tmp_path)
     strategies, data = tmp_path / "strategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily")
     original = module_cli("prajna_core.data", "sync", *args, "--collected-at", COLLECTED, cwd=tmp_path)
@@ -586,7 +586,7 @@ def test_sync_resume_reuses_verified_venue_downloads(authority, tmp_path):
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
                         "--pool", "560001", "560002", "560003", "560004", "159601",
-                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily")
     first_pdf = "/www.sse.com.cn" + SSE_PDF
@@ -623,7 +623,7 @@ def test_narrow_package_reuses_cached_bars_without_expanding_authorized_history(
     args = ("--strategies-root", strategies, "--data-root", data, "--collected-at", COLLECTED)
     for name in ("wide", "narrow"):
         define = module_cli("prajna_core.registry.define", "--strategies-root", strategies, "--strategy-id", name,
-                            "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d",
+                            "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--date-axis", "authority",
                             "--confirm", cwd=tmp_path)
         assert define.returncode == 0, define.stderr
 
@@ -672,7 +672,7 @@ def test_explicit_history_scopes_dividend_economics_not_archived_evidence(author
     strategies, data = tmp_path / "strategies", tmp_path / "data"
     strategies.mkdir()
     defined = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                         "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d",
+                         "--pool", "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--date-axis", "authority",
                          "--confirm", cwd=tmp_path)
     assert defined.returncode == 0, defined.stderr
     manifest = strategies / "etf_daily" / "manifest.yaml"
@@ -718,7 +718,7 @@ def test_previous_ready_is_bound_to_the_source_corpus(authority, tmp_path):
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
                         "--pool", "560001", "560002", "560003", "560004", "159601",
-                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     args = ("--strategies-root", strategies, "--data-root", data, "--strategy", "etf_daily",
             "--collected-at", COLLECTED)
@@ -758,7 +758,7 @@ def test_complete_calendar_and_traded_closes_survive_a_halt_source_outage(author
     strategies.mkdir()
     pools = ["560001", "560002", "560003", "560004", "159601"]
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
-                        "--pool", *pools, "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--pool", *pools, "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     roots = ("--strategies-root", strategies, "--data-root", data)
     args = (*roots, "--strategy", "etf_daily")
@@ -820,7 +820,7 @@ def test_missing_holding_valuation_does_not_replace_ready_build(authority, tmp_p
     strategies.mkdir()
     define = module_cli("prajna_core.registry.define", "--strategies-root", strategies,
                         "--pool", "560001", "560002", "560003", "560004", "159601",
-                        "--frequency", "1d", "--confirm", cwd=tmp_path)
+                        "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path)
     assert define.returncode == 0, define.stderr
     roots = ("--strategies-root", strategies, "--data-root", data)
     args = (*roots, "--strategy", "etf_daily")
@@ -863,7 +863,7 @@ def test_operator_snapshot_receipts_keep_each_authorized_split_after_refresh(aut
     strategies.mkdir()
     define = module_cli(
         "prajna_core.registry.define", "--strategies-root", strategies, "--pool",
-        "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--confirm", cwd=tmp_path,
+        "560001", "560002", "560003", "560004", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm", cwd=tmp_path,
     )
     assert define.returncode == 0, define.stderr
     roots = ("--data-root", data, "--strategies-root", strategies)

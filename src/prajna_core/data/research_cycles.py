@@ -1,0 +1,135 @@
+"""Operator-owned, append-only bindings of observed research cycles to immutable splits."""
+
+import json
+import re
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data.history_build import publish_history_build
+from prajna_core.data.history_receipts import read_snapshot_receipt
+from prajna_core.data.observed_development import project_observed_locked
+
+
+def _directory(lake: Path, strategy_id: str) -> Path:
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", strategy_id):
+        raise ValueError("Invalid research strategy ID.")
+    directory = lake / "observed_history" / "cycles" / strategy_id
+    if directory.resolve() != directory:
+        raise ValueError("Research cycle directory cannot traverse symbolic links.")
+    return directory
+
+
+def cycle_records(lake: Path, strategy_id: str) -> list[dict]:
+    """Read the strategy's ordered operator index, not its market data or Validation ledger."""
+    records = []
+    for path in sorted(_directory(lake, strategy_id).glob("*.json")):
+        if path.is_symlink():
+            raise ValueError("Unsafe research cycle link.")
+        body = json.loads(path.read_bytes())
+        identity = digest(body)
+        if (path.name != f"{len(records) + 1:08d}-{identity}.json" or body["strategy_id"] != strategy_id
+                or body["previous_cycle_id"] != (records[-1]["cycle_id"] if records else None)):
+            raise ValueError("Research cycle index differs from the original sequence.")
+        records.append({"cycle_id": identity, **body})
+    return records
+
+
+def _partitions(data, record):
+    receipt = read_snapshot_receipt(data, record["snapshot_receipt_id"])
+    calendar = receipt["trading_calendar"]
+    cut = calendar.index(receipt["split_descriptor"]["trailing"]["start"])
+    return set(calendar[:cut]), set(calendar[cut:])
+
+
+def _overlap(data, records, projection):
+    development, validation = _partitions(data, projection)
+    for previous in records:
+        _, prior = _partitions(data, previous)
+        if prior & (validation | development):
+            yield {
+                "cycle_id": previous["cycle_id"], "dates": sorted(prior & validation),
+                "now_in_discovery": sorted(prior & development),
+            }
+
+
+def publish_cycle(lake, assembled, report, *, strategy_id, clock, cycle_request_id):
+    """Caller holds the same writer lock from acquisition through projection and publication."""
+    records = cycle_records(lake, strategy_id)
+    universe = assembled[1]["universe"]
+    if records:
+        latest = records[-1]
+        if latest["data_kind"] != report["data_kind"]:
+            raise ValueError("Cannot use synthetic and real data in the same research cycle.")
+        if cycle_request_id is not None:
+            for prior in records:
+                if prior["cycle_request_id"] == cycle_request_id:
+                    return {**prior, "cycle_action": "resumed"}
+        else:
+            retained = {**latest, "cycle_action": "retained", "clock_changed": latest["observed_signal_clock"] != clock}
+            if retained["clock_changed"] or set(universe) != set(latest["universe"]):
+                retained.update(
+                    discovery_status="blocked",
+                    discovery_reason="Restore the cycle's signal clock and universe or explicitly authorize sync --new-cycle.",
+                )
+            return retained
+
+    build_id = publish_history_build(lake, *assembled, observed=True)
+    projection = project_observed_locked(lake.parent, lake, build_id, clock)
+    if projection["discovery_status"] != "ready":
+        return {"build_id": build_id, **projection}
+    body = {
+        "scope": "observed", "data_kind": report["data_kind"], "strategy_id": strategy_id,
+        "cycle_request_id": cycle_request_id,
+        "created_at": report["collected_at"], "previous_cycle_id": records[-1]["cycle_id"] if records else None,
+        "validation_overlap": list(_overlap(lake.parent, records, projection)),
+        "build_id": build_id, "universe": universe, **projection,
+    }
+    identity = digest(body)
+    path = _directory(lake, strategy_id) / f"{len(records) + 1:08d}-{identity}.json"
+    legacy_v1.write_text_atomic(path, canonical_json(body) + "\n", mode=0o600)
+    return {"cycle_id": identity, "cycle_action": "created", **body}
+
+
+def resolve_projection(data, strategy_id, cycle_id, dev_snapshot):
+    """Operator selection only. Pass no calendar, split or Build receipt to Discovery."""
+    records = cycle_records(data / "market_data", strategy_id)
+    matches = [row for row in records if (cycle_id is None or row["cycle_id"] == cycle_id)
+               and (dev_snapshot is None or row["dev_snapshot_id"] == dev_snapshot)]
+    if len(matches) == 1:
+        selected = matches[0]
+        return selected["cycle_id"], selected["dev_snapshot_id"]
+    if not matches and cycle_id is None and dev_snapshot is not None:
+        # Pre-cycle receipts and explicit offline projections remain replayable by their exact ID.
+        return None, dev_snapshot
+    if not matches:
+        raise ValueError("No matching research cycle for this strategy and Discovery projection.")
+    raise ValueError("Ambiguous research cycle. Select --cycle from prajna-data cycles --strategy " + strategy_id)
+
+
+def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
+    """Resolve display names to completed run receipts without preferring the last match."""
+    receipts = data / "research_receipts"
+    if receipts.resolve() != receipts:
+        raise ValueError("Unsafe research receipt directory.")
+    matches = []
+    for path in sorted(receipts.glob("*.json")):
+        if run is not None and run != path.stem:
+            continue
+        if path.is_symlink():
+            raise ValueError("Unsafe research receipt link.")
+        record = json.loads(path.read_bytes())
+        if (record.get("strategy_id") != strategy_id or record.get("status") != "completed"
+                or (variant is not None and record["variant"] != variant)
+                or (cycle_id is not None and record["cycle_id"] != cycle_id)):
+            continue
+        report = data / "research_runs" / path.stem / "comparison.json"
+        if record["research_run"] != path.stem or report.resolve() != report:
+            raise ValueError("Unsafe research report path or mismatched receipt.")
+        comparison = json.loads(report.read_bytes())
+        bound = ("strategy_id", "variant", "cycle_id", "research_identity", "dev_snapshot_id", "data_kind", "scope")
+        if (digest(comparison) != record["comparison_digest"]
+                or any(comparison.get(key) != record[key] for key in bound)):
+            raise ValueError("Research report does not match its original receipt.")
+        matches.append(record)
+    return {"status": "recorded", "runs": matches, "selection_required": len(matches) > 1}

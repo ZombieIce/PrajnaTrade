@@ -5,6 +5,12 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For a private-storage error (for example an existing 0755 `market_data`), use
+`prajna-setup verify` from the initialized outer workspace. With authorization
+to repair, run `prajna-setup repair`, check the receipt, then retry the same
+authorized sync. Stop on ownership, link, or user-file conflicts and report
+the path. Never use recursive chmod or replace a user link.
+
 1. **Declare.** In the external Strategy Package's `manifest.yaml`, list each
    `DataRequirement` under `data_requirements`: `universe`, `market` (matching
    the `StrategyManifest`), `data_kinds`, `frequency`, `price_basis`, and
@@ -50,13 +56,16 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    Repeat the same explicit symbols and dates to preview that shared-data
    update; it is separate from the full Strategy Package's readiness.
 
-   **Explicit exploratory mode.** If the user chooses the observed-day axis,
-   append `--date-axis observed_union` to `plan` or `sync`. To keep that choice
-   for the strategy, set `date_axis: observed_union` on its `DataRequirement`
-   with the user's approval. Do not enable it automatically after an authority
-   failure. This mode accepts supported Shanghai/Shenzhen ETFs and main-board
-   stocks in one daily basket; the declared market and legacy authority
-   requirements are not silently changed.
+   **Date axis.** New daily definitions and new requests without a selection
+   default to `observed_union`: collect quotes and factors without querying
+   exchange disclosures. Check `effective_config` and `config_sources`.
+   `--date-axis authority` or `--date-axis observed_union` overrides the
+   manifest for this request only, then the workspace and platform defaults
+   apply if unset. Do not switch axes as error recovery, or rewrite existing
+   packages. A missing selector on an archived requirement still means
+   authority; use `receipt` or `rebuild` to read that original evidence.
+   Observed requests accept supported Shanghai/Shenzhen ETFs and main-board
+   stocks in one daily basket.
 
    ```bash
    python -m prajna_core.data sync --strategy mixed_daily --date-axis observed_union \
@@ -75,6 +84,15 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
    An interrupted window is listed as failed or suspected truncated; completed
    windows, including valid empty vendor responses, are reused without implying
    exchange coverage. Recovered quotes retain their later capture time.
+   **Fixed research cycle.** Keep the `cycle_id` from the first usable
+   full-pool observed sync. Ordinary sync can extend shared coverage without
+   moving the pinned Build, research interval or 70/30 split. Report coverage
+   separately from the frozen interval. Inspect `prajna-data cycles --strategy
+   etf_daily` on the trusted side. Only with the user's explicit request for
+   another research cycle use `prajna-data sync --strategy etf_daily --new-cycle`.
+   Report previous Validation dates shared with the new Validation or now
+   in Discovery. Do not infer a completed Validation from calendar overlap.
+
    Reproduce a historical observed Build offline with the same
    `rebuild --build <id> --replay-data-root <separate-private-root>` entry;
    a replay is not authority evidence.
@@ -148,3 +166,22 @@ credentials, full Build IDs, and Trailing information from Discovery reports.
 Treat a blocked requirement as blocked: do not shorten its interval, silently
 change vendors or price basis, fill missing observations, or add ad-hoc scraping
 or provider fallbacks to research scripts.
+
+## Observed acquisition tasks (trusted operator)
+
+- In the same external workspace, run `prajna-data progress` to find the
+  strategy, task ID, query interval and state. Inspect
+  `prajna-data progress --task ID` for the current symbol, Tencent/Sina
+  source, window, retry count, saved coverage, failed attempts and revisions.
+  Saved windows are query receipts, **not** proof that every date traded.
+- `prajna-data cancel --task ID` requests a stop at the next window boundary.
+  Check the state again: a request is not a completed cancellation. Resume
+  with `prajna-data sync --strategy etf_daily --resume ID` (use the original
+  strategy and source). Report the new task ID and the prior one. Do not
+  treat cancelled, interrupted or failed tasks as strategy-ready.
+- Ordinary observed sync reuses compatible saved windows. Only to explicitly
+  check a correction, use e.g. `prajna-data sync --strategy etf_daily --date-axis observed_union --symbols 513300 --start 2026-10-12 --end 2026-10-20 --refresh`.
+  This updates the shared archive only. Report revision dates and acquisition
+  timestamps to the operator; compare versions by separate replay, never
+  change an existing account or research result. Do not give the task journal
+  or trusted archive to Discovery.

@@ -33,6 +33,15 @@ without optional dependencies and constructs a native ML4T DataFeed when
 `scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
+For #197, run the public `prajna-data discover` recovery checks on a supported
+macOS host with `scripts/test.sh tests/test_v2_observed_discovery.py -k
+'authorized_host or script_preflight or script_error'`. The synthetic loopback
+fixture supplies the Discovery projection. A nested client refuses the second
+OS sandbox; only the test caller retries the identical command on the host.
+It checks distinct boundary diagnostics, empty-run cleanup, protected partial
+outputs, and byte-identical monthly comparisons across authorized runs. Keep
+the permission-matrix and trailing-perturbation checks above in the same gate.
+
 A single test file, without the wrapper:
 
 ```bash
@@ -49,12 +58,15 @@ server, run that test on the host or use the full CI result for the same commit.
 ## V2 import boundaries and packaging
 
 V2 setup coverage lives in `tests/test_workspace_setup.py` at
-`python -m prajna_core.workspace init|verify` (installed as `prajna-setup`).
+`python -m prajna_core.workspace init|verify|repair` (installed as `prajna-setup`).
 Offline fixtures use a pinned local Git repository and a real synthetic
 PEP 517 wheel with `uv sync --locked`; no market data or external network is
 required. Cases cover fresh bootstrap, compatible private sentinels, root and
 skill conflicts, revision mismatch, target environment corruption and read-only
-JSON verification. Its `isolation` case requires a non-nested macOS host.
+JSON verification. A synthetic loopback covers first sync after tightening
+existing 0755 storage, plus saved projection checks. Repair tests compare
+permissions and file identities, and protect unrelated links and modified paths.
+Its `isolation` case requires a non-nested macOS host.
 See [workspace setup](../workspace-setup.md) for root precedence, receipt semantics
 and separate Codex/Copilot fresh-session discovery checks. `uv` is required for
 these tests.

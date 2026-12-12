@@ -111,10 +111,34 @@ predate the strategy signal. If no such starting date exists, Discovery is
 blocked. The executable axis is cut once; the operator report separates
 `research_interval` from the Build's retrospective `common_interval` and `nav_start`.
 
+**Research cycle and display names.** The first full-strategy observed sync
+with a usable Discovery projection pins its Build, calendar, split receipt
+and projection for that strategy. Compatible strategies can reference the
+same immutable files but have independent cycle IDs. Subsequent ordinary
+sync reports current acquisition coverage alongside the **retained** research
+interval; an extension, correction, or strategy edit is not permission to
+split again. Only `sync --new-cycle` on the full package can open another
+cycle. The append-only operator index (`cycles --strategy NAME`) links each
+cycle to its predecessor and lists exact previous Validation sessions that
+remain in Validation (`dates`) or move to Discovery (`now_in_discovery`).
+Overlap records describe calendar exposure, not evidence that Validation
+has run. Changes to the signal clock or universe can make the original
+projection incompatible; restore the original configuration or explicitly
+open another cycle. Do not reinterpret an archived projection.
+
+The operator resolves a strategy name and exact cycle to one Discovery
+projection before entering the isolated worker. Neither the Build nor the
+overlap calendar is passed to the strategy. Completed comparison receipts
+record a display nickname, cycle, run name, UTC completion time, projection
+and research identity. `runs` lists matching receipts and checks the report
+digest; names are not execution identities. Legacy projections without
+cycle bindings remain usable by exact ID. These commands do not mutate
+legacy packages, Builds or receipts.
+
 Observed sync freezes the Strategy Package's `observed_signal_clock` into the
 Development identity and split receipt. The default is 15:31 Asia/Shanghai;
 configured after-close cutoffs from 15:00 to 23:59 in Asia/Shanghai are
-supported. Refresh the projection when changing this clock. Timely raw rows go
+supported. A changed clock requires an explicit new research cycle. Timely raw rows go
 in `bars`. Later-known raw data on an already eligible Development date can
 appear in `recovered_bars` only if known by Development's end. This table also
 holds ordinary same-day closes published after an explicitly earlier strategy

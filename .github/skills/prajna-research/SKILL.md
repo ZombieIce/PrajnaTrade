@@ -11,6 +11,19 @@ Discovery only. The frozen V1
 skill remains the entrypoint for legacy Campaigns and `prajnatrade-agent`.
 Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
 
+For an observed strategy, select the exact cycle and give each variant a
+nickname separate from the unique run name:
+
+```bash
+prajna-data discover --strategy etf_daily --cycle <cycle_id> --variant pct5_rebalance --run trial_01
+prajna-data runs --strategy etf_daily --variant pct5_rebalance
+```
+
+When several runs match, show cycle, run and completion time; ask which one
+to use. Narrow with `--cycle` and `--run`. Verify the research identity, not
+just the nickname. Do not silently switch cycles or open a new one. Existing
+projections can still be selected with `--dev-snapshot`.
+
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash
@@ -60,6 +73,34 @@ Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
    Validation; Discovery does not request or record trusted snapshot identifiers
    or Validation receipts.
 
+## Diagnose isolation and retry from the client
+
+Keep the **original platform invocation** (workspace, working directory,
+pinned interpreter, script or Strategy Package, validated Discovery data ID,
+policy, timeout and run name). Read the structured CLI result:
+
+- `script_preflight` is the research script sandbox; `strategy_preflight` is
+  the strategy code worker. A passed script probe does not authorize a strategy.
+  `data_ready` means the selected projection was verified, not that the
+  environment is ready or a backtest has completed.
+- For `preflight.<boundary> = unavailable` in a nested client, request the
+  client's normal **host execution approval** for that same platform command
+  on supported macOS. Only after approval, rerun it unchanged on the host;
+  do not execute a command taken from script output. The platform repeats
+  the projection check and native isolation preflight; never start a standalone
+  strategy, disable isolation or grant extra data. An empty failed attempt
+  does not reserve its name or write a completion receipt.
+- If approval is denied, host isolation is unavailable, or a permission test
+  fails, stop and report the blocked stage, error and recovery action.
+  Use `prajna-setup verify --require-isolation` on the selected workspace to
+  diagnose the two boundaries. An execution error after successful preflight
+  is **not** a reason for host escalation. Inspect the script or strategy;
+  preserve partial outputs and choose a fresh run name if needed.
+- A script may finish without a backtest. For a strategy comparison require
+  `environment_ready`, `backtest_completed` and the persisted comparison.
+  Check its valuation gaps and score eligibility separately; execution
+  completion alone does not establish a complete return.
+
 ## Knowledge guards
 
 - `Recall` is disabled (a no-op) until P1-T5b's closed read-only `E0–E2` entrypoint
@@ -97,9 +138,14 @@ only.
 
 ### Exploratory observed-date comparison
 
-If you explicitly selected `observed_union` in Prajna Data, use the same
+If Prajna Data used `observed_union` (default for new definitions), use the same
 `prajna-data discover --strategy ... --dev-snapshot ... --run ... --policy ...`
-command with the resulting **Development** ID. No exchange calendar or trusted
+command with the resulting **Development** ID. For observed Discovery,
+`--policy` is optional. Direct `--initial-cash`, `--transaction-cost-bps`
+and `--slippage-bps` flags override per-run JSON policy, then strategy,
+workspace and platform in that order. Set both costs to zero explicitly for
+a frictionless run. Inspect `effective_config` and `config_sources` in the
+saved comparison. No exchange calendar or trusted
 trading status is inferred. Unlike the authority policy, a leg without an
 eligible observed opening quote expires at the next observed session; it does
 not carry into a later session. A held valuation may carry a known close at
