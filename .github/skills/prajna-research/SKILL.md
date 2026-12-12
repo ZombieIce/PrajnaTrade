@@ -22,7 +22,12 @@ prajna-data runs --strategy etf_daily --variant pct5_rebalance
 When several runs match, show cycle, run and completion time; ask which one
 to use. Narrow with `--cycle` and `--run`. Verify the research identity, not
 just the nickname. Do not silently switch cycles or open a new one. Existing
-projections can still be selected with `--dev-snapshot`.
+projections can still be selected with `--dev-snapshot`. Keep full cycle IDs
+and overlap details on the operator side, never in Discovery artifacts.
+For pre-cycle runs, use `runs --strategy etf_daily --run base` without
+variant or cycle filters. Display the strategy name as sourced from the
+comparison and missing fields as “not recorded”, not as current defaults.
+Do not claim full-report verification without an original comparison digest.
 
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
@@ -130,8 +135,20 @@ prajna-data discover --strategy etf_daily --dev-snapshot <dev-id> \
 The JSON policy uses the same fields as Formal Validation: `runtime_revision`,
 `initial_cash`, `transaction_cost_bps`, and the matching `stock_pool`, with
 optional `slippage_bps`, `valuation_policy_version` and `trading_cost_policy`.
-Use the same policy for the comparison, never one set of assumptions for the
-candidate and another for the benchmark. Read the Development-only
+A complete replay policy (the first three fields above) retains the historical
+zero slippage when omitted. For a pre-defaults package without a declared date
+axis, strategy defaults or requirements, replay that policy without cost flags
+or a lock to use its original restricted standard-library runtime
+(`environment_lock: null`). An explicit lock must always be restored exactly.
+New observed runs without a policy use the normal compute stack and layered
+defaults (platform slippage 5 bps).
+
+A dated fee schedule replaces the policy's scalar transaction fee. In that
+case the report shows the effective `trading_cost_policy`, not the unused
+scalar. Passing `--transaction-cost-bps` selects a flat fee **instead of the
+entire schedule**, including minimums, taxes and transfer fees. Slippage is
+separate. Use the same policy for the comparison, never one set of assumptions
+for the candidate and another for the benchmark. Read the Development-only
 `comparison.json` in that run's directory; a completed report is replay evidence,
 not a Formal Validation receipt. Monthly ETF Formal acceptance is synthetic
 only.
