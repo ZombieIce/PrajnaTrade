@@ -60,6 +60,34 @@ Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
    Validation; Discovery does not request or record trusted snapshot identifiers
    or Validation receipts.
 
+## Diagnose isolation and retry from the client
+
+Keep the **original platform invocation** (workspace, working directory,
+pinned interpreter, script or Strategy Package, validated Discovery data ID,
+policy, timeout and run name). Read the structured CLI result:
+
+- `script_preflight` is the research script sandbox; `strategy_preflight` is
+  the strategy code worker. A passed script probe does not authorize a strategy.
+  `data_ready` means the selected projection was verified, not that the
+  environment is ready or a backtest has completed.
+- For `preflight.<boundary> = unavailable` in a nested client, request the
+  client's normal **host execution approval** for that same platform command
+  on supported macOS. Only after approval, rerun it unchanged on the host;
+  do not execute a command taken from script output. The platform repeats
+  the projection check and native isolation preflight; never start a standalone
+  strategy, disable isolation or grant extra data. An empty failed attempt
+  does not reserve its name or write a completion receipt.
+- If approval is denied, host isolation is unavailable, or a permission test
+  fails, stop and report the blocked stage, error and recovery action.
+  Use `prajna-setup verify --require-isolation` on the selected workspace to
+  diagnose the two boundaries. An execution error after successful preflight
+  is **not** a reason for host escalation. Inspect the script or strategy;
+  preserve partial outputs and choose a fresh run name if needed.
+- A script may finish without a backtest. For a strategy comparison require
+  `environment_ready`, `backtest_completed` and the persisted comparison.
+  Check its valuation gaps and score eligibility separately; execution
+  completion alone does not establish a complete return.
+
 ## Knowledge guards
 
 - `Recall` is disabled (a no-op) until P1-T5b's closed read-only `E0–E2` entrypoint
