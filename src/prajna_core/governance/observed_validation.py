@@ -1,5 +1,7 @@
 """Trusted observed-only operator replay, separate from archived authority policies."""
 
+from dataclasses import replace
+
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_decisions import ObservedDecisionGroups
 from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
@@ -9,7 +11,13 @@ from prajna_core.contracts.schema import digest, text
 from prajna_core.data.development import OBSERVED_AXIS, OBSERVED_LIMITS, visible_rows
 from prajna_core.data.history_build import read_history_build
 from prajna_core.market.pit import observed_signal_cutoff
-from prajna_core.registry import IsolationUnavailable, PluginExecutionError, RestrictedRunner
+from prajna_core.registry import (
+    IsolationUnavailable,
+    PluginExecutionError,
+    RestrictedRunner,
+    RunnerLimits,
+)
+from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 
 from .observed_freeze import frozen_summary, restore_package
 
@@ -60,11 +68,12 @@ def _compare(panel, package, bundle, runner, authorization_id):
     )
     groups = package.manifest.schedule_policy.get("observed_decision_groups")
     options = {**summary["cost_rules"], "schedule": schedule, "score_start": sessions[0]}
-    strategy = run_observed(
-        panel, decision=decision, benchmark=None, history_counts=counts,
-        decision_groups=ObservedDecisionGroups(groups, panel.symbols) if groups is not None else None, **options,
-    )
-    benchmark = run_observed(panel, decision=None, benchmark=package.manifest.benchmark, history_counts={}, **options)
+    with decision.replay() as worker:
+        strategy = run_observed(
+            panel, decision=worker, benchmark=None, history_counts=counts,
+            decision_groups=ObservedDecisionGroups(groups, panel.symbols) if groups is not None else None, **options,
+        )
+        benchmark = run_observed(panel, decision=None, benchmark=package.manifest.benchmark, history_counts={}, **options)
     complete = all(side["metrics"]["complete_interval"] for side in (strategy, benchmark))
     for side in (strategy, benchmark):
         if [point["date"] for point in side["equity_curve"]] != sessions:
@@ -85,13 +94,15 @@ def _compare(panel, package, bundle, runner, authorization_id):
     }
 
 
-def validate(roots, store, identity, authorization_id):
+def validate(roots, store, identity, authorization_id, *, limits=None):
     text(authorization_id, "authorization_id")
     bundle = store.bundle(identity)
     package = restore_package(roots.root, bundle)
-    runner = RestrictedRunner()
+    defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
+    runner = RestrictedRunner(replace(defaults, **(limits or {})))
     try:
-        runner.check_available()
+        # The pre-debit OS probe is not a strategy decision.
+        RestrictedRunner().check_available()
     except IsolationUnavailable as error:
         return {
             "status": "error", "stage": "strategy_preflight", "error": str(error),
@@ -106,6 +117,12 @@ def validate(roots, store, identity, authorization_id):
             panel = validation_panel(roots.data.resolve() / "market_data", bundle)
             stage = "validation_execution"
             result = _compare(panel, package, bundle, runner, authorization_id)
+        except WorkerLimitExceeded as error:
+            return {
+                "status": "error", "stage": stage, "authorization_id": authorization_id, "use_retained": True,
+                "error": str(error), "worker_limit": error.detail,
+                "next_action": "Review --worker-limits, then retry with the same authorization ID.",
+            }
         except (ArithmeticError, LookupError, OSError, RuntimeError, TypeError, ValueError) as error:
             # Strategy failures are already sanitized by the restricted runner.
             # Do not turn underlying Build rows or internal exceptions into CLI diagnostics.

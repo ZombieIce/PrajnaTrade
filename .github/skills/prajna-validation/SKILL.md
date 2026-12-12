@@ -51,3 +51,9 @@ unfilled or partial opening does not itself block completion. Inspect
 diagnostic only; it is not a Validation receipt. Execution failures (exit
 2) cannot authorize release. Restore original inputs or retry on an
 authorized host with isolation enabled; never relax the sandbox.
+
+A `worker_limit` names the phase, resource, ceiling and measured usage.
+After authorization, a retry may adjust just the operator budget with
+`run --worker-limits '{"init_seconds":150}'` and the **same** candidate and
+authorization ID. Never allocate another use to work around an overrun.
+See [worker budgets](../../../docs/contracts/strategy-compute.md#one-restricted-process-per-independent-replay).
