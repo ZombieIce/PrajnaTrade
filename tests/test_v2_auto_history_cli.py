@@ -158,7 +158,7 @@ def workspace(tmp_path):
     strategies, data = tmp_path / "PrajnaStrategies", tmp_path / "PrajnaData"
     strategies.mkdir()
     data.mkdir()
-    defined = module_cli(DEFINE, "--strategies-root", strategies, "--pool", *EXCHANGES, "--frequency", "1d",
+    defined = module_cli(DEFINE, "--strategies-root", strategies, "--pool", *EXCHANGES, "--frequency", "1d", "--date-axis", "authority",
                          "--confirm", cwd=tmp_path)
     assert defined.returncode == 0, defined.stderr
     return tmp_path
@@ -687,7 +687,7 @@ def test_targeted_three_of_eight_is_shared_coverage_only(workspace, provider, re
     # Create a new isolated package at the public Define seam, not by editing its manifest.
     roots = workspace / "other-strategies"
     roots.mkdir()
-    defined = module_cli(DEFINE, "--strategies-root", roots, "--pool", *symbols, "--frequency", "1d",
+    defined = module_cli(DEFINE, "--strategies-root", roots, "--pool", *symbols, "--frequency", "1d", "--date-axis", "authority",
                          "--confirm", cwd=workspace)
     assert defined.returncode == 0, defined.stdout or defined.stderr
     package = roots / "etf_daily/manifest.yaml"

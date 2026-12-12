@@ -36,7 +36,11 @@ Start with the project [prajna-define skill](.github/skills/prajna-define/SKILL.
 confirm an ETF pool and daily frequency (`1d`), preview the manifest, then
 explicitly confirm creation in an external Strategy Workspace. No manual dates,
 warmup or research brief are required. The cash-only starter requests automatic
-history; coverage stays unknown until evidence-based acquisition resolves it.
+history on `observed_union`; coverage stays unknown until evidence-based
+acquisition resolves it. A single symbol defaults to buy-and-hold. Larger
+pools default to the entire monthly equal-weight basket, independently of the
+strategy code. Review the [effective settings and override order](.github/skills/prajna-define/SKILL.md#configuration)
+before confirming.
 A [reproducible synthetic package](examples/define/etf_daily/manifest.yaml)
 demonstrates the public command and Registry handoff without market data.
 

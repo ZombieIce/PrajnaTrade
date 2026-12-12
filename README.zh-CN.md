@@ -30,6 +30,12 @@
 - **单次 70/30 边界：** Discovery 仅可读取独立物化的 Development 视图；Validation 与 Shadow 由可信调度程序运行，策略插件始终在受限身份下加载与执行。
 - **A 股核心不变量：** 选用时保留 [ADR 0002](docs/adr/0002-actual-daily-open-execution.md)（`actual-open-v1`）与 [ADR 0003](docs/adr/0003-suspended-holding-carry-forward-valuation.md)（`carry-forward-suspended-v1`）语义；整手下单规则仅限 A 股市场。
 
+### 定义日频策略
+
+按 [prajna-define](.github/skills/prajna-define/SKILL.md#configuration) 预览资产池、生效配置及来源，确认后才创建外部策略包。
+新策略默认使用 `observed_union`，自动获取历史；单标的默认买入持有，多标的默认全池月度等权。基准不约束策略代码的调仓时机，起始策略只持现金。
+初始资金 100 万元，单边手续费和滑点各 5 bps。逐项采用本次请求、策略、工作区、平台中最先设置的值，显式零费率有效。
+
 ## 演进路线
 
 - **Phase 0：** `src/prajna_core/` 骨架与依赖墙守卫、ML4T 合成对账验收、`a-stock-data` 与 Shadow 评估、知识库开源调研

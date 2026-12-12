@@ -8,6 +8,7 @@ import yaml
 from cli_helpers import module_cli, repo_root
 
 from prajna_core.contracts import DateRange
+from prajna_core.contracts.schema import digest
 from prajna_core.data.requirement_sync import merge_requirements, sync_requirements
 from prajna_core.registry import load_package
 
@@ -33,6 +34,16 @@ def test_pool_and_frequency_preview_then_confirm_a_registry_accepted_package(tmp
     assert preview.returncode == 0, preview.stderr
     plan = json.loads(preview.stdout)
     assert plan["status"] == "preview"
+    assert plan["manifest"]["data_requirements"][0]["date_axis"] == "observed_union"
+    assert plan["effective_config"]["initial_cash"] == 1_000_000
+    assert plan["effective_config"]["transaction_cost_bps"] == 5
+    assert plan["effective_config"]["slippage_bps"] == 5
+    assert plan["manifest"]["benchmark"]["kind"] == "monthly-equal-weight-v1"
+    assert plan["manifest"]["benchmark"]["constituents"] == ["SYNTHETIC_ETF_A", "SYNTHETIC_ETF_B"]
+    assert plan["manifest"]["schedule_policy"] == {}
+    assert plan["rebalance"] == {
+        "strategy": "strategy_code (cash-only starter)", "benchmark": "first-session-close-v1",
+    }
     assert plan["feasibility"]["coverage"] == "unknown"
     assert plan["feasibility"]["available_history"] == "unknown"
     assert "evidence" in plan["feasibility"]["reason"]
@@ -56,6 +67,7 @@ def test_pool_and_frequency_preview_then_confirm_a_registry_accepted_package(tmp
         "frequency": "1d",
         "price_basis": "unadjusted",
         "history_range": "auto",
+        "date_axis": "observed_union",
     }
     assert package.manifest.warmup_sessions == 0
     assert package.manifest.history_requirements == {}
@@ -126,6 +138,8 @@ def test_automatic_history_handoff_never_replaces_explicit_dates_or_warmup(tmp_p
         "SYNTHETIC_ETF_A",
         "--frequency",
         "1d",
+        "--date-axis",
+        "authority",
         "--confirm",
     )
     assert result.returncode == 0, result.stderr
@@ -233,6 +247,9 @@ def test_fresh_session_can_replay_the_project_skill_and_saved_synthetic_example(
         (("--frequency", "1h"), "daily ETF"),
         (("--pool", "SYNTHETIC_ETF_A", "SYNTHETIC_ETF_A"), "unique"),
         (("--strategy-id", "../escape"), "strategy_id"),
+        (("--initial-cash", "0"), "initial_cash"),
+        (("--transaction-cost-bps", "-1"), "transaction_cost_bps"),
+        (("--slippage-bps", "nan"), "finite"),
     ],
 )
 def test_invalid_definition_does_not_write_artifacts(tmp_path, extra, diagnostic):
@@ -367,3 +384,94 @@ def test_registry_rejects_malformed_benchmark_manifest(tmp_path, benchmark, diag
     assert rejected.returncode == 2
     assert diagnostic in rejected.stderr
     assert not rejected.stdout
+
+
+def test_define_resolves_each_field_once_preserving_zero_and_explicit_authority(tmp_path):
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.mkdir()
+    (tmp_path / ".prajna").mkdir()
+    (tmp_path / ".prajna/defaults.json").write_text(json.dumps({
+        "initial_cash": 800_000, "transaction_cost_bps": 8, "slippage_bps": 6,
+        "date_axis": "observed_union",
+    }))
+    strategy = tmp_path / "overrides.json"
+    strategy.write_text(json.dumps({"transaction_cost_bps": 3, "slippage_bps": 0}))
+    args = ("--pool", "511260", "--strategy-config", strategy,
+            "--transaction-cost-bps", "0", "--date-axis", "authority")
+    preview = module_cli(DEFINE, *args, cwd=tmp_path)
+    assert preview.returncode == 0, preview.stderr
+    plan = json.loads(preview.stdout)
+    assert not list(strategies.iterdir())
+    assert plan["effective_config"] == {
+        "initial_cash": 800_000, "transaction_cost_bps": 0, "slippage_bps": 0,
+        "frequency": "1d", "date_axis": "authority", "history_range": "auto",
+        "provider": "a-stock-data", "execution": "next_session_open", "lot_size": 100,
+        "benchmark": "511260",
+    }
+    assert plan["config_sources"] == {
+        "initial_cash": "workspace", "transaction_cost_bps": "request", "slippage_bps": "strategy",
+        "frequency": "platform", "date_axis": "request", "history_range": "platform",
+        "provider": "platform", "execution": "platform", "lot_size": "platform",
+        "benchmark": "platform",
+    }
+    assert plan["manifest"]["benchmark"] == "511260"
+    assert plan["manifest"]["data_requirements"][0]["date_axis"] == "authority"
+    result = module_cli(DEFINE, *args, "--confirm", cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    package = strategies / "etf_daily"
+    assert yaml.safe_load((package / "manifest.yaml").read_text()) == plan["manifest"]
+    assert json.loads((package / "config/defaults.json").read_text()) == {
+        "transaction_cost_bps": 0, "slippage_bps": 0,
+    }
+
+
+def test_pre_defaults_archive_replays_authority_with_unchanged_6d95dbf_identities():
+    package = load_package(repo_root() / "tests/fixtures/issue199/etf_daily")
+    requirement = package.manifest.data_requirements[0]
+    assert requirement.date_axis == "authority"
+    assert "date_axis" not in requirement.to_json()
+    assert package.manifest.benchmark == "SYNTHETIC_ETF_A"
+    assert digest(requirement) == "50259c5846d0937d0db66bcac601691f7d86173629e0783c8ecd54cadadbd92a"
+    assert digest(package.manifest) == "8e4ccaee344a8c20e0074085ad696e6e07704be47eab4f8b34632837f83b1632"
+    assert package.identity().dependencies_hash == "d1dc34b5087a8ca8c5a2fbf6e8cedefc463c33b4d5c38339ddff2cd9833866bb"
+
+
+def test_new_request_uses_observed_default_without_migrating_legacy_package(tmp_path):
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.mkdir()
+    defined = module_cli(DEFINE, "--pool", "511260", "518880", "--date-axis", "authority",
+                         "--benchmark", "518880", "--confirm", cwd=tmp_path)
+    assert defined.returncode == 0, defined.stderr
+    path = strategies / "etf_daily/manifest.yaml"
+    original = path.read_bytes()
+    plan = ("prajna_core.data", "plan", "--strategy", "etf_daily")
+    for args, axis, origin in (((), "authority", "strategy"),
+                               (("--date-axis", "observed_union"), "observed_union", "request")):
+        result = module_cli(*plan, *args, cwd=tmp_path)
+        assert result.returncode == 0, result.stdout
+        report = json.loads(result.stdout)
+        assert report["effective_config"]["date_axis"] == axis
+        assert report["config_sources"]["date_axis"] == origin
+        assert report["effective_config"]["benchmark"] == "518880"
+        assert path.read_bytes() == original
+
+    legacy = yaml.safe_load(original)
+    del legacy["data_requirements"][0]["date_axis"]
+    path.write_text(yaml.safe_dump(legacy))
+    archived = load_package(path.parent)
+    assert archived.manifest.data_requirements[0].date_axis == "authority"
+    result = module_cli(*plan, cwd=tmp_path)
+    assert result.returncode == 0, result.stdout
+    assert json.loads(result.stdout)["date_axis"] == "observed_union"
+    assert load_package(path.parent).identity() == archived.identity()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_daily_manifest_entrypoint_still_accepts_pool_only_and_explicit_single():
+    from prajna_core.registry.define import define_manifest
+
+    pool = ["518880", "511260"]
+    first = define_manifest(pool, "1d")
+    assert first.data_requirements[0].date_axis == "observed_union"
+    assert first.benchmark.constituents == ("511260", "518880")
+    assert define_manifest(pool, "1d", benchmark="518880").benchmark == "518880"

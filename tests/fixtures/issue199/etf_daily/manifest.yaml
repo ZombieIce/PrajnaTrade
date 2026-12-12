@@ -1,0 +1,23 @@
+strategy_id: etf_daily
+market: cn_etf
+data_requirements:
+- universe:
+  - SYNTHETIC_ETF_A
+  - SYNTHETIC_ETF_B
+  market: cn_etf
+  data_kinds:
+  - bars
+  - status
+  - corporate_actions
+  frequency: 1d
+  price_basis: unadjusted
+  history_range: auto
+warmup_sessions: 0
+history_requirements: {}
+benchmark: SYNTHETIC_ETF_A
+plugin_entrypoint: strategy.decision:decide
+parameter_schema:
+  type: object
+  additionalProperties: false
+execution_policy: actual-open-lot-v1
+schedule_policy: {}

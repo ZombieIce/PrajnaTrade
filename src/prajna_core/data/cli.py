@@ -13,11 +13,12 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 
+from prajna_core.registry.defaults import CASH_SETTINGS, package_defaults
 from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
-    "observed_ready": 0,
+    "observed_ready": 0, "progress": 0, "cancel_requested": 0, "cancelled": 3,
     "pending_publication": 3, "retryable_failure": 3,
 }
 
@@ -105,16 +106,25 @@ def _discover(roots, args) -> dict:
         from prajna_core.governance import ValidationPolicy
         from prajna_core.registry.compute import prepare_environment
 
-        if args.policy is None:
-            raise ValueError("Strategy Discovery requires --policy")
-        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8"))
+        package = _package(roots, args.strategy)
+        axis = checked.projection.quality_metadata.get("date_axis", "authority")
+        if args.policy is None and axis != OBSERVED_AXIS:
+            raise ValueError("Authority Strategy Discovery requires --policy")
+        policy_data = json.loads(Path(args.policy).read_text(encoding="utf-8")) if args.policy else {}
         if not isinstance(policy_data, dict):
             raise ValueError("Discovery policy requires a JSON object")
+        request = {key: policy_data[key] for key in CASH_SETTINGS if key in policy_data}
+        request.update({key: vars(args)[key] for key in CASH_SETTINGS if vars(args)[key] is not None})
+        config, sources = package_defaults(roots.root, package, request)
+        if config["date_axis"] != axis:
+            config["date_axis"], sources["date_axis"] = axis, "projection"
+        policy_data.update({key: config[key] for key in CASH_SETTINGS})
+        if axis == OBSERVED_AXIS:
+            policy_data.setdefault("runtime_revision", "observed-open-lot-v1")
         try:
             policy = ValidationPolicy(**policy_data)
         except TypeError:
             raise ValueError("Invalid Discovery replay policy fields") from None
-        package = _package(roots, args.strategy)
         try:
             package, prepared = prepare_environment(
                 roots.root, package, environment_lock=args.environment_lock,
@@ -134,8 +144,8 @@ def _discover(roots, args) -> dict:
     else:
         if args.environment_lock is not None:
             raise ValueError("--environment-lock applies only to Strategy Package Discovery")
-        if args.policy is not None:
-            raise ValueError("--policy applies only to Strategy Package Discovery")
+        if args.policy is not None or any(vars(args)[key] is not None for key in CASH_SETTINGS):
+            raise ValueError("--policy and cost settings apply only to Strategy Package Discovery")
         source = Path(args.script).read_text(encoding="utf-8")
         published.mkdir(mode=0o700, parents=True, exist_ok=True)
     research.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -151,6 +161,7 @@ def _discover(roots, args) -> dict:
                 comparison = discover_strategy(package, checked, policy)
                 comparison["environment_lock"] = prepared["environment_lock"]
                 receipt["environment_lock"] = prepared["environment_lock"]
+                comparison.update(effective_config=config, config_sources=sources)
                 write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
                 receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
             else:
@@ -180,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
+                       ("progress", "List observed acquisitions or inspect one task"),
+                       ("cancel", "Stop an observed acquisition after the current window"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
                        ("discover", "Run a script in isolated Discovery on one Development projection")):
@@ -192,6 +205,12 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--environment-lock")
             command.add_argument("--wheelhouse", help="Operator-approved directory of offline binary wheels")
             continue
+        if name in {"progress", "cancel"}:
+            command.add_argument("--task", required=name == "cancel", help="Observed acquisition task ID")
+            continue
+        if name == "sync":
+            command.add_argument("--refresh", action="store_true", help="Recheck a bounded observed archive interval")
+            command.add_argument("--resume", help="Resume an interrupted observed acquisition task")
         if name == "receipt":
             command.add_argument("--receipt", required=True, help="Previously reported snapshot_receipt_id")
             continue
@@ -207,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
             command.add_argument("--environment-lock", help="Require this exact previously prepared lock")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
+            for key in CASH_SETTINGS:
+                command.add_argument("--" + key.replace("_", "-"), type=float)
             command.add_argument("--timeout", type=float, default=300)
             continue
         command.add_argument("--strategy", required=True, help="Strategy Package ID from prajna-define")
@@ -214,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
                              help="Optional archived authority evidence for offline/replay use (JSON)")
         command.add_argument("--symbols", nargs="+", help="Target these symbols without changing the Strategy Package")
         command.add_argument("--date-axis", choices=("authority", "observed_union"),
-                             help="Choose observed sessions explicitly; defaults to the Strategy Package")
+                             help="Override the Strategy Package for this request; unselected new requests use observed_union")
         command.add_argument("--start", help="Inclusive target start, YYYY-MM-DD (requires --end)")
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
@@ -228,6 +249,10 @@ def main(argv: list[str] | None = None) -> int:
                 roots.root, _package(roots, args.strategy), environment_lock=args.environment_lock,
                 wheelhouse=args.wheelhouse,
             )
+        elif args.command in {"progress", "cancel"}:
+            from prajna_core.data.acquisition_progress import acquisition_progress
+
+            report = acquisition_progress(roots.data, args.task, cancel=args.command == "cancel")
         elif args.command == "discover":
             report = _discover(roots, args)
         elif args.command == "receipt":
@@ -247,13 +272,33 @@ def main(argv: list[str] | None = None) -> int:
 
             package = _package(roots, args.strategy)
             declared = _requirement(package)
+            resume = getattr(args, "resume", None)
+            refresh = getattr(args, "refresh", False)
+            if resume:
+                from prajna_core.data.acquisition_progress import acquisition_progress
+
+                previous = acquisition_progress(roots.data, resume)
+                saved = previous["request"]["requirement"]
+                refresh = refresh or previous["request"]["refresh"]
+                args.date_axis = args.date_axis or saved["date_axis"]
+                args.symbols = args.symbols or saved["universe"]
+                if not args.start and not args.end and saved["history_range"] != "auto":
+                    args.start, args.end = saved["history_range"]["start"], saved["history_range"]["end"]
+                if args.date_axis != "observed_union":
+                    raise ValueError("Resume requires observed_union.")
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
-            axis = args.date_axis or declared.date_axis
+            request = {"date_axis": args.date_axis} if args.date_axis is not None else {}
+            config, sources = package_defaults(roots.root, package, request)
+            if args.start is not None:
+                config["history_range"], sources["history_range"] = target.to_json(), "request"
+            axis = config["date_axis"]
             requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target, date_axis=axis)
+            if refresh and (axis != "observed_union" or not args.start):
+                raise ValueError("--refresh requires observed_union and explicit --start and --end.")
             coverage_only = (
-                set(requirement.universe) != set(declared.universe)
+                refresh or set(requirement.universe) != set(declared.universe)
                 or (axis == "authority" and target != declared.history_range)
             )
             if not coverage_only and requirement.universe != declared.universe:
@@ -277,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     report = sync_observed_history(
                         roots.data, requirement, collected_at=collected_at, coverage_only=coverage_only,
+                        strategy_id=args.strategy, resume=resume, refresh=refresh,
                     )
                     if report["status"] == "observed_ready":
                         from prajna_core.data.observed_development import project_observed_build
@@ -291,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 report = auto_history.sync_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,
                 )
-            report = {"strategy_id": args.strategy, **report}
+            report = {"strategy_id": args.strategy, "effective_config": config, "config_sources": sources, **report}
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:

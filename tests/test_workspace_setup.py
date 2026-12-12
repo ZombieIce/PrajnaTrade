@@ -426,7 +426,7 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     assert imported.returncode == 0, imported.stderr
     assert Path(imported.stdout.strip()).is_relative_to(workspace / ".venv")
     defined = run(python, "-m", "prajna_core.registry.define", "--workspace", workspace,
-                  "--pool", "560001", "159601", "--frequency", "1d", "--confirm")
+                  "--pool", "560001", "159601", "--frequency", "1d", "--date-axis", "authority", "--confirm")
     assert defined.returncode == 0, defined.stdout or defined.stderr
     synced = run(data_cli, "sync", "--workspace", workspace, "--strategy", "etf_daily", "--collected-at", COLLECTED)
     assert synced.returncode == 0, synced.stdout or synced.stderr
