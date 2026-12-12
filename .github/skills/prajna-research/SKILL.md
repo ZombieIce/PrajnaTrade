@@ -201,6 +201,15 @@ A normal sub-lot remainder can be complete. Missing quotes cannot reset
 reference prices. A hold may see the same attempt again. Compare both
 accounts in `comparison.json`; only the strategy can decide to resubmit.
 
+For the [three-ETF threshold exercise](../../../examples/threshold/README.md),
+use a fresh external Define package. Set `threshold_pct` to 5, 10, 15 or 20
+(not a fraction); keep the same cycle and costs, and label each run separately.
+Group candidate signals by `cycle` to distinguish triggers from retries.
+Check the three raw openings on completion, including zero-trade legs.
+Report `candidate_state.warning` and the matching order reasons if paused:
+the default is one opening plus three retries, not four retries. Never
+liquidate, reset references, or apply that policy to the monthly benchmark.
+
 Observed decisions receive PIT raw bars only. The restricted context has
 `calendar_cursors["observed_inputs"]` (actual bars visible on that common
 signal date, missing same-session symbols, and per-symbol history shortfalls).
