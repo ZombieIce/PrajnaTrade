@@ -108,13 +108,15 @@ def _require_backend() -> str:
     return library
 
 
-def _profile(stage: Path, output: Path) -> str:
+def _profile(stage: Path, output: Path, library: Path | None) -> str:
     read_roots = {
         stage,
         Path(sysconfig.get_path("stdlib")).resolve(),
         Path(sysconfig.get_config_var("DESTSHARED")).resolve(),
         Path("/usr/lib"), Path("/System/Library"),
     }
+    if library is not None:
+        read_roots.add(library)
     reads = "\n".join(
         f"(allow file-read-data (require-all (subpath {json.dumps(str(path))}) "
         '(require-not (regex #"/(site-packages|dist-packages)(/|$)"))))'
@@ -128,8 +130,11 @@ def _profile(stage: Path, output: Path) -> str:
 
 
 class RestrictedRunner:
-    def __init__(self, limits: RunnerLimits = RunnerLimits()):
-        self.limits = limits
+    def __init__(self, limits: RunnerLimits | None = None):
+        self.limits = limits or RunnerLimits()
+        # Cold loading native scientific libraries can take longer than a stdlib decision.
+        self._compute_limits = limits or RunnerLimits(wall_seconds=100, cpu_seconds=12)
+        self._prepared = (None, None)
 
     def check_available(self) -> None:
         self._invoke(None, {"operation": "probe"})
@@ -194,6 +199,11 @@ class RestrictedRunner:
 
     def _invoke(self, package: StrategyPackage | None, request: dict) -> dict:
         library = _require_backend()
+        prepared, compute = self._prepared
+        if prepared is not package:
+            compute = package.verified_library() if package is not None else None
+            self._prepared = (package, compute)
+        limits = self._compute_limits if compute else self.limits
         with tempfile.TemporaryDirectory(prefix="prajna-plugin-") as directory:
             stage = Path(directory).resolve()
             runtime = stage / "runtime/prajna_core"
@@ -218,28 +228,33 @@ class RestrictedRunner:
                 output = stage / "response.json"
                 request.update({
                     "runtime": str(runtime.parent), "bundle": str(bundle),
-                    "sandbox_library": library, "profile": _profile(stage, output),
+                    "sandbox_library": library, "profile": _profile(stage, output, compute),
+                    "compute": str(compute) if compute else None,
                     "canary": str(Path(canary.name).resolve()),
-                    "cpu_seconds": self.limits.cpu_seconds, "output_bytes": self.limits.output_bytes,
+                    "cpu_seconds": limits.cpu_seconds, "output_bytes": limits.output_bytes,
                 })
                 wire = json.dumps(request, allow_nan=False).encode("utf-8")
-                if len(wire) > self.limits.input_bytes:
+                if len(wire) > limits.input_bytes:
                     raise ValueError("Plugin input exceeds limit")
                 with output.open("wb") as stream:
                     try:
                         result = subprocess.run(
                             [sys.executable, "-I", "-S", str(Path(__file__).with_name("_worker.py"))],
                             input=wire, stdout=stream, stderr=subprocess.DEVNULL,
-                            cwd=stage, env={"PYTHONHASHSEED": "0", "LC_ALL": "C"},
-                            close_fds=True, timeout=self.limits.wall_seconds, check=False,
+                            cwd=stage, env={
+                                "PYTHONHASHSEED": "0", "LC_ALL": "C", "JOBLIB_MULTIPROCESSING": "0",
+                                "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+                                "VECLIB_MAXIMUM_THREADS": "1", "POLARS_MAX_THREADS": "1",
+                            },
+                            close_fds=True, timeout=limits.wall_seconds, check=False,
                         )
                     except subprocess.TimeoutExpired:
                         raise PluginExecutionError("plugin_timeout") from None
                 if result.returncode:
                     raise PluginExecutionError("plugin_worker_failed")
                 with output.open("rb") as stream:
-                    raw = stream.read(self.limits.output_bytes + 1)
-                if len(raw) > self.limits.output_bytes:
+                    raw = stream.read(limits.output_bytes + 1)
+                if len(raw) > limits.output_bytes:
                     raise PluginExecutionError("plugin_output_limit")
                 try:
                     response = json.loads(raw)

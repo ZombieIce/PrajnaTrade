@@ -183,7 +183,7 @@ def _discover_observed(package, dev, policy, kind):
     )
     clock = observed_signal_clock(manifest.schedule_policy)
     if clock != quality.get("observed_signal_clock"):
-        raise ValueError("Observed strategy clock differs from its Development projection; refresh with observed sync")
+        raise ValueError("Observed strategy clock differs from its Development projection; restore it or authorize sync --new-cycle")
     schedule = {**decision_policy(package), **clock}
     runner = RestrictedRunner()
     runner.check_available()

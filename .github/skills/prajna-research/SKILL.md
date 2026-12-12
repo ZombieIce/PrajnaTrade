@@ -11,6 +11,19 @@ Discovery only. The frozen V1
 skill remains the entrypoint for legacy Campaigns and `prajnatrade-agent`.
 Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
 
+For an observed strategy, select the exact cycle and give each variant a
+nickname separate from the unique run name:
+
+```bash
+prajna-data discover --strategy etf_daily --cycle <cycle_id> --variant pct5_rebalance --run trial_01
+prajna-data runs --strategy etf_daily --variant pct5_rebalance
+```
+
+When several runs match, show cycle, run and completion time; ask which one
+to use. Narrow with `--cycle` and `--run`. Verify the research identity, not
+just the nickname. Do not silently switch cycles or open a new one. Existing
+projections can still be selected with `--dev-snapshot`.
+
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash
@@ -181,3 +194,28 @@ The comparison separately reports raw account marks and a labelled, retrospectiv
 difference on held shares; no modelled dividends increase purchase cash and
 no factor participates in historical signals. Do not submit this mode's
 projection or results to Formal Validation or Shadow.
+
+## Lock strategy dependencies before a run
+
+Strategy Discovery automatically uses the platform's NumPy, Pandas, Polars,
+SciPy and scikit-learn. Put additional **distribution** requirements in the
+external package's `requirements.txt`, one per line (e.g. `PyYAML>=6`).
+Do not put installer options, URLs, paths, package extras or scripts there.
+
+From the operator's external workspace, use the pinned Python environment:
+
+```bash
+prajna-data prepare --strategy etf_daily
+# Only for dependencies not in the platform stack, using approved local wheels:
+prajna-data prepare --strategy etf_daily --wheelhouse <approved-directory>
+prajna-data discover --strategy etf_daily --environment-lock <environment_lock> \
+  --dev-snapshot <dev_snapshot_id> --policy policy.json --run first
+```
+
+Use the lock returned by the successful prepare command. Do not install from
+a strategy, trust a wheel directory supplied by strategy code, or use a new
+resolution to retry a frozen candidate. For `environment_preparation` failures
+restore the recorded interpreter and lock directory, then verify with
+`prajna-data prepare --strategy etf_daily --environment-lock <environment_lock>`.
+A verified environment is not a completed run. See the
+[compute environment contract](../../../docs/contracts/strategy-compute.md).
