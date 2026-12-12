@@ -161,10 +161,11 @@ def _discover_observed(package, dev, policy, kind):
         raise ValueError("Observed Discovery needs the declared universe and built-in observed lot/mark policy")
     if len(projection.dev_calendar) < 2:
         raise ValueError("Observed Discovery needs at least two Development sessions")
-    bars = {(row["date"], row["symbol"]): row for row in dev.tables["bars"]}
+    raw = dev.tables["bars"] + dev.tables.get("recovered_bars", [])
+    bars = {(row["date"], row["symbol"]): row for row in raw}
     adjusted = {(row["date"], row["symbol"]): row["adjusted_close"] for row in dev.tables["adjusted_marks"]}
     if (
-        len(bars) != len(dev.tables["bars"]) or len(adjusted) != len(dev.tables["adjusted_marks"])
+        len(bars) != len(raw) or len(adjusted) != len(dev.tables["adjusted_marks"])
         or any(symbol not in declared for _, symbol in bars) or adjusted.keys() - bars.keys()
         or not all(legacy_v1.valid_price(level) for level in adjusted.values())
         or any(row.get("availability_basis") not in ("assumed_initial_settlement", "observed_at_collection")

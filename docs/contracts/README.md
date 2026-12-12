@@ -101,6 +101,26 @@ full-interval `derived`/back-adjusted series are never exposed. A-share status,
 halt windows, numeric price bands, and cash/share-action terms survive, while
 their full-evidence references are removed.
 
+**Observed-union exception.** An observed Build keeps the retrospective union
+and its all-symbol adjusted-close anchor, but the executable research axis is
+separate: only dates with a same-session raw observation qualify, and the
+starting date also requires same-session observations and retrospective
+adjusted closes for every symbol. If no such starting date exists, Discovery is
+blocked rather than presented as complete. The executable axis is cut once;
+a late-only row cannot introduce a past signal or opening attempt. The operator
+report separates `research_interval` from the Build's retrospective
+`common_interval` and `nav_start`.
+
+The observed Development projection keeps timely raw rows in `bars`, just as
+the authority path does. A recovered raw row on an already eligible Development
+date can appear in the optional `recovered_bars` table only if it was known by
+Development's end. Its actual `available_at` is mandatory; only the typed
+observed replay merges it into decision windows, at or after that timestamp.
+The default ML4T frames, feature/label helpers, and data feed never merge this
+table. The observed-only `adjusted_marks` table supplies retrospective marks
+without source IDs or full-interval series and is not a signal input. Observed
+projections remain ineligible for Formal Validation.
+
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
 Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset,
 calendar-aligned returns without filling missing sessions.

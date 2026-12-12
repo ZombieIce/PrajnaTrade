@@ -197,13 +197,13 @@ def materialize_dev_projection(
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
     observed = observed_symbols is not None
-    # A recovered bar can be useful to a later signal, but never before its
-    # recorded availability. Entirely cross-cut observations stay trusted.
-    # Late halt evidence must not hide an independently available real price;
-    # it remains unavailable as a trading-status signal until its own timestamp.
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=not observed, include_status=False)
-    bars = [
-        {
+    # The canonical daily table feeds date-indexed feature and price
+    # adapters: it must never contain bars first recovered after their session.
+    # Late halt evidence must not hide an independently available real price.
+    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
+
+    def bar_fields(row: Mapping) -> dict:
+        return {
             **scalar_fields(row, (
                 "date", "symbol", "open", "high", "low", "close", "volume", "available_at",
                 *(("availability_basis",) if observed else ()),
@@ -215,8 +215,8 @@ def materialize_dev_projection(
                else {}),
             **({"has_availability_evidence": True} if execution_evidence and _has_availability_evidence(row) else {}),
         }
-        for row in visible_bars
-    ]
+
+    bars = [bar_fields(row) for row in visible_bars]
     raw_statuses = [] if observed else visible_rows(content["raw_bars"], dev_calendar, daily=True)
     project_execution = execution_evidence or any(row.get("execution_price_band_required") for row in raw_statuses)
     statuses = [
@@ -237,7 +237,15 @@ def materialize_dev_projection(
     ]
     visible_tables = {"bars": bars, "trading_status": statuses, "corporate_actions": actions}
     if observed:
-        visible_keys = {(row["date"], row["symbol"]) for row in bars}
+        timely_keys = {(row["date"], row["symbol"]) for row in bars}
+        recovered = [
+            bar_fields(row)
+            for row in visible_rows(content["raw_bars"], dev_calendar, daily=False, include_status=False)
+            if (row["date"], row["symbol"]) not in timely_keys
+        ]
+        if recovered:
+            visible_tables["recovered_bars"] = recovered
+        visible_keys = timely_keys | {(row["date"], row["symbol"]) for row in recovered}
         # Adjustment levels are retrospective valuation inputs only, not
         # decision data. Omit factor time/archives and all cross-cut rows.
         visible_tables["adjusted_marks"] = [
@@ -287,7 +295,10 @@ def materialize_dev_projection(
             symbol: sum(row["symbol"] == symbol for row in tables["bars"]) for symbol in observed_symbols
         }
         adjusted_counts = {
-            symbol: sum(row["symbol"] == symbol for row in tables["adjusted_marks"]) for symbol in observed_symbols
+            symbol: sum(
+                row["symbol"] == symbol and (row["date"], symbol) in timely_keys
+                for row in tables["adjusted_marks"]
+            ) for symbol in observed_symbols
         }
         quality["observed_gaps"] = {
             symbol: {
