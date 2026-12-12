@@ -106,12 +106,16 @@ amount target leaves that position alone; zero exits it. `clear=True` is
 canonical CASH-only allocation. Portfolio reductions sell core then swing
 lots; native fees and slippage apply per order. Incremental `purpose_orders`
 still select one book per symbol and amount; legacy `fixed_amounts` remain buy
-budgets, not desired position values. An amount remainder below one lot is
-not a failed executable target. A missing opening, an unfunded lot or an
-unfilled executable quantity never qualifies as a completed group. Orders
-expire after this single attempt. A partial basket can still have a complete
-return series. Missing required marks or adjusted endpoints suppress complete
-performance. The adjusted ledger never contributes spendable cash.
+budgets, not desired position values. For these buys, `lot_orders` retain
+the original `target_amount` and the pro-rata `allocated_amount`, even at
+zero cash. The executable lot count includes fees and slippage **before**
+cash scaling. A funding shortfall is `cash_constrained`; a
+remainder below one lot is not a failed executable target. A missing opening,
+an unfunded lot or an unfilled executable quantity never qualifies as a
+completed group. Orders expire after this single attempt.
+A partial basket can still have a complete return series. Missing required
+marks or adjusted endpoints suppress complete performance. The adjusted
+ledger never contributes spendable cash.
 
 Read `context.previous_order_attempted` once per distinct `date`: it includes
 `signal_date`, actual `fills`, `shares`, `cash`, `lot_orders`, `expired`,
