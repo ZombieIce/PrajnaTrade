@@ -72,10 +72,11 @@ def sync_observed(workspace, provider, name):
     return json.loads(result.stdout)
 
 
-def discover_observed(workspace, manifest_id, dev_id, name):
+def discover_observed(workspace, manifest_id, dev_id, name, *, initial_cash=10_000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "observed-fixture-v1",
-                                 "initial_cash": 10_000, "transaction_cost_bps": 0}))
+                                 "initial_cash": initial_cash, "transaction_cost_bps": 0,
+                                 "trading_cost_policy": trading_cost_policy}))
     result = module_cli(
         DATA, "discover", "--strategy", manifest_id, "--dev-snapshot", dev_id,
         "--run", name, "--policy", policy, cwd=workspace,
@@ -210,3 +211,128 @@ def test_late_bar_and_retrospective_adjustment_do_not_change_prior_decision(obse
     assert old_receipt["build_id"] == source["build_id"] != new_receipt["build_id"]
     assert old_receipt["split_descriptor"]["trailing"] == new_receipt["split_descriptor"]["trailing"]
     assert old_receipt["dev_snapshot_id"] != new_receipt["dev_snapshot_id"]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_observed_proxy_open_does_not_depend_on_later_daily_volume(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes[ETF, DAYS[1]]["lots"] = 0
+    sync = sync_observed(workspace, provider, "monthly")
+    _, report = discover_observed(workspace, "monthly", sync["dev_snapshot_id"], "opening-only")
+    for side in ("candidate", "benchmark"):
+        assert [(f["symbol"], f["quantity"], f["price"]) for f in report[side]["fills"] if f["date"] == DAYS[1]] == [
+            (ETF, 200, 20),
+        ]
+        assert report[side]["order_attempts"][0]["expired"] == {SSE: "missing_observed_bar"}
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("requirements", ["{status: 1}", "{bars: 30}", "{}"])
+def test_observed_comparison_distinguishes_never_evaluated_from_valid_hold(observed_discovery, requirements):
+    workspace, provider = observed_discovery
+    package = workspace / "PrajnaStrategies/single"
+    manifest = package / "manifest.yaml"
+    original = manifest.read_text()
+    assert "history_requirements: {}" in original
+    manifest.write_text(original.replace("history_requirements: {}", f"history_requirements: {requirements}"))
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    return TargetAllocationIntent(), 'evaluated'\n"
+    )
+    sync = sync_observed(workspace, provider, "single")
+    _, report = discover_observed(workspace, "single", sync["dev_snapshot_id"], "hold")
+    ready = requirements == "{}"
+    candidate = report["candidate"]
+    assert not candidate["signals"]
+    assert not candidate["fills"]
+    assert bool(candidate["skipped_decisions"]) is not ready
+    assert (candidate["evaluated_decisions"] > 0) is ready
+    assert candidate["strategy_state"] == ("evaluated" if ready else None)
+    assert candidate["metrics"]["complete_interval"] is ready
+    assert candidate["metrics"]["raw_price_return"] == (0.0 if ready else None)
+    assert candidate["metrics"]["total_return"] == (0.0 if ready else None)
+    assert report["comparison"]["relative_return"] == (0.0 if ready else None)
+    assert report["comparison"]["rank_eligible"] is ready
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("cash", "minimum_commission", "etf_weight", "expected"), [
+    (2500, 5, 0.5, [(ETF, 100, 5), (SSE, 100, 5)]),
+    (3000, 5, 2 / 3, [(ETF, 100, 5)]),
+    (2500, 0, 0.5, [(ETF, 100, 0), (SSE, 100, 0)]),
+])
+def test_observed_weight_orders_use_exact_costs_and_settle_only_complete_targets(
+    observed_discovery, cash, minimum_commission, etf_weight, expected,
+):
+    workspace, provider = observed_discovery
+    for symbol in SYMBOLS:
+        for day in DAYS:
+            provider.market.quotes[symbol, day] = {}
+    package = workspace / "PrajnaStrategies/monthly/strategy/decision.py"
+    package.write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    state = {} if state is None else state\n"
+        "    state[context.signal_date] = context.rebalance_anchor_date\n"
+        f"    return TargetAllocationIntent(weights={{{ETF!r}: {etf_weight!r}, {SSE!r}: {1 - etf_weight!r}}}), state\n"
+    )
+    fees = {"version": "dated-trading-cost-v1", "schedule": [{
+        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
+        "minimum_commission": minimum_commission, "commission_rate": 0, "transfer_fee_rate": 0,
+        "buy_tax_rate": 0, "sell_tax_rate": 0,
+    }]}
+    sync = sync_observed(workspace, provider, "monthly")
+    _, report = discover_observed(
+        workspace, "monthly", sync["dev_snapshot_id"], "fees", initial_cash=cash, trading_cost_policy=fees,
+    )
+    candidate = report["candidate"]
+    assert [(f["symbol"], f["quantity"], f["fee"]) for f in candidate["fills"] if f["date"] == DAYS[1]] == expected
+    assert candidate["equity_curve"][1]["cash"] == cash - sum(quantity * 10 + fee for _, quantity, fee in expected)
+    attempts = candidate["order_attempts"]
+    if len(expected) == 2:
+        assert attempts[0]["batch_complete"] is True
+        assert attempts[1]["batch_complete"] is True
+        assert attempts[1]["zero_trade_satisfied"] is True
+        assert report["candidate_state"][DAYS[1]] == DAYS[0]
+        assert report["candidate_state"][DAYS[2]] == DAYS[1]
+    else:
+        assert attempts[0]["batch_complete"] is False
+        assert report["candidate_state"][DAYS[1]] is None
+
+
+@pytest.mark.isolation
+@MACOS
+def test_observed_rebalance_buys_only_with_net_realized_sale_cash(observed_discovery):
+    workspace, provider = observed_discovery
+    for symbol in SYMBOLS:
+        for day in DAYS:
+            provider.market.quotes[symbol, day] = {}
+    package = workspace / "PrajnaStrategies/monthly/strategy/decision.py"
+    package.write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        f"    if context.signal_date == {DAYS[0]!r}:\n"
+        f"        return TargetAllocationIntent(weights={{{ETF!r}: .5, 'CASH': .5}}), state\n"
+        f"    if context.signal_date == {DAYS[1]!r}:\n"
+        f"        return TargetAllocationIntent(weights={{{SSE!r}: 1}}), state\n"
+        "    return TargetAllocationIntent(), state\n"
+    )
+    fees = {"version": "dated-trading-cost-v1", "schedule": [{
+        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
+        "minimum_commission": 5, "commission_rate": 0, "transfer_fee_rate": 0,
+        "buy_tax_rate": 0, "sell_tax_rate": 0,
+    }]}
+    sync = sync_observed(workspace, provider, "monthly")
+    _, report = discover_observed(
+        workspace, "monthly", sync["dev_snapshot_id"], "net-sale", trading_cost_policy=fees,
+    )
+    candidate = report["candidate"]
+    fills = [(f["symbol"], f["side"], f["quantity"], f["fee"])
+             for f in candidate["fills"] if f["date"] == DAYS[2]]
+    assert fills == [(ETF, "sell", 500, 5), (SSE, "buy", 900, 5)]
+    assert candidate["equity_curve"][2]["cash"] == 985
+    assert candidate["order_attempts"][1]["batch_complete"] is True
