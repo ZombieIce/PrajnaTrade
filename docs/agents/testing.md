@@ -1096,3 +1096,10 @@ independent openings, order and lot settlement, point-in-time visibility,
 dividends and tax, private state, and commit recovery. See the [synthetic
 acceptance record](../acceptance/issue-124-synthetic.md) for the calculation,
 replay commands and scope of the result.
+
+## Discovery scans (#210)
+
+`tests/test_v2_discovery_scan.py` uses public commands, loopback synthetic
+ETF bars and native isolated workers. It covers 10 values, a 27-point grid,
+the four threshold ledgers, one failed sibling, incomplete marks, selected
+parameter freezing and exact reuse versus tampered evidence or changed fees.

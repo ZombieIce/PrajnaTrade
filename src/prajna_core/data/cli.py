@@ -20,7 +20,7 @@ from prajna_core.workspace.roots import resolve_workspace
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
     "observed_ready": 0, "progress": 0, "cancel_requested": 0, "cancelled": 3,
-    "pending_publication": 3, "retryable_failure": 3,
+    "partial": 3, "pending_publication": 3, "retryable_failure": 3,
 }
 
 
@@ -132,7 +132,7 @@ def _discovery_policy(root, package, axis, args):
 def _discover(roots, args) -> dict:
     from prajna_core.adapters.legacy_v1 import write_text_atomic
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
-    from prajna_core.contracts.schema import canonical_json, digest
+    from prajna_core.contracts.schema import canonical_json
     from prajna_core.data.development import OBSERVED_AXIS
     from prajna_core.data.discovery_workspace import (
         DiscoveryIsolationError,
@@ -148,6 +148,11 @@ def _discover(roots, args) -> dict:
     )
     from prajna_core.registry.worker_protocol import WorkerLimitExceeded
 
+    if args.grid is not None:
+        if args.strategy is None or args.replay_run is not None or args.variant is not None:
+            raise ValueError("--grid requires --strategy and cannot use --variant or --replay-run")
+    elif args.names is not None or args.preview:
+        raise ValueError("--names and --preview require --grid")
     if args.worker_limits is not None and args.strategy is None:
         raise ValueError("--worker-limits requires --strategy")
     worker_overrides = RunnerLimits.parse_overrides(args.worker_limits)
@@ -178,18 +183,29 @@ def _discover(roots, args) -> dict:
     if target_receipt.exists() or target_receipt.is_symlink():
         raise ValueError("Existing research receipt: select a fresh --run.")
     if args.strategy is not None:
-        from prajna_core.data.research_cycles import legacy_comparison, selection_digest
+        from prajna_core.data.research_cycles import legacy_comparison, publish_comparison
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.registry.compute import prepare_environment
 
         package = _package(roots, args.strategy)
         axis = checked.projection.quality_metadata.get("date_axis", "authority")
         policy, config, sources, legacy_stdlib = _discovery_policy(roots.root, package, axis, args)
+        if args.grid is not None:
+            from prajna_core.data.discovery_scan import preview_scan
+
+            plan = {
+                "scope": "development", "data_kind": kind, "strategy_id": args.strategy,
+                "dev_snapshot_id": args.dev_snapshot, "batch": args.run, "effective_config": config,
+                **preview_scan(package, args.grid, args.names, args.run),
+            }
+            if args.preview:
+                return plan
+
         original = None
         if args.replay_run is not None:
             original = legacy_comparison(data, args.strategy, args.replay_run, checked.projection)
         try:
-            if not legacy_stdlib:
+            if not legacy_stdlib or args.grid is not None:
                 package, _ = prepare_environment(roots.root, package, environment_lock=args.environment_lock)
         except (ValueError, OSError) as error:
             return {
@@ -222,6 +238,13 @@ def _discover(roots, args) -> dict:
     if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
         receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
     try:
+        if args.grid is not None:
+            from prajna_core.data.discovery_scan import run_scan
+
+            limits = replace(RunnerLimits.compute_defaults(), **worker_overrides)
+            runner = RestrictedRunner()
+            runner.check_available()
+            return run_scan(data, plan, package, checked, policy, receipt, sources, limits)
         with _new_run(run):
             if args.strategy is not None:
                 defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
@@ -235,21 +258,15 @@ def _discover(roots, args) -> dict:
                     if canonical_json(comparison) != canonical_json(original):
                         raise ValueError("Replay result differs from the original legacy comparison.")
                     receipt["replay_of"] = args.replay_run
-                comparison["environment_lock"] = package.environment.key if package.environment else None
-                receipt["environment_lock"] = comparison["environment_lock"]
-                comparison.update(effective_config=config, config_sources=sources, **labels)
-                receipt.update(comparison_digest=digest(comparison), completed_at=datetime.now(UTC).isoformat())
-                receipt["selection_digest"] = selection_digest(receipt)
-                write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
-                receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
+                return publish_comparison(data, comparison, receipt, config, sources, package.environment)
             else:
                 workspace = DiscoveryWorkspace(dev_snapshots=dev, research_run=run, published=published,
                                                scope=kind, data_kind=kind, snapshot_id=args.dev_snapshot)
                 result = run_discovery(source, workspace=workspace, timeout=args.timeout)
             receipt.update(status="completed", preflight={boundary: "passed"}, environment_ready=True,
-                           backtest_completed=args.strategy is not None)
+                           backtest_completed=False)
             write_text_atomic(target_receipt, canonical_json(receipt) + "\n", mode=0o600)
-            return receipt if args.strategy is not None else {**receipt, "stdout": result.stdout}
+            return {**receipt, "stdout": result.stdout}
     except (IsolationUnavailable, DiscoveryPreflightError) as error:
         unavailable = isinstance(error, IsolationUnavailable) or error.unavailable
         return _preflight_failure(receipt, boundary, error, unavailable=unavailable)
@@ -327,6 +344,9 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--grid", help="Discovery-only JSON map of lists or inclusive integer ranges")
+            command.add_argument("--names", nargs="+", help="One nickname per combination in product order")
+            command.add_argument("--preview", action="store_true", help="List combinations without executing")
             command.add_argument("--replay-run", help="Reproduce a pre-cycle strategy run with its original policy")
             command.add_argument("--environment-lock", help="Require this exact previously prepared lock")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
