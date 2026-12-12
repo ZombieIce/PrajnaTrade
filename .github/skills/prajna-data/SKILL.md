@@ -5,6 +5,12 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For a private-storage error (for example an existing 0755 `market_data`), use
+`prajna-setup verify` from the initialized outer workspace. With authorization
+to repair, run `prajna-setup repair`, check the receipt, then retry the same
+authorized sync. Stop on ownership, link, or user-file conflicts and report
+the path. Never use recursive chmod or replace a user link.
+
 1. **Declare.** In the external Strategy Package's `manifest.yaml`, list each
    `DataRequirement` under `data_requirements`: `universe`, `market` (matching
    the `StrategyManifest`), `data_kinds`, `frequency`, `price_basis`, and
