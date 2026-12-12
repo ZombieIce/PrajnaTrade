@@ -166,6 +166,8 @@ def test_mid_batch_fault_and_duplicate_retry_preserve_exact_a5_and_both_ledgers(
     for _ in range(2):
         fault = shadow(interrupted, *limited, env=provider.env(), code=2)
         assert fault["worker_limit"]["resource"] == "state_bytes"
+        assert (fault["scope"], fault["data_kind"], fault["mode"]) == ("synthetic", "synthetic", "replay")
+        assert fault["release_id"] == complete["release_id"]
         stopped = shadow(interrupted, "report", *account)
         assert stopped["as_of_session"] == "2026-12-02" and stopped["sessions"] == 2
         first, second = stopped["days"]
