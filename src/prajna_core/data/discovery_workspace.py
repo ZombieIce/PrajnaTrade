@@ -17,6 +17,14 @@ class DiscoveryIsolationError(RuntimeError):
     """No research code may run without the OS boundary."""
 
 
+class DiscoveryPreflightError(DiscoveryIsolationError):
+    """The trusted bootstrap failed before calling the research script."""
+
+    def __init__(self, message: str, *, unavailable: bool = False):
+        super().__init__(message)
+        self.unavailable = unavailable
+
+
 @dataclass(frozen=True)
 class DiscoveryWorkspace:
     dev_snapshots: Path
@@ -83,7 +91,7 @@ install.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_char
 install.restype = ctypes.c_int
 error = ctypes.c_char_p()
 if install(request["profile"].encode(), 0, ctypes.byref(error)) != 0:
-    raise RuntimeError("Discovery sandbox installation failed")
+    raise SystemExit(request["install_failure"])
 try:
     open(request["canary"], "rb").read()
 except OSError as denied:
@@ -99,6 +107,10 @@ sys.dont_write_bytecode = True
 namespace = {"__name__": "__main__"}
 if request["snapshot"] is not None:
     namespace["DEV_SNAPSHOT"] = request["snapshot"]
+# The trusted bootstrap speaks first. Never infer a failed preflight from
+# exception text or exit codes that can also be produced by research code.
+sys.stderr.write(request["ready"])
+sys.stderr.flush()
 exec(compile(request["source"], "<discovery>", "exec"), namespace)
 """
 
@@ -112,7 +124,7 @@ def run_discovery(
     subprocess fallback. The policy also denies process creation and execution.
     """
     if sys.platform != "darwin" or not (library := ctypes.util.find_library("sandbox")):
-        raise DiscoveryIsolationError("Discovery OS isolation unavailable")
+        raise DiscoveryPreflightError("Discovery OS isolation unavailable", unavailable=True)
     # Resolve again immediately before granting paths, not only at construction.
     workspace = DiscoveryWorkspace(
         dev_snapshots=workspace.dev_snapshots,
@@ -153,21 +165,35 @@ def run_discovery(
     with tempfile.TemporaryDirectory(prefix="prajna-discovery-preflight-") as directory:
         canary = Path(directory) / "protected"
         canary.write_text("synthetic isolation canary", encoding="ascii")
+        ready = "discovery-isolation-ready\n"
         request = {
+            "ready": ready, "install_failure": 78,
             "library": library, "profile": "".join(rules), "source": source,
             "canary": str(canary), "python_paths": python_paths, "source_root": str(source_root),
             "snapshot": str(development) if workspace.snapshot_id is not None else None,
         }
         try:
-            return subprocess.run(
+            result = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", _WORKER],
                 input=json.dumps(request), text=True, capture_output=True,
                 cwd=workspace.research_run, env={"PYTHONHASHSEED": "0", "TZ": "UTC"},
                 close_fds=True, timeout=timeout, check=True,
             )
         except subprocess.CalledProcessError as error:
+            if not error.stderr.startswith(ready):
+                if error.returncode == request["install_failure"]:
+                    raise DiscoveryPreflightError(
+                        "Discovery OS isolation unavailable: sandbox installation failed", unavailable=True,
+                    ) from error
+                raise DiscoveryPreflightError("Discovery isolation permission probe failed") from error
             raise DiscoveryIsolationError(
-                f"Discovery process failed ({error.returncode}): {error.stderr}",
+                f"Discovery process failed ({error.returncode}): {error.stderr.removeprefix(ready)}",
             ) from error
         except subprocess.TimeoutExpired as error:
+            if not (error.stderr or b"").startswith(ready.encode()):
+                raise DiscoveryPreflightError("Discovery isolation preflight timed out") from error
             raise DiscoveryIsolationError("Discovery process exceeded its timeout") from error
+        if not result.stderr.startswith(ready):
+            raise DiscoveryPreflightError("Discovery isolation failed: no bootstrap confirmation")
+        result.stderr = result.stderr.removeprefix(ready)
+        return result

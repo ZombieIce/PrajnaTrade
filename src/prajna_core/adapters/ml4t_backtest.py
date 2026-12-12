@@ -42,6 +42,8 @@ class ML4TBacktestAdapter(DecisionRuntime):
         if context.deferred_monthly:
             raise UnsupportedML4TIntent("ML4T does not support monthly_deferral")
         intent, state = super().decide(context, strategy_state, history=history)
+        if intent.target_amounts is not None:
+            raise UnsupportedML4TIntent("ML4T does not support target_amounts")
         if intent.fixed_amounts is not None:
             raise UnsupportedML4TIntent("ML4T does not support fixed_amounts")
         if intent.purpose_orders is not None:

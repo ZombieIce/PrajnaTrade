@@ -38,7 +38,7 @@ def workspace(tmp_path):
     strategies.mkdir()
     result = module_cli(
         "prajna_core.registry.define", "--strategies-root", strategies,
-        "--pool", *SYMBOLS, "--frequency", "1d", "--benchmark", A, B, "--confirm",
+        "--pool", *SYMBOLS, "--frequency", "1d", "--date-axis", "authority", "--benchmark", A, B, "--confirm",
         cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
@@ -78,7 +78,7 @@ def discovery_cli(workspace, dev, name, *, initial_cash=10000, trading_cost_poli
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({
         "runtime_revision": "synthetic-basket-v1", "initial_cash": initial_cash,
-        "transaction_cost_bps": 0, "stock_pool": POOL, "trading_cost_policy": trading_cost_policy,
+        "transaction_cost_bps": 0, "slippage_bps": 0, "stock_pool": POOL, "trading_cost_policy": trading_cost_policy,
     }))
     return module_cli(
         "prajna_core.data", "discover", "--strategies-root", workspace / "PrajnaStrategies",

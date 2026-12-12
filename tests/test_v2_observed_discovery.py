@@ -10,6 +10,8 @@ from test_v2_auto_history_cli import COLLECTED, DATA, DEFINE, LoopbackProvider, 
 from test_v2_observed_history_cli import SYMBOLS
 
 MACOS = pytest.mark.skipif(sys.platform != "darwin", reason="macOS restricted Discovery required")
+# A real second seatbelt profile cannot be installed in this client.
+NESTED_CLIENT = ("/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)")
 ETF, SSE, SZSE = SYMBOLS
 DAYS = [
     str(date(2026, 10, 29) + timedelta(days=n)) for n in range(28)
@@ -63,19 +65,27 @@ def observed_discovery(tmp_path):
         server.close()
 
 
-def sync_observed(workspace, provider, name):
+def sync_observed(workspace, provider, name, *options):
     result = module_cli(
-        DATA, "sync", "--strategy", name, "--date-axis", "observed_union", "--start", DAYS[0],
+        DATA, "sync", "--strategy", name, *options, "--date-axis", "observed_union", "--start", DAYS[0],
         "--end", DAYS[-1], "--collected-at", COLLECTED, cwd=workspace, env=provider.env(),
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     return json.loads(result.stdout)
 
 
+def observed_fee_schedule(minimum_commission):
+    return {"version": "dated-trading-cost-v1", "schedule": [{
+        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
+        "minimum_commission": minimum_commission, "commission_rate": 0, "transfer_fee_rate": 0,
+        "buy_tax_rate": 0, "sell_tax_rate": 0,
+    }]}
+
+
 def discover_observed(workspace, manifest_id, dev_id, name, *, initial_cash=10_000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "observed-fixture-v1",
-                                 "initial_cash": initial_cash, "transaction_cost_bps": 0,
+                                 "initial_cash": initial_cash, "transaction_cost_bps": 0, "slippage_bps": 0,
                                  "trading_cost_policy": trading_cost_policy}))
     result = module_cli(
         DATA, "discover", "--strategy", manifest_id, "--dev-snapshot", dev_id,
@@ -191,7 +201,7 @@ def test_observed_group_weights_and_target_ownership_are_not_repaired(
     data = sync_observed(workspace, provider, "single")
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "group-targets-fixture",
-                                 "initial_cash": 10_000, "transaction_cost_bps": 0}))
+                                 "initial_cash": 10_000, "transaction_cost_bps": 0, "slippage_bps": 0}))
     result = module_cli(
         DATA, "discover", "--strategy", "single", "--dev-snapshot", data["dev_snapshot_id"],
         "--run", "invalid-groups", "--policy", policy, cwd=workspace,
@@ -496,11 +506,7 @@ def test_observed_weight_orders_use_exact_costs_and_settle_only_complete_targets
         "    state[context.signal_date] = context.rebalance_anchor_date\n"
         f"    return TargetAllocationIntent(weights={{{ETF!r}: {etf_weight!r}, {SSE!r}: {1 - etf_weight!r}}}), state\n"
     )
-    fees = {"version": "dated-trading-cost-v1", "schedule": [{
-        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
-        "minimum_commission": minimum_commission, "commission_rate": 0, "transfer_fee_rate": 0,
-        "buy_tax_rate": 0, "sell_tax_rate": 0,
-    }]}
+    fees = observed_fee_schedule(minimum_commission)
     sync = sync_observed(workspace, provider, "monthly")
     _, report = discover_observed(
         workspace, "monthly", sync["dev_snapshot_id"], "fees", initial_cash=cash, trading_cost_policy=fees,
@@ -537,11 +543,7 @@ def test_observed_rebalance_buys_only_with_net_realized_sale_cash(observed_disco
         f"        return TargetAllocationIntent(weights={{{SSE!r}: 1}}), state\n"
         "    return TargetAllocationIntent(), state\n"
     )
-    fees = {"version": "dated-trading-cost-v1", "schedule": [{
-        "effective_from": "2000-01-01", "policy_id": "synthetic-observed",
-        "minimum_commission": 5, "commission_rate": 0, "transfer_fee_rate": 0,
-        "buy_tax_rate": 0, "sell_tax_rate": 0,
-    }]}
+    fees = observed_fee_schedule(5)
     sync = sync_observed(workspace, provider, "monthly")
     _, report = discover_observed(
         workspace, "monthly", sync["dev_snapshot_id"], "net-sale", trading_cost_policy=fees,
@@ -613,13 +615,17 @@ def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(ob
     manifest.write_text(manifest.read_text().replace("schedule_policy: {}", "schedule_policy: {signal_cutoff: '15:30'}"))
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "clock-fixture-v1", "initial_cash": 10_000,
-                                  "transaction_cost_bps": 0}))
+                                  "transaction_cost_bps": 0, "slippage_bps": 0}))
     mismatch = module_cli(
         DATA, "discover", "--strategy", "single", "--dev-snapshot", first["dev_snapshot_id"],
         "--run", "incompatible-clock", "--policy", policy, cwd=workspace,
     )
     assert mismatch.returncode == 2 and "clock differs" in json.loads(mismatch.stdout)["error"]
-    second = sync_observed(workspace, provider, "single")
+    retained = sync_observed(workspace, provider, "single")
+    assert retained["clock_changed"] and retained["cycle_id"] == first["cycle_id"]
+    assert retained["dev_snapshot_id"] == first["dev_snapshot_id"]
+    assert retained["discovery_status"] == "blocked" and "new-cycle" in retained["discovery_reason"]
+    second = sync_observed(workspace, provider, "single", "--new-cycle")
     assert first["build_id"] == second["build_id"]
     assert first["dev_snapshot_id"] != second["dev_snapshot_id"]
     original = module_cli(DATA, "receipt", "--receipt", first["snapshot_receipt_id"], cwd=workspace)
@@ -628,3 +634,190 @@ def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(ob
         "signal_cutoff": "15:31", "signal_timezone": "Asia/Shanghai",
     }
     assert second["observed_signal_clock"]["signal_cutoff"] == "15:30"
+
+
+@pytest.mark.isolation
+@MACOS
+def test_authorized_host_repeats_strategy_preflight_and_publishes_once(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    data = workspace / "PrajnaData"
+    policy = workspace / "policy.json"
+    policy.write_text(json.dumps({"runtime_revision": "synthetic-host-v1", "initial_cash": 10_000,
+                                  "transaction_cost_bps": 0, "slippage_bps": 0}))
+    command = (DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot,
+               "--run", "first", "--policy", policy)
+    for _ in range(2):
+        refused = module_cli(*command, cwd=workspace, launcher=NESTED_CLIENT)
+        assert refused.returncode == 2, (refused.stdout, refused.stderr)
+        blocked = json.loads(refused.stdout)
+        assert not (data / "research_runs/first").exists(), blocked
+        assert not (data / "research_receipts/first.json").exists()
+        assert blocked["stage"] == "strategy_preflight"
+        assert blocked["data_ready"] and not blocked["environment_ready"]
+        assert not blocked["backtest_completed"]
+        assert "isolation" in blocked["error"].lower()
+        assert "client-authorized host" in blocked["next_action"]
+    # Only the caller chooses to start the same command on the authorized host.
+    result = module_cli(*command, cwd=workspace)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    receipt = json.loads(result.stdout)
+    assert receipt["data_ready"] and receipt["environment_ready"] and receipt["backtest_completed"]
+    assert receipt["preflight"] == {"strategy": "passed"}
+    report = json.loads((data / "research_runs/first/comparison.json").read_text())
+    assert report["dev_snapshot_id"] == snapshot
+    assert report["comparison"]["relative_return"] == 0
+    assert report["candidate"]["equity_curve"][-1]["nav"] == 10_000
+    assert json.loads((data / "research_receipts/first.json").read_text()) == receipt
+    repeated = module_cli(*(arg if arg != "first" else "repeat" for arg in command), cwd=workspace)
+    assert repeated.returncode == 0, repeated.stdout
+    assert (data / "research_runs/repeat/comparison.json").read_bytes() == (
+        data / "research_runs/first/comparison.json"
+    ).read_bytes()
+
+
+@pytest.mark.isolation
+@MACOS
+def test_script_preflight_is_distinct_from_strategy_and_never_a_comparison(observed_discovery):
+    workspace, provider = observed_discovery
+    snapshot = sync_observed(workspace, provider, "single")["dev_snapshot_id"]
+    script = workspace / "research.py"
+    script.write_text("print('synthetic result')\n")
+    command = (DATA, "discover", "--script", script, "--dev-snapshot", snapshot, "--run", "script")
+    refused = module_cli(*command, cwd=workspace, launcher=NESTED_CLIENT)
+    assert refused.returncode == 2
+    failed = json.loads(refused.stdout)
+    assert failed["stage"] == "script_preflight"
+    assert failed["preflight"] == {"script": "unavailable"}
+    assert "client-authorized host" in failed["next_action"]
+    assert not (workspace / "PrajnaData/research_runs/script").exists()
+    host = module_cli(*command, cwd=workspace)
+    assert host.returncode == 0, host.stdout
+    receipt = json.loads(host.stdout)
+    assert receipt["stdout"] == "synthetic result\n"
+    assert receipt["preflight"] == {"script": "passed"}
+    assert receipt["environment_ready"] and not receipt["backtest_completed"]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_script_error_never_requests_host_retry_or_clobbers_partial_work(observed_discovery):
+    workspace, provider = observed_discovery
+    snapshot = sync_observed(workspace, provider, "single")["dev_snapshot_id"]
+    script = workspace / "research.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        "Path('note').write_text('synthetic partial')\n"
+        "raise RuntimeError('Discovery sandbox installation failed')\n"
+    )
+    command = (DATA, "discover", "--script", script, "--dev-snapshot", snapshot, "--run", "partial")
+    refused = module_cli(*command, cwd=workspace)
+    assert refused.returncode == 2
+    failed = json.loads(refused.stdout)
+    assert failed["stage"] == "script_execution"
+    assert failed["environment_ready"] and not failed["backtest_completed"]
+    assert "host" not in failed["next_action"]
+    assert not (workspace / "PrajnaData/research_receipts/partial.json").exists()
+    assert module_cli(*command, cwd=workspace).returncode == 2
+    assert (workspace / "PrajnaData/research_runs/partial/note").read_text() == "synthetic partial"
+
+
+@pytest.mark.isolation
+@MACOS
+def test_default_basket_discovery_applies_cash_settings_without_rewriting_strategy(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    created = module_cli(DEFINE, "--pool", *SYMBOLS, "--slippage-bps", "0", "--confirm", cwd=workspace)
+    assert created.returncode == 0, created.stderr
+    package = workspace / "PrajnaStrategies/etf_daily"
+    before = {p.name: p.read_bytes() for p in package.rglob("*") if p.is_file()}
+    (workspace / ".prajna").mkdir()
+    (workspace / ".prajna/defaults.json").write_text(json.dumps({
+        "initial_cash": 30_000, "slippage_bps": 8, "date_axis": "authority",
+    }))
+    synced = module_cli(DATA, "sync", "--strategy", "etf_daily", "--start", DAYS[0], "--end", DAYS[-1],
+                        "--collected-at", COLLECTED, cwd=workspace, env=provider.env())
+    assert synced.returncode == 0, synced.stdout
+    status = json.loads(synced.stdout)
+    assert status["date_axis"] == "observed_union"
+    assert status["config_sources"]["date_axis"] == "strategy"
+    command = (DATA, "discover", "--strategy", "etf_daily", "--dev-snapshot", status["dev_snapshot_id"])
+    for name, fee in (("normal", 5), ("zero", 0)):
+        requested = () if fee else ("--transaction-cost-bps", "0")
+        run = module_cli(*command, "--run", name, *requested, cwd=workspace)
+        assert run.returncode == 0, run.stdout or run.stderr
+        report = json.loads((workspace / f"PrajnaData/research_runs/{name}/comparison.json").read_bytes())
+        assert report["effective_config"]["transaction_cost_bps"] == fee
+        assert report["config_sources"]["transaction_cost_bps"] == ("platform" if fee else "request")
+        assert report["config_sources"]["initial_cash"] == "workspace"
+        assert report["config_sources"]["slippage_bps"] == "strategy"
+        assert report["candidate"]["equity_curve"][-1]["nav"] == 30_000
+        assert len(report["benchmark"]["fills"]) >= 3
+        assert report["benchmark"]["equity_curve"][1]["nav"] == (29_986.5 if fee else 30_000)
+    assert before == {p.name: p.read_bytes() for p in package.rglob("*") if p.is_file()}
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_replays_legacy_policy_without_inheriting_new_slippage(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    # A pre-defaults package did not write an explicit date axis. The
+    # observed projection was selected independently by the operator.
+    manifest = workspace / "PrajnaStrategies/monthly/manifest.yaml"
+    manifest.write_text("".join(line for line in manifest.read_text().splitlines(True) if "date_axis:" not in line))
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    _, reference = discover_observed(workspace, "monthly", snapshot, "explicit-zero")
+    policy = workspace / "policy.json"
+    old = json.loads(policy.read_bytes())
+    del old["slippage_bps"]
+    policy.write_text(json.dumps(old))
+    command = (DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot)
+    default = module_cli(*command, "--run", "new", cwd=workspace)
+    assert default.returncode == 0, default.stdout
+    runs = workspace / "PrajnaData/research_runs"
+    current = json.loads((runs / "new/comparison.json").read_bytes())
+    assert current["effective_config"]["slippage_bps"] == 5
+    assert current["environment_lock"]
+    (workspace / ".prajna").mkdir(mode=0o700, exist_ok=True)
+    (workspace / ".prajna/defaults.json").write_text('{"slippage_bps": 9}')
+    replay = module_cli(*command, "--policy", policy, "--run", "replay", cwd=workspace)
+    assert replay.returncode == 0, replay.stdout
+    report = json.loads((runs / "replay/comparison.json").read_bytes())
+    assert report["effective_config"]["slippage_bps"] == 0
+    assert report["config_sources"]["slippage_bps"] == "legacy_policy"
+    assert report["environment_lock"] is None
+    assert report["research_identity"] == reference["research_identity"]
+    for side in ("candidate", "benchmark"):
+        assert report[side] == reference[side]
+        assert report[side]["equity_curve"][1]["nav"] == 10_000
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_explicit_flat_fee_replaces_entire_dated_schedule(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    snapshot = sync_observed(workspace, provider, "monthly")["dev_snapshot_id"]
+    fees = observed_fee_schedule(20)
+    _, dated = discover_observed(workspace, "monthly", snapshot, "dated", trading_cost_policy=fees)
+    policy = workspace / "policy.json"
+    before = policy.read_bytes()
+    run = module_cli(
+        DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot, "--policy", policy,
+        "--run", "flat", "--transaction-cost-bps", "0", "--slippage-bps", "0", cwd=workspace,
+    )
+    assert run.returncode == 0, run.stdout
+    flat = json.loads((workspace / "PrajnaData/research_runs/flat/comparison.json").read_bytes())
+    for side in ("candidate", "benchmark"):
+        assert {fill["fee"] for fill in dated[side]["fills"]} == {20}
+        assert {fill["fee"] for fill in flat[side]["fills"]} == {0}
+        assert flat[side]["equity_curve"][1]["nav"] == 10_000
+    assert dated["effective_config"]["trading_cost_policy"] == fees
+    assert dated["config_sources"]["trading_cost_policy"] == "request"
+    assert "transaction_cost_bps" not in dated["effective_config"]
+    assert "trading_cost_policy" not in flat["effective_config"]
+    assert flat["effective_config"]["transaction_cost_bps"] == 0
+    assert dated["research_identity"] != flat["research_identity"]
+    assert policy.read_bytes() == before

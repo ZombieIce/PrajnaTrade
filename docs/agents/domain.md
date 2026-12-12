@@ -10,7 +10,7 @@ If these files do not exist, proceed without treating their absence as a problem
 
 ## Use the glossary
 
-Use the glossary's terminology in issue titles, hypotheses, test names, and implementation discussions. Surface conflicts with relevant ADRs instead of silently overriding them.
+Use the glossary's terminology in issue titles, hypotheses, test names, and implementation discussions. Surface conflicts with relevant ADRs instead of silently overriding them. Check the [conflict index](../adr/README.md) for the selected version and policy.
 
 ## Layout
 

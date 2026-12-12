@@ -1,7 +1,7 @@
 # V2 workspace setup (#172)
 
 Setup is an operator command, not a Discovery tool. It does not acquire market
-data, define a strategy, upgrade a checkout, or run research. V1 is unchanged.
+data, define a strategy, switch an existing checkout, or run research. V1 is unchanged.
 Prerequisites are Git, `uv` with `sync --locked` support, and Python 3.12+.
 
 ## Bootstrap and reuse
@@ -37,7 +37,11 @@ outer workspace/                 # outside Git; never initialize Git here
     market_data/
     trusted_store/
     shadow_ledgers/
+    dev_snapshots/
+    research_runs/
+    research_receipts/
     knowledge/store/
+    knowledge/published/
   .venv/                         # actual locked runtime, including the ml4t extra
   .agents/skills/<skill>/         # Codex project skill links
   .github/skills/<skill>/         # Copilot project skill links
@@ -58,16 +62,109 @@ selects an existing compatible checkout. Roots cannot overlap, escape through
 user symlinks, or put private assets inside the platform. Setup refuses
 unmanaged `.venv` directories, path/skill conflicts, dirty checkouts and
 revision/repository mismatches without overwriting user files. Revision
-diagnostics show the required and actual commits. Switching versions is manual.
+diagnostics show both commits. Only an explicit upgrade activates a new pin.
 
 Run `prajna-setup init` again to fill missing infrastructure and resynchronize
 the locked environment. It uses recorded roots and pins and preserves strategy,
 data and unrelated user files. It never replaces conflicting skill directories.
-All project skills in the pinned checkout are registered, including
-`prajna-define` where present. Native `ml4t-*` and `a-stock-data` skills remain
-environment-provided. Setup does not define strategies or acquire data.
-New private roots use owner-only directory permissions; existing permissions
-are not changed. These permissions do not replace the OS isolation boundary.
+Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-research`,
+`prajna-validation` and `prajna-shadow` in both clients. Pass `--with-retro` to
+include `prajna-retro`. Older pins may predate both operator skills. Native
+`ml4t-*` and `a-stock-data` skills remain environment-provided. The standalone
+V1 entry remains in the platform checkout, not in the V2 defaults.
+
+## Explicit release upgrade (#215)
+
+Stop active workspace jobs first. Run from a **reviewed checkout that supports
+upgrade**, outside the private workspace. Supply its full target SHA and the
+existing outer workspace. Preview does not clone, sync, write, or contact the
+repository; it describes the intended activation, not proof of target availability.
+
+```sh
+ROOT="$HOME/PrajnaResearch"
+SHA=$(git rev-parse HEAD)
+uv run --locked prajna-setup upgrade --workspace "$ROOT" --revision "$SHA"
+# Only if migrating a specific editable legacy ETF package as well:
+uv run --locked prajna-setup upgrade --workspace "$ROOT" --revision "$SHA" --migrate-strategy etf_daily
+# Repeat the chosen invocation with --confirm after reviewing its changes.
+uv run --locked prajna-setup upgrade --workspace "$ROOT" --revision "$SHA" --confirm
+```
+
+The last example upgrades **only** the platform, environment and registrations.
+Without the repeatable `--migrate-strategy ID` flag no manifest is changed, even
+on confirmation. For single-requirement ETF packages missing a date axis,
+`strategies` shows the historical `authority` interpretation, proposed effective
+axis (workspace default or `observed_union`), explicit benchmark and selection.
+A selected migration writes only the omitted field. A temporary CLI override
+never changes a package. Existing explicit choices, immutable releases and
+old receipts are not migrated. A changed axis may need a new Build and freeze;
+it never reinterprets an archived split or merges incompatible caches.
+
+Confirmation installs in a **new** private `.prajna/releases/<sha>-<generation>/`
+checkout and environment using the recorded repository and locked dependencies.
+The original checkout, Python scripts with their absolute prefixes, uv.lock,
+strategy compute locks, Builds and trusted receipts stay in place. A previously
+managed retro registration is retained. Only an exact setup-created relative V1
+link is removed. Other V1 registrations and unrelated files are left alone;
+a conflicting V2 registration blocks the change. Missing private directories
+and mode repairs are listed in preview and applied additively as in repair.
+
+After activation, `.prajna/workspace.json` is authoritative. Do **not** assume
+the initial `.venv` or `PrajnaTrade` is current. Use the returned `python` and
+`roots.platform`, or reopen a shell as follows:
+
+```sh
+cd "$ROOT"
+ACTIVE=$(python3 -c 'import json; print(json.load(open(".prajna/workspace.json"))["roots"]["environment"])')
+source "$ACTIVE/bin/activate"
+env -u PYTHONPATH "$ACTIVE/bin/prajna-setup" verify --require-isolation
+```
+
+Follow `previous_state` in the receipt for the old full revision, runtime and
+data roots. It points to the original metadata bytes (including earlier links
+to preceding generations). `previous_strategies`, when present, is a private
+registry root with sealed pre-edit sources for the selected packages. Use
+`python -m prajna_core.registry --strategies-root <previous_strategies>` with
+the previous interpreter to compare identities, and replay the recorded
+snapshot with the original lock, not newly resolved defaults. To verify a
+strategy compute lock, run the original environment’s `prajna-data prepare
+--strategy <id> --environment-lock <key>` on the original package. If the
+interpreter changed, use the previous runtime; do not replace or alter
+`.prajna/environments/<key>`. Never move
+these archives into Discovery, a public checkout or a new active data root.
+
+A failed checkout or locked install never switches the active metadata.
+Registration and manifest errors unwind completed edits before returning;
+the metadata file is replaced atomically last. Fix the reported conflict and
+retry the reviewed command; each attempt uses a fresh generation. An unused
+generation is not an active result. If the process was forcibly killed during
+activation, compare the active pin with the generation's `previous.json` before
+retrying. For an uncommitted generation restore any selected manifests from
+`previous_strategies` after checking for user edits and move aside only links
+pointing into that generation. Run `repair` and `verify` at the recorded pin.
+Never delete old generations or overwrite privately modified files.
+
+## Storage drift and repair (#198)
+
+Use `prajna-setup verify --workspace "$PWD"` to inspect an initialized
+workspace. If a private storage directory is missing or still uses 0755,
+run `prajna-setup repair --workspace "$PWD"`. Repair checks the recorded pin
+and skill conflicts first, fills missing directories and skill links, then
+verifies again. It does **not** install packages, rewrite the pin or repair
+strategy code and snapshots. A second repair of a healthy workspace leaves
+files and permissions untouched. Use `init` for the first installation.
+
+Both init and repair create missing private directories and tighten current-user
+owned, direct directories to 0700. Only `.prajna`, the designated strategy and
+data roots, and the listed storage directories (including `knowledge`) are
+managed. They do not recursively chmod contents, custom parent directories or
+the outer workspace. Use dedicated private roots, never a general home or
+documents directory. Ownership conflicts, special or restricted owner modes,
+symlinks and path collisions require operator review at the reported location:
+restore the intended direct directory as its owner, or move a conflicting
+registration aside yourself. Unrelated links and files are never replaced.
+New installation records include a root digest to detect accidental edits;
+older records remain readable. Permissions do not replace OS isolation.
 
 ## Shared root contract for V2 commands
 
@@ -92,7 +189,7 @@ the existing restricted launcher and separately materialized Development view.
 ## Verification receipt and host check
 
 ```bash
-# Use the target environment's command, without PYTHONPATH overrides.
+# Initial layout only; after upgrade use the active environment above.
 env -u PYTHONPATH .venv/bin/prajna-setup verify --workspace "$PWD"
 
 # On a supported, non-nested macOS host (also exercised by isolation CI):
@@ -101,11 +198,15 @@ env -u PYTHONPATH .venv/bin/prajna-setup verify \
 ```
 
 Verification emits JSON with individual `platform`, `python`, `dependencies`,
-`skills`, `strategies` and `isolation` checks. It is read-only with respect to the
+`storage`, `snapshots`, `skills`, `strategies` and `isolation` checks. It is read-only with respect to the
 workspace: no repair, installation, metadata refresh or research execution.
 Only metadata/source scanning is used for Strategy Packages; plugins are not
 imported or executed. Dependency verification compares the current target
 inventory and lock/project hashes with the successful locked installation.
+The operator checks saved authority and observed split receipts and verifies
+the content identity of their Discovery projections and other content-addressed
+projections in `dev_snapshots`. Zero verified snapshots is normal before first
+sync. This does not re-acquire evidence, replay a Build or validate a strategy.
 
 The isolation check uses disposable, explicitly synthetic canaries, never real
 workspace data. It exercises the existing Discovery and plugin boundaries:
@@ -123,9 +224,9 @@ a nested sandbox is treated as proof of isolation.
 
 ## Fresh-session discovery checklist (synthetic workspace only)
 
-1. In a new **Codex** session opened at the outer root, confirm `prajna-data`,
-   `prajna-research`, `prajna-retro` and `prajna-define` (if present in the pinned
-   checkout) are listed from `.agents/skills`. Invoke `prajna-data` asking only
+1. In a new **Codex** session opened at the outer root, confirm the five V2
+   defaults (plus retro if selected) are listed from `.agents/skills` for a
+   current checkout. Invoke `prajna-data` asking only
    for its data-requirement instructions.
 2. Separately, in a new **Copilot** session at the same root, confirm those
    skills are listed from `.github/skills`, then invoke `prajna-data` with the

@@ -4,7 +4,12 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 from prajna_core.adapters.observed_decisions import ObservedDecisionGroups
-from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
+from prajna_core.adapters.observed_replay import (
+    OBSERVED_EXECUTION,
+    OBSERVED_VALUATION,
+    ObservedPanel,
+    run_observed,
+)
 from prajna_core.adapters.research_replay import (
     authorized_history,
     decision_policy,
@@ -78,14 +83,35 @@ def _execution_payload(dev: ML4TResearchAdapter) -> dict:
     }
 
 
-def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy: ValidationPolicy) -> dict:
+def research_identity(decision, manifest, projection, policy, options, expected):
+    """Check the same binding we publish, before starting either restricted replay."""
+    binding = {
+        "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
+        "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
+        "options": options,
+    }
+    if projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
+        # Only a checked archival replay requests a pre-daily-feedback identity.
+        execution = "observed-open-lot-v1" if expected is not None else OBSERVED_EXECUTION
+        binding.update(execution=execution, valuation=OBSERVED_VALUATION)
+    identity = digest(binding)
+    if expected is not None and identity != expected:
+        raise ValueError("Research identity differs from the original run; restore the original package and policy.")
+    return identity
+
+
+def discover_strategy(
+    package: StrategyPackage, dev: ML4TResearchAdapter, policy: ValidationPolicy, *,
+    expected_identity: str | None = None, runner: RestrictedRunner | None = None,
+) -> dict:
     """Replay a sealed package through the same A-share adapter as Formal Validation."""
+    runner = runner or RestrictedRunner()
     projection = dev.projection
     kind = projection.quality_metadata["data_kind"]
     if kind not in ("synthetic", "real"):
         raise ValueError("Invalid Development provenance")
     if projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
-        return _discover_observed(package, dev, policy, kind)
+        return _discover_observed(package, dev, policy, kind, expected_identity, runner)
     if projection.quality_metadata.get("execution_evidence_version") != DEVELOPMENT_EXECUTION_EVIDENCE_V1:
         raise ValueError("Development projection lacks execution evidence; refresh the authorized data projection")
     manifest = package.manifest
@@ -109,8 +135,6 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
     if len(projection.dev_calendar) < 2:
         raise ValueError("Discovery comparison needs at least two Development sessions")
     data = _execution_payload(dev)
-    runner = RestrictedRunner()
-    runner.check_available()
     decision = PackageDecision(package, runner=runner)
     options = {
         "partition_name": "discovery", "data_kind": kind,
@@ -122,22 +146,20 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
         "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
         "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
     }
+    identity = research_identity(decision, manifest, projection, policy, options, expected_identity)
     history = authorized_history(
         package, projection.dev_calendar, dev, None, projection.dev_calendar[:-1],
         allow_cold_start=True,
     )
-    candidate, baseline = run_research_comparison(
-        manifest.benchmark, decision, data, projection.dev_snapshot_id, projection.dev_slice_digest,
-        history_by_session=history, options=options, allow_cold_start=True,
-    )
+    with decision.replay() as worker:
+        candidate, baseline = run_research_comparison(
+            manifest.benchmark, worker, data, projection.dev_snapshot_id, projection.dev_slice_digest,
+            history_by_session=history, options=options, allow_cold_start=True,
+        )
     return {
         "scope": "development", "data_kind": kind,
         "dev_snapshot_id": projection.dev_snapshot_id,
-        "research_identity": digest({
-            "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
-            "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
-            "options": options,
-        }),
+        "research_identity": identity,
         "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
         "candidate_state": candidate.strategy_state, "candidate": candidate.receipt,
         "benchmark": baseline.receipt,
@@ -145,7 +167,7 @@ def discover_strategy(package: StrategyPackage, dev: ML4TResearchAdapter, policy
 
 
 
-def _discover_observed(package, dev, policy, kind):
+def _discover_observed(package, dev, policy, kind, expected_identity, runner):
     projection, manifest = dev.projection, package.manifest
     quality = projection.quality_metadata
     symbols = tuple(quality["symbols"])
@@ -183,46 +205,51 @@ def _discover_observed(package, dev, policy, kind):
     )
     clock = observed_signal_clock(manifest.schedule_policy)
     if clock != quality.get("observed_signal_clock"):
-        raise ValueError("Observed strategy clock differs from its Development projection; refresh with observed sync")
+        raise ValueError("Observed strategy clock differs from its Development projection; restore it or authorize sync --new-cycle")
     schedule = {**decision_policy(package), **clock}
-    runner = RestrictedRunner()
-    runner.check_available()
     decision = PackageDecision(package, runner=runner, observed_sparse_bars=True)
     panel = ObservedPanel(projection.dev_calendar, symbols, bars, adjusted, adjusted_opens)
-    options = {
-        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
-        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
-        "schedule": schedule,
-    }
-    candidate = run_observed(
-        panel, decision=decision, benchmark=None, history_counts=history_counts(package),
-        decision_groups=groups, **options,
-    )
-    baseline = run_observed(
-        panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,
-    )
+    options = observed_options(schedule, policy)
+    identity = research_identity(decision, manifest, projection, policy, options, expected_identity)
+    options["legacy"] = expected_identity is not None
+    with decision.replay() as worker:
+        candidate = run_observed(
+            panel, decision=worker, benchmark=None, history_counts=history_counts(package),
+            decision_groups=groups, **options,
+        )
+        baseline = run_observed(
+            panel, decision=None, benchmark=manifest.benchmark, history_counts={}, **options,
+        )
     a, b = (result["metrics"]["total_return"] for result in (candidate, baseline))
     for result in (candidate, baseline):
         result.update(scope="development", data_kind=kind, date_axis=OBSERVED_AXIS,
                       formal_validation_eligible=False)
     return {
         "scope": "development", "data_kind": kind, "date_axis": OBSERVED_AXIS,
+        **({"freeze_inputs": {
+            "runtime_revision": policy.runtime_revision, "parameters": package.normalized_parameters(),
+            "transaction_cost_bps": policy.transaction_cost_bps,
+        }} if expected_identity is None else {}),
         "formal_validation_eligible": False, "limits": list(quality["limits"]),
         "development_quality": json_value(quality["observed_gaps"]),
         "return_basis": "retrospective_backward_adjusted_holding_endpoint_difference",
         "execution_basis": "observed_open_proxy", "opening_eligibility": "unverified",
         "corporate_actions_basis": "factor_only_no_inferred_cash_or_entitlement",
         "dev_snapshot_id": projection.dev_snapshot_id,
-        "research_identity": digest({
-            "manifest": manifest.to_json(), "strategy": decision.identity.to_json(),
-            "dev_snapshot_id": projection.dev_snapshot_id, "runtime_revision": policy.runtime_revision,
-            "options": options, "execution": "observed-open-lot-v1",
-            "valuation": "observed-adjusted-endpoints-v1",
-        }),
+        "research_identity": identity,
         "strategy_id": manifest.strategy_id, "scoring_sessions": list(projection.dev_calendar),
         "candidate_state": candidate["strategy_state"], "candidate": candidate, "benchmark": baseline,
         "comparison": {
             "relative_return": a - b if a is not None and b is not None else None,
             "rank_eligible": a is not None and b is not None,
         },
+    }
+
+
+def observed_options(schedule, policy):
+    """Exact observed-account inputs shared by Discovery and operator freeze."""
+    return {
+        "initial_cash": policy.initial_cash, "transaction_cost_bps": policy.transaction_cost_bps,
+        "slippage_bps": policy.slippage_bps, "trading_cost_policy": json_value(policy.trading_cost_policy),
+        "schedule": schedule,
     }

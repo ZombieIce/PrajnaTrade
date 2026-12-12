@@ -49,6 +49,13 @@ class PackageDecision:
         self._runner = runner if runner is not None else RestrictedRunner()
         self._observed_sparse_bars = observed_sparse_bars
 
+    def replay(self):
+        """Bind one independently owned worker to this exact package and parameter set."""
+        return self._runner.replay(
+            self._package, self._parameters, expected_identity=self._identity,
+            observed_sparse_bars=self._observed_sparse_bars,
+        )
+
     @property
     def identity(self) -> StrategyCodeIdentity:
         return self._identity

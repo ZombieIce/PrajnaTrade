@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
 from math import floor, fsum
@@ -21,8 +22,11 @@ from prajna_core.market.pit import (
 )
 
 from . import legacy_v1
-from .lot_buying import buy_envelopes
+from .lot_buying import buy_costs, buy_envelopes
 
+OBSERVED_EXECUTION = "observed-open-lot-v2"
+OBSERVED_VALUATION = "observed-adjusted-endpoints-v1"
+_LOT_SIZE = 100
 _CLOSE_FIELDS = ("symbol", "open", "high", "low", "close", "volume")
 _EPSILON = 1e-9
 _MAX_MARK_AGE = 5
@@ -34,7 +38,7 @@ def _signal_bar(row):
 
 @dataclass(frozen=True)
 class ObservedPanel:
-    """Only local Development rows; knowledge times remain distinct from dates."""
+    """An authorized slice only; knowledge times remain distinct from dates."""
 
     dates: Sequence[str]
     symbols: Sequence[str]
@@ -111,6 +115,7 @@ class _Account:
     cost: float
     slippage: float
     policy: Mapping | None
+    legacy: bool = False
     transition: dict = field(default_factory=initial_transition_state)
 
     def equity(self, marks):
@@ -125,13 +130,19 @@ class _Account:
             return [], [], True
         receipt, fills, cash, shares, _ = legacy_v1.match_open_lot_day(
             day, signal, {}, prices, panel.bars, self.cash, self.shares, self.cost, self.slippage,
-            symbol_order=tuple(panel.symbols), lot_sizes=dict.fromkeys(panel.symbols, 100),
+            symbol_order=tuple(panel.symbols), lot_sizes=dict.fromkeys(panel.symbols, _LOT_SIZE),
             cost_policy=self.policy, stock_lots=self.lots, purpose_orders=orders,
         )
         if cash < 0:
             raise ValueError("Observed native account would borrow cash")
         self.cash, self.shares = cash, shares
-        return receipt["lot_orders"], fills, receipt["batch_complete"]
+        # An amount remainder smaller than a tradable lot is not an
+        # outstanding executable quantity. Other native failures still block.
+        rows = receipt["lot_orders"]
+        complete = receipt["batch_complete"] or (not self.legacy and all(
+            row["reason"] in (None, "lot_rounding_residual") and not row["shortfall_lots"] for row in rows
+        ))
+        return rows, fills, complete
 
     def match(self, panel, index, signal, intent, dependency_gaps, decision_targets):
         day = panel.dates[index]
@@ -144,12 +155,13 @@ class _Account:
             for symbol in panel.symbols
         })
         weights, fixed = intent.weights or {}, intent.fixed_amounts or {}
-        required = set(intent.purpose_orders or {}) if intent.purpose_orders else {
+        sparse = intent.purpose_orders or intent.target_amounts
+        required = set(sparse) if sparse else {
             s for s in panel.symbols if weights.get(s, 0) or self.shares[s] > _EPSILON or s in fixed
         }
         if decision_targets is not None:
             required &= decision_targets
-        sells, desired_buys, amount_budgets, explicit = {}, {}, {}, {}
+        sells, swing_sells, desired_buys, amount_budgets, explicit = {}, {}, {}, {}, {}
         for symbol in sorted(required):
             if symbol in dependency_gaps:
                 blocked[symbol] = "declared_history_input_missing"
@@ -163,16 +175,23 @@ class _Account:
             if symbol in fixed:
                 amount_budgets[symbol] = fixed[symbol]
                 continue
-            if not weights.get(symbol, 0):
+            if intent.target_amounts:
+                target = _LOT_SIZE * floor(intent.target_amounts[symbol] / price / _LOT_SIZE + _EPSILON)
+                delta = target - held
+            elif not weights.get(symbol, 0):
                 delta = -held
             elif opening_equity is None:
                 blocked[symbol] = "opening_equity_unavailable"
                 continue
             else:
-                target = 100 * floor(opening_equity * weights[symbol] / price / 100 + _EPSILON)
+                target = _LOT_SIZE * floor(opening_equity * weights[symbol] / price / _LOT_SIZE + _EPSILON)
                 delta = target - held
             if delta < -_EPSILON:
-                sells[symbol] = {"purpose": "core", "side": "sell", "amount": -delta * price}
+                core = -delta if self.legacy else min(-delta, self.lots.quantity(symbol, "core"))
+                if core:
+                    sells[symbol] = {"purpose": "core", "side": "sell", "amount": core * price}
+                if -delta > core:
+                    swing_sells[symbol] = {"purpose": "swing", "side": "sell", "amount": (-delta - core) * price}
             elif delta > _EPSILON:
                 desired_buys[symbol] = delta
 
@@ -180,10 +199,23 @@ class _Account:
             lot_orders, fills, complete = self._match_native(day, signal, explicit, prices, panel)
         else:
             sold_orders, sold, sold_complete = self._match_native(day, signal, sells, prices, panel)
-            envelopes = buy_envelopes(
-                day, desired_buys, prices, panel.bars, self.cash, self.cost, self.slippage, self.policy,
-                amount_budgets=amount_budgets,
-            )
+            if swing_sells:
+                rows, fills, ok = self._match_native(day, signal, swing_sells, prices, panel)
+                sold_orders.extend(rows)
+                sold.extend(fills)
+                sold_complete = sold_complete and ok
+            if amount_budgets and not self.legacy:
+                # The native matcher must see original buy budgets to distinguish
+                # unfunded lots from rounding. Let it scale the entire batch once.
+                envelopes = buy_costs(
+                    day, desired_buys, prices, panel.bars, self.cost, self.slippage, self.policy,
+                )
+                envelopes.update(amount_budgets)
+            else:
+                envelopes = buy_envelopes(
+                    day, desired_buys, prices, panel.bars, self.cash, self.cost, self.slippage, self.policy,
+                    amount_budgets=amount_budgets,
+                )
             buys = {symbol: {"purpose": "core", "side": "buy", "amount": amount}
                     for symbol, amount in envelopes.items() if amount > _EPSILON}
             bought_orders, bought, bought_complete = self._match_native(day, signal, buys, prices, panel)
@@ -214,6 +246,11 @@ class _Account:
         attempt = {"date": day, "signal_date": signal["date"], "purpose": intent.purpose,
                    "lot_orders": lot_orders, "expired": expired, "opening_eligibility": "unverified",
                    "batch_complete": complete, "zero_trade_satisfied": complete and not fills}
+        if not self.legacy:
+            attempt.update(
+                opening_prices={s: prices[s] for s in sorted(required) if s in prices},
+                fills=fills, shares=self.shares.copy(), cash=self.cash,
+            )
         self.transition = reduce_decision_state(self.transition, {
             "kind": "settled", "attempt": attempt, "signal_date": signal["date"],
             "target_weights": dict(weights), "purpose": intent.purpose,
@@ -272,66 +309,134 @@ def _close_marks(panel, index, cutoff):
     return {symbol: panel.mark(symbol, index, cutoff) for symbol in panel.symbols}
 
 
-def run_observed(
-    panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
-    transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None,
-):
-    """Replay one independent candidate or benchmark account on the same observed dates."""
-    account = _Account(initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
-                       transaction_cost_bps / 10_000, slippage_bps / 10_000, trading_cost_policy)
-    clock = observed_signal_clock(schedule)
-    count = history_counts.get("bars", 0)
-    other_inputs = sorted(history_counts.keys() - {"bars"})
-    series, signals, fills, attempts, skipped = [], [], [], [], []
-    months: Counter[str] = Counter()
-    retrospective = _RetrospectiveAccount()
-    evaluated_decisions = 0
-    open_next = state = construction_month = None
-    monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
-    for index, day in enumerate(panel.dates):
-        starting = account.shares.copy()
-        daily_fills = []
-        if open_next is not None:
-            attempt, daily_fills = account.match(panel, index, *open_next)
-            attempts.append(attempt)
-            fills.extend(daily_fills)
-            if monthly and construction_month is None and daily_fills:
-                construction_month = day[:7]
-            open_next = None  # Every signal has exactly one opening attempt.
-        # The reporting ledger values the settled day independently from the
-        # strategy's earlier signal clock. This ledger is never plugin input.
-        marks = _close_marks(panel, index, session_cutoff(day))
+class ObservedReplay:
+    """One serial, isolated account on a caller-authorized observed panel.
+
+    Both the batch driver and an incremental consumer use step(). Discard a
+    failed instance and replay its authorized input, never retry a half-day.
+    """
+
+    def __init__(
+        self, panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
+        transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None, legacy=False,
+        score_start: str | None = None, open_ended: bool = False, prior_authorized: bool = True,
+    ):
+        if not panel.dates or list(panel.dates) != sorted(set(panel.dates)):
+            raise ValueError("Observed sessions must be nonempty and strictly increasing")
+        if (decision is None) == (benchmark is None):
+            raise ValueError("Choose one candidate or benchmark per observed account")
+        self.panel = panel
+        self.open_ended = open_ended
+        self.initial_cash = initial_cash
+        self.account = _Account(
+            initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
+            transaction_cost_bps / 10_000, slippage_bps / 10_000, trading_cost_policy, legacy,
+        )
+        self.decision, self.groups, self.benchmark = decision, decision_groups, benchmark
+        self.clock = observed_signal_clock(schedule)
+        self.signal_note_key = None if legacy else (schedule or {}).get("signal_note_key")
+        self.settle_last_open = not legacy and (schedule or {}).get("settle_last_open") is True
+        self.count = history_counts.get("bars", 0)
+        self.other_inputs = sorted(history_counts.keys() - {"bars"})
+        self.series, self.signals, self.fills, self.attempts, self.skipped = [], [], [], [], []
+        self.months: Counter[str] = Counter()
+        self.retrospective = _RetrospectiveAccount()
+        self.evaluated = self.index = 0
+        self.pending = self.state = self.construction_month = None
+        self.failed = False
+        start = panel.dates.index(score_start) if score_start is not None else 0
+        self.sessions = panel.dates[start:]
+        if start:
+            # A supplied prefix is authorized history, never a portfolio to
+            # inherit. Only its final close can submit for the first opening.
+            self.index = start - 1
+            self.months.update(day[:7] for day in panel.dates[:self.index])
+            day = panel.dates[self.index]
+            _, inputs = panel.decision_inputs(self.index, observed_signal_cutoff(day, self.clock), 0)
+            if prior_authorized and inputs["same_session_bars"]:
+                self._close(day)
+            else:
+                self.months[day[:7]] += 1
+                reason = "no_timely_prior_close" if prior_authorized else "prior_close_not_authorized"
+                self.skipped.append({"date": day, "reason": reason})
+            self.index = start
+
+    def step(self):
+        """Settle the next opening, value the account, then request one close decision."""
+        if self.failed:
+            raise ValueError("Discard the interrupted account and replay from its authorized start")
+        if self.index == len(self.panel.dates):
+            raise StopIteration
+        self.failed = True
+        day = self.panel.dates[self.index]
+        attempt, fills = None, []
+        starting = self.account.shares.copy()
+        if self.pending is not None:
+            attempt, fills = self.account.match(self.panel, self.index, *self.pending)
+            self.attempts.append(attempt)
+            self.fills.extend(fills)
+            if self.construction_month is None and fills:
+                self.construction_month = day[:7]
+            self.pending = None  # Every signal has exactly one opening attempt.
+        point = self._value(day, starting, fills)
+        self.series.append(point)
+        before = len(self.skipped)
+        self._close(day)
+        snapshot = deepcopy({
+            "date": day, "equity": point, "attempt": attempt, "fills": fills,
+            "signal": self.pending[0] if self.pending is not None else None,
+            "strategy_state": self.state, "skipped_decisions": self.skipped[before:],
+        })
+        self.index += 1
+        self.failed = False
+        return snapshot
+
+    def _value(self, day, starting, fills):
+        # This ledger values the settled day independently of the earlier
+        # strategy signal cutoff. Never feed adjusted marks to the strategy.
+        account = self.account
+        marks = _close_marks(self.panel, self.index, session_cutoff(day))
         nav = account.equity({symbol: row["price"] for symbol, row in marks.items()})
-        retrospective.apply(starting, daily_fills, panel.adjusted_opens)
-        reviewed_nav, adjustment_gaps = retrospective.close(account, day, marks, daily_fills)
-        series.append({"date": day, "nav": nav, "retrospective_nav": reviewed_nav,
-                       "cash": account.cash, "shares": account.shares.copy(), "marks": marks,
-                       "valuation_gaps": sorted(s for s, n in account.shares.items()
-                                                if n > _EPSILON and marks[s]["price"] is None),
-                       "adjustment_gaps": sorted(adjustment_gaps)})
+        self.retrospective.apply(starting, fills, self.panel.adjusted_opens)
+        reviewed_nav, adjustment_gaps = self.retrospective.close(account, day, marks, fills)
+        return {
+            "date": day, "nav": nav, "retrospective_nav": reviewed_nav,
+            "cash": account.cash, "shares": account.shares.copy(), "marks": marks,
+            "valuation_gaps": sorted(s for s, n in account.shares.items() if n > _EPSILON and marks[s]["price"] is None),
+            "adjustment_gaps": sorted(adjustment_gaps),
+        }
+
+    def _close(self, day):
+        panel, index, account = self.panel, self.index, self.account
+        decision, decision_groups, benchmark = self.decision, self.groups, self.benchmark
+        monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
         month = day[:7]
-        months[month] += 1
-        if index + 1 == len(panel.dates):
-            continue
-        cutoff = observed_signal_cutoff(day, clock)
-        if cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
+        self.months[month] += 1
+        last_known = index + 1 == len(panel.dates)
+        terminal = last_known and not self.open_ended
+        if terminal and not (
+            self.settle_last_open and decision is not None and self.attempts and self.attempts[-1]["date"] == day
+        ):
+            return
+        cutoff = observed_signal_cutoff(day, self.clock)
+        if not last_known and cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
             raise ValueError("Observed signals must precede the next proxy opening")
         decision_targets = None
         if benchmark is not None:
-            emit = not signals or (monthly and months[month] == 1 and month != construction_month)
+            emit = not self.signals or (monthly and self.months[month] == 1 and month != self.construction_month)
             if not emit:
-                continue
+                return
             members = benchmark.constituents if monthly else (benchmark,)
             intent = TargetAllocationIntent(weights=dict.fromkeys(members, 1 / len(members)),
-                                            purpose="monthly" if signals else "initial", cycle=month)
+                                            purpose="monthly" if self.signals else "initial", cycle=month)
             missing = {}
         else:
-            history, inputs = panel.decision_inputs(index, cutoff, count)
+            history, inputs = panel.decision_inputs(index, cutoff, self.count)
             missing = inputs["missing_history_bars"]
-            if other_inputs or (decision_groups is None and count and len(missing) == len(panel.symbols)):
-                skipped.append({"date": day, "reason": "declared_input_unavailable",
-                                "unavailable": other_inputs or sorted(missing)})
-                continue
+            if self.other_inputs or (decision_groups is None and self.count and len(missing) == len(panel.symbols)):
+                self.skipped.append({"date": day, "reason": "declared_input_unavailable",
+                                "unavailable": self.other_inputs or sorted(missing)})
+                return
             native = account.transition
             week_start = index == 0 or date.fromisoformat(day).isocalendar()[:2] != date.fromisoformat(
                 panel.dates[index - 1]
@@ -340,7 +445,7 @@ def run_observed(
             signal_nav = account.equity({symbol: row["price"] for symbol, row in signal_marks.items()})
             context = DecisionContext(
                 signal_date=day, cash=account.cash, shares=account.shares, equity=signal_nav,
-                month_session=months[month], week_start=week_start,
+                month_session=self.months[month], week_start=week_start,
                 rebalance_anchor_date=native["rebalance_anchor_date"],
                 previous_order_attempted=native["previous_order_attempted"],
                 last_filled_target=native["last_filled_target"],
@@ -353,30 +458,64 @@ def run_observed(
                 calendar_cursors={"observed_inputs": inputs},
             )
             if decision_groups is None:
-                intent, state = decision(context, state, history=history)
+                intent, self.state = decision(context, self.state, history=history)
             else:
-                evaluated, intent, state, decision_targets = decision_groups.decide(
-                    decision, context, state, history, inputs, skipped,
+                evaluated, intent, self.state, decision_targets = decision_groups.decide(
+                    decision, context, self.state, history, inputs, self.skipped,
                 )
                 if not evaluated:
-                    continue
+                    return
                 missing = {}  # Required per-group history was already checked.
-        evaluated_decisions += 1
-        if intent.to_legacy() is not None:
-            signal = {"date": day, "decision_date": day, "execution_date": panel.dates[index + 1],
-                      **intent.to_legacy(), "target_weights": dict(intent.weights or {})}
+        if intent.assets - set(panel.symbols):
+            raise ValueError("Observed target outside the authorized universe")
+        self.evaluated += 1
+        if terminal:
+            # Consume the actual final opening feedback, but never fabricate
+            # a next session or emit an order beyond the authorized calendar.
+            return
+        order = intent.to_legacy()
+        if order is not None:
+            # A simulated account cannot know the next observed day at this close.
+            execution_date = None if self.open_ended else panel.dates[index + 1]
+            signal = {"date": day, "decision_date": day, "execution_date": execution_date,
+                      **order, "target_weights": dict(intent.weights or {})}
+            # Optional, non-authoritative explanation. Do not append a trace to
+            # the worker's bounded state or copy arbitrary state by default.
+            if self.signal_note_key and isinstance(self.state, Mapping):
+                note = self.state.get(self.signal_note_key)
+                if note is not None:
+                    signal["strategy_note"] = deepcopy(note)
             if decision_targets is not None:
                 signal["decision_targets"] = sorted(decision_targets)
-            signals.append(signal)
-            open_next = signal, intent, missing, decision_targets
-    raw_complete = evaluated_decisions > 0 and all(row["nav"] is not None for row in series)
-    complete = evaluated_decisions > 0 and all(row["retrospective_nav"] is not None for row in series)
-    return {
-        "signals": signals, "order_attempts": attempts, "fills": fills, "equity_curve": series,
-        "skipped_decisions": skipped, "evaluated_decisions": evaluated_decisions, "strategy_state": state,
-        "metrics": {
-            "raw_price_return": series[-1]["nav"] / initial_cash - 1 if raw_complete else None,
-            "total_return": series[-1]["retrospective_nav"] / initial_cash - 1 if complete else None,
-            "complete_interval": complete,
-        },
-    }
+            self.signals.append(signal)
+            self.pending = signal, intent, missing, decision_targets
+
+    def result(self):
+        """No partial run may claim full-period metrics."""
+        if self.failed or self.index != len(self.panel.dates):
+            raise ValueError("Observed replay has not finished")
+        raw_complete = self.evaluated > 0 and all(row["nav"] is not None for row in self.series)
+        complete = raw_complete and all(row["retrospective_nav"] is not None for row in self.series)
+        final = self.series[-1]
+        versions = {} if self.account.legacy else {
+            "execution_version": OBSERVED_EXECUTION, "valuation_version": OBSERVED_VALUATION,
+        }
+        return {
+            **versions,
+            "signals": self.signals, "order_attempts": self.attempts, "fills": self.fills,
+            "equity_curve": self.series, "skipped_decisions": self.skipped,
+            "evaluated_decisions": self.evaluated, "strategy_state": self.state,
+            "metrics": {
+                "raw_price_return": final["nav"] / self.initial_cash - 1 if raw_complete else None,
+                "total_return": final["retrospective_nav"] / self.initial_cash - 1 if complete else None,
+                "complete_interval": complete,
+            },
+        }
+
+
+def run_observed(panel: ObservedPanel, **options):
+    """Batch evaluation is the same day-by-day ledger with no second matcher."""
+    account = ObservedReplay(panel, **options)
+    for _ in account.sessions:
+        account.step()
+    return account.result()

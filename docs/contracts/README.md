@@ -2,6 +2,18 @@
 
 Contracts define pure data boundaries between modules so new strategies, data providers, knowledge tooling, and Shadow engines evolve independently without creating a third competing internal standard. Wherever possible, V2 contracts wrap or project existing verified schemas from `local_data.py`, `plugins.py`, `research_loop.py`, `shadow.py`, and ML4T.
 
+See [strategy compute environments](strategy-compute.md) for offline preparation,
+lock-bound code identity, and exact replay of frozen dependencies.
+
+For #196 observed daily use [ADR 0005](../adr/0005-v2-observed-daily.md),
+[observed Validation](#observed-validation-v2-daily-205) and the
+[Shadow account contract](observed-shadow.md). Batch 1 authority quotas
+and legacy feed references below do not apply to that path. The
+[display terms](../../GLOSSARY.md#v2-daily-language) in `display_labels`
+on Define, plan/sync, scan, runs and operator reports are CLI presentation
+only. Single-run receipts and canonical archived computations keep their
+original keys and identity rules.
+
 ## Batch 1 — Locked for Phase 0–1
 
 | Contract | Producer → Consumer | Required Semantics & Reuse Anchor |
@@ -69,6 +81,59 @@ and freeze their inputs; `to_json()` returns detached JSON primitives.
   deadline/provenance evidence and any blocking alerts, including when a higher
   priority lifecycle status takes precedence.
 
+### Observed daily ledger
+
+For `observed_union`, the trusted caller supplies only authorized sessions and
+bars to `ObservedPanel`. Each fresh `ObservedReplay` owns one empty account and
+one decision state. Pass the same prices, costs, clock and capital to the
+candidate and the independent benchmark. `run_observed` runs these same
+`step()` transitions to completion. A step returns the settled `equity` point,
+`attempt`, `fills`, next `signal`, `strategy_state` and skipped decisions.
+A failed step invalidates the instance; start again with the same frozen
+inputs. `result()` refuses an interrupted or unfinished interval.
+
+By default the first signal comes from the first eligible scoring close.
+When `score_start` is given, preceding dates in the **already authorized**
+panel are history, not scored days. Only the immediately preceding close, if
+timely at the frozen cutoff, can submit an intent for the first scoring
+opening. No trades, holdings or strategy state carry from another account.
+Without a next authorized opening the batch emits no further orders.
+Two optional observed `schedule_policy` fields support the
+[three-ETF threshold example](../../examples/threshold/README.md):
+
+- `settle_last_open: true` lets the candidate consume a final opening
+  attempt at that close. Preserve the returned state, discard any prospective
+  order, and never extend the calendar. By default there is no terminal call.
+- `signal_note_key` names a top-level strategy state field to copy, when
+  non-null, into each emitted signal as `strategy_note`. This is a strategy
+  explanation, **not** execution evidence. It cannot update the ledger or
+  replace an opening price. No note is copied by default.
+
+`observed-open-lot-v2` converts target weights and sparse absolute
+`target_amounts` at raw opening prices, flooring to 100-share lots. An omitted
+amount target leaves that position alone; zero exits it. `clear=True` is
+canonical CASH-only allocation. Portfolio reductions sell core then swing
+lots; native fees and slippage apply per order. Incremental `purpose_orders`
+still select one book per symbol and amount; legacy `fixed_amounts` remain buy
+budgets, not desired position values. For these buys, `lot_orders` retain
+the original `target_amount` and the pro-rata `allocated_amount`, even at
+zero cash. The executable lot count includes fees and slippage **before**
+cash scaling. A funding shortfall is `cash_constrained`; a
+remainder below one lot is not a failed executable target. A missing opening,
+an unfunded lot or an unfilled executable quantity never qualifies as a
+completed group. Orders expire after this single attempt.
+A partial basket can still have a complete return series. Missing required
+marks or adjusted endpoints suppress complete performance. The adjusted
+ledger never contributes spendable cash.
+
+Read `context.previous_order_attempted` once per distinct `date`: it includes
+`signal_date`, actual `fills`, `shares`, `cash`, `lot_orders`, `expired`,
+`batch_complete` and raw `opening_prices` for the requested legs with quotes,
+**including legs already at their target**. The last attempt remains visible
+on a hold. Never substitute a carried close for an absent open. Strategies,
+not the matcher, own retry counts and anchor policy. Checked pre-cycle
+replays preserve the historical v1 feedback and receipt layout.
+
 ### Development materialization and Discovery research
 
 `prajna_core.data.development.materialize_dev_build(data_root, build_id=...,
@@ -111,10 +176,51 @@ predate the strategy signal. If no such starting date exists, Discovery is
 blocked. The executable axis is cut once; the operator report separates
 `research_interval` from the Build's retrospective `common_interval` and `nav_start`.
 
+**Research cycle and display names.** The first full-strategy observed sync
+with a usable Discovery projection pins its Build, calendar, split receipt
+and projection for that strategy. Compatible strategies can reference the
+same immutable files but have independent cycle IDs. Subsequent ordinary
+sync reports current acquisition coverage alongside the **retained** research
+interval; an extension, correction, or strategy edit is not permission to
+split again. Only `sync --new-cycle` on the full package can open another
+cycle. The append-only operator index (`cycles --strategy NAME`) links each
+cycle to its predecessor and lists exact previous Validation sessions that
+remain in Validation (`dates`) or move to Discovery (`now_in_discovery`).
+Overlap records describe calendar exposure, not evidence that Validation
+has run. Changes to the signal clock or universe can make the original
+projection incompatible; restore the original configuration or explicitly
+open another cycle. Do not reinterpret an archived projection.
+
+The operator resolves a strategy name and exact cycle to one Discovery
+projection before entering the isolated worker. Neither the Build nor the
+overlap calendar is passed to the strategy. Completed comparison receipts
+record a display nickname, cycle, run name, UTC completion time, projection
+and research identity. Only the operator receipt binds the run and comparison
+digest to the full cycle ID: the ID commits to Validation data and does not
+belong in the Development report or its digest. `runs` checks both bindings;
+names are not execution identities. For pre-cycle reports it matches the
+comparison's strategy name and checks the original receipt's shared identity,
+projection and provenance, listing absent metadata in `not_recorded`. This
+does not verify an unrecorded report digest. Legacy projections remain usable
+by exact ID. These commands do not mutate legacy packages, Builds or receipts.
+
+For a pre-cycle standard-library run, use `discover --strategy <id>
+--dev-snapshot <original-id> --policy <original.json> --replay-run <old-name>
+--run <new-name>`. This is an operator-side reference to the original completed
+receipt and comparison, not a path or a switch to ignore a lock. It also works
+for older packages that explicitly persisted `observed_union`. The exact
+original inputs must reconstruct the recorded research identity before worker
+startup. OS isolation and projection checks still apply. Only a complete
+canonical match to the old report may publish a fresh receipt. Its selection
+digest binds `replay_of`, and `cycle_id` remains null: no later cycle is
+inferred from a shared projection. The old format did not record an interpreter
+fingerprint or full-report digest; this is reproduction, not an assertion of
+historical authenticity. Runs recorded with a lock require that original lock.
+
 Observed sync freezes the Strategy Package's `observed_signal_clock` into the
 Development identity and split receipt. The default is 15:31 Asia/Shanghai;
 configured after-close cutoffs from 15:00 to 23:59 in Asia/Shanghai are
-supported. Refresh the projection when changing this clock. Timely raw rows go
+supported. A changed clock requires an explicit new research cycle. Timely raw rows go
 in `bars`. Later-known raw data on an already eligible Development date can
 appear in `recovered_bars` only if known by Development's end. This table also
 holds ordinary same-day closes published after an explicitly earlier strategy
@@ -131,7 +237,9 @@ open; retained units keep their basis. This leaves the raw cash and holdings
 unchanged and preserves execution costs without crediting a second cash
 distribution. If an endpoint lacks adjustment evidence (including a legacy
 close-only projection), the affected full return and ranking stay unavailable.
-Observed projections remain ineligible for Formal Validation.
+An observed projection alone is never authority evidence. The legacy
+`formal_validation_eligible: false` flag still excludes it from the
+authority runner. See the separate observed Validation policy below.
 
 `ML4TResearchAdapter(path)` verifies the materialized digest and exposes detached
 Pandas `frame()` views. `features(lookback=...)` uses lagged, per-asset returns
@@ -253,6 +361,73 @@ completed-receipt replay. The schema alone does not establish trusted origin:
 knowledge intake must authenticate its caller. Phase 1 summaries are for human
 retrospective review in `knowledge/store/`, **not** Discovery Recall or
 automatic publication to `knowledge/published/`.
+
+### Named Discovery scans (#210)
+
+See [Discovery scans](discovery-scans.md) for parameter grids, immutable
+results, sensitivity, complete-interval checks and reuse provenance.
+
+### Observed Validation (V2 daily, #205)
+
+Use [the operator workflow](../../.github/skills/prajna-validation/SKILL.md)
+only in the private external workspace. This path supports both real and
+synthetic observed ETF Builds, including a monthly equal-weight benchmark.
+Synthetic evidence stays synthetic. Historical authority contracts below
+are unchanged. The operator authorizes access; an ID records which use was
+authorized and is not itself proof of the caller's identity.
+
+- **Freeze:** verify the exact run receipt, comparison, trusted cycle,
+  70/30 snapshot metadata and Discovery projection. Recompute the research
+  identity from sealed code, selected parameters, effective clock, actual
+  date axis, benchmark, dependencies, valuation and execution versions and
+  costs. Save the source bytes and immutable binding privately. No Validation
+  bars are opened. A changed live package cannot replace the frozen bytes.
+  The same binding is idempotent. Run and variant names do not change
+  economic identity. If another run maps to that candidate, reject the
+  conflicting freeze and identify the original run, variant and comparison
+  digest. Never relabel a candidate, receipt or release.
+- **Run:** restore the recorded dependency lock and preflight strategy
+  isolation. Durably record the use before reading the exact verified
+  Build and checking its Validation slice digest. Use only the frozen
+  research calendar and the shared daily observed replay. Both accounts
+  start flat with independent initial cash. The final authorized Discovery
+  close can signal for the first scoring open; the strategy only receives
+  its declared point-in-time history and current raw inputs. Only Validation
+  dates appear in the scored curves.
+- **Report:** keep full, content-addressed operator records in
+  `PrajnaData/trusted_store/`, never in Discovery or knowledge intake.
+  A completed receipt binds the candidate, split, authorization and both
+  explanatory ledgers. Normal expiries and underperformance do not veto
+  completion. Missing holding marks or retrospective adjustments prevent
+  a complete comparison, including when a later day recovers. A diagnostic
+  report ID is not a completed receipt. A failed execution retains its use
+  without publishing a success. Retry with the same authorization ID.
+
+#### Operator use history and release (#206)
+
+For the observed policy only, `history --candidate` lists uses in reservation
+order within the same strategy and data kind, across variants and cycles.
+Each use identifies its frozen Discovery run, variant and comparison digest.
+Unlike a calendar-only cycle overlap, this history includes only committed
+uses, including reserved failures. Exact intersections are sets of observed
+sessions, not elapsed days. `run` checks this history and reserves under a
+single writer lock. A new overlapping use requires acknowledgment, not
+a quota override. The new report binds its original use number and overlap
+warnings. A retry keeps the same authorization and warning history, even
+after other uses. Budget changes cannot expand data permissions.
+
+`admit` requires a separate human confirmation binding one completed
+receipt to its exact frozen candidate. Eligibility is full-period strategy
+and benchmark evidence, not a return threshold. The immutable
+`StrategyRelease` also binds the operator, approval ID and trusted UTC
+admission time. Its provenance comes from the frozen evidence; synthetic
+cannot become real. An admission ID cannot move to another version.
+`ObservedStore.release(release_id)` verifies that chain before handing off
+the approved version. Shadow must restore its frozen bundle, never resolve
+the latest mutable strategy by name. A Validation or release ID records an
+operator decision, not authentication. Discovery receives neither.
+See [observed Shadow accounts](observed-shadow.md) for the operator-only
+release-to-ledger handoff and separate replay and forward projections.
 
 ### Formal Trailing Validation and Human Admission (P1-T7)
 

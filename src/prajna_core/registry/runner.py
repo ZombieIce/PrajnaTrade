@@ -9,8 +9,10 @@ import sys
 import sysconfig
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
 
 from prajna_core import contracts
 from prajna_core.contracts import DecisionContext, StrategyCodeIdentity, TargetAllocationIntent
@@ -25,32 +27,52 @@ from prajna_core.contracts.schema import (
 )
 
 from .packages import StrategyPackage, entrypoint_parts
+from .worker_protocol import PluginExecutionError, ReplayChannel
 
 
 class IsolationUnavailable(ValueError):
     """The host cannot establish the required OS boundary; execution is refused."""
 
 
-class PluginExecutionError(ValueError):
-    """A fixed-code failure without plugin logs or private exception details."""
-
-
 @dataclass(frozen=True, slots=True)
 class RunnerLimits:
     wall_seconds: float = 10
-    cpu_seconds: int = 5
+    cpu_seconds: float = 5
     input_bytes: int = 4 * 1024 * 1024
     output_bytes: int = 128 * 1024
+    init_seconds: float = 120
+    total_seconds: float = 1800
+    init_cpu_seconds: float = 12
+    memory_bytes: int = 1024 * 1024 * 1024
+    state_bytes: int = 64 * 1024
+
+    @classmethod
+    def compute_defaults(cls):
+        # The first decision can still lazily load scientific libraries.
+        return cls(wall_seconds=100, cpu_seconds=12)
+
+    @classmethod
+    def parse_overrides(cls, raw: str | None) -> dict:
+        """Accept only explicit resource settings, never arbitrary worker options."""
+        if raw is None:
+            return {}
+        try:
+            settings = json.loads(raw)
+            cls(**settings)
+            return settings
+        except (TypeError, ValueError):
+            raise ValueError("Invalid --worker-limits: use a JSON object of positive worker limits") from None
 
     def __post_init__(self):
         if (
-            not isinstance(self.wall_seconds, (int, float))
-            or not math.isfinite(self.wall_seconds) or self.wall_seconds <= 0
-            or any(type(value) is not int or value <= 0 for value in (
-                self.cpu_seconds, self.input_bytes, self.output_bytes,
+            any(type(value) not in (int, float) or not 0 < value <= 86_400 for value in (
+                self.wall_seconds, self.init_seconds, self.total_seconds, self.cpu_seconds, self.init_cpu_seconds,
+            ))
+            or any(type(value) is not int or not 0 < value < 2**63 for value in (
+                self.memory_bytes, self.state_bytes, self.input_bytes, self.output_bytes,
             ))
         ):
-            raise ValueError("Runner limits must be finite and positive")
+            raise ValueError("Runner limits must be positive; clock limits cannot exceed 86400 seconds")
 
 
 def inject_history(
@@ -108,13 +130,15 @@ def _require_backend() -> str:
     return library
 
 
-def _profile(stage: Path, output: Path) -> str:
+def _profile(stage: Path, output: Path | None, library: Path | None) -> str:
     read_roots = {
         stage,
         Path(sysconfig.get_path("stdlib")).resolve(),
         Path(sysconfig.get_config_var("DESTSHARED")).resolve(),
         Path("/usr/lib"), Path("/System/Library"),
     }
+    if library is not None:
+        read_roots.add(library)
     reads = "\n".join(
         f"(allow file-read-data (require-all (subpath {json.dumps(str(path))}) "
         '(require-not (regex #"/(site-packages|dist-packages)(/|$)"))))'
@@ -123,13 +147,17 @@ def _profile(stage: Path, output: Path) -> str:
     return (
         "(version 1)\n(deny default)\n(allow file-read-metadata)\n"
         "(allow sysctl-read)\n" + reads
-        + f"\n(allow file-write-data (literal {json.dumps(str(output))}))\n"
+        + (f"\n(allow file-write-data (literal {json.dumps(str(output))}))\n" if output else "")
     )
 
 
 class RestrictedRunner:
-    def __init__(self, limits: RunnerLimits = RunnerLimits()):
-        self.limits = limits
+    def __init__(self, limits: RunnerLimits | None = None, *, on_decision=None):
+        self.on_decision = on_decision
+        self.limits = limits or RunnerLimits()
+        self._compute_limits = limits or RunnerLimits.compute_defaults()
+        self.stats = {}
+        self.preflight_passed = False
 
     def check_available(self) -> None:
         self._invoke(None, {"operation": "probe"})
@@ -172,6 +200,10 @@ class RestrictedRunner:
             frozen_object(canonical, "parameters")
         ):
             raise PluginExecutionError("parameter_normalization_mismatch")
+        return self._decision(package, response)
+
+    @staticmethod
+    def _decision(package, response):
         try:
             intent = response["intent"]
             if intent is None:
@@ -184,16 +216,23 @@ class RestrictedRunner:
         except (KeyError, TypeError, ValueError):
             raise PluginExecutionError("invalid_decision_response") from None
         symbols = {symbol for item in package.manifest.data_requirements for symbol in item.universe}
-        if (
-            (intent.weights and set(intent.weights) - {*symbols, "CASH"})
-            or (intent.fixed_amounts and set(intent.fixed_amounts) - symbols)
-            or (intent.purpose_orders and set(intent.purpose_orders) - symbols)
-        ):
+        if intent.assets - symbols:
             raise PluginExecutionError("decision_outside_universe")
         return intent, state
 
-    def _invoke(self, package: StrategyPackage | None, request: dict) -> dict:
+    @staticmethod
+    def _environment():
+        return {
+            "PYTHONHASHSEED": "0", "LC_ALL": "C", "JOBLIB_MULTIPROCESSING": "0",
+            "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+            "VECLIB_MAXIMUM_THREADS": "1", "POLARS_MAX_THREADS": "1",
+        }
+
+    @contextmanager
+    def _stage(self, package, request):
         library = _require_backend()
+        compute = package.verified_library() if package is not None else None
+        limits = self._compute_limits if compute else self.limits
         with tempfile.TemporaryDirectory(prefix="prajna-plugin-") as directory:
             stage = Path(directory).resolve()
             runtime = stage / "runtime/prajna_core"
@@ -218,37 +257,95 @@ class RestrictedRunner:
                 output = stage / "response.json"
                 request.update({
                     "runtime": str(runtime.parent), "bundle": str(bundle),
-                    "sandbox_library": library, "profile": _profile(stage, output),
+                    "sandbox_library": library,
+                    "profile": _profile(stage, None if request["operation"] == "replay" else output, compute),
+                    "compute": str(compute) if compute else None,
                     "canary": str(Path(canary.name).resolve()),
-                    "cpu_seconds": self.limits.cpu_seconds, "output_bytes": self.limits.output_bytes,
+                    "cpu_seconds": math.ceil(limits.cpu_seconds), "output_bytes": limits.output_bytes,
                 })
-                wire = json.dumps(request, allow_nan=False).encode("utf-8")
-                if len(wire) > self.limits.input_bytes:
-                    raise ValueError("Plugin input exceeds limit")
-                with output.open("wb") as stream:
-                    try:
-                        result = subprocess.run(
-                            [sys.executable, "-I", "-S", str(Path(__file__).with_name("_worker.py"))],
-                            input=wire, stdout=stream, stderr=subprocess.DEVNULL,
-                            cwd=stage, env={"PYTHONHASHSEED": "0", "LC_ALL": "C"},
-                            close_fds=True, timeout=self.limits.wall_seconds, check=False,
-                        )
-                    except subprocess.TimeoutExpired:
-                        raise PluginExecutionError("plugin_timeout") from None
-                if result.returncode:
-                    raise PluginExecutionError("plugin_worker_failed")
-                with output.open("rb") as stream:
-                    raw = stream.read(self.limits.output_bytes + 1)
-                if len(raw) > self.limits.output_bytes:
-                    raise PluginExecutionError("plugin_output_limit")
+                yield stage, output, limits
+
+    @contextmanager
+    def replay(self, package, parameters, *, expected_identity, observed_sparse_bars=False):
+        """Start a new restricted process, even when the same runner or lock is reused."""
+        if package.identity(parameters) != expected_identity:
+            raise ValueError("StrategyCodeIdentity changed; prior approval cannot be reused")
+        canonical = package.normalized_parameters(parameters)
+        request = {"operation": "replay", "parameters": canonical}
+        self.preflight_passed = False
+        self.stats = {}
+        started = monotonic()
+        with self._stage(package, request) as (stage, _, limits):
+            request["cpu_seconds"] = math.ceil(limits.total_seconds)
+            with subprocess.Popen(
+                [sys.executable, "-I", "-S", str(Path(__file__).with_name("_worker.py"))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                cwd=stage, env=self._environment(), close_fds=True, bufsize=0,
+            ) as process:
                 try:
-                    response = json.loads(raw)
-                except (ValueError, UnicodeError):
-                    raise PluginExecutionError("invalid_worker_response") from None
-                if not isinstance(response, dict):
-                    raise PluginExecutionError("invalid_worker_response")
-                if response.get("status") == "isolation_unavailable":
-                    raise IsolationUnavailable("OS plugin isolation unavailable: preflight failed")
-                if response.get("status") != "ok":
-                    raise PluginExecutionError("plugin_execution_failed")
-                return response
+                    channel = ReplayChannel(process, limits, started)
+                    self.stats = channel.stats
+                    hello = channel.exchange(request)
+                    if hello.get("status") == "isolation_unavailable":
+                        raise IsolationUnavailable("OS plugin isolation unavailable: preflight failed")
+                    if hello != {"status": "ready"}:
+                        raise PluginExecutionError("plugin_worker_failed")
+                    self.preflight_passed = True
+                    response = channel.exchange({"operation": "load"})
+                    if response.get("status") != "ok" or digest(response.get("parameters")) != digest(canonical):
+                        raise PluginExecutionError("plugin_execution_failed")
+
+                    def decide(context, state, *, history=None):
+                        if self.on_decision is not None:
+                            self.on_decision(context.signal_date)
+                        context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
+                        state = json_value(freeze_json(state))
+                        channel.check_state(state)
+                        result = channel.exchange({"context": context.to_json(), "state": state},
+                                                  day=context.signal_date)
+                        if result.get("status") != "ok":
+                            raise PluginExecutionError("plugin_execution_failed")
+                        intent, state = self._decision(package, result)
+                        view = context.calendar_cursors.get("observed_inputs", {})
+                        channel.check_state(state, group=view.get("decision_group"))
+                        return intent, state
+
+                    yield decide
+                    channel.check_usage()
+                finally:
+                    process.kill()
+                    process.wait()
+                    self.stats["total_seconds"] = monotonic() - started
+
+    def _invoke(self, package: StrategyPackage | None, request: dict) -> dict:
+        with self._stage(package, request) as (stage, output, limits):
+            wire = json.dumps(request, allow_nan=False).encode("utf-8")
+            if len(wire) > limits.input_bytes:
+                raise ValueError("Plugin input exceeds limit")
+            with output.open("wb") as stream:
+                try:
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-S", str(Path(__file__).with_name("_worker.py"))],
+                        input=wire, stdout=stream, stderr=subprocess.DEVNULL,
+                        cwd=stage, env=self._environment(),
+                        close_fds=True, timeout=limits.wall_seconds, check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise PluginExecutionError("plugin_timeout") from None
+            if result.returncode:
+                raise PluginExecutionError("plugin_worker_failed")
+            with output.open("rb") as stream:
+                raw = stream.read(limits.output_bytes + 1)
+            if len(raw) > limits.output_bytes:
+                raise PluginExecutionError("plugin_output_limit")
+            try:
+                response = json.loads(raw)
+            except (ValueError, UnicodeError):
+                raise PluginExecutionError("invalid_worker_response") from None
+            if not isinstance(response, dict):
+                raise PluginExecutionError("invalid_worker_response")
+            if response.get("status") == "isolation_unavailable":
+                raise IsolationUnavailable("OS plugin isolation unavailable: preflight failed")
+            if response.get("status") != "ok":
+                raise PluginExecutionError("plugin_execution_failed")
+            return response

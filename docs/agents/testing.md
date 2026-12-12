@@ -33,6 +33,29 @@ without optional dependencies and constructs a native ML4T DataFeed when
 `scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
+For #197, run the public `prajna-data discover` recovery checks on a supported
+macOS host with `scripts/test.sh tests/test_v2_observed_discovery.py -k
+'authorized_host or script_preflight or script_error'`. The synthetic loopback
+fixture supplies the Discovery projection. A nested client refuses the second
+OS sandbox; only the test caller retries the identical command on the host.
+It checks distinct boundary diagnostics, empty-run cleanup, protected partial
+outputs, and byte-identical monthly comparisons across authorized runs. Keep
+the permission-matrix and trailing-perturbation checks above in the same gate.
+
+For #202, the same file's `replays_legacy_policy` and `explicit_flat_fee`
+tests compare old stdlib-only Discovery against explicit zero slippage and
+check the new locked defaults separately. They reconcile both synthetic
+ledgers against a CNY 20 minimum fee and a one-run flat zero override.
+`tests/test_v2_legacy_discovery.py` checks the explicit-axis case against
+`tests/fixtures/issue202/{base,comparison}.json` from `6d95dbf`. To regenerate
+on that revision, use its Define with the test pool as both universe and
+benchmark and `--frequency 1d`; append `date_axis: observed_union` to the
+first requirement. Use the test's synthetic loopback, interval and collection
+instant with `sync --date-axis observed_union`; run its original policy under
+`discover --run base` on the reported projection. Keep the operator receipt
+and comparison unedited. The test also checks that a normal new run remains
+lock-bound and that divergent results do not publish.
+
 A single test file, without the wrapper:
 
 ```bash
@@ -49,12 +72,18 @@ server, run that test on the host or use the full CI result for the same commit.
 ## V2 import boundaries and packaging
 
 V2 setup coverage lives in `tests/test_workspace_setup.py` at
-`python -m prajna_core.workspace init|verify` (installed as `prajna-setup`).
+`python -m prajna_core.workspace init|verify|repair|upgrade` (installed as `prajna-setup`).
 Offline fixtures use a pinned local Git repository and a real synthetic
 PEP 517 wheel with `uv sync --locked`; no market data or external network is
 required. Cases cover fresh bootstrap, compatible private sentinels, root and
 skill conflicts, revision mismatch, target environment corruption and read-only
-JSON verification. Its `isolation` case requires a non-nested macOS host.
+JSON verification. A synthetic loopback covers first sync after tightening
+existing 0755 storage, plus saved projection checks. Repair tests compare
+permissions and file identities, and protect unrelated links and modified paths.
+Upgrade covers allowlisted registrations, preservation of user links and old
+locks, failed install and retry, and opt-in migration with registry identity
+reproduction. Its `isolation` case uses two installed wheels to replay one
+synthetic Discovery projection on a non-nested macOS host.
 See [workspace setup](../workspace-setup.md) for root precedence, receipt semantics
 and separate Codex/Copilot fresh-session discovery checks. `uv` is required for
 these tests.
@@ -147,6 +176,16 @@ Spawned-process tests exercise abrupt death after debit and a concurrent
 last-slot race; all state and data are synthetic and owned by each test.
 
 ## V2 Formal Trailing Validation and Human Admission (#168)
+
+`tests/test_v2_observed_validation.py` exercises #205's operator CLI on an
+isolated synthetic three-ETF workspace. It covers metadata-only freeze, locked
+prior-close warmup, expired legs, actual monthly rebalancing, incomplete
+valuation after a six-session gap, a failed restricted worker and denial of
+Discovery access to operator records. #206 adds interrupted-use recovery,
+17-to-20-session cycle overlap, operator acknowledgment, admission of
+a completed underperformer, refusal of incomplete evidence and an edited
+strategy requiring separate Validation and approval. No real ETF archive or operator
+Validation authorization is used.
 
 `tests/test_v2_formal_validation.py` exercises the demo package through the
 real macOS restricted runner and A-share replay. It verifies debit-before-read,
@@ -1057,3 +1096,39 @@ independent openings, order and lot settlement, point-in-time visibility,
 dividends and tax, private state, and commit recovery. See the [synthetic
 acceptance record](../acceptance/issue-124-synthetic.md) for the calculation,
 replay commands and scope of the result.
+
+## Discovery scans (#210)
+
+`tests/test_v2_discovery_scan.py` uses public commands, loopback synthetic
+ETF bars and native isolated workers. It covers 10 values, a 27-point grid,
+the four threshold ledgers, one failed sibling, incomplete marks, selected
+parameter freezing and exact reuse versus tampered evidence or changed fees.
+
+## Discovery scheduling (#211)
+
+`tests/test_v2_scan_schedule.py` uses only synthetic public CLI flows on
+the native isolation host. It compares byte-identical daily ledgers from
+independent serial/parallel workspaces, exercises live progress and cancellation,
+resumes 70/100 with exactly 30 new launches, and rejects policy drift, a
+damaged ledger and impossible memory admission.
+
+## Observed simulated accounts (#213)
+
+`tests/test_v2_shadow_account.py` runs the operator CLI with loopback synthetic
+data, two separately approved versions, and actual restricted workers. It
+checks denied starts, flat funding, independent benchmark and strategy lots,
+old code restoration, replay provenance, undated pending intent and committed
+state. `tests/test_v2_observed_daily.py` covers an unauthorized prior close.
+These are not real forward performance or real ETF acceptance.
+
+## Observed daily catch-up (#214)
+
+Run `scripts/test.sh tests/test_v2_shadow_update.py -q` on a native isolation
+host. Synthetic 511260 / 513300 / 518880 start in a November-only workspace.
+A simulated 2026-11-30 admission precedes nine daily observation releases
+through December 11. December 12 repeats without an invented session. Compare
+both account ledgers with missed-run catch-up. Two identical state-budget
+faults after two partial openings must leave exactly one A5 retry and pending
+intent; recovery must match the uninterrupted ledger digest. Also check stale
+Builds, missing common coverage, historical cutoffs, provider retries and
+the unchanged research cycle. No real market or forward evidence is produced.

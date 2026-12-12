@@ -11,7 +11,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 | Module | Responsibility | Implementation |
 | --- | --- | --- |
 | **Research Layer** | Hypothesis, factors, CV/diagnostics, backtest exploration | Native `ml4t-*` skills & libraries + thin `prajna-*` skills |
-| **Shared Data Lake** | Evidence archiving, immutable Parquet builds, Dev slicing | `local_data.py` Parquet kernel + `a-stock-data` adapters |
+| **Shared Data Lake** | Evidence archiving, immutable Builds, Discovery projections | Separate observed and authority paths with `a-stock-data` adapters |
 | **Strategy Packages** | Self-contained strategies (`manifest.yaml`, code, configs) | External `PrajnaStrategies/` + synthetic template in repo |
 | **Research Knowledge Base** | Cumulative `E0–E4` hypotheses, findings & playbooks | External non-Git store; strict `E3/E4` programmatic redaction |
 | **Strategy Manager** | Multi-strategy requirement dedup & batch scheduling | `src/prajna_core/` Strangler-Fig modules (Phase 2–4) |
@@ -21,13 +21,16 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 
 1. **`PrajnaTrade/` (Public Git):** Platform core (`src/prajna_core/`), frozen V1 engine (`src/prajnatrade/`), contracts, skills, tests, and one synthetic template strategy (`examples/strategies/demo_template/`). No private alpha or personal research artifacts.
 2. **`PrajnaStrategies/` (External Private Workspace):** Real strategy packages (`--strategies-root`), sealed via `CandidateDigest` before Validation and `StrategyRelease` after human admission.
-3. **`PrajnaData/` (External Private Data & Research, outside Git):** `market_data/`, `trusted_store/` (30% trailing data & quotas), `shadow_ledgers/`, `research_runs/`, and `knowledge/`.
+3. **`PrajnaData/` (External Private Data & Research, outside Git):** `market_data/`, `trusted_store/` (Validation data & usage records), `shadow_ledgers/`, `research_runs/`, and `knowledge/`.
 
 ## Research & Governance Flow
 
-`Discovery (70% Development + ML4T)` → `Formal Trailing Validation (30% Trailing, Programmatic Boundary)` → `Human Admission` → `Shadow Live (Isolated Per-Release Ledgers)`
+`Discovery (70% Discovery 数据)` → `Validation (30% Validation 数据, isolated)` → `Human Admission` → `Shadow Live (Isolated Per-Release Ledgers)`
 
-- **Single-cut 70/30 boundary:** Discovery runs freely on materialized Development views; Validation & Shadow execute under a trusted orchestrator with plugins isolated in a restricted execution identity.
+- **Single-cut 70/30 boundary:** Discovery uses only the materialized research projection. Strategy code (策略代码) runs in isolation. Daily updates never move a cycle's cut.
+- **Observed daily policy in this revision:** observations do not certify exchange coverage or opening eligibility. Record Validation usage and acknowledge repeats on overlap. Complete, explainable candidate and benchmark results plus a valid receipt allow human admission regardless of returns. Replay is not forward performance.
+- **Compatibility:** omitted archived date axes still mean `authority`, with original quotas, keys and calculations. [Verify your pin](docs/workspace-setup.md) before using the new workflow.
+- **Default skills:** `prajna-define`, `prajna-data`, `prajna-research`, `prajna-validation` and `prajna-shadow`. `prajna-retro` is optional. V1 has a separate entry point.
 - **A-share invariants:** Preserves [ADR 0002](docs/adr/0002-actual-daily-open-execution.md) (`actual-open-v1`) and [ADR 0003](docs/adr/0003-suspended-holding-carry-forward-valuation.md) (`carry-forward-suspended-v1`); whole-lot sizing applies strictly to A-share markets.
 
 ### Define a strategy
@@ -36,7 +39,11 @@ Start with the project [prajna-define skill](.github/skills/prajna-define/SKILL.
 confirm an ETF pool and daily frequency (`1d`), preview the manifest, then
 explicitly confirm creation in an external Strategy Workspace. No manual dates,
 warmup or research brief are required. The cash-only starter requests automatic
-history; coverage stays unknown until evidence-based acquisition resolves it.
+history on `observed_union`; coverage stays unknown until evidence-based
+acquisition resolves it. A single symbol defaults to buy-and-hold. Larger
+pools default to the entire monthly equal-weight basket, independently of the
+strategy code. Review the [effective settings and override order](.github/skills/prajna-define/SKILL.md#configuration)
+before confirming.
 A [reproducible synthetic package](examples/define/etf_daily/manifest.yaml)
 demonstrates the public command and Registry handoff without market data.
 
@@ -62,7 +69,7 @@ scripts/test.sh full   # full suite
 
 - **V2 Workspace Setup:** [Pinned bootstrap, verification and project skills](docs/workspace-setup.md)
 - **V2 Architecture:** [docs/architecture/v2-overview.md](docs/architecture/v2-overview.md)
-- **Architecture Decision (V2):** [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md)
+- **Architecture Decision (V2):** [ADR 0004](docs/adr/0004-v2-architecture-and-boundaries.md) · [ADR 0005](docs/adr/0005-v2-observed-daily.md) · [Conflict index](docs/adr/README.md)
 - **Unified Contracts:** [docs/contracts/README.md](docs/contracts/README.md)
 - **Domain Glossary:** [GLOSSARY.md](GLOSSARY.md)
 - **Coding Standards & Testing:** [CODING_STANDARDS.md](CODING_STANDARDS.md) · [docs/agents/testing.md](docs/agents/testing.md)
