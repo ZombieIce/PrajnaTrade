@@ -130,10 +130,14 @@ The operator resolves a strategy name and exact cycle to one Discovery
 projection before entering the isolated worker. Neither the Build nor the
 overlap calendar is passed to the strategy. Completed comparison receipts
 record a display nickname, cycle, run name, UTC completion time, projection
-and research identity. `runs` lists matching receipts and checks the report
-digest; names are not execution identities. Legacy projections without
-cycle bindings remain usable by exact ID. These commands do not mutate
-legacy packages, Builds or receipts.
+and research identity. Only the operator receipt binds the run and comparison
+digest to the full cycle ID: the ID commits to Validation data and does not
+belong in the Development report or its digest. `runs` checks both bindings;
+names are not execution identities. For pre-cycle reports it matches the
+comparison's strategy name and checks the original receipt's shared identity,
+projection and provenance, listing absent metadata in `not_recorded`. This
+does not verify an unrecorded report digest. Legacy projections remain usable
+by exact ID. These commands do not mutate legacy packages, Builds or receipts.
 
 Observed sync freezes the Strategy Package's `observed_signal_clock` into the
 Development identity and split receipt. The default is 15:31 Asia/Shanghai;
