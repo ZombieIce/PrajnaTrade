@@ -144,3 +144,84 @@ def test_resume_reuses_a_single_explicit_cycle_request(observed_discovery):
     assert retry.returncode == 0 and json.loads(retry.stdout)["cycle_id"] == second["cycle_id"]
     listing = module_cli(DATA, "cycles", "--strategy", "single", cwd=workspace)
     assert len(json.loads(listing.stdout)["cycles"]) == 2
+
+
+@pytest.mark.isolation
+@MACOS
+def test_same_development_different_trailing_preserves_discovery_bytes(observed_discovery):
+    workspace, provider = observed_discovery
+    first = sync(workspace, provider, DAYS[15])
+    second = sync(workspace, provider, DAYS[16], "--new-cycle")
+    assert first["development"] == second["development"]
+    assert first["research_interval"]["end"] != second["research_interval"]["end"]
+    assert first["build_id"] != second["build_id"]
+    assert first["cycle_id"] != second["cycle_id"]
+    assert first["dev_snapshot_id"] == second["dev_snapshot_id"]
+    reports, digests = [], []
+    for name, cycle in (("before", first), ("after", second)):
+        args = ("--strategy", "single", "--cycle", cycle["cycle_id"], "--run", name)
+        result = module_cli(DATA, "discover", *args, cwd=workspace)
+        assert result.returncode == 0, result.stdout
+        receipt = json.loads(result.stdout)
+        assert receipt["cycle_id"] == cycle["cycle_id"]
+        digests.append(receipt["comparison_digest"])
+        report = workspace / f"PrajnaData/research_runs/{name}/comparison.json"
+        reports.append(report.read_bytes())
+        lookup = module_cli(DATA, "runs", *args, cwd=workspace)
+        assert json.loads(lookup.stdout)["runs"] == [receipt]
+    assert reports[0] == reports[1]
+    assert digests[0] == digests[1]
+    assert first["cycle_id"].encode() not in reports[0]
+    assert b"validation_overlap" not in reports[0]
+
+    # Identical projections and comparisons do not make the two operator selections interchangeable.
+    path = workspace / "PrajnaData/research_receipts/after.json"
+    path.write_text(json.dumps({**receipt, "cycle_id": first["cycle_id"]}))
+    changed = module_cli(DATA, "runs", "--strategy", "single", "--run", "after", cwd=workspace)
+    assert changed.returncode == 2 and "receipt" in json.loads(changed.stdout)["error"]
+    path.write_text(json.dumps({k: v for k, v in receipt.items() if k != "cycle_id"}))
+    missing = module_cli(DATA, "runs", "--strategy", "single", "--run", "after", cwd=workspace)
+    assert missing.returncode == 2 and "receipt" in json.loads(missing.stdout)["error"]
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_pre_cycle_lookup_uses_the_original_comparison_without_inventing_metadata(tmp_path, observed):
+    # 6d95dbf wrote the strategy name only to comparison.json, not to its operator receipt.
+    data = tmp_path / "PrajnaData"
+    receipt = data / "research_receipts/base.json"
+    report = data / "research_runs/base/comparison.json"
+    receipt.parent.mkdir(parents=True)
+    report.parent.mkdir(parents=True)
+    shared = {
+        "scope": "development", "data_kind": "synthetic",
+        "dev_snapshot_id": "a" * 64, "research_identity": "b" * 64,
+    }
+    if observed:
+        shared.update(date_axis="observed_union", formal_validation_eligible=False)
+    old = {**shared, "research_run": "base", "status": "completed", "report": "comparison.json"}
+    comparison = {**shared, "strategy_id": "etf_daily", "scoring_sessions": DAYS[:11],
+                  "candidate": {}, "benchmark": {}}
+    receipt.write_text(json.dumps(old))
+    report.write_text(json.dumps(comparison))
+    # A completed script receipt has no comparison. It cannot claim any strategy.
+    script = {k: v for k, v in old.items() if k not in ("report", "research_identity")}
+    receipt.with_name("script.json").write_text(json.dumps({**script, "research_run": "script"}))
+
+    def runs(strategy, *args):
+        result = module_cli(DATA, "runs", "--strategy", strategy, *args, cwd=tmp_path)
+        assert result.returncode == 0, result.stdout
+        return json.loads(result.stdout)["runs"]
+
+    found, = runs("etf_daily", "--run", "base")
+    assert found["research_identity"] == shared["research_identity"]
+    assert found["strategy_id"] == "etf_daily" and found["strategy_id_source"] == "comparison.json"
+    assert {"variant", "cycle_id", "completed_at", "comparison_digest", "environment_lock"} <= set(found["not_recorded"])
+    assert runs("etf_daily") == [found]
+    assert runs("other") == []
+    assert runs("etf_daily", "--variant", "default") == []
+    assert runs("etf_daily", "--cycle", "a" * 64) == []
+    assert receipt.read_text() == json.dumps(old)
+    assert report.read_text() == json.dumps(comparison)
+    report.write_text(json.dumps({**comparison, "research_identity": "c" * 64}))
+    altered = module_cli(DATA, "runs", "--strategy", "etf_daily", "--run", "base", cwd=tmp_path)
+    assert altered.returncode == 2 and "receipt" in json.loads(altered.stdout)["error"]

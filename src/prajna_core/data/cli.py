@@ -160,6 +160,7 @@ def _discover(roots, args) -> dict:
         if parent.resolve() != parent or any((path / ".git").exists() for path in (parent, *parent.parents)):
             raise ValueError("Discovery roots must be direct directories outside Git.")
     if args.strategy is not None:
+        from prajna_core.data.research_cycles import selection_digest
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.registry.compute import prepare_environment
 
@@ -194,8 +195,9 @@ def _discover(roots, args) -> dict:
     receipt = {"data_ready": True, "scope": "development", "data_kind": kind,
                "dev_snapshot_id": args.dev_snapshot, "research_run": args.run}
     if args.strategy is not None:
-        labels = {"strategy_id": args.strategy, "variant": args.variant or "default", "cycle_id": args.cycle}
-        receipt.update(labels)
+        # The full cycle identity commits to Validation data. Only the operator can see it.
+        labels = {"strategy_id": args.strategy, "variant": args.variant or "default"}
+        receipt.update(cycle_id=args.cycle, **labels)
     if checked.projection.quality_metadata.get("date_axis") == OBSERVED_AXIS:
         receipt.update(date_axis=OBSERVED_AXIS, formal_validation_eligible=False)
     try:
@@ -206,6 +208,7 @@ def _discover(roots, args) -> dict:
                 receipt["environment_lock"] = comparison["environment_lock"]
                 comparison.update(effective_config=config, config_sources=sources, **labels)
                 receipt.update(comparison_digest=digest(comparison), completed_at=datetime.now(UTC).isoformat())
+                receipt["selection_digest"] = selection_digest(receipt)
                 write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
                 receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
             else:

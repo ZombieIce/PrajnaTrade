@@ -107,6 +107,28 @@ def resolve_projection(data, strategy_id, cycle_id, dev_snapshot):
     raise ValueError("Ambiguous research cycle. Select --cycle from prajna-data cycles --strategy " + strategy_id)
 
 
+def selection_digest(receipt):
+    """Keep the run-to-cycle binding on the operator side, outside the Development report."""
+    return digest({key: receipt[key] for key in ("research_run", "cycle_id", "comparison_digest")})
+
+
+def _legacy_run(record, comparison):
+    """Pre-cycle strategy receipts bind the research identity, not the entire report."""
+    missing = ("variant", "cycle_id", "completed_at", "comparison_digest", "selection_digest", "environment_lock")
+    shared = ("scope", "data_kind", "dev_snapshot_id", "research_identity", "date_axis", "formal_validation_eligible")
+    if (record.get("scope") != "development" or record.get("data_kind") not in {"real", "synthetic"}
+            or any(key in record or key in comparison for key in missing)
+            or any(not re.fullmatch(r"[0-9a-f]{64}", str(record.get(key)))
+                   for key in ("research_identity", "dev_snapshot_id"))
+            or any(record.get(key) != comparison.get(key) for key in shared)
+            or not all(key in comparison for key in ("candidate", "benchmark", "scoring_sessions", "strategy_id"))):
+        raise ValueError("Legacy research comparison does not match its original receipt.")
+    return {
+        **record, "strategy_id": comparison["strategy_id"], "strategy_id_source": "comparison.json",
+        "not_recorded": list(missing),
+    }
+
+
 def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
     """Resolve display names to completed run receipts without preferring the last match."""
     receipts = data / "research_receipts"
@@ -119,15 +141,27 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
         if path.is_symlink():
             raise ValueError("Unsafe research receipt link.")
         record = json.loads(path.read_bytes())
-        if (record.get("strategy_id") != strategy_id or record.get("status") != "completed"
-                or (variant is not None and record["variant"] != variant)
-                or (cycle_id is not None and record["cycle_id"] != cycle_id)):
+        if (record.get("status") != "completed" or record.get("report") != "comparison.json"
+                or ("strategy_id" in record and record["strategy_id"] != strategy_id)
+                or (variant is not None and record.get("variant") != variant)
+                or (cycle_id is not None and record.get("cycle_id") != cycle_id)):
             continue
         report = data / "research_runs" / path.stem / "comparison.json"
-        if record["research_run"] != path.stem or report.resolve() != report:
+        if record.get("research_run") != path.stem or report.resolve() != report:
             raise ValueError("Unsafe research report path or mismatched receipt.")
         comparison = json.loads(report.read_bytes())
-        bound = ("strategy_id", "variant", "cycle_id", "research_identity", "dev_snapshot_id", "data_kind", "scope")
+        if "strategy_id" not in record:
+            legacy = _legacy_run(record, comparison)
+            if legacy["strategy_id"] == strategy_id:
+                matches.append(legacy)
+            continue
+        bound = ("strategy_id", "variant", "research_identity", "dev_snapshot_id", "data_kind", "scope")
+        if not all(key in record for key in (*bound, "cycle_id", "comparison_digest")):
+            raise ValueError("Incomplete research receipt.")
+        if "cycle_id" in comparison:  # Early cycle reports predate the separate operator binding.
+            bound += ("cycle_id",)
+        elif record.get("selection_digest") != selection_digest(record):
+            raise ValueError("Research cycle selection does not match its original receipt.")
         if (digest(comparison) != record["comparison_digest"]
                 or comparison.get("environment_lock") != record.get("environment_lock")
                 or any(comparison.get(key) != record[key] for key in bound)):
