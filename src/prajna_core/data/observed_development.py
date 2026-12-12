@@ -5,7 +5,7 @@ from pathlib import Path
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts import DateRange
 from prajna_core.contracts.schema import canonical_json, digest
-from prajna_core.data.development import OBSERVED_AXIS, materialize_dev_projection
+from prajna_core.data.development import OBSERVED_AXIS, materialize_dev_projection, visible_rows
 from prajna_core.data.history_build import read_history_build
 
 
@@ -20,7 +20,25 @@ def _project(data_root: Path, lake: Path, build_id: str) -> dict:
     build, snapshot = read_history_build(lake, build_id, observed=True)
     if snapshot.get("date_axis") != OBSERVED_AXIS or snapshot.get("formal_validation_eligible") is not False:
         raise ValueError("Invalid observed Build research policy")
-    calendar = tuple(day for day in snapshot["calendar"] if day >= snapshot["nav_start"])
+    # The trusted archive reports the retrospective union, including gaps
+    # recovered later. A recovery must not manufacture a past decision or
+    # execution session, or serve as a contemporaneous starting observation.
+    observed = snapshot["calendar"]
+    timely = visible_rows(build["rows"]["raw_bars"], observed, daily=True, include_status=False)
+    keys = {(row["date"], row["symbol"]) for row in timely}
+    adjusted = {
+        (row["date"], row["symbol"]) for row in build["rows"]["derived"]
+        if row.get("role") == "retrospective_valuation_only"
+    }
+    supported_marks = keys & adjusted
+    anchor = next((
+        day for day in observed if day >= snapshot["nav_start"]
+        and all((day, symbol) in supported_marks for symbol in snapshot["universe"])
+    ), None)
+    if anchor is None:
+        return {"discovery_status": "blocked", "discovery_reason": "no_point_in_time_nav_anchor"}
+    timely_days = {day for day, _ in keys}
+    calendar = tuple(day for day in observed if day >= anchor and day in timely_days)
     if len(calendar) < 2:
         return {"discovery_status": "blocked", "discovery_reason": "observed_axis_needs_two_sessions"}
     data = {**build["rows"], "calendar": [{"date": day, "basis": "observed"} for day in calendar]}
@@ -46,5 +64,6 @@ def _project(data_root: Path, lake: Path, build_id: str) -> dict:
     return {
         "discovery_status": "ready" if len(days) > 1 else "insufficient_development_sessions",
         "snapshot_receipt_id": identity, "dev_snapshot_id": materialized.projection.dev_snapshot_id,
+        "research_interval": {"start": anchor, "end": calendar[-1], "sessions": len(calendar)},
         "development": {"start": days[0], "end": days[-1], "sessions": len(days)},
     }

@@ -155,6 +155,70 @@ def test_observed_script_reads_local_projection_but_not_trusted_observations(obs
     assert trusted["build_id"] == sync["build_id"]
 
 
+def _recovered_session(workspace, provider, manifest, *, only_late):
+    late_day = DAYS[2]  # first observed session in November absent the outage
+    provider.market.quotes[SSE, DAYS[1]] = {"close": 10}
+    if only_late:
+        provider.market.quotes[ETF, late_day] = provider.market.quotes[SZSE, late_day] = None
+    provider.failing_windows.add((SSE, late_day, late_day))
+    args = (DATA, "sync", "--strategy", manifest, "--date-axis", "observed_union",
+            "--start", late_day, "--end", late_day)
+    failed = module_cli(*args, "--collected-at", f"{late_day}T18:00:00+08:00",
+                        cwd=workspace, env=provider.env())
+    assert failed.returncode == 3 and json.loads(failed.stdout)["status"] == "retryable_failure"
+    provider.failing_windows.clear()
+    # Recover on November 4 during the Development period, not after its cut.
+    revised = module_cli(*args, "--collected-at", f"{DAYS[4]}T18:00:00+08:00",
+                         cwd=workspace, env=provider.env())
+    assert revised.returncode == (2 if only_late else 0), (revised.stdout, revised.stderr)
+    return sync_observed(workspace, provider, manifest)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_observed_monthly_axis_does_not_acquire_a_new_session_from_a_late_only_bar(observed_discovery):
+    workspace, provider = observed_discovery
+    updated = _recovered_session(workspace, provider, "monthly", only_late=True)
+    assert updated["common_interval"]["sessions"] == 20  # trusted retrospective union remains inspectable
+    _, exploration = discover_observed(workspace, "monthly", updated["dev_snapshot_id"], "axis")
+    assert DAYS[2] not in exploration["scoring_sessions"]
+    assert [(signal["date"], signal["execution_date"]) for signal in exploration["benchmark"]["signals"]] == [
+        (DAYS[0], DAYS[1]), (DAYS[3], DAYS[4]),
+    ]
+
+
+def test_recovered_bar_is_not_backdated_in_generic_ml4t_features(observed_discovery):
+    from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
+
+    workspace, provider = observed_discovery
+    updated = _recovered_session(workspace, provider, "single", only_late=False)
+    path = workspace / "PrajnaData/dev_snapshots" / updated["dev_snapshot_id"]
+    projection = ML4TResearchAdapter(path, expected_id=updated["dev_snapshot_id"])
+    assert DAYS[2] in projection.projection.dev_calendar  # other symbols were timely
+    features = projection.features()
+    stock = features.loc[features["symbol"] == SSE].set_index("date")
+    assert DAYS[2] not in stock.index
+    assert stock["past_return"].isna().loc[DAYS[3]]
+
+
+def test_recovered_entire_leg_has_retrospective_build_but_no_executable_anchor(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.failing.add(SSE)
+    args = (DATA, "sync", "--strategy", "monthly", "--date-axis", "observed_union",
+            "--start", DAYS[0], "--end", DAYS[-1])
+    failed = module_cli(*args, "--collected-at", COLLECTED, cwd=workspace, env=provider.env())
+    assert failed.returncode == 3
+    provider.failing.clear()
+    updated = module_cli(*args, "--collected-at", "2026-12-01T18:00:00+08:00",
+                          cwd=workspace, env=provider.env())
+    assert updated.returncode == 0, (updated.stdout, updated.stderr)
+    report = json.loads(updated.stdout)
+    assert report["build_id"] and report["nav_start"] == DAYS[0]
+    assert report["discovery_status"] == "blocked"
+    assert report["discovery_reason"] == "no_point_in_time_nav_anchor"
+    assert "dev_snapshot_id" not in report
+
+
 @pytest.mark.isolation
 @MACOS
 def test_late_bar_and_retrospective_adjustment_do_not_change_prior_decision(observed_discovery):

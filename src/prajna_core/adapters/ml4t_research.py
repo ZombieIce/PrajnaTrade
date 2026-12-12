@@ -7,7 +7,12 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from prajna_core.contracts import DevDataProjection
-from prajna_core.data.development import dividend_disclosures, projection_digest
+from prajna_core.data.development import (
+    OBSERVED_AXIS,
+    dividend_disclosures,
+    projection_digest,
+    visible_rows,
+)
 
 
 class ML4TResearchAdapter:
@@ -23,7 +28,7 @@ class ML4TResearchAdapter:
         ))
         quality = self.projection.to_json()["quality_metadata"]
         names = ("bars", "trading_status", "corporate_actions")
-        for extra in ("valuation_marks", "dividend_facts", "adjusted_marks"):
+        for extra in ("valuation_marks", "dividend_facts", "adjusted_marks", "recovered_bars"):
             if extra in quality.get("row_counts", {}):
                 names += (extra,)
         if expected_id is not None and self.projection.dev_snapshot_id != expected_id:
@@ -56,6 +61,18 @@ class ML4TResearchAdapter:
             != dividend_disclosures(disclosures, self.projection.dev_as_of)
         ):
             raise ValueError("Development artifact contains a cross-cut row")
+        if quality.get("date_axis") == OBSERVED_AXIS:
+            calendar = self.projection.dev_calendar
+            bars = self.tables["bars"]
+            recovered = self.tables.get("recovered_bars", [])
+            if (
+                bars != visible_rows(bars, calendar, daily=True)
+                or recovered != visible_rows(recovered, calendar, daily=False)
+                or visible_rows(recovered, calendar, daily=True)
+                or any(row.get("availability_basis") != "observed_at_collection" for row in recovered)
+                or {row["date"] for row in bars} != allowed
+            ):
+                raise ValueError("Observed Development axis or bar availability does not match its tables")
 
     def frame(self, table: str = "bars") -> pd.DataFrame:
         if table not in self.tables:
