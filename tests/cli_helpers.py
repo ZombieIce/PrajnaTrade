@@ -87,6 +87,7 @@ def cli_env(
 def module_cli(
     module: str, *args: str, cwd: Path | None = None,
     env: dict[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    launcher: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run a public Python module command in a fresh checkout-aware process."""
     child = cli_env(env)
@@ -94,7 +95,7 @@ def module_cli(
     if child.get("PYTHONPATH", "").split(os.pathsep)[0] != prefix:
         child["PYTHONPATH"] = os.pathsep.join((prefix, child.get("PYTHONPATH", "")))
     return subprocess.run(
-        [sys.executable, "-m", module, *map(os.fspath, args)],
+        [*launcher, sys.executable, "-m", module, *map(os.fspath, args)],
         cwd=cwd, env=child, capture_output=True, text=True, timeout=timeout,
     )
 

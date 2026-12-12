@@ -33,6 +33,15 @@ without optional dependencies and constructs a native ML4T DataFeed when
 `scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
+For #197, run the public `prajna-data discover` recovery checks on a supported
+macOS host with `scripts/test.sh tests/test_v2_observed_discovery.py -k
+'authorized_host or script_preflight or script_error'`. The synthetic loopback
+fixture supplies the Discovery projection. A nested client refuses the second
+OS sandbox; only the test caller retries the identical command on the host.
+It checks distinct boundary diagnostics, empty-run cleanup, protected partial
+outputs, and byte-identical monthly comparisons across authorized runs. Keep
+the permission-matrix and trailing-perturbation checks above in the same gate.
+
 A single test file, without the wrapper:
 
 ```bash
