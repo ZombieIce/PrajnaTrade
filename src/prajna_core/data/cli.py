@@ -103,6 +103,7 @@ def _discover(roots, args) -> dict:
     if args.strategy is not None:
         from prajna_core.data.strategy_discovery import discover_strategy
         from prajna_core.governance import ValidationPolicy
+        from prajna_core.registry.compute import prepare_environment
 
         if args.policy is None:
             raise ValueError("Strategy Discovery requires --policy")
@@ -114,8 +115,25 @@ def _discover(roots, args) -> dict:
         except TypeError:
             raise ValueError("Invalid Discovery replay policy fields") from None
         package = _package(roots, args.strategy)
+        try:
+            package, prepared = prepare_environment(
+                roots.root, package, environment_lock=args.environment_lock,
+            )
+        except (ValueError, OSError) as error:
+            return {
+                "status": "error", "stage": "environment_preparation", "error": str(error),
+                "scope": "development", "data_kind": kind, "dev_snapshot_id": args.dev_snapshot,
+                "data_ready": True, "environment_ready": False, "backtest_completed": False,
+                "next_action": (
+                    "Restore the exact locked environment and interpreter; do not change the frozen lock."
+                    if args.environment_lock else
+                    "Check requirements.txt and run prajna-data prepare with approved offline wheels."
+                ),
+            }
         source = None
     else:
+        if args.environment_lock is not None:
+            raise ValueError("--environment-lock applies only to Strategy Package Discovery")
         if args.policy is not None:
             raise ValueError("--policy applies only to Strategy Package Discovery")
         source = Path(args.script).read_text(encoding="utf-8")
@@ -131,6 +149,8 @@ def _discover(roots, args) -> dict:
         with _new_run(run):
             if args.strategy is not None:
                 comparison = discover_strategy(package, checked, policy)
+                comparison["environment_lock"] = prepared["environment_lock"]
+                receipt["environment_lock"] = prepared["environment_lock"]
                 write_text_atomic(run / "comparison.json", canonical_json(comparison) + "\n", mode=0o600)
                 receipt = {**receipt, "research_identity": comparison["research_identity"], "report": "comparison.json"}
             else:
@@ -158,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
+                       ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
@@ -166,6 +187,11 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name == "prepare":
+            command.add_argument("--strategy", required=True)
+            command.add_argument("--environment-lock")
+            command.add_argument("--wheelhouse", help="Operator-approved directory of offline binary wheels")
+            continue
         if name == "receipt":
             command.add_argument("--receipt", required=True, help="Previously reported snapshot_receipt_id")
             continue
@@ -179,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--script", help="Python research script; reads DEV_SNAPSHOT")
             mode.add_argument("--strategy", help="Replay a Strategy Package and its benchmark in Development")
+            command.add_argument("--environment-lock", help="Require this exact previously prepared lock")
             command.add_argument("--policy", help="JSON A-share execution and cost policy for --strategy")
             command.add_argument("--timeout", type=float, default=300)
             continue
@@ -194,7 +221,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
-        if args.command == "discover":
+        if args.command == "prepare":
+            from prajna_core.registry.compute import prepare_environment
+
+            _, report = prepare_environment(
+                roots.root, _package(roots, args.strategy), environment_lock=args.environment_lock,
+                wheelhouse=args.wheelhouse,
+            )
+        elif args.command == "discover":
             report = _discover(roots, args)
         elif args.command == "receipt":
             from prajna_core.data.history_receipts import read_snapshot_receipt
