@@ -1,9 +1,13 @@
 ---
 name: prajna-data
-description: Declare V2 Strategy Package data requirements, route authorized data sync and Development slicing, and report unmet data capabilities without scraping.
+description: Declare V2 Strategy Package data requirements, route authorized data sync and Discovery data projection, and report unmet data capabilities without scraping.
 ---
 
 # V2 data requirements
+
+展示 Discovery 数据的可用范围，向操作者单列受保护的 Validation 数据区间。
+不要把完整 Build 或验证明细交给策略代码。`dev_snapshot_id` 仍标识研究投影，
+不代表完成回测。见 [ADR 0005](../../../docs/adr/0005-v2-observed-daily.md)。
 
 For a private-storage error (for example an existing 0755 `market_data`), use
 `prajna-setup verify` from the initialized outer workspace. With authorization
@@ -39,9 +43,13 @@ the path. Never use recursive chmod or replace a user link.
    ```
 
    Honor a user-specified ticker list (`--symbols 511260 518880 159612`) or
-   inclusive interval (`--start 2022-05-20 --end 2025-01-07`). An override
-   updates the shared store only; it does not edit the manifest or publish
-   a truncated strategy snapshot. The installed `prajna-data` command exposes
+   inclusive interval (`--start 2022-05-20 --end 2025-01-07`). Neither changes
+   the manifest. A different symbol set, a changed interval on `authority`,
+   or an observed `--refresh` with explicit dates updates shared storage
+   only (`request_scope: shared_data_only`). In contrast, a full-pool
+   `observed_union` sync **even with explicit dates** can freeze the first
+   usable cycle. Confirm those bounds before starting it. Later syncs
+   preserve that cut unless a new cycle is explicitly requested. The installed `prajna-data` command exposes
    the same interface. Roots resolve like Setup (`--workspace` or explicit
    root overrides). Keep acquisition on the trusted operator side.
 
@@ -53,8 +61,8 @@ the path. Never use recursive chmod or replace a user link.
    refresh was blocked, separately labelled `previous_coverage` and
    `previous_ready` describe historical coverage and the last usable Build;
    they do not qualify the current attempt.
-   Repeat the same explicit symbols and dates to preview that shared-data
-   update; it is separate from the full Strategy Package's readiness.
+   Repeat the same symbols, dates and date axis for the preview. A shared-only
+   update does not establish full Strategy Package readiness.
 
    **Date axis.** New daily definitions and new requests without a selection
    default to `observed_union`: collect quotes and factors without querying
@@ -99,7 +107,8 @@ the path. Never use recursive chmod or replace a user link.
    `rebuild --build <id> --replay-data-root <separate-private-root>` entry;
    a replay is not authority evidence.
 
-   `sync` preserves independently fetched Tencent prices, Sina factors and
+   **Authority route only.** `sync` preserves independently fetched Tencent
+   prices, Sina factors and
    exchange evidence. A provider problem does not erase successful work.
    With an explicit or evidenced query interval, it can retain prices even
    when some official evidence is missing. Without a credible interval, leave
@@ -107,7 +116,7 @@ the path. Never use recursive chmod or replace a user link.
    from research readiness. `coverage_updated` means shared coverage only,
    not strategy readiness. Exit 3 means retryable acquisition or pending
    publication; exit 2 identifies blockers. A failed refresh does not
-   replace the last ready Build or Development projection.
+   replace the last ready Build or Discovery 数据 projection.
 
    Distinguish exchange-calendar coverage, independently observed closes,
    provisional valuation, trade eligibility, and action/cash evidence. A quote
@@ -123,12 +132,12 @@ the path. Never use recursive chmod or replace a user link.
    cannot authorize fills without verified trading status. Never describe
    `valuation_incomplete` as complete scoring. Use a new run name.
    The operator checks the projection identity before
-   launch; the script sees only `DEV_SNAPSHOT`, never Trailing. A new authorized
+   launch; the script sees only `DEV_SNAPSHOT`, never Validation 数据. A new authorized
    calendar is split once, while the prior Build and split remain unchanged.
 
    Reopen an earlier operator snapshot receipt without fetching or writing:
    `python -m prajna_core.data receipt --receipt <snapshot_receipt_id>`.
-   It pins the authorized interval, Development cut, qualification and identities;
+   It pins the authorized interval, Discovery 数据 cut, qualification and identities;
    it is not Discovery input. For an exploratory result the receipt ID remains
    under `exploratory`, not a ready result.
 
@@ -164,7 +173,7 @@ On unsupported requirements or incomplete coverage, emit a structured JSON
 report with `stage` (`sync`, `slice`, or `discovery`), a `code` identifying the
 gap, the unmet `data_requirement`, `scope`, `data_kind`, and a `next_action`
 for the operator. Describe only caller-visible details; omit trusted paths,
-credentials, full Build IDs, and Trailing information from Discovery reports.
+credentials, full Build IDs, and Validation 数据 details from Discovery reports.
 Treat a blocked requirement as blocked: do not shorten its interval, silently
 change vendors or price basis, fill missing observations, or add ad-hoc scraping
 or provider fallbacks to research scripts.

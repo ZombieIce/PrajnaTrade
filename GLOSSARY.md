@@ -2,6 +2,28 @@
 
 PrajnaTrade is a single-context repository. These domain terms define the canonical language used in ADRs, contracts, issues, and tests; prefer them over synonyms.
 
+## V2 daily language
+
+Use [ADR 0005](docs/adr/0005-v2-observed-daily.md) and the
+[conflict index](docs/adr/README.md) for #196. The names below apply to
+previews, skill responses and reports. CLI `display_labels` is a legend, not
+evidence of access, coverage or successful execution.
+
+- **Discovery 数据** (Discovery data): the first 70% of a cycle's eligible
+  calendar, materialized separately for research. Existing `development`,
+  `dev_snapshot_id` and `DevDataProjection` refer to this side.
+- **Validation 数据** (Validation data): the remaining protected segment,
+  historically `trailing`. This label never grants Discovery access.
+- **策略代码** (strategy code): the decision entry point and local imports,
+  historically called a local strategy plugin (`strategy_code`,
+  `plugin_entrypoint`). It is part of a Strategy Package, not the entire
+  package or the benchmark.
+
+**Research cycle**: a strategy's pinned Build, eligible calendar and single
+split. A new cycle discloses overlap; daily sync does not move the old cut.
+Keep archived keys, hashes, receipts and computation rules as recorded.
+An omitted archived date axis means `authority`, not today's new-request default.
+
 ## Core V2 Platform & Governance
 
 **Strategy Package**:
@@ -13,7 +35,7 @@ The external private root directory holding real **Strategy Packages**, kept phy
 _Avoid_: Private repo, strategy directory
 
 **Shared Data Lake**:
-The centralized external market-data store built from archived source evidence into content-addressed, immutable Parquet builds and **Discovery**-only views.
+The centralized external market-data store built from archived source evidence into content-addressed, immutable policy-specific Builds and **Discovery**-only views.
 _Avoid_: Data folder, market cache
 
 **Research Knowledge Base**:
@@ -24,19 +46,19 @@ _Avoid_: RAG store, report archive
 The unified read-only overview aggregating standardized simulation state and risk alerts across all active **Shadow Live** releases without connecting to real-money broker accounts.
 _Avoid_: Multi-strategy dashboard, live trading monitor
 
-**Local strategy plugin**:
+**策略代码 / Local strategy plugin**:
 An explicitly registered Python strategy entrypoint and its transitive local import closure, content-fingerprinted so any code edit invalidates silent reuse across **Formal trailing Validation** or **Shadow Live**.
 _Avoid_: Unpinned script, dynamic plugin
 
 **Discovery**:
-The unrestricted research stage over the 70% **Development segment** where agents formulate hypotheses (`E0`), run ML4T factor/CV/backtest exploration (`E1–E2`), and freeze candidates for validation.
+The iterative research stage over **Discovery 数据** where agents formulate hypotheses (`E0`), run ML4T factor/CV/backtest exploration (`E1–E2`), and freeze candidates for validation.
 _Avoid_: Training set, in-sample playground
 
-**Development segment / Trailing segment**:
-The contiguous, disjoint slices produced by a single 70/30 trading-session cut over an authorized full research interval (never nested inside a legacy 60/20/20 split): **Discovery** sees only a materialized **Development segment**, while the **Trailing segment** stays isolated for **Formal trailing Validation**.
+**Discovery 数据 / Validation 数据** (legacy names: Development segment / Trailing segment):
+The contiguous, disjoint slices produced by a single 70/30 eligible-session cut over an authorized full research interval (never nested inside a legacy 60/20/20 split): **Discovery** sees only its materialized projection, while Validation 数据 stays isolated for **Formal trailing Validation**.
 
 **Formal trailing Validation**:
-The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated 30% **Trailing segment** and emits immutable evidence. The authority policy retains its quota and redacted summary. Observed daily Validation records each authorized use, warns before overlapping repeats, and keeps the full report operator-only.
+The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated Validation 数据 (30%) and emits immutable evidence. The authority policy retains its quota and redacted summary. Observed daily Validation records each authorized use, warns before overlapping repeats, and keeps the full report operator-only.
 _Avoid_: Backtest check, final holdout
 
 **Simulated tracking**:
@@ -44,20 +66,20 @@ Human admission of an exact validated strategy version into **Shadow Live** forw
 _Avoid_: Paper release, live deployment
 
 **Shadow Live**:
-Independent forward accounting (`E4`) per admitted release version in its own isolated ledger driven by verified market feeds, never sending real broker orders.
+Independent simulated accounting per admitted release and mode. Only eligible forward observations support forward performance; historical replay and synthetic tests never do. No real broker orders.
 _Avoid_: Live trading, production account
 
 **Evidence Loop**:
 The post-admission observation cycle over **Shadow Live** that tracks due/filled opportunities, scoped pauses, and continue/pause/retire reviews, feeding redacted `E4` findings back to the **Research Knowledge Base**.
 
 **Pre-read execution gate**:
-Formal validation's metadata-only check before spending a trailing read quota, accepting proven halt/no-trade exceptions and failing closed on blocking data gaps.
+Authority Validation's metadata-only check before spending a trailing read quota, accepting proven halt/no-trade exceptions and failing closed on blocking data gaps.
 
 **Strategy direction**:
-An independent research line with a trusted identifier assigned by governance, sharing **Formal trailing Validation** quotas across any overlapping **Trailing segments**.
+An independent research line with a trusted identifier assigned by governance, sharing authority **Formal trailing Validation** quotas across any overlapping Validation intervals.
 
 **StrategyCodeIdentity**:
-The Discovery-safe fingerprint of a **Local strategy plugin** and its normalized parameters, derived strictly without executing plugin code.
+The Discovery-safe fingerprint of the **策略代码** and its normalized parameters, derived strictly without executing plugin code.
 
 **StrategyDecisionContract**:
 The engine-agnostic pure decision boundary mapping platform context and strategy-owned JSON state into a **DecisionIntent** and updated state across Discovery, **Formal trailing Validation**, and **Shadow Live**.
@@ -66,10 +88,10 @@ The engine-agnostic pure decision boundary mapping platform context and strategy
 The pure, share-free portfolio allocation or execution instruction emitted by a strategy under **StrategyDecisionContract** for runtime adapters to translate into engine orders.
 
 **DevDataProjection**:
-The materialized **Development segment** view exposed to **Discovery**, stripped of full-build identifiers, trailing hashes, and full-interval quality summaries.
+The materialized Discovery 数据 view exposed to **Discovery**, stripped of full-build identifiers, trailing hashes, and full-interval quality summaries.
 
 **CandidateDigest**:
-The pre-validation snapshot frozen by the trusted orchestrator binding **StrategyCodeIdentity**, runtime/execution rules, and split identity before reading any **Trailing segment**.
+The pre-validation snapshot frozen by the trusted orchestrator binding **StrategyCodeIdentity**, runtime/execution rules, and split identity before reading any Validation 数据.
 
 **StrategyRelease**:
 The immutable post-admission artifact linking a validated **CandidateDigest**, its validation receipt, and human approval, separated from mutable lifecycle pause/retire events.

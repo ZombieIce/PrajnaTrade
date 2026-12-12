@@ -5,6 +5,15 @@ Contracts define pure data boundaries between modules so new strategies, data pr
 See [strategy compute environments](strategy-compute.md) for offline preparation,
 lock-bound code identity, and exact replay of frozen dependencies.
 
+For #196 observed daily use [ADR 0005](../adr/0005-v2-observed-daily.md),
+[observed Validation](#observed-validation-v2-daily-205) and the
+[Shadow account contract](observed-shadow.md). Batch 1 authority quotas
+and legacy feed references below do not apply to that path. The
+[display terms](../../GLOSSARY.md#v2-daily-language) in `display_labels`
+on Define, plan/sync, scan, runs and operator reports are CLI presentation
+only. Single-run receipts and canonical archived computations keep their
+original keys and identity rules.
+
 ## Batch 1 — Locked for Phase 0–1
 
 | Contract | Producer → Consumer | Required Semantics & Reuse Anchor |

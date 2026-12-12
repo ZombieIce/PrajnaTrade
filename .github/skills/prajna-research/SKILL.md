@@ -1,9 +1,13 @@
 ---
 name: prajna-research
-description: Run V2 Discovery on materialized Development data, route research to native ML4T skills, and prepare a frozen submission for Formal trailing Validation.
+description: Run V2 Discovery on materialized Discovery data, route research to native ML4T skills, and prepare a frozen submission for Formal trailing Validation.
 ---
 
 # V2 Discovery
+
+仅在 Discovery 数据上研究和比较策略代码。报告按大名、小名及周期定位；
+`scope: development` 是保留字段。不要展示 Validation 数据或验证明细。
+见 [术语表](../../../GLOSSARY.md)。
 
 Use the [V2 contracts](../../../docs/contracts/README.md). This skill owns V2
 Discovery only. The frozen V1
@@ -63,7 +67,7 @@ completed counts separately; use the new exact run name on a retry.
    stdout as JSON and exits `2` without running it if the snapshot is unknown or
    isolation is unavailable. Trusted Python callers may use `run_discovery` with
    a `DiscoveryWorkspace` directly. Use only its verified `DevDataProjection`:
-   the 70% Development segment from a single trading-session cut. Keep features,
+   the 70% Discovery 数据 projection from a single trading-session cut. Keep features,
    labels, warmup, and replay inputs within that segment. Write artifacts only
    to the assigned external `research_runs/` directory with `scope` and
    `data_kind`. If isolation or required data is unavailable, stop rather than
@@ -88,7 +92,7 @@ completed counts separately; use the new exact run name on a retry.
    bars, trading status, corporate actions, and Dev-only derived inputs.
    Inspect the replay's execution and valuation evidence. On missing inputs,
    blocking gaps, or rule violations, stop and report the blocker; do not
-   substitute ML4T fills, open a legacy sealed partition, or seek Trailing data.
+   substitute ML4T fills, open a legacy sealed partition, or seek Validation 数据.
 5. **Hand off the frozen submission.** Give the trusted orchestrator the
    unchanged `StrategyCodeIdentity`, exact normalized parameters,
    `dev_snapshot_id` / `dev_slice_digest`, and the Dev precheck rules and
@@ -140,11 +144,11 @@ policy, timeout and run name). Read the structured CLI result:
 
 ## Compare a Strategy Package and its benchmark under A-share execution
 
-Use the verified Development ID from data sync and the frozen, operator-selected
+Use the verified Discovery 数据 ID from data sync and the frozen, operator-selected
 A-share replay policy. This route is separate from `discover --script`: it does
 not execute an arbitrary script in the trusted process. Strategy code runs in
 the existing restricted plugin worker and receives only the authorized
-point-in-time context from the Development projection.
+point-in-time context from the Discovery 数据 projection.
 
 ```sh
 prajna-data discover --strategy etf_daily --dev-snapshot <dev-id> \
@@ -183,7 +187,7 @@ case the report shows the effective `trading_cost_policy`, not the unused
 scalar. Passing `--transaction-cost-bps` selects a flat fee **instead of the
 entire schedule**, including minimums, taxes and transfer fees. Slippage is
 separate. Use the same policy for the comparison, never one set of assumptions
-for the candidate and another for the benchmark. Read the Development-only
+for the candidate and another for the benchmark. Read the Discovery 数据
 `comparison.json` in that run's directory; a completed report is replay evidence,
 not a Formal Validation receipt. The authority monthly ETF path remains synthetic only.
 
@@ -191,7 +195,7 @@ not a Formal Validation receipt. The authority monthly ETF path remains syntheti
 
 If Prajna Data used `observed_union` (default for new definitions), use the same
 `prajna-data discover --strategy ... --dev-snapshot ... --run ... --policy ...`
-command with the resulting **Development** ID. For observed Discovery,
+command with the resulting **Discovery 数据** ID. For observed Discovery,
 `--policy` is optional. Direct `--initial-cash`, `--transaction-cost-bps`
 and `--slippage-bps` flags override per-run JSON policy, then strategy,
 workspace and platform in that order. Set both costs to zero explicitly for

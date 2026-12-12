@@ -14,6 +14,10 @@ Do not ask for historical dates, a warmup period, a hypothesis or a brief.
 
 ## Preview, then confirm
 
+预览时分开说明基准规则与策略代码。创建策略包不代表已经取得 Discovery 数据，
+也不授权读取 Validation 数据。用 [术语表](../../../GLOSSARY.md) 解释旧字段，
+不要改写旧策略、摘要或回执。
+
 Use the configured workspace Python with PrajnaTrade installed (or `PYTHONPATH`
 pointing to the platform's `src`). Define uses the Strategy Workspace recorded
 by [setup](../../../docs/workspace-setup.md) when run from the outer research
@@ -105,8 +109,8 @@ Automatic history is a request, not coverage evidence. Resolve it with
 `sync_requirements` still refuses unresolved automatic history before data access.
 Preserve any explicit dates, warmup and history requirements on existing
 packages. During Discovery, declare any new lookback using genuine authorized
-historical observations and request a materialized Development projection;
-never read raw Builds, retained Trailing data or trusted stores.
+historical observations and request a materialized Discovery 数据 projection;
+never read raw Builds, retained Validation 数据 or trusted stores.
 
 The saved [synthetic package](../../../examples/define/etf_daily/manifest.yaml)
 is reproduced by the example command plus `--confirm`. It needs no brief,

@@ -5,6 +5,11 @@ description: Operator-only V2 workflow for freezing a selected Discovery candida
 
 # V2 Validation
 
+冻结前核对所选 Discovery 数据投影、策略代码和实际运行配置。只有获授权的
+操作者可读取 Validation 数据和完整报告。观测路径按重叠警告及确认处理，
+不沿用 `authority` 的额度；跑输基准不是准入否决条件。
+见 [ADR 0005](../../../docs/adr/0005-v2-observed-daily.md)。
+
 Use the active workspace environment from the [setup receipt](../../../docs/workspace-setup.md).
 Check `prajna-setup verify --require-isolation` first. A successful setup check
 is not a Validation run. If this pin has no matching operator command, stop and
@@ -44,7 +49,7 @@ the selected run as frozen or silently substitute the earlier one.
 Stop after freeze unless the operator explicitly authorized Validation.
 Check the selected cycle, first scoring day, inputs, costs, clock, package
 identity and environment. A pre-cycle or unlocked Discovery run needs a
-fresh locked run. Never submit a Development projection as a full Build.
+fresh locked run. Never submit a Discovery 数据 projection as a full Build.
 An older `formal_validation_eligible: false` refers to the **authority**
 pipeline. Observed Validation is a distinct policy, not an upgrade of
 price evidence or a claim of exchange eligibility.

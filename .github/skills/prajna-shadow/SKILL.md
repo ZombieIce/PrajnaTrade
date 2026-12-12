@@ -5,6 +5,11 @@ description: Operator-only V2 simulated account and benchmark tracking for an ex
 
 # V2 Shadow Live
 
+只按人工准入的发布版本运行冻结的策略代码，不再划分 Discovery 数据和
+Validation 数据。向操作者标明实际记账日、来源和模式：历史回放不计入
+前向业绩。若三资产示例的 `candidate.alerts` 出现 `retry_limit_exhausted`，
+报告暂停调仓及日期，不要自动清仓或重置参考价。
+
 Use the environment from the [setup receipt](../../../docs/workspace-setup.md).
 Check `prajna-setup verify --require-isolation` and confirm that the selected
 pin exposes the required operator command. If unavailable, report the blocker;
