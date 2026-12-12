@@ -219,3 +219,17 @@ def test_daily_replay_rejects_unknown_benchmark_or_money_target_instead_of_holdi
 
     with pytest.raises(ValueError, match="outside"):
         run_observed(panel, **{**replay_options(), "decision": unknown})
+
+
+def test_shadow_without_prior_close_admission_starts_flat_on_both_sides():
+    from prajna_core.adapters.observed_replay import ObservedReplay
+    from prajna_core.contracts import MonthlyEqualWeightBenchmark
+
+    panel = synthetic_panel(DAYS[:3], {})
+    for benchmark in (None, MonthlyEqualWeightBenchmark(constituents=[ETF, SSE])):
+        account = ObservedReplay(panel, **replay_options(benchmark), score_start=DAYS[1],
+                                 prior_authorized=False, open_ended=True)
+        start = account.step()
+        assert start["attempt"] is None and start["equity"]["cash"] == 10000
+        assert start["signal"]["date"] == DAYS[1] and start["signal"]["execution_date"] is None
+        assert account.step()["attempt"]["signal_date"] == DAYS[1]

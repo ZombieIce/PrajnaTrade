@@ -311,13 +311,14 @@ class ObservedReplay:
     def __init__(
         self, panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
         transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None, legacy=False,
-        score_start: str | None = None,
+        score_start: str | None = None, open_ended: bool = False, prior_authorized: bool = True,
     ):
         if not panel.dates or list(panel.dates) != sorted(set(panel.dates)):
             raise ValueError("Observed sessions must be nonempty and strictly increasing")
         if (decision is None) == (benchmark is None):
             raise ValueError("Choose one candidate or benchmark per observed account")
         self.panel = panel
+        self.open_ended = open_ended
         self.initial_cash = initial_cash
         self.account = _Account(
             initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
@@ -344,11 +345,12 @@ class ObservedReplay:
             self.months.update(day[:7] for day in panel.dates[:self.index])
             day = panel.dates[self.index]
             _, inputs = panel.decision_inputs(self.index, observed_signal_cutoff(day, self.clock), 0)
-            if inputs["same_session_bars"]:
+            if prior_authorized and inputs["same_session_bars"]:
                 self._close(day)
             else:
                 self.months[day[:7]] += 1
-                self.skipped.append({"date": day, "reason": "no_timely_prior_close"})
+                reason = "no_timely_prior_close" if prior_authorized else "prior_close_not_authorized"
+                self.skipped.append({"date": day, "reason": reason})
             self.index = start
 
     def step(self):
@@ -402,13 +404,14 @@ class ObservedReplay:
         monthly = isinstance(benchmark, MonthlyEqualWeightBenchmark)
         month = day[:7]
         self.months[month] += 1
-        terminal = index + 1 == len(panel.dates)
+        last_known = index + 1 == len(panel.dates)
+        terminal = last_known and not self.open_ended
         if terminal and not (
             self.settle_last_open and decision is not None and self.attempts and self.attempts[-1]["date"] == day
         ):
             return
         cutoff = observed_signal_cutoff(day, self.clock)
-        if not terminal and cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
+        if not last_known and cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
             raise ValueError("Observed signals must precede the next proxy opening")
         decision_targets = None
         if benchmark is not None:
@@ -464,7 +467,9 @@ class ObservedReplay:
             return
         order = intent.to_legacy()
         if order is not None:
-            signal = {"date": day, "decision_date": day, "execution_date": panel.dates[index + 1],
+            # A simulated account cannot know the next observed day at this close.
+            execution_date = None if self.open_ended else panel.dates[index + 1]
+            signal = {"date": day, "decision_date": day, "execution_date": execution_date,
                       **order, "target_weights": dict(intent.weights or {})}
             # Optional, non-authoritative explanation. Do not append a trace to
             # the worker's bounded state or copy arbitrary state by default.
