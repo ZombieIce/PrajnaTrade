@@ -480,10 +480,11 @@ def _execute(
             *dev.tables.get("dividend_facts", []),
             *project_dividend_disclosures(payload.get("dividend_facts", [])),
         ]}
-    strategy, baseline = run_research_comparison(
-        package.manifest.benchmark, decision, execution, snapshot.snapshot_id, split.trailing_hash,
-        history_by_session=history, options=options,
-    )
+    with decision.replay() as worker:
+        strategy, baseline = run_research_comparison(
+            package.manifest.benchmark, worker, execution, snapshot.snapshot_id, split.trailing_hash,
+            history_by_session=history, options=options,
+        )
     for replay in (strategy, baseline):
         if tuple(row["date"] for row in replay.receipt["equity_curve"]) != sessions:
             raise ValueError("Native execution did not score exactly the Trailing sessions")

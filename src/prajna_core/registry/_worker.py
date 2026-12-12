@@ -11,7 +11,7 @@ import sys
 
 
 def emit(value):
-    sys.stdout.write(json.dumps(value, allow_nan=False, separators=(",", ":")))
+    sys.stdout.write(json.dumps(value, allow_nan=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
@@ -58,7 +58,7 @@ def set_limit(kind, value):
 
 
 def main():
-    request = json.load(sys.stdin)
+    request = json.loads(sys.stdin.buffer.readline())
     sys.dont_write_bytecode = True
     sys.path.insert(0, request["runtime"])
     # Trusted contracts and stdlib only. The package is not importable yet.
@@ -80,6 +80,11 @@ def main():
         emit({"status": "ok"})
         return
     try:
+        replay = request["operation"] == "replay"
+        if replay:
+            emit({"status": "ready"})
+            if json.loads(sys.stdin.buffer.readline()) != {"operation": "load"}:
+                return
         if request["compute"] is not None:
             # Plain path only: never evaluate site initializers or .pth files.
             sys.path.append(request["compute"])
@@ -94,6 +99,16 @@ def main():
             frozen_object(json.loads(canonical), "parameters")
         ):
             emit({"status": "plugin_failed"})
+            return
+        if replay:
+            decide = getattr(module, request["attribute"])
+            emit({"status": "ok", "parameters": parameters})
+            for frame in sys.stdin.buffer:
+                item = json.loads(frame)
+                intent, state = decide_json(
+                    decide, DecisionContext(**item["context"]), item["state"], json.loads(canonical),
+                )
+                emit({"status": "ok", "intent": intent, "state": state})
             return
         if request["operation"] == "normalize":
             emit({"status": "ok", "parameters": parameters})

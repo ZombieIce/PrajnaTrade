@@ -4,6 +4,7 @@ import argparse
 import sqlite3
 
 from prajna_core.contracts.schema import canonical_json
+from prajna_core.registry import RunnerLimits
 from prajna_core.workspace import resolve_workspace
 
 from .observed_freeze import selected_candidate
@@ -25,6 +26,7 @@ def main(argv=None):
     history = commands.add_parser("history")
     history.add_argument("--workspace")
     history.add_argument("--candidate", required=True)
+    run.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
     report = commands.add_parser("report")
     report.add_argument("--workspace")
     report.add_argument("--receipt", required=True)
@@ -37,7 +39,8 @@ def main(argv=None):
         elif args.command == "history":
             result = store.history(args.candidate)
         elif args.command == "run":
-            result = validate(roots, store, args.candidate, args.authorization_id)
+            result = validate(roots, store, args.candidate, args.authorization_id,
+                              limits=RunnerLimits.parse_overrides(args.worker_limits))
         else:
             result = store.report(args.receipt)
         print(canonical_json(result))
