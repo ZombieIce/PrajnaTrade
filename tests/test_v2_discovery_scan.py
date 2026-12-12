@@ -114,3 +114,32 @@ def test_record_independent_failure_without_losing_later_results(threshold):
         record = json.loads((receipts / f"fault_{index:05}.json").read_bytes())
         assert record["worker"]["starts"] == 1 and record["worker"]["decisions"] == 13
     assert "synthetic failure" not in str(result)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_reuse_exact_complete_runs_and_never_a_damaged_ledger_or_changed_fee(threshold):
+    workspace, provider = threshold
+    sync_observed(workspace, provider, "etf_daily")
+    baseline = scan(workspace, "first", RANGE)
+    assert baseline["completed"] == len({r["research_identity"] for r in baseline["results"]}) == 10
+    data = workspace / "PrajnaData"
+    runs = data / "research_runs"
+    damaged, valid = baseline["results"][:2]
+    (runs / damaged["ledger"]).write_text("{}")
+    original = (runs / valid["ledger"]).read_bytes()
+    again = scan(workspace, "again", {"threshold_pct": [2, 4]}, "--names", "two", "four")
+    first, second = again["results"]
+    assert first["reused_from"] is None
+    assert second["reused_from"] == {
+        "research_run": valid["research_run"], "comparison_digest": valid["comparison_digest"],
+    }
+    assert second["research_identity"] == valid["research_identity"]
+    assert (runs / valid["ledger"]).read_bytes() == original
+    assert json.loads((runs / second["ledger"]).read_bytes())["variant"] == "four"
+    receipt = json.loads((data / "research_receipts/again_00002.json").read_bytes())
+    assert receipt["worker"]["starts"] == 0 and receipt["reused_from"] == second["reused_from"]
+    changed = scan(workspace, "fee", {"threshold_pct": [4]}, "--transaction-cost-bps", "5")["results"][0]
+    assert changed["research_identity"] != valid["research_identity"] and changed["reused_from"] is None
+    assert changed["benchmark"]["net_value"] == pytest.approx(29986.5)
+    assert changed["candidate"]["net_value"] == pytest.approx(29986.5)

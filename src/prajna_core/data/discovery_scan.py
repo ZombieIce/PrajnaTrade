@@ -2,13 +2,14 @@
 
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from itertools import product
 from math import fsum, prod
 
 from prajna_core.adapters.legacy_v1 import write_text_atomic
-from prajna_core.contracts.schema import canonical_json, digest
-from prajna_core.data.research_cycles import publish_comparison
+from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, OBSERVED_VALUATION
+from prajna_core.contracts.schema import canonical_json, digest, json_value
+from prajna_core.data.research_cycles import find_runs, publish_comparison
 from prajna_core.data.strategy_discovery import discover_strategy
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.worker_protocol import WorkerLimitExceeded
@@ -105,6 +106,71 @@ def _write(path, body):
     write_text_atomic(path, canonical_json(body) + "\n", mode=0o600)
 
 
+def _cache_index(data, plan):
+    """Only original operator receipts are hints; an index hit is never sufficient."""
+    index = {}
+    for path in sorted((data / "research_receipts").glob("*.json")):
+        if path.is_symlink() or not path.is_file() or not re.fullmatch("[a-z0-9_-]+", path.stem):
+            continue
+        try:
+            record = json.loads(path.read_bytes())
+        except (ValueError, OSError):
+            continue
+        if (isinstance(record, dict) and isinstance(record.get("scan_identity"), str)
+                and record.get("research_run") == path.stem and record.get("reused_from") is None
+                and record.get("backtest_completed") is True
+                and all(record.get(k) == plan[k] for k in (
+                    "scope", "data_kind", "dev_snapshot_id", "strategy_id", "environment_lock",
+                ))):
+            index.setdefault(record["scan_identity"], []).append(path.stem)
+    return index
+
+
+def _metrics(comparison, sessions, initial):
+    if comparison["scoring_sessions"] != sessions:
+        raise ValueError("Incorrect Discovery scoring interval")
+    return {
+        side: _performance(comparison[side], sessions, initial)
+        for side in ("candidate", "benchmark")
+    }
+
+
+def _reuse(data, plan, item, sources, sessions, initial):
+    for run in sources:
+        try:
+            records = find_runs(data, plan["strategy_id"], run=run)["runs"]
+            if not records:
+                continue
+            path = data / "research_runs" / run / "comparison.json"
+            comparison = json.loads(path.read_bytes())
+            if (comparison.get("scan_identity") != item["scan_identity"]
+                    or comparison.get("reused_from") is not None or "cycle_id" in comparison
+                    or digest(comparison) != records[0]["comparison_digest"]
+                    or comparison.get("parameters") != item["parameters"]
+                    or comparison.get("effective_config") != plan["effective_config"]):
+                continue
+            _metrics(comparison, sessions, initial)
+            return comparison, {"research_run": run, "comparison_digest": records[0]["comparison_digest"]}
+        except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError):
+            # Stale, incomplete or damaged cache entries cannot authorize a reuse.
+            continue
+    return None, None
+
+
+def bind_scan(plan, package, policy, limits):
+    """Names do not affect execution; the sealed code, effective settings and rules do."""
+    options = {
+        "manifest": package.manifest.to_json(), "dev_snapshot_id": plan["dev_snapshot_id"],
+        "data_kind": plan["data_kind"], "effective_config": plan["effective_config"],
+        "policy": {f.name: json_value(getattr(policy, f.name)) for f in fields(policy)},
+        "engine": [OBSERVED_EXECUTION, OBSERVED_VALUATION], "worker_limits": asdict(limits),
+        "environment_lock": package.environment.key,
+    }
+    for item in plan["variants"]:
+        code = package.identity(item["parameters"])
+        item["scan_identity"] = digest({**options, "strategy": code.to_json()})
+
+
 def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
     """One independent Discovery ledger per combination; only receipts see the operator cycle."""
     runs = data / "research_runs"
@@ -116,22 +182,29 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
                 raise ValueError("Existing research run or receipt: select a fresh --run")
     directory.mkdir(mode=0o700)
     plan.update(environment_lock=package.environment.key, config_sources=sources, worker_limits=asdict(limits))
+    bind_scan(plan, package, policy, limits)
     _write(directory / "plan.json", plan)
+    cache = _cache_index(data, plan)
+    sessions = list(checked.projection.dev_calendar)
 
     def evaluate(item, runner):
         run = item["research_run"]
         selected = replace(package, parameters=item["parameters"])
-        comparison = discover_strategy(selected, checked, policy, runner=runner)
-        sessions = list(checked.projection.dev_calendar)
-        metrics = {
-            side: _performance(comparison[side], sessions, policy.initial_cash)
-            for side in ("candidate", "benchmark")
-        }
+        comparison, reused = _reuse(
+            data, plan, item, cache.get(item["scan_identity"], ()), sessions, policy.initial_cash,
+        )
+        if comparison is None:
+            comparison = discover_strategy(selected, checked, policy, runner=runner)
+        metrics = _metrics(comparison, sessions, policy.initial_cash)
+        comparison.update(scan_identity=item["scan_identity"], parameters=item["parameters"], reused_from=reused)
         (runs / run).mkdir(mode=0o700)
-        record = publish_comparison(data, comparison, {**receipt, **item, "worker": runner.stats}, plan["effective_config"],
-                                    sources, selected.environment)
+        record = publish_comparison(
+            data, comparison, {**receipt, **item, "worker": runner.stats if not reused else {"starts": 0},
+                               "reused_from": reused},
+            plan["effective_config"], sources, selected.environment,
+        )
         return {
-            **item, "status": "completed", "ledger": f"{run}/comparison.json", **metrics,
+            **item, "status": "completed", "ledger": f"{run}/comparison.json", **metrics, "reused_from": reused,
             "relative_return": metrics["candidate"]["total_return"] - metrics["benchmark"]["total_return"],
             "research_identity": record["research_identity"], "comparison_digest": record["comparison_digest"],
         }
@@ -153,7 +226,7 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
     failures = [row for row in results if row["status"] == "failed"]
     report = {
         **plan, "status": "partial" if failures else "completed", "completed": len(results) - len(failures),
-        "results": results, "failures": failures,
+        "results": results, "failures": failures, "reused": sum(bool(r.get("reused_from")) for r in results),
         "sensitivity": {axis: list(_sensitivity(results, axis)) for axis in plan["axes"]},
     }
     _write(directory / "scan.json", report)
