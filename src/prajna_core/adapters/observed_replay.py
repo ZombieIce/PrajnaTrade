@@ -12,7 +12,13 @@ from prajna_core.contracts import (
     TargetAllocationIntent,
 )
 from prajna_core.market.decision_state import initial_transition_state, reduce_decision_state
-from prajna_core.market.pit import available_by, session_cutoff
+from prajna_core.market.pit import (
+    OBSERVED_INITIAL_AVAILABILITY,
+    available_by,
+    observed_signal_clock,
+    observed_signal_cutoff,
+    session_cutoff,
+)
 
 from . import legacy_v1
 from .lot_buying import buy_envelopes
@@ -20,7 +26,6 @@ from .lot_buying import buy_envelopes
 _CLOSE_FIELDS = ("symbol", "open", "high", "low", "close", "volume")
 _EPSILON = 1e-9
 _MAX_MARK_AGE = 5
-_PROVISIONAL_AVAILABILITY = "assumed_initial_settlement"
 
 
 def _signal_bar(row):
@@ -43,7 +48,7 @@ class ObservedPanel:
             row = self.bars.get((day, symbol))
             if row is None:
                 blocked[symbol] = "missing_observed_bar"
-            elif row["availability_basis"] != _PROVISIONAL_AVAILABILITY and not available_by(
+            elif row["availability_basis"] != OBSERVED_INITIAL_AVAILABILITY and not available_by(
                 row["available_at"], cutoff,
             ):
                 blocked[symbol] = "opening_observation_not_yet_available"
@@ -246,6 +251,7 @@ def run_observed(
     """Replay one independent candidate or benchmark account on the same observed dates."""
     account = _Account(initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
                        transaction_cost_bps / 10_000, slippage_bps / 10_000, trading_cost_policy)
+    clock = observed_signal_clock(schedule)
     count = history_counts.get("bars", 0)
     other_inputs = sorted(history_counts.keys() - {"bars"})
     series, signals, fills, attempts, skipped = [], [], [], [], []
@@ -263,10 +269,9 @@ def run_observed(
             if monthly and construction_month is None and daily_fills:
                 construction_month = day[:7]
             open_next = None  # Every signal has exactly one opening attempt.
-        # Closing marks relevant for decisions use the configured cutoff; a
-        # later acquisition may be known to subsequent signals but not this one.
-        cutoff = legacy_v1.decision_cutoff(day, schedule)
-        marks = _close_marks(panel, index, cutoff)
+        # The reporting ledger values the settled day independently from the
+        # strategy's earlier signal clock. This ledger is never plugin input.
+        marks = _close_marks(panel, index, session_cutoff(day))
         nav = account.equity({symbol: row["price"] for symbol, row in marks.items()})
         if adjustment is not None and previous_marks is not None:
             step = _retrospective_adjustment(starting, previous_marks, marks)
@@ -286,6 +291,9 @@ def run_observed(
         months[month] += 1
         if index + 1 == len(panel.dates):
             continue
+        cutoff = observed_signal_cutoff(day, clock)
+        if cutoff >= session_cutoff(panel.dates[index + 1], opening=True):
+            raise ValueError("Observed signals must precede the next proxy opening")
         decision_targets = None
         if benchmark is not None:
             emit = not signals or (monthly and months[month] == 1 and month != construction_month)
@@ -306,17 +314,20 @@ def run_observed(
             week_start = index == 0 or date.fromisoformat(day).isocalendar()[:2] != date.fromisoformat(
                 panel.dates[index - 1]
             ).isocalendar()[:2]
+            signal_marks = _close_marks(panel, index, cutoff)
+            signal_nav = account.equity({symbol: row["price"] for symbol, row in signal_marks.items()})
             context = DecisionContext(
-                signal_date=day, cash=account.cash, shares=account.shares, equity=nav,
+                signal_date=day, cash=account.cash, shares=account.shares, equity=signal_nav,
                 month_session=months[month], week_start=week_start,
                 rebalance_anchor_date=native["rebalance_anchor_date"],
                 previous_order_attempted=native["previous_order_attempted"],
                 last_filled_target=native["last_filled_target"],
                 last_monthly_filled_target=native["last_monthly_filled_target"],
                 prior_close_weights={
-                    **{s: n * marks[s]["price"] / nav for s, n in account.shares.items() if n > _EPSILON},
-                    "CASH": account.cash / nav,
-                } if nav else None,
+                    **{s: n * signal_marks[s]["price"] / signal_nav for s, n in account.shares.items()
+                       if n > _EPSILON},
+                    "CASH": account.cash / signal_nav,
+                } if signal_nav else None,
                 calendar_cursors={"observed_inputs": inputs},
             )
             if decision_groups is None:

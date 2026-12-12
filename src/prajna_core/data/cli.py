@@ -36,8 +36,8 @@ def _package(roots, strategy_id: str):
     return package
 
 
-def _requirement(roots, strategy_id: str):
-    requirements = _package(roots, strategy_id).manifest.data_requirements
+def _requirement(package):
+    requirements = package.manifest.data_requirements
     if len(requirements) != 1:
         raise ValueError("Automatic history sync needs exactly one DataRequirement per Strategy Package.")
     return requirements[0]
@@ -164,7 +164,8 @@ def main(argv: list[str] | None = None) -> int:
             from prajna_core.contracts.data import DateRange
             from prajna_core.data import auto_history
 
-            declared = _requirement(roots, args.strategy)
+            package = _package(roots, args.strategy)
+            declared = _requirement(package)
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
@@ -185,9 +186,11 @@ def main(argv: list[str] | None = None) -> int:
                     preview_observed_history,
                     sync_observed_history,
                 )
+                from prajna_core.market.pit import observed_signal_clock
 
                 if source is not None:
                     raise ValueError("Observed history does not take a supporting authority archive.")
+                clock = observed_signal_clock(package.manifest.schedule_policy)
                 if args.command == "plan":
                     report = preview_observed_history(requirement, collected_at=collected_at)
                 else:
@@ -197,7 +200,8 @@ def main(argv: list[str] | None = None) -> int:
                     if report["status"] == "observed_ready":
                         from prajna_core.data.observed_development import project_observed_build
 
-                        report = {**report, **project_observed_build(roots.data, report["build_id"])}
+                        report = {**report, **project_observed_build(roots.data, report["build_id"], schedule=clock)}
+                report = {**report, "observed_signal_clock": clock}
             elif args.command == "plan":
                 report = auto_history.preview_history(
                     roots.data, requirement, source, collected_at=collected_at, coverage_only=coverage_only,

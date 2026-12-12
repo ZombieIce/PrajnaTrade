@@ -10,7 +10,12 @@ import pyarrow.parquet as pq
 
 from prajna_core.contracts import DataSnapshot, DateRange, DevDataProjection, SplitDescriptor
 from prajna_core.contracts.schema import canonical_json, digest, session
-from prajna_core.market.pit import available_by, session_cutoff
+from prajna_core.market.pit import (
+    available_by,
+    observed_signal_clock,
+    observed_signal_cutoff,
+    session_cutoff,
+)
 
 DEVELOPMENT_EXECUTION_EVIDENCE_V1 = "development-execution-evidence-v1"
 OBSERVED_AXIS = "observed_union"
@@ -45,6 +50,7 @@ def scalar_fields(row: Mapping, fields: Sequence[str]) -> dict:
 
 def visible_rows(
     rows: Sequence[Mapping], calendar: Sequence[str], *, daily: bool, include_status: bool = True,
+    observed_clock: Mapping | None = None,
 ) -> list[dict]:
     """Require row-level availability; never inherit a full-Build timestamp."""
     allowed = set(calendar)
@@ -53,7 +59,8 @@ def visible_rows(
         day = session(row["date"], "row date")
         if day not in allowed:
             continue
-        cutoff = session_cutoff(day if daily else calendar[-1])
+        cutoff = (observed_signal_cutoff(day, observed_clock) if daily and observed_clock is not None
+                  else session_cutoff(day if daily else calendar[-1]))
         stamps = [row["available_at"]]
         stamps.extend(
             row[key] for key in ("close_available_at", "status_available_at")
@@ -173,6 +180,7 @@ def materialize_dev_projection(
     data_kind: str,
     execution_evidence_version: str | None = DEVELOPMENT_EXECUTION_EVIDENCE_V1,
     observed_symbols: Sequence[str] | None = None,
+    observed_clock: Mapping | None = None,
 ) -> MaterializedDevelopment:
     """Publish Dev-only evidence; None reproduces a historical non-executable projection."""
     if execution_evidence_version not in (None, DEVELOPMENT_EXECUTION_EVIDENCE_V1):
@@ -197,10 +205,16 @@ def materialize_dev_projection(
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
     observed = observed_symbols is not None
+    if observed:
+        observed_clock = observed_signal_clock(observed_clock)
+    elif observed_clock is not None:
+        raise ValueError("Only observed projections define an observed signal clock")
     # The canonical daily table feeds date-indexed feature and price
     # adapters: it must never contain bars first recovered after their session.
     # Late halt evidence must not hide an independently available real price.
-    visible_bars = visible_rows(content["raw_bars"], dev_calendar, daily=True, include_status=False)
+    visible_bars = visible_rows(
+        content["raw_bars"], dev_calendar, daily=True, include_status=False, observed_clock=observed_clock,
+    )
 
     def bar_fields(row: Mapping) -> dict:
         return {
@@ -285,7 +299,8 @@ def materialize_dev_projection(
         "row_counts": {name: len(rows) for name, rows in tables.items()},
         **({"execution_evidence_version": execution_evidence_version} if execution_evidence else {}),
         **({"date_axis": OBSERVED_AXIS, "symbols": list(observed_symbols),
-            "formal_validation_eligible": False, "limits": list(OBSERVED_LIMITS)}
+            "formal_validation_eligible": False, "limits": list(OBSERVED_LIMITS),
+            "observed_signal_clock": observed_clock}
            if observed else {}),
     }
     if observed:

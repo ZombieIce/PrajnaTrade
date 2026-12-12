@@ -268,7 +268,7 @@ def test_observed_script_reads_local_projection_but_not_trusted_observations(obs
     assert trusted["build_id"] == sync["build_id"]
 
 
-def _recovered_session(workspace, provider, manifest, *, only_late):
+def _recovered_session(workspace, provider, manifest, *, only_late, same_day=False):
     late_day = DAYS[2]  # first observed session in November absent the outage
     provider.market.quotes[SSE, DAYS[1]] = {"close": 10}
     if only_late:
@@ -276,12 +276,13 @@ def _recovered_session(workspace, provider, manifest, *, only_late):
     provider.failing_windows.add((SSE, late_day, late_day))
     args = (DATA, "sync", "--strategy", manifest, "--date-axis", "observed_union",
             "--start", late_day, "--end", late_day)
-    failed = module_cli(*args, "--collected-at", f"{late_day}T18:00:00+08:00",
+    failed = module_cli(*args, "--collected-at", f"{late_day}T17:00:00+08:00",
                         cwd=workspace, env=provider.env())
     assert failed.returncode == 3 and json.loads(failed.stdout)["status"] == "retryable_failure"
     provider.failing_windows.clear()
-    # Recover on November 4 during the Development period, not after its cut.
-    revised = module_cli(*args, "--collected-at", f"{DAYS[4]}T18:00:00+08:00",
+    # An after-signal same-day recovery is as late for that session as a later analysis-day recollection.
+    recovered_at = late_day if same_day else DAYS[4]
+    revised = module_cli(*args, "--collected-at", f"{recovered_at}T18:00:00+08:00",
                          cwd=workspace, env=provider.env())
     assert revised.returncode == (2 if only_late else 0), (revised.stdout, revised.stderr)
     return sync_observed(workspace, provider, manifest)
@@ -289,22 +290,34 @@ def _recovered_session(workspace, provider, manifest, *, only_late):
 
 @pytest.mark.isolation
 @MACOS
-def test_observed_monthly_axis_does_not_acquire_a_new_session_from_a_late_only_bar(observed_discovery):
+@pytest.mark.parametrize("same_day", [False, True])
+def test_observed_monthly_axis_does_not_acquire_a_new_session_from_a_late_only_bar(observed_discovery, same_day):
     workspace, provider = observed_discovery
-    updated = _recovered_session(workspace, provider, "monthly", only_late=True)
+    (workspace / "PrajnaStrategies/monthly/strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        f"    signal = context.signal_date == {DAYS[1]!r}\n"
+        f"    return TargetAllocationIntent(weights={{{SZSE!r}: .5}} if signal else None), state\n"
+    )
+    updated = _recovered_session(workspace, provider, "monthly", only_late=True, same_day=same_day)
     assert updated["common_interval"]["sessions"] == 20  # trusted retrospective union remains inspectable
     _, exploration = discover_observed(workspace, "monthly", updated["dev_snapshot_id"], "axis")
     assert DAYS[2] not in exploration["scoring_sessions"]
     assert [(signal["date"], signal["execution_date"]) for signal in exploration["benchmark"]["signals"]] == [
         (DAYS[0], DAYS[1]), (DAYS[3], DAYS[4]),
     ]
+    attempt, = exploration["candidate"]["order_attempts"]
+    assert (attempt["signal_date"], attempt["date"], attempt["expired"]) == (DAYS[1], DAYS[3], {})
+    fill, = exploration["candidate"]["fills"]
+    assert (fill["date"], fill["symbol"], fill["quantity"]) == (DAYS[3], SZSE, 500)
 
 
-def test_recovered_bar_is_not_backdated_in_generic_ml4t_features(observed_discovery):
+@pytest.mark.parametrize("same_day", [False, True])
+def test_recovered_bar_is_not_backdated_in_generic_ml4t_features(observed_discovery, same_day):
     from prajna_core.adapters.ml4t_research import ML4TResearchAdapter
 
     workspace, provider = observed_discovery
-    updated = _recovered_session(workspace, provider, "single", only_late=False)
+    updated = _recovered_session(workspace, provider, "single", only_late=False, same_day=same_day)
     path = workspace / "PrajnaData/dev_snapshots" / updated["dev_snapshot_id"]
     projection = ML4TResearchAdapter(path, expected_id=updated["dev_snapshot_id"])
     assert DAYS[2] in projection.projection.dev_calendar  # other symbols were timely
@@ -513,3 +526,79 @@ def test_observed_rebalance_buys_only_with_net_realized_sale_cash(observed_disco
     assert fills == [(ETF, "sell", 500, 5), (SSE, "buy", 900, 5)]
     assert candidate["equity_curve"][2]["cash"] == 985
     assert candidate["order_attempts"][1]["batch_complete"] is True
+
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("signal_cutoff", ["15:30", "15:31"])
+def test_observed_ledger_close_does_not_depend_on_the_signal_clock(observed_discovery, signal_cutoff):
+    workspace, provider = observed_discovery
+    for symbol in SYMBOLS:
+        for day in DAYS:
+            provider.market.quotes[symbol, day] = {}
+    provider.market.quotes[ETF, DAYS[12]] = {"close": 15, "high": 15}
+    provider.market.quotes[ETF, DAYS[13]] = {"close": 20, "high": 20, "open": 20}
+    package = workspace / "PrajnaStrategies/single"
+    manifest = package / "manifest.yaml"
+    manifest.write_text(manifest.read_text().replace(
+        "schedule_policy: {}", f"schedule_policy: {{signal_cutoff: '{signal_cutoff}'}}",
+    ))
+    (package / "strategy/decision.py").write_text(
+        "from prajna_core.contracts import TargetAllocationIntent\n"
+        "def decide(context, state, params):\n"
+        "    inputs = context.calendar_cursors['observed_inputs']['same_session_bars']\n"
+        f"    timely = {ETF!r} in inputs\n"
+        f"    intent = TargetAllocationIntent(weights={{{ETF!r}: 1}}) if state is None else TargetAllocationIntent()\n"
+        "    return intent, {'timely': timely, 'equity': context.equity}\n"
+    )
+    sync = sync_observed(workspace, provider, "single")
+    _, report = discover_observed(workspace, "single", sync["dev_snapshot_id"], "ledger")
+    assert report["candidate_state"] == {
+        "timely": signal_cutoff == "15:31", "equity": 15_000 if signal_cutoff == "15:31" else 10_000,
+    }
+    assert report["candidate"]["fills"][0]["quantity"] == 1000
+    assert report["candidate"]["equity_curve"][-1]["nav"] == 20_000
+    assert report["candidate"]["metrics"]["total_return"] == 1.0
+
+
+@pytest.mark.parametrize("schedule", [
+    "{signal_cutoff: '23:00', signal_timezone: America/Los_Angeles}",
+    "{signal_cutoff: '09:29', signal_timezone: Asia/Shanghai}",
+])
+def test_observed_rejects_incompatible_trade_clock_before_market_access(observed_discovery, schedule):
+    workspace, provider = observed_discovery
+    manifest = workspace / "PrajnaStrategies/single/manifest.yaml"
+    manifest.write_text(manifest.read_text().replace("schedule_policy: {}", f"schedule_policy: {schedule}"))
+    result = module_cli(
+        DATA, "sync", "--strategy", "single", "--date-axis", "observed_union", "--start", DAYS[0],
+        "--end", DAYS[-1], "--collected-at", COLLECTED, cwd=workspace, env=provider.env(),
+    )
+    assert result.returncode == 2
+    assert "Observed signals require a Shanghai after-close cutoff" in json.loads(result.stdout)["error"]
+    assert provider.requests == 0
+
+
+
+def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(observed_discovery):
+    workspace, provider = observed_discovery
+    first = sync_observed(workspace, provider, "single")
+    manifest = workspace / "PrajnaStrategies/single/manifest.yaml"
+    manifest.write_text(manifest.read_text().replace("schedule_policy: {}", "schedule_policy: {signal_cutoff: '15:30'}"))
+    policy = workspace / "policy.json"
+    policy.write_text(json.dumps({"runtime_revision": "clock-fixture-v1", "initial_cash": 10_000,
+                                  "transaction_cost_bps": 0}))
+    mismatch = module_cli(
+        DATA, "discover", "--strategy", "single", "--dev-snapshot", first["dev_snapshot_id"],
+        "--run", "incompatible-clock", "--policy", policy, cwd=workspace,
+    )
+    assert mismatch.returncode == 2 and "clock differs" in json.loads(mismatch.stdout)["error"]
+    second = sync_observed(workspace, provider, "single")
+    assert first["build_id"] == second["build_id"]
+    assert first["dev_snapshot_id"] != second["dev_snapshot_id"]
+    original = module_cli(DATA, "receipt", "--receipt", first["snapshot_receipt_id"], cwd=workspace)
+    assert original.returncode == 0
+    assert json.loads(original.stdout)["observed_signal_clock"] == {
+        "signal_cutoff": "15:31", "signal_timezone": "Asia/Shanghai",
+    }
+    assert second["observed_signal_clock"]["signal_cutoff"] == "15:30"

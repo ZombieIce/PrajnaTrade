@@ -13,6 +13,7 @@ from prajna_core.data.development import (
     projection_digest,
     visible_rows,
 )
+from prajna_core.market.pit import OBSERVED_INITIAL_AVAILABILITY, observed_signal_clock
 
 
 class ML4TResearchAdapter:
@@ -65,12 +66,17 @@ class ML4TResearchAdapter:
             calendar = self.projection.dev_calendar
             bars = self.tables["bars"]
             recovered = self.tables.get("recovered_bars", [])
+            clock = quality.get("observed_signal_clock")
+            if not isinstance(clock, dict) or clock != observed_signal_clock(clock):
+                raise ValueError("Observed Development requires a frozen signal clock; refresh with observed sync")
             if (
-                bars != visible_rows(bars, calendar, daily=True)
+                bars != visible_rows(bars, calendar, daily=True, observed_clock=clock)
                 or recovered != visible_rows(recovered, calendar, daily=False)
-                or visible_rows(recovered, calendar, daily=True)
-                or any(row.get("availability_basis") != "observed_at_collection" for row in recovered)
-                or {row["date"] for row in bars} != allowed
+                or visible_rows(recovered, calendar, daily=True, observed_clock=clock)
+                or any(row.get("availability_basis") not in (OBSERVED_INITIAL_AVAILABILITY, "observed_at_collection")
+                       for row in recovered)
+                or {row["date"] for row in bars if row.get("availability_basis") == OBSERVED_INITIAL_AVAILABILITY}
+                != allowed
             ):
                 raise ValueError("Observed Development axis or bar availability does not match its tables")
 
