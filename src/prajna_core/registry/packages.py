@@ -5,9 +5,10 @@ import json
 import os
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import yaml
 from jsonschema import Draft202012Validator
@@ -20,7 +21,10 @@ from prajna_core.contracts import (
     StrategyCodeIdentity,
     StrategyManifest,
 )
-from prajna_core.contracts.schema import FrozenJson, frozen_object, json_value
+from prajna_core.contracts.schema import FrozenJson, digest, frozen_object, json_value
+
+if TYPE_CHECKING:
+    from .compute import ComputeEnvironment
 
 PUBLIC_ROOT = Path(__file__).resolve().parents[3]
 MAX_PACKAGE_BYTES = 8 * 1024 * 1024
@@ -67,6 +71,7 @@ class StrategyPackage:
     manifest: StrategyManifest
     sources: Mapping[str, bytes]
     parameters: Mapping[str, FrozenJson]
+    environment: "ComputeEnvironment | None" = None
 
     def __post_init__(self):
         if not isinstance(self.manifest, StrategyManifest):
@@ -113,12 +118,25 @@ class StrategyPackage:
             raise ValueError("Parameters do not satisfy parameter_schema") from None
         return clean
 
+    def verified_library(self) -> Path | None:
+        """Validate a frozen lock before a protected reservation or a worker launch."""
+        if self.environment is not None:
+            return self.environment.verify(self)[0]
+        if "requirements.txt" in self.sources:
+            raise ValueError("Prepare the declared strategy compute dependencies before execution")
+        return None  # Original stdlib-only package, preserving historical identities.
+
     def identity(
         self, parameters: Mapping[str, FrozenJson] | None = None,
     ) -> StrategyCodeIdentity:
-        return StrategyCodeIdentity.from_sources(
+        identity = StrategyCodeIdentity.from_sources(
             self.manifest.plugin_entrypoint, self.sources, self.normalized_parameters(parameters),
         )
+        if self.environment is None:
+            return identity
+        return replace(identity, dependencies_hash=digest({
+            "sources": identity.dependencies_hash, "environment_lock": self.environment.key,
+        }))
 
 
 def _read_sources(directory: Path) -> dict[str, bytes]:

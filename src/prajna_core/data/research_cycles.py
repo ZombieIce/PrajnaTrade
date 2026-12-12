@@ -163,6 +163,7 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
         elif record.get("selection_digest") != selection_digest(record):
             raise ValueError("Research cycle selection does not match its original receipt.")
         if (digest(comparison) != record["comparison_digest"]
+                or comparison.get("environment_lock") != record.get("environment_lock")
                 or any(comparison.get(key) != record[key] for key in bound)):
             raise ValueError("Research report does not match its original receipt.")
         matches.append(record)

@@ -80,6 +80,9 @@ def main():
         emit({"status": "ok"})
         return
     try:
+        if request["compute"] is not None:
+            # Plain path only: never evaluate site initializers or .pth files.
+            sys.path.append(request["compute"])
         sys.path.insert(0, request["bundle"])
         module = importlib.import_module(request["module"])
         canonical = json.dumps(request["parameters"], sort_keys=True, allow_nan=False)

@@ -85,7 +85,12 @@ def test_variant_names_are_not_identities_and_old_runs_are_selectable(observed_d
                           "--dev-snapshot", first["dev_snapshot_id"], cwd=workspace)
     assert mismatch.returncode == 2 and "cycle" in json.loads(mismatch.stdout)["error"]
     receipt = workspace / "PrajnaData/research_receipts/old.json"
-    receipt.write_text(json.dumps({**json.loads(receipt.read_bytes()), "research_identity": "a" * 64}))
+    original = json.loads(receipt.read_bytes())
+    assert original["environment_lock"] == exact["runs"][0]["environment_lock"]
+    receipt.write_text(json.dumps({**original, "environment_lock": "0" * 64}))
+    altered = module_cli(DATA, "runs", *named, "--run", "old", cwd=workspace)
+    assert altered.returncode == 2 and "receipt" in json.loads(altered.stdout)["error"]
+    receipt.write_text(json.dumps({**original, "research_identity": "a" * 64}))
     altered = module_cli(DATA, "runs", *named, "--run", "old", cwd=workspace)
     assert altered.returncode == 2 and "receipt" in json.loads(altered.stdout)["error"]
 

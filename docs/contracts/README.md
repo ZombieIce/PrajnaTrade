@@ -2,6 +2,9 @@
 
 Contracts define pure data boundaries between modules so new strategies, data providers, knowledge tooling, and Shadow engines evolve independently without creating a third competing internal standard. Wherever possible, V2 contracts wrap or project existing verified schemas from `local_data.py`, `plugins.py`, `research_loop.py`, `shadow.py`, and ML4T.
 
+See [strategy compute environments](strategy-compute.md) for offline preparation,
+lock-bound code identity, and exact replay of frozen dependencies.
+
 ## Batch 1 — Locked for Phase 0–1
 
 | Contract | Producer → Consumer | Required Semantics & Reuse Anchor |
