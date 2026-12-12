@@ -185,6 +185,8 @@ def find_runs(data, strategy_id, *, variant=None, cycle_id=None, run=None):
                 matches.append(legacy)
             continue
         bound = ("strategy_id", "variant", "research_identity", "dev_snapshot_id", "data_kind", "scope")
+        if "scan_identity" in comparison or "scan_identity" in record:
+            bound += ("parameters", "scan_identity", "reused_from")
         if not all(key in record for key in (*bound, "cycle_id", "comparison_digest")):
             raise ValueError("Incomplete research receipt.")
         if "cycle_id" in comparison:  # Early cycle reports predate the separate operator binding.

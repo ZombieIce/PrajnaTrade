@@ -349,6 +349,11 @@ knowledge intake must authenticate its caller. Phase 1 summaries are for human
 retrospective review in `knowledge/store/`, **not** Discovery Recall or
 automatic publication to `knowledge/published/`.
 
+### Named Discovery scans (#210)
+
+See [Discovery scans](discovery-scans.md) for parameter grids, immutable
+results, sensitivity, complete-interval checks and reuse provenance.
+
 ### Observed Validation (V2 daily, #205)
 
 Use [the operator workflow](../../.github/skills/prajna-validation/SKILL.md)

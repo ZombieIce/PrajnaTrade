@@ -29,6 +29,13 @@ variant or cycle filters. Display the strategy name as sourced from the
 comparison and missing fields as “not recorded”, not as current defaults.
 Do not claim full-report verification without an original comparison digest.
 
+For a [parameter scan](../../../docs/contracts/discovery-scans.md), preview
+the combinations, effective parameters and nicknames before dispatch:
+`prajna-data discover --strategy etf_daily --run sweep --grid '{"threshold_pct":{"start":2,"stop":20,"step":2}}' --preview`.
+Select the exact cycle if needed, then remove `--preview`. Show both accounts,
+sensitivity, failed attempts and reuse sources. Resolve the chosen variant
+with `runs`; hand off only one exact run, never a grid, to Validation.
+
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash

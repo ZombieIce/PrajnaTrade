@@ -143,3 +143,44 @@ def test_reuse_exact_complete_runs_and_never_a_damaged_ledger_or_changed_fee(thr
     assert changed["research_identity"] != valid["research_identity"] and changed["reused_from"] is None
     assert changed["benchmark"]["net_value"] == pytest.approx(29986.5)
     assert changed["candidate"]["net_value"] == pytest.approx(29986.5)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_execute_all_27_combinations_in_separate_workers_and_show_marginal_means(threshold):
+    workspace, provider = threshold
+    manifest = workspace / "PrajnaStrategies/etf_daily/manifest.yaml"
+    contents = yaml.safe_load(manifest.read_bytes())
+    contents["parameter_schema"]["properties"]["offset"] = {"type": "integer"}
+    manifest.write_text(yaml.safe_dump(contents))
+    code = manifest.parent / "strategy/decision.py"
+    code.write_text(code.read_text().replace('params["threshold_pct"]', 'params["threshold_pct"] + params["offset"]'))
+    provider.market.closes[A, DAYS[2]] = 10.6
+    sync_observed(workspace, provider, "etf_daily")
+    grid = {"threshold_pct": [5, 10, 15], "max_retries": [0, 1, 2], "offset": [0, 1, 2]}
+    report = scan(workspace, "cartesian", grid)
+    assert report["completed"] == len({r["research_identity"] for r in report["results"]}) == 27
+    assert report["reused"] == 0
+    assert [r["trigger_count"] for r in report["sensitivity"]["offset"]] == [1/3, 0, 0]
+    assert [r["trigger_count"] for r in report["sensitivity"]["max_retries"]] == [1/9] * 3
+    located = module_cli(DATA, "runs", "--strategy", "etf_daily", cwd=workspace)
+    assert located.returncode == 0, located.stdout
+    records = json.loads(located.stdout)["runs"]
+    assert len(records) == 27 and all(row["worker"]["starts"] == 1 for row in records)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_missing_valuation_keeps_a_diagnostic_ledger_but_never_a_reusable_receipt(threshold):
+    workspace, provider = threshold
+    for day in DAYS[3:9]:
+        provider.market.quotes[A, day] = None
+    sync_observed(workspace, provider, "etf_daily")
+    for batch in ("gaps", "repeat"):
+        report = scan(workspace, batch, {"threshold_pct": [5]}, code=3)
+        assert report["completed"] == report["reused"] == 0
+        failure, = report["failures"]
+        assert failure["stage"] == "incomplete_interval"
+        account = json.loads((workspace / "PrajnaData/research_runs" / failure["ledger"]).read_bytes())["candidate"]
+        assert account["equity_curve"][8]["nav"] is None and account["metrics"]["total_return"] is None
+        assert not (workspace / f"PrajnaData/research_receipts/{batch}_00001.json").exists()

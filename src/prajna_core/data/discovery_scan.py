@@ -9,6 +9,7 @@ from math import fsum, prod
 from prajna_core.adapters.legacy_v1 import write_text_atomic
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, OBSERVED_VALUATION
 from prajna_core.contracts.schema import canonical_json, digest, json_value
+from prajna_core.data.development import OBSERVED_AXIS
 from prajna_core.data.research_cycles import find_runs, publish_comparison
 from prajna_core.data.strategy_discovery import discover_strategy
 from prajna_core.registry import RestrictedRunner
@@ -65,6 +66,8 @@ def preview_scan(package, grid, names, batch):
 
 def _performance(account, sessions, initial):
     curve, metrics = account["equity_curve"], account["metrics"]
+    if not curve:
+        raise ValueError("Missing Discovery ledger")
     observed = "retrospective_nav" in curve[0]
     field = "retrospective_nav" if observed else "nav"
     if (metrics["total_return"] is None or not metrics.get("complete_interval", True)
@@ -163,7 +166,9 @@ def bind_scan(plan, package, policy, limits):
         "manifest": package.manifest.to_json(), "dev_snapshot_id": plan["dev_snapshot_id"],
         "data_kind": plan["data_kind"], "effective_config": plan["effective_config"],
         "policy": {f.name: json_value(getattr(policy, f.name)) for f in fields(policy)},
-        "engine": [OBSERVED_EXECUTION, OBSERVED_VALUATION], "worker_limits": asdict(limits),
+        "engine": [OBSERVED_EXECUTION, OBSERVED_VALUATION] if plan["effective_config"]["date_axis"] == OBSERVED_AXIS
+        else [package.manifest.execution_policy, policy.valuation_policy_version],
+        "worker_limits": asdict(limits),
         "environment_lock": package.environment.key,
     }
     for item in plan["variants"]:
@@ -180,9 +185,12 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
         for path in (runs / run, data / "research_receipts" / f"{run}.json"):
             if path.exists() or path.is_symlink():
                 raise ValueError("Existing research run or receipt: select a fresh --run")
-    directory.mkdir(mode=0o700)
     plan.update(environment_lock=package.environment.key, config_sources=sources, worker_limits=asdict(limits))
+    if plan["effective_config"]["date_axis"] == OBSERVED_AXIS:
+        plan.update(limits=list(checked.projection.quality_metadata["limits"]), opening_eligibility="unverified",
+                    return_basis="retrospective_backward_adjusted_holding_endpoint_difference")
     bind_scan(plan, package, policy, limits)
+    directory.mkdir(mode=0o700)
     _write(directory / "plan.json", plan)
     cache = _cache_index(data, plan)
     sessions = list(checked.projection.dev_calendar)
@@ -195,9 +203,15 @@ def run_scan(data, plan, package, checked, policy, receipt, sources, limits):
         )
         if comparison is None:
             comparison = discover_strategy(selected, checked, policy, runner=runner)
-        metrics = _metrics(comparison, sessions, policy.initial_cash)
         comparison.update(scan_identity=item["scan_identity"], parameters=item["parameters"], reused_from=reused)
         (runs / run).mkdir(mode=0o700)
+        try:
+            metrics = _metrics(comparison, sessions, policy.initial_cash)
+        except ValueError as error:
+            # Keep unranked evidence, but never publish a completion receipt for this variant.
+            _write(runs / run / "incomplete.json", {**comparison, "status": "incomplete", "variant": item["variant"]})
+            return {**item, "status": "failed", "stage": "incomplete_interval", "error": str(error),
+                    "ledger": f"{run}/incomplete.json"}
         record = publish_comparison(
             data, comparison, {**receipt, **item, "worker": runner.stats if not reused else {"starts": 0},
                                "reused_from": reused},
