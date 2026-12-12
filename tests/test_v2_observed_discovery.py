@@ -77,7 +77,7 @@ def sync_observed(workspace, provider, name):
 def discover_observed(workspace, manifest_id, dev_id, name, *, initial_cash=10_000, trading_cost_policy=None):
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "observed-fixture-v1",
-                                 "initial_cash": initial_cash, "transaction_cost_bps": 0,
+                                 "initial_cash": initial_cash, "transaction_cost_bps": 0, "slippage_bps": 0,
                                  "trading_cost_policy": trading_cost_policy}))
     result = module_cli(
         DATA, "discover", "--strategy", manifest_id, "--dev-snapshot", dev_id,
@@ -193,7 +193,7 @@ def test_observed_group_weights_and_target_ownership_are_not_repaired(
     data = sync_observed(workspace, provider, "single")
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "group-targets-fixture",
-                                 "initial_cash": 10_000, "transaction_cost_bps": 0}))
+                                 "initial_cash": 10_000, "transaction_cost_bps": 0, "slippage_bps": 0}))
     result = module_cli(
         DATA, "discover", "--strategy", "single", "--dev-snapshot", data["dev_snapshot_id"],
         "--run", "invalid-groups", "--policy", policy, cwd=workspace,
@@ -615,7 +615,7 @@ def test_observed_projection_binds_strategy_clock_without_rewriting_raw_build(ob
     manifest.write_text(manifest.read_text().replace("schedule_policy: {}", "schedule_policy: {signal_cutoff: '15:30'}"))
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "clock-fixture-v1", "initial_cash": 10_000,
-                                  "transaction_cost_bps": 0}))
+                                  "transaction_cost_bps": 0, "slippage_bps": 0}))
     mismatch = module_cli(
         DATA, "discover", "--strategy", "single", "--dev-snapshot", first["dev_snapshot_id"],
         "--run", "incompatible-clock", "--policy", policy, cwd=workspace,
@@ -641,7 +641,7 @@ def test_authorized_host_repeats_strategy_preflight_and_publishes_once(observed_
     data = workspace / "PrajnaData"
     policy = workspace / "policy.json"
     policy.write_text(json.dumps({"runtime_revision": "synthetic-host-v1", "initial_cash": 10_000,
-                                  "transaction_cost_bps": 0}))
+                                  "transaction_cost_bps": 0, "slippage_bps": 0}))
     command = (DATA, "discover", "--strategy", "monthly", "--dev-snapshot", snapshot,
                "--run", "first", "--policy", policy)
     for _ in range(2):
@@ -717,3 +717,38 @@ def test_script_error_never_requests_host_retry_or_clobbers_partial_work(observe
     assert not (workspace / "PrajnaData/research_receipts/partial.json").exists()
     assert module_cli(*command, cwd=workspace).returncode == 2
     assert (workspace / "PrajnaData/research_runs/partial/note").read_text() == "synthetic partial"
+
+
+@pytest.mark.isolation
+@MACOS
+def test_default_basket_discovery_applies_cash_settings_without_rewriting_strategy(observed_discovery):
+    workspace, provider = observed_discovery
+    provider.market.quotes.clear()
+    created = module_cli(DEFINE, "--pool", *SYMBOLS, "--slippage-bps", "0", "--confirm", cwd=workspace)
+    assert created.returncode == 0, created.stderr
+    package = workspace / "PrajnaStrategies/etf_daily"
+    before = {p.name: p.read_bytes() for p in package.rglob("*") if p.is_file()}
+    (workspace / ".prajna").mkdir()
+    (workspace / ".prajna/defaults.json").write_text(json.dumps({
+        "initial_cash": 30_000, "slippage_bps": 8, "date_axis": "authority",
+    }))
+    synced = module_cli(DATA, "sync", "--strategy", "etf_daily", "--start", DAYS[0], "--end", DAYS[-1],
+                        "--collected-at", COLLECTED, cwd=workspace, env=provider.env())
+    assert synced.returncode == 0, synced.stdout
+    status = json.loads(synced.stdout)
+    assert status["date_axis"] == "observed_union"
+    assert status["config_sources"]["date_axis"] == "strategy"
+    command = (DATA, "discover", "--strategy", "etf_daily", "--dev-snapshot", status["dev_snapshot_id"])
+    for name, fee in (("normal", 5), ("zero", 0)):
+        requested = () if fee else ("--transaction-cost-bps", "0")
+        run = module_cli(*command, "--run", name, *requested, cwd=workspace)
+        assert run.returncode == 0, run.stdout or run.stderr
+        report = json.loads((workspace / f"PrajnaData/research_runs/{name}/comparison.json").read_bytes())
+        assert report["effective_config"]["transaction_cost_bps"] == fee
+        assert report["config_sources"]["transaction_cost_bps"] == ("platform" if fee else "request")
+        assert report["config_sources"]["initial_cash"] == "workspace"
+        assert report["config_sources"]["slippage_bps"] == "strategy"
+        assert report["candidate"]["equity_curve"][-1]["nav"] == 30_000
+        assert len(report["benchmark"]["fills"]) >= 3
+        assert report["benchmark"]["equity_curve"][1]["nav"] == (29_986.5 if fee else 30_000)
+    assert before == {p.name: p.read_bytes() for p in package.rglob("*") if p.is_file()}

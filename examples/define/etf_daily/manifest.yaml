@@ -12,9 +12,19 @@ data_requirements:
   frequency: 1d
   price_basis: unadjusted
   history_range: auto
+  date_axis: observed_union
 warmup_sessions: 0
 history_requirements: {}
-benchmark: SYNTHETIC_ETF_A
+benchmark:
+  constituents:
+  - SYNTHETIC_ETF_A
+  - SYNTHETIC_ETF_B
+  kind: monthly-equal-weight-v1
+  schedule_version: first-session-close-v1
+  execution_version: actual-open-lot-v1
+  pending_version: frozen-target-next-open-v1
+  dividend_cash_version: confirmed-credit-next-cycle-v1
+  cost_basis: shared-with-candidate-v1
 plugin_entrypoint: strategy.decision:decide
 parameter_schema:
   type: object

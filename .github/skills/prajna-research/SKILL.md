@@ -125,9 +125,14 @@ only.
 
 ### Exploratory observed-date comparison
 
-If you explicitly selected `observed_union` in Prajna Data, use the same
+If Prajna Data used `observed_union` (default for new definitions), use the same
 `prajna-data discover --strategy ... --dev-snapshot ... --run ... --policy ...`
-command with the resulting **Development** ID. No exchange calendar or trusted
+command with the resulting **Development** ID. For observed Discovery,
+`--policy` is optional. Direct `--initial-cash`, `--transaction-cost-bps`
+and `--slippage-bps` flags override per-run JSON policy, then strategy,
+workspace and platform in that order. Set both costs to zero explicitly for
+a frictionless run. Inspect `effective_config` and `config_sources` in the
+saved comparison. No exchange calendar or trusted
 trading status is inferred. Unlike the authority policy, a leg without an
 eligible observed opening quote expires at the next observed session; it does
 not carry into a later session. A held valuation may carry a known close at
