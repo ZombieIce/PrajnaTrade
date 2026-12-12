@@ -36,11 +36,11 @@ _Avoid_: Training set, in-sample playground
 The contiguous, disjoint slices produced by a single 70/30 trading-session cut over an authorized full research interval (never nested inside a legacy 60/20/20 split): **Discovery** sees only a materialized **Development segment**, while the **Trailing segment** stays isolated for **Formal trailing Validation**.
 
 **Formal trailing Validation**:
-The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated 30% **Trailing segment** under a strict validation quota and emits an immutable receipt plus a redacted summary.
+The programmatic hard boundary (`E3`) that evaluates a fingerprinted candidate on the isolated 30% **Trailing segment** and emits immutable evidence. The authority policy retains its quota and redacted summary. Observed daily Validation records each authorized use, warns before overlapping repeats, and keeps the full report operator-only.
 _Avoid_: Backtest check, final holdout
 
 **Simulated tracking**:
-Human admission of a validated or reviewed strategy version into **Shadow Live** forward accounting without real-money execution.
+Human admission of an exact validated strategy version into **Shadow Live** forward accounting without real-money execution.
 _Avoid_: Paper release, live deployment
 
 **Shadow Live**:

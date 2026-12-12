@@ -381,6 +381,29 @@ authorized and is not itself proof of the caller's identity.
   report ID is not a completed receipt. A failed execution retains its use
   without publishing a success. Retry with the same authorization ID.
 
+#### Operator use history and release (#206)
+
+For the observed policy only, `history --candidate` lists uses in reservation
+order within the same strategy and data kind, across variants and cycles.
+Unlike a calendar-only cycle overlap, this history includes only committed
+uses, including reserved failures. Exact intersections are sets of observed
+sessions, not elapsed days. `run` checks this history and reserves under a
+single writer lock. A new overlapping use requires acknowledgment, not
+a quota override. The new report binds its original use number and overlap
+warnings. A retry keeps the same authorization and warning history, even
+after other uses. Budget changes cannot expand data permissions.
+
+`admit` requires a separate human confirmation binding one completed
+receipt to its exact frozen candidate. Eligibility is full-period strategy
+and benchmark evidence, not a return threshold. The immutable
+`StrategyRelease` also binds the operator, approval ID and trusted UTC
+admission time. Its provenance comes from the frozen evidence; synthetic
+cannot become real. An admission ID cannot move to another version.
+`ObservedStore.release(release_id)` verifies that chain before handing off
+the approved version. Shadow must restore its frozen bundle, never resolve
+the latest mutable strategy by name. A Validation or release ID records an
+operator decision, not authentication. Discovery receives neither.
+
 ### Formal Trailing Validation and Human Admission (P1-T7)
 
 Use `FormalValidation(trusted_store)` only from the Trusted Orchestrator

@@ -8,9 +8,27 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
-from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.contracts import StrategyRelease
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
 from .observed_freeze import frozen_summary
+
+
+def _warnings(bundle, uses):
+    """Compare actual authorized sessions, never the endpoints of two date ranges."""
+    calendar = bundle["candidate"]["data_snapshot"]["trading_calendar"]
+    scoring = set(frozen_summary(bundle)["scoring_sessions"])
+    development = set(calendar) - scoring
+    warnings = []
+    for use in uses:
+        earlier = set(use["scoring_sessions"])
+        if earlier & (scoring | development):
+            warnings.append({
+                "authorization_id": use["authorization_id"], "cycle_id": use["cycle_id"],
+                "candidate_digest": use["candidate_digest"], "dates": sorted(earlier & scoring),
+                "now_in_discovery": sorted(earlier & development),
+            })
+    return warnings
 
 
 class ObservedStore:
@@ -39,8 +57,14 @@ class ObservedStore:
                     authorization_id TEXT PRIMARY KEY REFERENCES uses(authorization_id),
                     receipt_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS releases (
+                    release_id TEXT PRIMARY KEY,
+                    candidate_digest TEXT UNIQUE NOT NULL REFERENCES frozen(candidate_digest),
+                    receipt_id TEXT UNIQUE NOT NULL REFERENCES reports(receipt_id),
+                    admission_id TEXT UNIQUE NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL
+                );
             """)
-            for table in ("frozen", "uses", "reports"):
+            for table in ("frozen", "uses", "reports", "releases"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
@@ -97,32 +121,43 @@ class ObservedStore:
             yield use
 
     def history(self, identity):
-        summary = frozen_summary(self.bundle(identity))
+        bundle = self.bundle(identity)
+        summary = frozen_summary(bundle)
         with closing(self.connect()) as db:
             uses = list(self._uses(db, summary))
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
-            "use_count": len(uses), "uses": uses,
+            "use_count": len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
         }
 
-    def reserve(self, identity, authorization_id):
-        """Commit one use before opening the Build. A retry retains the same authorization."""
-        summary = frozen_summary(self.bundle(identity))
+    def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
+        """Check exposure and reserve atomically. A retry keeps its original position and warnings."""
+        summary = frozen_summary(bundle)
+        identity = summary["candidate_digest"]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            number = 1
+            selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
+                                  (authorization_id,)).fetchone()
+            if selected and selected[0] != identity:
+                raise ValueError("Authorization already bound to another frozen candidate")
+            previous = []
             for use in self._uses(db, summary):
                 if use["authorization_id"] == authorization_id:
-                    if use["candidate_digest"] != identity:
-                        raise ValueError("Authorization already bound to another frozen candidate")
                     return use.get("validation_receipt_id") or use.get("report_id"), {
-                        "use_number": number, "warnings": [],
+                        "use_number": use["use_number"], "warnings": _warnings(bundle, previous),
                     }
-                number += 1
+                previous.append(use)
+            warnings = _warnings(bundle, previous)
+            if warnings and not acknowledge_overlap:
+                return None, {
+                    "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
+                    "candidate_digest": identity, "use_count": len(previous), "warnings": warnings,
+                    "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
+                }
             db.execute("INSERT INTO uses VALUES (?, ?, ?)",
                        (authorization_id, identity, datetime.now(UTC).isoformat()))
-            return None, {"use_number": number, "warnings": []}
+            return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
     def publish(self, report):
         receipt = digest(report)
@@ -144,3 +179,60 @@ class ObservedStore:
             raise ValueError("Invalid Validation receipt")
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
         return {**report, key: receipt}
+
+    def _release(self, identity, receipt, admission_id, approved_by, approved_at):
+        """Reconstruct from immutable evidence, never from the currently installed strategy."""
+        report = self.report(receipt)
+        summary = frozen_summary(self.bundle(identity))
+        if report["status"] != "completed" or any(
+            report[key] != value for key, value in summary.items() if key != "status"
+        ):
+            raise ValueError("Human admission requires a completed Validation receipt for this candidate")
+        for name in ("candidate", "benchmark"):
+            side = report[name]
+            if (side["metrics"]["complete_interval"] is not True
+                    or [point["date"] for point in side["equity_curve"]] != summary["scoring_sessions"]
+                    or any(point["nav"] is None for point in side["equity_curve"])):
+                raise ValueError("Human admission requires complete strategy and benchmark results")
+        fields = {
+            "candidate_digest": identity, "validation_receipt_id": receipt,
+            "admission_record": {
+                "admission_id": text(admission_id, "admission_id"), "approved_by": text(approved_by, "approved_by"),
+                "approved_at": approved_at,
+            },
+            "scope": summary["data_kind"], "data_kind": summary["data_kind"],
+        }
+        return StrategyRelease(release_id=digest(fields), **fields)
+
+    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+        if confirm is not True:
+            raise ValueError("Explicit human approval required: --confirm")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""
+                SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by FROM releases
+                WHERE candidate_digest = ? OR admission_id = ?
+            """, (identity, admission_id)).fetchone()
+            if row:
+                if row[1:] != (identity, receipt, admission_id, approved_by):
+                    raise ValueError("Candidate or admission ID is already bound to another approval")
+                return self.release(row[0])
+            now = datetime.now(UTC).isoformat()
+            release = self._release(identity, receipt, admission_id, approved_by, now)
+            db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
+                       (release.release_id, identity, receipt, admission_id, approved_by, now))
+            return release
+
+    def release(self, release_id) -> StrategyRelease:
+        sha256_text(release_id, "release_id")
+        with closing(self.connect()) as db:
+            row = db.execute("""
+                SELECT candidate_digest, receipt_id, admission_id, approved_by, approved_at
+                FROM releases WHERE release_id = ?
+            """, (release_id,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown approved release")
+        release = self._release(*row)
+        if release.release_id != release_id:
+            raise ValueError("Invalid release identity")
+        return release
