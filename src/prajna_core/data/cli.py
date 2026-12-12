@@ -16,7 +16,7 @@ from prajna_core.workspace.roots import resolve_workspace
 
 EXIT_CODES = {
     "planned": 0, "ready": 0, "scoring_only": 0, "coverage_updated": 0, "completed": 0, "reproduced": 0, "recorded": 0,
-    "observed_ready": 0,
+    "observed_ready": 0, "progress": 0, "cancel_requested": 0, "cancelled": 3,
     "pending_publication": 3, "retryable_failure": 3,
 }
 
@@ -112,6 +112,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("sync", "Acquire, grade and slice automatic history"),
+                       ("progress", "List observed acquisitions or inspect one task"),
+                       ("cancel", "Stop an observed acquisition after the current window"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
                        ("discover", "Run a script in isolated Discovery on one Development projection")):
@@ -119,6 +121,12 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name in {"progress", "cancel"}:
+            command.add_argument("--task", required=name == "cancel", help="Observed acquisition task ID")
+            continue
+        if name == "sync":
+            command.add_argument("--refresh", action="store_true", help="Recheck a bounded observed archive interval")
+            command.add_argument("--resume", help="Resume an interrupted observed acquisition task")
         if name == "receipt":
             command.add_argument("--receipt", required=True, help="Previously reported snapshot_receipt_id")
             continue
@@ -147,7 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
-        if args.command == "discover":
+        if args.command in {"progress", "cancel"}:
+            from prajna_core.data.acquisition_progress import acquisition_progress
+
+            report = acquisition_progress(roots.data, args.task, cancel=args.command == "cancel")
+        elif args.command == "discover":
             report = _discover(roots, args)
         elif args.command == "receipt":
             from prajna_core.data.history_receipts import read_snapshot_receipt
@@ -166,13 +178,29 @@ def main(argv: list[str] | None = None) -> int:
 
             package = _package(roots, args.strategy)
             declared = _requirement(package)
+            resume = getattr(args, "resume", None)
+            refresh = getattr(args, "refresh", False)
+            if resume:
+                from prajna_core.data.acquisition_progress import acquisition_progress
+
+                previous = acquisition_progress(roots.data, resume)
+                saved = previous["request"]["requirement"]
+                refresh = refresh or previous["request"]["refresh"]
+                args.date_axis = args.date_axis or saved["date_axis"]
+                args.symbols = args.symbols or saved["universe"]
+                if not args.start and not args.end and saved["history_range"] != "auto":
+                    args.start, args.end = saved["history_range"]["start"], saved["history_range"]["end"]
+                if args.date_axis != "observed_union":
+                    raise ValueError("Resume requires observed_union.")
             if bool(args.start) != bool(args.end):
                 raise ValueError("--start and --end must be supplied together.")
             target = (DateRange(args.start, args.end) if args.start is not None else declared.history_range)
             axis = args.date_axis or declared.date_axis
             requirement = replace(declared, universe=args.symbols or declared.universe, history_range=target, date_axis=axis)
+            if refresh and (axis != "observed_union" or not args.start):
+                raise ValueError("--refresh requires observed_union and explicit --start and --end.")
             coverage_only = (
-                set(requirement.universe) != set(declared.universe)
+                refresh or set(requirement.universe) != set(declared.universe)
                 or (axis == "authority" and target != declared.history_range)
             )
             if not coverage_only and requirement.universe != declared.universe:
@@ -196,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     report = sync_observed_history(
                         roots.data, requirement, collected_at=collected_at, coverage_only=coverage_only,
+                        strategy_id=args.strategy, resume=resume, refresh=refresh,
                     )
                     if report["status"] == "observed_ready":
                         from prajna_core.data.observed_development import project_observed_build

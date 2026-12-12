@@ -8,6 +8,7 @@ from uuid import uuid4
 from prajna_core.adapters import a_stock_data, legacy_v1
 from prajna_core.contracts.data import CN_MARKETS, DataRequirement, DateRange
 from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data.acquisition_progress import AcquisitionTask, acquisition_progress
 from prajna_core.data.history_build import (
     archive_references,
     publish_history_build,
@@ -104,7 +105,7 @@ def _symbol_rows(
         if not overlaps((first, last), target):
             raise ValueError("Observed Build includes an unrelated price window.")
         prices = a_stock_data.parse_tencent_window(
-            writer.archived(ref), exchange, symbol, first, last, etf=etf,
+            writer.archived(ref), exchange, symbol, request["start"], request["end"], etf=etf,
         )
         lo, hi = max(first, target[0]), min(last, target[1])
         selected = [row for row in prices if lo <= row["date"] <= hi]
@@ -116,10 +117,10 @@ def _symbol_rows(
                 ref["collected_at"], "collected_at",
             ):
                 raise ValueError("Observed raw bar was acquired before settlement.")
-            late = any(start <= day <= end for start, end in ref["retried_bounds"])
+            late = _recovered_at(ref, day)
             rows.append({
                 **row, "symbol": symbol, "trading_status": "unknown", "price_sha256": ref["sha256"],
-                "available_at": ref["collected_at"] if late else assumed_at,
+                "available_at": late or assumed_at,
                 "availability_basis": "observed_at_collection" if late else "assumed_initial_settlement",
             })
     return rows, visits
@@ -169,49 +170,103 @@ def _parse_factors(writer, ref, exchange, symbol, *, etf, namespace, data_kind):
 
 
 def _archive(writer, descriptor, raw, stamp, *, namespace, data_kind):
+    # A live response may arrive long after the operator started the task.
+    # Only isolated providers may use a simulated collection clock.
+    if data_kind == "real":
+        stamp = datetime.now(UTC).isoformat()
     descriptor = {**descriptor, "scope": "observed", "data_kind": data_kind, "namespace": namespace}
     return {**descriptor, **writer.archive(descriptor, raw, stamp), "collected_at": stamp}
 
 
-def _acquire_prices(writer, index, symbol, exchange, target, collected_at, *, etf, transport, namespace, data_kind):
+def _recovered_at(ref, day):
+    if any(start <= day <= end for start, end in ref["retried_bounds"]):
+        return ref["collected_at"]
+    return ref.get("recovered_at", {}).get(day)
+
+
+def _changes(previous, fresh):
+    before = {row["date"]: row for row in previous}
+    after = {row["date"]: row for row in fresh}
+    return sorted(day for day in before.keys() | after.keys() if before.get(day) != after.get(day))
+
+
+def _acquire_prices(writer, task, index, symbol, exchange, target, collected_at, *, etf, transport, namespace, data_kind):
     def archive(descriptor, raw, stamp):
         return _archive(writer, descriptor, raw, stamp, namespace=namespace, data_kind=data_kind)
 
-    completed = list(index.windows)
-    windows = missing_windows(target, [requested_range(ref) for ref in completed])
+    saved = {requested_range(ref): ref for ref in index.windows if overlaps(requested_range(ref), target)}
+    planned = {(max(start, target[0]), min(end, target[1])): ref for (start, end), ref in saved.items()}
+    planned.update(dict.fromkeys(missing_windows(target, saved)))
     failures = []
-    for start, end in windows:
-        prior_failure = index.failed((start, end))
-        index.start_window((start, end))
+    for (start, end), old in sorted(planned.items()):
+        bounds = (start, end)
+        refresh = index.needs_refresh(bounds, task.refresh_id)
+        retry = index.retries(bounds) if not old or refresh else 0
+        task.begin(symbol, "tencent", bounds, retry)
+        if old:
+            request = old["request"]
+            prices = a_stock_data.parse_tencent_window(
+                writer.archived(old), exchange, symbol, request["start"], request["end"], etf=etf,
+            )
+            previous = [row for row in prices if start <= row["date"] <= end]
+            if not refresh:
+                task.record(receipt=old, rows=len(previous), reused=True)
+                continue
+        prior_failure = index.failed(bounds)
+        index.start_window(bounds)
         try:
-            (descriptor, raw, _), = a_stock_data.acquire_tencent_daily(
+            (descriptor, raw, prices), = a_stock_data.acquire_tencent_daily(
                 exchange, symbol, start, end, collected_at, etf=etf, transport=transport, archive=archive,
             )
         except (ValueError, OSError) as error:
             outcome = "suspected_truncation" if isinstance(error, a_stock_data.TencentWindowError) else "failed"
+            task.record(outcome=outcome)
             failures.append({"symbol": symbol, "kind": "prices", "start": start, "end": end,
                              "outcome": outcome, "reason": str(error)})
             continue
-        ref = archive({**descriptor, "kind": "observed_prices", "retried_bounds": prior_failure}, raw, collected_at)
-        index.finish_window(ref)
+        evidence = {**descriptor, "kind": "observed_prices", "retried_bounds": prior_failure}
+        changed = []
+        if old:
+            changed = _changes(previous, prices)
+            # A bounded correction does not re-date unchanged rows, including earlier backfills.
+            evidence["retried_bounds"] = [[day, day] for day in changed]
+            evidence["recovered_at"] = {
+                row["date"]: stamp for row in previous
+                if row["date"] not in changed and (stamp := _recovered_at(old, row["date"]))
+            }
+        ref = archive(evidence, raw, collected_at)
+        index.finish_window(ref, old=old, changed_dates=changed, refresh_id=task.refresh_id)
+        task.record(receipt=ref, rows=len(prices))
     return [ref for ref in index.windows if overlaps(requested_range(ref), target)], failures
 
 
-def _acquire_factor(writer, index, symbol, exchange, through, collected_at, *, etf, transport, namespace, data_kind):
+def _acquire_factor(writer, task, index, symbol, exchange, target, collected_at, *, etf, transport, namespace, data_kind):
+    through = target[1]
     record = index.factors
-    if record is not None and record["through"] >= through:
+    reused = record and record["through"] >= through and not index.needs_refresh("sina", task.refresh_id)
+    task.begin(symbol, "sina", target, 0 if reused else index.factor_retries)
+
+    def parse(ref):
+        return _parse_factors(writer, ref, exchange, symbol, etf=etf, namespace=namespace, data_kind=data_kind)
+
+    if reused:
         ref = record["receipt"]
+        parsed = parse(ref)
+        task.record(receipt=ref, rows=len(parsed), reused=True)
     else:
+        index.start_factors()
         url = _factor_url(exchange, symbol, etf=etf)
         raw = transport(url, {}, "https://finance.sina.com.cn/")
         received = _archive(writer, {
             "kind": "adjustment_factors", "provider": "sina", "source": url,
             "request": {"exchange": exchange, "symbol": symbol, "kind": "hfq"},
         }, raw, collected_at, namespace=namespace, data_kind=data_kind)
-        ref = record["receipt"] if record and received["sha256"] == record["receipt"]["sha256"] else received
-    parsed = _parse_factors(writer, ref, exchange, symbol, etf=etf, namespace=namespace, data_kind=data_kind)
-    if record is None or record["through"] < through:
-        index.finish_factors({"through": through, "receipt": ref})
+        parsed = parse(received)
+        changed = _changes(parse(record["receipt"]), parsed) if record else []
+        ref = record["receipt"] if record and not changed else received
+        through = max(through, record["through"]) if record else through
+        index.finish_factors({"through": through, "receipt": ref}, refresh_id=task.refresh_id, changed_dates=changed)
+        task.record(receipt=received, rows=len(parsed))
     return ref, parsed
 
 
@@ -263,6 +318,7 @@ def _assemble(
 
 def sync_observed_history(
     data_root: Path, requirement: DataRequirement, *, collected_at: str | None = None,
+    strategy_id: str | None = None, resume: str | None = None, refresh: bool = False,
     coverage_only: bool = False, transport: a_stock_data.Transport = legacy_v1.fetch_provider_response,
 ) -> dict:
     """Archive independent windows and publish only a completed, coherent observed Build."""
@@ -275,54 +331,91 @@ def sync_observed_history(
     origin = uuid4().hex if injected else fixture or "tencent+sina"
     namespace = digest({"scope": "observed", "origin": origin, "data_kind": data_kind})
     report = _report(requirement, collected_at, data_kind)
+    if refresh and (not coverage_only or requirement.history_range == "auto"):
+        raise ValueError("Revision checks must be bounded shared archive requests.")
+    request = {"namespace": namespace, "requirement": requirement.to_json(),
+               "coverage_only": coverage_only, "refresh": refresh}
+    report["revisions"] = []
+    if resume:
+        previous = acquisition_progress(data_root, resume)
+        if (previous["state"] not in {"cancelled", "interrupted", "retryable_failure", "error"}
+                or previous["request"] != request or previous["strategy_id"] != strategy_id):
+            raise ValueError("Task is not resumable with this strategy, source or request.")
+        if previous["query_interval"]["end"] > report["settled_through"]:
+            raise ValueError("Cannot resume before the original query was settled.")
+        report["query_interval"] = previous["query_interval"]
     target = tuple(report["query_interval"][key] for key in ("start", "end"))
-    bars, derived, failures, price_refs, factors = [], [], [], [], {}
     with provider_build_writer(data_root / "market_data") as writer:
-        for symbol, summary in report["symbols"].items():
-            exchange, etf = summary["exchange"], summary["security_type"] == "etf"
-            index = ObservedArchive(writer.root, origin=namespace, data_kind=data_kind,
-                                    exchange=exchange, symbol=symbol, etf=etf)
-            refs, missing = _acquire_prices(
-                writer, index, symbol, exchange, target, collected_at,
-                etf=etf, transport=transport, namespace=namespace, data_kind=data_kind,
-            )
-            failures.extend(missing)
-            symbol_rows, windows = _symbol_rows(
-                writer, refs, symbol, target, exchange=exchange, etf=etf, namespace=namespace, data_kind=data_kind,
-            )
-            windows = sorted(windows + [{**{key: item[key] for key in ("start", "end", "outcome")}, "rows": 0}
-                                        for item in missing], key=lambda row: row["start"])
-            bars.extend(symbol_rows)
-            price_refs.extend(refs)
-            adjusted, factor = [], None
-            if symbol_rows:
-                try:
-                    factor, terms = _acquire_factor(
-                        writer, index, symbol, exchange, target[1], collected_at,
-                        etf=etf, transport=transport, namespace=namespace, data_kind=data_kind,
-                    )
-                except (ValueError, OSError) as error:
-                    failures.append({"symbol": symbol, "kind": "adjustment_factors", "reason": str(error)})
-                else:
-                    adjusted = _adjusted(symbol_rows, terms, factor, etf=etf)
-                    factors[symbol] = {"receipts": [factor]}
-                    derived.extend(adjusted)
-            report["symbols"][symbol] = _symbol_summary(
-                summary, symbol_rows, windows, adjusted, factors_available=factor is not None,
-            )
+        task = AcquisitionTask(writer.root, report, request=request, strategy_id=strategy_id, resume=resume)
+        if refresh:
+            task.refresh_id = previous["refresh_id"] if resume else task.task_id
+            task.detail["refresh_id"] = task.refresh_id
+        report["task_id"] = task.task_id
+        with task.active():
+            result = _collect(writer, task, requirement, report, target, coverage_only, transport, namespace, data_kind,
+                              collected_at)
+            task.finish(result["status"])
+            return result
+        return {"status": "cancelled", **report}
 
-        assembled = _assemble(requirement, report, bars, derived, price_refs=price_refs, factors=factors,
-                              namespace=namespace)
-        report["failures"] = failures
-        if failures:
-            return {"status": "retryable_failure", **report}
-        if assembled is None:
-            return {"status": "blocked",
-                    "reason": "no_common_interval" if report["common_interval"] is None else "no_nav_anchor", **report}
-        if coverage_only:
-            return {"status": "coverage_updated", **report}
-        build_id = publish_history_build(writer.root, *assembled, observed=True)
-        return {"status": "observed_ready", "build_id": build_id, **report}
+
+def _collect(writer, task, requirement, report, target, coverage_only, transport, namespace, data_kind, collected_at):
+    bars, derived, failures, price_refs, factors = [], [], [], [], {}
+    for symbol, summary in report["symbols"].items():
+        exchange, etf = summary["exchange"], summary["security_type"] == "etf"
+        index = ObservedArchive(writer.root, origin=namespace, data_kind=data_kind,
+                                exchange=exchange, symbol=symbol, etf=etf)
+        refs, missing = _acquire_prices(
+            writer, task, index, symbol, exchange, target, collected_at,
+            etf=etf, transport=transport, namespace=namespace, data_kind=data_kind,
+        )
+        failures.extend(missing)
+        symbol_rows, windows = _symbol_rows(
+            writer, refs, symbol, target, exchange=exchange, etf=etf, namespace=namespace, data_kind=data_kind,
+        )
+        windows = sorted(windows + [{**{key: item[key] for key in ("start", "end", "outcome")}, "rows": 0}
+                                    for item in missing], key=lambda row: row["start"])
+        bars.extend(symbol_rows)
+        price_refs.extend(refs)
+        adjusted, factor = [], None
+        if symbol_rows:
+            try:
+                factor, terms = _acquire_factor(
+                    writer, task, index, symbol, exchange, target, collected_at,
+                    etf=etf, transport=transport, namespace=namespace, data_kind=data_kind,
+                )
+            except (ValueError, OSError) as error:
+                task.record()
+                failures.append({"symbol": symbol, "kind": "adjustment_factors", "reason": str(error)})
+            else:
+                adjusted = _adjusted(symbol_rows, terms, factor, etf=etf)
+                factors[symbol] = {"receipts": [factor]}
+                derived.extend(adjusted)
+        # Factors effective before the query can still change every adjusted mark in it.
+        report["revisions"].extend(
+            change for change in index.revisions
+            if any(day <= target[1] and (change["source"] == "sina" or target[0] <= day)
+                   for day in change["changed_dates"])
+        )
+        report["symbols"][symbol] = _symbol_summary(
+            summary, symbol_rows, windows, adjusted, factors_available=factor is not None,
+        )
+
+    task.checkpoint(publishing=True)
+    assembled = _assemble(requirement, report, bars, derived, price_refs=price_refs, factors=factors,
+                          namespace=namespace)
+    report["failures"] = failures
+    if failures:
+        return {"status": "retryable_failure", **report}
+    if coverage_only and task.refresh_id:
+        return {"status": "coverage_updated", **report}
+    if assembled is None:
+        return {"status": "blocked",
+                "reason": "no_common_interval" if report["common_interval"] is None else "no_nav_anchor", **report}
+    if coverage_only:
+        return {"status": "coverage_updated", **report}
+    build_id = publish_history_build(writer.root, *assembled, observed=True)
+    return {"status": "observed_ready", "build_id": build_id, **report}
 
 
 def rebuild_observed_history(source: Path, replay_root: Path, build_id: str) -> dict:
