@@ -1,0 +1,67 @@
+"""Minimal operator coverage: one pinned daily package, no network or quote-union calendar."""
+
+from pathlib import Path
+
+from prajna_core.data.calendar_preview import settlement_bound
+from prajna_core.data.market_versions import import_daily, read_market_version
+
+
+def _coverage(item: dict, calendar_start: str, sessions: list[str], volume: dict, suspended: list[str]) -> dict:
+    listing, end = item["listing"], item["delisting"]
+    expected = [day for day in sessions if listing <= day and (end is None or day < end)]
+    settled = [day for day in expected if day in volume]
+    return {
+        "calendar_starts_after_listing": calendar_start > listing,
+        "exchange": item["exchange"], "listing": listing, "delisting": end,
+        "latest_settled_session": sessions[-1] if sessions else None,
+        "first_quote": min(volume, default=None), "last_quote": max(volume, default=None),
+        "first_settled_quote": settled[0] if settled else None,
+        "last_settled_quote": settled[-1] if settled else None,
+        "missing_dates": [day for day in expected if day not in volume],
+        "zero_volume_dates": [day for day, value in volume.items() if value == 0],
+        "suspended_dates": suspended,
+    }
+
+
+def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
+                expected_sha256: str | None, version_id: str | None) -> dict:
+    """Inspect the selected ETFs on their own exchange calendars as of collection."""
+    requested = frozenset(symbols)
+    if not requested or len(requested) != len(symbols):
+        raise ValueError("Expected distinct ETF symbols")
+    if path is not None:
+        if expected_sha256 is None or version_id is not None:
+            raise ValueError("Provide --file with --sha256 or one --version")
+        imported = import_daily(data_root, path, expected_sha256, etf_symbols=requested)
+        if imported["status"] == "error":
+            return imported
+        version_id = imported["version_id"]
+    elif version_id is None or expected_sha256 is not None:
+        raise ValueError("Provide --file with --sha256 or one --version")
+    manifest, rows = read_market_version(data_root, version_id)
+    _, bound = settlement_bound(manifest["collected_at"])
+    funds = {s["symbol"]: s for s in rows["securities"] if s["security_type"] == "etf"}
+    if missing := requested - funds.keys():
+        raise ValueError(f"ETFs not in pinned version: {', '.join(sorted(missing))}")
+    volumes = {s: {} for s in symbols}
+    suspended = {s: [] for s in symbols}
+    for row in rows["daily"]:
+        if row["symbol"] in volumes:
+            volumes[row["symbol"]][row["date"]] = row["volume"]
+    for row in rows["status"]:
+        if row["symbol"] in suspended and row["suspended"] is True:
+            suspended[row["symbol"]].append(row["date"])
+    result = {}
+    for symbol in symbols:
+        item = funds[symbol]
+        sessions = [r["date"] for r in rows["calendar"]
+                    if item["exchange"] in r["open_exchanges"] and r["date"] <= bound]
+        result[symbol] = _coverage(
+            item, manifest["interval"]["start"], sessions, volumes[symbol], suspended[symbol],
+        )
+    return {
+        **{k: manifest[k] for k in ("data_kind", "source", "license", "package_sha256", "interval",
+                                    "collected_at", "price_basis", "units")},
+        "scope": "minimal_etf", "status": "recorded", "formal_validation_eligible": False,
+        "version_id": version_id, "securities": result,
+    }

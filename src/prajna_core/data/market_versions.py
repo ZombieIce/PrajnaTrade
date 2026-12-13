@@ -110,7 +110,8 @@ def version_report(data_root: Path, version_id: str) -> dict:
     return _report(manifest, version_id)
 
 
-def import_daily(data_root: Path, path: Path, expected_sha256: str) -> dict:
+def import_daily(data_root: Path, path: Path, expected_sha256: str, *,
+                 etf_symbols: frozenset[str] | None = None) -> dict:
     lake = _lake(data_root, create=True)
     actual = None
     try:
@@ -126,6 +127,12 @@ def import_daily(data_root: Path, path: Path, expected_sha256: str) -> dict:
         if actual != expected_sha256:
             raise ValueError("Daily package SHA-256 mismatch")
         manifest, rows = decode_daily(raw)
+        # Minimal archives the original bytes. Check the same decode before any
+        # publication, never reopen a preflighted file or stash extra instruments.
+        if etf_symbols is not None:
+            actual_kinds = {s["symbol"]: s["security_type"] for s in rows["securities"]}
+            if actual_kinds != dict.fromkeys(etf_symbols, "etf"):
+                raise ValueError("Package must contain exactly the requested ETFs")
     except (ValueError, RecursionError) as exc:
         rejection = {"scope": "daily_import_rejection", "data_kind": "unverified",
                      "package_sha256": actual, "error": str(exc)[:256], "status": "error", "stage": "import-daily"}
