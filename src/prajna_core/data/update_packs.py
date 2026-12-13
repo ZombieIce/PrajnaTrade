@@ -135,7 +135,7 @@ def _audit(report, before, after, start, end, previous, event_days):
     return None
 
 
-def update_pack(root, args):
+def update_pack(root, args, *, checkpoint=None):
     now, bound = settlement_bound(args.as_of)
     explicit = DateRange(*args.recheck) if args.recheck else None
     reader = read_market_version if args.pack in ("daily", "etf") else read_field_version
@@ -152,7 +152,7 @@ def update_pack(root, args):
         raise ValueError("Base needs a settled session and collection by the requested clock")
     if explicit and (explicit.start < min(old) or explicit.end > prior[-1]):
         raise ValueError("Recheck must be inside settled base history")
-    catalog, imported = load_update(root, Namespace(**{**vars(args), "pack": [args.pack]}))
+    catalog, imported = load_update(root, Namespace(**{**vars(args), "pack": [args.pack]}), checkpoint)
     report = {
         "scope": "pack_update",
         "data_kind": base["data_kind"],
@@ -252,6 +252,8 @@ def update_pack(root, args):
         before[table].extend(rows)
     if reason := _audit(report, before, after, start, end, previous, event_days):
         return _blocked(root, report, reason)
+    if checkpoint:
+        checkpoint(publishing=True)
     merged = [{"date": k, "open_exchanges": v} for k, v in sorted(calendar.items())]
     if not report["change_count"] and watermark == prior[-1] and calendar == old:
         version_id = args.base

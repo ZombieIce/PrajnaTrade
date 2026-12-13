@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("init-packs", "Initialize licensed Standard, Full or selected market packages"),
+                       ("update-jobs", "Inspect, cancel or wake shared market updates"),
                        ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
                        ("build-daily", "Pin an operator read list over one daily market version"),
@@ -363,11 +364,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        root_option = _SingleSourceOption if name in {"revision-impact", "recalculate-daily", "storage", "update-packs"} else "store"
+        protected_options = {"revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs"}
+        root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "update-jobs":
+            command.allow_abbrev = False
+            command.add_argument("operation", choices=("wake", "status", "cancel", "resume", "list"))
+            command.add_argument("--subscription", action=_SingleSourceOption)
+            command.add_argument("--limit", type=int, action=_SingleSourceOption, help="Jobs per wake (1 to 8)")
+            continue
         if name == "storage":
             command.allow_abbrev = False
             command.add_argument("operation", choices=("space", "backup", "restore", "migrate", "cleanup"))
@@ -393,6 +401,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 audit.add_argument("--monthly", action="store_true", help="Expand prior sample to 20 sessions")
                 audit.add_argument("--recheck", nargs=2, action=_SingleSourceOption, metavar=("START", "END"),
                                    help="Audit an inclusive historical interval only")
+                trigger = command.add_mutually_exclusive_group()
+                trigger.add_argument("--trigger", action=_SingleSourceOption, choices=("manual", "on-demand"))
+                trigger.add_argument("--schedule-at", action=_SingleSourceOption, help="One-shot ISO timestamp with zone")
+                command.add_argument("--enqueue", action="store_true", help="Submit only; dispatch with update-jobs wake")
                 command.set_defaults(preview=False, profile=None)
                 continue
             command.add_argument("--preview", action="store_true", help="Estimate from catalog only; no writes")
@@ -537,16 +549,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
             report = preview_calendar(args.sample, args.as_of)
         elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
-                              "cycle-daily", "project-daily", "init-packs", "update-packs"}:
+                              "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
             validate_workspace_roots(roots)
 
-            if args.command == "update-packs":
-                from prajna_core.data.update_packs import update_pack
+            if args.command in {"update-packs", "update-jobs"}:
+                from prajna_core.data.update_jobs import manage_updates
 
-                report = update_pack(roots.data, args)
+                report = manage_updates(roots.data, args)
             elif args.command == "init-packs":
                 from prajna_core.data.init_packs import initialize
 
