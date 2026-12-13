@@ -17,10 +17,10 @@ def _rank_bound(step, missing):
     )
 
 
-def assess_universe(roots, name, cycle, day, coverage):
+def assess_universe(roots, name, cycle, day, coverage, *, strategy_id=None):
     if coverage not in ("declared", "full_market") or not day:
         raise ValueError("Expected one declared scope and Discovery date")
-    source = export_universe(roots, name, cycle, day=day, include_directory=True)
+    source = export_universe(roots, name, cycle, day=day, strategy_id=strategy_id, include_directory=True)
     entry, = source["days"]
     selection = entry.get("selection") or {
         "steps": [{"basis": entry["membership_type"]}], "scope_count": entry["count"],

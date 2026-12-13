@@ -13,6 +13,7 @@ Use the [historical directory](historical-directory.md) example to import
 [dated selection Build](universe.md#dated-selection-241) including the four
 symbols and `st suspended delisting_period close`. Set `build` to its ID.
 After each create/bind, substitute the returned version and cycle IDs.
+For a strategy-bound grant, repeat its exact `--for-strategy ID` on assess.
 
 ```sh
 prajna-universe create --workspace "$ws" --universe veto \

@@ -671,6 +671,8 @@ def test_cap_grant_requires_close_exact_source_and_frozen_policy(tmp_path, invok
     assert "frozen" in invoke(tmp_path, *args[:-2], strict["version"], "--build", build, *pin, code=2)["error"]
     grant = ["--name", "cap", "--cycle", bound["cycle_id"]]
     assert "error" in data_report(tmp_path, capsys, "project-daily", *grant, code=2)
+    grade = invoke(tmp_path, "assess", *grant, "--date", "2024-04-29", "--coverage", "declared")
+    assert grade["evidence_level"] == "L3" and "event_coverage_unverified" in json.dumps(grade)
     assert "days" not in invoke(tmp_path, "export", *grant, code=2)
     day, = invoke(tmp_path, "export", *grant, "--date", "2024-04-29")["days"]
     assert day["selection"]["steps"][-1]["ranks"] == {"000004": 1, "600083": 2}
@@ -749,3 +751,169 @@ def test_bounded_rank_cannot_bypass_frozen_missing_policy(tmp_path, invoke):
     assert not report["assessments"][0]["available"]
     assert report["assessments"][0]["findings"][0]["reason"] == "missing_limit"
     assert "max_entrants" not in result.stdout
+
+
+def test_analysis_distinguishes_a_real_empty_set_from_a_blocked_rank(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    query = bind_plan(tmp_path, invoke, build, "small", [dict(SMALL, field="close")])
+    args = ["analyze", *query[1:], "--dates", "2024-04-29", "2024-04-30", "2024-05-06", "--symbol", "600083"]
+    run = module_cli("prajna_core.universe", *args, cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 0, run.stderr or run.stdout
+    report = json.loads(run.stdout)
+    assert report["scope"] == "development" and report["data_kind"] == "synthetic"
+    assert report["status"] == "partial" and not report["full_market_verified"]
+    a, b, c = report["days"]
+    assert a["members"] == ["000004", "600083"] and a["count"] == 2 and a["change"] is None
+    assert a["stock"]["steps"][1]["rank"] == 2
+    assert b["status"] == "completed" and b["members"] == [] and b["count"] == 0
+    assert b["change"]["removed"] == ["000004", "600083"] and b["change"]["turnover"] == 1
+    assert b["stock"]["event"] == "exit" and b["stock"]["steps"][0]["excluded_by"] == ["suspended"]
+    assert c["status"] == "blocked" and c["members"] is None and c["count"] is None
+    assert c["reason"] == "no_observations" and c["stock"]["event"] is None and c["change"] is None
+    for token in (query[-1], build, str(tmp_path), "2024-05-07", "2024-05-08"):
+        assert token not in run.stdout
+
+
+def test_analysis_compares_only_paired_grants_and_shared_exact_references(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    definition = invoke(tmp_path, *pipeline_args("shared", [dict(SMALL, field="close", take=1)]))
+    common = ["bind", "--build", build, "--universe", "shared", "--version", definition["version"]]
+    first = invoke(tmp_path, *common, "--name", "strategy_a")
+    second = invoke(tmp_path, *common, "--name", "strategy_b")
+    primary = ["analyze", "--name", "strategy_a", "--cycle", first["cycle_id"], "--dates", "2024-04-29"]
+    compare = ["--compare-name", "strategy_b", "--compare-cycle", second["cycle_id"]]
+    same = invoke(tmp_path, *primary, *compare)
+    assert same["days"][0]["comparison"]["overlap"] == 1
+    assert same["days"][0]["comparison"]["turnover"] == 0
+    assert same["days"][0]["comparison"]["common_count"] == 1
+    all_names = bind_selection(tmp_path, invoke, build, "other", "--market", "cn_main_board")
+    other = ["--compare-name", "other", "--compare-cycle", all_names[-1]]
+    different = invoke(tmp_path, *primary, *other)
+    difference = different["days"][0]["comparison"]
+    assert difference["added"] == ["600083"] and difference["overlap"] == 0.5
+    assert difference["turnover"] == pytest.approx(1/3)
+    for token in (first["cycle_id"], second["cycle_id"], definition["version"], "strategy_a", "strategy_b",
+                  "2024-04-30", "002001", "600083"):
+        assert token not in json.dumps(same)
+    later = bind_selection(tmp_path, invoke, build, "later", "--market", "cn_main_board", clock="16:00")
+    for args in (compare[:2], compare[2:], [*compare[:-1], first["cycle_id"]], [*compare[:-1], build],
+                 ["--compare-name", "later", "--compare-cycle", later[-1]], ["2024-05-07", *other],
+                 ["2024-04-29"], ["2024-04-28"]):
+        blocked = invoke(tmp_path, *primary, *args, code=2)
+        assert blocked == {"status": "blocked", "error": "Unavailable or unauthorized Discovery membership"}
+
+
+def test_analysis_distributions_require_explicit_grants_and_use_decision_snapshots_only(tmp_path, invoke):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    from prajna_core.data.membership import import_membership
+
+    build = selection_build(tmp_path, fields=("close", "st", "suspended"))
+    path = repo_root() / "examples/membership-synthetic.json"
+    key = import_membership(tmp_path / "PrajnaData", path, sha256(path.read_bytes()).hexdigest())["snapshot_id"]
+    pin = capital_args(repo_root() / "examples/capital-synthetic.json")
+    pool = invoke(tmp_path, "create", "--universe", "main", "--market", "cn_main_board")
+    base = ["bind", "--universe", "main", "--version", pool["version"], "--build", build, "--signal-cutoff", "16:01"]
+    options = ["--industry-snapshot", key, *pin, "--cap-bands", "50000", "100000"]
+
+    def history(name, *flags):
+        record = invoke(tmp_path, *base, "--name", name, *flags)
+        return invoke(tmp_path, "analyze", "--name", name, "--cycle", record["cycle_id"],
+                      "--dates", "2024-04-29", "2024-04-30", "2024-05-06")
+
+    plain = history("plain")
+    for item in plain["days"]:
+        assert item["industry"]["reason"] == item["total_market_cap"]["reason"] == "not_granted"
+    report = history("with_stats", *options)
+    assert report["status"] == "completed"
+    before, at, after = report["days"]
+    assert before["industry"]["status"] == "blocked" and before["count"] == 2
+    assert before["total_market_cap"]["counts"] == [0, 1, 1]  # 50,000 exactly, and 200,020
+    assert at["total_market_cap"]["counts"] == [0, 1, 0] and at["total_market_cap"]["missing_count"] == 1
+    assert at["industry"]["counts"] == {"旧行业": 2} and at["industry"]["taxonomy_version"] == "v1"
+    assert after["industry"]["counts"] == {"新行业": 1} and after["industry"]["missing_count"] == 2
+    assert after["total_market_cap"]["status"] == "blocked" and after["count"] == 3
+    assert [day["change"] for day in report["days"]] == [day["change"] for day in plain["days"]]
+    for token in (key, pin[-1], "200020", "10001", "new-listing", "600999", "688001", "2024-05-07"):
+        assert token not in json.dumps(report)
+    assert "error" in invoke(tmp_path, *base, "--name", "plain", *options, code=2)
+    assert "error" in invoke(tmp_path, *base, "--name", "bad", *pin, "--cap-bands", "2", "1", code=2)
+    early = invoke(tmp_path, *base[:-1], "15:31", "--name", "early", *options)
+    early_day, = invoke(tmp_path, "analyze", "--name", "early", "--cycle", early["cycle_id"],
+                       "--dates", "2024-04-30")["days"]
+    assert early_day["industry"]["status"] == "blocked" and early_day["count"] == 2
+    source, = (tmp_path / "PrajnaData").rglob(key)
+    source.write_text("corrupt")
+    damaged, = invoke(tmp_path, "analyze", "--name", "early", "--cycle", early["cycle_id"],
+                     "--dates", "2024-04-29")["days"]
+    assert damaged["industry"]["reason"] == "restore_pinned_snapshot" and damaged["count"] == 2
+    assert damaged["total_market_cap"]["counts"] == [0, 1, 1]
+
+
+def test_analysis_cross_strategy_reference_is_private_exact_and_never_latest(tmp_path, invoke):
+    build = make_build(tmp_path)
+    pool = invoke(tmp_path, "create", "--universe", "main", "--market", "cn_main_board")
+    common = ["bind", "--universe", "main", "--version", pool["version"], "--build", build]
+    a = invoke(tmp_path, *common, "--name", "left", "--for-strategy", "alpha_one")
+    newer = invoke(tmp_path, "create", "--universe", "main", "--symbols", "000066")
+    b = invoke(tmp_path, *common, "--name", "right", "--for-strategy", "alpha_two")
+    assert a["authorization"]["universe_version"] == b["authorization"]["universe_version"] != newer["version"]
+    assert b["authorization"]["strategy_id"] == "alpha_two"
+    assert "error" in invoke(tmp_path, *common, "--name", "left", "--for-strategy", "alpha_two", code=2)
+    args = ["analyze", "--name", "left", "--cycle", a["cycle_id"], "--dates", "2026-11-25", "2026-11-26",
+            "--symbol", "000004"]
+    assert "days" not in invoke(tmp_path, *args, "--for-strategy", "alpha_two", code=2)
+    history = invoke(tmp_path, *args, "--for-strategy", "alpha_one")
+    first, last = history["days"]
+    assert first["stock"]["state"] == "outside_visible_pool"
+    assert "000004" not in json.dumps(first)
+    assert last["stock"]["event"] == "entry" and last["stock"]["interval"]["effective_from"] == "2026-11-26"
+    assert last["change"]["turnover"] == 0.5 and last["change"]["overlap"] == pytest.approx(1/3)
+    peer = invoke(tmp_path, "analyze", "--name", "right", "--cycle", b["cycle_id"], "--dates",
+                  "2026-11-25", "2026-11-26", "--symbol", "000004", "--for-strategy", "alpha_two")
+    assert peer == history
+    for token in ("alpha_one", "alpha_two", pool["version"], newer["version"], "000540", "2026-11-27"):
+        assert token not in json.dumps(history)
+
+
+def test_analysis_keeps_peer_blocks_and_partial_evidence_visible(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    query = bind_selection(tmp_path, invoke, build, "main", "--market", "cn_main_board")
+    rank = bind_plan(tmp_path, invoke, build, "small", [dict(SMALL, field="close")])
+    peer = ["--compare-name", "small", "--compare-cycle", rank[-1]]
+    result = invoke(tmp_path, "analyze", *query[1:], "--dates", "2024-05-06", *peer)
+    day, = result["days"]
+    assert result["status"] == "partial" and day["status"] == "completed"
+    assert day["comparison"] is None and day["peer"]["status"] == "blocked" and day["peer"]["count"] is None
+    st = {"field": "st", "op": "eq", "value": False}
+    partial = bind_selection(tmp_path, invoke, build, "partial", "--selection",
+                             json.dumps({"union": [st, {"field": "suspended", "op": "eq", "value": True}]}))
+    part = invoke(tmp_path, "analyze", *partial[1:], "--dates", "2024-04-29", "2024-05-06", "--symbol", "600083")
+    day = part["days"][1]
+    assert day["status"] == "partial" and day["unknown"] == ["002001"]
+    assert day["change"]["turnover"] is None and day["change"]["overlap"] is None
+    assert day["stock"]["event"] == "exit"  # Both predicates are definitively false for 600083.
+
+
+def test_analysis_strategy_grant_required_on_every_public_read(tmp_path, invoke):
+    build = make_build(tmp_path)
+    pool = invoke(tmp_path, "create", "--universe", "main", "--market", "cn_main_board")
+    record = invoke(tmp_path, "bind", "--universe", "main", "--version", pool["version"], "--build", build,
+                    "--name", "stock", "--for-strategy", "tagged")
+    grant = ["--name", "stock", "--cycle", record["cycle_id"]]
+    grade = ["assess", *grant, "--date", "2026-11-25", "--coverage", "declared"]
+    assert "assessments" not in invoke(tmp_path, *grade, code=2)
+    assert "assessments" not in invoke(tmp_path, *grade, "--for-strategy", "other", code=2)
+    assert invoke(tmp_path, *grade, "--for-strategy", "tagged")["evidence_level"] == "L3"
+    assert "days" not in invoke(tmp_path, "export", *grant, code=2)
+    assert "days" not in invoke(tmp_path, "export", *grant, "--for-strategy", "other", code=2)
+    assert len(invoke(tmp_path, "export", *grant, "--for-strategy", "tagged")["days"]) == 2
+    check = ["analyze", *grant, "--dates", "2026-11-25", "--for-strategy", "tagged",
+             "--compare-name", "stock", "--compare-cycle", record["cycle_id"]]
+    assert "days" not in invoke(tmp_path, *check, code=2)
+    assert invoke(tmp_path, *check, "--compare-strategy", "tagged")["days"][0]["comparison"]["overlap"] == 1
+    run = module_cli("prajna_core.universe", "analyze", *grant, "--for-strategy", "tagged",
+                     "--dates", "2026-11-25", "2026-11-27", cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 2 and set(json.loads(run.stdout)) == {"status", "error"} and not run.stderr
