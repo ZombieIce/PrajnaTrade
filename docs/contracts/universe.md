@@ -191,3 +191,102 @@ field clocks, interval grants, snapshot selector and Python decimal/set
 operations. Offline regressions:
 `scripts/test.sh tests/test_v2_universe.py tests/test_v2_membership.py tests/test_v2_daily_cycles.py -q`.
 No real or network data, whole-market checks or human acceptance here.
+
+## Staged selection (#242)
+
+On the trusted host, start with the [directory fixture](historical-directory.md)
+and its `ws` and `v`. Build as in #241 above (only `st suspended close`
+are needed). Set `build`, `version`, `cycle` from the Build, create and
+bind receipts respectively. All values and dates below are **synthetic**.
+
+```bash
+prajna-universe create --workspace "$ws" --universe small \
+  --selection '{"market":"cn_main_board_filtered","exclude":["st","suspended"],"min_listing_days":0}' \
+  --pipeline '{"stages":[{"id":"small","from":"base","field":"total_market_cap","order":"asc","take":30}]}'
+prajna-universe bind --workspace "$ws" --universe small --version "$version" \
+  --name small --build "$build" --capital examples/capital-synthetic.json \
+  --capital-sha256 b1acc959afabcd0375c2cdeaaf0d95dea3857750988ae869d4fd50785069f633
+for d in 2024-04-29 2024-05-06; do
+  prajna-universe export --workspace "$ws" --name small --cycle "$cycle" --date "$d"
+done
+```
+
+This tiny CLI example ranks 000004 then 600083 on April 29. On May 6,
+600083 is excluded for ST, 000004 for suspension; 002001 is unknown.
+No usable reference remains: inspection succeeds, **selection is blocked**.
+May 7 is protected: exit 2 and no rows. Never convert a blocked result to
+an empty portfolio or an exit. No eligibility to trade or validate.
+
+### Definition and grant
+
+* `base` means the final set of the required `--selection` tree.
+  Supply 1–32 ordered stages; each has a unique `id` (lower-case ASCII
+  letter then letters, digits or underscores; up to 32 characters) and
+  `from`. Every stage narrows its predecessor. For ranks, `from` can name
+  **any earlier** pool, including base: rank that pool and intersect its
+  first N with current survivors. Do not rerank the survivors or bring
+  back excluded names. For conditions and signals use the immediate
+  predecessor. A backward dependency on a later stage is a cycle.
+  Set `"state":"draft"` beside `stages` to save a non-bindable definition
+  with missing-reference or cycle diagnostics. Correct it and create a
+  new version without draft status to run.
+* Rank a numeric daily field or total market cap with `order` asc/desc
+  and positive integer `take`. Exact numeric order, then ascending
+  six-digit symbol in either direction; ordinal ranks begin at 1, no
+  expansion at a tie. Members are in symbol order; use `ranks` for order.
+  Conditions use #241 operators and units, e.g.
+  `{"id":"priced","from":"base","field":"close","op":"gt","value":"10"}`.
+  Cap thresholds are exact CNY strings. A positive external signal is
+  `{"id":"picked","from":"base","signal":{"universe":"outside","version":"<digest>"}}`:
+  authorize an exact #240 licensed historical interval definition in
+  the same Build scope and data kind. Only active, already-known rows
+  count. No affirmative observation means unknown, not a negative signal.
+* Bind freezes the definition (including policy), Build, source pins,
+  clocks and original cut. A cap stage requires historical identities,
+  settled signal cutoff, authorized unadjusted close and both capital
+  flags above. Unlike the standalone [capital inspection](capital.md),
+  **binding archives** the verified licensed packet under the private
+  market root. Its events must match identities within this Build.
+  Same event, correction, stale-source and exact multiplication rules
+  as #235. No reported, adjusted or estimated substitute. Restore exact
+  missing bytes; changes require a separate cycle. No daily-value grant.
+
+### Interpreting a checked export
+
+Read `days[0].selection.status` first. `steps` retains the #241 trace then
+appends stages with reference members, missing and exclusion reasons,
+survivors and, for successful ranks, the ordinal map. `unknown` accumulates
+distinct unresolved symbols, not confirmed vetoes. Unconfirmed historical
+directory identities count separately in `directory_unknown_count`; names
+stay withheld. Specify policy keys **beside** `stages`:
+
+* `"missing":"available"` (Discovery default) reports gaps and proceeds
+  on observed values. With gaps and no usable observations, stop.
+* `"missing":"strict"` stops at the first affected stage.
+* `"missing":"custom","max_missing":1` allows at most one unresolved
+  identity across stages, including directory gaps. Set the budget
+  explicitly; zero is valid. No zero imputation.
+
+An unresolved dependency propagates `rank_scope: available_only` even
+through later complete fields. `declared_reference` refers only to the
+specified pool in the authorized Build, never full-market certification.
+A fully evidenced empty set differs from a blocked computation. Earlier
+unaffected steps remain available for inspection.
+
+### Group B evidence boundary
+
+Run `scripts/test.sh tests/test_v2_universe.py -k synthetic_b -q` for
+a larger **invented** cross-section, no strategy or network. Of 40 names,
+38 then 36 survive only ST and suspension exclusions. April 29: 600083
+ranks 7; 600029 wins the 30/31 tie. May 6: 600083 is ST, outside the
+reference. Also run `tests/test_v2_capital.py` for the separate synthetic
+35-gap / ten-control comparison. Neither is the licensed local panel.
+The real 3,199 → 3,086 / 3,052 and 35 gaps together remain **unverified**;
+no local, network or human acceptance is claimed. A uniform reconstructed
+panel need not match a mixed reported/backfilled reference.
+
+No dependency change. Reuse checked historical membership, Builds,
+capital logic, Python graphlib, stable sort and Decimal. A simple sort
+alone cannot preserve scoped grants, cumulative unknowns or a distinct
+prior reference set. Regress #241, #235 and daily access via
+`scripts/test.sh tests/test_v2_universe.py tests/test_v2_capital.py tests/test_v2_daily_cycles.py -q`.

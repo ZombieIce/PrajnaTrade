@@ -32,3 +32,13 @@ than 60 venue sessions. To exclude **only** ST and suspension use
 Do not add price or liquidity rules. Check missing and overlapping reasons,
 unknown candidates and index exclusions. Use only the pinned decision
 snapshot, never a later classification, membership or execution result.
+
+For [staged ranks](../../../docs/contracts/universe.md#staged-selection-242),
+append `--pipeline '{"stages":[{"id":"small","from":"base","field":"total_market_cap","order":"asc","take":30}]}'`
+to the explicit status-only selection above. Bind with a licensed
+`--capital FILE --capital-sha256 SHA` and authorized raw close, ST and
+suspension fields. Binding archives the evidence. Never use an operator
+report as a signal. Check `days[0].selection.status`, missing policy,
+unknowns, reference counts and `ranks`. A blocked selection is not an
+empty target; available-only ranks are not whole-market ranks. Save
+unresolved definitions with `"state":"draft"`; never bind a draft.
