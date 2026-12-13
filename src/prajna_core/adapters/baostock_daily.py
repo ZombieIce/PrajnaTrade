@@ -5,6 +5,7 @@ import re
 from decimal import Decimal, localcontext
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.schema import session
 from prajna_core.data.calendar_preview import check_calendar, unique_sample_keys
 from prajna_core.data.daily_package import daily_decimal, require_columns, transient_daily_rows
@@ -150,7 +151,24 @@ def _without_halt_prices(candidate, rows):
     return len(placeholders), unknown
 
 
-def normalize_sdk(plan, capture, collected_at):
+def _check_successful_requests(plan, tables, calendar, requests):
+    open_sessions = sum(bool(exchanges) for exchanges in calendar.values())
+    if not open_sessions:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if plan["asset"] == "etf":
+        expected = 1 + 2 * len(plan["codes"])  # Calendar and identity/history per fund.
+    else:
+        # The pinned SDK continues every full 2,000-row directory page,
+        # even when the following terminal page is empty (at most 16 pages).
+        directory_pages = len(tables["directory"]["rows"]) // 2000 + 1
+        if directory_pages > 16:
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+        expected = 1 + directory_pages + open_sessions
+    if requests != expected:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+
+
+def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     require_columns(tables, {"calendar", "directory", "bars"}, "capture")
     calendar = _calendar(tables["calendar"], plan["interval"])
@@ -170,6 +188,8 @@ def normalize_sdk(plan, capture, collected_at):
         upstream = _funds(plan, tables, candidate)
     else:
         upstream = _board(plan, tables, candidate)
+    if successful_requests is not None:
+        _check_successful_requests(plan, tables, calendar, successful_requests)
     rows = transient_daily_rows(candidate)
     halt_prices, unverified_halts = _without_halt_prices(candidate, rows)
     coverage = {

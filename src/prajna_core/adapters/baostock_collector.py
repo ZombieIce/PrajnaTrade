@@ -303,10 +303,13 @@ def _attempt(request, query_limit):
         "requests": count,
     }:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    if sum(key == "requests" for key, _ in json.loads(header, object_pairs_hook=list)) != 1:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     return None, raw, count, progress, False
 
 
 def collect_sdk(roots, report, *, probe=False):
+    """Return the verified bytes and their successful attempt's count, or a probe verdict."""
     deadline = (
         time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
         if not probe and report["plan"]["asset"] == "stock"
@@ -367,7 +370,7 @@ def collect_sdk(roots, report, *, probe=False):
                 previous + count if previous is not None and count is not None else None
             )
             if not error:
-                return raw
+                return raw, count
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
             if attempt == 2 or not retry:
                 break

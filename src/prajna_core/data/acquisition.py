@@ -185,9 +185,11 @@ def _checked(issue, check, *args):
         raise AcquisitionRejected(issue) from None
 
 
-def _inspect(plan, raw, collected):
+def _inspect(plan, raw, collected, *, successful_requests=None):
     try:
-        return normalize_sdk(plan, raw, collected)
+        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests)
+    except AcquisitionRejected:
+        raise
     except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
         raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
 
@@ -204,6 +206,7 @@ def acquire_daily(roots, args):
             raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
         return collect_sdk(roots, report, probe=True)
     request_id = digest({"plan": plan, "license": license_info})
+    successful_requests = None
     cached = None
     if license_info:
         cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
@@ -223,11 +226,12 @@ def acquire_daily(roots, args):
         if plan["fixture_sha256"]:
             raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
         else:
-            raw = collect_sdk(roots, report)
-        if raw is None:
-            return report
+            transfer = collect_sdk(roots, report)
+            if transfer is None:
+                return report
+            raw, successful_requests = transfer
         collected = datetime.now(legacy_v1.CN_TZ).isoformat()
-    candidate, coverage = _inspect(plan, raw, collected)
+    candidate, coverage = _inspect(plan, raw, collected, successful_requests=successful_requests)
     report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
     if not license_info:
         return {**report, "status": "partial", "reason": "archive_permission_required"}

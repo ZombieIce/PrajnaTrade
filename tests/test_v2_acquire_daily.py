@@ -305,6 +305,162 @@ def test_mainboard_verified_transfer_can_fail_normalization(tmp_path, capsys, mo
     assert not (tmp_path / "PrajnaData").exists()
 
 
+@pytest.mark.parametrize("queries", [0, 2, 19, 33])
+def test_mainboard_success_must_report_the_exact_payload_call_count(
+    tmp_path, capsys, monkeypatch, queries
+):
+    import subprocess
+
+    packet = _board()
+    day = DATES[0]
+    packet["calendar"]["rows"] = [[day, "1"]]
+    packet["bars"] = {day: packet["bars"][day]}
+
+    def respond(argv, *, input, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=queries)
+        )
+
+    _controlled_worker(monkeypatch, respond)
+    argv = ("--start", day, "--end", day, *MAIN[4:])
+    report = _run(tmp_path, capsys, argv, "--execute", code=2)
+    assert report == {"status": "error", "stage": "acquire-daily", "error": "worker_count_invalid"}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_mainboard_success_cannot_collapse_contradictory_worker_counts(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+
+    def respond(argv, *, input, **kwargs):
+        output = _worker_output(input, json.dumps(_board()).encode(), requests=4)
+        return subprocess.CompletedProcess(argv, 0, b'{"requests":0,' + output[1:])
+
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
+    assert report == {"status": "error", "stage": "acquire-daily", "error": "worker_count_invalid"}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("rows", "queries", "exit_code"),
+    [(1999, 3, 3), (2000, 3, 2), (2000, 4, 3), (2001, 4, 3),
+     (31999, 18, 3), (32000, 19, 2)],
+)
+def test_mainboard_call_count_uses_full_directory_and_verified_open_dates(
+    tmp_path, capsys, monkeypatch, rows, queries, exit_code
+):
+    import subprocess
+
+    packet = _board()
+    first, closed = DATES
+    packet["calendar"]["rows"] = [[first, "1"], [closed, "0"]]
+    packet["bars"] = {first: packet["bars"][first]}
+    directory = packet["directory"]["rows"]
+    # Non-target rows count toward upstream pages, not the local stock universe.
+    directory.extend(
+        [f"sh.{700000 + index}", "invented", "2010-01-05", "", "1", "1"]
+        for index in range(rows - 3)
+    )
+
+    def respond(argv, *, input, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=queries)
+        )
+
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=exit_code)
+    if exit_code == 3:
+        assert report["reason"] == "archive_permission_required" and report["requests"] == queries
+        assert report["coverage"]["counts"] == {"calendar": 2, "daily": 1, "securities": 2, "status": 1}
+        assert report["source_progress"] == [
+            {"attempt": 1, "outcome": "transferred", "last_observation": None}
+        ]
+    else:
+        assert report["error"] == "worker_count_invalid" and "coverage" not in report
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(("successful_calls", "exit_code"), [(3, 3), (1, 2)])
+def test_mainboard_must_validate_successful_retry_not_combined_count(
+    tmp_path, capsys, monkeypatch, successful_calls, exit_code
+):
+    import subprocess
+    import time
+
+    packet = _board()
+    day = DATES[0]
+    packet["calendar"]["rows"] = [[day, "1"]]
+    packet["bars"] = {day: packet["bars"][day]}
+    attempts = []
+
+    def respond(argv, *, input, **kwargs):
+        attempts.append(argv)
+        if len(attempts) == 1:
+            return subprocess.CompletedProcess(
+                argv, 0, b'{"error":"disconnected","requests":2,"transport_disconnected":true}\n'
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=successful_calls)
+        )
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    _controlled_worker(monkeypatch, respond)
+    argv = ("--start", day, "--end", day, *MAIN[4:])
+    report = _run(tmp_path, capsys, argv, "--execute", code=exit_code)
+    assert len(attempts) == 2
+    if exit_code == 3:
+        assert report["reason"] == "archive_permission_required" and report["requests"] == 5
+        assert report["coverage"]["counts"]["daily"] == 1
+    else:  # The combined count would happen to match the expected three.
+        assert report["error"] == "worker_count_invalid" and "coverage" not in report
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("open_session", "count", "exit_code"),
+    [(True, 7, 3), (True, 5, 2), (False, 7, 2), (False, 1, 3)],
+)
+def test_selected_funds_count_empty_histories_but_do_not_query_on_closed_days(
+    tmp_path, capsys, monkeypatch, open_session, count, exit_code
+):
+    import subprocess
+    import time
+
+    packet = _invented()
+    if not open_session:
+        packet["calendar"]["rows"] = [[day, "0"] for day in DATES]
+    for bars in packet["bars"].values():
+        bars["rows"] = []
+    attempts = []
+
+    def respond(argv, *, input, **kwargs):
+        attempts.append(argv)
+        if open_session and len(attempts) == 1:
+            # Unknown first attempt count must not prevent a complete recovery.
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if not open_session and count == 1:
+            return subprocess.CompletedProcess(argv, 0, b'{"error":"no_open_session","requests":1}\n')
+        return subprocess.CompletedProcess(
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=count)
+        )
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=exit_code)
+    assert len(attempts) == (2 if open_session else 1)
+    if exit_code == 2:
+        assert report["error"] == "worker_count_invalid" and "coverage" not in report
+    elif open_session:
+        assert report["reason"] == "archive_permission_required" and report["requests"] is None
+        assert report["coverage"]["counts"]["daily"] == 0
+    else:
+        assert report["reason"] == "no_open_session" and report["requests"] == 1
+        assert "coverage" not in report
+    assert not (tmp_path / "PrajnaData").exists()
+
+
 def test_mainboard_rejects_conflicting_transport_evidence_in_worker_header(
     tmp_path, capsys, monkeypatch
 ):

@@ -204,8 +204,16 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   checked independently. Full paginated pages need a verified next page
   (including an explicitly empty terminal page); a full nonpaged response
   fails closed. The daily all-A SDK result has no date echo: all rows must
-  match the one planned day. Counts exclude session
-  login/logout; timeout with no final count reports null. The existing
+  match the one planned day. Before reporting coverage or publishing, verify
+  the successful attempt's data-call count from the validated capture. With
+  a verified open session, ETF counts one calendar and two calls per selected
+  fund, even for an empty history. Main board counts one calendar, one
+  directory page for each full 2,000-row group plus one terminal page
+  (empty on an exact multiple), then one all-A call for each verified open
+  day. There is no successful transfer on an all-closed calendar. This
+  check does not use progress or the aggregate across attempts. Counts
+  exclude session login/logout; a timeout with no final count leaves the
+  aggregate count null. The existing
   rate limits and explicit SDK account-policy stop (`source_policy_stop`)
   pause the source; wait for clearance. If known during login or a data
   query, close the stream without sending a logout or any further request.
@@ -241,7 +249,7 @@ identifiers are omitted.
 | `isolation_unavailable` | Private roots overlap interpreter libraries or the isolation probe failed (including timeout or I/O failure) |
 | `worker_incomplete` | Worker exit, missing frame separator or frame size limit |
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
-| `worker_count_invalid` | Missing, non-integer or out-of-range request count |
+| `worker_count_invalid` | Missing, ambiguous, non-integer or out-of-range request count, or successful count inconsistent with the validated capture and plan |
 | `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
 | `normalization_rejected` | SDK capture rejected during normalization |
 | `archive_rejected` | Existing archive failed verification. Restore exact evidence |
