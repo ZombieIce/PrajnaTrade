@@ -66,16 +66,38 @@ rights. No bundled real-data grant. No redistribution.
 On subsequent identical runs repeat the currently valid grant and exact
 scope. `--offline` instead of `--execute` refuses a miss without a network
 request. Reuse means **the same historical observation**, not a refresh or
-a claim that the source has not revised history. The operator reads only the
-exact request's immutable link, verifies the referenced manifest and all
-source and partition bytes, re-normalizes using the original receipt clock,
-and checks the binding. No scan of other manifests or fallback to latest.
+a claim that the source has not revised history. The operator checks the
+exact request's immutable witness and lookup link, verifies the referenced
+manifest and all source and partition bytes, re-normalizes using the original
+receipt clock, and checks the binding. No scan of unrelated version manifests
+or fallback to latest. A lost lookup link still has its independent witness.
+For old acquisitions, if both direct bindings are absent the operator checks
+bounded, content-addressed pack receipts for an exact positive acquisition
+record. That compatibility check can scan receipts but not other versions.
+Conflicting bindings fail; a receipt for another scope is not a match.
 Old local versions remain declaration-only; even identical manual packages
-cannot create the acquisition binding. Keep the platform install and operator
-store trusted. The link is committed after the durable version under the
-existing writer lock. Interruption before that point may leave a complete
-unlinked version, never an alias to incomplete evidence. Backup/restore
-includes the link, its byte digest and its bound market version.
+cannot create the acquisition binding. Keep the platform install and store
+trusted.
+
+Under the writer lock, write the immutable witness for the exact version
+**before** writing any licensed acquisition payload and the lookup link
+after the version is durable. If the version and all its bytes already
+exist, rerun with the same active grant to verify and recover its exact ID
+without networking, even with no lookup link or run receipt. A crash after
+the witness but before a full version instead reports `Incomplete acquisition
+publication` with the pinned ID before any source request. Use `version
+--version <ID>` to check a complete candidate. If an independently
+verified exact backup exists, restore it in a new private workspace with
+[storage](daily-storage.md) and repeat `--offline`. Otherwise leave the
+request blocked; do not delete the witness or bypass it. These are durable
+publication checks, separate from transport retries before any binding.
+Two truly cold concurrent requests may both start transport, but the
+locked publication rechecks the binding: only the first accepted version
+binds, and another version cannot replace it. Sharing the first download
+is tracked separately under #231. Backup/restore verifies the positive binding and corresponding
+version in both directions, accepts an intact witness or verified historical
+receipt in place of a missing lookup, and rejects a broken or entirely
+unbound acquisition. Older versions remain readable by exact pin.
 
 ## Reproduce the offline contract only
 
@@ -142,7 +164,8 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   separate. A halt has zero volume/amount, blank turnover, and either no
   OHLC or flat OHLC. When uninterrupted in-scope evidence establishes the
   most recent actual trade, the placeholder must match that close, not the
-  separate exchange reference preclose. Keep the status and report any
+  separate exchange reference preclose. A fully reported zero-volume normal
+  session does not erase the last actual trade; a missing session does. Keep the status and report any
   unverified placeholder reference; never use a halt's placeholder as a
   daily bar. Missing bars, reported zero volume and suspended records are
   distinct. A shard without any publishable bars is reported, not published.
@@ -153,7 +176,7 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
 * Up to two serial attempts, 35 s each with 1 s between attempts for
   disconnect/timeout. 0.2 s spacing per data query/page, 32 MiB socket
   input and serialized capture bounds per attempt. Verify the pinned SDK's
-  available method/code/frequency/basis/date-range echoes and page number,
+  available method/code/name-filter/frequency/basis/date-range echoes and page number,
   capacity and final state. Full paginated pages need a verified next page
   (including an explicitly empty terminal page); a full nonpaged response
   fails closed. The daily all-A SDK result has no date echo: all rows must

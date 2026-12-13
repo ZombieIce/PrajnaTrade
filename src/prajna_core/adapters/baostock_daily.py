@@ -134,10 +134,12 @@ def _without_halt_prices(candidate, rows):
                     unknown += 1
                 elif Decimal(bar["close"]) != price:
                     raise ValueError("Halt placeholder disagrees with preceding actual trade")
-        elif bar is not None and bar["volume"]:
-            price = Decimal(bar["close"])
-        else:
+        elif bar is None:
             price = None
+        elif bar["volume"] > 0:
+            price = Decimal(bar["close"])
+        # A genuinely reported, zero-volume open session establishes
+        # continuity without becoming a new actual-trade reference.
         last[symbol] = index, price
     candidate["daily"] = [
         row for row in candidate["daily"] if (row["date"], row["symbol"]) not in placeholders

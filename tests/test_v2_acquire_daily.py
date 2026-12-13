@@ -667,6 +667,7 @@ def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
     # BaoStock 0.9.4's returned ResultData for an uncoded basic query.
     result = SimpleNamespace(
         code="",
+        code_name="",
         fields=["code"],
         error_code="0",
         error_msg="",
@@ -701,3 +702,208 @@ def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
         with pytest.raises(worker._Blocked, match="invalid_page"):
             worker._query(count, query_stock_basic, "code", paged=True)
     assert count["requests"] == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_missing_lookup_still_has_positive_acquisition_evidence(tmp_path, capsys, legacy):
+    args = _args(tmp_path, _invented())
+    pins = _pin(tmp_path, capsys, args)
+    acquired = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins
+    )
+    request, version = acquired["request_id"], acquired["version_id"]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    (lake / "daily_acquisitions" / request[:2] / request).unlink()
+    if legacy:
+        witness = lake / "daily_acquisition_commits" / request[:2] / request
+        if witness.exists():
+            witness.unlink()
+    else:
+        receipt = acquired["receipt_id"]
+        (lake / "pack_receipts" / receipt[:2] / receipt).unlink()
+    (tmp_path / "invented").unlink()
+    replay = _run(tmp_path, capsys, args, "--execute", *pins)
+    assert replay["version_id"] == version and replay["requests"] == 0
+    assert replay["collected_at"] == acquired["collected_at"]
+    snapshot = data_report(tmp_path, capsys, "storage", "backup", "--to", tmp_path / "backup")
+    assert snapshot["acquisition_inputs"][request] == version
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    data_report(
+        restored,
+        capsys,
+        "storage",
+        "restore",
+        "--from",
+        tmp_path / "backup",
+        "--sha256",
+        snapshot["snapshot_sha256"],
+    )
+    retry = _run(restored, capsys, args, "--offline", *pins)
+    assert retry["version_id"] == version and retry["requests"] == 0
+
+
+def test_normal_zero_volume_session_does_not_erase_previous_actual_trade(tmp_path, capsys):
+    tables = _invented()
+    dates = ["2024-04-26", "2024-04-29", "2024-04-30"]
+    tables["calendar"]["rows"] = [
+        ["2024-04-26", "1"],
+        ["2024-04-27", "0"],
+        ["2024-04-28", "0"],
+        ["2024-04-29", "1"],
+        ["2024-04-30", "1"],
+    ]
+    for table in tables["bars"].values():
+        old = table["rows"][0].copy()
+        old[0] = dates[0]
+        table["rows"].insert(0, old)
+    target = tables["bars"][FUNDS[0]]["rows"]
+    target[1][7:9] = ["0", "0"]
+    target[2][2:] = ["8", "8", "8", "8", "8", "0", "0", "3", "0"]
+    days = ("--start", dates[0], "--end", dates[-1])
+    args = _args(tmp_path, tables, (*days, *ETF[4:]))
+    _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+        code=2,
+    )
+    assert not (tmp_path / "PrajnaData").exists()
+    target[2][2:6] = ["9", "9", "9", "9"]
+    args = _args(tmp_path, tables, (*days, *ETF[4:]))
+    verified = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    assert verified["coverage"]["unverified_halt_reference_rows"] == 0
+
+
+def test_directory_code_name_echo_cannot_narrow_requested_population(tmp_path, capsys, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+    from prajna_core.adapters import _baostock_worker as worker
+
+    def query_stock_basic():
+        return SimpleNamespace(
+            code="",
+            code_name="an unsolicited name filter",
+            fields=["code"],
+            error_code="0",
+            error_msg="",
+            user_id="anonymous",
+            method="query_stock_basic",
+            data=[["sh.600000"]],
+            cur_page_num="1",
+            per_page_count="2000",
+        )
+
+    def relay(*args, **kwargs):
+        count = {"requests": 0}
+        try:
+            worker._query(count, query_stock_basic, "code", paged=True)
+        except worker._Blocked as exc:
+            count["error"] = str(exc)
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(count).encode() + b"\n")
+
+    monkeypatch.setattr(subprocess, "run", relay)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "response_echo_mismatch"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_interrupted_write_after_durable_pin_cannot_refetch_or_publish(
+    tmp_path, capsys, monkeypatch
+):
+    from prajna_core.adapters import legacy_v1
+
+    args = _args(tmp_path, _invented())
+    pins = _pin(tmp_path, capsys, args)
+    original = legacy_v1.archive_raw
+
+    def stop_before_payload(lake, payload, path):
+        if path.startswith("daily_sources/"):
+            raise OSError("synthetic interrupted writer")
+        return original(lake, payload, path)
+
+    monkeypatch.setattr(legacy_v1, "archive_raw", stop_before_payload)
+    _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins, code=2
+    )
+    lake = tmp_path / "PrajnaData" / "market_data"
+    assert len(list((lake / "daily_acquisition_commits").glob("*/*"))) == 1
+    assert not (lake / "daily_sources").exists() and not (lake / "daily_versions").exists()
+    monkeypatch.setattr(legacy_v1, "archive_raw", original)
+    again = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins, code=2
+    )
+    assert "Incomplete acquisition publication" in again["error"] and "no fetch" in again["error"]
+    data_report(tmp_path, capsys, "storage", "backup", "--to", tmp_path / "backup", code=2)
+    assert not (tmp_path / "backup").exists()
+    assert not (lake / "daily_sources").exists() and not (lake / "daily_versions").exists()
+
+
+def test_loss_of_all_binding_copies_cannot_look_like_successful_backup(tmp_path, capsys):
+    args = _args(tmp_path, _invented())
+    acquired = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    request, receipt_id = acquired["request_id"], acquired["receipt_id"]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    for group, key in (
+        ("daily_acquisition_commits", request),
+        ("daily_acquisitions", request),
+        ("pack_receipts", receipt_id),
+    ):
+        (lake / group / key[:2] / key).unlink()
+    report = data_report(tmp_path, capsys, "storage", "backup", "--to", tmp_path / "backup", code=2)
+    assert "Missing acquisition binding" in report["error"]
+    assert not (tmp_path / "backup").exists()
+    assert (
+        data_report(tmp_path, capsys, "version", "--version", acquired["version_id"])["status"]
+        == "recorded"
+    )
+
+
+def test_recovery_from_legacy_receipt_ignores_unrelated_corruption(tmp_path, capsys):
+    tables = _invented()
+    args = _args(tmp_path, tables)
+    pins = _pin(tmp_path, capsys, args)
+    path = tmp_path / "invented"
+    run = _run(tmp_path, capsys, args, "--execute", "--synthetic-sdk", path, *pins)
+    tables["bars"][FUNDS[1]]["rows"][0][3] = "12"
+    other = _args(tmp_path, tables)
+    other_run = _run(
+        tmp_path,
+        capsys,
+        other,
+        "--execute",
+        "--synthetic-sdk",
+        path,
+        *_pin(tmp_path, capsys, other),
+    )
+    request = run["request_id"]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    for group in ("daily_acquisitions", "daily_acquisition_commits"):
+        (lake / group / request[:2] / request).unlink()
+    bad = other_run["version_id"]
+    (lake / "daily_versions" / bad[:2] / bad).write_text("broken")
+    bad = other_run["receipt_id"]
+    (lake / "pack_receipts" / bad[:2] / bad).write_text("broken")
+    replay = _run(tmp_path, capsys, args, "--offline", *pins)
+    assert replay["version_id"] == run["version_id"] and replay["requests"] == 0

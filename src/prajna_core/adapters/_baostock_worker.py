@@ -180,8 +180,11 @@ def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
     # every row against that date in the operator decoder instead.
     if any(getattr(result, key, None) != kwargs[key] for key in fixed_fields if key in kwargs):
         raise _Blocked("response_echo_mismatch")
-    if paged and getattr(result, "code", None) != "":
-        raise _Blocked("response_echo_mismatch")
+    if func.__name__ == "query_stock_basic":
+        if getattr(result, "code", None) != kwargs.get("code", "") or getattr(
+            result, "code_name", None
+        ) != kwargs.get("code_name", ""):
+            raise _Blocked("response_echo_mismatch")
     # ResultData.next() only refreshes these page fields; initial code,
     # date range, and column fields are not exposed per later page.
     capacity = 20000 if daily else 2000
