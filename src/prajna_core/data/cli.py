@@ -310,9 +310,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     else:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
-    calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
-    calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
+    if not discovery_only:
+        calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
+        calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
+        calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),

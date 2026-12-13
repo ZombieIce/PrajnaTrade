@@ -510,7 +510,8 @@ def test_installed_discovery_recovers_archived_run_but_cannot_dispatch_operators
     archived, = json.loads(found.stdout)["runs"]
     assert archived["research_run"] == "base" and "cycle_id" in archived["not_recorded"]
     assert archived["research_identity"] == "ec0c8d1e8ec3b1a09d616531a5b2dafab53aad2051e2a267820c0d3f2f96190b"
-    for args in (("sync",), ("validation",), ("shadow",), ("cancel", "--task", "private")):
+    for args in (("sync", "--help"), ("calendar", "--help"), ("validation", "--help"),
+                 ("shadow", "--help"), ("cancel", "--task", "private")):
         refused = installed(*args)
         assert refused.returncode == 2 and "usage: prajna-discovery" in refused.stderr
     for path in (receipt, comparison):
