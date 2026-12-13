@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("init-packs", "Initialize licensed Standard, Full or selected market packages"),
+                       ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
                        ("build-daily", "Pin an operator read list over one daily market version"),
                        ("read-build", "Read an operator daily Build or a narrower selection"),
@@ -360,17 +361,27 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
-        if name == "init-packs":
+        if name in {"init-packs", "update-packs"}:
             from prajna_core.data.init_packs import FULL
 
             command.allow_abbrev = False
             command.add_argument("--catalog", type=Path, required=True, action=_SingleSourceOption,
                                  help="Trusted local snapshot catalog")
-            command.add_argument("--preview", action="store_true", help="Estimate from catalog only; no writes")
             command.add_argument("--collector-port", type=int, action=_SingleSourceOption,
                                  help="Opt in to an independent collector on 127.0.0.1")
             command.add_argument("--timeout", type=float, action=_SingleSourceOption,
                                  help="Seconds per collector transfer (0.1 to 30; default 5)")
+            if name == "update-packs":
+                command.add_argument("--base", required=True, action=_SingleSourceOption, help="Pinned version ID")
+                command.add_argument("--as-of", required=True, action=_SingleSourceOption, help="ISO with timezone")
+                command.add_argument("--pack", required=True, choices=FULL, action=_SingleSourceOption)
+                audit = command.add_mutually_exclusive_group()
+                audit.add_argument("--monthly", action="store_true", help="Expand prior sample to 20 sessions")
+                audit.add_argument("--recheck", nargs=2, action=_SingleSourceOption, metavar=("START", "END"),
+                                   help="Audit an inclusive historical interval only")
+                command.set_defaults(preview=False, profile=None)
+                continue
+            command.add_argument("--preview", action="store_true", help="Estimate from catalog only; no writes")
             selection = command.add_mutually_exclusive_group()
             selection.add_argument("--profile", choices=("standard", "full"), action=_SingleSourceOption,
                                    help="Default: standard")
@@ -480,13 +491,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build", "init-packs"}:
+        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build", "init-packs", "update-packs"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
             validate_workspace_roots(roots)
 
-            if args.command == "init-packs":
+            if args.command == "update-packs":
+                from prajna_core.data.update_packs import update_pack
+
+                report = update_pack(roots.data, args)
+            elif args.command == "init-packs":
                 from prajna_core.data.init_packs import initialize
 
                 report = initialize(roots.data, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))

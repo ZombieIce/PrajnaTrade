@@ -25,6 +25,15 @@ gaps and blocked shard. Keep successes; retry after resolving the cause.
 Do not equate publication with market coverage, PIT or Validation.
 See [snapshot contract and offline exercise](../../../docs/contracts/init-packs.md).
 
+For **catch-up or historical audit** of one licensed shard use
+`prajna-data update-packs --workspace <outer> --base <version_id> --pack <name> --catalog <plan> --as-of <ISO-with-offset>`.
+Include five prior sessions plus all missed ones; crossing a month or
+`--monthly` widens to 20. Use `--recheck START END` instead for history
+only. Report settled versus available dates, gaps, changes and event axes.
+Never promote an input shard, partial update or stale evidence. Keep the
+existing base unless a successful update returns its replacement.
+See [offline audit and range rules](../../../docs/contracts/update-packs.md).
+
 For an **operator-only fixed daily Build**, use `prajna-data build-daily`
 with the exact version, symbols, fields, date bounds and availability cutoff.
 Use `prajna-data read-build --workspace <outer> --build <build_id>` only

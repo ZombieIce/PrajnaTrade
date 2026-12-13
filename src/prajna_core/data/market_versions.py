@@ -81,7 +81,8 @@ def read_market_version(
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
-    _checked(lake, "daily_sources", manifest["package_sha256"])
+    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        _checked(lake, "daily_sources", source)
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
@@ -105,15 +106,18 @@ def _report(manifest: dict, version_id: str) -> dict:
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
 
 
-def read_field_version(data_root: Path, version_id: str) -> tuple[dict, dict]:
+def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False) -> tuple[dict, dict]:
     """Reported snapshots only, not daily Build inputs or reconstructed values."""
     lake = _lake(data_root)
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-fields-v1":
         raise ValueError("Expected a field market data version")
-    _checked(lake, "daily_sources", manifest["package_sha256"])
+    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        _checked(lake, "daily_sources", source)
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
+        if dimensions_only and part["date"]:
+            continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
         rows[part["table"]].extend(pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist())
     for row in rows["observations"]:
@@ -233,3 +237,54 @@ def load_build(data_root: Path, build_id: str) -> dict:
     if manifest.get("schema") != "cn-daily-build-v1" or manifest.get("scope") != "daily_build":
         raise ValueError("Expected a daily Build")
     return manifest
+
+
+def audit_partitions(data_root, manifest, start, end):
+    """Check retained evidence too; decode only overlapping daily or sparse event partitions."""
+    lake = _lake(data_root)
+    for part in manifest["partitions"]:
+        day, name = part["date"], part["table"]
+        if day is None:
+            continue
+        raw = _checked(lake, "daily_parquet", part["sha256"])
+        if name == "observations" or start <= day <= end:
+            rows = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
+            if name == "observations":
+                for row in rows:
+                    row["value"] = json.loads(row["value"])
+            yield name, day, rows
+
+
+def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days):
+    """Replace a checked range atomically. Only the joined calendar needs new encoding."""
+    lake = _lake(data_root)
+    parts = []
+    for manifest, inside in ((base, False), (patch, True)):
+        for part in manifest["partitions"]:
+            if part["date"] and (start <= part["date"] <= end or part["date"] in event_days) == inside:
+                parts.append(part)
+    parts.sort(key=lambda item: (item["table"], item["date"]))
+    parts.extend(p for p in patch["partitions"] if p["table"] == "securities")
+    blob = _parquet(calendar, patch["data_kind"])
+    fingerprint = sha256(blob).hexdigest()
+    parts.append({"table": "calendar", "date": None, "sha256": fingerprint, "count": len(calendar)})
+    counts = dict.fromkeys(patch["counts"], 0)
+    for part in parts:
+        counts[part["table"]] += part["count"]
+    sources = set(base.get("source_sha256s", [base["package_sha256"]]))
+    manifest = {
+        **patch,
+        "source_sha256s": sorted(sources | {patch["package_sha256"]}),
+        "parent_version": digest(base),
+        "replacement": {"start": start, "end": end},
+        "checked_through": checked_through,
+        "event_days": sorted(event_days),
+        "interval": {"start": calendar[0]["date"], "end": calendar[-1]["date"]},
+        "partitions": parts,
+        "counts": counts,
+    }
+    version_id = digest(manifest)
+    with legacy_v1.writer_lock(lake):
+        _archive(lake, _key("daily_parquet", fingerprint), blob)
+        _archive(lake, _key("daily_versions", version_id), canonical_json(manifest).encode("ascii"))
+    return version_id

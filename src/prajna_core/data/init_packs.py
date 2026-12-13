@@ -128,7 +128,7 @@ def _load(root, args, name, shard, kind, paused):
     }
 
 
-def initialize(data_root, args, emit):
+def _selection(args):
     if args.timeout is None:
         args.timeout = 5
     if args.profile is None:
@@ -137,7 +137,6 @@ def initialize(data_root, args, emit):
         args.collector_port is not None and not 1 <= args.collector_port <= 65535
     ):
         raise ValueError("Expected a bounded timeout and a valid collector port")
-    paused = set()
     raw = _local(args.catalog, 4 * 1024 * 1024)
     try:
         catalog = json.loads(raw.decode("utf8"), object_pairs_hook=unique_sample_keys)
@@ -145,6 +144,22 @@ def initialize(data_root, args, emit):
         raise ValueError("Catalog nested too deeply") from exc
     names = args.pack or (STANDARD if args.profile == "standard" else FULL)
     jobs = list(_plan(catalog, names))
+    return catalog, raw, names, jobs
+
+
+def load_update(data_root, args):
+    """One independently pinned shard, with exactly the initializer's trust checks."""
+    catalog, raw, _, jobs = _selection(args)
+    if len(jobs) != 1:
+        raise ValueError("Expected exactly one shard to update")
+    name, item = jobs[0]
+    result = _load(data_root, args, name, item, catalog["data_kind"], set())
+    return sha256(raw).hexdigest(), result
+
+
+def initialize(data_root, args, emit):
+    paused = set()
+    catalog, raw, names, jobs = _selection(args)
     sources = [entry for _, item in jobs for entry in item.get("sources", [])]
     sizes = [entry["bytes"] for entry in sources]
     estimate = {
