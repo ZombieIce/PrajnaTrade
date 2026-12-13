@@ -25,6 +25,13 @@ EXIT_CODES = {
 }
 
 
+class _SingleSourceOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "specify only once; multiple sources cannot be combined")
+        setattr(namespace, self.dest, values)
+
+
 def _package(roots, strategy_id: str):
     from prajna_core.registry.packages import load_package, strategies_root
 
@@ -326,6 +333,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("import-daily", "Validate and publish a licensed local daily JSON package"),
                        ("version", "Verify one pinned market data version offline"),
+                       ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
@@ -355,6 +363,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")
+            continue
+        if name == "minimal-etf":
+            command.add_argument("--symbol", action="append", required=True, help="ETF code; repeat for each fund")
+            source = command.add_mutually_exclusive_group(required=True)
+            source.add_argument("--file", type=Path, action=_SingleSourceOption,
+                                help="Licensed daily package containing exactly these ETFs")
+            source.add_argument("--version", action=_SingleSourceOption, help="Exact Market Data Version ID")
+            command.add_argument("--sha256", action=_SingleSourceOption,
+                                 help="Supplier SHA-256, required with --file only")
             continue
         if name == "prepare":
             command.add_argument("--strategy", required=True)
@@ -433,13 +450,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version"}:
+        elif args.command in {"import-daily", "version", "minimal-etf"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
             validate_workspace_roots(roots)
 
-            if args.command == "import-daily":
+            if args.command == "minimal-etf":
+                from prajna_core.data.minimal_etf import minimal_etf
+
+                report = minimal_etf(roots.data, args.symbol, args.file, args.sha256, args.version)
+            elif args.command == "import-daily":
                 report = import_daily(roots.data, args.file, args.sha256)
             else:
                 report = version_report(roots.data, args.version)
