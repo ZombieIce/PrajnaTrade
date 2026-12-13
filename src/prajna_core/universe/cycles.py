@@ -13,6 +13,7 @@ from prajna_core.data.daily_builds import (
     verify_daily_selection,
 )
 from prajna_core.data.daily_cycles import daily_records, publish_daily_cycle
+from prajna_core.data.daily_package import daily_decimal
 from prajna_core.data.development import research_cut
 from prajna_core.data.historical_directory import visible_notice
 from prajna_core.data.market_versions import (
@@ -147,7 +148,7 @@ def _references(roots, rule, data_kind):
     return result
 
 
-def _directory(data, build, *, require_history):
+def directory_identities(data, build, *, require_history):
     manifest, rows = read_market_version(data, build["version_id"], symbols=build["universe"]["symbols"],
                                          columns={"securities": None})
     if manifest.get("directory_basis") != "historical_intervals":
@@ -160,7 +161,7 @@ def _directory(data, build, *, require_history):
 def _stage_evidence(data, build, grant, projection, day):
     """Count unresolved identities, never reveal a future or unannounced name."""
     pin = grant.get("capital_sha256")
-    identities = _directory(data, build, require_history=pin is not None)
+    identities = directory_identities(data, build, require_history=pin is not None)
     cutoff = observed_signal_cutoff(day, grant["clock"])
     unknown = 0
     for row in identities.values():
@@ -179,7 +180,7 @@ def _stage_evidence(data, build, grant, projection, day):
 
 
 def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, signal_cutoff="15:31",
-                  *, capital=None, capital_sha256=None):
+                  *, capital=None, capital_sha256=None, industry_snapshot=None, cap_bands=None, strategy_id=None):
     """Trusted operator freezes a membership-only grant, no daily field entitlement."""
     if not re.fullmatch("[a-z][a-z0-9_-]{0,63}", name):
         raise ValueError("Invalid cycle name")
@@ -194,6 +195,10 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         "universe_version": version, "universe": universe, "build_id": build_id,
         "selection": {**selection, "fields": []}, "clock": clock,
     }
+    if strategy_id is not None:
+        if not re.fullmatch("[a-z][a-z0-9_]{0,63}", strategy_id):
+            raise ValueError("Invalid strategy identifier")
+        grant["strategy_id"] = strategy_id
     if definition["rule"]["type"] == "history":
         if definition["rule"]["data_kind"] != build["data_kind"]:
             raise ValueError("Membership and Build data kinds differ")
@@ -202,8 +207,9 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
     pipeline = definition["rule"].get("pipeline", {})
     dependencies = {step["field"] for step in pipeline.get("stages", []) if "field" in step}
     needs_cap = "total_market_cap" in dependencies
-    if needs_cap != (capital is not None) or needs_cap != (capital_sha256 is not None):
-        raise ValueError("Only market-cap stages require both --capital and --capital-sha256")
+    archive_cap = needs_cap or cap_bands is not None
+    if archive_cap != (capital is not None) or archive_cap != (capital_sha256 is not None):
+        raise ValueError("Market-cap stages or bands require both --capital and --capital-sha256")
     if definition["rule"]["type"] == "selection":
         steps = definition["rule"]["steps"]
         references = _references(roots, definition["rule"], build["data_kind"])
@@ -220,7 +226,17 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
             raise ValueError("Condition outside authorized Build")
         flags = set().union(*(step.get("exclude", []) for step in steps))
         grant["selection"]["fields"] = sorted(explicit | flags.intersection(build["fields"]))
-    if needs_cap:
+    if industry_snapshot is not None:
+        load_snapshots(roots.data, industry_snapshot, build["data_kind"])
+        grant["industry_snapshot"] = industry_snapshot
+        grant["membership_sources"] = sorted(set(grant.get("membership_sources", [])) | {industry_snapshot})
+    if cap_bands is not None:
+        bounds = [daily_decimal(v, "total_market_cap") for v in cap_bands]
+        if (not 1 <= len(bounds) <= 32 or bounds[0] <= 0 or bounds != sorted(set(bounds))
+                or "close" not in build["fields"]):
+            raise ValueError("Expected raw close and 1–32 increasing positive CNY boundaries")
+        grant["cap_distribution"] = {"bands": list(cap_bands), "field": "close", "pin": capital_sha256}
+    if archive_cap:
         cutoff = observed_signal_cutoff(selection["start"], clock)
         if settlement_bound(cutoff.isoformat())[1] < selection["start"]:
             raise ValueError("Market cap requires a settled decision clock")
@@ -228,9 +244,10 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         if any(contains_root(root, capital) for root in protected):
             raise ValueError("Use a licensed import outside private managed assets")
         raw = read_local_evidence(capital, capital_sha256, "share-event")
-        checked_capital_history(raw, build["data_kind"], _directory(roots.data, build, require_history=True))
-        grant["capital_sha256"] = capital_sha256
-        grant["membership_sources"] = sorted(set(grant["membership_sources"]) | {capital_sha256})
+        checked_capital_history(raw, build["data_kind"], directory_identities(roots.data, build, require_history=True))
+        if needs_cap:
+            grant["capital_sha256"] = capital_sha256
+        grant["membership_sources"] = sorted(set(grant.get("membership_sources", [])) | {capital_sha256})
     lake = market_lake(roots.data)
     with legacy_v1.writer_lock(lake):
         records = daily_records(lake)
@@ -239,11 +256,11 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
                 if record["authorization"] != grant:
                     raise ValueError("Daily cycle is frozen; choose a new name")
                 load_daily_projection(lake, record["dev_snapshot_id"])
-                if needs_cap:
+                if archive_cap:
                     membership_source(roots.data, capital_sha256, verify_only=True)
                 return record
         frozen = _materialize(roots.data, lake, build, grant, definition["rule"], references)
-        if needs_cap:
+        if archive_cap:
             archive_membership_locked(lake, raw)
         return publish_daily_cycle(lake, records, name, grant, frozen)
 
@@ -260,14 +277,22 @@ def _visible_members(projection, date, intervals):
     ]
 
 
-def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None):
-    """Resolve an exact grant before any projection read. Never return metadata or paths."""
+def universe_record(roots: WorkspaceRoots, name: str, cycle_id: str, days, *, strategy_id=None):
+    """Operator-only authorization. Check every requested date before reading projections."""
     registry(roots)
     lake = market_lake(roots.data)
     record = next((r for r in daily_records(lake) if r["name"] == name and r["cycle_id"] == cycle_id), None)
     if (not record or "universe_version" not in record["authorization"]
-            or (day is not None and day not in record["development"])):
+            or record["authorization"].get("strategy_id") != strategy_id
+            or not set(days).issubset(record["development"])):
         raise ValueError("No matching Discovery grant")
+    return record
+
+
+def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None, strategy_id=None):
+    """Resolve an exact grant before any projection read. Never return metadata or paths."""
+    record = universe_record(roots, name, cycle_id, [] if day is None else [day], strategy_id=strategy_id)
+    lake = market_lake(roots.data)
     grant = record["authorization"]
     rule = read_definition(roots, grant["universe"], grant["universe_version"])["rule"]
     if rule["type"] == "selection" and not day:
