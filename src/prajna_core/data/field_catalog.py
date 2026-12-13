@@ -50,7 +50,7 @@ FIELDS = {
     "index_members": Field("universe", "index_codes"),
     "index_weights": _reserved("universe", "ratio", "unverified_rebalance_timing"),
     **{name: Field("financial", "CNY", _RETROSPECTIVE) for name in (
-        "total_assets", "net_profit", "operating_cash_flow",
+        "total_assets", "revenue", "net_profit", "attributable_net_profit", "operating_cash_flow",
     )},
     **{name: Field("financial", "multiple", _RETROSPECTIVE) for name in ("pe", "pb", "ps")},
     "financial_revision_chain": _reserved("financial", "versions", "incomplete_filing_history"),

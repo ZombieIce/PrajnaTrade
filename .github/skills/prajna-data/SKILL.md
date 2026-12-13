@@ -107,6 +107,14 @@ a financial timeout does not invalidate a stock close. This synthetic operator
 sample cannot certify actual coverage, authorize Validation or publish data.
 See the [field contract](../../../docs/contracts/field-diagnostics.md).
 
+For **ordinary-company statements** use the private operator command
+`prajna-data financials --sample examples/financials-synthetic.json --period 2023-12-31 --as-of 2024-04-29T15:31:00+08:00`.
+Confirm license and independent digest for real inputs. Report company
+scope, cumulative or quarterly basis, original notice, visible corrections,
+receipt, missing fields and evidence tier. Never backdate a vendor update,
+expose an operator report to Discovery or infer F9 or Validation permission.
+See [filing contract and C checks](../../../docs/contracts/financials.md).
+
 For an **offline synthetic calendar preview** only, run
 `prajna-data calendar --sample examples/calendar-synthetic.json --as-of 2026-11-29T18:00:00+08:00`
 from the platform checkout (or supply the sample's absolute path).

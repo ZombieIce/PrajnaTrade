@@ -48,7 +48,7 @@ def plausible_field(key: str, value: object, symbol: str) -> bool:
         amount = number(value, key)
     except (ValueError, OverflowError):
         return False
-    if key in {"net_profit", "operating_cash_flow", "pe", "pb", "ps"}:
+    if key in {"revenue", "net_profit", "attributable_net_profit", "operating_cash_flow", "pe", "pb", "ps"}:
         return True
     if key in {"amount", "etf_amount", "dividend", "turnover", "bonus_ratio", "total_assets"}:
         return amount >= 0
