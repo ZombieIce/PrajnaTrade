@@ -103,8 +103,9 @@ combined with `--sample`, a Build, an arbitrary file path or a latest alias.
 
 * The operator result binds `schema=cn-field-diagnostics-v1`, `version_id`,
   the producer's `data_kind` and `publication` (schema, source, license,
-  package digest, price basis, collection time and applicable lineage or pack
-  convention). These are **declarations**, not independent supplier or rights
+  package digest, units, price basis, collection time and applicable lineage
+  or pack convention). `source_assurance: declaration_only` means these are
+  **declarations**, not independent supplier or rights
   certification. Preserve synthetic/replay labels. Keep the report private.
 * `cn-daily-v1` retains original units, source, availability and optional
   per-field correction clocks. The producer retains exact numeric evidence;

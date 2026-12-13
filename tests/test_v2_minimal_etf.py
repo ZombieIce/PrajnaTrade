@@ -172,3 +172,17 @@ def test_shenzhen_uses_its_own_sessions_not_shanghai(tmp_path, capsys):
     funds = json.loads(capsys.readouterr().out)["securities"]
     assert funds["159612"]["missing_dates"] == ["2026-11-25"]
     assert funds["511260"]["missing_dates"] == ["2026-11-26"]
+
+
+def test_minimal_file_checks_the_same_local_origin_but_version_never_accepts_new_pins(tmp_path, capsys):
+    from prajna_core.data.cli import main
+
+    request = _request(tmp_path)
+    pins = ["--source", "synthetic-etf", "--license-reference", "fixture-v1"]
+    assert main([*request, *_file(SAMPLE), *pins]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["source_assurance"] == "declaration_only"
+    assert main([*request, "--version", result["version_id"], *pins]) == 2
+    assert "--file" in json.loads(capsys.readouterr().out)["error"]
+    assert main([*request, *_file(SAMPLE), *pins[:-1], "another"]) == 2
+    assert "--license-reference" in json.loads(capsys.readouterr().out)["error"]

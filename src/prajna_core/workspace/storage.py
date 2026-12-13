@@ -47,6 +47,11 @@ def _directory(path: Path, *, create: bool) -> int:
         raise
 
 
+def open_existing_directory(path: Path) -> int:
+    """Pin a direct directory without creating it. The caller must close the descriptor."""
+    return _directory(path.absolute(), create=False)
+
+
 def _inspect(path: Path, *, create: bool = False) -> bool:
     try:
         fd = _directory(path, create=create)

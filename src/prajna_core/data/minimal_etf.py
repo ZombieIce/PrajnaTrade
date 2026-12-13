@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from prajna_core.data.calendar_preview import settlement_bound
-from prajna_core.data.market_versions import import_daily, read_market_version
+from prajna_core.data.market_versions import SOURCE_ASSURANCE, import_daily, read_market_version
 
 
 def _coverage(item: dict, calendar_start: str, sessions: list[str], volume: dict, suspended: list[str]) -> dict:
@@ -24,7 +24,8 @@ def _coverage(item: dict, calendar_start: str, sessions: list[str], volume: dict
 
 
 def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
-                expected_sha256: str | None, version_id: str | None) -> dict:
+                expected_sha256: str | None, version_id: str | None, *,
+                source: str | None = None, license_reference: str | None = None) -> dict:
     """Inspect the selected ETFs on their own exchange calendars as of collection."""
     requested = frozenset(symbols)
     if not requested or len(requested) != len(symbols):
@@ -32,10 +33,13 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
     if path is not None:
         if expected_sha256 is None or version_id is not None:
             raise ValueError("Provide --file with --sha256 or one --version")
-        imported = import_daily(data_root, path, expected_sha256, etf_symbols=requested)
+        imported = import_daily(data_root, path, expected_sha256, etf_symbols=requested,
+                                source=source, license_reference=license_reference)
         if imported["status"] == "error":
             return imported
         version_id = imported["version_id"]
+    elif source is not None or license_reference is not None:
+        raise ValueError("Use --source and --license-reference only with --file")
     elif version_id is None or expected_sha256 is not None:
         raise ValueError("Provide --file with --sha256 or one --version")
     manifest, rows = read_market_version(
@@ -67,5 +71,5 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         **{k: manifest[k] for k in ("data_kind", "source", "license", "package_sha256", "interval",
                                     "collected_at", "price_basis", "units")},
         "scope": "minimal_etf", "status": "recorded", "formal_validation_eligible": False,
-        "version_id": version_id, "securities": result,
+        "version_id": version_id, "source_assurance": SOURCE_ASSURANCE, "securities": result,
     }

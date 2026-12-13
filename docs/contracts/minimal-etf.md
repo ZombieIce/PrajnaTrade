@@ -48,7 +48,11 @@ version fails; no fallback to a different version or source.
 
 Follow the [daily import contract](daily-import.md) including archival
 rights, independent checksum, contiguous calendar, statuses and collection
-time. Request the calendar from listing where available. For initial import
+time. On manual real/replay `--file` imports also supply `--source <expected-id>
+--license-reference <archive-id>` from the independent operator record. Omit
+these and the checksum with `--version`; `source_assurance: declaration_only`
+is not an acquisition or rights certificate. Request the calendar from
+listing where available. For initial import
 supply **exactly** the selected ETFs, one declared source per package. An
 extra security rejects the package before archival. A pinned read may select
 a subset of any previously published daily version. Do not combine providers

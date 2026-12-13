@@ -74,6 +74,22 @@ def check_source_license(package):
             raise ValueError(f"Expected a non-secret {name} identifier")
 
 
+def check_local_origin(manifest: dict, source: str | None, license_reference: str | None) -> None:
+    """Compare the manual operator's pins. This is not authentication or a license grant."""
+    origin = manifest["source"], manifest["license"]["reference"]
+    if any(value.casefold() in {"unknown", "none", "null", "unverified", "na", "not_authorized"}
+           for value in origin):
+        raise ValueError("Expected named source and license identifiers, not placeholders")
+    if manifest["data_kind"] == "synthetic" and source is None and license_reference is None:
+        return
+    if (source, license_reference) != origin:
+        raise ValueError("Expected --source and --license-reference matching the package")
+    if manifest["data_kind"] != "synthetic":
+        collected = package_instant(manifest["collected_at"], "collected_at")
+        if collected > datetime.now(legacy_v1.CN_TZ):
+            raise ValueError("Future collected_at: verify the package and the operator clock")
+
+
 def _notice(stamp, collected, name):
     if isinstance(stamp, str) and len(stamp) == 10:
         if session(stamp, name) > collected.date().isoformat():
@@ -116,6 +132,8 @@ def _identities(securities, calendar, collected, historical):
     if historical:
         keys.update({"listing_announced_at", "first_trade", "last_trade"})
     for symbol, item in securities.items():
+        if not re.fullmatch(r"[0-9]{6}", symbol):
+            raise ValueError("Expected six-digit security identity")
         require_columns(item, keys, "security")
         if historical and item["security_type"] != "stock":
             raise ValueError("Historical directory requires main-board stocks")
@@ -188,7 +206,7 @@ def _records(package, name, collected):
         day, symbol = session(row["date"], "date"), text(row["symbol"], "symbol")
         key = day, symbol
         if key in seen:
-            raise ValueError(f"Unexpected duplicate {name}: {symbol} {day}")
+            raise ValueError(f"Unexpected duplicate {name} record")
         item = package["securities"].get(symbol)
         if not item:
             raise ValueError("Missing security identity")
