@@ -1470,3 +1470,171 @@ def test_etf_progress_schedule_is_private_and_cannot_claim_stock_pages(
     assert attempt.get("failure_site") == expected_site
     assert attempt.get("page_issue") == (issue if expected_site else None)
     assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "scope, start, end, data_frames, final, terminal, observed",
+    [
+        (
+            MAIN,
+            "2024-04-27",
+            "2024-04-28",
+            ["calendar 1 1", "security_directory 1 2", "security_directory 2 3"],
+            3,
+            True,
+            None,
+        ),
+        (
+            ETF,
+            "2024-04-27",
+            "2024-04-28",
+            ["calendar 1 1", "security_directory 1 2", "selected_etf_daily 1 3"],
+            3,
+            True,
+            None,
+        ),
+        (MAIN, "2024-04-27", "2024-04-28", ["calendar 1 1"], 1, True, "calendar"),
+        (ETF, "2024-04-27", "2024-04-28", ["calendar 1 1"], 1, True, "calendar"),
+        (
+            MAIN,
+            "2024-04-26",
+            "2024-04-28",
+            [
+                "calendar 1 1",
+                "security_directory 1 2",
+                "all_a_date_slice 1 3",
+                "all_a_date_slice 1 4",
+            ],
+            4,
+            True,
+            None,
+        ),
+        (
+            MAIN,
+            "2024-04-26",
+            "2024-04-29",
+            [
+                "calendar 1 1",
+                "security_directory 1 2",
+                "all_a_date_slice 1 3",
+                "all_a_date_slice 1 4",
+            ],
+            4,
+            True,
+            "all_a_date_slice",
+        ),
+        (
+            ETF,
+            "2024-04-27",
+            "2024-04-29",
+            ["calendar 1 1", "security_directory 1 2", "selected_etf_daily 1 3"],
+            3,
+            True,
+            "selected_etf_daily",
+        ),
+        (
+            MAIN,
+            "2024-04-29",
+            "2024-04-29",
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3"],
+            4,
+            True,
+            None,
+        ),
+        (
+            MAIN,
+            "2024-04-29",
+            "2024-04-29",
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3"],
+            4,
+            False,
+            None,
+        ),
+        (
+            MAIN,
+            "2024-04-29",
+            "2024-04-29",
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3"],
+            3,
+            True,
+            "all_a_date_slice",
+        ),
+        (
+            MAIN,
+            "2024-04-29",
+            "2024-04-29",
+            ["security_directory 1 2"],
+            4,
+            True,
+            "security_directory",
+        ),  # deeper directory still feasible
+        (
+            MAIN,
+            "2024-04-29",
+            "2024-04-29",
+            ["all_a_date_slice 1 3"],
+            4,
+            True,
+            None,
+        ),  # even partial evidence fixes earlier depth
+    ],
+)
+def test_telemetry_requires_a_compatible_path_within_weekdays_and_final_count(
+    tmp_path, capsys, monkeypatch, scope, start, end, data_frames, final, terminal, observed
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        frames = data_frames + ([f"terminal 0 {final}"] if terminal else [])
+        wire = "".join(f"prajna-acquire-progress-v1 {frame}\n" for frame in frames)
+        header = {"error": "invalid_page", "page_issue": "page_index_mismatch", "requests": final}
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            (json.dumps(header) + "\n").encode(),
+            stderr=wire.encode(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    argv = ("--start", start, "--end", end, *scope[4:])
+    report = _run(tmp_path, capsys, argv, "--execute", code=3)
+    assert report["reason"] == "invalid_page" and report["requests"] == final
+    (attempt,) = report["source_progress"]
+    last = attempt["last_observation"]
+    assert (last["role"] if last else None) == observed
+    if not observed:
+        assert "terminal_observation" not in attempt
+    assert not {"failure_site", "page_issue"} & attempt.keys()  # startup was not observed
+    assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+def test_timeout_cleanup_count_must_fit_a_path_even_without_final_sdk_count(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+
+    stderr_frames = iter(
+        [
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3", "terminal 0 4"],
+            ["security_directory 2 3", "terminal 0 4"],
+        ]
+    )
+
+    def waiting(*args, **kwargs):
+        wire = "".join(f"prajna-acquire-progress-v1 {line}\n" for line in next(stderr_frames))
+        raise subprocess.TimeoutExpired(args[0], 35, stderr=wire.encode())
+
+    monkeypatch.setattr(subprocess, "run", waiting)
+    argv = ("--start", "2024-04-29", "--end", "2024-04-29", *MAIN[4:])
+    report = _run(tmp_path, capsys, argv, "--execute", code=3)
+    assert report["reason"] == "timeout" and report["requests"] is None
+    assert report["source_progress"] == [
+        {"attempt": 1, "outcome": "timeout", "last_observation": None},
+        {
+            "attempt": 2,
+            "outcome": "timeout",
+            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
+            "terminal_observation": {"role": "terminal", "page": 0, "queries_started": 4},
+        },
+    ]
+    assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()

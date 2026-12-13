@@ -241,9 +241,13 @@ advance-only issue cannot implicate a nonpaginated date slice or ETF
 query. The read-only telemetry check allows an independent calendar
 followed by full-directory pages then bounded all-A slices, or the
 calendar followed by selected ETF identity/daily pairs, without assigning
-or showing which ETF a call represents. Impossible or conflicting frames
-discard the attempt's telemetry. A plausible fragment may show an
-observation but cannot attribute a failure. Neither field displays the
+or showing which ETF a call represents. Weekdays set only an upper bound
+on possible open sessions (not a claim about holidays or actual opens):
+a weekends-only range can produce only calendar activity. Data markers
+and any observed cleanup and final counts must fit one possible schedule,
+which can end early. Impossible or conflicting frames discard the
+attempt's telemetry. A plausible fragment may show an observation but
+cannot attribute a failure. Neither field displays the
 actual echo or unknown exception strings. These checks refer
 to SDK result state; in particular, the all-A route itself sets a local
 page and capacity in the SDK, not a page/date echo from the upstream

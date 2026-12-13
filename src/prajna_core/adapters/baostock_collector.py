@@ -8,7 +8,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from datetime import date
+from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -58,12 +58,19 @@ _PAGE_ISSUES = frozenset(
 def _call_paths(plan):
     """Bounded possible data-call schedules; telemetry never chooses a query."""
     calendar = [("calendar", 1)]
+    start, end = (date.fromisoformat(plan["interval"][edge]) for edge in ("start", "end"))
+    # The worker never accepts a weekend as open. Weekdays only bound the
+    # possible sessions; this does not assert a holiday calendar.
+    possible_sessions = sum(
+        (start + timedelta(days=offset)).weekday() < 5 for offset in range((end - start).days + 1)
+    )
+    if not possible_sessions:
+        return [calendar]
     if plan["asset"] == "etf":
         return [
             calendar + [("security_directory", 1), ("selected_etf_daily", 1)] * len(plan["codes"])
         ]
-    start, end = (date.fromisoformat(plan["interval"][edge]) for edge in ("start", "end"))
-    daily = [("all_a_date_slice", 1)] * ((end - start).days + 1)
+    daily = [("all_a_date_slice", 1)] * possible_sessions
     return [
         calendar + [("security_directory", page) for page in range(1, last + 1)] + daily
         for last in range(1, 17)
@@ -78,6 +85,12 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
     if final_count is not None and final_count > query_limit:
         return unavailable, False
     paths = _call_paths(plan)
+    # Early stop is possible at any prefix, but the final SDK count must
+    # be representable on at least one path compatible with the markers.
+    if final_count is not None:
+        paths = [path for path in paths if len(path) >= final_count]
+        if not paths:
+            return unavailable, False
     summary = unavailable.copy()
     startup = []
     observed = []
@@ -100,6 +113,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 page != 0
                 or (observed and started < observed[-1])
                 or (final_count is not None and started != final_count)
+                or not any(len(path) >= started for path in paths)
             ):
                 return unavailable, False
             summary["terminal_observation"] = entry
