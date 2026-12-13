@@ -336,6 +336,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("version", "Verify one pinned market data version offline"),
                        ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
+                       ("storage", "Inspect and maintain private daily market storage offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
@@ -359,6 +360,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name == "storage":
+            command.allow_abbrev = False
+            command.add_argument("operation", choices=("space", "backup", "restore", "migrate"))
+            command.add_argument("--to", action=_SingleSourceOption, type=Path, help="New private data root")
+            command.add_argument("--from", dest="archive", action=_SingleSourceOption, type=Path, help="Backup root")
+            command.add_argument("--sha256", action=_SingleSourceOption, help="Independent backup snapshot digest")
+            continue
         if name == "import-daily":
             command.add_argument("--file", type=Path, required=True)
             command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
@@ -459,6 +467,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = diagnose_fields(
                 args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
             )
+        elif args.command == "storage":
+            from prajna_core.data.market_storage import market_storage
+
+            report = market_storage(roots, args.operation, args.to, args.archive, args.sha256)
         elif args.command == "calendar":
             from prajna_core.data.calendar_preview import preview_calendar
 

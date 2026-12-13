@@ -25,6 +25,9 @@ def _lake(data_root: Path, *, create: bool = False) -> Path:
     return lake
 
 
+daily_market_root = _lake
+
+
 def _key(group: str, fingerprint: str) -> str:
     sha256_text(fingerprint, group)
     return f"{group}/{fingerprint[:2]}/{fingerprint}"
@@ -72,15 +75,22 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(_lake(data_root), "daily_rejections", rejection_id))
 
 
+def read_version_manifest(data_root: Path, version_id: str) -> dict:
+    """Verify the manifest alone; the caller must still check referenced bytes."""
+    lake = _lake(data_root)
+    manifest = json.loads(_checked(lake, "daily_versions", version_id))
+    if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
 ) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
     lake = _lake(data_root)
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
-    if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
-        raise ValueError("Expected a daily market data version")
+    manifest = read_version_manifest(data_root, version_id)
     _checked(lake, "daily_sources", manifest["package_sha256"])
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
     rows = {name: [] for name in manifest["counts"]}
