@@ -4,13 +4,27 @@ import ast
 
 from prajna_core.contracts.schema import digest, number
 from prajna_core.data.field_catalog import FIELDS
-from prajna_core.factor.definitions import instance
-from prajna_core.factor.operators import ROLLING, apply_row, infer
+from prajna_core.factor.definitions import BUILTINS, instance
+from prajna_core.factor.operators import CALL_ARITY, ROLLING, apply_row, infer
+from prajna_core.factor.pair import PAIR_OPERATOR, pair_preview
 from prajna_core.factor.sample import expression_column, expression_status
+from prajna_core.factor.shapes import CROSS_SECTION
 
 _BINARY = {ast.Div: "div", ast.Sub: "sub", ast.Add: "add", ast.Mult: "mul"}
 _COMPARISONS = {ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le"}
 _UNARY = {ast.Not: "not", ast.UAdd: "pos", ast.USub: "neg"}
+
+
+def preview_coverage():
+    """Inventory of synthetic previews, not empirical coverage or a data grant."""
+    families = {}
+    for name, definition in sorted(BUILTINS.items()):
+        families.setdefault(definition["family"], []).append(name)
+    asset = {*_BINARY.values(), *_COMPARISONS.values(), *_UNARY.values(),
+             "and", "or", "lag", *ROLLING, *CALL_ARITY}
+    operators = {"asset": sorted(asset), "cross_section": sorted(CROSS_SECTION), "pair": [PAIR_OPERATOR]}
+    return {"scope": "synthetic", "data_kind": "synthetic", "status": "inventory",
+            "families": families, "operators": operators, "operator_count": len(set().union(*operators.values()))}
 
 
 class _Plan:
@@ -69,7 +83,7 @@ class _Plan:
                 if type(window) is not int or window < 1:
                     raise ValueError("Expected positive window")
                 return self.operation(op, [operand], window)
-            if {"abs": 1, "where": 3}.get(op) == len(expr.args):
+            if CALL_ARITY.get(op) == len(expr.args):
                 return self.operation(op, expr.args)
         raise ValueError("Illegal expression or reference")
 
@@ -123,6 +137,8 @@ def expression_preview(resolution, sample=None):
     if (digest(definition) != resolution["version"] or bound["calculation_id"] != resolution["calculation_id"]
             or bound["parameters"] != resolution["parameters"]):
         raise ValueError("Factor expression identity mismatch")
+    if definition["output"]["shape"] == "Pair":
+        return pair_preview(resolution, sample)
     builder = _Plan(resolution)
     root = builder.build(_parse(builder.definition))
     nodes = builder.nodes

@@ -1,6 +1,6 @@
 # Expression v1: a causal synthetic preview (#249)
 
-This is a **single synthetic Asset**, not a market query or a completed
+This grammar is for a **single synthetic Asset**, not a market query or a completed
 factor study. Use a private temporary workspace and the installed console
 command. Start from the repository root, with no external workspace overrides:
 
@@ -61,6 +61,9 @@ inside an unused branch. Registration alone is not a syntax check.
   There is no cross-section, membership lookup, protected data, or trading
   eligibility here. No study, cache or research record is changed.
 
+For the separate, closed built-in Pair operation and exact cross-sectional
+previews, see [operator inventory](factor-market.md).
+
 ## Allowed grammar
 
 Names refer only to declared inputs or scalar parameters; parameters may
@@ -76,16 +79,23 @@ and five million rolling input cells per preview.
 | `< <= > >= == !=` | One comparison at a time. Equality also supports like Boolean or string types. |
 | `and or not` | Boolean operands only. Missing propagates, even against false. |
 | `where(test, x, y)` | Boolean test, compatible branches. After warmup only the selected branch contributes missingness. |
+| `minimum(x, y)`, `maximum(x, y)` | Pointwise numeric extrema. Same unit rules as addition. |
+| `sign(x)` | Numeric input. Returns −1, 0 or 1 as a ratio. |
+| `sqrt(x)`, `log(x)`, `exp(x)` | Scalar or ratio only; return a ratio. Negative square roots and nonpositive natural logs give `domain_error`. |
 | `lag(x, n)` | Exactly n sessions back; adds n to x's history. |
 | `rolling_mean`, `rolling_sum`, `rolling_min`, `rolling_max`, `rolling_std` | Each takes `(x, n)`; full trailing numeric window ending today, adds n − 1 sessions. Population standard deviation. |
 | `rolling_rms(x, n)` | Same full trailing window. Root mean square of all n numeric values, preserving the input unit. See [downside risk](factor-trend.md). |
+| `rolling_median`, `rolling_mad`, `rolling_range` | Each takes (x, n). Median, median absolute deviation from the median (unscaled) or max minus min. Preserve units. |
+| `rolling_rank`, `rolling_zscore` | Each takes (x, n). Today's ascending one-based average tie rank divided by n (ratio) or population z-score (score, null on zero dispersion). |
+| `decay_linear`, `decay_exponential` | Each takes (x, n). Normalized finite weighted mean, preserving units. Linear weights 1 through n oldest to newest. Exponential weight at age k is ((n−1)/(n+1))^k; newest weight 1. |
 
+Every rolling or decay window requires all n values and includes today.
 Use a positive integer literal or a declared integer parameter for n.
 Other operators take the maximum history of their operands including both
 branches. Like-unit operations, comparisons and branches allow a scalar
 threshold in field units. Integers widen to number, never to Boolean.
 Type and unit must match the output declaration. Missing results have a
-reason: `warmup`, `missing_input:FIELD`, `zero_denominator`, `non_finite`,
+reason: `warmup`, `missing_input:FIELD`, `zero_denominator`, `domain_error`, `non_finite`,
 or a masked quote status.
 Never skip a gap inside a rolling window or read a subsequent row to fill it.
 

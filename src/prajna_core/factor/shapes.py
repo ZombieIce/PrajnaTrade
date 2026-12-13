@@ -4,6 +4,9 @@ import math
 from statistics import mean
 
 from prajna_core.factor.alignment import Alignment, Cell
+from prajna_core.factor.operators import ranks, zscores
+
+CROSS_SECTION = {"cs_rank": (ranks, "ratio"), "cs_zscore": (zscores, "score")}
 
 
 def _measure(cells: tuple[Cell, ...], *, market=False):
@@ -47,4 +50,36 @@ def shape_preview(aligned: Alignment, shape: str = "Asset") -> dict:
     if shape != "Asset":
         for row, frame in zip(report["rows"], aligned.rows, strict=True):
             row["output"] = _output(frame.cells, shape)
+    return report
+
+
+def cross_section(aligned: Alignment, op: str) -> dict:
+    """Score the full exact-time sample. Never silently shrink the reference set."""
+    if op not in CROSS_SECTION or aligned.mode != "union" or aligned.purpose != "decision":
+        raise ValueError("Expected cs_rank or cs_zscore on exact union with decision timing")
+    if len(aligned.rows) != len(aligned.decisions):
+        raise ValueError("Align with keep_empty=True to preserve the full clock")
+    if len({c.field for c in aligned.rows[0].cells}) != 1:
+        raise ValueError("Cross-sectional inputs require the same catalog field")
+    calculate, unit = CROSS_SECTION[op]
+    report = shape_preview(aligned)
+    report["operator"] = op
+    for row, frame in zip(report["rows"], aligned.rows, strict=True):
+        reason = next((c.reason for c in frame.cells if c.reason), None)
+        if not reason and len({c.basis for c in frame.cells}) != 1:
+            reason = "mixed_price_basis"
+        if not reason:
+            values = [c.value for c in frame.cells]
+            try:
+                scores = calculate(values, values)
+                if not all(map(math.isfinite, scores)):
+                    reason = "non_finite"
+            except ZeroDivisionError:
+                reason = "zero_denominator"
+            except OverflowError:
+                reason = "non_finite"
+        row["outputs"] = [
+            {"asset": asset, "unit": unit, "value": None if reason else scores[i], "reason": reason}
+            for i, asset in enumerate(aligned.assets)
+        ]
     return report

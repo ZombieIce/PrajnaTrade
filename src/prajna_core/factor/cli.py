@@ -6,10 +6,10 @@ import json
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
 from prajna_core.factor.alignment import align_sample
-from prajna_core.factor.expression import expression_preview
+from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.python import prepare_python, run_python
 from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
-from prajna_core.factor.shapes import shape_preview
+from prajna_core.factor.shapes import cross_section, shape_preview
 from prajna_core.workspace import resolve_workspace
 
 _SELECTION = ("resolve", "start", "expression", "prepare-python", "python")
@@ -23,10 +23,17 @@ def _object(raw):
 
 
 def _run(args):
+    if args.command == "coverage":
+        return preview_coverage()
     if args.command == "align":
         aligned = align_sample(_object(args.sample), mode=args.mode, max_age_seconds=args.max_age_seconds,
                                basis="auto" if args.basis is None else args.basis,
-                               purpose="decision" if args.purpose is None else args.purpose)
+                               purpose="decision" if args.purpose is None else args.purpose,
+                               keep_empty=args.operator is not None)
+        if args.operator is not None:
+            if args.shape not in (None, "Asset"):
+                raise ValueError("Cross-sectional operators require Asset output")
+            return cross_section(aligned, args.operator)
         return shape_preview(aligned, "Asset" if args.shape is None else args.shape)
     roots = resolve_workspace(args.workspace)
     if args.command == "resume":
@@ -69,6 +76,9 @@ def main(argv=None):
     align.add_argument("--basis")
     align.add_argument("--purpose")
     align.add_argument("--shape")
+    align.add_argument("--operator")
+    coverage = commands.add_parser("coverage", allow_abbrev=False)
+    coverage.add_argument("--workspace")
     for action in (*_SELECTION, "register", "upgrade", "alias", "deprecate", "versions", "resume"):
         command = commands.add_parser(action, allow_abbrev=False)
         command.register("action", None, SingleSourceOption)
