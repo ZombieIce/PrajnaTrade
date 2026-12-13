@@ -10,6 +10,9 @@ the daily `observed_union` workflow only. See the [conflict index](README.md).
 The V1 freeze and dependency wall, three-directory separation, restricted
 execution, evidence provenance and operator-only details remain mandatory.
 
+**Partially superseded:** [ADR 0006](0006-v2-calendar-migration.md) for
+new #218 consumers only. Existing callers and archives retain this policy.
+
 ## Context
 
 At #195, observed history supported exploration but not Validation. Requiring

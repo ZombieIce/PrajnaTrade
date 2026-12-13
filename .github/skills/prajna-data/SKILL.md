@@ -5,6 +5,15 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For an **offline synthetic calendar preview** only, run
+`prajna-data calendar --sample examples/calendar-synthetic.json --as-of 2026-11-29T18:00:00+08:00`
+from the platform checkout (or supply the sample's absolute path).
+No strategy, setup, sync or network is needed. Report the Nov 27 settled
+session even though both symbols lack reports. Distinguish closures, pending
+settlement, listing, suspension and zero volume. Never treat this example as
+real coverage or a Build. See [ADR 0006](../../../docs/adr/0006-v2-calendar-migration.md).
+Existing history callers below retain their own policies during migration.
+
 展示 Discovery 数据的可用范围，向操作者单列受保护的 Validation 数据区间。
 不要把完整 Build 或验证明细交给策略代码。`dev_snapshot_id` 仍标识研究投影，
 不代表完成回测。见 [ADR 0005](../../../docs/adr/0005-v2-observed-daily.md)。
