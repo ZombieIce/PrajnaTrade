@@ -365,12 +365,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             continue
         if name in {"build-daily", "read-build"}:
             create = name == "build-daily"
-            command.add_argument("--version" if create else "--build", required=True)
-            command.add_argument("--symbols", nargs="+", required=create)
-            command.add_argument("--fields", nargs="+", required=create)
-            command.add_argument("--start", required=create)
-            command.add_argument("--end", required=create)
-            command.add_argument("--as-of", required=create, help="Availability cutoff with timezone")
+            command.allow_abbrev = False
+            command.add_argument("--version" if create else "--build", action=_SingleSourceOption, required=True)
+            for selector in ("--symbols", "--fields"):
+                command.add_argument(selector, action=_SingleSourceOption, nargs="+", required=create)
+            for bound in ("--start", "--end"):
+                command.add_argument(bound, action=_SingleSourceOption, required=create)
+            command.add_argument("--as-of", action=_SingleSourceOption, required=create,
+                                 help="Availability cutoff with timezone")
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")

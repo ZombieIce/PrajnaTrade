@@ -150,3 +150,13 @@ def test_read_fails_closed_on_missing_or_changed_reference(tmp_path, capsys, obj
         # The operator must narrow the selector before opening the referenced version.
         denied = _report(capsys, [*args, "--fields", "volume"], 2)
         assert denied["error"] == "Selection outside daily Build"
+
+
+def test_operator_must_choose_one_exact_build_not_a_list_of_versions(tmp_path, capsys):
+    version = _import(tmp_path)
+    stock = _report(capsys, _build(tmp_path, version, "--symbols", "000066", "--fields", "volume"))
+    etf = _report(capsys, _build(tmp_path, version, "--symbols", "513300", "--fields", "etf_volume"))
+    run = module_cli("prajna_core.data", "read-build", "--workspace", tmp_path,
+                     "--build", stock["build_id"], "--build", etf["build_id"], cwd=tmp_path)
+    assert run.returncode == 2 and "only once" in run.stderr
+    assert not run.stdout
