@@ -216,3 +216,24 @@ def test_ambiguous_cleanup_root_cannot_resolve_to_the_last_flag(tmp_path, frozen
     run = module_cli("prajna_core.data", "storage", "cleanup", "--workspace", tmp_path / "other",
                      "--workspace", tmp_path, cwd=tmp_path, env=offline_env(tmp_path))
     assert run.returncode == 2 and "only once" in run.stderr and not run.stdout
+
+
+def test_two_frozen_cycles_share_a_protected_projection_across_restore(operator, tmp_path, frozen):
+    _, stock, _ = frozen
+    original = operator("cycle-daily", "--name", "pilot", "--build", stock)
+    second = operator("cycle-daily", "--name", "repeat", "--build", stock)
+    projection = original["dev_snapshot_id"]
+    assert projection == second["dev_snapshot_id"]
+    read = ["--name", "pilot", "--cycle", original["cycle_id"]]
+    visible = operator("project-daily", *read)
+    backup = tmp_path / "frozen"
+    snap = operator("storage", "backup", "--to", backup)
+    for cycle in [original, second]:
+        assert snap["cycle_inputs"][cycle["cycle_id"]] == {"build": stock, "projection": projection}
+    target = tmp_path / "restored"
+    operator("storage", "restore", "--from", backup, "--sha256", snap["snapshot_sha256"], "--data-root", target)
+    operator("storage", "cleanup", "--data-root", target)
+    assert operator("cycle-daily", "--name", "repeat", "--build", stock, "--data-root", target) == second
+    assert operator("project-daily", *read, "--data-root", target) == visible
+    _object(target, projection).unlink()
+    assert "Missing" in operator("storage", "space", "--data-root", target, code=2)["error"]

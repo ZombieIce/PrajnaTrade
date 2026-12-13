@@ -12,6 +12,7 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.market_versions import market_lake, read_pack_receipt, read_version_manifest
+from prajna_core.data.research_cycles import read_cycle_index
 from prajna_core.workspace.roots import WorkspaceRoots
 from prajna_core.workspace.setup import validate_workspace_roots
 from prajna_core.workspace.upgrade import safe_directory
@@ -94,6 +95,13 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             raise ValueError(f"Missing {group} evidence")
         return fingerprint
 
+    cycles = {
+        record["cycle_id"]: {
+            "build": require("daily_builds", record["authorization"]["build_id"]),
+            "projection": require("daily_projections", record["dev_snapshot_id"]),
+        }
+        for record in read_cycle_index(root / "market_data" / "daily_cycles")
+    }
     builds, versions, receipts, kinds = {}, {}, {}, set()
     for key in files:
         if key.name != files[key]:  # Not a content-addressed publication.
@@ -118,6 +126,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]],
             }
     return {
+        "cycle_inputs": cycles,
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
         "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",
     }

@@ -42,8 +42,9 @@ bytes of cleanup.
 ## Boundaries and recovery
 
 - `space` checks every managed object, counts logical file bytes once
-  (not filesystem blocks), and traces Build and pack receipt IDs to
-  versions and their source and partition hashes. All publications stay
+  (not filesystem blocks), and traces each [cycle](daily-cycle.md) to its
+  Build and projection, then Builds and pack receipts to versions and
+  their source and partition hashes. All publications stay
   protected, even with no inbound reference. Snapshot identity hashes
   the canonical map of relative evidence names to file SHA-256. It does
   not depend on the mount, lock file, timestamp or redundant scratch.
