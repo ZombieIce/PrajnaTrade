@@ -190,8 +190,14 @@ def _inspect(plan, raw, collected, *, successful_requests=None):
         return normalize_sdk(plan, raw, collected, successful_requests=successful_requests)
     except AcquisitionRejected:
         raise
-    except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+    except ValueError:
         raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
+    except Exception as error:
+        if plan["asset"] == "stock":
+            raise AcquisitionRejected(AcquisitionIssue.UNKNOWN) from None
+        if isinstance(error, (KeyError, TypeError, RecursionError, OverflowError)):
+            raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
+        raise
 
 
 def acquire_daily(roots, args):

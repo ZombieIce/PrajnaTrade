@@ -306,16 +306,50 @@ def test_mainboard_verified_transfer_can_fail_normalization(tmp_path, capsys, mo
     assert not (tmp_path / "PrajnaData").exists()
 
 
+@pytest.mark.parametrize(
+    ("asset", "failure", "expected"),
+    [
+        ("stock", KeyError, "unknown"),
+        ("stock", TypeError, "unknown"),
+        ("stock", RecursionError, "unknown"),
+        ("stock", OverflowError, "unknown"),
+        ("stock", IndexError, "unknown"),
+        ("etf", RecursionError, "normalization_rejected"),
+    ],
+)
+def test_unexpected_capture_decoder_failure_discloses_only_its_category(
+    tmp_path, capsys, monkeypatch, asset, failure, expected
+):
+    from prajna_core.data.cli import main
+
+    packet, scope = _single_day_board() if asset == "stock" else (_invented(), ETF)
+    args = _args(tmp_path, packet, scope)
+    capture = tmp_path / "invented"
+    payload = capture.read_text()
+    loads = json.loads
+
+    def decode(data, **kwargs):
+        if data == payload:
+            raise failure("private marker")
+        return loads(data, **kwargs)
+
+    monkeypatch.setattr(json, "loads", decode)
+    assert main([
+        "acquire-daily", "--workspace", str(tmp_path), *args, "--execute", "--synthetic-sdk", str(capture)
+    ]) == 2
+    output = capsys.readouterr()
+    assert not output.err
+    assert loads(output.out) == {"status": "error", "stage": "acquire-daily", "error": expected}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
 @pytest.mark.parametrize("queries", [0, 2, 19, 33])
 def test_mainboard_success_must_report_the_exact_payload_call_count(
     tmp_path, capsys, monkeypatch, queries
 ):
     import subprocess
 
-    packet = _board()
-    day = DATES[0]
-    packet["calendar"]["rows"] = [[day, "1"]]
-    packet["bars"] = {day: packet["bars"][day]}
+    packet, args = _single_day_board()
 
     def respond(argv, *, input, **kwargs):
         return subprocess.CompletedProcess(
@@ -323,8 +357,7 @@ def test_mainboard_success_must_report_the_exact_payload_call_count(
         )
 
     _controlled_worker(monkeypatch, respond)
-    argv = ("--start", day, "--end", day, *MAIN[4:])
-    report = _run(tmp_path, capsys, argv, "--execute", code=2)
+    report = _run(tmp_path, capsys, args, "--execute", code=2)
     assert report == {"status": "error", "stage": "acquire-daily", "error": "worker_count_invalid"}
     assert not (tmp_path / "PrajnaData").exists()
 
@@ -350,10 +383,7 @@ def test_success_progress_must_fit_the_verified_capture_not_only_a_possible_pref
 ):
     import subprocess
 
-    packet = _board()
-    if window == 1:
-        packet["calendar"]["rows"] = [[DATES[0], "1"]]
-        packet["bars"] = {DATES[0]: packet["bars"][DATES[0]]}
+    packet, args = _single_day_board() if window == 1 else (_board(), MAIN)
     frames = (
         "resolve_connect 0 0", "login 0 0", "calendar 1 1", "security_directory 1 2",
         "security_directory 2 3",
@@ -369,7 +399,6 @@ def test_success_progress_must_fit_the_verified_capture_not_only_a_possible_pref
         )
 
     _controlled_worker(monkeypatch, respond)
-    args = ("--start", DATES[0], "--end", DATES[window - 1], *MAIN[4:])
     report = _run(tmp_path, capsys, args, "--execute", code=3)
     assert report["reason"] == "archive_permission_required" and report["requests"] == 2 + window
     assert report["coverage"]["counts"]["daily"] == window
@@ -394,10 +423,7 @@ def test_success_fragments_hide_only_the_inconsistent_attempt_and_keep_prior_fai
     import subprocess
     import time
 
-    packet = _board()
-    day = DATES[0]
-    packet["calendar"]["rows"] = [[day, "1"]]
-    packet["bars"] = {day: packet["bars"][day]}
+    packet, args = _single_day_board()
     first = b"prajna-acquire-progress-v1 calendar 1 1\n"
     fragments = fragment.splitlines(keepends=True) if fragment else []
     head = b"prajna-acquire-progress-v1 calendar 1 1\nprajna-acquire-progress-v1 security_directory 1 2\n"
@@ -415,7 +441,6 @@ def test_success_fragments_hide_only_the_inconsistent_attempt_and_keep_prior_fai
 
     monkeypatch.setattr(time, "sleep", lambda _: None)
     _controlled_worker(monkeypatch, respond)
-    args = ("--start", day, "--end", day, *MAIN[4:])
     report = _run(tmp_path, capsys, args, "--execute", code=3)
     assert report["reason"] == "archive_permission_required" and report["requests"] == 4
     assert report["coverage"]["counts"]["daily"] == 1
@@ -528,10 +553,7 @@ def test_mainboard_must_validate_successful_retry_not_combined_count(
     import subprocess
     import time
 
-    packet = _board()
-    day = DATES[0]
-    packet["calendar"]["rows"] = [[day, "1"]]
-    packet["bars"] = {day: packet["bars"][day]}
+    packet, args = _single_day_board()
     attempts = []
 
     def respond(argv, *, input, **kwargs):
@@ -546,8 +568,7 @@ def test_mainboard_must_validate_successful_retry_not_combined_count(
 
     monkeypatch.setattr(time, "sleep", lambda _: None)
     _controlled_worker(monkeypatch, respond)
-    argv = ("--start", day, "--end", day, *MAIN[4:])
-    report = _run(tmp_path, capsys, argv, "--execute", code=exit_code)
+    report = _run(tmp_path, capsys, args, "--execute", code=exit_code)
     assert len(attempts) == 2
     if exit_code == 3:
         assert report["reason"] == "archive_permission_required" and report["requests"] == 5
@@ -697,6 +718,14 @@ def _board():
     return package
 
 
+def _single_day_board():
+    packet = _board()
+    day = DATES[0]
+    packet["calendar"]["rows"] = [[day, "1"]]
+    packet["bars"] = {day: packet["bars"][day]}
+    return packet, ("--start", day, "--end", day, *MAIN[4:])
+
+
 @pytest.mark.parametrize(
     ("role", "change", "expected"),
     [
@@ -738,11 +767,8 @@ def test_mainboard_rejection_identifies_only_the_failed_check(
 
     from prajna_core.data.cli import main
 
-    packet = _board()
-    day = DATES[0]
-    packet["calendar"]["rows"] = [[day, "1"]]
-    packet["bars"] = {day: packet["bars"][day]}
-    table = packet["directory"] if role == "directory" else packet["bars"][day]
+    packet, scope = _single_day_board()
+    table = packet["directory"] if role == "directory" else packet["bars"][DATES[0]]
     if change == "columns":
         table["fields"].reverse()
     elif change == "empty":
@@ -758,7 +784,6 @@ def test_mainboard_rejection_identifies_only_the_failed_check(
         return subprocess.CompletedProcess(argv, 0, output, stderr=b"private marker")
 
     _controlled_worker(monkeypatch, respond)
-    scope = ("--start", day, "--end", day, *MAIN[4:])
     assert main(["acquire-daily", "--workspace", str(tmp_path), *scope, "--execute"]) == 2
     output = capsys.readouterr()
     assert not output.err

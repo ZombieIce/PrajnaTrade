@@ -255,10 +255,10 @@ identifiers are omitted.
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
 | `worker_count_invalid` | Missing, non-integer or out-of-range request count; ambiguous successful count or one inconsistent with the validated capture and plan |
 | `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
-| `normalization_rejected` | ETF normalization failure or an unclassified SDK normalization failure |
+| `normalization_rejected` | ETF normalization failure or a main-board capture validation error without a more specific code |
 | `archive_rejected` | Existing archive failed verification. Restore exact evidence |
 | `publication_incomplete` | Pinned version missing. Follow the recovery procedure above |
-| `unknown` | Unclassified error, including unexpected I/O failures |
+| `unknown` | Unclassified error, including unexpected I/O failures and non-validation exceptions during main-board normalization |
 
 For main-board captures the following codes identify the first failed
 normalization check. They expose no row, date, symbol, count or value.
