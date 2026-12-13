@@ -17,7 +17,7 @@ _BAR = _PRICES | {"volume", "amount", "turnover"}
 _FLAGS = {"st", "suspended"}
 
 
-def _exact(item, fields, name):
+def require_columns(item, fields, name):
     if not isinstance(item, dict) or item.keys() != fields:
         raise ValueError(f"Unexpected or missing {name} fields")
 
@@ -53,21 +53,25 @@ def _metadata(package, *, fields=False):
     tables = {"pack", "observations", "convention"} if fields else {"daily", "status"}
     if fields and isinstance(package, dict) and package.get("source") == "eastmoney-dividend":
         tables.add("evidence")
-    _exact(package, header.keys() | {"data_kind", "source", "license", "collected_at", "units",
+    require_columns(package, header.keys() | {"data_kind", "source", "license", "collected_at", "units",
                                       "calendar", "securities"} | tables, "package")
     for key, expected in header.items():
         if package[key] != expected:
             raise ValueError(f"Expected {key}={expected}")
     if package["data_kind"] not in ("synthetic", "replay", "real"):
         raise ValueError("Invalid data_kind")
+    check_source_license(package)
+    return package_instant(package["collected_at"], "collected_at")
+
+
+def check_source_license(package):
     license_info = package["license"]
-    _exact(license_info, {"reference", "scope"}, "license")
+    require_columns(license_info, {"reference", "scope"}, "license")
     if license_info["scope"] != "private_research_and_archive":
         raise ValueError("Missing license for private research and archival")
     for name, value in (("license reference", license_info["reference"]), ("source", package["source"])):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", text(value, name)):
             raise ValueError(f"Expected a non-secret {name} identifier")
-    return package_instant(package["collected_at"], "collected_at")
 
 
 def _notice(stamp, collected, name):
@@ -112,7 +116,7 @@ def _identities(securities, calendar, collected, historical):
     if historical:
         keys.update({"listing_announced_at", "first_trade", "last_trade"})
     for symbol, item in securities.items():
-        _exact(item, keys, "security")
+        require_columns(item, keys, "security")
         if historical and item["security_type"] != "stock":
             raise ValueError("Historical directory requires main-board stocks")
         _, listing = check_listing(symbol, item, calendar)
@@ -136,7 +140,7 @@ def _identities(securities, calendar, collected, historical):
             raise ValueError("Unsubstantiated delisting announcement")
 
 
-def _decimal(value, key):
+def daily_decimal(value, key):
     if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?", value):
         raise ValueError(f"Invalid exact decimal {key}")
     result = Decimal(value)
@@ -153,7 +157,7 @@ def daily_close(day: str) -> datetime:
 def _bar(row, etf, available):
     if available < daily_close(row["date"]):
         raise ValueError("Daily bar unavailable before close")
-    price = {key: _decimal(row[key], key) for key in sorted(_PRICES) if key != "previous_close" or row[key] is not None}
+    price = {key: daily_decimal(row[key], key) for key in sorted(_PRICES) if key != "previous_close" or row[key] is not None}
     if not all(price["low"] <= price[key] <= price["high"] for key in ("open", "close")):
         raise ValueError("Inconsistent OHLC")
     volume = row["volume"]
@@ -161,13 +165,13 @@ def _bar(row, etf, available):
         raise ValueError("Invalid volume")
     # The package declares exact CNY and the same execution universe as the
     # high/low. Never guess an implicit lots multiplier or rounding tolerance.
-    amount = _decimal(row["amount"], "amount")
+    amount = daily_decimal(row["amount"], "amount")
     with localcontext() as context:
         context.prec = 50  # 30 price digits x up to 19 integer volume digits
         if not price["low"] * volume <= amount <= price["high"] * volume:
             raise ValueError("Inconsistent amount, volume and OHLC units")
     if row["turnover"] is not None:
-        if etf or (_decimal(row["turnover"], "turnover") and not volume):
+        if etf or (daily_decimal(row["turnover"], "turnover") and not volume):
             raise ValueError("Inconsistent turnover")
 
 
@@ -180,7 +184,7 @@ def _records(package, name, collected):
     if name == "status" and "directory_basis" in package:
         fields = fields | {"delisting_period"}
     for row in records:
-        _exact(row, {"date", "symbol", "available_at"} | fields, name)
+        require_columns(row, {"date", "symbol", "available_at"} | fields, name)
         day, symbol = session(row["date"], "date"), text(row["symbol"], "symbol")
         key = day, symbol
         if key in seen:

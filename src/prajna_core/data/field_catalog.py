@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from prajna_core.contracts.schema import JsonContract
 
 PACKAGES = {"daily": "日频基础", "universe": "市值与股票池", "financial": "财务与估值", "etf": "ETF"}
+ACTION_BASES = ("raw", "total_return", "pit_adjusted", "retrospective")
 PURPOSES = ("decision", "review", "valuation", "label")
 _RETROSPECTIVE = ("review", "valuation", "label")
 
@@ -37,6 +38,10 @@ FIELDS = {
     "split_ratio": Field("daily", "ratio", _RETROSPECTIVE),
     "adjusted_close": Field("daily", "CNY/share", _RETROSPECTIVE, "derived"),
     "pit_adjusted_close": _reserved("daily", "CNY/share", "unverified_adjustment_timing"),
+    "total_return_history": _reserved("daily", "ratio", "unverified_distribution_and_conversion_history"),
+    "bonus_transfer_history": _reserved("daily", "ratio", "unverified_share_event_history"),
+    "etf_conversion_history": _reserved("etf", "ratio", "unverified_conversion_history"),
+    "etf_dividend_history": _reserved("etf", "CNY/unit", "unverified_distribution_history"),
     "rights_issue": _reserved("daily", "ratio", "incomplete_rights_history"),
     "total_shares": Field("universe", "shares"),
     "total_market_cap": Field("universe", "CNY", kind="derived"),
