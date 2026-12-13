@@ -350,6 +350,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
                        ("directory", "Inspect historical main-board membership and status on one open day"),
+                       ("import-membership", "Pin licensed whole-roster and industry snapshots"),
+                       ("membership", "Intersect a historical index or classification with the main board"),
                        ("build-daily", "Pin an operator read list over one daily market version"),
                        ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("cycle-daily", "Freeze a named research cycle over a daily Build"),
@@ -381,14 +383,25 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
+        protected_options = {"membership", "import-membership",
+                             "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
-        if name in {"directory", "capital"}:
+        if name == "import-membership":
+            command.allow_abbrev = False
+            command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
+            command.add_argument("--sha256", required=True, action=_SingleSourceOption)
+            continue
+        if name in {"directory", "membership", "capital"}:
+            if name == "membership":
+                command.add_argument("--snapshots", required=True, action=_SingleSourceOption)
+                command.add_argument("--series", required=True, action=_SingleSourceOption)
+                command.add_argument("--purpose", choices=("decision", "review"), action=_SingleSourceOption)
+                command.add_argument("--max-age-days", type=int, action=_SingleSourceOption)
             command.allow_abbrev = False
             for option in ("--version", "--date", "--as-of"):
                 command.add_argument(option, required=True, action=_SingleSourceOption)
@@ -573,6 +586,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = diagnose_fields(
                 args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
             )
+        elif args.command in {"import-membership", "membership"}:
+            from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.data.membership import import_membership, read_membership
+
+            validate_market_roots(roots)
+            if args.command == "import-membership":
+                report = import_membership(roots.data, args.file, args.sha256)
+            else:
+                report = read_membership(roots.data, args)
         elif args.command == "directory":
             from prajna_core.data.historical_directory import read_directory
             from prajna_core.data.market_storage import validate_market_roots
