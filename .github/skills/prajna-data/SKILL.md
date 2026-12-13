@@ -7,9 +7,15 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 For **local daily packages**, confirm the source, archival permission and
 independent SHA-256 first. Run `prajna-data import-daily --workspace <outer>
---file <package.json> --sha256 <digest>` as operator. Verify offline with
+--file <package.json> --sha256 <digest>` as operator. For manual real/replay
+files also pass `--source <expected-id> --license-reference <archive-id>
+--expect-data-kind <real|replay>` from independent records. Stop if rights or pins are unknown. Never use the
+package itself as approval or compute the expected hash from received bytes.
+Use a direct file outside managed assets. Verify offline with
 `prajna-data version --workspace <outer> --version <version_id>`. Report
-scope, data kind, source, license, interval and counts, or the rejection
+scope, data kind, source, license, interval, counts and the declaration-only
+assurance level. Pass that same ID to `diagnose --version` (a field PASS does
+not certify the source or grant eligibility) or report the rejection
 reason and ID. Retry the same request after interruption. Never substitute
 another version or expose raw data to Discovery. Publication is not coverage,
 Validation or provider certification. See the [contract and synthetic
@@ -102,7 +108,8 @@ rows to a worker, or rerun Validation or Shadow implicitly. See the
 For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
 <outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must
-contain exactly that selection. For offline reuse replace the file and hash
+contain exactly that selection. Apply the same real/replay source, license
+and kind pins as manual daily import. For offline reuse replace the file, pins and hash
 with `--version <version_id>`; subsets are allowed. Report data kind, source,
 calendar limits, first/last quotes, settled coverage, missing rows, reported
 zero volume and explicit suspensions separately. Never stitch sources or

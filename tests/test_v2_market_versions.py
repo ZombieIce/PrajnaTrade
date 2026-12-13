@@ -4,7 +4,7 @@ import hashlib
 import json
 
 import pytest
-from cli_helpers import assert_hex, module_cli, offline_env, repo_root
+from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
 from prajna_core.data.cli import main
 
@@ -274,3 +274,177 @@ def test_direct_library_reserves_workspace_names_before_creating_anything(tmp_pa
     with pytest.raises(ValueError):
         market_lake(tmp_path / directory, create=True)
     assert not list(tmp_path.iterdir())
+
+
+def test_local_source_pins_do_not_change_identity_or_prove_supplier_rights(tmp_path, capsys):
+    original = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:])
+    pinned = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:],
+                         "--source", "prajna-synthetic-fixture", "--license-reference", "fixture-v1",
+                         "--expect-data-kind", "synthetic")
+    assert pinned == original
+    assert pinned["source_assurance"] == "declaration_only"
+    version = pinned["version_id"]
+    assert data_report(tmp_path, capsys, "version", "--version", version) == original
+    report = data_report(tmp_path, capsys, "diagnose", "--version", version, "--symbols", "513300",
+                         "--fields", "etf_close", "--purpose", "decision")
+    assert report["version_id"] == version
+    assert report["quality_scope"] == "field_evidence_only"
+    for key in ("source_assurance", "package_sha256", "source", "license", "collected_at", "units"):
+        assert report["publication"][key] == pinned[key]
+    assert report["symbols"]["513300"]["etf_close"]["available_through"] == "2026-11-25"
+
+
+@pytest.mark.parametrize("kind,pins", [
+    ("real", ()), ("replay", ()),
+    ("synthetic", ("--source", "prajna-synthetic-fixture")),
+    ("synthetic", ("--source", "another", "--license-reference", "fixture-v1")),
+    ("synthetic", ("--source", "prajna-synthetic-fixture", "--license-reference", "another")),
+])
+def test_local_declarations_cannot_supply_operator_pins(tmp_path, capsys, kind, pins):
+    from prajna_core.data.market_versions import archived_pack
+
+    # Malformed claims on an invented fixture, never real evidence.
+    path = tmp_path / "untrusted.json"
+    packet = json.loads(SAMPLE.read_text())
+    if kind != "synthetic":
+        packet.update(data_kind=kind, source="operator-fixture-source")
+        packet["license"]["reference"] = "operator-archive-case"
+    path.write_text(json.dumps(packet))
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:], *pins, code=2)
+    assert "--source" in error["error"] and "--license-reference" in error["error"]
+    assert "version_id" not in error and error["data_kind"] == "unverified"
+    assert archived_pack(tmp_path / "PrajnaData", error["package_sha256"]) is None
+
+
+@pytest.mark.parametrize("source,reference", [
+    ("unknown", "fixture-v1"), ("fixture", "UNKNOWN"), ("fixture", "unverified"), ("fixture", "none"),
+])
+def test_matching_unknown_origin_is_not_a_license(tmp_path, capsys, source, reference):
+    packet = json.loads(SAMPLE.read_text())
+    packet["source"] = source
+    packet["license"]["reference"] = reference
+    path = tmp_path / "unknown.json"
+    path.write_text(json.dumps(packet))
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:], "--source", source,
+                        "--license-reference", reference, code=2)
+    assert "identifier" in error["error"] and "version_id" not in error
+
+
+@pytest.mark.parametrize("option", ["--file", "--sha256", "--workspace", "--data-root", "--version", "--sha"])
+def test_refuse_ambiguous_or_abbreviated_operator_options_before_access(tmp_path, option):
+    args = _args(tmp_path)
+    if option == "--version":
+        args = ["version", "--workspace", str(tmp_path), "--version", "a" * 64, "--version", "b" * 64]
+    elif option == "--sha":
+        args[-2] = option
+    elif option == "--data-root":
+        args += [option, "one", option, "two"]
+    else:
+        args += [option, args[args.index(option) + 1]]
+    with pytest.raises(SystemExit) as error:
+        main(args)
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("location", ["alias", "linked", "private-strategy", ".prajna", ".venv",
+                                       "PrajnaUniverse", "PrajnaData"])
+def test_reject_aliased_or_managed_files_before_reading(tmp_path, capsys, location):
+    base = tmp_path / location
+    if location == "alias":
+        (tmp_path / "private-asset").mkdir()
+        base.symlink_to(tmp_path / "private-asset")
+    else:
+        base.mkdir(mode=0o700)
+    path = base / "private-input.json"
+    path.write_bytes(SAMPLE.read_bytes())
+    if location == "linked":
+        (tmp_path / "hard-link").hardlink_to(path)
+    args = [*_args(tmp_path, path), "--strategies-root", "private-strategy"]
+    assert main(args) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error.get("package_sha256") is None and "version_id" not in error
+    assert str(tmp_path) not in error["error"]
+
+
+@pytest.mark.parametrize("location", ["security", "listing", "date", "calendar"])
+def test_rejections_do_not_archive_untrusted_payload_fragments(tmp_path, capsys, location):
+    from prajna_core.data.market_versions import read_import_rejection
+
+    packet = json.loads(SAMPLE.read_text())
+    marker = "private-fragment"
+    if location == "security":
+        packet["securities"][marker] = packet["securities"].pop("000066")
+    elif location == "calendar":
+        packet["calendar"][marker] = []
+    elif location == "listing":
+        packet["securities"]["000066"]["listing"] = marker
+    else:
+        packet["daily"][0]["date"] = marker
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(packet))
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:], code=2)
+    assert marker not in error["error"] and "version_id" not in error
+    assert read_import_rejection(tmp_path / "PrajnaData", error["rejection_id"])["error"] == error["error"]
+
+
+@pytest.mark.parametrize("field", ["package_sha256", "version_id"])
+def test_duplicate_archive_links_block_publication_reuse_and_consumption(tmp_path, capsys, field):
+    receipt = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:])
+    version = receipt["version_id"]
+    target = next((tmp_path / "PrajnaData").rglob(receipt[field]))
+    (tmp_path / "second-name").hardlink_to(target)
+    for args in (["version", "--version", version], ["import-daily", *_args(tmp_path)[3:]],
+                 ["diagnose", "--version", version, "--symbols", "000066", "--fields", "close"]):
+        result = data_report(tmp_path, capsys, *args, code=2)
+        assert "version_id" not in result and "unlinked" in result["error"]
+
+
+def test_operator_pins_do_not_justify_a_future_collection_claim(tmp_path, capsys):
+    # A deliberately impossible claim about a synthetic file, not a replay sample.
+    packet = json.loads(SAMPLE.read_text())
+    packet.update(data_kind="replay", source="operator-fixture-source", collected_at="9999-12-30T12:00:00+08:00")
+    packet["license"]["reference"] = "operator-archive-case"
+    path = tmp_path / "future.json"
+    path.write_text(json.dumps(packet))
+    report = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
+                         "--source", "operator-fixture-source", "--license-reference", "operator-archive-case",
+                         "--expect-data-kind", "replay", code=2)
+    assert "collected_at" in report["error"] and "version_id" not in report
+
+
+@pytest.mark.parametrize("kind,source,reference", [
+    ("real", "prajna-synthetic-fixture", "operator-archive-id"),
+    ("replay", "external-operator-record", "fixture-v1"),
+    ("real", "SYNTHETIC-ETF", "operator-archive-id"),
+    ("replay", "prajna-invented-intervals", "operator-archive-id"),
+    ("real", "fixture-bars", "operator-archive-id"),
+    ("real", "synthetic-daily", "operator-archive-id"),
+])
+def test_reserved_fixture_origin_cannot_be_published_as_nonsynthetic(tmp_path, capsys, kind, source, reference):
+    from prajna_core.data.market_versions import archived_pack
+
+    # Contradictory metadata on an invented packet; this is not a real/replay dataset.
+    packet = json.loads(SAMPLE.read_text())
+    packet.update(data_kind=kind, source=source)
+    packet["license"]["reference"] = reference
+    path = tmp_path / "relabelled.json"
+    path.write_text(json.dumps(packet))
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
+                        "--source", source, "--license-reference", reference, "--expect-data-kind", kind, code=2)
+    assert "synthetic fixture" in error["error"] and error["data_kind"] == "unverified"
+    assert "version_id" not in error
+    assert archived_pack(tmp_path / "PrajnaData", error["package_sha256"]) is None
+
+
+@pytest.mark.parametrize("kind,expected", [("synthetic", "replay"), ("real", None), ("replay", "real")])
+def test_operator_kind_expectation_is_separate_from_source_and_license(tmp_path, capsys, kind, expected):
+    packet = json.loads(SAMPLE.read_text())
+    packet.update(data_kind=kind, source="operator-fixture-source")
+    packet["license"]["reference"] = "operator-archive-case"
+    path = tmp_path / "mismatched-kind.json"
+    path.write_text(json.dumps(packet))
+    expectation = ["--expect-data-kind", expected] if expected else []
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
+                        "--source", "operator-fixture-source", "--license-reference", "operator-archive-case",
+                        *expectation, code=2)
+    assert "--expect-data-kind" in error["error"] and "version_id" not in error

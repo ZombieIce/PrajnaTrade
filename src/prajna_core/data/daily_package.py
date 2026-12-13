@@ -74,6 +74,38 @@ def check_source_license(package):
             raise ValueError(f"Expected a non-secret {name} identifier")
 
 
+# Identities reserved by checked-in cn-daily-v1 examples, not a heuristic
+# over provider names. The fixture license never grants market-data rights.
+_FIXTURE_SOURCES = frozenset({
+    "fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-daily", "synthetic-etf",
+})
+
+
+def check_local_origin(
+    manifest: dict, source: str | None, license_reference: str | None, expected_data_kind: str | None,
+) -> None:
+    """Compare the manual operator's pins. This is not authentication or a license grant."""
+    origin = manifest["source"], manifest["license"]["reference"]
+    synthetic = manifest["data_kind"] == "synthetic"
+    if not synthetic and (origin[0].casefold() in _FIXTURE_SOURCES or origin[1].casefold() == "fixture-v1"):
+        raise ValueError("A reserved synthetic fixture source or license cannot be used for real or replay data")
+    if expected_data_kind is not None and expected_data_kind != manifest["data_kind"]:
+        raise ValueError("Expected --expect-data-kind to match the package")
+    if any(value.casefold() in {"unknown", "none", "null", "unverified", "na", "not_authorized"}
+           for value in origin):
+        raise ValueError("Expected named source and license identifiers, not placeholders")
+    if synthetic and source is None and license_reference is None:
+        return
+    if (source, license_reference) != origin:
+        raise ValueError("Expected --source and --license-reference matching the package")
+    if not synthetic:
+        if expected_data_kind is None:
+            raise ValueError("Provide --expect-data-kind for real or replay files")
+        collected = package_instant(manifest["collected_at"], "collected_at")
+        if collected > datetime.now(legacy_v1.CN_TZ):
+            raise ValueError("Future collected_at: verify the package and the operator clock")
+
+
 def _notice(stamp, collected, name):
     if isinstance(stamp, str) and len(stamp) == 10:
         if session(stamp, name) > collected.date().isoformat():
@@ -116,6 +148,8 @@ def _identities(securities, calendar, collected, historical):
     if historical:
         keys.update({"listing_announced_at", "first_trade", "last_trade"})
     for symbol, item in securities.items():
+        if not re.fullmatch(r"[0-9]{6}", symbol):
+            raise ValueError("Expected six-digit security identity")
         require_columns(item, keys, "security")
         if historical and item["security_type"] != "stock":
             raise ValueError("Historical directory requires main-board stocks")
@@ -188,7 +222,7 @@ def _records(package, name, collected):
         day, symbol = session(row["date"], "date"), text(row["symbol"], "symbol")
         key = day, symbol
         if key in seen:
-            raise ValueError(f"Unexpected duplicate {name}: {symbol} {day}")
+            raise ValueError(f"Unexpected duplicate {name} record")
         item = package["securities"].get(symbol)
         if not item:
             raise ValueError("Missing security identity")

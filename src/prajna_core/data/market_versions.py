@@ -1,6 +1,8 @@
 """Private operator publication. Only the final immutable manifest constitutes a version."""
 
 import json
+import os
+import stat
 from hashlib import file_digest, sha256
 from itertools import groupby
 from pathlib import Path
@@ -12,7 +14,9 @@ import pyarrow.parquet as pq
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
-from prajna_core.data.daily_package import decode_daily
+from prajna_core.data.daily_package import check_local_origin, decode_daily
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.workspace.roots import contains_root
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
@@ -29,13 +33,24 @@ def validate_market_path(data_root: Path) -> None:
     validate_private_directory(lake)
 
 
+def validate_market_file(path: Path, *, missing_ok: bool = False) -> None:
+    """Same object boundary on publish, read, reuse and storage maintenance."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError("Expected a private, unlinked ordinary market file")
+
+
 def market_lake(data_root: Path, *, create: bool = False) -> Path:
     """Resolve the private daily store before any trusted operator access."""
     validate_market_path(data_root)
     data = legacy_v1.store_root(data_root, create=create)
     lake = legacy_v1.store_root(data / "market_data", create=create)
-    if (lake / ".writer.lock").is_symlink():
-        raise ValueError("Unsafe market writer lock")
+    validate_market_file(lake / ".writer.lock", missing_ok=True)
     return lake
 
 
@@ -47,8 +62,7 @@ def _key(group: str, fingerprint: str) -> str:
 def _object(lake: Path, key: str) -> Path:
     path = lake / key
     safe_directory(path.parent)
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError("Unsafe market data object")
+    validate_market_file(path, missing_ok=True)
     return path
 
 
@@ -175,6 +189,10 @@ def read_market_version(
     return manifest, rows
 
 
+# An immutable package digest is not a provider signature or a grant of rights.
+SOURCE_ASSURANCE = "declaration_only"
+
+
 def _report(manifest: dict, version_id: str) -> dict:
     return {**{k: v for k, v in manifest.items() if k != "partitions"},
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
@@ -218,22 +236,21 @@ def version_report(data_root: Path, version_id: str) -> dict:
 
 
 def import_daily(data_root: Path, path: Path, expected_sha256: str, *,
-                 etf_symbols: frozenset[str] | None = None) -> dict:
+                 etf_symbols: frozenset[str] | None = None,
+                 source: str | None = None, license_reference: str | None = None,
+                 expected_data_kind: str | None = None) -> dict:
     lake = market_lake(data_root, create=True)
     actual = None
     try:
         sha256_text(expected_sha256, "package_sha256")
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("Expected a local daily package file")
-        limit = 32 * 1024 * 1024
-        with path.open("rb") as stream:
-            raw = stream.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError("Daily package exceeds 32 MiB")
+        if contains_root(data_root, path):
+            raise ValueError("Supply a daily package outside managed data")
+        raw = read_local_packet(path, "daily package")
         actual = sha256(raw).hexdigest()
         if actual != expected_sha256:
             raise ValueError("Daily package SHA-256 mismatch")
         manifest, rows = decode_daily(raw)
+        check_local_origin(manifest, source, license_reference, expected_data_kind)
         # Minimal archives the original bytes. Check the same decode before any
         # publication, never reopen a preflighted file or stash extra instruments.
         if etf_symbols is not None:

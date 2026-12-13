@@ -377,7 +377,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"diagnose", "membership", "import-membership",
+        protected_options = {"diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
                              "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators"}
         root_option = _SingleSourceOption if name in protected_options else "store"
@@ -475,9 +475,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 command.add_argument("--cycle", required=True, action=_SingleSourceOption)
             command.add_argument("--receipt", action=_SingleSourceOption, required=True, help="Completed update ID")
             continue
+        if name in {"import-daily", "minimal-etf", "version"}:
+            command.allow_abbrev = False
+        if name in {"import-daily", "minimal-etf"}:
+            command.add_argument("--source", action=_SingleSourceOption,
+                                 help="Independent source ID (required with real/replay --file)")
+            command.add_argument("--license-reference", action=_SingleSourceOption,
+                                 help="Independent archival license ID (required with real/replay --file)")
+            command.add_argument("--expect-data-kind", choices=("synthetic", "replay", "real"), action=_SingleSourceOption,
+                                 help="Expected label from the operator record (required with real/replay --file)")
         if name == "import-daily":
-            command.add_argument("--file", type=Path, required=True)
-            command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
+            command.add_argument("--file", type=Path, required=True, action=root_option)
+            command.add_argument("--sha256", required=True, action=root_option, help="Independent package SHA-256")
             continue
         if name in {"cycle-daily", "project-daily"}:
             command.allow_abbrev = False
@@ -517,7 +526,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.add_argument("--assess-use", choices=PURPOSES, action=_SingleSourceOption)
             continue
         if name == "version":
-            command.add_argument("--version", required=True, help="Exact Market Data Version ID")
+            command.add_argument("--version", required=True, action=root_option, help="Exact Market Data Version ID")
             continue
         if name == "minimal-etf":
             command.add_argument("--symbol", action="append", required=True, help="ETF code; repeat for each fund")
@@ -683,9 +692,20 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
                               "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
             from prajna_core.data.market_storage import validate_market_roots
-            from prajna_core.data.market_versions import import_daily, version_report
+            from prajna_core.data.market_versions import (
+                SOURCE_ASSURANCE,
+                import_daily,
+                version_report,
+            )
 
             validate_market_roots(roots)
+
+            if args.command in {"import-daily", "minimal-etf"} and args.file is not None:
+                from prajna_core.workspace.roots import contains_root
+
+                protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+                if any(contains_root(root, args.file) for root in protected):
+                    raise ValueError("Supply a daily package outside managed assets")
 
             if args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates
@@ -720,11 +740,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 
-                report = minimal_etf(roots.data, args.symbol, args.file, args.sha256, args.version)
+                report = minimal_etf(roots.data, args.symbol, args.file, args.sha256, args.version,
+                                     source=args.source, license_reference=args.license_reference,
+                                     expected_data_kind=args.expect_data_kind)
             elif args.command == "import-daily":
-                report = import_daily(roots.data, args.file, args.sha256)
+                report = import_daily(roots.data, args.file, args.sha256, source=args.source,
+                                      license_reference=args.license_reference, expected_data_kind=args.expect_data_kind)
             else:
                 report = version_report(roots.data, args.version)
+
+            # Presentation only: never change a pack's persisted receipt or its digest.
+            if args.command in {"import-daily", "minimal-etf", "version"} and report["status"] == "recorded":
+                report["source_assurance"] = SOURCE_ASSURANCE
         elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 

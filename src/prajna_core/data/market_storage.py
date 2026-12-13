@@ -15,6 +15,7 @@ from prajna_core.data.market_versions import (
     market_lake,
     read_pack_receipt,
     read_version_manifest,
+    validate_market_file,
     validate_market_path,
 )
 from prajna_core.data.research_cycles import read_cycle_index
@@ -29,12 +30,6 @@ _OBJECTS = frozenset({
 })
 
 
-def _check_file(path: Path) -> None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-        raise ValueError("Expected a private, unlinked ordinary market file")
-
-
 def _verify_directory(path: Path) -> None:
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
@@ -42,7 +37,7 @@ def _verify_directory(path: Path) -> None:
 
 
 def _fingerprint(path: Path) -> str:
-    _check_file(path)
+    validate_market_file(path)
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -226,7 +221,7 @@ def market_storage(roots: WorkspaceRoots, operation: str, target: Path | None = 
     lake = market_lake(source)
     _verify_directory(source)
     _verify_directory(lake)
-    _check_file(lake / ".writer.lock")
+    validate_market_file(lake / ".writer.lock")
     with legacy_v1.writer_lock(lake):
         files, duplicates = _inventory(lake)
         snapshot = digest({str(path): value for path, value in files.items()})

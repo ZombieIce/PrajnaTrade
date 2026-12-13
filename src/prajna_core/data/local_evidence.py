@@ -1,8 +1,10 @@
 """Shared local operator evidence limits, independent of dataset or grant."""
 
+import os
+import stat
 from pathlib import Path
 
-from prajna_core.workspace.upgrade import safe_directory
+from prajna_core.workspace.storage import open_existing_directory
 
 _LIMIT = 32 * 1024 * 1024
 
@@ -10,11 +12,20 @@ _LIMIT = 32 * 1024 * 1024
 def read_local_packet(path: Path, label: str) -> bytes:
     """Bound the read before parsing. The caller must still verify the digest and kind."""
     path = path.absolute()
-    safe_directory(path.parent)
-    if ".." in path.parts or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
-        raise ValueError(f"Expected a local {label} file")
-    with path.open("rb") as f:
-        raw = f.read(_LIMIT + 1)
+    # A separate Path check can race replacement of a parent or the file.
+    try:
+        parent = open_existing_directory(path.parent)
+        try:
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+                raw = stream.read(_LIMIT + 1)
+        finally:
+            os.close(parent)
+    except (OSError, ValueError):
+        raise ValueError(f"Expected a direct, unlinked local {label} file") from None
     if len(raw) > _LIMIT:
         raise ValueError(f"Invalid {label} size")
     return raw
