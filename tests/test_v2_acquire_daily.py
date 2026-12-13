@@ -29,6 +29,8 @@ def test_preview_separates_selected_funds_from_all_stock_upstream(tmp_path, caps
     funds = json.loads(result.stdout)
     assert funds["status"] == "planned" and funds["retention"] == "none"
     assert funds["requests"] == 0 and funds["estimate"]["queries"] == 7
+    assert funds["estimate"]["seconds_per_attempt"] == 35
+    assert "command_budget_seconds" not in funds["estimate"]
     assert funds["plan"]["codes"] == ["sh.511260", "sh.513300", "sh.518880"]
     assert funds["plan"]["upstream"] == "exact_etfs"
     assert_hex(funds["plan_id"])
@@ -36,6 +38,8 @@ def test_preview_separates_selected_funds_from_all_stock_upstream(tmp_path, caps
     assert board["plan"]["codes"] == []
     assert board["plan"]["upstream"] == "all_security_directory_and_daily_all_a"
     assert board["estimate"]["queries"] == 4
+    assert board["estimate"]["command_budget_seconds"] == 60
+    assert "seconds_per_attempt" not in board["estimate"]
     assert board["plan_id"] != funds["plan_id"]
     assert not (tmp_path / "PrajnaData").exists()
 
@@ -78,6 +82,164 @@ def _args(tmp_path, tables, scope=ETF):
 
 def _run(root, capsys, args, *options, code=0):
     return data_report(root, capsys, "acquire-daily", *args, *options, code=code)
+
+
+def _controlled_worker(monkeypatch, response, *, spawn=None):
+    # Model the external worker process, not its parser or the CLI.
+    import subprocess
+
+    class Process:
+        def __init__(self, argv, **kwargs):
+            assert kwargs.pop("stdin") == subprocess.PIPE
+            assert kwargs.pop("stdout") == subprocess.PIPE
+            assert kwargs.pop("stderr") == subprocess.PIPE
+            self.argv, self.kwargs = argv, kwargs
+            if spawn is not None:
+                spawn()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def communicate(self, *, input, timeout):
+            result = response(self.argv, input=input, timeout=timeout, **self.kwargs)
+            self.returncode = result.returncode
+            return result.stdout, result.stderr
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", Process)
+    monkeypatch.setattr(subprocess, "run", response)
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "reason"), [(46, "archive_permission_required"), (60, "timeout")]
+)
+def test_mainboard_uses_one_deadline_instead_of_the_old_attempt_cutoff(
+    tmp_path, capsys, monkeypatch, elapsed, reason
+):
+    import subprocess
+    import time
+    from hashlib import sha256
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def completed(argv, *, input, timeout, **kwargs):
+        request = json.loads(input)
+        assert timeout == 58  # includes two seconds spent starting the process
+        now[0] = 100 + elapsed  # several valid serial responses later
+        raw = json.dumps(_board()).encode()
+        envelope = {
+            "size": len(raw),
+            "sha256": sha256(raw).hexdigest(),
+            "plan_id": request["plan_id"],
+            "requests": 4,
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(envelope).encode() + b"\n" + raw)
+
+    _controlled_worker(monkeypatch, completed, spawn=lambda: now.__setitem__(0, 102))
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["attempts"] == 1 and report["reason"] == reason
+    if reason == "timeout":
+        assert report["requests"] is None and "coverage" not in report
+    else:
+        assert report["requests"] == 4 and report["coverage"]["counts"]["calendar"] == 2
+    assert not {"version_id", "receipt_id", "capture_sha256"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys, monkeypatch):
+    import subprocess
+    import time
+
+    now = [300.0]
+    def advance(seconds):
+        now[0] += seconds
+
+    starts = []
+
+    def run(argv, *, input, timeout, **kwargs):
+        starts.append((now[0], timeout, json.loads(input)["plan_id"]))
+        if len(starts) == 1:
+            advance(39)
+            return subprocess.CompletedProcess(argv, 0, b'{"error":"disconnected","requests":4}\n')
+        advance(timeout)
+        raise subprocess.TimeoutExpired(
+            argv, timeout, stderr=b"prajna-acquire-progress-v1 calendar 1 1\n"
+        )
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", advance)
+    _controlled_worker(monkeypatch, run, spawn=lambda: advance(2))
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert starts == [(302.0, 58.0, report["plan_id"]), (344.0, 16.0, report["plan_id"])]
+    assert now[0] == 360.0
+    assert report["attempts"] == 2 and report["requests"] is None
+    assert report["reason"] == "timeout"
+    assert [p["outcome"] for p in report["source_progress"]] == ["disconnected", "timeout"]
+    assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "elapsed", "status"),
+    [
+        ("disconnected", 59.5, "partial"),  # not enough budget for the existing backoff
+        ("invalid_page", 3, "partial"),
+        ("rate_limit", 3, "paused"),
+        ("source_policy_stop", 3, "paused"),
+    ],
+)
+def test_mainboard_does_not_repeat_without_transport_recovery_budget(
+    tmp_path, capsys, monkeypatch, reason, elapsed, status
+):
+    import subprocess
+    import time
+
+    now = [300.0]
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        now[0] += elapsed
+        return subprocess.CompletedProcess(
+            argv, 0, (json.dumps({"error": reason, "requests": 3}) + "\n").encode()
+        )
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("must not back off or retry"))
+    _controlled_worker(monkeypatch, run)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert len(calls) == report["attempts"] == 1
+    assert report["status"] == status and report["reason"] == reason
+    assert report["requests"] == 3
+    assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_mainboard_does_not_send_a_request_after_startup_exhausts_budget(
+    tmp_path, capsys, monkeypatch
+):
+    import time
+
+    now = [300.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    _controlled_worker(
+        monkeypatch,
+        lambda *a, **k: pytest.fail("must not even write to the expired worker's stdin"),
+        spawn=lambda: now.__setitem__(0, 360.0),
+    )
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "timeout" and report["attempts"] == 1
+    assert report["requests"] is None and "coverage" not in report
+    assert not (tmp_path / "PrajnaData").exists()
 
 
 def test_fixture_has_distinct_origin_pins_and_publication_gate(tmp_path, capsys):
@@ -208,6 +370,12 @@ def test_ordinary_worker_failure_and_rate_limit_do_not_create_evidence(
     assert report["status"] == "paused" and report["reason"] == "rate_limit"
     assert report["requests"] == 2 and report["attempts"] == 1
     assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+def test_exact_sdk_blacklist_status_stops_even_without_message():
+    result = SimpleNamespace(error_code="10001011", error_msg="")
+    capture, reason = capture_result_set(result, "code", method="query_stock_basic", filters={})
+    assert capture is None and reason == "source_policy_stop"
 
 
 def test_non_public_resolution_fails_before_provider_requests(tmp_path, capsys, monkeypatch):
@@ -819,7 +987,7 @@ def test_directory_code_name_echo_cannot_narrow_requested_population(tmp_path, c
         body = {"requests": 1, "error": reason}
         return subprocess.CompletedProcess(args[0], 0, json.dumps(body).encode() + b"\n")
 
-    monkeypatch.setattr(subprocess, "run", relay)
+    _controlled_worker(monkeypatch, relay)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "response_echo_mismatch"
     assert not (tmp_path / "PrajnaData").exists()
@@ -1009,7 +1177,7 @@ def test_etf_daily_blank_adjustment_echo_needs_complete_exact_row_evidence(case,
         assert result.adjustflag == ""  # Do not rewrite evidence or manufacture an echo.
 
 
-def test_timeout_reports_last_safe_stage_of_each_attempt_not_complete_counts(
+def test_etf_timeout_reports_last_safe_stage_of_each_of_two_attempts(
     tmp_path, capsys, monkeypatch
 ):
     import subprocess
@@ -1020,14 +1188,13 @@ def test_timeout_reports_last_safe_stage_of_each_attempt_not_complete_counts(
             b"prajna-acquire-progress-v1 login 0 0\n"
             b"prajna-acquire-progress-v1 calendar 1 1\n"
             b"prajna-acquire-progress-v1 security_directory 1 2\n"
-            b"prajna-acquire-progress-v1 security_directory 2 3\n"
-            b"prajna-acquire-progress-v1 security_directory 3 4",  # torn on kill
+            b"prajna-acquire-progress-v1 selected_etf_daily 1 3\n"
+            b"prajna-acquire-progress-v1 security_directory 1 4",  # torn on kill
             b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
             b"prajna-acquire-progress-v1 login 0 0\n"
             b"prajna-acquire-progress-v1 calendar 1 1\n"
             b"prajna-acquire-progress-v1 security_directory 1 2\n"
-            b"prajna-acquire-progress-v1 all_a_date_slice 1 3\n"
-            b"prajna-acquire-progress-v1 terminal 0 3",  # torn cleanup marker
+            b"prajna-acquire-progress-v1 terminal 0 2",  # torn cleanup marker
         ]
     )
 
@@ -1038,19 +1205,19 @@ def test_timeout_reports_last_safe_stage_of_each_attempt_not_complete_counts(
         )
 
     monkeypatch.setattr(subprocess, "run", wait)
-    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
     assert report["reason"] == "timeout" and report["attempts"] == 2
     assert report["requests"] is None
     assert report["source_progress"] == [
         {
             "attempt": 1,
             "outcome": "timeout",
-            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
+            "last_observation": {"role": "selected_etf_daily", "page": 1, "queries_started": 3},
         },
         {
             "attempt": 2,
             "outcome": "timeout",
-            "last_observation": {"role": "all_a_date_slice", "page": 1, "queries_started": 3},
+            "last_observation": {"role": "security_directory", "page": 1, "queries_started": 2},
         },
     ]
     assert not {"coverage", "version_id", "capture_sha256", "receipt_id"} & report.keys()
@@ -1142,7 +1309,7 @@ def test_terminal_progress_never_substitutes_for_final_result(
             + (b"x" * 4096 if oversized else b""),
         )
 
-    monkeypatch.setattr(subprocess, "run", wait)
+    _controlled_worker(monkeypatch, wait)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "timeout" and report["requests"] is None
     expected = (
@@ -1150,9 +1317,9 @@ def test_terminal_progress_never_substitutes_for_final_result(
         if oversized
         else {"terminal_observation": {"role": "terminal", "page": 0, "queries_started": 3}}
     )
+    assert report["attempts"] == 1
     assert report["source_progress"] == [
-        {"attempt": attempt, "outcome": "timeout", "last_observation": None, **expected}
-        for attempt in (1, 2)
+        {"attempt": 1, "outcome": "timeout", "last_observation": None, **expected}
     ]
     assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
     assert not (tmp_path / "PrajnaData").exists()
@@ -1178,7 +1345,7 @@ def test_invalid_page_preserves_substantive_stage_and_separate_cleanup(
             ),
         )
 
-    monkeypatch.setattr(subprocess, "run", rejected)
+    _controlled_worker(monkeypatch, rejected)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "invalid_page" and report["requests"] == 3
     assert report["source_progress"] == [
@@ -1297,7 +1464,7 @@ def test_page_issue_is_only_exposed_as_an_allowed_invalid_page_diagnosis(
             stderr=b"prajna-acquire-progress-v1 calendar 1 1\n",
         )
 
-    monkeypatch.setattr(subprocess, "run", rejected)
+    _controlled_worker(monkeypatch, rejected)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == error
     assert report["source_progress"] == [
@@ -1372,7 +1539,7 @@ def test_contradictory_source_progress_cannot_supply_a_failure_site(
             stderr=wire.encode(),
         )
 
-    monkeypatch.setattr(subprocess, "run", rejected)
+    _controlled_worker(monkeypatch, rejected)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "invalid_page" and report["requests"] == 3
     assert report["source_progress"] == [
@@ -1413,7 +1580,7 @@ def test_missing_prefix_or_nonpaged_reason_never_proves_a_failure_site(
             stderr=wire.encode(),
         )
 
-    monkeypatch.setattr(subprocess, "run", rejected)
+    _controlled_worker(monkeypatch, rejected)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     (attempt,) = report["source_progress"]
     assert report["reason"] == "invalid_page" and report["requests"] == 3
@@ -1595,7 +1762,7 @@ def test_telemetry_requires_a_compatible_path_within_weekdays_and_final_count(
             stderr=wire.encode(),
         )
 
-    monkeypatch.setattr(subprocess, "run", rejected)
+    _controlled_worker(monkeypatch, rejected)
     argv = ("--start", start, "--end", end, *scope[4:])
     report = _run(tmp_path, capsys, argv, "--execute", code=3)
     assert report["reason"] == "invalid_page" and report["requests"] == final
@@ -1608,33 +1775,35 @@ def test_telemetry_requires_a_compatible_path_within_weekdays_and_final_count(
     assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
 
 
+@pytest.mark.parametrize(
+    ("frames", "observation"),
+    [
+        (
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3", "terminal 0 4"],
+            {"last_observation": None},
+        ),
+        (
+            ["security_directory 2 3", "terminal 0 4"],
+            {
+            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
+            "terminal_observation": {"role": "terminal", "page": 0, "queries_started": 4},
+            },
+        ),
+    ],
+)
 def test_timeout_cleanup_count_must_fit_a_path_even_without_final_sdk_count(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, monkeypatch, frames, observation
 ):
     import subprocess
 
-    stderr_frames = iter(
-        [
-            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3", "terminal 0 4"],
-            ["security_directory 2 3", "terminal 0 4"],
-        ]
-    )
-
     def waiting(*args, **kwargs):
-        wire = "".join(f"prajna-acquire-progress-v1 {line}\n" for line in next(stderr_frames))
-        raise subprocess.TimeoutExpired(args[0], 35, stderr=wire.encode())
+        wire = "".join(f"prajna-acquire-progress-v1 {line}\n" for line in frames)
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"], stderr=wire.encode())
 
-    monkeypatch.setattr(subprocess, "run", waiting)
+    _controlled_worker(monkeypatch, waiting)
     argv = ("--start", "2024-04-29", "--end", "2024-04-29", *MAIN[4:])
     report = _run(tmp_path, capsys, argv, "--execute", code=3)
     assert report["reason"] == "timeout" and report["requests"] is None
-    assert report["source_progress"] == [
-        {"attempt": 1, "outcome": "timeout", "last_observation": None},
-        {
-            "attempt": 2,
-            "outcome": "timeout",
-            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
-            "terminal_observation": {"role": "terminal", "page": 0, "queries_started": 4},
-        },
-    ]
+    assert report["attempts"] == 1
+    assert report["source_progress"] == [{"attempt": 1, "outcome": "timeout", **observation}]
     assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()

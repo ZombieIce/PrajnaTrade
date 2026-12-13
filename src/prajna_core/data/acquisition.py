@@ -6,7 +6,11 @@ from hashlib import sha256
 from pathlib import Path
 
 from prajna_core.adapters import legacy_v1
-from prajna_core.adapters.baostock_collector import collect_sdk
+from prajna_core.adapters.baostock_collector import (
+    ETF_ATTEMPT_SECONDS,
+    MAIN_BOARD_COMMAND_SECONDS,
+    collect_sdk,
+)
 from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
@@ -115,7 +119,11 @@ def _plan(args):
             "max_pages_per_attempt": 1 + 2 * len(codes) if funds else 17 + width,
             "capture_bytes_limit": 32 * 1024 * 1024,
             "attempt_limit": 2,
-            "seconds_per_attempt": 35,
+            **(
+                {"seconds_per_attempt": ETF_ATTEMPT_SECONDS}
+                if funds
+                else {"command_budget_seconds": MAIN_BOARD_COMMAND_SECONDS}
+            ),
         },
         "formal_validation_eligible": False,
     }

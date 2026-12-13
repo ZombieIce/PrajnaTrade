@@ -14,6 +14,7 @@ from pathlib import Path
 
 _ENDPOINT = ("public-api.baostock.com", 10030)
 _PY_TREE = "0d4165e1bb0234dfba477be925db107186f6620dbf5c2688c5f307b684e5ca08"
+_POLICY_STOPS = {"rate_limit", "source_policy_stop"}
 
 
 class _Progress:
@@ -47,15 +48,25 @@ def _bootstrap():
     return lib
 
 
-def _open_public():
+def _io_timeout(deadline):
+    if deadline is None:
+        return 5
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _Blocked("timeout")
+    return min(5, remaining)
+
+
+def _open_public(deadline):
     # Trusted stdlib bootstrap, before any SDK import. No payload until
     # sandbox_init succeeds; no destination, DNS answer or FD from the CLI.
     try:
+        _io_timeout(deadline)
         address = ipaddress.IPv4Address(socket.gethostbyname(_ENDPOINT[0]))
         if not address.is_global or address.is_multicast:
             raise _Blocked("non_public_resolution")
         target = str(address), _ENDPOINT[1]
-        stream = socket.create_connection(target, timeout=5)
+        stream = socket.create_connection(target, timeout=_io_timeout(deadline))
         if stream.getpeername() != target:
             stream.close()
             raise _Blocked("source_rejected")
@@ -116,15 +127,20 @@ def _probe(request, lib):
 class _SingleStream:
     """The SDK transport never creates or reconnects a socket, even on EOF."""
 
-    def __init__(self, stream):
+    def __init__(self, stream, deadline=None):
         self.stream = stream
+        self.deadline = deadline
         self.remaining = 32 * 1024 * 1024
 
     def send(self, data):
+        if self.deadline is not None:
+            self.stream.settimeout(_io_timeout(self.deadline))
         self.stream.sendall(data)
         return len(data)
 
     def recv(self, size):
+        if self.deadline is not None:
+            self.stream.settimeout(_io_timeout(self.deadline))
         block = self.stream.recv(size)
         if not block:
             raise ConnectionError("early EOF")
@@ -163,7 +179,7 @@ def _provider(request, stream):
     def attach(_client, api_key):
         if api_key != "0" or hasattr(context, "default_socket"):
             raise _Blocked("source_rejected")
-        context.default_socket = _SingleStream(stream)
+        context.default_socket = _SingleStream(stream, request.get("deadline"))
 
     # Public 0.9.4 login still constructs and verifies the anonymous protocol.
     # Its connect hook accepts only our one existing socket, never a URL.
@@ -173,6 +189,8 @@ def _provider(request, stream):
 
 def _status_reason(result):
     code = result.error_code
+    if code == "10001011":  # 0.9.4 BSERR_BLACKLIST_USER, even with no message.
+        return "source_policy_stop"
     if code in {"10001005", "10004016", "429"} or any(
         token in result.error_msg.lower()
         for token in ("频繁", "限流", "rate limit", "too many", "上限")
@@ -402,17 +420,22 @@ def _main(transfer, progress):
             transfer.write(response)
             return
         progress.emit("resolve_connect", 0, 0)
-        with _open_public() as stream:
+        with _open_public(request.get("deadline")) as stream:
             _restrict(request, lib)
             bs = _provider(request, stream)
             progress.emit("login", 0, 0)
             if reason := _status_reason(bs.login()):
                 raise _Blocked(reason)
+            stop = False
             try:
                 capture = _collect(bs, request["plan"], header, progress)
+            except _Blocked as error:
+                stop = str(error) in _POLICY_STOPS
+                raise
             finally:
                 progress.emit("terminal", 0, header["requests"])
-                bs.logout()
+                if not stop:
+                    bs.logout()
         encoded = json.dumps(
             capture, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("ascii")

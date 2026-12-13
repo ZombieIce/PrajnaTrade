@@ -14,9 +14,14 @@ from pathlib import Path
 
 from prajna_core.contracts.schema import canonical_json
 
+ETF_ATTEMPT_SECONDS = 35
+MAIN_BOARD_COMMAND_SECONDS = 60
+_RETRY_DELAY_SECONDS = 1
+
 _FAILURES = {
     "non_public_resolution",
     "rate_limit",
+    "source_policy_stop",
     "disconnected",
     "source_rejected",
     "isolation_unavailable",
@@ -184,17 +189,40 @@ def _profile(libraries):
 
 def _launch(request, pass_fds=()):
     worker = Path(__file__).with_name("baostock_worker.py").resolve(strict=True)
-    return subprocess.run(
-        [sys.executable, "-I", "-S", "-B", str(worker)],
-        input=canonical_json(request).encode("ascii"),
-        cwd="/",
-        close_fds=True,
-        pass_fds=pass_fds,
-        capture_output=True,
-        timeout=35,
-        check=False,
-        env={"TZ": "UTC", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
-    )
+    argv = [sys.executable, "-I", "-S", "-B", str(worker)]
+    payload = canonical_json(request).encode("ascii")
+    options = {
+        "cwd": "/",
+        "close_fds": True,
+        "pass_fds": pass_fds,
+        "env": {"TZ": "UTC", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+    }
+    deadline = request.get("deadline")
+    if deadline is None:
+        return subprocess.run(
+            argv, input=payload, capture_output=True,
+            timeout=ETF_ATTEMPT_SECONDS, check=False, **options,
+        )
+
+    # subprocess.run's relative timeout starts *after* process creation.
+    # Count startup and every retry against the original monotonic deadline.
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS)
+    with subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
+    ) as process:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS)
+            output, progress = process.communicate(input=payload, timeout=remaining)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS, stderr=progress)
+        return subprocess.CompletedProcess(argv, process.returncode, output, progress)
 
 
 def _probe(request):
@@ -267,6 +295,11 @@ def _attempt(request, query_limit):
 
 
 def collect_sdk(roots, report, *, probe=False):
+    deadline = (
+        time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
+        if not probe and report["plan"]["asset"] == "stock"
+        else None
+    )
     libraries = {Path("/System/Library"), Path("/usr/lib")}
     libraries.update(
         Path(sysconfig.get_path(k)).resolve()
@@ -295,8 +328,15 @@ def collect_sdk(roots, report, *, probe=False):
         }
         if probe:
             return _probe(request)
+        if deadline is not None:
+            request["deadline"] = deadline
+        retryable = {"disconnected", "timeout"} if deadline is None else {"disconnected"}
         report["source_progress"] = []
+        report["attempts"] = 0
+        error = "timeout"
         for attempt in (1, 2):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             report["attempts"] = attempt
             error, raw, count, progress = _attempt(
                 request, report["estimate"]["max_pages_per_attempt"]
@@ -314,7 +354,13 @@ def collect_sdk(roots, report, *, probe=False):
             )
             if not error:
                 return raw
-            if error not in {"disconnected", "timeout"} or attempt == 2:
-                report.update(status="paused" if error == "rate_limit" else "partial", reason=error)
-                return None
-            time.sleep(1)
+            if attempt == 2 or error not in retryable:
+                break
+            if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
+                break
+            time.sleep(_RETRY_DELAY_SECONDS)
+        report.update(
+            status="paused" if error in {"rate_limit", "source_policy_stop"} else "partial",
+            reason=error,
+        )
+        return None

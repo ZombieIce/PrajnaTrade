@@ -34,7 +34,9 @@ or whole-fund cross section. Main board: standard/full, at most five dates.
 One calendar, an **all-security** basic directory including non-target
 instruments, and **all A** daily snapshots for open dates only. This much
 broader transmission needs separate permission. The example estimates four
-logical queries before pagination. No preset securities count.
+logical queries before pagination. No preset securities count. The estimate
+shows `seconds_per_attempt` for ETF or `command_budget_seconds` for main
+board; these are source runtime bounds, not part of the data scope or plan ID.
 
 On native macOS, `funds --check-isolation` is a **synthetic local loopback**
 check of the actual child, profile, denied new connections/listening/private
@@ -175,9 +177,19 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   at 17:30 does not prove earlier 15:31 visibility, or any historical
   publication timestamp. [Local export examples](https://www.baostock.com/mainContent?file=localdatafactorInfo.md)
   do not confer blanket archival rights.
-* Up to two serial attempts, 35 s each with 1 s between attempts for
-  disconnect/timeout. 0.2 s spacing per data query/page, 32 MiB socket
-  input and serialized capture bounds per attempt. Verify the pinned SDK's
+* ETF uses up to two serial attempts, 35 s each with 1 s between attempts for
+  disconnection or a parent timeout. Main board has **one shared 60 s
+  monotonic source collection budget** from before worker setup through
+  startup, login, all serial pages, cleanup and transfer. A healthy
+  directory session can continue beyond 35 s. A second attempt is allowed
+  only for an explicit disconnection while there is time for the 1 s
+  backoff and another attempt; it gets only the time remaining. A total
+  deadline, invalid page or provider stop does not restart the directory.
+  No overlapping sessions. Per-receive socket idle remains at most 5 s,
+  0.2 s spacing per data query/page, at most 16 directory pages,
+  and 32 MiB socket input and serialized capture bounds per attempt.
+  Local normalization/publication is separate from the source budget.
+  Verify the pinned SDK's
   available method/code/name-filter/frequency/basis/date-range echoes and page number,
   capacity and final state. The official anonymous daily history response can
   leave its adjustment header empty. Only an explicit daily unadjusted query
@@ -189,8 +201,11 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   (including an explicitly empty terminal page); a full nonpaged response
   fails closed. The daily all-A SDK result has no date echo: all rows must
   match the one planned day. Counts exclude session
-  login/logout; timeout with no final count reports null. Rate limits
-  pause the source; wait for clearance. No approved alternate, no mixing.
+  login/logout; timeout with no final count reports null. The existing
+  rate limits and explicit SDK account-policy stop (`source_policy_stop`)
+  pause the source; wait for clearance. If known during login or a data
+  query, close the stream without sending a logout or any further request.
+  No approved alternate, no mixing.
   `non_public_resolution`: system DNS did not yield a public address; stop
   and use a permitted environment with normal public resolution, never
   override the IP. `isolation_unavailable`: use native sandbox-capable
@@ -261,5 +276,5 @@ transfer.
 `transferred` means the child returned a full verified transfer envelope,
 not that normalization, coverage or permission passed. When no final
 count is available, `requests` remains null; neither progress nor partial
-stdout can publish anything. The same 35-second/two-attempt deadline,
+stdout can publish anything. The same asset-specific collection budget,
 anonymous endpoint, source scope, SDK and permission boundaries apply.
