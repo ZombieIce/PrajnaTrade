@@ -84,19 +84,20 @@ def _call_paths(plan):
 
 
 def _progress_summary(stderr, plan, query_limit, final_count=None):
-    """Return sanitized progress and whether its sequence proves attribution."""
+    """Summarize progress, attribution and compatible directory depth privately."""
     unavailable = {"last_observation": None}
+    rejected = unavailable, False, frozenset()
     if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
-        return unavailable, False
+        return rejected
     if final_count is not None and final_count > query_limit:
-        return unavailable, False
+        return rejected
     paths = _call_paths(plan)
     # Early stop is possible at any prefix, but the final SDK count must
     # be representable on at least one path compatible with the markers.
     if final_count is not None:
         paths = [path for path in paths if len(path) >= final_count]
         if not paths:
-            return unavailable, False
+            return rejected
     summary = unavailable.copy()
     startup = []
     observed = []
@@ -112,7 +113,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
             or (final_count is not None and started > final_count)
             or "terminal_observation" in summary
         ):
-            return unavailable, False
+            return rejected
         entry = {"role": role, "page": page, "queries_started": started}
         if role == "terminal":
             if (
@@ -121,7 +122,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or (final_count is not None and started != final_count)
                 or not any(len(path) >= started for path in paths)
             ):
-                return unavailable, False
+                return rejected
             summary["terminal_observation"] = entry
             continue
         if role in {"resolve_connect", "login"}:
@@ -132,16 +133,16 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or role in startup
                 or (role == "resolve_connect" and startup)
             ):
-                return unavailable, False
+                return rejected
             startup.append(role)
         else:
             if started < 1 or (observed and started <= observed[-1]):
-                return unavailable, False
+                return rejected
             paths = [
                 path for path in paths if started <= len(path) and path[started - 1] == (role, page)
             ]
             if not paths:
-                return unavailable, False
+                return rejected
             observed.append(started)
         summary["last_observation"] = entry
 
@@ -154,7 +155,10 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
         and observed == list(range(1, final_count + 1))
         and "terminal_observation" in summary
     )
-    return summary, proven
+    directory_depths = frozenset(
+        sum(role == "security_directory" for role, _ in path) for path in paths
+    )
+    return summary, proven, directory_depths
 
 
 def _page_issue_matches(issue, last, asset):
@@ -264,7 +268,7 @@ def _attempt(request, query_limit):
     try:
         result = _launch(request)
     except subprocess.TimeoutExpired as exc:
-        progress, _ = _progress_summary(exc.stderr, plan, query_limit)
+        progress, _, _ = _progress_summary(exc.stderr, plan, query_limit)
         return "timeout", None, None, progress, False
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
@@ -278,7 +282,7 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
-    progress, proven = _progress_summary(result.stderr, plan, query_limit, count)
+    progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
     error = response.get("error")
     if isinstance(error, str) and error in _FAILURES and not raw:
         issue = response.get("page_issue")
@@ -305,11 +309,11 @@ def _attempt(request, query_limit):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     if sum(key == "requests" for key, _ in json.loads(header, object_pairs_hook=list)) != 1:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
-    return None, raw, count, progress, False
+    return None, (raw, count, directory_depths), count, progress, False
 
 
 def collect_sdk(roots, report, *, probe=False):
-    """Return the verified bytes and their successful attempt's count, or a probe verdict."""
+    """Return the verified bytes and private attempt metadata, or a probe verdict."""
     deadline = (
         time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
         if not probe and report["plan"]["asset"] == "stock"
@@ -355,7 +359,7 @@ def collect_sdk(roots, report, *, probe=False):
             if deadline is not None and time.monotonic() >= deadline:
                 break
             report["attempts"] = attempt
-            error, raw, count, progress, broken_stream = _attempt(
+            error, transfer, count, progress, broken_stream = _attempt(
                 request, report["estimate"]["max_pages_per_attempt"]
             )
             report["source_progress"].append(
@@ -370,7 +374,7 @@ def collect_sdk(roots, report, *, probe=False):
                 previous + count if previous is not None and count is not None else None
             )
             if not error:
-                return raw, count
+                return transfer
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
             if attempt == 2 or not retry:
                 break

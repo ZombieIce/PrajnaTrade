@@ -207,6 +207,7 @@ def acquire_daily(roots, args):
         return collect_sdk(roots, report, probe=True)
     request_id = digest({"plan": plan, "license": license_info})
     successful_requests = None
+    compatible_directory_depths = None
     cached = None
     if license_info:
         cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
@@ -229,9 +230,19 @@ def acquire_daily(roots, args):
             transfer = collect_sdk(roots, report)
             if transfer is None:
                 return report
-            raw, successful_requests = transfer
+            raw, successful_requests, compatible_directory_depths = transfer
         collected = datetime.now(legacy_v1.CN_TZ).isoformat()
-    candidate, coverage = _inspect(plan, raw, collected, successful_requests=successful_requests)
+    candidate, coverage, directory_depth = _inspect(
+        plan, raw, collected, successful_requests=successful_requests
+    )
+    # Given the verified total, a stock directory depth fixes the exact
+    # calendar/directory/all-A schedule. ETF has only one planned schedule.
+    # The sanitizer's depths already account for every accepted marker, not
+    # just the last one. Display evidence never gates a valid transfer.
+    if compatible_directory_depths is not None and directory_depth not in compatible_directory_depths:
+        report["source_progress"][-1] = {
+            "attempt": report["attempts"], "outcome": "transferred", "last_observation": None,
+        }
     report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
     if not license_info:
         return {**report, "status": "partial", "reason": "archive_permission_required"}

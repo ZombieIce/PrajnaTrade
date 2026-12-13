@@ -156,16 +156,18 @@ def _check_successful_requests(plan, tables, calendar, requests):
     if not open_sessions:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     if plan["asset"] == "etf":
-        expected = 1 + 2 * len(plan["codes"])  # Calendar and identity/history per fund.
+        directory_calls = len(plan["codes"])
+        expected = 1 + 2 * directory_calls  # Calendar and identity/history per fund.
     else:
         # The pinned SDK continues every full 2,000-row directory page,
         # even when the following terminal page is empty (at most 16 pages).
-        directory_pages = len(tables["directory"]["rows"]) // 2000 + 1
-        if directory_pages > 16:
+        directory_calls = len(tables["directory"]["rows"]) // 2000 + 1
+        if directory_calls > 16:
             raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
-        expected = 1 + directory_pages + open_sessions
+        expected = 1 + directory_calls + open_sessions
     if requests != expected:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    return directory_calls
 
 
 def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None):
@@ -188,8 +190,10 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         upstream = _funds(plan, tables, candidate)
     else:
         upstream = _board(plan, tables, candidate)
-    if successful_requests is not None:
+    directory_calls = (
         _check_successful_requests(plan, tables, calendar, successful_requests)
+        if successful_requests is not None else None
+    )
     rows = transient_daily_rows(candidate)
     halt_prices, unverified_halts = _without_halt_prices(candidate, rows)
     coverage = {
@@ -202,7 +206,7 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "upstream_daily_rows": upstream,
         "historical_membership_verified": False,
     }
-    return candidate, coverage
+    return candidate, coverage, directory_calls
 
 
 def _funds(plan, tables, candidate):

@@ -343,6 +343,137 @@ def test_mainboard_success_cannot_collapse_contradictory_worker_counts(
     assert not (tmp_path / "PrajnaData").exists()
 
 
+@pytest.mark.parametrize("window", [1, 2])
+def test_success_progress_must_fit_the_verified_capture_not_only_a_possible_prefix(
+    tmp_path, capsys, monkeypatch, window
+):
+    import subprocess
+
+    packet = _board()
+    if window == 1:
+        packet["calendar"]["rows"] = [[DATES[0], "1"]]
+        packet["bars"] = {DATES[0]: packet["bars"][DATES[0]]}
+    frames = (
+        "resolve_connect 0 0", "login 0 0", "calendar 1 1", "security_directory 1 2",
+        "security_directory 2 3",
+        # The last substantive frame agrees at this position even though page two doesn't.
+        *("all_a_date_slice 1 4",) * (window - 1),
+        f"terminal 0 {2 + window}",
+    )
+
+    def respond(argv, *, input, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=2 + window),
+            stderr="".join(f"prajna-acquire-progress-v1 {frame}\n" for frame in frames).encode(),
+        )
+
+    _controlled_worker(monkeypatch, respond)
+    args = ("--start", DATES[0], "--end", DATES[window - 1], *MAIN[4:])
+    report = _run(tmp_path, capsys, args, "--execute", code=3)
+    assert report["reason"] == "archive_permission_required" and report["requests"] == 2 + window
+    assert report["coverage"]["counts"]["daily"] == window
+    assert report["source_progress"] == [
+        {"attempt": 1, "outcome": "transferred", "last_observation": None}
+    ]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("fragment", "role", "page", "terminal"),
+    [
+        ("security_directory 2 3\n", None, None, False),
+        ("security_directory 2 3", "security_directory", 1, False),
+        ("all_a_date_slice 1 3\nterminal 0 3\n", "all_a_date_slice", 1, True),
+        (None, None, None, False),
+    ],
+)
+def test_success_fragments_hide_only_the_inconsistent_attempt_and_keep_prior_failures(
+    tmp_path, capsys, monkeypatch, fragment, role, page, terminal
+):
+    import subprocess
+    import time
+
+    packet = _board()
+    day = DATES[0]
+    packet["calendar"]["rows"] = [[day, "1"]]
+    packet["bars"] = {day: packet["bars"][day]}
+    first = b"prajna-acquire-progress-v1 calendar 1 1\n"
+    fragments = fragment.splitlines(keepends=True) if fragment else []
+    head = b"prajna-acquire-progress-v1 calendar 1 1\nprajna-acquire-progress-v1 security_directory 1 2\n"
+    wire = head + b"".join(b"prajna-acquire-progress-v1 " + line.encode() for line in fragments)
+    responses = iter((1, 2))
+
+    def respond(argv, *, input, **kwargs):
+        if next(responses) == 1:
+            return subprocess.CompletedProcess(
+                argv, 0, b'{"error":"disconnected","requests":1,"transport_disconnected":true}\n',
+                stderr=first,
+            )
+        output = _worker_output(input, json.dumps(packet).encode(), requests=3)
+        return subprocess.CompletedProcess(argv, 0, output, stderr=wire if fragment else b"")
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    _controlled_worker(monkeypatch, respond)
+    args = ("--start", day, "--end", day, *MAIN[4:])
+    report = _run(tmp_path, capsys, args, "--execute", code=3)
+    assert report["reason"] == "archive_permission_required" and report["requests"] == 4
+    assert report["coverage"]["counts"]["daily"] == 1
+    before, success = report["source_progress"]
+    assert before == {
+        "attempt": 1, "outcome": "disconnected",
+        "last_observation": {"role": "calendar", "page": 1, "queries_started": 1},
+    }
+    assert success["attempt"] == 2 and success["outcome"] == "transferred"
+    assert success["last_observation"] == (
+        {"role": role, "page": page, "queries_started": 3 if terminal else 2} if role else None
+    )
+    assert ("terminal_observation" in success) is terminal
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(("window", "known"), [(1, True), (2, False)])
+def test_selected_funds_success_progress_keeps_only_the_planned_private_roles(
+    tmp_path, capsys, monkeypatch, window, known
+):
+    import subprocess
+
+    packet = _invented()
+    if window == 1:
+        packet["calendar"]["rows"] = packet["calendar"]["rows"][:1]
+        for table in packet["bars"].values():
+            table["rows"] = table["rows"][:1]
+    frames = [
+        "calendar 1 1", "security_directory 1 2",
+        "selected_etf_daily 1 3" if known else "all_a_date_slice 1 3",
+        "security_directory 1 4", "selected_etf_daily 1 5",
+        "security_directory 1 6", "selected_etf_daily 1 7", "terminal 0 7",
+    ]
+
+    def respond(argv, *, input, **kwargs):
+        output = _worker_output(input, json.dumps(packet).encode(), requests=7)
+        wire = "".join(f"prajna-acquire-progress-v1 {v}\n" for v in frames).encode()
+        return subprocess.CompletedProcess(argv, 0, output, stderr=wire)
+
+    _controlled_worker(monkeypatch, respond)
+    args = ("--start", DATES[0], "--end", DATES[window - 1], *ETF[4:])
+    report = _run(tmp_path, capsys, args, "--execute", code=3)
+    assert report["reason"] == "archive_permission_required" and report["requests"] == 7
+    assert report["coverage"]["counts"]["daily"] == 3 * window
+    (progress,) = report["source_progress"]
+    assert progress["outcome"] == "transferred"
+    if known:
+        assert progress["last_observation"] == {
+            "role": "selected_etf_daily", "page": 1, "queries_started": 7,
+        }
+        assert progress["terminal_observation"] == {
+            "role": "terminal", "page": 0, "queries_started": 7,
+        }
+    else:
+        assert progress["last_observation"] is None and "terminal_observation" not in progress
+    assert all(code[3:] not in json.dumps(progress) for code in FUNDS)
+    assert not (tmp_path / "PrajnaData").exists()
+
+
 @pytest.mark.parametrize(
     ("rows", "queries", "exit_code"),
     [(1999, 3, 3), (2000, 3, 2), (2000, 4, 3), (2001, 4, 3),
@@ -363,10 +494,16 @@ def test_mainboard_call_count_uses_full_directory_and_verified_open_dates(
         [f"sh.{700000 + index}", "invented", "2010-01-05", "", "1", "1"]
         for index in range(rows - 3)
     )
+    full_page_control = (rows, queries) == (2000, 4)
+    wire = (
+        b"prajna-acquire-progress-v1 security_directory 2 3\n"
+        b"prajna-acquire-progress-v1 all_a_date_slice 1 4"  # Torn frame.
+    ) if full_page_control else b""
 
     def respond(argv, *, input, **kwargs):
         return subprocess.CompletedProcess(
-            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=queries)
+            argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=queries),
+            stderr=wire,
         )
 
     _controlled_worker(monkeypatch, respond)
@@ -374,8 +511,9 @@ def test_mainboard_call_count_uses_full_directory_and_verified_open_dates(
     if exit_code == 3:
         assert report["reason"] == "archive_permission_required" and report["requests"] == queries
         assert report["coverage"]["counts"] == {"calendar": 2, "daily": 1, "securities": 2, "status": 1}
+        last = {"role": "security_directory", "page": 2, "queries_started": 3} if full_page_control else None
         assert report["source_progress"] == [
-            {"attempt": 1, "outcome": "transferred", "last_observation": None}
+            {"attempt": 1, "outcome": "transferred", "last_observation": last}
         ]
     else:
         assert report["error"] == "worker_count_invalid" and "coverage" not in report

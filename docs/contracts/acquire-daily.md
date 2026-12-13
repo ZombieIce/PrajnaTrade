@@ -249,7 +249,7 @@ identifiers are omitted.
 | `isolation_unavailable` | Private roots overlap interpreter libraries or the isolation probe failed (including timeout or I/O failure) |
 | `worker_incomplete` | Worker exit, missing frame separator or frame size limit |
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
-| `worker_count_invalid` | Missing, ambiguous, non-integer or out-of-range request count, or successful count inconsistent with the validated capture and plan |
+| `worker_count_invalid` | Missing, non-integer or out-of-range request count; ambiguous successful count or one inconsistent with the validated capture and plan |
 | `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
 | `normalization_rejected` | SDK capture rejected during normalization |
 | `archive_rejected` | Existing archive failed verification. Restore exact evidence |
@@ -302,8 +302,13 @@ on possible open sessions (not a claim about holidays or actual opens):
 a weekends-only range can produce only calendar activity. Data markers
 and any observed cleanup and final counts must fit one possible schedule,
 which can end early. Impossible or conflicting frames discard the
-attempt's telemetry. A plausible fragment may show an observation but
-cannot attribute a failure. Neither field displays the
+attempt's telemetry. For a successful attempt, the validated capture
+also fixes the directory pages and open slices actually required. Any
+observed sequence inconsistent with that exact schedule loses that
+attempt's telemetry, not the verified transfer, counts or coverage.
+Earlier failed attempts are unchanged. A plausible fragment may show
+an observation but cannot attribute a failure; missing progress does not
+invalidate a transfer. Neither field displays the
 actual echo or unknown exception strings. These checks refer
 to SDK result state; in particular, the all-A route itself sets a local
 page and capacity in the SDK, not a page/date echo from the upstream
