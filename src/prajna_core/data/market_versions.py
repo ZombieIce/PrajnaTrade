@@ -16,7 +16,8 @@ from prajna_core.data.daily_package import decode_daily
 from prajna_core.workspace.upgrade import safe_directory
 
 
-def _lake(data_root: Path, *, create: bool = False) -> Path:
+def market_lake(data_root: Path, *, create: bool = False) -> Path:
+    """Resolve the private daily store before any trusted operator access."""
     safe_directory(data_root / "market_data")
     data = legacy_v1.store_root(data_root, create=create)
     lake = legacy_v1.store_root(data / "market_data", create=create)
@@ -69,7 +70,7 @@ def _parquet(records: list[dict], data_kind: str) -> bytes:
 
 
 def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
-    return json.loads(_checked(_lake(data_root), "daily_rejections", rejection_id))
+    return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
 def read_market_version(
@@ -77,7 +78,7 @@ def read_market_version(
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
 ) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
-    lake = _lake(data_root)
+    lake = market_lake(data_root)
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
@@ -108,7 +109,7 @@ def _report(manifest: dict, version_id: str) -> dict:
 
 def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False) -> tuple[dict, dict]:
     """Reported snapshots only, not daily Build inputs or reconstructed values."""
-    lake = _lake(data_root)
+    lake = market_lake(data_root)
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-fields-v1":
         raise ValueError("Expected a field market data version")
@@ -126,7 +127,7 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
 
 
 def version_report(data_root: Path, version_id: str) -> dict:
-    header = json.loads(_checked(_lake(data_root), "daily_versions", version_id))
+    header = json.loads(_checked(market_lake(data_root), "daily_versions", version_id))
     reader = read_field_version if header.get("schema") == "cn-fields-v1" else read_market_version
     manifest, _ = reader(data_root, version_id)
     return _report(manifest, version_id)
@@ -134,7 +135,7 @@ def version_report(data_root: Path, version_id: str) -> dict:
 
 def import_daily(data_root: Path, path: Path, expected_sha256: str, *,
                  etf_symbols: frozenset[str] | None = None) -> dict:
-    lake = _lake(data_root, create=True)
+    lake = market_lake(data_root, create=True)
     actual = None
     try:
         sha256_text(expected_sha256, "package_sha256")
@@ -170,13 +171,13 @@ class PackRejected(ValueError):
 
 
 def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
-    lake = _lake(data_root, create=True)
+    lake = market_lake(data_root, create=True)
     path = _object(lake, _key("daily_sources", package_sha256))
     return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
 
 
 def archive_pack_receipt(data_root: Path, receipt: dict) -> str:
-    lake = _lake(data_root, create=True)
+    lake = market_lake(data_root, create=True)
     fingerprint = digest(receipt)
     with legacy_v1.writer_lock(lake):
         _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
@@ -184,7 +185,7 @@ def archive_pack_receipt(data_root: Path, receipt: dict) -> str:
 
 
 def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
-    return json.loads(_checked(_lake(data_root), "pack_receipts", receipt_id))
+    return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
 def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256) -> dict:
@@ -198,7 +199,7 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         raise PackRejected("Malformed response") from error
     except ValueError as error:
         raise PackRejected(str(error)[:160]) from error
-    lake = _lake(data_root, create=True)
+    lake = market_lake(data_root, create=True)
     return {**_publish(data_root, lake, raw, manifest, rows), **summary}
 
 
@@ -225,7 +226,7 @@ def _publish(data_root, lake, raw, manifest, rows):
 
 def archive_build(data_root: Path, manifest: dict) -> str:
     """Publish a private read list with the same atomicity and identity as version evidence."""
-    lake = _lake(data_root)
+    lake = market_lake(data_root)
     build_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
         _archive(lake, _key("daily_builds", build_id), canonical_json(manifest).encode("ascii"))
@@ -233,7 +234,7 @@ def archive_build(data_root: Path, manifest: dict) -> str:
 
 
 def load_build(data_root: Path, build_id: str) -> dict:
-    manifest = json.loads(_checked(_lake(data_root), "daily_builds", build_id))
+    manifest = json.loads(_checked(market_lake(data_root), "daily_builds", build_id))
     if manifest.get("schema") != "cn-daily-build-v1" or manifest.get("scope") != "daily_build":
         raise ValueError("Expected a daily Build")
     return manifest
@@ -241,7 +242,7 @@ def load_build(data_root: Path, build_id: str) -> dict:
 
 def audit_partitions(data_root, manifest, start, end):
     """Check retained evidence too; decode only overlapping daily or sparse event partitions."""
-    lake = _lake(data_root)
+    lake = market_lake(data_root)
     for part in manifest["partitions"]:
         day, name = part["date"], part["table"]
         if day is None:
@@ -257,7 +258,7 @@ def audit_partitions(data_root, manifest, start, end):
 
 def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days):
     """Replace a checked range atomically. Only the joined calendar needs new encoding."""
-    lake = _lake(data_root)
+    lake = market_lake(data_root)
     parts = []
     for manifest, inside in ((base, False), (patch, True)):
         for part in manifest["partitions"]:
@@ -288,3 +289,15 @@ def publish_range(data_root, base, patch, calendar, start, end, checked_through,
         _archive(lake, _key("daily_parquet", fingerprint), blob)
         _archive(lake, _key("daily_versions", version_id), canonical_json(manifest).encode("ascii"))
     return version_id
+
+
+def archive_daily_projection(lake: Path, projection: dict) -> str:
+    """Caller holds the market lock until the associated cycle is durable."""
+    key = digest(projection)
+    _archive(lake, _key("daily_projections", key), canonical_json(projection).encode("ascii"))
+    return key
+
+
+def load_daily_projection(lake: Path, key: str) -> dict:
+    """Trusted use only, after resolving a cycle's authorization."""
+    return json.loads(_checked(lake, "daily_projections", key))
