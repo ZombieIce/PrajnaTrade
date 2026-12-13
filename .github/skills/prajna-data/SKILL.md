@@ -61,6 +61,16 @@ privately, never move an existing cut. Use `prajna-data project-daily
 the cache or Build to research code. See the [cycle and isolated
 handoff](../../../docs/contracts/daily-cycle.md).
 
+For **historical corrections**, run `prajna-data revision-impact --workspace
+<outer> --receipt <completed-update-id>` as operator. Keep the affected
+Builds, grants, projection IDs and protected dates private. Only on an
+explicit recalculation request run `prajna-data recalculate-daily --workspace
+<outer> --receipt <completed-update-id> --name <name> --cycle <cycle_id>`.
+Compare the new input result with the original, separating retrospective
+changes from time-gated values. Never replace the original, pass revised
+rows to a worker, or rerun Validation or Shadow implicitly. See the
+[synthetic correction](../../../docs/contracts/daily-revisions.md).
+
 For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
 <outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must

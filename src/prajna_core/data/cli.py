@@ -338,6 +338,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("cycle-daily", "Freeze a named research cycle over a daily Build"),
                        ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
+                       ("recalculate-daily", "Compare a revision against frozen Discovery inputs"),
+                       ("revision-impact", "Trace a completed market update to pinned Builds and daily cycles"),
                        ("version", "Verify one pinned market data version offline"),
                        ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
@@ -361,7 +363,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        root_option = _SingleSourceOption if name in {"storage", "update-packs"} else "store"
+        root_option = _SingleSourceOption if name in {"revision-impact", "recalculate-daily", "storage", "update-packs"} else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
@@ -398,6 +400,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             selection.add_argument("--profile", choices=("standard", "full"), action=_SingleSourceOption,
                                    help="Default: standard")
             selection.add_argument("--pack", action="append", choices=FULL, help="Repeat for additional packages")
+            continue
+        if name in {"revision-impact", "recalculate-daily"}:
+            command.allow_abbrev = False
+            if name == "recalculate-daily":
+                command.add_argument("--name", required=True, action=_SingleSourceOption)
+                command.add_argument("--cycle", required=True, action=_SingleSourceOption)
+            command.add_argument("--receipt", action=_SingleSourceOption, required=True, help="Completed update ID")
             continue
         if name == "import-daily":
             command.add_argument("--file", type=Path, required=True)
@@ -514,6 +523,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.market_storage import market_storage
 
             report = market_storage(roots, args.operation, args.to, args.archive, args.sha256)
+        elif args.command in {"revision-impact", "recalculate-daily"}:
+            from prajna_core.data.daily_revisions import recalculate_daily, revision_impact
+            from prajna_core.workspace.setup import validate_workspace_roots
+
+            validate_workspace_roots(roots)
+            if args.command == "revision-impact":
+                report = revision_impact(roots.data, args.receipt)
+            else:
+                report = recalculate_daily(roots.data, args.receipt, args.name, args.cycle)
         elif args.command == "calendar":
             from prajna_core.data.calendar_preview import preview_calendar
 

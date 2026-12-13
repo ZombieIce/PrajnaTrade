@@ -102,6 +102,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         }
         for record in read_cycle_index(root / "market_data" / "daily_cycles")
     }
+    comparisons = {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
     for key in files:
         if key.name != files[key]:  # Not a content-addressed publication.
@@ -112,6 +113,15 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            if receipt.get("scope") == "daily_revision_comparison":
+                ids.add(receipt["original_version"])
+                cycle = cycles.get(receipt["cycle_id"])
+                if cycle != {"build": receipt["build_id"], "projection": receipt["original_result_id"]}:
+                    raise ValueError("Missing original daily comparison inputs")
+                comparisons[key.name] = {
+                    **cycle, "cycle": receipt["cycle_id"],
+                    "update": require("pack_receipts", receipt["update_receipt"]),
+                }
             receipts[key.name] = sorted(require("daily_versions", item) for item in ids)
         elif key.parts[0] == "daily_builds":
             build = read_build_manifest(root, key.name)
@@ -126,7 +136,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]],
             }
     return {
-        "cycle_inputs": cycles,
+        "cycle_inputs": cycles, "comparison_inputs": comparisons,
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
         "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",
     }

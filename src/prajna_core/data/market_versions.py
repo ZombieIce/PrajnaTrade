@@ -311,3 +311,42 @@ def archive_daily_projection(lake: Path, projection: dict) -> str:
 def load_daily_projection(lake: Path, key: str) -> dict:
     """Trusted use only, after resolving a cycle's authorization."""
     return json.loads(_checked(lake, "daily_projections", key))
+
+
+def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=None):
+    """Verify both snapshots; decode only replacements inside the requested cut."""
+    lake = market_lake(data_root)
+
+    def checked_parts(identity):
+        version = read_version_manifest(data_root, identity)
+        for source in version.get("source_sha256s", [version["package_sha256"]]):
+            _checked(lake, "daily_sources", source)
+        parts = {}
+        for part in version["partitions"]:
+            _checked(lake, "daily_parquet", part["sha256"])
+            day = part["date"]
+            if not day or (dates is not None and day not in dates):
+                continue
+            if part["table"] == "observations" or day <= update["previous_settled"]:
+                parts[part["table"], day] = part["sha256"]
+        return parts
+
+    def rows(key):
+        if key is None:
+            return {}
+        raw = _checked(lake, "daily_parquet", key)
+        values = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
+        return {(r["symbol"], r.get("field")): r for r in values if symbols is None or r["symbol"] in symbols}
+
+    before = checked_parts(update["base"])
+    if update["version_id"] == update["base"]:
+        return
+    after = checked_parts(update["version_id"])
+    if before.keys() - after.keys():
+        raise ValueError("Missing revised partition")
+    for key, latest in sorted(after.items()):
+        original = before.get(key)
+        if original != latest:
+            table, day = key
+            yield ({"table": table, "date": day, "before": original, "after": latest},
+                   rows(original), rows(latest))

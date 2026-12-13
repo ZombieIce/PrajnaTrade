@@ -1,6 +1,7 @@
 """Operator update contract: invented sessions, no live source or Validation."""
 
 import json
+import sys
 from datetime import date, timedelta
 from hashlib import sha256
 
@@ -329,3 +330,210 @@ def test_composed_version_keeps_source_and_receipt_references_after_backup_resto
         backup["snapshot_sha256"],
     )
     assert _run(restored, capsys, "version", "--version", version)["counts"]["daily"] == 13
+
+
+def _frozen(root, capsys, initial, fields=("close", "volume"), name="pilot", warmup=0):
+    base = _base(root, capsys, initial)
+    build = _run(
+        root, capsys, "build-daily", "--version", base, "--fields", *fields,
+        "--symbols", "000066", "--start", min(initial["calendar"]), "--end", max(initial["calendar"]),
+        "--as-of", initial["collected_at"],
+    )["build_id"]
+    cycle = _run(
+        root, capsys, "cycle-daily", "--name", name, "--build", build, "--warmup", str(warmup)
+    )
+    return base, build, cycle
+
+
+def _correct(root, capsys, base, *indices):
+    patch = _snapshot(0, 9)
+    patch["collected_at"] = SESSIONS[11] + "T19:00:00+08:00"
+    for i in indices:
+        patch["daily"][i].update(close="12.00", available_at=patch["collected_at"])
+    return _update(root, capsys, base, patch, "--recheck", SESSIONS[0], SESSIONS[9])
+
+
+def test_revision_impact_matches_only_changed_inputs_and_separates_protected_dates(tmp_path, capsys):
+    initial = _snapshot(0, 9)
+    base, build, cycle = _frozen(tmp_path, capsys, initial, warmup=1)
+    _frozen(tmp_path, capsys, initial, ("volume",), "unchanged")
+    _run(tmp_path, capsys, "cycle-daily", "--name", "other", "--build", build, "--fields", "volume")
+    update = _correct(tmp_path, capsys, base, 0, 2, 9)
+    before = _run(tmp_path, capsys, "storage", "space")
+    impact = _run(tmp_path, capsys, "revision-impact", "--receipt", update["receipt_id"])
+    assert impact["data_kind"] == "synthetic"
+    assert impact["build_ids"] == [build]
+    assert impact["cycles"] == [{
+        "name": "pilot", "cycle_id": cycle["cycle_id"], "build_id": build,
+        "warmup": [SESSIONS[0]], "development": [SESSIONS[2]], "validation": [SESSIONS[9]],
+        "result_id": cycle["dev_snapshot_id"],
+    }]
+    assert [(p["table"], p["date"]) for p in impact["partitions"]] == [
+        ("daily", SESSIONS[i]) for i in (0, 2, 9)
+    ]
+    versions = before["version_inputs"]
+    assert len(set(versions[update["version_id"]]["partitions"]) - set(versions[base]["partitions"])) == 3
+    assert _run(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before["snapshot_sha256"]
+
+
+def test_explicit_recalculation_compares_corrections_without_moving_frozen_evidence(tmp_path, capsys):
+    initial = _snapshot(0, 9)
+    base, build, cycle = _frozen(tmp_path, capsys, initial)
+    read = ["--name", "pilot", "--cycle", cycle["cycle_id"]]
+    original = _run(tmp_path, capsys, "project-daily", *read)
+    update = _correct(tmp_path, capsys, base, 2, 9)
+    before = _run(tmp_path, capsys, "storage", "space")
+    args = ["recalculate-daily", "--receipt", update["receipt_id"], *read]
+    result = _run(tmp_path, capsys, *args)
+    assert result["result_id"] != cycle["dev_snapshot_id"] == result["original_result_id"]
+    assert result["data_kind"] == "synthetic" and not result["formal_validation_eligible"]
+    assert result["comparison"] == [{
+        "symbol": "000066", "field": "close", "unit": "CNY/share",
+        "original": {"count": 7, "total": "83.93"},
+        "point_in_time": {"count": 7, "total": "83.93"},
+        "retrospective_only": {"count": 7, "total": "83.94"},
+    }]
+    assert len(result["changes"]) == 1
+    assert result["changes"][0]["date"] == SESSIONS[2]
+    assert result["changes"][0]["applied_at_decision"] is False
+    assert SESSIONS[9] not in json.dumps(result)
+    assert _run(tmp_path, capsys, *args) == result
+    after = _run(tmp_path, capsys, "storage", "space")
+    assert after["version_inputs"] == before["version_inputs"]
+    assert set(after["receipt_versions"]) - set(before["receipt_versions"]) == {result["result_id"]}
+    assert _run(tmp_path, capsys, "project-daily", *read) == original
+    assert _run(tmp_path, capsys, "cycle-daily", "--build", build, "--name", "pilot") == cycle
+
+
+def test_later_revision_locates_prior_result_and_replays_against_original_split(tmp_path, capsys):
+    base, build, cycle = _frozen(tmp_path, capsys, _snapshot(0, 9))
+    first = _correct(tmp_path, capsys, base, 2)
+    args = ["recalculate-daily", "--name", "pilot", "--cycle", cycle["cycle_id"], "--receipt"]
+    original = _run(tmp_path, capsys, *args, first["receipt_id"])
+    patch = _snapshot(0, 9)
+    patch["collected_at"] = SESSIONS[12] + "T19:00:00+08:00"
+    patch["daily"][2].update(close="11.98", available_at=patch["collected_at"])
+    later = _update(
+        tmp_path, capsys, first["version_id"], patch, "--recheck", SESSIONS[0], SESSIONS[9]
+    )
+    impact = _run(tmp_path, capsys, "revision-impact", "--receipt", later["receipt_id"])
+    assert impact["build_ids"] == [build]
+    assert impact["comparison_ids"] == [original["result_id"]]
+    result = _run(tmp_path, capsys, *args, later["receipt_id"])
+    assert result["comparison"][0]["retrospective_only"]["total"] == "83.92"
+    assert result["comparison"][0]["point_in_time"]["total"] == "83.93"
+    assert result["result_id"] != original["result_id"]
+    assert _run(tmp_path, capsys, *args, first["receipt_id"]) == original
+
+
+@pytest.mark.isolation
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS isolation required")
+def test_daily_recalculation_leaves_synthetic_validation_and_shadow_ledger_intact(tmp_path, capsys):
+    from test_v2_shadow_account import DAYS, approve, observed_feed, operator, research, shadow
+
+    # Use a private operator root for both the existing synthetic account and the new pack.
+    (tmp_path / "PrajnaData" / "market_data").mkdir(mode=0o700, parents=True)
+    (tmp_path / "PrajnaData").chmod(0o700)
+    research(tmp_path)
+    release = approve(tmp_path)
+    build = observed_feed(tmp_path, [*DAYS, "2026-11-26", "2026-11-27"])
+    target = ("--release", release["release_id"], "--mode", "replay")
+    shadow(tmp_path, "step", *target, "--build", build)
+    original = shadow(tmp_path, "report", *target)
+    report = ("report", "--receipt", release["validation_receipt_id"])
+    frozen = operator(tmp_path, *report)
+    base, _, cycle = _frozen(tmp_path, capsys, _snapshot(0, 9))
+    update = _correct(tmp_path, capsys, base, 2)
+    _run(
+        tmp_path, capsys, "recalculate-daily", "--receipt", update["receipt_id"],
+        "--cycle", cycle["cycle_id"], "--name", "pilot",
+    )
+    assert shadow(tmp_path, "report", *target) == original
+    assert operator(tmp_path, *report) == frozen
+
+
+@pytest.mark.parametrize("case", ["partial", "wrong_cycle", "unrelated", "unchanged", "protected", "new_days"])
+def test_recalculation_refuses_unrelated_or_protected_data_without_result(tmp_path, capsys, case):
+    initial = _snapshot(0, 9)
+    base, _, cycle = _frozen(tmp_path, capsys, initial)
+    if case == "partial":
+        update = _update(tmp_path, capsys, base, _snapshot(7, 10), code=3)
+    elif case == "unrelated":
+        other = _snapshot(0, 9)
+        other["source"] = "different"
+        unrelated = _base(tmp_path, capsys, other)
+        other["collected_at"] = SESSIONS[12] + "T19:00:00+08:00"
+        other["daily"][1].update(close="12.00", available_at=other["collected_at"])
+        update = _update(tmp_path, capsys, unrelated, other, "--recheck", SESSIONS[0], SESSIONS[9])
+    elif case == "new_days":
+        update = _update(tmp_path, capsys, base, _snapshot(5, 12))
+    elif case == "unchanged":
+        update = _update(tmp_path, capsys, base, initial)
+    else:
+        update = _correct(tmp_path, capsys, base, 9 if case == "protected" else 2)
+    before = _run(tmp_path, capsys, "storage", "space")
+    receipt = ["--receipt", update["receipt_id"]]
+    if case != "partial":
+        impact = _run(tmp_path, capsys, "revision-impact", *receipt)
+        if case == "protected":
+            assert impact["cycles"][0]["result_id"] is None
+        if case in ("unchanged", "new_days"):
+            assert not impact["partitions"] and not impact["cycles"]
+    denied = _run(
+        tmp_path, capsys, "recalculate-daily", *receipt, "--cycle", cycle["cycle_id"],
+        "--name", "bogus" if case == "wrong_cycle" else "pilot", code=2,
+    )
+    assert "result_id" not in denied and "changes" not in denied
+    assert _run(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before["snapshot_sha256"]
+
+
+def test_later_backfill_with_old_publication_time_never_rewrites_decision(tmp_path, capsys):
+    initial = _snapshot(0, 9)
+    del initial["daily"][4]
+    base, _, cycle = _frozen(tmp_path, capsys, initial, ("close",))
+    update = _correct(tmp_path, capsys, base)
+    result = _run(
+        tmp_path, capsys, "recalculate-daily", "--receipt", update["receipt_id"],
+        "--cycle", cycle["cycle_id"], "--name", "pilot",
+    )
+    assert result["changes"][0]["original"] is None
+    assert result["comparison"][0]["point_in_time"]["count"] == 6
+    assert result["comparison"][0]["retrospective_only"]["count"] == 7
+
+
+def test_comparison_references_survive_operator_backup_restore(tmp_path, capsys):
+    base, build, cycle = _frozen(tmp_path, capsys, _snapshot(0, 9))
+    update = _correct(tmp_path, capsys, base, 2)
+    args = ["recalculate-daily", "--receipt", update["receipt_id"], "--name", "pilot", "--cycle", cycle["cycle_id"]]
+    result = _run(tmp_path, capsys, *args)
+    backup = str(tmp_path / "copy")
+    saved = _run(tmp_path, capsys, "storage", "backup", "--to", backup)
+    assert saved["comparison_inputs"][result["result_id"]] == {
+        "update": update["receipt_id"], "cycle": cycle["cycle_id"], "build": build,
+        "projection": cycle["dev_snapshot_id"],
+    }
+    restored = tmp_path / "clean"
+    restored.mkdir()
+    _run(restored, capsys, "storage", "restore", "--from", backup, "--sha256", saved["snapshot_sha256"])
+    assert _run(restored, capsys, *args) == result
+
+
+def test_impact_does_not_depend_on_the_first_hundred_change_examples(tmp_path, capsys):
+    initial = _snapshot(0, 59)
+    base, _, cycle = _frozen(tmp_path, capsys, initial, ("st",))
+    patch = _snapshot(0, 59)
+    patch["collected_at"] = SESSIONS[61] + "T19:00:00+08:00"
+    for daily, status in zip(patch["daily"], patch["status"], strict=True):
+        daily.update(close="12.00", available_at=patch["collected_at"])
+        status.update(st=True, available_at=patch["collected_at"])
+    update = _update(tmp_path, capsys, base, patch, "--recheck", SESSIONS[0], SESSIONS[59])
+    assert len(update["changes"]) == 100 < update["change_count"]
+    impact = _run(tmp_path, capsys, "revision-impact", "--receipt", update["receipt_id"])
+    assert len(impact["partitions"]) == 120
+    assert impact["cycles"][0]["development"] == SESSIONS[:42]
+    result = _run(
+        tmp_path, capsys, "recalculate-daily", "--receipt", update["receipt_id"],
+        "--cycle", cycle["cycle_id"], "--name", "pilot",
+    )
+    assert result["comparison"][0]["point_in_time"]["total"] == "0"
+    assert result["comparison"][0]["retrospective_only"]["total"] == "42"
