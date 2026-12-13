@@ -1,0 +1,23 @@
+{
+  "data_kind": "synthetic",
+  "calendar": {
+    "2026-11-25": ["SSE", "SZSE"],
+    "2026-11-26": ["SSE", "SZSE"],
+    "2026-11-27": ["SSE", "SZSE"],
+    "2026-11-28": [],
+    "2026-11-29": [],
+    "2026-11-30": ["SSE", "SZSE"]
+  },
+  "securities": {
+    "511260": {
+      "exchange": "SSE", "security_type": "etf", "listing": "2026-11-25",
+      "halts": ["2026-11-26"],
+      "volume": {"2026-11-25": 100, "2026-11-30": 200}
+    },
+    "002001": {
+      "exchange": "SZSE", "security_type": "stock", "listing": "2026-11-26",
+      "halts": [],
+      "volume": {"2026-11-26": 0, "2026-11-30": 100}
+    }
+  }
+}
