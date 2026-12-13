@@ -32,7 +32,8 @@ def daily_fields(kind: str, fields) -> set[str]:
     return _FIELDS[kind].intersection(fields)
 
 
-def _columns(fields, *, verify_only=False):
+def daily_columns(fields, *, verify_only=False):
+    """Map selected daily fields to raw columns, keeping identity and calendar dimensions."""
     columns = {"calendar": None, "securities": None}
     status = {"st", "suspended", "delisting_period"}
     for table, names in (("daily", set(fields) - status), ("status", set(fields) & status)):
@@ -51,7 +52,7 @@ def build_daily(data_root: Path, version_id: str, *, symbols, fields, start, end
     if not set(fields) <= _FIELDS["etf"] | _FIELDS["stock"]:
         raise ValueError("Unknown daily field")
     version, rows = read_market_version(
-        data_root, version_id, interval=interval, symbols=symbols, columns=_columns(fields, verify_only=True),
+        data_root, version_id, interval=interval, symbols=symbols, columns=daily_columns(fields, verify_only=True),
     )
     if start < version["interval"]["start"] or end > version["interval"]["end"]:
         raise ValueError("Interval outside market version")
@@ -143,7 +144,7 @@ def verify_daily_selection(data_root: Path, build_id: str, selection: dict) -> N
         raise ValueError("Noncanonical daily selection")
     read_market_version(
         data_root, manifest["version_id"], interval=DateRange(selection["start"], selection["end"]),
-        columns={table: [] for table in _columns(selection["fields"])},
+        columns={table: [] for table in daily_columns(selection["fields"])},
     )
 
 
@@ -156,7 +157,7 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
     cutoff = package_instant(selected["as_of"], "as_of")
     symbols, fields = selected["symbols"], selected["fields"]
     _, rows = read_market_version(
-        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=_columns(fields), with_clocks=True,
+        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=daily_columns(fields), with_clocks=True,
     )
     return {
         "scope": "daily_build_read", "data_kind": manifest["data_kind"], "status": "completed",

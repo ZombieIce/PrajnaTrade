@@ -136,10 +136,16 @@ operator result private. See [examples and limits](../../../docs/contracts/indic
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
+For a **published** operator version, use
+`prajna-data diagnose --workspace <outer> --version <version_id> --symbols <codes> --fields <names> --purpose decision`
+with the exact import or pack receipt. Never convert a real archive into a
+sample. Inspect `publication`, `data_kind` and the per-field `by_date` checks.
+Keep results private. A reported snapshot is not a reconstructed decision
+input. A null comparison does not mean agreement.
 Report availability separately from quality, missing dates, usable cutoff,
 impact and recovery per field. A reservation never triggers a source request;
-a financial timeout does not invalidate a stock close. This synthetic operator
-sample cannot certify actual coverage, authorize Validation or publish data.
+a financial timeout does not invalidate a stock close. Diagnostics cannot
+certify actual coverage, authorize Validation or publish data.
 See the [field contract](../../../docs/contracts/field-diagnostics.md).
 
 For **ordinary-company statements** use the private operator command

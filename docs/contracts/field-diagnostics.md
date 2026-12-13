@@ -1,7 +1,7 @@
 # Offline daily field diagnostics (#223)
 
-Run from the checkout with `prajna-data` installed. No workspace, strategy,
-network, credentials or writes. This operator query is **not** a Discovery
+Run from the checkout with `prajna-data` installed. No strategy, network,
+credentials or writes. The catalog and synthetic sample need no workspace. This operator query is **not** a Discovery
 command, provider probe, import, published version, Build, F9 assessment or
 permission to use Validation data.
 
@@ -14,7 +14,7 @@ prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbol
   --start 2026-11-27 --end 2026-11-27 --package etf --fields etf_close
 ```
 
-Without `--sample`, inspect the catalog only. Package IDs are `daily` (日频基础),
+Without `--sample` or `--version`, inspect the catalog only. Package IDs are `daily` (日频基础),
 `universe` (市值与股票池), `financial` (财务与估值) and `etf` (ETF). They are
 not initialization profiles. Inspect each field's unit, raw/derived kind,
 allowed uses and reservation reason. A definition is not a coverage claim.
@@ -60,7 +60,75 @@ Keep results separate by symbol, field, requested interval and purpose.
   apply to previous closes, identities, flags, shares or announcements.
   A timing check does not establish revision history, receipt or source health.
 
-## Local evidence format
+## Published evidence: cn-field-diagnostics-v1
+
+Pass the exact `version_id` returned by [import-daily](daily-import.md) or
+one recorded shard of [init-packs](init-packs.md). Example using the same
+**invented** daily fixture, in a fresh workspace outside Git:
+
+```bash
+ws="$(mktemp -d)"
+ws="$(cd "$ws" && pwd -P)"
+prajna-data import-daily --workspace "$ws" --file examples/daily-synthetic.json \
+  --sha256 fee06138695e48bffa9fbd18170973ecbc4e73991a669d406e9f3f2b575e5e36 > "$ws/receipt.json"
+pin="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["version_id"])' "$ws/receipt.json")"
+prajna-data diagnose --workspace "$ws" --version "$pin" --symbols 000066 \
+  --fields close volume previous_close net_profit free_float_shares --purpose decision
+prajna-data diagnose --workspace "$ws" --version "$pin" --symbols 000066 \
+  --fields close --start 2026-11-25 --end 2026-11-26
+```
+
+The first result has a STALE close through Nov 26, a PARTIAL previous close
+(null on Nov 25), UNAVAILABLE net profit and RESERVED free float. The missing
+Nov 27 bars do not remove a session. The narrower close is READY/PASS.
+Inspect `symbols.<symbol>.<field>.by_date.<YYYY-MM-DD>` for a session's five
+checks, physical availability, verdict, reason, impact, recovery and Shanghai
+cutoff. A single date has data, has none or is reserved. PARTIAL, STALE and
+the corresponding WARNING apply to a range, not a substitute observation.
+`available_at` is the declared field clock when known. A revised or backfilled
+cell must also meet `correction_received_at`; unchanged neighbors keep their
+own clocks. Calendar and identity dimensions have no separate release clock:
+only the collection instant is evidenced. Listed sessions exclude the formal
+delisting date and later dates; this scope is **not** a PIT membership claim.
+
+**Producer handoff (#224, #228).** Use only the operator's immutable Market
+Data Version after license, source, independent digest, units and publication
+checks. Never hand-edit a diagnostic sample or join partial shards here.
+One pin, distinct explicit symbols, one purpose; optional start and end
+together. The reader verifies manifest, archived sources and selected
+partitions (including correction clocks), never falls back to another
+version. Missing or corrupt referenced inputs fail, not UNAVAILABLE.
+Use `prajna-data version` for a whole-version audit. A version cannot be
+combined with `--sample`, a Build, an arbitrary file path or a latest alias.
+
+* The operator result binds `schema=cn-field-diagnostics-v1`, `version_id`,
+  the producer's `data_kind` and `publication` (schema, source, license,
+  package digest, price basis, collection time and applicable lineage or pack
+  convention). These are **declarations**, not independent supplier or rights
+  certification. Preserve synthetic/replay labels. Keep the report private.
+* `cn-daily-v1` retains original units, source, availability and optional
+  per-field correction clocks. The producer retains exact numeric evidence;
+  diagnostics return no price or other market values. Null cells are missing,
+  not zero. `as_of` is the publication's collection timestamp. Default
+  historical decision cutoff is 15:31 per settled Shanghai session; review,
+  valuation and label diagnostics use `as_of`. No forward receipt is inferred.
+* `cn-fields-v1` is sparse **reported** evidence. Missing dates mean no
+  observation there, not absence of an event. Even a catalog field such as
+  total market cap cannot use a reported snapshot for decisions. A review
+  PASS is not reconstructed market cap, filing history or PIT qualification.
+* Five checks are separate. `cross_source: null` means no comparable
+  independent reference was supplied, not successful reconciliation. No
+  external provider is queried for a conflict, optional gap or reservation.
+  Catalog uses are upper bounds; the scoped verdict controls this diagnostic.
+  No report grants research access, F9, Validation or simulation admission.
+  The installed CLI cases below check the contract only, not a real source,
+  online acquisition, full coverage or human acceptance.
+
+Reuse the checked daily/field readers, daily column selection and catalog
+checks. Existing version receipts alone lack date-by-use quality and recovery;
+the projection adds neither storage nor a second publication pipeline.
+
+## Local synthetic evidence format
 
 Use the small synthetic JSON above. Follow the [calendar
 contract](../adr/0006-v2-calendar-migration.md#offline-preview-p0) for
@@ -79,4 +147,4 @@ Reuse the platform date, number, calendar, security and settlement checks.
 The existing history planner grades a strategy/Build, not isolated field
 evidence; the small catalog and per-use checks fill that gap without a new
 dependency. Reproduce with
-`scripts/test.sh tests/test_v2_field_diagnostics.py tests/test_v2_calendar_cli.py -q`.
+`scripts/test.sh tests/test_v2_field_diagnostics.py tests/test_v2_calendar_cli.py tests/test_v2_market_versions.py tests/test_v2_init_packs.py tests/test_v2_update_packs.py -q`.
