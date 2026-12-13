@@ -6,9 +6,11 @@ from itertools import groupby
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import decode_daily
 from prajna_core.workspace.upgrade import safe_directory
@@ -70,17 +72,30 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(_lake(data_root), "daily_rejections", rejection_id))
 
 
-def read_market_version(data_root: Path, version_id: str) -> tuple[dict, dict]:
+def read_market_version(
+    data_root: Path, version_id: str, *, interval: DateRange | None = None,
+    columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
+) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
     lake = _lake(data_root)
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
     _checked(lake, "daily_sources", manifest["package_sha256"])
+    wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
+        if interval and part["date"] and not interval.start <= part["date"] <= interval.end:
+            continue
+        if columns is not None and part["table"] not in columns:
+            continue
+        selected = columns[part["table"]] if columns is not None else None
         raw = _checked(lake, "daily_parquet", part["sha256"])
-        table = pq.ParquetFile(pa.BufferReader(raw)).read()
+        if selected == []:  # Verify without decoding the bars when binding a read list.
+            continue
+        table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected)
+        if wanted is not None and part["table"] != "calendar":
+            table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
         rows[part["table"]].extend(table.to_pylist())
     return manifest, rows
 
@@ -136,3 +151,19 @@ def import_daily(data_root: Path, path: Path, expected_sha256: str) -> dict:
             _archive(lake, _key("daily_parquet", fingerprint), blob)
         _archive(lake, commit, canonical_json(manifest).encode("ascii"))
     return _report(manifest, version_id)
+
+
+def archive_build(data_root: Path, manifest: dict) -> str:
+    """Publish a private read list with the same atomicity and identity as version evidence."""
+    lake = _lake(data_root)
+    build_id = digest(manifest)
+    with legacy_v1.writer_lock(lake):
+        _archive(lake, _key("daily_builds", build_id), canonical_json(manifest).encode("ascii"))
+    return build_id
+
+
+def load_build(data_root: Path, build_id: str) -> dict:
+    manifest = json.loads(_checked(_lake(data_root), "daily_builds", build_id))
+    if manifest.get("schema") != "cn-daily-build-v1" or manifest.get("scope") != "daily_build":
+        raise ValueError("Expected a daily Build")
+    return manifest

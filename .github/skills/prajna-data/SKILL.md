@@ -15,6 +15,14 @@ another version or expose raw data to Discovery. Publication is not coverage,
 Validation or provider certification. See the [contract and synthetic
 example](../../../docs/contracts/daily-import.md).
 
+For an **operator-only fixed daily Build**, use `prajna-data build-daily`
+with the exact version, symbols, fields, date bounds and availability cutoff.
+Use `prajna-data read-build --workspace <outer> --build <build_id>` only
+for that list or a narrower selection. Report missing or corrupt evidence;
+never select a different version as a fallback. Do not send operator rows,
+IDs or paths to Discovery. A read list is not a research authorization or
+a quality verdict. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.

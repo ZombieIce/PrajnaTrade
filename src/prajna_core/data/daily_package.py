@@ -32,7 +32,7 @@ def daily_units(kinds) -> dict[str, str]:
     return {key: FIELDS[key].unit for key in sorted(names)}
 
 
-def _instant(value, name):
+def package_instant(value, name):
     if not isinstance(value, str) or not re.fullmatch(
         r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])",
         value,
@@ -59,7 +59,7 @@ def _metadata(package):
     for name, value in (("license reference", license_info["reference"]), ("source", package["source"])):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", text(value, name)):
             raise ValueError(f"Expected a non-secret {name} identifier")
-    return _instant(package["collected_at"], "collected_at")
+    return package_instant(package["collected_at"], "collected_at")
 
 
 def _identities(securities, calendar, collected):
@@ -77,7 +77,7 @@ def _identities(securities, calendar, collected):
         if end is not None and session(end, "delisting") <= listing:
             raise ValueError("Invalid delisting date")
         announced = item["delisting_announced_at"]
-        if announced is not None and (end is None or _instant(announced, "delisting announcement") > collected):
+        if announced is not None and (end is None or package_instant(announced, "delisting announcement") > collected):
             raise ValueError("Unsubstantiated delisting announcement")
 
 
@@ -130,7 +130,7 @@ def _records(package, name, collected):
             raise ValueError("Expected open session")
         if day < item["listing"] or (item["delisting"] is not None and day >= item["delisting"]):
             raise ValueError("Evidence outside listing/delisting interval")
-        available = _instant(row["available_at"], "available_at")
+        available = package_instant(row["available_at"], "available_at")
         if available > collected:
             raise ValueError("Availability later than collected_at")
         etf = item["security_type"] == "etf"

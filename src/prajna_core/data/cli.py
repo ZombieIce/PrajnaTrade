@@ -325,6 +325,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("import-daily", "Validate and publish a licensed local daily JSON package"),
+                       ("build-daily", "Pin an operator read list over one daily market version"),
+                       ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("version", "Verify one pinned market data version offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
@@ -352,6 +354,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if name == "import-daily":
             command.add_argument("--file", type=Path, required=True)
             command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
+            continue
+        if name in {"build-daily", "read-build"}:
+            create = name == "build-daily"
+            command.add_argument("--version" if create else "--build", required=True)
+            command.add_argument("--symbols", nargs="+", required=create)
+            command.add_argument("--fields", nargs="+", required=create)
+            command.add_argument("--start", required=create)
+            command.add_argument("--end", required=create)
+            command.add_argument("--as-of", required=create, help="Availability cutoff with timezone")
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")
@@ -433,13 +444,22 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version"}:
+        elif args.command in {"import-daily", "version", "build-daily", "read-build"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
             validate_workspace_roots(roots)
 
-            if args.command == "import-daily":
+            if args.command in {"build-daily", "read-build"}:
+                from prajna_core.data.daily_builds import build_daily, read_daily_build
+
+                selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
+                                 as_of=args.as_of)
+                if args.command == "build-daily":
+                    report = build_daily(roots.data, args.version, **selection)
+                else:
+                    report = read_daily_build(roots.data, args.build, **selection)
+            elif args.command == "import-daily":
                 report = import_daily(roots.data, args.file, args.sha256)
             else:
                 report = version_report(roots.data, args.version)
