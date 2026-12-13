@@ -39,7 +39,9 @@ to avoid rounding noise. A zero mean or prior close used as a divisor
 gives `zero_denominator`, never zero risk. A fall from a positive close to
 zero is a −100% simple return. A tie at zero is not a breakout. Missing
 closes remain null with `missing_input:FIELD` throughout every affected
-window after warmup. No gap is skipped or filled. As a negative example,
+window after warmup. A masked quote instead retains its `quote_status`
+reason (for example, `suspended`), even when a carried price is present.
+No gap is skipped or filled. As a negative example,
 replace 8 by null above: the fourth trend is valid, but the fourth
 breakout and risk still require the missing second close.
 

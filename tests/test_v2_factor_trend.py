@@ -92,3 +92,15 @@ def test_etf_uses_its_own_close_units_and_identical_window_rules(factor, name):
     assert etf["resolution"]["calculation_id"] != equity["resolution"]["calculation_id"]
     assert [r["value"] for r in etf["rows"]] == [r["value"] for r in equity["rows"]]
     assert etf["rows"][5]["reason"] == "missing_input:etf_close"
+
+
+@pytest.mark.parametrize("status", ["suspended", "stale"])
+def test_carried_mark_invalidates_only_windows_that_consume_it(factor, status):
+    fixture = sample([10, 999, 12, 12, 9], quote_status=["observed", status] + ["observed"] * 3)
+    args = ("--parameters", '{"days":2}', "--sample", fixture)
+    for name in ("trend", "breakout", "downside_risk"):
+        rows = factor("expression", "--scope", "builtin", "--factor", name, *args)["rows"]
+        assert [r["reason"] for r in rows] == (
+            ["warmup", status, status, None, None] if name == "trend"
+            else ["warmup", "warmup", status, status, None]
+        )

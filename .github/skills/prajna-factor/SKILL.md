@@ -29,6 +29,7 @@ may run it (see below).
    [Expression v1](../../../docs/contracts/factor-expression.md). Report
    the bound operators and inclusive history. For
    [returns, momentum and reversal](../../../docs/contracts/factor-returns.md)
+   or [trend, breakout and downside risk](../../../docs/contracts/factor-trend.md)
    use `--scope builtin`, positive `days` and the correct stock or ETF field.
    Keep suspended and stale marks off the quote history via `quote_status`.
    Only use `--sample JSON`
