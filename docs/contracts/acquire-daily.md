@@ -165,20 +165,27 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   and [daily market fields](https://www.baostock.com/mainContent?file=DailyUpdates.md)
   use unadjusted flag 3, shares/fund units (not lots), CNY, provider reference
   preclose, stock turnover percent divided by 100, stock ST and suspension
-  separate. A halt has zero volume/amount, blank turnover, and either no
-  OHLC or flat OHLC. When uninterrupted in-scope evidence establishes the
+  separate. A halt normally has explicit zero volume and amount. Only a
+  main-board stock with `tradestatus=0` and valid ST may instead report
+  an empty volume and an empty or exactly zero amount. Keep this volume
+  **unknown**, not zero. Report `missing_volume_halt_rows` only when
+  present. All halts require blank turnover and either entirely empty OHLC
+  or four equal positive prices. Validate any preclose on an empty-volume
+  halt but do not use it as a trade. When uninterrupted in-scope evidence establishes the
   most recent actual trade, the placeholder must match that close, not the
   separate exchange reference preclose. A fully reported zero-volume normal
   session does not erase the last actual trade; a missing session does. Keep the status and report any
   unverified placeholder reference; never use a halt's placeholder as a
-  daily bar. Missing bars, reported zero volume and suspended records are
-  distinct. A shard without any publishable bars is reported, not published.
+  daily bar. `missing_sessions` counts absent bars, including suspensions;
+  `suspended_rows` counts the corresponding reported halts, not absent
+  status rows. A reported zero-volume normal session remains a bar.
+  A shard without any publishable bars is reported, not published.
   Use the **actual receipt** for availability. The [planned daily release](https://www.baostock.com/mainContent?file=home.md)
   at 17:30 does not prove earlier 15:31 visibility, or any historical
   publication timestamp. [Local export examples](https://www.baostock.com/mainContent?file=localdatafactorInfo.md)
   do not confer blanket archival rights.
 * ETF uses up to two serial attempts, 35 s each with 1 s between attempts for
-  disconnection or a parent timeout. Main board has **one shared 60 s
+  disconnection or a parent timeout. Main board has **one shared 180 s
   monotonic source collection budget** from before worker setup through
   startup, login, all serial pages, cleanup and transfer. A healthy
   directory session can continue beyond 35 s. A second attempt is allowed
@@ -193,8 +200,9 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   failure alone cannot trigger a retry. Failure during cleanup does not
   establish that an earlier exchange broke. A total deadline, invalid
   page or provider stop does not restart the directory.
-  No overlapping sessions. Per-receive socket idle remains at most 5 s,
-  0.2 s spacing per data query/page, at most 16 directory pages,
+  No overlapping sessions. Connect at most 5 s; each send and receive at
+  most 30 s on main board, 5 s on ETFs. The remaining main-board deadline
+  always caps connection and I/O. Keep 0.2 s spacing per data query/page, at most 16 directory pages,
   and 32 MiB socket input and serialized capture bounds per attempt.
   Local normalization/publication is separate from the source budget.
   Verify the pinned SDK's
@@ -254,7 +262,7 @@ identifiers are omitted.
 | `worker_incomplete` | Worker exit, missing frame separator or frame size limit |
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
 | `worker_count_invalid` | Missing, non-integer or out-of-range request count; ambiguous successful count or one inconsistent with the validated capture and plan |
-| `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
+| `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check; success requires unique fields and integer byte length |
 | `normalization_rejected` | ETF normalization failure or a main-board capture validation error without a more specific code |
 | `archive_rejected` | Existing archive failed verification. Restore exact evidence |
 | `publication_incomplete` | Pinned version missing. Follow the recovery procedure above |

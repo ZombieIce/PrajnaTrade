@@ -51,13 +51,13 @@ def _bootstrap():
     return lib
 
 
-def _io_timeout(deadline):
+def _io_timeout(deadline, *, limit=5):
     if deadline is None:
-        return 5
+        return limit
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise _Blocked("timeout")
-    return min(5, remaining)
+    return min(limit, remaining)
 
 
 def _open_public(deadline):
@@ -138,6 +138,10 @@ class SingleStream:
         self.failure = None
 
     def _socket_call(self, operation, argument):
+        # Only the main-board collection has a shared deadline. Connection
+        # setup, selected funds and the isolation probe keep their own caps.
+        if self.deadline is not None:
+            self.stream.settimeout(_io_timeout(self.deadline, limit=30))
         try:
             return operation(argument)
         except TimeoutError:
@@ -152,14 +156,10 @@ class SingleStream:
         # result must never be used as evidence for a different call.
         self.exchanges += 1
         self.failure = None
-        if self.deadline is not None:
-            self.stream.settimeout(_io_timeout(self.deadline))
         self._socket_call(self.stream.sendall, data)
         return len(data)
 
     def recv(self, size):
-        if self.deadline is not None:
-            self.stream.settimeout(_io_timeout(self.deadline))
         block = self._socket_call(self.stream.recv, size)
         if not block:
             self.failure = "disconnected"

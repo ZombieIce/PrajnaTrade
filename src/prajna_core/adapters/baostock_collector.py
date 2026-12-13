@@ -16,7 +16,7 @@ from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejec
 from prajna_core.contracts.schema import canonical_json
 
 ETF_ATTEMPT_SECONDS = 35
-MAIN_BOARD_COMMAND_SECONDS = 60
+MAIN_BOARD_COMMAND_SECONDS = 180
 _RETRY_DELAY_SECONDS = 1
 
 _FAILURES = {
@@ -301,15 +301,18 @@ def _attempt(request, query_limit):
             and len(json.loads(header, object_pairs_hook=list)) == len(response)
         )
         return error, None, count, progress, broken_stream
-    if not raw or response != {
+    if not raw or type(response.get("size")) is not int or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
         "plan_id": request["plan_id"],
         "requests": count,
     }:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
-    if sum(key == "requests" for key, _ in json.loads(header, object_pairs_hook=list)) != 1:
+    pairs = json.loads(header, object_pairs_hook=list)
+    if sum(key == "requests" for key, _ in pairs) != 1:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if len(pairs) != len(response):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     return None, (raw, count, directory_depths), count, progress, False
 
 

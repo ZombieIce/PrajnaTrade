@@ -39,7 +39,7 @@ def test_preview_separates_selected_funds_from_all_stock_upstream(tmp_path, caps
     assert board["plan"]["codes"] == []
     assert board["plan"]["upstream"] == "all_security_directory_and_daily_all_a"
     assert board["estimate"]["queries"] == 4
-    assert board["estimate"]["command_budget_seconds"] == 60
+    assert board["estimate"]["command_budget_seconds"] == 180
     assert "seconds_per_attempt" not in board["estimate"]
     assert board["plan_id"] != funds["plan_id"]
     assert not (tmp_path / "PrajnaData").exists()
@@ -132,7 +132,7 @@ def _controlled_worker(monkeypatch, response, *, spawn=None):
 
 
 @pytest.mark.parametrize(
-    ("elapsed", "reason"), [(46, "archive_permission_required"), (60, "timeout")]
+    ("elapsed", "reason"), [(179, "archive_permission_required"), (180, "timeout")]
 )
 def test_mainboard_uses_one_deadline_instead_of_the_old_attempt_cutoff(
     tmp_path, capsys, monkeypatch, elapsed, reason
@@ -144,7 +144,7 @@ def test_mainboard_uses_one_deadline_instead_of_the_old_attempt_cutoff(
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def completed(argv, *, input, timeout, **kwargs):
-        assert timeout == 58  # includes two seconds spent starting the process
+        assert timeout == 178  # includes two seconds spent starting the process
         now[0] = 100 + elapsed  # several valid serial responses later
         output = _worker_output(input, json.dumps(_board()).encode(), requests=4)
         return subprocess.CompletedProcess(argv, 0, output)
@@ -186,8 +186,8 @@ def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys,
     monkeypatch.setattr(time, "sleep", advance)
     _controlled_worker(monkeypatch, run, spawn=lambda: advance(2))
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
-    assert starts == [(302.0, 58.0, report["plan_id"]), (344.0, 16.0, report["plan_id"])]
-    assert now[0] == 360.0
+    assert starts == [(302.0, 178.0, report["plan_id"]), (344.0, 136.0, report["plan_id"])]
+    assert now[0] == 480.0
     assert report["attempts"] == 2 and report["requests"] is None
     assert report["reason"] == "timeout"
     assert [p["outcome"] for p in report["source_progress"]] == ["disconnected", "timeout"]
@@ -198,7 +198,7 @@ def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys,
 @pytest.mark.parametrize(
     ("reason", "evidence", "elapsed", "status"),
     [
-        ("disconnected", {"transport_disconnected": True}, 59.5, "partial"),
+        ("disconnected", {"transport_disconnected": True}, 179.5, "partial"),
         ("disconnected", {}, 3, "partial"),
         ("socket_timeout", {}, 5, "partial"),
         ("disconnected", {"transport_disconnected": 1}, 3, "partial"),
@@ -374,6 +374,25 @@ def test_mainboard_success_cannot_collapse_contradictory_worker_counts(
     _controlled_worker(monkeypatch, respond)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
     assert report == {"status": "error", "stage": "acquire-daily", "error": "worker_count_invalid"}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("fault", ["size", "sha256", "plan_id", "float_size"])
+def test_success_rejects_ambiguous_transfer_fields(tmp_path, capsys, monkeypatch, fault):
+    import subprocess
+
+    def respond(argv, *, input, **kwargs):
+        raw = json.dumps(_board()).encode()
+        header, _, _ = _worker_output(input, raw, requests=4).partition(b"\n")
+        if fault == "float_size":
+            header = json.dumps({**json.loads(header), "size": float(len(raw))}).encode()
+        else:
+            header = json.dumps({fault: 0}).encode()[:-1] + b"," + header[1:]
+        return subprocess.CompletedProcess(argv, 0, header + b"\n" + raw)
+
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
+    assert report == {"status": "error", "stage": "acquire-daily", "error": "worker_transfer_rejected"}
     assert not (tmp_path / "PrajnaData").exists()
 
 
@@ -651,7 +670,7 @@ def test_mainboard_does_not_send_a_request_after_startup_exhausts_budget(
     _controlled_worker(
         monkeypatch,
         lambda *a, **k: pytest.fail("must not even write to the expired worker's stdin"),
-        spawn=lambda: now.__setitem__(0, 360.0),
+        spawn=lambda: now.__setitem__(0, 480.0),
     )
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "timeout" and report["attempts"] == 1
@@ -726,6 +745,38 @@ def _single_day_board():
     return packet, ("--start", day, "--end", day, *MAIN[4:])
 
 
+@pytest.mark.parametrize(("price", "amount", "flat"), [("9", "", 1), ("", "0.00", 0)])
+def test_missing_volume_halt_is_status_only_not_a_zero_or_missing_report(
+    tmp_path, capsys, price, amount, flat
+):
+    from prajna_core.data.market_versions import read_market_version
+
+    packet, scope = _single_day_board()
+    bars = packet["bars"][DATES[0]]["rows"]
+    halt = bars[0]
+    halt[2:12] = [price] * 4 + ["8", "", amount, "3", "", "0"]
+    halt[-1] = "1"
+    zero = bars[1].copy()
+    zero[1], zero[7:11] = "sz.000066", ["0", "0", "3", ""]
+    bars.append(zero)
+    args = _args(tmp_path, packet, scope)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    coverage = report["coverage"]
+    assert coverage["counts"] == {"securities": 2, "calendar": 1, "status": 2, "daily": 1}
+    assert coverage["missing_volume_halt_rows"] == coverage["suspended_rows"] == 1
+    assert coverage["zero_volume_rows"] == coverage["missing_sessions"] == 1
+    assert coverage["halt_price_placeholders"] == coverage["unverified_halt_reference_rows"] == flat
+    manifest, rows = read_market_version(tmp_path / "PrajnaData", report["version_id"])
+    assert [(row["symbol"], row["volume"]) for row in rows["daily"]] == [("000066", 0)]
+    assert [r for r in rows["status"] if r["suspended"]] == [
+        {"symbol": "600083", "date": DATES[0], "st": True, "suspended": True,
+         "available_at": manifest["collected_at"]}
+    ]
+
+
 @pytest.mark.parametrize(
     ("role", "change", "expected"),
     [
@@ -789,6 +840,77 @@ def test_mainboard_rejection_identifies_only_the_failed_check(
     assert not output.err
     assert json.loads(output.out) == {"status": "error", "stage": "acquire-daily", "error": expected}
     assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("tradestatus", "1", "daily_volume_invalid"),
+        ("isST", "", "daily_flags_invalid"),
+        ("adjustflag", "2", "daily_basis_invalid"),
+        ("turn", "0", "suspension_conflict"),
+        ("amount", "0.000000000001", "suspension_conflict"),
+        ("amount", "0e0", "amount_invalid"),
+        ("open", "", "price_invalid"),
+        ("high", "9.01", "suspension_conflict"),
+        ("low", "0", "price_invalid"),
+        ("preclose", "0", "price_invalid"),
+        ("volume", " ", "daily_volume_invalid"),
+        ("volume", "1", "suspension_conflict"),
+        ("volume", "0", "amount_invalid"),
+        ("code", "sz.000067", "identity_missing"),
+        ("date", DATES[1], "daily_date_mismatch"),
+    ],
+)
+def test_empty_halt_rejects_conflicts_instead_of_dropping_evidence(
+    tmp_path, capsys, field, value, expected
+):
+    packet, scope = _single_day_board()
+    table = packet["bars"][DATES[0]]
+    row = table["rows"][0]
+    row[2:12] = ["9"] * 5 + ["", "", "3", "", "0"]
+    row[table["fields"].index(field)] = value
+    args = _args(tmp_path, packet, scope)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", code=2
+    )
+    assert report == {"status": "error", "stage": "acquire-daily", "error": expected}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_empty_volume_exception_is_not_available_to_etfs(tmp_path, capsys):
+    packet = _invented()
+    packet["bars"][FUNDS[0]]["rows"][0][2:] = ["9"] * 5 + ["", "0", "3", "0"]
+    report = _run(
+        tmp_path, capsys, _args(tmp_path, packet), "--execute", "--synthetic-sdk",
+        tmp_path / "invented", code=2,
+    )
+    assert report["error"] == "normalization_rejected"
+
+
+@pytest.mark.parametrize("previous", ["traded", "missing"])
+def test_empty_halt_checks_only_contiguous_trade_evidence(tmp_path, capsys, previous):
+    packet = _board()
+    if previous == "missing":
+        packet["bars"][DATES[0]]["rows"].pop(0)
+    row = packet["bars"][DATES[1]]["rows"][0]
+    row[2:12] = ["9", "9.0", "9.00", "9", "8", "", "0", "3", "", "0"]
+    args = _args(tmp_path, packet, MAIN)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", code=3
+    )
+    coverage = report["coverage"]
+    assert coverage["halt_price_placeholders"] == coverage["missing_volume_halt_rows"] == 1
+    assert coverage["unverified_halt_reference_rows"] == int(previous == "missing")
+    assert coverage["counts"]["status"] == (1 if previous == "missing" else 2)
+    assert coverage["missing_sessions"] == (4 if previous == "missing" else 3)
+    if previous == "traded":
+        row[2:6] = ["8"] * 4  # Matching preclose is not a match for the last trade.
+        report = _run(
+            tmp_path, capsys, _args(tmp_path, packet, MAIN), "--execute",
+            "--synthetic-sdk", tmp_path / "invented", code=2,
+        )
+        assert report["error"] == "suspension_conflict"
 
 
 @pytest.mark.parametrize("expected", ["evidence_outside_listing", "suspension_conflict"])
@@ -1938,6 +2060,30 @@ def test_sdk_page_refusal_uses_fixed_reason_tokens(observed, expected):
         on_page_issue=reasons.append,
     )
     assert not table and reason == "invalid_page" and reasons == [expected]
+
+
+def test_mainboard_stream_caps_each_send_and_receive_at_remaining_time(monkeypatch):
+    import time
+
+    now = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    limits = []
+    stream = SimpleNamespace(
+        settimeout=limits.append, sendall=lambda data: None, recv=lambda size: b"ok"
+    )
+    board = SingleStream(stream, deadline=280.0)
+    board.send(b"request")
+    board.recv(2)
+    now[0] = 258.5
+    board.send(b"continuation")
+    now[0] = 279.75
+    board.recv(2)
+    assert limits == [30, 30, 21.5, 0.25]
+    # ETF and the isolation probe keep the preconnected socket's own timeout.
+    other = SingleStream(stream)
+    other.send(b"request")
+    other.recv(2)
+    assert len(limits) == 4
 
 
 def _directory_continuation(stream, advance):

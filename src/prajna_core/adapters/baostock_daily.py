@@ -78,10 +78,12 @@ def _security(row, *, etf=True):
     }
 
 
-def _bar(candidate, row):
+def _bar(candidate, row, *, empty_halts=None):
     if row["adjustflag"] != "3":
         raise DailyValidationError(AcquisitionIssue.DAILY_BASIS_INVALID, "Expected unadjusted daily shares or fund units")
-    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", row["volume"]):
+    # Only the all-A feed can supply a status-only halt with unknown volume.
+    empty_halt = empty_halts is not None and row["tradestatus"] == "0" and row["volume"] == ""
+    if not empty_halt and not re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", row["volume"]):
         raise DailyValidationError(AcquisitionIssue.DAILY_VOLUME_INVALID, "Expected unadjusted daily shares or fund units")
     identity = {
         "symbol": row["code"][3:],
@@ -101,13 +103,20 @@ def _bar(candidate, row):
             turnover = format(daily_decimal(row["turn"], "turn") / 100, "f")
     if suspended:
         prices = [row[k] for k in ("open", "high", "low", "close")]
+        amount_missing = empty_halt and row["amount"] == ""
         if (
-            int(row["volume"])
-            or daily_decimal(row["amount"], "amount")
+            (not empty_halt and int(row["volume"]))
+            or (not amount_missing and daily_decimal(row["amount"], "amount"))
             or row.get("turn")
             or (any(prices) and len({daily_decimal(price, "close") for price in prices}) != 1)
         ):
             raise DailyValidationError(AcquisitionIssue.SUSPENSION_CONFLICT, "Contradictory suspension")
+        if empty_halt:
+            if row["preclose"]:
+                daily_decimal(row["preclose"], "previous_close")
+            # Side evidence for continuity only. Never invent a bar or zero quantity.
+            empty_halts[identity["date"], identity["symbol"]] = row["close"] or None
+            return
         if not any(prices):
             return
     candidate["daily"].append(
@@ -121,7 +130,7 @@ def _bar(candidate, row):
     )
 
 
-def _without_halt_prices(candidate, rows):
+def _without_halt_prices(candidate, rows, empty_halts):
     # Confirm continuity without filling a missing row or enlarging the
     # query. A flat halt is a source placeholder, never a reported trade.
     opened = {
@@ -146,11 +155,12 @@ def _without_halt_prices(candidate, rows):
             price = None
         bar = quoted.get((day, symbol))
         if state["suspended"]:
-            if bar is not None:
+            placeholder = bar["close"] if bar is not None else empty_halts.get((day, symbol))
+            if placeholder is not None:
                 placeholders.add((day, symbol))
                 if price is None:
                     unknown += 1
-                elif Decimal(bar["close"]) != price:
+                elif Decimal(placeholder) != price:
                     raise DailyValidationError(
                         AcquisitionIssue.SUSPENSION_CONFLICT, "Halt placeholder disagrees with preceding actual trade"
                     )
@@ -205,17 +215,18 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "daily": [],
         "status": [],
     }
+    empty_halts = {}
     try:
         if plan["asset"] == "etf":
             upstream = _funds(plan, tables, candidate)
         else:
-            upstream = _board(plan, tables, candidate)
+            upstream = _board(plan, tables, candidate, empty_halts)
         directory_calls = (
             _check_successful_requests(plan, tables, calendar, successful_requests)
             if successful_requests is not None else None
         )
         rows = transient_daily_rows(candidate)
-        halt_prices, unverified_halts = _without_halt_prices(candidate, rows)
+        halt_prices, unverified_halts = _without_halt_prices(candidate, rows, empty_halts)
     except DailyValidationError as error:
         if plan["asset"] == "stock":
             raise AcquisitionRejected(error.issue) from None
@@ -230,6 +241,8 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "upstream_daily_rows": upstream,
         "historical_membership_verified": False,
     }
+    if empty_halts:  # Preserve the exact coverage binding of existing archives.
+        coverage["missing_volume_halt_rows"] = len(empty_halts)
     return candidate, coverage, directory_calls
 
 
@@ -266,7 +279,7 @@ def _main_code(code):
     return True
 
 
-def _board(plan, tables, candidate):
+def _board(plan, tables, candidate, empty_halts):
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     identities = candidate["securities"]
     for row in _board_rows(tables["directory"], "directory", AcquisitionIssue.DIRECTORY_SCHEMA_INVALID):
@@ -299,7 +312,7 @@ def _board(plan, tables, candidate):
             if _board_check(AcquisitionIssue.DAILY_CODE_INVALID, _main_code, code):
                 if code[3:] not in identities:
                     raise AcquisitionRejected(AcquisitionIssue.IDENTITY_MISSING)
-                _bar(candidate, row)
+                _bar(candidate, row, empty_halts=empty_halts)
         if not seen:
             raise AcquisitionRejected(AcquisitionIssue.DAILY_EMPTY)
         upstream += len(seen)
