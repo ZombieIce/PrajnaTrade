@@ -3,7 +3,8 @@
 Contracts define pure data boundaries between modules so new strategies, data providers, knowledge tooling, and Shadow engines evolve independently without creating a third competing internal standard. Wherever possible, V2 contracts wrap or project existing verified schemas from `local_data.py`, `plugins.py`, `research_loop.py`, `shadow.py`, and ML4T.
 
 For independent declarations and pinned study requests without execution, see
-[the factor registry](factor-registry.md).
+[the factor registry](factor-registry.md). See also the
+[synthetic operator and family inventory](factor-market.md).
 
 For the dated #218 operator path, see [F9 evidence by actual use](use-evidence.md)
 for the distinction between availability, affected decisions and verified coverage.

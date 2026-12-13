@@ -7,12 +7,16 @@ from packaging.version import Version
 
 from prajna_core.contracts.schema import digest, freeze_json, number, sha256_text, text
 from prajna_core.data.field_catalog import ACTION_BASES, FIELDS
+from prajna_core.factor.market import market_definitions
+from prajna_core.factor.pair import pair_definitions
 from prajna_core.factor.returns import return_definitions
 from prajna_core.factor.trend import trend_definitions
 
 BUILTINS = {
     **return_definitions(),
     **trend_definitions(),
+    **market_definitions(),
+    **pair_definitions(),
 }
 
 

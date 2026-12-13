@@ -115,7 +115,7 @@ def _column(series, cutoffs, max_age_seconds, basis):
 
 
 def align_sample(sample: dict, *, mode: str, max_age_seconds: int | None = None,
-                 basis: str = "auto", purpose: str = "decision") -> Alignment:
+                 basis: str = "auto", purpose: str = "decision", keep_empty: bool = False) -> Alignment:
     """Align caller-supplied synthetic ticks, never a market Build or grant."""
     if basis not in ("auto", *ACTION_BASES) or purpose not in ("decision", "review", "label"):
         raise ValueError("Unsupported price basis or purpose")
@@ -124,6 +124,8 @@ def align_sample(sample: dict, *, mode: str, max_age_seconds: int | None = None,
     require_columns(sample, {"scope", "decisions", "series"}, "alignment sample")
     if sample["scope"] != "synthetic" or mode not in ("independent", "union", "intersection", "asof"):
         raise ValueError("Expected synthetic sample and supported alignment mode")
+    if keep_empty and mode != "union":
+        raise ValueError("Only exact-date union can retain all-missing clock rows")
     if mode == "asof":
         if type(max_age_seconds) is not int or max_age_seconds < 0:
             raise ValueError("Backward asof requires a nonnegative --max-age-seconds")
@@ -144,7 +146,7 @@ def align_sample(sample: dict, *, mode: str, max_age_seconds: int | None = None,
         session = cutoff.date().isoformat()
         if mode == "independent":
             rows.extend(Frame(session, decision, (c,)) for c in visible)
-        elif mode == "asof" or (visible and (mode == "union" or len(visible) == len(cells))):
+        elif keep_empty or mode == "asof" or (visible and (mode == "union" or len(visible) == len(cells))):
             rows.append(Frame(session, decision, cells))
     assets = tuple(s["asset"] for s in series)
     if len(set(assets)) != len(assets) or any(a.strip() != a for a in assets):
