@@ -358,9 +358,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
-        command.add_argument("--strategies-root", help="External Strategy Workspace override")
-        command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        root_option = _SingleSourceOption if name == "storage" else "store"
+        command.add_argument("--workspace", action=root_option,
+                             help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
+        command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
+        command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
         if name == "storage":
             command.allow_abbrev = False
             command.add_argument("operation", choices=("space", "backup", "restore", "migrate", "cleanup"))

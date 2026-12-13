@@ -210,3 +210,9 @@ def test_unique_opaque_receipt_and_isolated_copy_never_disappear(operator, tmp_p
     report = operator("storage", "backup", "--to", external)
     assert report["receipt_versions"][identity] == [version["version_id"]]
     assert read_pack_receipt(external, identity) == receipt
+
+
+def test_ambiguous_cleanup_root_cannot_resolve_to_the_last_flag(tmp_path, frozen):
+    run = module_cli("prajna_core.data", "storage", "cleanup", "--workspace", tmp_path / "other",
+                     "--workspace", tmp_path, cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 2 and "only once" in run.stderr and not run.stdout
