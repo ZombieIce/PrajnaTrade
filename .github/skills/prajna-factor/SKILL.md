@@ -45,3 +45,10 @@ with the returned pins, same scope and requested `--parameters JSON`. Report
 the synthetic last-session value, window digest and execution ID, not
 Validation or market evidence. If history, lock or preflight fails, report
 the blocker. Do not run on the host or install packages to bypass it.
+
+For [synthetic alignment](../../../docs/contracts/factor-alignment.md)
+use `align --sample JSON --mode independent|union|intersection|asof`.
+Only asof requires `--max-age-seconds N`. Report the Asset, Pair, Market
+or Matrix identities, actual units, price bases, timestamps and gaps.
+Do not promote a carried observation, a label or a retrospective value
+to a fresh decision input. This preview does not load market data.

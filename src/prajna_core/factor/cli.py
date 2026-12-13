@@ -5,9 +5,11 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview
 from prajna_core.factor.python import prepare_python, run_python
 from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
+from prajna_core.factor.shapes import shape_preview
 from prajna_core.workspace import resolve_workspace
 
 _SELECTION = ("resolve", "start", "expression", "prepare-python", "python")
@@ -21,6 +23,11 @@ def _object(raw):
 
 
 def _run(args):
+    if args.command == "align":
+        aligned = align_sample(_object(args.sample), mode=args.mode, max_age_seconds=args.max_age_seconds,
+                               basis="auto" if args.basis is None else args.basis,
+                               purpose="decision" if args.purpose is None else args.purpose)
+        return shape_preview(aligned, "Asset" if args.shape is None else args.shape)
     roots = resolve_workspace(args.workspace)
     if args.command == "resume":
         return resume_study(roots, args.study, strategy_id=args.for_strategy)
@@ -53,6 +60,15 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    align = commands.add_parser("align", allow_abbrev=False)
+    align.register("action", None, SingleSourceOption)
+    align.add_argument("--workspace")
+    align.add_argument("--sample", metavar="JSON", required=True)
+    align.add_argument("--mode", required=True)
+    align.add_argument("--max-age-seconds", type=int)
+    align.add_argument("--basis")
+    align.add_argument("--purpose")
+    align.add_argument("--shape")
     for action in (*_SELECTION, "register", "upgrade", "alias", "deprecate", "versions", "resume"):
         command = commands.add_parser(action, allow_abbrev=False)
         command.register("action", None, SingleSourceOption)
