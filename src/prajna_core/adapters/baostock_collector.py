@@ -1,6 +1,7 @@
 """Bounded, private-pipe, operator-side transfer. No SDK imports here."""
 
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -29,6 +30,43 @@ _FAILURES = {
 }
 
 
+_PROGRESS_RE = re.compile(
+    rb"prajna-acquire-progress-v1 "
+    rb"(resolve_connect|login|calendar|security_directory|all_a_date_slice|selected_etf_daily|terminal)"
+    rb" (0|[1-9][0-9]?) (0|[1-9][0-9]?)"
+)
+_MAX_PROGRESS_BYTES = 4096
+
+
+def _last_progress(stderr, asset, query_limit):
+    """Ignore ordinary stderr, unsafe shapes and incomplete trailing frames."""
+    if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
+        return None
+    last = None
+    # A timeout may interrupt the final line while the pipe is draining.
+    for line in stderr.split(b"\n")[:-1]:
+        match = _PROGRESS_RE.fullmatch(line)
+        if match is None:
+            continue
+        name, page, started = match.groups()
+        role, page, started = name.decode("ascii"), int(page), int(started)
+        if role == "all_a_date_slice" and asset != "stock":
+            continue
+        if role == "selected_etf_daily" and asset != "etf":
+            continue
+        if role in {"resolve_connect", "login", "terminal"}:
+            if page != 0 or (role != "terminal" and started != 0):
+                continue
+        else:
+            max_page = 16 if role == "security_directory" and asset == "stock" else 1
+            if not 1 <= page <= max_page or not page <= started:
+                continue
+        if started > query_limit or (last and started < last["queries_started"]):
+            continue
+        last = {"role": role, "page": page, "queries_started": started}
+    return last
+
+
 def _profile(libraries):
     # Only the installed runtime, OS libraries and the preconnected stream.
     # No market store, strategy paths, child execution or filesystem writes.
@@ -55,8 +93,7 @@ def _launch(request, pass_fds=()):
         cwd="/",
         close_fds=True,
         pass_fds=pass_fds,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        capture_output=True,
         timeout=35,
         check=False,
         env={"TZ": "UTC", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
@@ -77,10 +114,12 @@ def _probe(request):
                     result.returncode
                     or result.stdout not in {b"pinned_stream", b"not_installed"}
                     or peer.recv(1) != b"!"
+                    or result.stderr != b"prajna-acquire-progress-v1 terminal 0 0\n"
                 ):
                     raise ValueError("Source isolation unavailable")
     return {
         "sdk_probe": result.stdout.decode("ascii"),
+        "progress_channel": "verified",
         "scope": "source_isolation",
         "data_kind": "synthetic",
         "status": "completed",
@@ -94,11 +133,13 @@ def _probe(request):
     }
 
 
-def _attempt(request):
+def _attempt(request, query_limit):
+    asset = request["plan"]["asset"]
     try:
         result = _launch(request)
-    except subprocess.TimeoutExpired:
-        return "timeout", None, None
+    except subprocess.TimeoutExpired as exc:
+        return "timeout", None, None, _last_progress(exc.stderr, asset, query_limit)
+    last = _last_progress(result.stderr, asset, query_limit)
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
         raise ValueError("Acquisition worker did not complete")
@@ -109,7 +150,7 @@ def _attempt(request):
     if type(count) is not int or not 0 <= count <= 33:
         raise ValueError("Invalid source request count")
     if response.get("error") in _FAILURES and not raw:
-        return response["error"], None, count
+        return response["error"], None, count, last
     if not raw or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
@@ -117,7 +158,7 @@ def _attempt(request):
         "requests": count,
     }:
         raise ValueError("Acquisition transfer integrity mismatch")
-    return None, raw, count
+    return None, raw, count, last
 
 
 def collect_sdk(roots, report, *, probe=False):
@@ -149,9 +190,17 @@ def collect_sdk(roots, report, *, probe=False):
         }
         if probe:
             return _probe(request)
+        report["source_progress"] = []
         for attempt in (1, 2):
             report["attempts"] = attempt
-            error, raw, count = _attempt(request)
+            error, raw, count, last = _attempt(request, report["estimate"]["max_pages_per_attempt"])
+            report["source_progress"].append(
+                {
+                    "attempt": attempt,
+                    "outcome": error or "transferred",
+                    "last_observation": last,
+                }
+            )
             previous = report["requests"]
             report["requests"] = (
                 previous + count if previous is not None and count is not None else None

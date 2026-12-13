@@ -235,6 +235,7 @@ def test_installed_source_isolation_denies_new_connections_and_private_reads(tmp
 
     expected = "pinned_stream" if importlib.util.find_spec("baostock") else "not_installed"
     assert report["sdk_probe"] == expected
+    assert report["progress_channel"] == "verified"
     assert report["isolation"] == {
         "already_connected_stream": "verified",
         "read_private": "denied",
@@ -329,12 +330,25 @@ def test_disconnection_retries_once_and_never_switches_origin(tmp_path, capsys, 
 
     def disconnect(*args, **kwargs):
         scopes.append(json.loads(kwargs["input"])["plan_id"])
-        return subprocess.CompletedProcess(args[0], 0, b'{"error":"disconnected","requests":1}\n')
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            b'{"error":"disconnected","requests":1}\n',
+            stderr=b"prajna-acquire-progress-v1 calendar 1 1\n",
+        )
 
     monkeypatch.setattr(subprocess, "run", disconnect)
     report = _run(tmp_path, capsys, ETF, "--execute", code=3)
     assert scopes == [report["plan_id"]] * 2
     assert report["requests"] == report["attempts"] == 2
+    assert report["source_progress"] == [
+        {
+            "attempt": n,
+            "outcome": "disconnected",
+            "last_observation": {"role": "calendar", "page": 1, "queries_started": 1},
+        }
+        for n in (1, 2)
+    ]
     assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
 
 
@@ -993,3 +1007,149 @@ def test_etf_daily_blank_adjustment_echo_needs_complete_exact_row_evidence(case,
             ["2024-04-30", "sh.511260", "3"],
         ]
         assert result.adjustflag == ""  # Do not rewrite evidence or manufacture an echo.
+
+
+def test_timeout_reports_last_safe_stage_of_each_attempt_not_complete_counts(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+
+    errors = iter(
+        [
+            b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
+            b"prajna-acquire-progress-v1 login 0 0\n"
+            b"prajna-acquire-progress-v1 calendar 1 1\n"
+            b"prajna-acquire-progress-v1 security_directory 1 2\n"
+            b"prajna-acquire-progress-v1 security_directory 2 3\n"
+            b"prajna-acquire-progress-v1 security_directory 3 4",  # torn on kill
+            b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
+            b"prajna-acquire-progress-v1 login 0 0\n"
+            b"prajna-acquire-progress-v1 calendar 1 1\n"
+            b"prajna-acquire-progress-v1 security_directory 1 2\n"
+            b"prajna-acquire-progress-v1 all_a_date_slice 1 3\n",
+        ]
+    )
+
+    def wait(*args, **kwargs):
+        assert kwargs["timeout"] == 35
+        raise subprocess.TimeoutExpired(
+            args[0], 35, output=b"unverified partial payload", stderr=next(errors)
+        )
+
+    monkeypatch.setattr(subprocess, "run", wait)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "timeout" and report["attempts"] == 2
+    assert report["requests"] is None
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": "timeout",
+            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
+        },
+        {
+            "attempt": 2,
+            "outcome": "timeout",
+            "last_observation": {"role": "all_a_date_slice", "page": 1, "queries_started": 3},
+        },
+    ]
+    assert not {"coverage", "version_id", "capture_sha256", "receipt_id"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_progress_relay_ignores_unapproved_fields_pages_and_trailing_text(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+
+    stderr = (
+        b"SDK exception secret IP price checksum and symbol\n"
+        b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
+        b"prajna-acquire-progress-v1 security_directory 2 4\n"  # not allowed in ETF mode
+        b"prajna-acquire-progress-v1 all_a_date_slice 1 33\n"
+        b"prajna-acquire-progress-v1 selected_etf_daily 1 3 511260-data\n"
+        b"prajna-acquire-progress-v1 secret-symbol 1 3\n"
+        b"prajna-acquire-progress-v1 terminal 1 85\n"
+        b"prajna-acquire-progress-v1 calendar 1 1\n"
+    )
+
+    def pause(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args[0], 0, b'{"error":"rate_limit","requests":1}\n', stderr=stderr
+        )
+
+    monkeypatch.setattr(subprocess, "run", pause)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert report["status"] == "paused" and report["requests"] == 1
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": "rate_limit",
+            "last_observation": {"role": "calendar", "page": 1, "queries_started": 1},
+        }
+    ]
+    displayed = json.dumps(report)
+    assert not any(term in displayed for term in ("secret", "checksum", "511260-data"))
+
+
+def test_positive_captured_output_unchanged_with_sanitized_progress(tmp_path, capsys, monkeypatch):
+    import subprocess
+    from hashlib import sha256
+
+    def captured(*args, **kwargs):
+        request = json.loads(kwargs["input"])
+        raw = json.dumps(_invented()).encode()
+        envelope = {
+            "size": len(raw),
+            "sha256": sha256(raw).hexdigest(),
+            "plan_id": request["plan_id"],
+            "requests": 7,
+        }
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            json.dumps(envelope).encode() + b"\n" + raw,
+            stderr=b"prajna-acquire-progress-v1 terminal 0 7\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", captured)
+    # Controlled transport fixture only. No archival flags, data file or
+    # live network. Progress does not change the CLI's verified verdict.
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert report["reason"] == "archive_permission_required"
+    assert report["coverage"]["counts"]["daily"] == 6 and report["requests"] == 7
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": "transferred",
+            "last_observation": {"role": "terminal", "page": 0, "queries_started": 7},
+        }
+    ]
+    assert not {"version_id", "receipt_id", "capture_sha256"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_terminal_progress_never_substitutes_for_final_result(
+    tmp_path, capsys, monkeypatch, oversized
+):
+    import subprocess
+
+    def wait(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            args[0],
+            35,
+            output=b"synthetic line should not be echoed",
+            stderr=b"prajna-acquire-progress-v1 terminal 0 3\n"
+            + (b"x" * 4096 if oversized else b""),
+        )
+
+    monkeypatch.setattr(subprocess, "run", wait)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "timeout" and report["requests"] is None
+    expected = None if oversized else {"role": "terminal", "page": 0, "queries_started": 3}
+    assert report["source_progress"] == [
+        {"attempt": attempt, "outcome": "timeout", "last_observation": expected}
+        for attempt in (1, 2)
+    ]
+    assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
+    assert not (tmp_path / "PrajnaData").exists()

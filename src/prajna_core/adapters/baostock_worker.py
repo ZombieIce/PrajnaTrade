@@ -8,13 +8,30 @@ import os
 import socket
 import sys
 import time
-from contextlib import redirect_stdout
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
 _ENDPOINT = ("public-api.baostock.com", 10030)
 _PY_TREE = "0d4165e1bb0234dfba477be925db107186f6620dbf5c2688c5f307b684e5ca08"
+
+
+class _Progress:
+    # The retained stderr descriptor only carries these bounded ASCII
+    # frames. Ordinary Python and native SDK output uses /dev/null.
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = 4096
+
+    def emit(self, role, page, queries_started):
+        frame = f"prajna-acquire-progress-v1 {role} {page} {queries_started}\n".encode("ascii")
+        if len(frame) > self.remaining:
+            return
+        self.remaining -= len(frame)
+        try:
+            self.stream.write(frame)
+        except OSError:
+            self.remaining = 0
 
 
 class _Blocked(Exception):
@@ -230,15 +247,18 @@ def capture_result_set(result, columns, *, method, filters, daily=False, advance
     return {"error_code": "0", "fields": result.fields, "rows": rows}, None
 
 
-def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
+def _query(counter, progress, role, func, columns, *, daily=False, paged=False, **kwargs):
+    def begin(page):
+        time.sleep(0.2)
+        counter["requests"] += 1
+        progress.emit(role, page, counter["requests"])
+
     def advance(result):
         result.cur_row_num = len(result.data)
-        counter["requests"] += 1
-        time.sleep(0.2)
+        begin(int(result.cur_page_num) + 1)
         return result.next()
 
-    counter["requests"] += 1
-    time.sleep(0.2)
+    begin(1)
     capture, reason = capture_result_set(
         func(**kwargs),
         columns,
@@ -252,11 +272,17 @@ def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
     return capture
 
 
-def _collect(bs, plan, counter):
+def _collect(bs, plan, counter, progress):
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
     calendar = _query(
-        counter, bs.query_trade_dates, columns["calendar"], start_date=start, end_date=end
+        counter,
+        progress,
+        "calendar",
+        bs.query_trade_dates,
+        columns["calendar"],
+        start_date=start,
+        end_date=end,
     )
     # Validate *before* turning a response into new requests.
     days = []
@@ -276,9 +302,18 @@ def _collect(bs, plan, counter):
     directory, bars = {}, {}
     if plan["asset"] == "etf":
         for code in plan["codes"]:
-            directory[code] = _query(counter, bs.query_stock_basic, columns["directory"], code=code)
+            directory[code] = _query(
+                counter,
+                progress,
+                "security_directory",
+                bs.query_stock_basic,
+                columns["directory"],
+                code=code,
+            )
             bars[code] = _query(
                 counter,
+                progress,
+                "selected_etf_daily",
                 bs.query_history_k_data_plus,
                 columns["etf"],
                 code=code,
@@ -289,46 +324,79 @@ def _collect(bs, plan, counter):
                 adjustflag="3",
             )
     else:
-        directory = _query(counter, bs.query_stock_basic, columns["directory"], paged=True)
+        directory = _query(
+            counter,
+            progress,
+            "security_directory",
+            bs.query_stock_basic,
+            columns["directory"],
+            paged=True,
+        )
         for day in days:
             bars[day] = _query(
-                counter, bs.query_daily_history_k_AStock, columns["stock"], daily=True, date=day
+                counter,
+                progress,
+                "all_a_date_slice",
+                bs.query_daily_history_k_AStock,
+                columns["stock"],
+                daily=True,
+                date=day,
             )
     return {"calendar": calendar, "directory": directory, "bars": bars}
 
 
-def _main():
+def _main(transfer, progress):
     request = json.load(sys.stdin)
     header = {"requests": 0}
     raw = b""
     try:
-        with redirect_stdout(sys.stderr):
-            lib = _bootstrap()
-            if "probe" in request:
-                sys.__stdout__.buffer.write(_probe(request, lib))
-                return
-            with _open_public() as stream:
-                _restrict(request, lib)
-                bs = _provider(request, stream)
-                if reason := _status_reason(bs.login()):
-                    raise _Blocked(reason)
-                try:
-                    capture = _collect(bs, request["plan"], header)
-                finally:
-                    bs.logout()
-            encoded = json.dumps(
-                capture, sort_keys=True, separators=(",", ":"), allow_nan=False
-            ).encode("ascii")
-            if len(encoded) > 32 * 1024 * 1024:
-                raise _Blocked("response_too_large")
-            raw = encoded
-            header.update(size=len(raw), sha256=sha256(raw).hexdigest(), plan_id=request["plan_id"])
+        lib = _bootstrap()
+        if "probe" in request:
+            response = _probe(request, lib)
+            # Synthetic native-fd noise must reach neither private pipe.
+            os.write(1, b"synthetic ordinary stdout")
+            os.write(2, b"synthetic ordinary stderr")
+            progress.emit("terminal", 0, 0)
+            transfer.write(response)
+            return
+        progress.emit("resolve_connect", 0, 0)
+        with _open_public() as stream:
+            _restrict(request, lib)
+            bs = _provider(request, stream)
+            progress.emit("login", 0, 0)
+            if reason := _status_reason(bs.login()):
+                raise _Blocked(reason)
+            try:
+                capture = _collect(bs, request["plan"], header, progress)
+            finally:
+                progress.emit("terminal", 0, header["requests"])
+                bs.logout()
+        encoded = json.dumps(
+            capture, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("ascii")
+        if len(encoded) > 32 * 1024 * 1024:
+            raise _Blocked("response_too_large")
+        raw = encoded
+        header.update(size=len(raw), sha256=sha256(raw).hexdigest(), plan_id=request["plan_id"])
     except _Blocked as error:
         header["error"] = str(error)
     except Exception:
         header["error"] = "worker_failure"
-    sys.stdout.buffer.write(json.dumps(header).encode("ascii") + b"\n" + raw)
+    transfer.write(json.dumps(header).encode("ascii") + b"\n" + raw)
 
 
 if __name__ == "__main__":
-    _main()
+    # Duplicate the two existing pipes before sandboxing, with no new
+    # channel. Redirect *file descriptors*, not just Python print(),
+    # so import errors and native SDK diagnostics cannot flood either.
+    with (
+        os.fdopen(os.dup(1), "wb") as transfer,
+        os.fdopen(os.dup(2), "wb", buffering=0) as progress_pipe,
+    ):
+        sink = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(sink, 1)
+            os.dup2(sink, 2)
+        finally:
+            os.close(sink)
+        _main(transfer, _Progress(progress_pipe))

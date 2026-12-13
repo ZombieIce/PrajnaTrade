@@ -256,4 +256,7 @@ def acquire_daily(roots, args):
         version_id=version["version_id"],
         **binding,
     )
-    return {**report, "receipt_id": archive_pack_receipt(roots.data, report)}
+    # Transient worker observations are display-only, including on a
+    # licensed publication. They are neither evidence nor a stored receipt.
+    receipt = {k: v for k, v in report.items() if k != "source_progress"}
+    return {**report, "receipt_id": archive_pack_receipt(roots.data, receipt)}

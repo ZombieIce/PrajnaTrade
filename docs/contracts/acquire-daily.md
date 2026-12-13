@@ -39,8 +39,10 @@ logical queries before pagination. No preset securities count.
 On native macOS, `funds --check-isolation` is a **synthetic local loopback**
 check of the actual child, profile, denied new connections/listening/private
 reads and permitted preconnected stream. `sdk_probe=pinned_stream` includes
-the pinned SDK hook (no login), `not_installed` only the OS boundary. This
-does not test DNS, provider availability, fields, rights or actual markets.
+the pinned SDK hook (no login), `not_installed` only the OS boundary.
+`progress_channel=verified` means its bounded progress frame survived
+while injected ordinary native stdout and stderr did not. This does not
+test DNS, provider availability, fields, rights or actual markets.
 
 Only when permitted to access those APIs, use `funds --execute` or replace
 the main-board preview flag with `--execute`. **Default: no retention**.
@@ -196,3 +198,39 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   exit 3; invalid input, rejected evidence and damaged archives exit 2.
   Retry the same narrow task after resolving the cause. On corruption
   restore exact evidence. An incomplete attempt does not replace a version.
+
+
+### Volatile transport progress
+
+The final `--execute` JSON can include `source_progress` for each source
+attempt. The attempt number and parent-observed outcome are separate from
+`last_observation` (null if no trusted frame was available). It holds only
+a stage from the fixed list below, a stage-local page number and the number
+of data-query calls **started** in that attempt:
+
+| Role | Page |
+|---|---|
+| `resolve_connect` or `login` | 0 |
+| `calendar` | 1 |
+| `security_directory` | 1 for a selected ETF; at most 16 for the full directory |
+| `selected_etf_daily` or `all_a_date_slice` | 1 |
+| `terminal` | 0, SDK cleanup/finalization has begun; not completion |
+
+The child emits a marker before each operation on the already existing
+stderr pipe. Normal Python and native stdout/stderr are discarded; the
+original stdout pipe still carries only its length/identity/digest-checked
+payload. The telemetry pipe is capped at 4 KiB at the source and checked
+against that limit again at the parent. It accepts only complete bounded
+ASCII frames without arbitrary text, date labels, symbol names, addresses,
+credentials, hashes, prices or exception strings. A torn marker on
+timeout is ignored; prior safe observations remain visible. No progress
+marker is written to the market store or persisted in acquisition receipts.
+
+Use the last observation to locate the next diagnostic step, **not** to
+infer where a network request definitely failed or how many pages arrived.
+Even a terminal marker followed by timeout has no completed transfer.
+`transferred` means the child returned a full verified transfer envelope,
+not that normalization, coverage or permission passed. When no final
+count is available, `requests` remains null; neither progress nor partial
+stdout can publish anything. The same 35-second/two-attempt deadline,
+anonymous endpoint, source scope, SDK and permission boundaries apply.
