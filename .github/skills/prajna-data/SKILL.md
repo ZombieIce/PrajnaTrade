@@ -25,6 +25,14 @@ gaps and blocked shard. Keep successes; retry after resolving the cause.
 Do not equate publication with market coverage, PIT or Validation.
 See [snapshot contract and offline exercise](../../../docs/contracts/init-packs.md).
 
+For an **operator-only fixed daily Build**, use `prajna-data build-daily`
+with the exact version, symbols, fields, date bounds and availability cutoff.
+Use `prajna-data read-build --workspace <outer> --build <build_id>` only
+for that list or a narrower selection. Report missing or corrupt evidence;
+never select a different version as a fallback. Do not send operator rows,
+IDs or paths to Discovery. A read list is not a research authorization or
+a quality verdict. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
+
 For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
 <outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must

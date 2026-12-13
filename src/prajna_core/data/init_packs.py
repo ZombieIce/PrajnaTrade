@@ -3,7 +3,6 @@
 import json
 import re
 from hashlib import sha256
-from pathlib import Path
 
 from prajna_core.contracts.schema import sha256_text, text
 from prajna_core.data.calendar_preview import unique_sample_keys
@@ -18,28 +17,6 @@ from prajna_core.data.pack_collector import collect
 STANDARD = ("daily", "etf", "universe")
 FULL = (*STANDARD, "financial", "industry", "index", "actions", "nav")
 _LIMIT = 32 * 1024 * 1024
-
-
-def add_pack_options(command):
-    command.add_argument(
-        "--catalog", required=True, type=Path, help="Trusted local snapshot catalog"
-    )
-    command.add_argument(
-        "--preview",
-        action="store_true",
-        help="Estimate from catalog only; no snapshot reads or writes",
-    )
-    command.add_argument(
-        "--collector-port", type=int, help="Opt in to a separate HTTP collector on 127.0.0.1"
-    )
-    command.add_argument(
-        "--timeout", type=float, default=5, help="Seconds per collector attempt (0.1 to 30)"
-    )
-    selection = command.add_mutually_exclusive_group()
-    selection.add_argument("--profile", choices=("standard", "full"), default="standard")
-    selection.add_argument(
-        "--pack", action="append", choices=FULL, help="Select explicitly; repeat for more"
-    )
 
 
 def _local(path, limit):
@@ -152,6 +129,10 @@ def _load(root, args, name, shard, kind, paused):
 
 
 def initialize(data_root, args, emit):
+    if args.timeout is None:
+        args.timeout = 5
+    if args.profile is None:
+        args.profile = "standard"
     if not 0.1 <= args.timeout <= 30 or (
         args.collector_port is not None and not 1 <= args.collector_port <= 65535
     ):

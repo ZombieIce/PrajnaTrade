@@ -333,6 +333,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("init-packs", "Initialize licensed Standard, Full or selected market packages"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
+                       ("build-daily", "Pin an operator read list over one daily market version"),
+                       ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("version", "Verify one pinned market data version offline"),
                        ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
@@ -359,13 +361,35 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
         if name == "init-packs":
-            from prajna_core.data.init_packs import add_pack_options
+            from prajna_core.data.init_packs import FULL
 
-            add_pack_options(command)
+            command.allow_abbrev = False
+            command.add_argument("--catalog", type=Path, required=True, action=_SingleSourceOption,
+                                 help="Trusted local snapshot catalog")
+            command.add_argument("--preview", action="store_true", help="Estimate from catalog only; no writes")
+            command.add_argument("--collector-port", type=int, action=_SingleSourceOption,
+                                 help="Opt in to an independent collector on 127.0.0.1")
+            command.add_argument("--timeout", type=float, action=_SingleSourceOption,
+                                 help="Seconds per collector transfer (0.1 to 30; default 5)")
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--profile", choices=("standard", "full"), action=_SingleSourceOption,
+                                   help="Default: standard")
+            selection.add_argument("--pack", action="append", choices=FULL, help="Repeat for additional packages")
             continue
         if name == "import-daily":
             command.add_argument("--file", type=Path, required=True)
             command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
+            continue
+        if name in {"build-daily", "read-build"}:
+            create = name == "build-daily"
+            command.allow_abbrev = False
+            command.add_argument("--version" if create else "--build", action=_SingleSourceOption, required=True)
+            for selector in ("--symbols", "--fields"):
+                command.add_argument(selector, action=_SingleSourceOption, nargs="+", required=create)
+            for bound in ("--start", "--end"):
+                command.add_argument(bound, action=_SingleSourceOption, required=create)
+            command.add_argument("--as-of", action=_SingleSourceOption, required=create,
+                                 help="Availability cutoff with timezone")
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")
@@ -456,7 +480,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version", "minimal-etf", "init-packs"}:
+        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build", "init-packs"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
@@ -466,6 +490,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 from prajna_core.data.init_packs import initialize
 
                 report = initialize(roots.data, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+            elif args.command in {"build-daily", "read-build"}:
+                from prajna_core.data.daily_builds import build_daily, read_daily_build
+
+                selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
+                                 as_of=args.as_of)
+                if args.command == "build-daily":
+                    report = build_daily(roots.data, args.version, **selection)
+                else:
+                    report = read_daily_build(roots.data, args.build, **selection)
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 
