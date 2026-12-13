@@ -169,7 +169,9 @@ def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys,
         starts.append((now[0], timeout, json.loads(input)["plan_id"]))
         if len(starts) == 1:
             advance(39)
-            return subprocess.CompletedProcess(argv, 0, b'{"error":"disconnected","requests":4}\n')
+            return subprocess.CompletedProcess(
+                argv, 0, b'{"error":"disconnected","requests":4,"transport_disconnected":true}\n'
+            )
         advance(timeout)
         raise subprocess.TimeoutExpired(
             argv, timeout, stderr=b"prajna-acquire-progress-v1 calendar 1 1\n"
@@ -189,16 +191,21 @@ def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys,
 
 
 @pytest.mark.parametrize(
-    ("reason", "elapsed", "status"),
+    ("reason", "evidence", "elapsed", "status"),
     [
-        ("disconnected", 59.5, "partial"),  # not enough budget for the existing backoff
-        ("invalid_page", 3, "partial"),
-        ("rate_limit", 3, "paused"),
-        ("source_policy_stop", 3, "paused"),
+        ("disconnected", {"transport_disconnected": True}, 59.5, "partial"),
+        ("disconnected", {}, 3, "partial"),
+        ("disconnected", {"transport_disconnected": 1}, 3, "partial"),
+        ("disconnected", {"transport_disconnected": "true"}, 3, "partial"),
+        ("disconnected", {"transport_disconnected": True, "page_issue": "page_not_advanced"},
+         3, "partial"),
+        ("invalid_page", {"transport_disconnected": True}, 3, "partial"),
+        ("rate_limit", {"transport_disconnected": True}, 3, "paused"),
+        ("source_policy_stop", {"transport_disconnected": True}, 3, "paused"),
     ],
 )
-def test_mainboard_does_not_repeat_without_transport_recovery_budget(
-    tmp_path, capsys, monkeypatch, reason, elapsed, status
+def test_mainboard_retry_requires_both_time_and_unambiguous_transport_evidence(
+    tmp_path, capsys, monkeypatch, reason, evidence, elapsed, status
 ):
     import subprocess
     import time
@@ -210,7 +217,7 @@ def test_mainboard_does_not_repeat_without_transport_recovery_budget(
         calls.append(argv)
         now[0] += elapsed
         return subprocess.CompletedProcess(
-            argv, 0, (json.dumps({"error": reason, "requests": 3}) + "\n").encode()
+            argv, 0, (json.dumps({"error": reason, "requests": 3, **evidence}) + "\n").encode()
         )
 
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
@@ -220,8 +227,29 @@ def test_mainboard_does_not_repeat_without_transport_recovery_budget(
     assert len(calls) == report["attempts"] == 1
     assert report["status"] == status and report["reason"] == reason
     assert report["requests"] == 3
+    assert "transport_disconnected" not in json.dumps(report)
     assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
     assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_mainboard_rejects_conflicting_transport_evidence_in_worker_header(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+    import time
+
+    def ambiguous(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0,
+            b'{"error":"disconnected","requests":1,'
+            b'"transport_disconnected":false,"transport_disconnected":true}\n',
+        )
+
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("ambiguous evidence cannot retry"))
+    _controlled_worker(monkeypatch, ambiguous)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["attempts"] == 1 and report["requests"] == 1
+    assert report["reason"] == "disconnected"
 
 
 def test_mainboard_does_not_send_a_request_after_startup_exhausts_budget(
@@ -372,10 +400,20 @@ def test_ordinary_worker_failure_and_rate_limit_do_not_create_evidence(
     assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
 
 
-def test_exact_sdk_blacklist_status_stops_even_without_message():
-    result = SimpleNamespace(error_code="10001011", error_msg="")
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("10001011", "source_policy_stop"),
+        ("10001005", "rate_limit"),
+        ("10002004", "disconnected"),
+        ("10002008", "disconnected"),
+        ("10004001", "source_rejected"),
+    ],
+)
+def test_sdk_wire_status_does_not_need_or_expose_provider_text(code, expected):
+    result = SimpleNamespace(error_code=code, error_msg="")
     capture, reason = capture_result_set(result, "code", method="query_stock_basic", filters={})
-    assert capture is None and reason == "source_policy_stop"
+    assert capture is None and reason == expected
 
 
 def test_non_public_resolution_fails_before_provider_requests(tmp_path, capsys, monkeypatch):

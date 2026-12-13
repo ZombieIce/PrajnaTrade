@@ -264,7 +264,7 @@ def _attempt(request, query_limit):
         result = _launch(request)
     except subprocess.TimeoutExpired as exc:
         progress, _ = _progress_summary(exc.stderr, plan, query_limit)
-        return "timeout", None, None, progress
+        return "timeout", None, None, progress, False
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
         raise ValueError("Acquisition worker did not complete")
@@ -283,7 +283,15 @@ def _attempt(request, query_limit):
             if _page_issue_matches(issue, last, plan["asset"]):
                 progress["page_issue"] = issue
                 progress["failure_site"] = {k: last[k] for k in ("role", "page")}
-        return error, None, count, progress
+        broken_stream = (
+            error == "disconnected"
+            and count <= query_limit
+            and response.get("transport_disconnected") is True
+            and response.keys() == {"error", "requests", "transport_disconnected"}
+            # A normal dict silently collapses conflicting JSON fields.
+            and len(json.loads(header, object_pairs_hook=list)) == len(response)
+        )
+        return error, None, count, progress, broken_stream
     if not raw or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
@@ -291,7 +299,7 @@ def _attempt(request, query_limit):
         "requests": count,
     }:
         raise ValueError("Acquisition transfer integrity mismatch")
-    return None, raw, count, progress
+    return None, raw, count, progress, False
 
 
 def collect_sdk(roots, report, *, probe=False):
@@ -330,7 +338,6 @@ def collect_sdk(roots, report, *, probe=False):
             return _probe(request)
         if deadline is not None:
             request["deadline"] = deadline
-        retryable = {"disconnected", "timeout"} if deadline is None else {"disconnected"}
         report["source_progress"] = []
         report["attempts"] = 0
         error = "timeout"
@@ -338,7 +345,7 @@ def collect_sdk(roots, report, *, probe=False):
             if deadline is not None and time.monotonic() >= deadline:
                 break
             report["attempts"] = attempt
-            error, raw, count, progress = _attempt(
+            error, raw, count, progress, broken_stream = _attempt(
                 request, report["estimate"]["max_pages_per_attempt"]
             )
             report["source_progress"].append(
@@ -354,7 +361,8 @@ def collect_sdk(roots, report, *, probe=False):
             )
             if not error:
                 return raw
-            if attempt == 2 or error not in retryable:
+            retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
+            if attempt == 2 or not retry:
                 break
             if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
                 break

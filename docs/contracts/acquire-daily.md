@@ -182,9 +182,13 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   monotonic source collection budget** from before worker setup through
   startup, login, all serial pages, cleanup and transfer. A healthy
   directory session can continue beyond 35 s. A second attempt is allowed
-  only for an explicit disconnection while there is time for the 1 s
-  backoff and another attempt; it gets only the time remaining. A total
-  deadline, invalid page or provider stop does not restart the directory.
+  only with a socket-observed EOF or broken connection during the failed
+  SDK exchange, and only while there is time for the 1 s backoff and
+  another attempt; it gets only the time remaining. The SDK's generic
+  `disconnected` result alone (including idle timeouts and invalid
+  responses) is not restart evidence. Failure during cleanup does not
+  establish that an earlier exchange broke. A total deadline, invalid
+  page or provider stop does not restart the directory.
   No overlapping sessions. Per-receive socket idle remains at most 5 s,
   0.2 s spacing per data query/page, at most 16 directory pages,
   and 32 MiB socket input and serialized capture bounds per attempt.
@@ -205,6 +209,9 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   rate limits and explicit SDK account-policy stop (`source_policy_stop`)
   pause the source; wait for clearance. If known during login or a data
   query, close the stream without sending a logout or any further request.
+  If the first provider stop is reported by the ordinary logout itself,
+  end paused even after a successful capture. Do not transfer, normalize
+  or publish that capture, and do not start another session.
   No approved alternate, no mixing.
   `non_public_resolution`: system DNS did not yield a public address; stop
   and use a permitted environment with normal public resolution, never

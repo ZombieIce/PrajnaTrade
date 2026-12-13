@@ -15,6 +15,7 @@ from pathlib import Path
 _ENDPOINT = ("public-api.baostock.com", 10030)
 _PY_TREE = "0d4165e1bb0234dfba477be925db107186f6620dbf5c2688c5f307b684e5ca08"
 _POLICY_STOPS = {"rate_limit", "source_policy_stop"}
+_BROKEN_STREAM = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
 
 
 class _Progress:
@@ -36,7 +37,9 @@ class _Progress:
 
 
 class _Blocked(Exception):
-    pass
+    def __init__(self, reason, *, broken_stream=False):
+        super().__init__(reason)
+        self.broken_stream = broken_stream
 
 
 def _bootstrap():
@@ -99,7 +102,7 @@ def _probe(request, lib):
         transport = _SingleStream(stream)
         sdk = b"not_installed"
         if (Path(request["site"]) / "baostock").exists():
-            _provider(request, stream)
+            _provider(request, transport)
             from baostock.common import context
             from baostock.util import socketutil
 
@@ -131,18 +134,31 @@ class _SingleStream:
         self.stream = stream
         self.deadline = deadline
         self.remaining = 32 * 1024 * 1024
+        self.broken = False
 
     def send(self, data):
+        # One SDK send_msg exchange. A previous exchange's or logout's
+        # result must never be used as evidence for a different call.
+        self.broken = False
         if self.deadline is not None:
             self.stream.settimeout(_io_timeout(self.deadline))
-        self.stream.sendall(data)
+        try:
+            self.stream.sendall(data)
+        except _BROKEN_STREAM:
+            self.broken = True
+            raise
         return len(data)
 
     def recv(self, size):
         if self.deadline is not None:
             self.stream.settimeout(_io_timeout(self.deadline))
-        block = self.stream.recv(size)
+        try:
+            block = self.stream.recv(size)
+        except _BROKEN_STREAM:
+            self.broken = True
+            raise
         if not block:
+            self.broken = True
             raise ConnectionError("early EOF")
         self.remaining -= len(block)
         if self.remaining < 0:
@@ -153,7 +169,7 @@ class _SingleStream:
         self.stream.close()
 
 
-def _provider(request, stream):
+def _provider(request, transport):
     site = Path(request["site"])
     base = site / "baostock"
     identity = sha256()
@@ -179,7 +195,7 @@ def _provider(request, stream):
     def attach(_client, api_key):
         if api_key != "0" or hasattr(context, "default_socket"):
             raise _Blocked("source_rejected")
-        context.default_socket = _SingleStream(stream, request.get("deadline"))
+        context.default_socket = transport
 
     # Public 0.9.4 login still constructs and verifies the anonymous protocol.
     # Its connect hook accepts only our one existing socket, never a URL.
@@ -422,20 +438,26 @@ def _main(transfer, progress):
         progress.emit("resolve_connect", 0, 0)
         with _open_public(request.get("deadline")) as stream:
             _restrict(request, lib)
-            bs = _provider(request, stream)
+            transport = _SingleStream(stream, request.get("deadline"))
+            bs = _provider(request, transport)
             progress.emit("login", 0, 0)
             if reason := _status_reason(bs.login()):
-                raise _Blocked(reason)
+                raise _Blocked(reason, broken_stream=transport.broken)
             stop = False
             try:
                 capture = _collect(bs, request["plan"], header, progress)
             except _Blocked as error:
                 stop = str(error) in _POLICY_STOPS
+                error.broken_stream = transport.broken
                 raise
             finally:
                 progress.emit("terminal", 0, header["requests"])
                 if not stop:
-                    bs.logout()
+                    logout = bs.logout()
+                    # Ordinary logout may itself signal a policy stop. It
+                    # outranks both an earlier failure and a completed capture.
+                    if logout is not None and (reason := _status_reason(logout)) in _POLICY_STOPS:
+                        raise _Blocked(reason)
         encoded = json.dumps(
             capture, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("ascii")
@@ -445,6 +467,10 @@ def _main(transfer, progress):
         header.update(size=len(raw), sha256=sha256(raw).hexdigest(), plan_id=request["plan_id"])
     except _Blocked as error:
         header["error"] = str(error)
+        # SDK network status alone includes idle timeouts and decoding
+        # failures. Only this exchange's socket evidence can allow a retry.
+        if request.get("deadline") is not None and str(error) == "disconnected" and error.broken_stream:
+            header["transport_disconnected"] = True
     except Exception:
         header["error"] = "worker_failure"
     transfer.write(json.dumps(header).encode("ascii") + b"\n" + raw)
