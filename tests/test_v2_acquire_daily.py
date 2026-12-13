@@ -1,9 +1,12 @@
 """Public operator acquisition contract. No external network or market data."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from cli_helpers import assert_hex, data_report, module_cli, offline_env
+
+from prajna_core.adapters.baostock_worker import capture_result_set
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 WINDOW = ("--start", "2024-04-29", "--end", "2024-04-30")
@@ -444,6 +447,7 @@ def test_receipt_names_bounds_and_separates_reported_zero_from_halt_gap(tmp_path
 
 def test_documented_synthetic_capture_is_reproducible():
     from hashlib import sha256
+
     from cli_helpers import repo_root
 
     raw = (repo_root() / "examples" / "sdk-daily-synthetic.json").read_bytes()
@@ -538,8 +542,6 @@ def test_worker_rejects_echo_and_page_conflicts_before_capture(tmp_path, capsys,
     # Exercise the pinned SDK result-state interface without network, then
     # feed the worker's return envelope to the ordinary operator CLI.
     import subprocess
-    from types import SimpleNamespace
-    from prajna_core.adapters import _baostock_worker as worker
 
     result = SimpleNamespace(
         fields=["code"],
@@ -554,21 +556,14 @@ def test_worker_rejects_echo_and_page_conflicts_before_capture(tmp_path, capsys,
         data=[["sh.511260"]],
     )
 
-    def source(**kwargs):
-        return result
-
-    source.__name__ = "query_stock_basic"
-
     def relay(*args, **kwargs):
-        count = {"requests": 0}
-        try:
-            worker._query(count, source, "code", code="sh.511260")
-        except worker._Blocked as exc:
-            count["error"] = str(exc)
-        return subprocess.CompletedProcess(args[0], 0, json.dumps(count).encode() + b"\n")
+        _, reason = capture_result_set(
+            result, "code", method="query_stock_basic", filters={"code": "sh.511260"}
+        )
+        body = {"requests": 1, "error": reason}
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(body).encode() + b"\n")
 
     monkeypatch.setattr(subprocess, "run", relay)
-    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
     report = _run(tmp_path, capsys, ETF, "--execute", code=3)
     assert report["reason"] == "response_echo_mismatch"
     result.code = "sh.511260"
@@ -660,9 +655,7 @@ def test_only_halted_etfs_report_untradable_coverage_without_publishing(tmp_path
 
 
 @pytest.mark.parametrize("fault", [None, "stationary", "changed_capacity", "wrong_method"])
-def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
-    from types import SimpleNamespace
-    from prajna_core.adapters import _baostock_worker as worker
+def test_worker_directory_needs_a_consistent_terminal_page(fault):
 
     # BaoStock 0.9.4's returned ResultData for an uncoded basic query.
     result = SimpleNamespace(
@@ -678,7 +671,10 @@ def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
         per_page_count="2000",
     )
 
-    def advance():
+    reads = []
+
+    def advance(result):
+        reads.append(result.cur_page_num)
         if fault == "changed_capacity":
             result.per_page_count = "100"
         if fault == "wrong_method":
@@ -688,20 +684,15 @@ def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
         result.data = []
         return False
 
-    result.next = advance
-
-    def query_stock_basic():
-        return result
-
-    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
-    count = {"requests": 0}
+    capture, reason = capture_result_set(
+        result, "code", method="query_stock_basic", filters={}, advance=advance
+    )
     if fault is None:
-        accepted = worker._query(count, query_stock_basic, "code", paged=True)
-        assert accepted["error_code"] == "0" and len(accepted["rows"]) == 2000
+        assert reason is None
+        assert capture["error_code"] == "0" and len(capture["rows"]) == 2000
     else:
-        with pytest.raises(worker._Blocked, match="invalid_page"):
-            worker._query(count, query_stock_basic, "code", paged=True)
-    assert count["requests"] == 2
+        assert capture is None and reason == "invalid_page"
+    assert reads == ["1"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -789,8 +780,6 @@ def test_normal_zero_volume_session_does_not_erase_previous_actual_trade(tmp_pat
 
 def test_directory_code_name_echo_cannot_narrow_requested_population(tmp_path, capsys, monkeypatch):
     import subprocess
-    from types import SimpleNamespace
-    from prajna_core.adapters import _baostock_worker as worker
 
     def query_stock_basic():
         return SimpleNamespace(
@@ -807,15 +796,13 @@ def test_directory_code_name_echo_cannot_narrow_requested_population(tmp_path, c
         )
 
     def relay(*args, **kwargs):
-        count = {"requests": 0}
-        try:
-            worker._query(count, query_stock_basic, "code", paged=True)
-        except worker._Blocked as exc:
-            count["error"] = str(exc)
-        return subprocess.CompletedProcess(args[0], 0, json.dumps(count).encode() + b"\n")
+        _, reason = capture_result_set(
+            query_stock_basic(), "code", method="query_stock_basic", filters={}
+        )
+        body = {"requests": 1, "error": reason}
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(body).encode() + b"\n")
 
     monkeypatch.setattr(subprocess, "run", relay)
-    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "response_echo_mismatch"
     assert not (tmp_path / "PrajnaData").exists()

@@ -154,64 +154,82 @@ def _provider(request, stream):
     return bs
 
 
-def _status(result):
+def _status_reason(result):
     code = result.error_code
     if code in {"10001005", "10004016", "429"} or any(
         token in result.error_msg.lower()
         for token in ("频繁", "限流", "rate limit", "too many", "上限")
     ):
-        raise _Blocked("rate_limit")
+        return "rate_limit"
     if code.startswith("10002"):
-        raise _Blocked("disconnected")
-    if code != "0":
-        raise _Blocked("source_rejected")
+        return "disconnected"
+    return None if code == "0" else "source_rejected"
 
 
-def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
-    counter["requests"] += 1
-    time.sleep(0.2)
-    result = func(**kwargs)
-    _status(result)
+def capture_result_set(result, columns, *, method, filters, daily=False, advance=None):
+    """Verify supplied SDK state. The optional callback alone may fetch a next page."""
+    if reason := _status_reason(result):
+        return None, reason
     if result.fields != columns.split(","):
-        raise _Blocked("columns_changed")
+        return None, "columns_changed"
     fixed_fields = ("code", "frequency", "adjustflag", "start_date", "end_date")
     # The SDK exposes these from the initial response for the requests
     # that declare them. Daily All-A has no SDK echo of the day; check
     # every row against that date in the operator decoder instead.
-    if any(getattr(result, key, None) != kwargs[key] for key in fixed_fields if key in kwargs):
-        raise _Blocked("response_echo_mismatch")
-    if func.__name__ == "query_stock_basic":
-        if getattr(result, "code", None) != kwargs.get("code", "") or getattr(
+    if any(getattr(result, key, None) != filters[key] for key in fixed_fields if key in filters):
+        return None, "response_echo_mismatch"
+    if method == "query_stock_basic":
+        if getattr(result, "code", None) != filters.get("code", "") or getattr(
             result, "code_name", None
-        ) != kwargs.get("code_name", ""):
-            raise _Blocked("response_echo_mismatch")
+        ) != filters.get("code_name", ""):
+            return None, "response_echo_mismatch"
     # ResultData.next() only refreshes these page fields; initial code,
     # date range, and column fields are not exposed per later page.
     capacity = 20000 if daily else 2000
     rows = []
     for page in range(1, 17):
         if (
-            result.method != func.__name__
+            result.method != method
             or result.user_id != "anonymous"
             or result.cur_page_num != str(page)
             or result.per_page_count != str(capacity)
             or not isinstance(result.data, list)
             or len(result.data) > capacity
         ):
-            raise _Blocked("invalid_page")
+            return None, "invalid_page"
         rows.extend(result.data)
         if len(result.data) < capacity:
             break
-        if not paged or page == 16:
-            raise _Blocked("invalid_page")
+        if advance is None or page == 16:
+            return None, "invalid_page"
+        advanced = advance(result)
+        if reason := _status_reason(result):
+            return None, reason
+        if result.cur_page_num != str(page + 1) or advanced != bool(result.data):
+            return None, "invalid_page"
+    return {"error_code": "0", "fields": result.fields, "rows": rows}, None
+
+
+def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
+    def advance(result):
         result.cur_row_num = len(result.data)
         counter["requests"] += 1
         time.sleep(0.2)
-        advanced = result.next()
-        _status(result)
-        if result.cur_page_num != str(page + 1) or advanced != bool(result.data):
-            raise _Blocked("invalid_page")
-    return {"error_code": "0", "fields": result.fields, "rows": rows}
+        return result.next()
+
+    counter["requests"] += 1
+    time.sleep(0.2)
+    capture, reason = capture_result_set(
+        func(**kwargs),
+        columns,
+        method=func.__name__,
+        filters=kwargs,
+        daily=daily,
+        advance=advance if paged else None,
+    )
+    if reason:
+        raise _Blocked(reason)
+    return capture
 
 
 def _collect(bs, plan, counter):
@@ -272,7 +290,8 @@ def _main():
             with _open_public() as stream:
                 _restrict(request, lib)
                 bs = _provider(request, stream)
-                _status(bs.login())
+                if reason := _status_reason(bs.login()):
+                    raise _Blocked(reason)
                 try:
                     capture = _collect(bs, request["plan"], header)
                 finally:

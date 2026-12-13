@@ -48,7 +48,7 @@ def _profile(libraries):
 
 
 def _launch(request, pass_fds=()):
-    worker = Path(__file__).with_name("_baostock_worker.py").resolve(strict=True)
+    worker = Path(__file__).with_name("baostock_worker.py").resolve(strict=True)
     return subprocess.run(
         [sys.executable, "-I", "-S", "-B", str(worker)],
         input=canonical_json(request).encode("ascii"),
