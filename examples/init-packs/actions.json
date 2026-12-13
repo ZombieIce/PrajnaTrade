@@ -1,0 +1,16 @@
+{
+  "schema": "cn-fields-v1",
+  "data_kind": "synthetic",
+  "source": "synthetic-actions",
+  "license": {"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at": "2026-11-28T09:00:00+08:00",
+  "price_basis": "reported_snapshot",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {"dividend":"CNY/share"},
+  "calendar": {"2026-11-25":["SSE","SZSE"],"2026-11-26":["SSE","SZSE"],"2026-11-27":["SSE","SZSE"],"2026-11-28":[]},
+  "securities": {"000066":{"board":"main","delisting":null,"delisting_announced_at":null,"exchange":"SZSE","listing":"2026-11-25","security_type":"stock"}},
+  "pack": "actions",
+  "convention": "reported-per-share-v1",
+  "observations": [{"available_at":"2026-11-25T18:00:00+08:00","date":"2026-11-25","field":"dividend","symbol":"000066","value":"0.005"}]
+}

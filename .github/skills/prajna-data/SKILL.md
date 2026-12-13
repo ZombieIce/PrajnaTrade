@@ -15,6 +15,16 @@ another version or expose raw data to Discovery. Publication is not coverage,
 Validation or provider certification. See the [contract and synthetic
 example](../../../docs/contracts/daily-import.md).
 
+For **Standard, Full or selected initialization** without a strategy, use
+`prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
+Confirm scope, license, independent hashes and estimate before dropping
+`--preview`. Standard is the default; choose `--profile full` or repeat
+`--pack <type>`. Do not start collectors, enable a port or use paid services
+implicitly. Report each actual source, fallback, kind, first/last observation,
+gaps and blocked shard. Keep successes; retry after resolving the cause.
+Do not equate publication with market coverage, PIT or Validation.
+See [snapshot contract and offline exercise](../../../docs/contracts/init-packs.md).
+
 For an **operator-only fixed daily Build**, use `prajna-data build-daily`
 with the exact version, symbols, fields, date bounds and availability cutoff.
 Use `prajna-data read-build --workspace <outer> --build <build_id>` only
