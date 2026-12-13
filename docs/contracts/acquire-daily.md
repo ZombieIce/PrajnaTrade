@@ -224,15 +224,21 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
 
 ### Exit 2 diagnostics
 
-After argument parsing, an `acquire-daily` error report contains only
-`{"status":"error","stage":"acquire-daily","error":"<code>"}`.
-The code identifies the rejecting check. It cannot establish a provider
-cause. Exception text, worker output and private identifiers are omitted.
+After argument parsing, an `acquire-daily` rejection exits with code 2
+and writes only `{"status":"error","stage":"acquire-daily","error":"<code>"}`
+to stdout. Check for this error before reading plan or retention fields.
+An `argparse` usage error also exits with code 2 but prints usage and a
+diagnostic to stderr instead.
+
+The code identifies the rejecting check. It says nothing about coverage,
+retention, whether a network request reached the provider or the cause
+of any provider failure. Exception text, worker output and private
+identifiers are omitted.
 
 | Code | Check |
 |---|---|
 | `plan_rejected`, `permission_rejected`, `fixture_rejected` | Request scope, archive confirmation or synthetic input, respectively |
-| `isolation_unavailable` | Private roots overlap interpreter libraries or the isolation probe failed |
+| `isolation_unavailable` | Private roots overlap interpreter libraries or the isolation probe failed (including timeout or I/O failure) |
 | `worker_incomplete` | Worker exit, missing frame separator or frame size limit |
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
 | `worker_count_invalid` | Missing, non-integer or out-of-range request count |

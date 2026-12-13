@@ -1,6 +1,7 @@
 """Public operator acquisition contract. No external network or market data."""
 
 import json
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 
 import pytest
@@ -84,6 +85,18 @@ def _run(root, capsys, args, *options, code=0):
     return data_report(root, capsys, "acquire-daily", *args, *options, code=code)
 
 
+def _worker_output(request, raw, *, requests):
+    from hashlib import sha256
+
+    header = {
+        "size": len(raw),
+        "sha256": sha256(raw).hexdigest(),
+        "plan_id": json.loads(request)["plan_id"],
+        "requests": requests,
+    }
+    return json.dumps(header).encode() + b"\n" + raw
+
+
 def _controlled_worker(monkeypatch, response, *, spawn=None):
     # Model the external worker process, not its parser or the CLI.
     import subprocess
@@ -126,23 +139,15 @@ def test_mainboard_uses_one_deadline_instead_of_the_old_attempt_cutoff(
 ):
     import subprocess
     import time
-    from hashlib import sha256
 
     now = [100.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def completed(argv, *, input, timeout, **kwargs):
-        request = json.loads(input)
         assert timeout == 58  # includes two seconds spent starting the process
         now[0] = 100 + elapsed  # several valid serial responses later
-        raw = json.dumps(_board()).encode()
-        envelope = {
-            "size": len(raw),
-            "sha256": sha256(raw).hexdigest(),
-            "plan_id": request["plan_id"],
-            "requests": 4,
-        }
-        return subprocess.CompletedProcess(argv, 0, json.dumps(envelope).encode() + b"\n" + raw)
+        output = _worker_output(input, json.dumps(_board()).encode(), requests=4)
+        return subprocess.CompletedProcess(argv, 0, output)
 
     _controlled_worker(monkeypatch, completed, spawn=lambda: now.__setitem__(0, 102))
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
@@ -287,17 +292,10 @@ def test_mainboard_worker_rejection_is_a_closed_diagnosis(
 
 def test_mainboard_verified_transfer_can_fail_normalization(tmp_path, capsys, monkeypatch):
     import subprocess
-    from hashlib import sha256
 
     def respond(argv, *, input, **kwargs):
-        raw = b'{"unexpected":"private marker"}'
-        header = {
-            "plan_id": json.loads(input)["plan_id"],
-            "requests": 4,
-            "size": len(raw),
-            "sha256": sha256(raw).hexdigest(),
-        }
-        return subprocess.CompletedProcess(argv, 0, json.dumps(header).encode() + b"\n" + raw)
+        output = _worker_output(input, b'{"unexpected":"private marker"}', requests=4)
+        return subprocess.CompletedProcess(argv, 0, output)
 
     _controlled_worker(monkeypatch, respond)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
@@ -508,6 +506,29 @@ def test_non_public_resolution_fails_before_provider_requests(tmp_path, capsys, 
     report = _run(tmp_path, capsys, ETF, "--execute", code=3)
     assert report["reason"] == "non_public_resolution"
     assert report["requests"] == 0 and report["attempts"] == 1
+
+
+@pytest.mark.isolation
+@pytest.mark.parametrize(
+    "failure", [TimeoutExpired("private marker", 35), OSError("private marker")]
+)
+def test_isolation_probe_failure_stops_with_a_closed_diagnosis(
+    tmp_path, capsys, monkeypatch, failure
+):
+    from unittest.mock import Mock
+
+    from prajna_core.data.cli import main
+
+    probe = Mock(side_effect=failure)
+    monkeypatch.setattr("subprocess.run", probe)
+    assert main(["acquire-daily", "--workspace", str(tmp_path), *ETF, "--check-isolation"]) == 2
+    probe.assert_called_once()
+    output = capsys.readouterr()
+    assert not output.err
+    assert json.loads(output.out) == {
+        "status": "error", "stage": "acquire-daily", "error": "isolation_unavailable"
+    }
+    assert not (tmp_path / "PrajnaData").exists()
 
 
 @pytest.mark.isolation
@@ -1380,21 +1401,12 @@ def test_progress_relay_ignores_unapproved_fields_pages_and_trailing_text(
 
 def test_positive_captured_output_unchanged_with_sanitized_progress(tmp_path, capsys, monkeypatch):
     import subprocess
-    from hashlib import sha256
 
-    def captured(*args, **kwargs):
-        request = json.loads(kwargs["input"])
-        raw = json.dumps(_invented()).encode()
-        envelope = {
-            "size": len(raw),
-            "sha256": sha256(raw).hexdigest(),
-            "plan_id": request["plan_id"],
-            "requests": 7,
-        }
+    def captured(argv, *, input, **kwargs):
         return subprocess.CompletedProcess(
-            args[0],
+            argv,
             0,
-            json.dumps(envelope).encode() + b"\n" + raw,
+            _worker_output(input, json.dumps(_invented()).encode(), requests=7),
             stderr=b"prajna-acquire-progress-v1 terminal 0 7\n",
         )
 

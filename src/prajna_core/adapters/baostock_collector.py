@@ -339,7 +339,10 @@ def collect_sdk(roots, report, *, probe=False):
             "plan_id": report["plan_id"],
         }
         if probe:
-            return _probe(request)
+            try:
+                return _probe(request)
+            except (subprocess.TimeoutExpired, OSError):
+                raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE) from None
         if deadline is not None:
             request["deadline"] = deadline
         report["source_progress"] = []
