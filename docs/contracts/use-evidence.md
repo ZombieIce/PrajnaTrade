@@ -77,6 +77,12 @@ testing a non-decision extract for decision use, e.g.
 access to review, valuation or label data. Asking for retrospective prices
 directly as a decision input remains an error.
 
+An explicit listing or issuer mismatch invalidates just the requested
+join (L4): the filing-dependent formula, or the action review with that
+reported version. An absent identity is unresolved (L3). Do not transfer
+that finding to a market cap independent of filings, another issuer or an independent review
+that did not request the conflicting source.
+
 ## Read the result
 
 Exit 0 / completed means the **assessment** ran, including L3 and L4.

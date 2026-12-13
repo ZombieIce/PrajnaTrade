@@ -312,3 +312,29 @@ def test_bad_total_is_invalid_for_every_consuming_ratio_but_not_margin(tmp_path,
         assert any(f["reason"] == "nonpositive_total_shares" and f["impact"] == "invalid"
                    for f in rows[name]["findings"])
     assert rows["net_margin_ytd"]["available"] and rows["net_margin_ytd"]["evidence_level"] == "L1"
+
+
+@pytest.mark.parametrize("conflict,reason,level", [
+    (True, "identity_conflict", "L4"),
+    (False, "missing_filing_identity", "L3"),
+])
+def test_grade_distinguishes_conflicting_and_missing_filing_identity(tmp_path, capsys, conflict, reason, level):
+    filings = json.loads(FILINGS.read_text())
+    filings["observations"][0]["audit"] = {
+        "through": "2024-04-29T16:00:00+08:00", "reference": "independent-audit",
+    }
+    if conflict:
+        filings["securities"]["000004"]["listing"] = "2024-04-25"
+    else:
+        del filings["securities"]["000004"]
+        filings["observations"].pop()
+    report = _query(tmp_path, capsys, filings, "--fields", "net_margin_ytd", "ps_annual",
+                    "total_market_cap", "--assess-use", "decision")
+    rows = {(r["symbols"][0], r["decision"]): r for r in report["assessments"]}
+    for formula in ("net_margin_ytd", "ps_annual"):
+        row = rows["000004", formula]
+        assert not row["available"] and row["evidence_level"] == level
+        assert row["findings"][0]["reason"] == reason
+    cap = rows["000004", "total_market_cap"]
+    assert cap["available"] and cap["evidence_level"] == "L3"  # unverified event coverage only
+    assert rows["600083", "net_margin_ytd"]["evidence_level"] == "L1"

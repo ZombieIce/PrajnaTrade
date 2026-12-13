@@ -80,7 +80,8 @@ def assess_indicators(report, purpose):
                     if reason in ("nonpositive_total_shares", "exceeds_total_shares"):
                         findings.append(finding(reason, impact="invalid", dependency=key))
                 if not any(f["reason"] == item["reason"] for f in findings):
-                    impact = "invalid" if item["reason"] == "zero_denominator" else "unknown"
+                    invalid = item["reason"] in ("zero_denominator", "identity_conflict")
+                    impact = "invalid" if invalid else "unknown"
                     findings.append(finding(item["reason"], impact=impact))
             if "raw_close" in dependencies and not report["event_coverage_verified"]:
                 findings.append(finding("event_coverage_unverified"))
@@ -111,7 +112,8 @@ def assess_action(report, purpose, *, separate_cash):
         findings.append(finding("retrospective_not_decision_evidence", impact="invalid"))
     available = report["return"] is not None
     if not available:
-        findings.append(finding(report["reason"]))
+        impact = "invalid" if report["reason"] == "reported_identity_conflict" else "unknown"
+        findings.append(finding(report["reason"], impact=impact))
     elif uses_terms and report.get("reported_cash_check") != "PASS":
         findings.append(finding("independent_terms_unverified"))
     else:

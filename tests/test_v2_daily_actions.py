@@ -191,7 +191,25 @@ def test_reported_actions_version_only_corroborates_the_ex_date_in_review(tmp_pa
                              "total_return", "review", code=3)
             assert mismatch["reason"] == "reported_identity_conflict"
             assert mismatch["reported_cash_check"] == "BLOCKED" and mismatch["return"] is None
+            review = _view(tmp_path, capsys, options, "total_return", "review", "--assess-use", "review")
+            assert review["evidence_level"] == "L3" and review["assessments"][0]["available"]
+            conflict = _view(tmp_path, capsys, [*other_listing, "--reported-version", version],
+                             "total_return", "review", "--assess-use", "review")
+            row, = conflict["assessments"]
+            assert not row["available"] and row["evidence_level"] == "L4"
+            assert row["findings"] == [{"reason": "reported_identity_conflict", "impact": "invalid"}]
         assert _view(tmp_path, capsys, options, code=2)["status"] == "error"
+
+    bars = _fixture("bars-")
+    bars["securities"]["000067"] = bars["securities"].pop("000066")
+    for row in bars["daily"] + bars["status"]:
+        row["symbol"] = "000067"
+    other = _request(tmp_path, capsys, dict(_fixture(""), symbol="000067"), bars)
+    missing = _view(tmp_path, capsys, [*other, "--reported-version", version],
+                    "total_return", "review", "--assess-use", "review")
+    row, = missing["assessments"]
+    assert not row["available"] and row["evidence_level"] == "L3"
+    assert row["findings"][0]["reason"] == "missing_reported_identity"
 
 
 def test_stale_receipt_missing_close_and_unknown_full_history_remain_blocked(tmp_path, capsys):
