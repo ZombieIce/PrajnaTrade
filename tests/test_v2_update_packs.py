@@ -300,3 +300,32 @@ def test_calendar_already_ahead_of_bars_does_not_hide_long_outage(tmp_path, caps
         _run(tmp_path, capsys, "version", "--version", repaired["version_id"])["counts"]["daily"]
         == 60
     )
+
+
+def test_composed_version_keeps_source_and_receipt_references_after_backup_restore(
+    tmp_path, capsys
+):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    report = _update(tmp_path, capsys, base, _snapshot(5, 12))
+    version = report["version_id"]
+    archive = str(tmp_path / "backup")
+    backup = _run(tmp_path, capsys, "storage", "backup", "--to", archive)
+    assert len(backup["version_inputs"][version]["sources"]) == 2
+    assert set(backup["receipt_versions"][report["receipt_id"]]) == {
+        base,
+        report["patch_version"],
+        version,
+    }
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    _run(
+        restored,
+        capsys,
+        "storage",
+        "restore",
+        "--from",
+        archive,
+        "--sha256",
+        backup["snapshot_sha256"],
+    )
+    assert _run(restored, capsys, "version", "--version", version)["counts"]["daily"] == 13
