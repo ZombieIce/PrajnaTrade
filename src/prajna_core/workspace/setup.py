@@ -14,12 +14,15 @@ from .preflight import isolation_precheck
 from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
 from .storage import pending_storage, private_storage
 from .upgrade import (
-    BASE_SKILLS,
     CLIENTS,
-    LEGACY,
+    DISCOVERY,
+    OLD_RESEARCH,
+    OPERATORS,
+    RETIRED_ROUTES,
     RETRO,
     V2_SKILLS,
     activate,
+    discovery_upgrade,
     registrations,
     release_directory,
     safe_directory,
@@ -127,8 +130,12 @@ def _skill_names(roots: WorkspaceRoots, *, retro: bool = False) -> tuple[str, ..
     sources = roots.platform / ".github/skills"
     safe_directory(sources)
     saved = read_workspace_state(roots.root).get("installation", {}).get("skills", [])
-    # Historical pins may predate both new operator skills.
-    defaults = V2_SKILLS if any((sources / name).exists() for name in V2_SKILLS[3:]) else BASE_SKILLS
+    defaults = V2_SKILLS
+    # Repair and verification follow the pinned generation, never a new release by accident.
+    if not (sources / DISCOVERY).exists() and (sources / OLD_RESEARCH).exists():
+        defaults = ("prajna-data", OLD_RESEARCH, "prajna-define")
+        if any((sources / name).exists() for name in OPERATORS):
+            defaults += OPERATORS
     return (*defaults, RETRO) if retro or RETRO in saved else defaults
 
 
@@ -446,7 +453,8 @@ def upgrade(args: argparse.Namespace) -> dict:
         "from_revision": state["revision"],
         "to_revision": args.revision,
         "register": list(names),
-        "remove": [str(link) for link in changes if link.name == LEGACY],
+        "remove": [str(link) for link in changes if link.name in RETIRED_ROUTES],
+        "discovery": discovery_upgrade(roots, changes),
         "preserve": roots.to_json(),
         "new_generation_under": str(release_directory(roots)),
         "repair_storage": list(map(str, pending)),

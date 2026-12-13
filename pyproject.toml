@@ -30,6 +30,7 @@ prajnatrade-agent = "prajnatrade.cli:agent_main"
 prajna-validation = "prajna_core.governance.cli:main"
 prajna-shadow = "prajna_core.shadow.cli:main"
 prajna-data = "prajna_core.data.cli:main"
+prajna-discovery = "prajna_core.discovery:main"
 prajna-setup = "prajna_core.workspace.setup:main"
 
 [tool.setuptools.packages.find]

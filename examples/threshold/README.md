@@ -22,7 +22,7 @@ list. It needs the daily `observed_union` inputs, not an authority replay.
    points**, not fractions. From the external workspace run:
 
    ```sh
-   prajna-data discover --strategy etf_daily --cycle <cycle_id> \
+   prajna-discovery run --strategy etf_daily --cycle <cycle_id> \
      --variant pct5_rebalance --run trial_05
    ```
 

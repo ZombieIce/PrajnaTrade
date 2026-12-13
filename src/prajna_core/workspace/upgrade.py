@@ -10,10 +10,12 @@ from .migration import ManifestEdit
 from .roots import WorkspaceRoots
 
 CLIENTS = (".agents", ".github")
-BASE_SKILLS = ("prajna-data", "prajna-research", "prajna-define")
-V2_SKILLS = (*BASE_SKILLS, "prajna-validation", "prajna-shadow")
+DISCOVERY = "prajna-discovery"
+OLD_RESEARCH = "prajna-research"
+OPERATORS = ("prajna-validation", "prajna-shadow")
+V2_SKILLS = ("prajna-data", DISCOVERY, "prajna-define", *OPERATORS)
 RETRO = "prajna-retro"
-LEGACY = "prajnatrade-research"
+RETIRED_ROUTES = (OLD_RESEARCH, "prajnatrade-research")
 
 
 def safe_directory(path: Path) -> None:
@@ -63,7 +65,7 @@ def registrations(roots: WorkspaceRoots, state: dict, retro: bool) -> tuple[tupl
     for client in CLIENTS:
         directory = roots.root / client / "skills"
         safe_directory(directory)
-        for name in (*V2_SKILLS, RETRO, LEGACY):
+        for name in (*V2_SKILLS, RETRO, *RETIRED_ROUTES):
             link = directory / name
             saved = (old / name / "SKILL.md").is_file() if registered is None else name in registered
             target = os.path.relpath(old / name, directory)
@@ -79,6 +81,27 @@ def registrations(roots: WorkspaceRoots, state: dict, retro: bool) -> tuple[tupl
                 raise ValueError(f"Skill path conflict: {link}; preserve user registration")
             changes[link] = managed.get(link)
     return names, changes
+
+
+def discovery_upgrade(roots: WorkspaceRoots, changes: dict) -> dict:
+    """Distinguish active release capabilities from client links owned by the user."""
+    sources = roots.platform / ".github/skills"
+    custom = []
+    for client in CLIENTS:
+        for name in RETIRED_ROUTES:
+            link = roots.root / client / "skills" / name
+            if link not in changes and (link.is_symlink() or link.exists()):
+                custom.append(str(link))
+    return {
+        "current": DISCOVERY if (sources / DISCOVERY / "SKILL.md").is_file() else OLD_RESEARCH,
+        "target": DISCOVERY,
+        "preserved_custom_links": custom,
+        "guidance": (
+            "prajna-discovery replaces prajna-research for V2; prajnatrade-research is V1 only. "
+            "Review custom registrations separately. After activation use the new environment "
+            "and reopen both clients. Keep previous_state for archived runs and locked replays."
+        ),
+    }
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -109,7 +132,7 @@ def activate(
                     raise ValueError(f"Registration changed during upgrade: {link}")
                 link.unlink()
                 undo.callback(_restore, link, old, None)
-            if link.name != LEGACY:
+            if link.name not in RETIRED_ROUTES:
                 target = os.path.relpath(staged.platform / ".github/skills" / link.name, link.parent)
                 link.symlink_to(target, target_is_directory=True)
                 undo.callback(_restore, link, None, target)

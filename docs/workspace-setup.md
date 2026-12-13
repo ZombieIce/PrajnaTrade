@@ -67,7 +67,7 @@ diagnostics show both commits. Only an explicit upgrade activates a new pin.
 Run `prajna-setup init` again to fill missing infrastructure and resynchronize
 the locked environment. It uses recorded roots and pins and preserves strategy,
 data and unrelated user files. It never replaces conflicting skill directories.
-Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-research`,
+Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-discovery`,
 `prajna-validation` and `prajna-shadow` in both clients. Pass `--with-retro` to
 include `prajna-retro`. Older pins may predate both operator skills. Native
 `ml4t-*` and `a-stock-data` skills remain environment-provided. The standalone
@@ -104,9 +104,15 @@ Confirmation installs in a **new** private `.prajna/releases/<sha>-<generation>/
 checkout and environment using the recorded repository and locked dependencies.
 The original checkout, Python scripts with their absolute prefixes, uv.lock,
 strategy compute locks, Builds and trusted receipts stay in place. A previously
-managed retro registration is retained. Only an exact setup-created relative V1
-link is removed. Other V1 registrations and unrelated files are left alone;
-a conflicting V2 registration blocks the change. Missing private directories
+managed retro registration is retained. In the preview, `discovery.current`
+identifies the pinned Skill and `discovery.target` the intended one. Older pins
+may still have `prajna-research`; verify/repair follow that pin, not the latest
+checkout. Upgrade replaces that route with `prajna-discovery`. The frozen V1
+`prajnatrade-research` remains in the checkout for [legacy use](legacy-v1-cli.md)
+only. The `remove` list contains only exact setup-managed relative links for
+these two old names. Review `discovery.preserved_custom_links` separately; setup
+never overwrites those user registrations. A collision at a new V2 destination
+blocks activation. Missing private directories
 and mode repairs are listed in preview and applied additively as in repair.
 
 After activation, `.prajna/workspace.json` is authoritative. Do **not** assume
@@ -119,6 +125,22 @@ ACTIVE=$(python3 -c 'import json; print(json.load(open(".prajna/workspace.json")
 source "$ACTIVE/bin/activate"
 env -u PYTHONPATH "$ACTIVE/bin/prajna-setup" verify --require-isolation
 ```
+
+Reopen both clients. To resume strategy exploration in the same workspace,
+substitute the original strategy ID and inspect the operator index first:
+
+```sh
+prajna-discovery runs --strategy etf_daily
+prajna-discovery progress --batches
+```
+
+Use `prajna-discovery run` with the same arguments as the earlier
+`prajna-data discover` (still available for existing callers). For interrupted
+[scans](contracts/discovery-scans.md#bounded-scheduling-progress-and-recovery)
+append `--resume` to the original grid request, keeping its cycle, package,
+costs, environment and policy. A different plan is rejected. For a completed
+run, inspect its original receipt; do not overwrite it or invent a cycle for
+a pre-cycle archive. Neither lookup nor resume authorizes Validation or Shadow.
 
 Follow `previous_state` in the receipt for the old full revision, runtime and
 data roots. It points to the original metadata bytes (including earlier links

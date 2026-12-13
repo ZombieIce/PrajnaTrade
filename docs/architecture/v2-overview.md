@@ -10,7 +10,7 @@
    ├── src/prajnatrade/            # Frozen V1 reference & verified A-share engine
    ├── examples/strategies/
    │   └── demo_template/        # Synthetic-only template strategy for CI & docs
-   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 define/data/research/validation/shadow; optional retro)
+   ├── .github/skills/             # Project skills (frozen V1 prajnatrade-research/ + V2 define/data/discovery/validation/shadow; optional retro)
    │                               # Upstream ml4t-* & a-stock-data reside in user/env skills outside repo
    └── docs/ & tests/
 
@@ -150,7 +150,7 @@ slippage fill requires dated band evidence.
 `value_unknown_sessions(equity_curve, valuation_marks)` applies provisional
 marks only to already-held positions; no orders, cash or price series change.
 Development exposes marks only when both the date and the source observation
-are inside its cut. `discover` uses the existing macOS OS isolation, with only
+are inside its cut. `prajna-discovery run` uses the existing macOS OS isolation, with only
 the selected Development snapshot, the matching published Recall partition,
 and its own writable research-run directory. Raw evidence, full history and
 Trailing are not mounted. Synthetic loopback fixtures establish workflow
@@ -162,7 +162,7 @@ real five-ETF acceptance result.
 1. **Research Layer:** The default [workspace](../workspace-setup.md) registers five V2 skills:
    - [prajna-define](../../.github/skills/prajna-define/SKILL.md): preview defaults and their sources, confirm a cash-only starter. No market reads.
    - [prajna-data](../../.github/skills/prajna-data/SKILL.md): acquire evidence, disclose gaps and materialize Discovery 数据.
-   - [prajna-research](../../.github/skills/prajna-research/SKILL.md): compare variants on that projection. ML4T can support exploration.
+   - [prajna-discovery](../../.github/skills/prajna-discovery/SKILL.md): compare variants on that projection. ML4T can support exploration.
    - [prajna-validation](../../.github/skills/prajna-validation/SKILL.md): authorized operator freeze, replay, report and human admission.
    - [prajna-shadow](../../.github/skills/prajna-shadow/SKILL.md): update an admitted simulated account. Keep replay separate from forward returns.
 
@@ -184,7 +184,7 @@ real five-ETF acceptance result.
 | 6. Paper Trade | Human Admission → Shadow Live | Observed: both complete, explainable results and a receipt allow human approval without a performance gate. Each approved version has separate replay and forward ledgers. Replay is not forward evidence. |
 | 7. Live | **Disabled** | Real broker orders prohibited |
 
-On the authority route only, typed A-share comparison (`prajna-data discover --strategy ...`) requires a
+On the authority route only, typed A-share comparison (`prajna-discovery run --strategy ...`) requires a
 versioned Development execution-evidence projection. A normal data sync
 materializes the current format from verified sources; it does not rewrite
 older artifacts or prior receipts. Historical projections remain readable for

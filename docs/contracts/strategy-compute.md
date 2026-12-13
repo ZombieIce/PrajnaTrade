@@ -27,7 +27,7 @@ metadata, not market evidence or proof of executable isolation.
   with the same lock shares only read-only files, never process memory.
   Keep the lock directory (including `lock.json`) and original interpreter
   when upgrading or backing up a workspace.
-- `prajna-data discover --strategy <id>` prepares platform-only resolutions
+- `prajna-discovery run --strategy <id>` prepares platform-only resolutions
   automatically. When using external wheels, pass the supplied
   `--environment-lock <sha256>`. This option also works on `prepare` to
   verify an old lock without resolving dependencies. A missing, writable,
@@ -75,7 +75,7 @@ slowest day and total elapsed seconds, CPU, sampled peak RSS and budgets).
 Do not mix local timings into the comparison, research identity or frozen
 Validation evidence.
 
-Configure optional operator limits on `prajna-data discover --strategy` or
+Configure optional operator limits on `prajna-discovery run --strategy` or
 `prajna-validation run` with
 `--worker-limits '{"init_seconds":150,"wall_seconds":15,"total_seconds":900}'`.
 The same field names are available on `RunnerLimits` in trusted Python.

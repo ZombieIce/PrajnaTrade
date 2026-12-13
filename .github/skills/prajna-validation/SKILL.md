@@ -35,7 +35,7 @@ research cycle and compute lock. Use the operator entry point from the
 pinned environment (`python -m prajna_core.governance.cli` also works):
 
 ```bash
-prajna-data runs --strategy etf_daily --variant pct5_rebalance
+prajna-discovery runs --strategy etf_daily --variant pct5_rebalance
 prajna-validation freeze --strategy etf_daily --run <exact-run>
 prajna-validation run --candidate <candidate-digest> --authorization-id <operator-use-id>
 prajna-validation report --receipt <validation-receipt-id-or-blocked-report-id>
@@ -43,7 +43,7 @@ prajna-validation report --receipt <validation-receipt-id-or-blocked-report-id>
 
 Repeating the same freeze is safe. If an equivalent candidate is already
 bound to a different run, freeze stops (exit 2). Check the reported original
-run, variant and comparison digest against `prajna-data runs`. Do not treat
+run, variant and comparison digest against `prajna-discovery runs`. Do not treat
 the selected run as frozen or silently substitute the earlier one.
 
 Stop after freeze unless the operator explicitly authorized Validation.

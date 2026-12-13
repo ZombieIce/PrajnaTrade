@@ -33,6 +33,15 @@ without optional dependencies and constructs a native ML4T DataFeed when
 `scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
+For #220, `tests/test_workspace_setup.py` installs a synthetic offline wheel
+with the project's console entry points. Check that `prajna-discovery runs`
+reads an archived #202 comparison unchanged, rejects operator tasks and that
+upgrading both clients preserves custom links. On a native macOS host also run
+`tests/test_v2_scan_schedule.py -k discovery_resumes` for a two-variant
+synthetic scan paused via the original command and resumed via Discovery.
+A changed cost policy must fail before a successful retry schedules just one
+remaining variant. No Validation access is required.
+
 For #197, run the public `prajna-data discover` recovery checks on a supported
 macOS host with `scripts/test.sh tests/test_v2_observed_discovery.py -k
 'authorized_host or script_preflight or script_error'`. The synthetic loopback

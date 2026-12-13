@@ -302,8 +302,13 @@ def _discover(roots, args) -> dict:
         }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
+def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
+    if discovery_only:
+        parser = argparse.ArgumentParser(
+            prog="prajna-discovery", description="Compare strategies on Discovery data or resume an existing scan."
+        )
+    else:
+        parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
@@ -315,7 +320,16 @@ def main(argv: list[str] | None = None) -> int:
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
                        ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
-        command = commands.add_parser(name, help=text)
+        if discovery_only:
+            if name not in {"discover", "runs", "progress", "cancel"}:
+                continue
+            if name == "progress":
+                text = "List or inspect Discovery batches"
+            elif name == "cancel":
+                text = "Request a Discovery batch stop"
+        route = "run" if discovery_only and name == "discover" else name
+        command = commands.add_parser(route, help=text)
+        command.set_defaults(command=name)
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
@@ -336,7 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if name in {"progress", "cancel"}:
             target = command.add_mutually_exclusive_group(required=name == "cancel")
-            target.add_argument("--task", help="Observed acquisition task ID")
+            if not discovery_only:
+                target.add_argument("--task", help="Observed acquisition task ID")
             target.add_argument("--batch", help="Discovery --run batch name")
             if name == "progress":
                 target.add_argument("--batches", action="store_true", help="Discovery batch history")
@@ -394,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command in {"progress", "cancel"}:
             from prajna_core.data.acquisition_progress import acquisition_progress
 
-            if args.batch is not None or getattr(args, "batches", False):
+            if discovery_only or args.batch is not None or getattr(args, "batches", False):
                 from prajna_core.data.scan_schedule import batch_progress
 
                 report = batch_progress(roots.data, args.batch, cancel=args.command == "cancel")

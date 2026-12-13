@@ -165,7 +165,10 @@ the path. Never use recursive chmod or replace a user link.
    materialized `DevDataProjection` under `dev_snapshots/` for Discovery
    ([materialization contract](../../../docs/contracts/README.md#development-materialization-and-discovery-research)).
    Discovery requests sync or slicing from the trusted orchestrator; it never
-   runs these calls or accesses the underlying Build.
+   runs these calls or accesses the underlying Build. Hand off the selected
+   projection to [prajna-discovery](../prajna-discovery/SKILL.md); use
+   `prajna-discovery runs --strategy etf_daily` with the actual strategy ID
+   to resume existing work without starting a new cycle.
 
 ## Capability gaps
 

@@ -30,7 +30,8 @@
 - **单次 70/30 边界：** 每个研究周期只切一次。研究阶段只能读取 Discovery 数据投影；策略代码在受限环境执行。增量更新不重切。
 - **本版本的观测路径：** `observed_union` 不证明交易所历史完整或开盘可成交。Validation 记录使用情况，重叠时警告、确认后可继续。策略与基准全期结果可解释且回执有效后，由人决定是否准入该版本，不要求跑赢。历史回放不计入前向业绩。
 - **旧版兼容：** 归档省略日期轴仍按 `authority` 解释，其额度规则不变。保留原始字段、回执与计算口径。先[核对工作区版本](docs/workspace-setup.md)，不要据此假定旧版已升级。
-- **默认五项技能：** `prajna-define` → `prajna-data` → `prajna-research` → `prajna-validation` → `prajna-shadow`。`prajna-retro` 可选；V1 使用独立入口。
+- **默认五项技能：** `prajna-define` → `prajna-data` → `prajna-discovery` → `prajna-validation` → `prajna-shadow`。`prajna-retro` 可选；V1 使用独立入口。
+- **恢复[策略探索](.github/skills/prajna-discovery/SKILL.md)：** 在已激活的工作区用 `prajna-discovery runs --strategy etf_daily` 查已完成版本，用 `prajna-discovery progress --batches` 查[中断的扫描及恢复方式](docs/contracts/discovery-scans.md#bounded-scheduling-progress-and-recovery)。
 - **A 股核心不变量：** 选用时保留 [ADR 0002](docs/adr/0002-actual-daily-open-execution.md)（`actual-open-v1`）与 [ADR 0003](docs/adr/0003-suspended-holding-carry-forward-valuation.md)（`carry-forward-suspended-v1`）语义；整手下单规则仅限 A 股市场。
 
 ### 定义日频策略

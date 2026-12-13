@@ -118,3 +118,37 @@ def test_no_capacity_fails_before_reserving_name_and_retry_respects_receipts(thr
     scan(workspace, "small", grid, "--resume", code=2)
     assert committed.read_text() == "{}"
     assert not (runs / "small_00002").exists()
+
+
+@pytest.mark.isolation
+@MACOS
+def test_discovery_resumes_existing_strategy_scan_across_commands(threshold):
+    from cli_helpers import module_cli
+
+    workspace, provider = threshold
+    strategy = "etf_daily"
+    synced = sync_observed(workspace, provider, strategy)
+    grid = {"threshold_pct": [5, 10]}
+    paused = scan(workspace, "prior", grid, "--max-variants", "1", code=3)
+    assert paused["status"] == "paused" and paused["completed"] == 1
+
+    def discovery(*args, code=0):
+        result = module_cli("prajna_core.discovery", *args, cwd=workspace, timeout=180)
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    batch = discovery("progress", "--batch", "prior")
+    assert batch["completed"] == 1 and batch["cycle_id"] == synced["cycle_id"]
+    args = ("run", "--strategy", strategy, "--cycle", batch["cycle_id"], "--run", "prior",
+            "--grid", json.dumps(grid), "--initial-cash", "30000", "--transaction-cost-bps", "0", "--resume")
+    drift = discovery(*args, "--slippage-bps", "5", code=2)
+    assert "plan" in drift["error"]
+    resumed = discovery(*args, "--slippage-bps", "0")
+    assert resumed["status"] == "completed" and resumed["completed"] == 2
+    assert resumed["schedule"]["scheduled"] == 1
+    assert resumed["results"][0] == paused["results"][0]
+    results = discovery("runs", "--strategy", strategy, "--cycle", batch["cycle_id"])
+    assert results["selection_required"]
+    assert {r["comparison_digest"] for r in results["runs"]} == {
+        row["comparison_digest"] for row in resumed["results"]
+    }

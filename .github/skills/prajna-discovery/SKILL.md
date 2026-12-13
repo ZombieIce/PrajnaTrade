@@ -1,5 +1,5 @@
 ---
-name: prajna-research
+name: prajna-discovery
 description: Run V2 Discovery on materialized Discovery data, route research to native ML4T skills, and prepare a frozen submission for Formal trailing Validation.
 ---
 
@@ -10,17 +10,20 @@ description: Run V2 Discovery on materialized Discovery data, route research to 
 见 [术语表](../../../GLOSSARY.md)。
 
 Use the [V2 contracts](../../../docs/contracts/README.md). This skill owns V2
-Discovery only. The frozen V1
-[`.github/skills/prajnatrade-research/`](../prajnatrade-research/SKILL.md)
-skill remains the entrypoint for legacy Campaigns and `prajnatrade-agent`.
-Do not reuse V1 partitions, Campaigns, or `round detail` in V2.
+Discovery only. Never route V2 to V1 Campaigns, partitions or `round detail`.
+Use the [active workspace environment](../../../docs/workspace-setup.md#explicit-release-upgrade-215).
+To resume work, first locate completed variants with `prajna-discovery runs --strategy etf_daily`
+and pending scans with `prajna-discovery progress --batches`. Replace the example
+strategy ID with the user's. Do not resync, open a new cycle or run Validation
+just to locate prior results. If the command is missing, check the active pin
+with `prajna-setup verify` before proposing an explicit upgrade.
 
 For an observed strategy, select the exact cycle and give each variant a
 nickname separate from the unique run name:
 
 ```bash
-prajna-data discover --strategy etf_daily --cycle <cycle_id> --variant pct5_rebalance --run trial_01
-prajna-data runs --strategy etf_daily --variant pct5_rebalance
+prajna-discovery run --strategy etf_daily --cycle <cycle_id> --variant pct5_rebalance --run trial_01
+prajna-discovery runs --strategy etf_daily --variant pct5_rebalance
 ```
 
 When several runs match, show cycle, run and completion time; ask which one
@@ -35,14 +38,14 @@ Do not claim full-report verification without an original comparison digest.
 
 For a [parameter scan](../../../docs/contracts/discovery-scans.md), preview
 the combinations, effective parameters and nicknames before dispatch:
-`prajna-data discover --strategy etf_daily --run sweep --grid '{"threshold_pct":{"start":2,"stop":20,"step":2}}' --preview`.
+`prajna-discovery run --strategy etf_daily --run sweep --grid '{"threshold_pct":{"start":2,"stop":20,"step":2}}' --preview`.
 Select the exact cycle if needed, then remove `--preview`. Show both accounts,
 sensitivity, failed attempts and reuse sources. Resolve the chosen variant
 with `runs`; hand off only one exact run, never a grid, to Validation.
 
 Limit independent replays with `--jobs N` (default cap 2). To stage a long
 scan, use `--max-variants N` for this launch. Locate batches with
-`prajna-data progress --batches`; inspect `progress --batch sweep` from
+`prajna-discovery progress --batches`; inspect `progress --batch sweep` from
 another session for cycle, active nicknames, dates and completed count.
 Report estimated time only when available. Use `cancel --batch sweep`
 for a cooperative stop. A cancellation request is not a completed stop.
@@ -55,7 +58,7 @@ completed counts separately; use the new exact run name on a retry.
 1. **Enter Discovery.** Run the research script through the isolated launcher:
 
    ```bash
-   python -m prajna_core.data discover --dev-snapshot <dev_snapshot_id> --run <run-name> --script research.py
+   prajna-discovery run --dev-snapshot <dev_snapshot_id> --run <run-name> --script research.py
    ```
 
    It uses the same roots as `prajna-data sync`, grants read-only
@@ -145,13 +148,13 @@ policy, timeout and run name). Read the structured CLI result:
 ## Compare a Strategy Package and its benchmark under A-share execution
 
 Use the verified Discovery 数据 ID from data sync and the frozen, operator-selected
-A-share replay policy. This route is separate from `discover --script`: it does
+A-share replay policy. This route is separate from `prajna-discovery run --script`: it does
 not execute an arbitrary script in the trusted process. Strategy code runs in
 the existing restricted plugin worker and receives only the authorized
 point-in-time context from the Discovery 数据 projection.
 
 ```sh
-prajna-data discover --strategy etf_daily --dev-snapshot <dev-id> \
+prajna-discovery run --strategy etf_daily --dev-snapshot <dev-id> \
   --run <new-run-name> --policy <operator-policy.json>
 ```
 
@@ -170,7 +173,7 @@ For an exact pre-cycle replay (including packages that already declared
 `date_axis: observed_union`), select the original operator receipt by name:
 
 ```sh
-prajna-data discover --strategy etf_daily --dev-snapshot <original-dev-id> \
+prajna-discovery run --strategy etf_daily --dev-snapshot <original-dev-id> \
   --policy <original-policy.json> --replay-run base --run replay_01
 ```
 
@@ -194,7 +197,7 @@ not a Formal Validation receipt. The authority monthly ETF path remains syntheti
 ### Exploratory observed-date comparison
 
 If Prajna Data used `observed_union` (default for new definitions), use the same
-`prajna-data discover --strategy ... --dev-snapshot ... --run ... --policy ...`
+`prajna-discovery run --strategy ... --dev-snapshot ... --run ... --policy ...`
 command with the resulting **Discovery 数据** ID. For observed Discovery,
 `--policy` is optional. Direct `--initial-cash`, `--transaction-cost-bps`
 and `--slippage-bps` flags override per-run JSON policy, then strategy,
@@ -290,7 +293,7 @@ From the operator's external workspace, use the pinned Python environment:
 prajna-data prepare --strategy etf_daily
 # Only for dependencies not in the platform stack, using approved local wheels:
 prajna-data prepare --strategy etf_daily --wheelhouse <approved-directory>
-prajna-data discover --strategy etf_daily --environment-lock <environment_lock> \
+prajna-discovery run --strategy etf_daily --environment-lock <environment_lock> \
   --dev-snapshot <dev_snapshot_id> --policy policy.json --run first
 ```
 
