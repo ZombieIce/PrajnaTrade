@@ -55,13 +55,20 @@ def plausible_field(key: str, value: object, symbol: str) -> bool:
     return amount > 0
 
 
-def _row_checks(key: str, symbol: str, day: str, row: dict, cutoff: datetime, source: str) -> dict:
+def _row_checks(key: str, symbol: str, day: str, row: dict, cutoff: datetime, source: str) -> tuple[dict, dict]:
     if (not isinstance(row, dict) or "value" not in row
-            or row.keys() - {"value", "available_at", "reference"}):
-        return {"structure": False}
+            or row.keys() - {"value", "available_at", "reference", "correction_received_at"}):
+        return {"structure": False}, {}
+    clocks = {}
     try:
         known = package_instant(row.get("available_at"), "available_at")
+        clocks["available_at"] = known.isoformat()
         timely = known <= cutoff
+        received = row.get("correction_received_at")
+        if received is not None:
+            receipt = package_instant(received, "correction_received_at")
+            clocks["correction_received_at"] = receipt.isoformat()
+            timely = timely and known <= receipt <= cutoff
         # Prior closes, identities, statuses and announcements may predate a session.
         field = key.removeprefix("etf_")
         if field == "open":
@@ -82,10 +89,11 @@ def _row_checks(key: str, symbol: str, day: str, row: dict, cutoff: datetime, so
             and _text(ref["source"]) and ref["source"] != source
             and plausible_field(key, ref["value"], symbol) and ref["value"] == row["value"]
         )
-    return checks
+    return checks, clocks
 
 
-def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: str, instant: datetime) -> dict:
+def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: str, instant: datetime,
+              *, reported: bool) -> dict:
     field = FIELDS[key]
     failure = field.reserved_reason
     if not failure and key not in ("calendar", "security", "suspended"):
@@ -106,35 +114,66 @@ def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: s
     present = [day for day in days if day in observations]
     missing = [day for day in days if day not in observations]
     availability = "RESERVED" if field.reserved_reason else _coverage(days, present)
+    failure = failure or (None if days else "no_settled_sessions")
+    restriction = failure
+    if not restriction and reported and evidence and purpose == "decision":
+        restriction = "reported_snapshot_only"
+    if not restriction and purpose not in field.uses:
+        restriction = "unsupported_purpose"
+    rejected, details = {}, {}
+    usable = []
     checks = dict.fromkeys(("structure", "market_plausibility", "time_leakage", "cross_source"))
+    if failure == "structure":
+        checks["structure"] = "BLOCKED"
+    for day in days:
+        cutoff = (datetime.combine(date.fromisoformat(day), time(15, 31), legacy_v1.CN_TZ)
+                  if purpose == "decision" else instant)
+        daily = dict.fromkeys(checks)
+        if failure == "structure":
+            daily["structure"] = "BLOCKED"
+        clocks = {}
+        if not failure and day in observations:
+            outcomes, clocks = _row_checks(key, symbol, day, observations[day], cutoff, evidence["source"])
+            for check, ok in outcomes.items():
+                daily[check] = "PASS" if ok else "BLOCKED"
+                if not ok:
+                    rejected.setdefault(day, []).append(check)
+                if not ok or checks[check] is None:
+                    checks[check] = daily[check]
+        available = "READY" if day in observations else "UNAVAILABLE"
+        daily["history_completeness"] = "PASS" if day in observations else "BLOCKED"
+        reason = restriction or (rejected[day][0] if day in rejected else None)
+        if not reason and day not in observations:
+            reason = "missing_sessions"
+        if not reason:
+            usable.append(day)
+        details[day] = {
+            **clocks, "cutoff": cutoff.isoformat(),
+            "availability": "RESERVED" if field.reserved_reason else available,
+            "checks": daily, **_conclusion("BLOCKED" if reason else "PASS", reason, field.reserved_reason),
+        }
     checks["history_completeness"] = {
         "READY": "PASS", "PARTIAL": "WARNING", "STALE": "WARNING",
     }.get(availability, "BLOCKED")
-    if failure == "structure":
-        checks["structure"] = "BLOCKED"
-    rejected = {}
-    if not failure:
-        for day in present:
-            cutoff = (datetime.combine(date.fromisoformat(day), time(15, 31), legacy_v1.CN_TZ)
-                      if purpose == "decision" else instant)
-            for check, ok in _row_checks(key, symbol, day, observations[day], cutoff, evidence["source"]).items():
-                if not ok:
-                    checks[check] = "BLOCKED"
-                    rejected.setdefault(day, []).append(check)
-                elif checks[check] is None:
-                    checks[check] = "PASS"
-    failure = failure or (None if days else "no_settled_sessions")
-    if not failure and purpose not in field.uses:
-        failure = "unsupported_purpose"
-    quality = "BLOCKED" if failure or rejected else checks["history_completeness"]
-    usable = [day for day in present if not failure and day not in rejected]
-    reason = failure or next((issues[0] for issues in rejected.values()), None)
-    if field.reserved_reason:
+    quality = "BLOCKED" if restriction or rejected else checks["history_completeness"]
+    reason = restriction or next((issues[0] for issues in rejected.values()), None)
+    return {
+        "availability": availability, "by_date": details,
+        "source": evidence.get("source") if failure != "structure" else None,
+        "checks": checks, "rejected_dates": rejected, "available_through": usable[-1] if usable else None,
+        "missing_dates": missing, "affected_dates": sorted(set(days) - set(usable)),
+        **_conclusion(quality, reason or ("missing_sessions" if missing else None), field.reserved_reason),
+    }
+
+
+def _conclusion(quality, reason, reserved):
+    if reserved:
         recovery = "await_verified_source_do_not_fetch"
     elif quality == "PASS":
         recovery = "none"
     else:
         recovery = {
+            "reported_snapshot_only": "supply_point_in_time_evidence",
             "unsupported_purpose": "restrict_to_allowed_uses",
             "incompatible_security_type": "select_matching_security_fields",
             "no_settled_sessions": "check_listing_calendar_and_cutoff",
@@ -144,13 +183,8 @@ def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: s
             "market_plausibility": "verify_original_values",
         }.get(reason, "supply_verified_missing_sessions")
     return {
-        "availability": availability, "quality": quality,
-        "source": evidence.get("source") if failure != "structure" else None,
-        "checks": checks, "rejected_dates": rejected, "available_through": usable[-1] if usable else None,
-        "missing_dates": missing, "affected_dates": sorted(set(days) - set(usable)),
-        "reason": reason or ("missing_sessions" if missing else None),
+        "quality": quality, "reason": reason, "recovery": recovery,
         "impact": {"PASS": "complete", "WARNING": "subset_only", "BLOCKED": "do_not_use"}[quality],
-        "recovery": recovery,
     }
 
 
@@ -159,22 +193,29 @@ def diagnose_fields(sample: Path | None, names: list[str] | None, package: str |
     report = catalog(names, package)
     if sample is None:
         if symbols or purpose or start is not None or end is not None:
-            raise ValueError("Range, symbol and purpose diagnostics require --sample")
+            raise ValueError("Range, symbol and purpose diagnostics require --sample or --version")
         return report
     data = json.loads(sample.read_text(encoding="utf-8"), object_pairs_hook=unique_sample_keys)
     if not isinstance(data, dict) or data.get("data_kind") != "synthetic":
         raise ValueError("Expected synthetic diagnostic evidence")
+    requested = None if start is None and end is None else DateRange(start, end)
+    return assess_fields(data, report, symbols, purpose, requested)
+
+
+def assess_fields(data, report, symbols, purpose, requested):
+    """Assess normalized observations. Provenance comes from the caller, not the sample."""
+    reported = report.get("publication", {}).get("price_basis") == "reported_snapshot"
     calendar = data.get("calendar")
     coverage = check_calendar(calendar)
-    interval = coverage if start is None and end is None else DateRange(start, end)
+    interval = requested or coverage
     if interval.start < coverage.start or interval.end > coverage.end:
-        raise ValueError("Requested dates outside the sample calendar")
+        raise ValueError("Requested dates outside the evidence calendar")
     purpose = purpose or "decision"
     securities = data.get("securities")
     if not isinstance(securities, dict) or not securities:
         raise ValueError("Expected a nonempty securities map")
     if symbols and (len(symbols) != len(set(symbols)) or set(symbols) - securities.keys()):
-        raise ValueError("Expected distinct symbols in the sample")
+        raise ValueError("Expected distinct symbols in the evidence")
     instant, bound = settlement_bound(data.get("as_of"))
     sessions = {exchange: [day for day in sorted(calendar) if exchange in calendar[day] and day <= bound]
                 for exchange in ("SSE", "SZSE")}
@@ -184,11 +225,17 @@ def diagnose_fields(sample: Path | None, names: list[str] | None, package: str |
         if not isinstance(security, dict) or not isinstance(security.get("fields"), dict):
             raise ValueError("Expected security and fields map")
         exchange, listing = check_listing(symbol, security, calendar)
-        days = [day for day in sessions[exchange] if max(listing, interval.start) <= day <= interval.end]
+        end_exclusive = security.get("delisting") if "publication" in report else None
+        days = [day for day in sessions[exchange] if max(listing, interval.start) <= day <= interval.end
+                and (not end_exclusive or day < end_exclusive)]
         assessed[symbol] = days
-        results[symbol] = {key: _diagnose(key, symbol, security, days, purpose, instant) for key in report["fields"]}
+        results[symbol] = {
+            key: _diagnose(key, symbol, security, days, purpose, instant, reported=reported)
+            for key in report["fields"]
+        }
     return {
-        **report, "scope": "field_diagnostics", "data_kind": "synthetic", "symbols": results,
+        **report, "schema": "cn-field-diagnostics-v1", "scope": "field_diagnostics",
+        "data_kind": data["data_kind"], "symbols": results,
         "query_interval": interval.to_json(), "as_of": instant.isoformat(), "purpose": purpose,
         "latest_settled_by_exchange": {k: v[-1] if v else None for k, v in sessions.items()},
         "assessed_sessions": assessed, "formal_validation_eligible": False,

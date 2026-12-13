@@ -893,3 +893,25 @@ def test_impact_traces_plan_and_distribution_inputs_without_granting_raw_fields(
         _run(tmp_path, capsys, "recalculate-daily", *receipt, "--name", row["name"],
              "--cycle", row["cycle_id"], code=2)
     assert before == (invoke(tmp_path, *plan_args), invoke(tmp_path, *cap_args))
+
+
+def test_diagnose_uses_cell_receipt_clocks_without_backdating_or_retiming_neighbors(tmp_path, capsys):
+    initial = _snapshot(0, 9)
+    del initial["daily"][4]
+    base = _base(tmp_path, capsys, initial)
+    update = _correct(tmp_path, capsys, base, 2)
+    args = ("diagnose", "--symbols", "000066", "--fields", "volume", "close",
+            "--start", SESSIONS[2], "--end", SESSIONS[4], "--version")
+    new = _run(tmp_path, capsys, *args, update["version_id"])
+    assert new["publication"]["parent_version"] == base
+    stock = new["symbols"]["000066"]
+    assert stock["close"]["affected_dates"] == [SESSIONS[2], SESSIONS[4]]
+    assert stock["volume"]["affected_dates"] == [SESSIONS[4]]
+    delayed = stock["close"]["by_date"][SESSIONS[4]]
+    assert delayed["available_at"] == SESSIONS[4] + "T15:31:00+08:00"
+    assert delayed["correction_received_at"] == update["collected_at"]
+    assert delayed["checks"]["time_leakage"] == "BLOCKED"
+    old = _run(tmp_path, capsys, *args, base)["symbols"]["000066"]["close"]
+    assert old["missing_dates"] == [SESSIONS[4]] and not old["rejected_dates"]
+    review = _run(tmp_path, capsys, *args, update["version_id"], "--purpose", "review")
+    assert review["symbols"]["000066"]["close"]["quality"] == "PASS"

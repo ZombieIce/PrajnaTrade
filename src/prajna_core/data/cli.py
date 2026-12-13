@@ -323,14 +323,6 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     if not discovery_only:
         from prajna_core.data.field_catalog import PACKAGES, PURPOSES
 
-        diagnose = commands.add_parser("diagnose", help="Inspect daily market fields offline")
-        diagnose.add_argument("--fields", nargs="+", help="Specific field names")
-        diagnose.add_argument("--package", choices=tuple(PACKAGES))
-        diagnose.add_argument("--sample", type=Path, help="Local synthetic field evidence JSON")
-        diagnose.add_argument("--symbols", nargs="+", help="Symbols in the sample")
-        diagnose.add_argument("--purpose", choices=PURPOSES)
-        diagnose.add_argument("--start", help="First sample date, YYYY-MM-DD (requires --end)")
-        diagnose.add_argument("--end", help="Last sample date, YYYY-MM-DD (requires --start)")
         financials = commands.add_parser("financials", help="Check licensed ordinary-company filings offline")
         financials.add_argument("--sample", required=True, type=Path)
         financials.add_argument("--sha256", help="Independent sample digest (required outside synthetic)")
@@ -345,7 +337,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
-    for name, text in (("init-packs", "Initialize licensed Standard, Full or selected market packages"),
+    for name, text in (("diagnose", "Inspect daily market fields offline"),
+                       ("init-packs", "Initialize licensed Standard, Full or selected market packages"),
                        ("update-jobs", "Inspect, cancel or wake shared market updates"),
                        ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
@@ -384,7 +377,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"membership", "import-membership",
+        protected_options = {"diagnose", "membership", "import-membership",
                              "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators"}
         root_option = _SingleSourceOption if name in protected_options else "store"
@@ -392,6 +385,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "diagnose":
+            command.allow_abbrev = False
+            evidence = command.add_mutually_exclusive_group()
+            evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--version", action=root_option, help="Pinned Market Data Version (requires --symbols)")
+            command.add_argument("--fields", nargs="+", action=root_option, help="Specific field names")
+            command.add_argument("--package", choices=tuple(PACKAGES), action=root_option)
+            command.add_argument("--symbols", nargs="+", action=root_option)
+            command.add_argument("--purpose", choices=PURPOSES, action=root_option)
+            command.add_argument("--start", action=root_option, help="First date, YYYY-MM-DD (requires --end)")
+            command.add_argument("--end", action=root_option, help="Last date, YYYY-MM-DD (requires --start)")
+            continue
         if name == "import-membership":
             command.allow_abbrev = False
             command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
@@ -591,11 +596,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if args.command not in {"calendar", "diagnose", "financials"}:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
-            from prajna_core.data.field_diagnostics import diagnose_fields
+            selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
+            if args.version is not None:
+                from prajna_core.data.market_storage import validate_market_roots
+                from prajna_core.data.published_fields import diagnose_published
 
-            report = diagnose_fields(
-                args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
-            )
+                roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
+                validate_market_roots(roots)
+                report = diagnose_published(roots.data, args.version, *selection)
+            else:
+                from prajna_core.data.field_diagnostics import diagnose_fields
+
+                report = diagnose_fields(args.sample, *selection)
         elif args.command in {"import-membership", "membership"}:
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.membership import import_membership, read_membership

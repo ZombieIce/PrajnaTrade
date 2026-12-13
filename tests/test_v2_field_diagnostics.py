@@ -1,8 +1,9 @@
 """#223: four independent packages through the offline data operator."""
 import json
+from hashlib import sha256
 
 import pytest
-from cli_helpers import module_cli, offline_env, repo_root
+from cli_helpers import data_report, module_cli, offline_env, repo_root
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
@@ -198,3 +199,121 @@ def test_diagnostic_rejects_future_daily_values_dated_before_the_session(tmp_pat
     assert symbols["513300"]["etf_close"]["quality"] == "PASS"
     for key in ("total_shares", "previous_close"):
         assert symbols["600083"][key]["quality"] == "PASS"
+
+
+def test_published_version_is_pinned_and_scoped_to_one_use_offline(tmp_path, capsys):
+    path = repo_root() / "examples/daily-synthetic.json"
+    fingerprint = sha256(path.read_bytes()).hexdigest()
+    receipt = data_report(tmp_path, capsys, "import-daily", "--file", path, "--sha256", fingerprint)
+    version = receipt["version_id"]
+    args = (
+        "diagnose", "--workspace", tmp_path, "--version", version, "--symbols", "000066", "513300",
+        "--fields", "close", "volume", "st", "previous_close", "suspended", "etf_close",
+        "free_float_shares", "net_profit", "--purpose", "decision",
+    )
+    run = module_cli("prajna_core.data", *args, cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 0, run.stderr or run.stdout
+    report = json.loads(run.stdout)
+    assert report["schema"] == "cn-field-diagnostics-v1"
+    assert (report["version_id"], report["data_kind"]) == (version, "synthetic")
+    assert not report["formal_validation_eligible"]
+    assert report["publication"]["schema"] == "cn-daily-v1"
+    assert report["publication"]["package_sha256"] == fingerprint
+    assert report["publication"]["license"]["scope"] == "private_research_and_archive"
+    assert report["as_of"] == "2026-11-28T09:00:00+08:00"
+    stock = report["symbols"]["000066"]
+    assert stock["close"]["source"] == "prajna-synthetic-fixture"
+    assert stock["close"]["available_through"] == stock["volume"]["available_through"] == "2026-11-26"
+    assert stock["close"]["availability"] == "STALE"
+    assert stock["close"]["quality"] == "WARNING"
+    assert stock["previous_close"]["availability"] == "PARTIAL"
+    assert stock["previous_close"]["missing_dates"] == ["2026-11-25", "2026-11-27"]
+    assert stock["net_profit"]["availability"] == "UNAVAILABLE"
+    assert stock["free_float_shares"]["availability"] == "RESERVED"
+    assert stock["etf_close"]["reason"] == "incompatible_security_type"
+    etf = report["symbols"]["513300"]
+    assert etf["suspended"]["available_through"] == "2026-11-26"
+    assert etf["etf_close"]["available_through"] == "2026-11-25"
+    assert etf["close"]["reason"] == "incompatible_security_type"
+    assert "11.99" not in run.stdout
+    forbidden = module_cli("prajna_core.discovery", *args, cwd=tmp_path)
+    assert forbidden.returncode == 2 and not forbidden.stdout
+
+
+def test_each_day_has_its_own_checks_and_cutoff_not_the_range_verdict(tmp_path, capsys):
+    payload = json.loads((repo_root() / "examples/daily-synthetic.json").read_text())
+    payload["daily"][2]["available_at"] = "2026-11-26T15:31:01+08:00"
+    payload["securities"]["513300"]["delisting"] = "2026-11-27"
+    path = tmp_path / "daily.json"
+    path.write_text(json.dumps(payload))
+    receipt = data_report(tmp_path, capsys, "import-daily", "--file", path,
+                          "--sha256", sha256(path.read_bytes()).hexdigest())
+    args = ("diagnose", "--version", receipt["version_id"], "--symbols", "000066", "513300",
+            "--fields", "close", "st", "calendar", "security", "free_float_shares")
+    report = data_report(tmp_path, capsys, *args)
+    assert report["assessed_sessions"]["513300"] == ["2026-11-25", "2026-11-26"]
+    stock = report["symbols"]["000066"]
+    assert stock["close"]["available_through"] == "2026-11-25"
+    days = stock["close"]["by_date"]
+    assert days["2026-11-25"]["quality"] == "PASS"
+    late = days["2026-11-26"]
+    assert late["cutoff"] == "2026-11-26T15:31:00+08:00"
+    assert late["availability"] == "READY" and late["quality"] == "BLOCKED"
+    assert late["impact"] == "do_not_use" and late["recovery"] == "restore_timely_evidence"
+    assert late["checks"] == {
+        "structure": "PASS", "market_plausibility": "PASS", "time_leakage": "BLOCKED",
+        "history_completeness": "PASS", "cross_source": None,
+    }
+    assert stock["st"]["by_date"]["2026-11-26"]["quality"] == "PASS"
+    assert stock["free_float_shares"]["by_date"]["2026-11-26"]["availability"] == "RESERVED"
+    missing = days["2026-11-27"]
+    assert missing["availability"] == "UNAVAILABLE" and missing["reason"] == "missing_sessions"
+    assert missing["checks"]["history_completeness"] == missing["quality"] == "BLOCKED"
+    review = data_report(tmp_path, capsys, *args, "--purpose", "review")["symbols"]["000066"]
+    assert review["close"]["by_date"]["2026-11-26"]["quality"] == "PASS"
+    for field in ("calendar", "security"):
+        assert stock[field]["availability"] == "READY" and stock[field]["quality"] == "BLOCKED"
+        assert review[field]["quality"] == "PASS"
+
+
+def test_reported_versions_do_not_become_reconstructed_or_tradable(tmp_path, capsys):
+    catalog = repo_root() / "examples/init-packs/synthetic.json"
+    packs = data_report(tmp_path, capsys, "init-packs", "--catalog", catalog, "--profile", "full")["packs"]
+    for name, field in (("universe", "total_market_cap"), ("financial", "net_profit"),
+                        ("industry", "industry"), ("index", "index_members"),
+                        ("actions", "dividend"), ("nav", "etf_nav")):
+        version = packs[name][0]["version_id"]
+        symbol = "513300" if name == "nav" else "000066"
+        args = ("diagnose", "--version", version, "--symbols", symbol, "--fields", field,
+                "--start", "2026-11-25", "--end", "2026-11-25")
+        report = data_report(tmp_path, capsys, *args, "--purpose", "review")
+        assert report["publication"]["schema"] == "cn-fields-v1"
+        assert report["publication"]["price_basis"] == "reported_snapshot"
+        assert report["publication"]["pack"] == name
+        row = report["symbols"][symbol][field]
+        assert (row["availability"], row["quality"]) == ("READY", "PASS")
+        assert row["checks"]["cross_source"] is None
+        denied = data_report(tmp_path, capsys, *args)["symbols"][symbol][field]
+        assert denied["reason"] == "reported_snapshot_only"
+        assert denied["quality"] == "BLOCKED" and denied["available_through"] is None
+
+
+def test_diagnostic_rejects_ambiguous_unpinned_or_damaged_evidence(tmp_path, capsys):
+    path = repo_root() / "examples/daily-synthetic.json"
+    fingerprint = sha256(path.read_bytes()).hexdigest()
+    receipt = data_report(tmp_path, capsys, "import-daily", "--file", path, "--sha256", fingerprint)
+    version = receipt["version_id"]
+    for options in (("--sample", SAMPLE), ("--version", "0" * 64)):
+        run = module_cli("prajna_core.data", "diagnose", "--workspace", tmp_path, "--symbols", "000066",
+                         "--version", version, *options, cwd=tmp_path)
+        assert run.returncode == 2 and not run.stdout
+    for options in ((), ("--symbols", "000066", "600083"), ("--symbols", "000066", "--start", "2026-11-25"),
+                    ("--symbols", "000066", "--start", "2026-11-25", "--end", "2026-11-29")):
+        error = data_report(tmp_path, capsys, "diagnose", "--version", version, *options, code=2)
+        assert error["stage"] == "diagnose" and "symbols" not in error
+    args = ("diagnose", "--symbols", "000066", "--fields", "close", "--version")
+    assert "symbols" not in data_report(tmp_path, capsys, *args, "0" * 64, code=2)
+    archive = next(p for p in tmp_path.rglob("*") if p.is_file() and sha256(p.read_bytes()).hexdigest() == fingerprint)
+    archive.write_bytes(b"corrupted")
+    error = data_report(tmp_path, capsys, *args, version, code=2)
+    assert "Hash mismatch" in error["error"] and "symbols" not in error
