@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
         if name == "storage":
             command.allow_abbrev = False
-            command.add_argument("operation", choices=("space", "backup", "restore", "migrate"))
+            command.add_argument("operation", choices=("space", "backup", "restore", "migrate", "cleanup"))
             command.add_argument("--to", action=_SingleSourceOption, type=Path, help="New private data root")
             command.add_argument("--from", dest="archive", action=_SingleSourceOption, type=Path, help="Backup root")
             command.add_argument("--sha256", action=_SingleSourceOption, help="Independent backup snapshot digest")

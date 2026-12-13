@@ -71,3 +71,142 @@ def test_separate_backup_restore_and_external_migration_keep_frozen_results(tmp_
     assert restored["snapshot_sha256"] == before["snapshot_sha256"]
     assert operator("storage", "space") == before
     assert operator("read-build", "--build", stock) == original
+
+
+def test_field_versions_and_pack_receipts_survive_migration(operator, frozen, tmp_path):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    catalog = repo_root() / "examples/init-packs/synthetic.json"
+    report = operator("init-packs", "--catalog", catalog)
+    version = report["packs"]["universe"][0]["version_id"]
+    migrated = tmp_path / "external"
+    storage = operator("storage", "migrate", "--to", migrated)
+    assert version in storage["version_inputs"]
+    assert version in storage["receipt_versions"][report["receipt_id"]]
+    assert operator("version", "--version", version, "--data-root", migrated)["schema"] == "cn-fields-v1"
+    assert read_pack_receipt(migrated, report["receipt_id"])["packs"] == report["packs"]
+
+
+def _object(directory, fingerprint):
+    original, = (p for p in directory.rglob("*") if p.is_file()
+                 and hashlib.sha256(p.read_bytes()).hexdigest() == fingerprint)
+    return original
+
+
+def test_only_duplicate_writer_scratch_is_reclaimable_never_unique_or_frozen(operator, tmp_path, frozen):
+    version, stock, _ = frozen
+    data = tmp_path / "PrajnaData"
+    source = _object(data, version["package_sha256"])
+    duplicate = source.with_name("tmp12ab34cd")
+    duplicate.write_bytes(source.read_bytes())
+    unique = source.with_name("tmp78xy90zw")
+    unique.write_bytes(b"sole surviving evidence")
+    legacy = data / "market_data" / "old-archive"
+    legacy.mkdir()
+    untouched = legacy / duplicate.name
+    untouched.write_bytes(source.read_bytes())
+    operator_read = operator("read-build", "--build", stock)
+    before = operator("storage", "space")
+    assert before["reclaimable_bytes"] == source.stat().st_size
+    assert duplicate.exists()
+    cleaned = operator("storage", "cleanup")
+    assert cleaned["reclaimed_bytes"] == source.stat().st_size and not duplicate.exists()
+    assert unique.read_bytes() == b"sole surviving evidence" and untouched.read_bytes() == source.read_bytes()
+    assert operator("storage", "space")["snapshot_sha256"] == before["snapshot_sha256"]
+    assert operator("storage", "cleanup")["reclaimed_bytes"] == 0
+    assert operator("read-build", "--build", stock) == operator_read
+
+
+@pytest.mark.parametrize("failure", ["wrong-digest", "missing-version", "replaced-source", "missing-build"])
+def test_restore_requires_the_exact_complete_backup_before_publication(operator, tmp_path, frozen, failure):
+    version, stock, _ = frozen
+    backup = tmp_path / "archive"
+    expected = operator("storage", "backup", "--to", backup)["snapshot_sha256"]
+    if failure == "wrong-digest":
+        expected = "0" * 64
+    elif failure == "missing-version":
+        _object(backup, version["version_id"]).unlink()
+    elif failure == "missing-build":
+        _object(backup, stock).unlink()
+    else:
+        _object(backup, version["package_sha256"]).write_bytes(b"corrupted")
+    destination = tmp_path / "restore"
+    result = operator("storage", "restore", "--data-root", destination,
+                      "--from", backup, "--sha256", expected, code=2)
+    assert result["status"] == "error" and not destination.exists()
+    assert operator("read-build", "--build", stock)["rows"]["daily"][0]["open"] == "11.01"
+
+
+@pytest.mark.parametrize("failure", ["symlink", "overlap", "git", "occupied", "unavailable", "metadata", "dotdot"])
+def test_unsafe_or_unavailable_destination_cannot_change_original(operator, tmp_path, frozen, failure):
+    before = operator("storage", "space")
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    sentinel = existing / "sentinel"
+    sentinel.write_bytes(b"leave me alone")
+    destination = tmp_path / "external"
+    if failure == "symlink":
+        destination.symlink_to(existing)
+        destination /= "nested"
+    elif failure == "overlap":
+        destination = tmp_path / "PrajnaData" / "copy"
+    elif failure == "git":
+        (existing / ".git").mkdir()
+        destination = existing / "copy"
+    elif failure == "occupied":
+        destination = existing
+    elif failure == "unavailable":
+        destination /= "offline"
+    elif failure == "metadata":
+        destination = tmp_path / ".prajna"
+    else:
+        destination = existing / ".." / "copy"
+    assert operator("storage", "migrate", "--to", destination, code=2)["status"] == "error"
+    assert operator("storage", "space") == before
+    assert sentinel.read_bytes() == b"leave me alone"
+    assert not (destination / "market_data").exists()
+
+
+@pytest.mark.parametrize("failure", ["symlink", "hardlink", "missing"])
+def test_cleanup_checks_all_references_before_removing_even_one_duplicate(operator, tmp_path, frozen, failure):
+    version, _, _ = frozen
+    root = tmp_path / "PrajnaData"
+    source = _object(root, version["package_sha256"])
+    duplicate = source.with_name("tmp01abcd23")
+    duplicate.write_bytes(source.read_bytes())
+    damaged = _object(root, version["version_id"])
+    replacement = tmp_path / "detached"
+    damaged.rename(replacement)
+    if failure == "symlink":
+        damaged.symlink_to(replacement)
+    elif failure == "hardlink":
+        damaged.hardlink_to(replacement)
+    operator("storage", "cleanup", code=2)
+    assert duplicate.read_bytes() == source.read_bytes()
+    assert hashlib.sha256(replacement.read_bytes()).hexdigest() == version["version_id"]
+
+
+def test_a_writer_like_name_in_an_unmanaged_folder_is_not_a_disposable_cache(operator, tmp_path, frozen):
+    version, _, _ = frozen
+    data = tmp_path / "PrajnaData"
+    source = _object(data, version["package_sha256"])
+    custom = data / "market_data" / "daily_personal" / version["package_sha256"][:2]
+    custom.mkdir(parents=True)
+    for name in ("tmp01234567", version["package_sha256"]):
+        (custom / name).write_bytes(source.read_bytes())
+    assert operator("storage", "cleanup")["reclaimed_bytes"] == 0
+    assert (custom / "tmp01234567").read_bytes() == source.read_bytes()
+
+
+def test_unique_opaque_receipt_and_isolated_copy_never_disappear(operator, tmp_path, frozen):
+    from prajna_core.data.market_versions import archive_pack_receipt, read_pack_receipt
+
+    version, _, _ = frozen
+    root = tmp_path / "PrajnaData"
+    receipt = {"scope": "pack_update", "data_kind": "synthetic", "base": version["version_id"],
+               "status": "partial", "reason": "missing_sessions"}
+    identity = archive_pack_receipt(root, receipt)
+    external = tmp_path / "external"
+    report = operator("storage", "backup", "--to", external)
+    assert report["receipt_versions"][identity] == [version["version_id"]]
+    assert read_pack_receipt(external, identity) == receipt
