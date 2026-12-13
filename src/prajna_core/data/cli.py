@@ -310,6 +310,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     else:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
+    calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
+    calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
@@ -398,8 +401,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
     try:
-        roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
-        if args.command == "prepare":
+        if args.command != "calendar":
+            roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
+        if args.command == "calendar":
+            from prajna_core.data.calendar_preview import preview_calendar
+
+            report = preview_calendar(args.sample, args.as_of)
+        elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 
             _, report = prepare_environment(

@@ -13,3 +13,17 @@ observed path. See also the [glossary](../../GLOSSARY.md).
 | 0004 §3 | Legacy A-share engine and Phase 0 comparison | Shared V2 observed ledger for all three stages; ML4T exploration only |
 | 0004 §4 | Original Parquet and authority export paths | Separate observed Build and fixed research cycle, no authority certification |
 | 0004 §6 | Legacy Shadow feed and longer-term manager/dashboard design | V2 per-release, per-mode batch update; historical replay never counts as forward performance |
+
+## #218 daily market calendar
+
+[ADR 0006](0006-v2-calendar-migration.md) governs new #218 consumers.
+P0 adds an offline synthetic preview; other callers keep their recorded
+policy until migrated. Expand, migrate all callers, then retire the old
+execution modes. Archives and frozen V1 remain unchanged.
+
+| Earlier decision | Replacement for #218 | Retained |
+| --- | --- | --- |
+| 0005 §1 | Explicit exchange calendar, no axis selector or quote union | Free sources, defaults and benchmarks |
+| 0005 §2, 0004 §§2, 4 | Input/warmup and historical membership instead of inferred common coverage; version references and controlled reusable views, not mandatory copies | One pinned 70/30 cycle, isolated Discovery, private operator evidence |
+| 0005 §3, 0004 §3 | Shared daily model, not mode-specific expiry and stale-mark branches | Accounting, lots, costs, slippage, retries and causal clocks |
+| 0005 §§4–5, 0004 §§2, 5–6 | F9 qualification and separate experimental admission, not blanket prior Validation for every simulation | Authorization, human admission, replay separation, immutable evidence, no real orders |
