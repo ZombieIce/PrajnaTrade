@@ -1,0 +1,144 @@
+"""Closed expression grammar for resolved declarations. Never eval submitted source."""
+
+import ast
+
+from prajna_core.contracts.schema import digest, number
+from prajna_core.data.field_catalog import FIELDS
+from prajna_core.factor.definitions import instance
+from prajna_core.factor.operators import ROLLING, apply_row, infer
+from prajna_core.factor.sample import check_sample
+
+_BINARY = {ast.Div: "div", ast.Sub: "sub", ast.Add: "add", ast.Mult: "mul"}
+_COMPARISONS = {ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le"}
+_UNARY = {ast.Not: "not", ast.UAdd: "pos", ast.USub: "neg"}
+
+
+class _Plan:
+    def __init__(self, resolution):
+        self.definition = resolution["definition"]
+        self.parameters = resolution["parameters"]
+        self.nodes = []
+
+    def build(self, expr):
+        node = self.translate(expr)
+        if node not in self.nodes:
+            self.nodes.append(node)
+        return self.nodes.index(node)
+
+    def operation(self, op, operands, window=None):
+        args = [self.build(child) for child in operands]
+        history = max(self.nodes[i]["history"] for i in args)
+        kind, unit = infer(op, [self.nodes[i] for i in args])
+        node = {"op": op, "args": args, "history": history, "type": kind, "unit": unit}
+        if window is not None:
+            node["window"] = window
+            node["history"] += window if op == "lag" else window - 1
+        return node
+
+    def translate(self, expr):
+        if isinstance(expr, ast.Name) and expr.id in self.definition["inputs"]:
+            return {"op": "field", "name": expr.id, "history": 1, **self.definition["inputs"][expr.id]}
+        if isinstance(expr, ast.Name) and expr.id in self.parameters:
+            kind = self.definition["parameters"][expr.id]["type"]
+            return {"op": "parameter", "value": self.parameters[expr.id], "name": expr.id,
+                    "history": 1, "type": kind, "unit": None}
+        if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int, float):
+            kind = {int: "integer", bool: "boolean", float: "number"}[type(expr.value)]
+            if kind != "boolean":
+                number(expr.value, "literal")
+            return {"op": "literal", "value": expr.value, "history": 1, "type": kind, "unit": None}
+        if isinstance(expr, ast.BinOp) and type(expr.op) in _BINARY:
+            return self.operation(_BINARY[type(expr.op)], [expr.left, expr.right])
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and type(expr.ops[0]) in _COMPARISONS:
+            return self.operation(_COMPARISONS[type(expr.ops[0])], [expr.left, *expr.comparators])
+        if isinstance(expr, ast.UnaryOp) and type(expr.op) in _UNARY:
+            return self.operation(_UNARY[type(expr.op)], [expr.operand])
+        if isinstance(expr, ast.BoolOp):
+            return self.operation("and" if isinstance(expr.op, ast.And) else "or", expr.values)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and not expr.keywords:
+            op = expr.func.id
+            if (op == "lag" or op in ROLLING) and len(expr.args) == 2:
+                operand, size = expr.args
+                if isinstance(size, ast.Constant):
+                    window = size.value
+                elif (isinstance(size, ast.Name) and size.id in self.parameters
+                      and self.definition["parameters"][size.id]["type"] == "integer"):
+                    window = self.parameters.get(size.id)
+                else:
+                    raise ValueError("Window must be a positive integer literal or parameter")
+                if type(window) is not int or window < 1:
+                    raise ValueError("Expected positive window")
+                return self.operation(op, [operand], window)
+            if {"abs": 1, "where": 3}.get(op) == len(expr.args):
+                return self.operation(op, expr.args)
+        raise ValueError("Illegal expression or reference")
+
+
+def _parse(definition):
+    if (definition["kind"] != "expression" or definition["output"]["shape"] != "Asset"
+            or definition["price_basis"] != "raw" or definition["timing"] != "close"
+            or definition["quality"] != "missing_with_reason"
+            or definition["dependencies"] != {"upstream": {}, "compute": {"expression": "1"}}):
+        raise ValueError("Expected standalone raw close Asset expression v1 with missing_with_reason")
+    if definition["parameters"].keys() & FIELDS.keys():
+        raise ValueError("Parameters may not shadow field names")
+    for name in definition["inputs"]:
+        if "decision" not in FIELDS[name].uses:
+            raise ValueError(f"Field unavailable at decision: {name}")
+    source = definition["formula"]
+    if not source.isascii() or "#" in source or len(source) > 2048:
+        raise ValueError("Expected at most 2048 ASCII characters without comments")
+    tree = ast.parse(source.strip(), mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > 192:
+        raise ValueError("Expression complexity limit exceeded")
+    return tree.body
+
+
+def _evaluate(plan, sample):
+    columns = []
+    size = len(sample["sessions"])
+    work = sum(max(0, size + 1 - n["history"]) * n["window"]
+               for n in plan["nodes"] if n["op"] in ROLLING)
+    if work > 5_000_000:
+        raise ValueError("Synthetic rolling preview budget exceeded; use a smaller sample")
+    for node in plan["nodes"]:
+        op = node["op"]
+        if op == "field":
+            name = node["name"]
+            column = [(v, None if v is not None else f"missing_input:{name}") for v in sample["fields"][name]]
+        elif op in ("literal", "parameter"):
+            column = [(node["value"], None)] * size
+        else:
+            inputs = [columns[i] for i in node["args"]]
+            column = [apply_row(node, inputs, i) for i in range(size)]
+        columns.append(column)
+    return [{"session": day, "value": value, "reason": reason}
+            for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
+
+
+def expression_preview(resolution, sample=None):
+    """Consume a trusted registry resolution, never an externally supplied execution plan."""
+    definition = resolution["definition"]
+    bound = instance(definition, resolution["parameters"])
+    if (digest(definition) != resolution["version"] or bound["calculation_id"] != resolution["calculation_id"]
+            or bound["parameters"] != resolution["parameters"]):
+        raise ValueError("Factor expression identity mismatch")
+    builder = _Plan(resolution)
+    root = builder.build(_parse(builder.definition))
+    nodes = builder.nodes
+    if not any(n["op"] == "field" for n in nodes):
+        raise ValueError("Expression must reference an input field")
+    computed, output = nodes[root], builder.definition["output"]
+    widening = computed["type"] == "integer" and output["type"] == "number"
+    if (computed["type"] != output["type"] and not widening) or computed["unit"] != output["unit"]:
+        raise ValueError("Expression type or unit does not match the declared output")
+    history = builder.definition["history"]
+    if history != "infer" and history < computed["history"]:
+        raise ValueError("Declared history shorter than inferred window")
+    plan = {"nodes": nodes, "root": root, "history": computed["history"]}
+    result = {"resolution": resolution, "scope": "synthetic", "data_kind": "synthetic",
+              "plan": plan, "status": "planned"}
+    if sample is not None:
+        check_sample(builder.definition, sample)
+        result.update(status="preview", rows=_evaluate(plan, sample))
+    return result

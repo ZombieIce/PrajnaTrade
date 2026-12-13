@@ -23,7 +23,13 @@ for the JSON schema, examples and limitations. Do not run submitted code.
    (and the same strategy context, if any), not a fresh latest resolution.
    An explicitly selected deprecated version is historical reuse, not a recommendation.
 
-Report `definition_pinned` as **not computed / Untested**. This entry does not
+4. `expression --factor NAME [--version SHA] [--parameters JSON]` plans
+   [Expression v1](../../../docs/contracts/factor-expression.md). Report
+   the bound operators and inclusive history. Only use `--sample JSON`
+   for the synthetic preview. Keep its null reasons and synthetic label;
+   never present it as research evidence or a change to a pinned study.
+
+Report `definition_pinned` as **not computed / Untested**. Pinning does not
 open a data cycle, run a formula, verify dependency availability, access
 Validation, authorize a decision or simulate an account. Do not expose the
 registry, private sources, workspace or study archive to research processes.

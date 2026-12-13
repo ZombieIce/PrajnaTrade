@@ -1,5 +1,8 @@
 # Factor declarations and independent study starts (#248)
 
+For typed planning and synthetic previews after resolution, see
+[Expression v1](factor-expression.md).
+
 Use the installed `prajna-factor` on the trusted host. This **synthetic**
 walkthrough needs neither a Strategy Package nor a market library. Run from
 the checkout with the installed executables on PATH.

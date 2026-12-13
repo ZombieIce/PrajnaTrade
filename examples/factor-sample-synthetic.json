@@ -1,0 +1,5 @@
+{
+  "scope": "synthetic",
+  "sessions": ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"],
+  "fields": {"close": [2, 4, 6, 10], "st": [false, false, false, true]}
+}
