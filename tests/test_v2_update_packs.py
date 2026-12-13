@@ -329,3 +329,202 @@ def test_composed_version_keeps_source_and_receipt_references_after_backup_resto
         backup["snapshot_sha256"],
     )
     assert _run(restored, capsys, "version", "--version", version)["counts"]["daily"] == 13
+
+
+def test_manual_and_on_demand_share_one_audit_but_not_cancellation(tmp_path, capsys):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    patch = _snapshot(5, 12)
+    args = ["--base", base, *_catalog(tmp_path, patch), "--enqueue"]
+    first = _run(
+        tmp_path,
+        capsys,
+        "update-packs",
+        *args,
+        "--as-of",
+        patch["collected_at"],
+        "--trigger",
+        "manual",
+    )
+    second = _run(tmp_path, capsys, "update-packs", *args, "--as-of", SESSIONS[12] + "T11:00:00Z")
+    assert first["job_id"] == second["job_id"] and second["subscribers"] == 2
+    assert first["subscription"] != second["subscription"]
+    assert second["trigger"] == "on-demand" and second["state"] == "queued"
+    canceled = _run(
+        tmp_path, capsys, "update-jobs", "cancel", "--subscription", first["subscription"]
+    )
+    assert canceled["state"] == "cancelled" and canceled["subscribers"] == 1
+    wake = _run(tmp_path, capsys, "update-jobs", "wake")
+    assert wake["processed"] == 1
+    result = _run(
+        tmp_path, capsys, "update-jobs", "status", "--subscription", second["subscription"]
+    )
+    assert result["state"] == "completed" and result["catch_up"] == SESSIONS[10:13]
+    assert result["data_kind"] == "synthetic" and result["attempt"] == 1
+    skip = _run(tmp_path, capsys, "update-jobs", "status", "--subscription", first["subscription"])
+    assert skip["state"] == "cancelled" and "version_id" not in skip
+    assert not _run(tmp_path, capsys, "update-jobs", "wake")["processed"]
+
+
+def test_wake_recovers_sleep_but_never_forces_future_or_cancelled_requests(tmp_path, capsys):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    patch = _snapshot(0, 59)
+    args = ["--base", base, *_catalog(tmp_path, patch), "--as-of", patch["collected_at"]]
+    future = _run(tmp_path, capsys, "update-packs", *args, "--schedule-at", "2099-01-01T10:00:00Z")
+    earlier = _run(tmp_path, capsys, "update-packs", *args, "--enqueue")
+    assert earlier["job_id"] == future["job_id"]
+    _run(tmp_path, capsys, "update-jobs", "cancel", "--subscription", earlier["subscription"])
+    assert not _run(tmp_path, capsys, "update-jobs", "wake")["processed"]
+    _run(tmp_path, capsys, "update-jobs", "cancel", "--subscription", future["subscription"])
+    past = _run(tmp_path, capsys, "update-packs", *args, "--schedule-at", "2000-01-01T10:00:00Z")
+    assert past["trigger"] == "scheduled" and past["state"] == "queued"
+    broken = _run(
+        tmp_path,
+        capsys,
+        "update-packs",
+        *args,
+        "--enqueue",
+        "--recheck",
+        SESSIONS[10],
+        SESSIONS[12],
+    )
+    assert broken["job_id"] != past["job_id"]
+    wake = _run(tmp_path, capsys, "update-jobs", "wake", code=3)
+    assert [job["state"] for job in wake["jobs"]] == ["completed", "error"]
+    report = _run(tmp_path, capsys, "update-jobs", "status", "--subscription", past["subscription"])
+    assert report["catch_up"] == SESSIONS[10:60]
+    _run(tmp_path, capsys, "update-packs", *args, "--schedule-at", "2000-01-01T10:00:00", code=2)
+    _run(tmp_path, capsys, "update-jobs", "wake", "--limit", "0", code=2)
+    _run(tmp_path, capsys, "update-jobs", "cancel", "--subscription", "unknown", code=2)
+
+
+@pytest.mark.parametrize("stop", ["kill", "cancel", "none"])
+def test_shared_update_survives_concurrent_consumers_and_worker_exit(tmp_path, capsys, stop):
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from cli_helpers import cli_env
+
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    patch = _snapshot(5, 12)
+    request = ["--base", base, *_catalog(tmp_path, patch), "--as-of", patch["collected_at"]]
+    path = tmp_path / "plan.json"
+    catalog = json.loads(path.read_bytes())
+    catalog["packs"]["daily"][0]["sources"][0]["file"] = None
+    path.write_text(json.dumps(catalog))
+    data = (tmp_path / "data.json").read_bytes()
+    entered, release, calls = threading.Event(), threading.Event(), []
+
+    class Collector(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            calls.append(self.path)
+            attempt = len(calls)
+            entered.set()
+            if not release.wait(20) or (stop == "kill" and attempt == 1):
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request += ["--collector-port", str(server.server_port), "--timeout", "30"]
+        first = _run(tmp_path, capsys, "update-packs", *request, "--enqueue")
+        command = [
+            sys.executable,
+            "-m",
+            "prajna_core.data",
+            "update-jobs",
+            "wake",
+            "--workspace",
+            tmp_path,
+        ]
+        worker = subprocess.Popen(
+            command, cwd=tmp_path, env=cli_env(), stdout=subprocess.PIPE, text=True
+        )
+        try:
+            assert entered.wait(15)
+            second = _run(tmp_path, capsys, "update-packs", *request, "--trigger", "manual")
+            assert second["job_id"] == first["job_id"] and second["state"] == "running"
+            assert _run(tmp_path, capsys, "update-jobs", "wake")["busy"]
+            assert _run(tmp_path, capsys, "version", "--version", base)["counts"]["daily"] == 10
+            _run(tmp_path, capsys, "update-jobs", "cancel", "--subscription", first["subscription"])
+            sub = ["--subscription", second["subscription"]]
+            if stop == "kill":
+                worker.kill()
+                worker.wait(timeout=5)
+                assert (
+                    _run(tmp_path, capsys, "update-jobs", "status", *sub)["state"] == "interrupted"
+                )
+            elif stop == "cancel":
+                _run(tmp_path, capsys, "update-jobs", "cancel", *sub)
+            release.set()
+            out, _ = worker.communicate(timeout=15)
+            if stop == "cancel":
+                assert json.loads(out)["jobs"][0]["state"] == "cancelled"
+                assert not _run(tmp_path, capsys, "update-jobs", "wake")["processed"]
+                assert "version_id" not in _run(tmp_path, capsys, "update-jobs", "status", *sub)
+                resumed = _run(tmp_path, capsys, "update-jobs", "resume", *sub)
+                sub = ["--subscription", resumed["subscription"]]
+            if stop != "none":
+                assert _run(tmp_path, capsys, "update-jobs", "wake")["processed"] == 1
+            result = _run(tmp_path, capsys, "update-jobs", "status", *sub)
+            assert result["state"] == "completed"
+            assert len(calls) == (1 if stop == "none" else 2)
+            assert result["attempt"] == (2 if stop == "kill" else 1)
+            assert (
+                _run(tmp_path, capsys, "version", "--version", result["version_id"])["counts"][
+                    "daily"
+                ]
+                == 13
+            )
+        finally:
+            release.set()
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+            server.shutdown()
+
+
+def test_queued_catalog_is_pinned_recovery_reuses_same_input_and_limit(tmp_path, capsys):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    patch = _snapshot(0, 12)
+    request = [
+        "--base",
+        base,
+        *_catalog(tmp_path, patch),
+        "--as-of",
+        patch["collected_at"],
+        "--enqueue",
+    ]
+    first = _run(tmp_path, capsys, "update-packs", *request)
+    second = _run(tmp_path, capsys, "update-packs", *request, "--monthly")
+    assert first["job_id"] != second["job_id"]
+    tasks = _run(tmp_path, capsys, "update-jobs", "list")
+    assert {s["subscription"] for s in tasks["subscriptions"]} == {
+        first["subscription"],
+        second["subscription"],
+    }
+    path = tmp_path / "plan.json"
+    original = path.read_bytes()
+    _catalog(tmp_path, _snapshot(0, 11))
+    wake = _run(tmp_path, capsys, "update-jobs", "wake", "--limit", "1", code=3)
+    assert wake["processed"] == 1 and wake["remaining"] == 1
+    sub = ["--subscription", first["subscription"]]
+    error = _run(tmp_path, capsys, "update-jobs", "status", *sub, code=2)
+    assert "Catalog changed" in error["error"] and "version_id" not in error
+    _catalog(tmp_path, patch)
+    assert path.read_bytes() == original
+    again = _run(tmp_path, capsys, "update-jobs", "resume", *sub)
+    assert again["job_id"] != first["job_id"]
+    wake = _run(tmp_path, capsys, "update-jobs", "wake")
+    assert wake["processed"] == 2 and wake["remaining"] == 0
+    result = _run(
+        tmp_path, capsys, "update-jobs", "status", "--subscription", again["subscription"]
+    )
+    assert result["catalog_sha256"] == sha256(original).hexdigest() and result["input_reused"]

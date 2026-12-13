@@ -32,6 +32,12 @@ Include five prior sessions plus all missed ones; crossing a month or
 only. Report settled versus available dates, gaps, changes and event axes.
 Never promote an input shard, partial update or stale evidence. Keep the
 existing base unless a successful update returns its replacement.
+Default on-demand and `--trigger manual` share work. Only schedule with
+explicit permission (`--schedule-at <ISO-with-offset>`). Use `--enqueue`
+to defer. Keep the subscription ID private. Check `prajna-data update-jobs
+list`, then `status`, `cancel` or `resume` with `--subscription <ID>` in
+the same workspace. Run `update-jobs wake` for authorized due and interrupted
+work after sleep; no OS timer is installed. Queued is not completed.
 See [offline audit and range rules](../../../docs/contracts/update-packs.md).
 
 For an **operator-only fixed daily Build**, use `prajna-data build-daily`

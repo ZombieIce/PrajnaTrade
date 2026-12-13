@@ -87,3 +87,75 @@ verify retained bytes. Only overlapping daily history needs decoding;
 sparse snapshots require scanning availability across partitions. These
 are operator-side audits, not a scheduler, research grant or real-data
 acceptance.
+
+## Shared updates and recovery (#231)
+
+Run on the operator host. The default on-demand command and
+`--trigger manual` subscribe to the same work and try to run it immediately.
+Use `--enqueue` to submit without waiting for a transfer, or
+`--schedule-at ISO_WITH_OFFSET` to request a one-shot scheduled update
+instead. Nothing installs a daemon or alters OS settings. For unattended
+operation invoke `update-jobs wake` from an explicitly authorized local
+scheduler at the desired times and on restart/wake. Without a scheduler,
+run it yourself. Each wake picks up overdue work, including after sleep.
+**Execution time is not the query clock.** The request audits through its
+pinned `--as-of`, never through an inferred current date. Submit a fresh
+approved catalog, as-of and successful base to cover additional sessions.
+
+Using the synthetic `ws`, `catalog` and daily `BASE` above:
+
+```bash
+# The date in the past models a missed wake. No transfer until dispatch.
+prajna-data update-packs --workspace "$ws" --catalog "$catalog" --pack daily \
+  --base BASE --as-of 2026-11-28T09:00:00+08:00 --recheck 2026-11-25 2026-11-26 \
+  --schedule-at 2000-01-01T00:00:00Z
+prajna-data update-packs --workspace "$ws" --catalog "$catalog" --pack daily \
+  --base BASE --as-of 2026-11-28T01:00:00Z --recheck 2026-11-25 2026-11-26 \
+  --trigger manual --enqueue
+prajna-data update-jobs list --workspace "$ws"
+# Replace SECOND and FIRST with subscription values, not the shared job_id.
+prajna-data update-jobs cancel --workspace "$ws" --subscription SECOND
+prajna-data update-jobs wake --workspace "$ws" --limit 1
+prajna-data update-jobs status --workspace "$ws" --subscription FIRST
+```
+
+Expect one job, two subscriptions, then one active subscriber. Only FIRST
+receives the successful unchanged version. Repeating wake processes zero.
+`list` returns the 128 newest noncancelled subscriptions. Save your ID.
+A `progress` response means the request was recorded or a worker is busy,
+**not** that data is ready. Only `state=completed` on the requested
+subscription returns a successful update. For an interrupted job use
+`wake` again; for a cancelled, partial or failed subscription, correct
+the cause then use `update-jobs resume --workspace "$ws" --subscription ID`
+to obtain a fresh subscription and run `wake`. The old result remains.
+If a pinned catalog changed, submit a new request instead.
+
+- One active job per data root and identical pinned inputs: pack, base,
+  normalized query instant, audit options, catalog location and byte
+  digest, collector port and timeout. The first due noncancelled request
+  enables the shared work. A manual request for the same result may thus
+  satisfy a future subscription early. Cancelling the only immediate
+  subscriber before dispatch restores the future schedule. Once only
+  future or no subscribers remain, stop at the next source or publication
+  checkpoint. An in-flight transfer may finish. The final due subscriber
+  cannot cancel once publication has started.
+- At most 128 open jobs, 128 active subscribers per job, one nonblocking
+  worker lease per data root and 1–8 jobs per wake (default 8). Check
+  `busy` and `remaining` (due jobs only); wake again if needed. Source,
+  transfer and retry budgets remain those of the initializer. A failed
+  audit does not stop other due jobs. Recheck a completed version with
+  `prajna-data version`; status is the job's historical result.
+- Reuse the existing kernel-lease probe, verified shard archives, T11
+  audit and immutable writer-locked publication. The old acquisition
+  journal lacks cross-process subscriptions and atomic admission, so
+  standard-library SQLite adds these with short transactions (3 s lock
+  timeout), never holding one during a transfer. A killed worker drops
+  its lease; the next dispatch retries the same input and can reuse a
+  verified shard. No partially published version is a job result. Queue
+  state stays local to this private root; market backups carry immutable
+  market evidence, not executable schedules or subscriptions.
+
+Run `scripts/test.sh tests/test_v2_update_packs.py -q` for synthetic
+examples including concurrent subscribers, a killed CLI worker, a local
+loopback collector and recovery. No external source, OS wake integration,
+real-data coverage or Validation is certified by these tests.

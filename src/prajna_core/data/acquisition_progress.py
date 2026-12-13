@@ -19,6 +19,18 @@ def _tasks(root: Path) -> Path:
     return directory
 
 
+def lease_active(lease: Path) -> bool:
+    """A kernel lease, not a wall-clock deadline, distinguishes sleep from exit."""
+    if lease.is_symlink():
+        raise ValueError("Invalid acquisition task lease.")
+    with lease.open("rb") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def _read(path: Path) -> dict:
     if path.is_symlink():
         raise ValueError("Observed task receipt must not be a symlink.")
@@ -29,16 +41,10 @@ def _read(path: Path) -> dict:
     if detail["state"] in {"running", "publishing"}:
         # A killed process releases its lease even when no cleanup code ran.
         lease = path.with_suffix(".lease")
-        if lease.is_symlink():
-            raise ValueError("Invalid acquisition task lease.")
-        with lease.open("rb") as stream:
-            try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                if path.with_suffix(".cancel").exists():
-                    detail["state"] = "cancel_requested"
-            else:
-                detail["state"] = "interrupted"
+        if not lease_active(lease):
+            detail["state"] = "interrupted"
+        elif path.with_suffix(".cancel").exists():
+            detail["state"] = "cancel_requested"
     return detail
 
 

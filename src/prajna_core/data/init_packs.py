@@ -82,9 +82,11 @@ def _plan(catalog, names):
                 yield name, {"reason": "invalid_shard"}
 
 
-def _load(root, args, name, shard, kind, paused):
+def _load(root, args, name, shard, kind, paused, checkpoint=None):
     attempts = []
     for entry in shard.get("sources", []):
+        if checkpoint:
+            checkpoint()
         attempt = {"source": entry["source"], "expected_sha256": entry["sha256"]}
         attempts.append(attempt)
         raw = archived_pack(root, entry["sha256"])
@@ -100,6 +102,8 @@ def _load(root, args, name, shard, kind, paused):
             attempt["received_sha256"] = sha256(raw).hexdigest()
             if len(raw) != entry["bytes"]:
                 raise PackRejected("Size mismatch")
+            if checkpoint:
+                checkpoint()
             version = import_pack(
                 root,
                 raw,
@@ -147,14 +151,19 @@ def _selection(args):
     return catalog, raw, names, jobs
 
 
-def load_update(data_root, args):
+def update_selection(args):
     """One independently pinned shard, with exactly the initializer's trust checks."""
     catalog, raw, _, jobs = _selection(args)
     if len(jobs) != 1:
         raise ValueError("Expected exactly one shard to update")
-    name, item = jobs[0]
-    result = _load(data_root, args, name, item, catalog["data_kind"], set())
-    return sha256(raw).hexdigest(), result
+    return sha256(raw).hexdigest(), catalog["data_kind"], jobs[0]
+
+
+def load_update(data_root, args, checkpoint=None):
+    fingerprint, kind, (name, item) = update_selection(args)
+    if fingerprint != getattr(args, "catalog_sha256", fingerprint):
+        raise ValueError("Catalog changed since submission; submit a new pinned request")
+    return fingerprint, _load(data_root, args, name, item, kind, set(), checkpoint)
 
 
 def initialize(data_root, args, emit):
