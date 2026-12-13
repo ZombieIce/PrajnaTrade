@@ -244,3 +244,15 @@ def load_build(data_root: Path, build_id: str) -> dict:
     if manifest.get("schema") != "cn-daily-build-v1" or manifest.get("scope") != "daily_build":
         raise ValueError("Expected a daily Build")
     return manifest
+
+
+def archive_daily_projection(lake: Path, projection: dict) -> str:
+    """Caller holds the market lock until the associated cycle is durable."""
+    key = digest(projection)
+    _archive(lake, _key("daily_projections", key), canonical_json(projection).encode("ascii"))
+    return key
+
+
+def load_daily_projection(lake: Path, key: str) -> dict:
+    """Trusted use only, after resolving a cycle's authorization."""
+    return json.loads(_checked(lake, "daily_projections", key))
