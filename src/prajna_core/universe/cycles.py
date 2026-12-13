@@ -159,13 +159,15 @@ def directory_identities(data, build, *, require_history):
     return {s["symbol"]: s for s in rows["securities"]}
 
 
-def _stage_evidence(data, build, grant, projection, day):
+def _stage_evidence(data, build, grant, projection, day, *, only=None):
     """Count unresolved identities, never reveal a future or unannounced name."""
     pin = grant.get("capital_sha256")
     identities = directory_identities(data, build, require_history=pin is not None)
     cutoff = observed_signal_cutoff(day, grant["clock"])
     unknown = 0
     for row in identities.values():
+        if only is not None and row["symbol"] not in only:
+            continue
         if row["exchange"] not in projection["open_exchanges"][day] or row["listing"] > day:
             continue
         retired = row["delisting"] and day >= row["delisting"]
@@ -334,7 +336,7 @@ def selection_evidence(roots, grant, rule, build, projection, update, calculate)
                       pipeline=pipeline, **extras)
 
 
-def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None, strategy_id=None):
+def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None, strategy_id=None, include_directory=False):
     """Issue only dated membership evidence after exact authorization."""
     grant, rule, build, projection = checked_universe(roots, name, cycle_id, day, strategy_id=strategy_id)
     days = []
@@ -349,6 +351,13 @@ def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None
             candidates = set(evidence["steps"][-1]["members"])
             members = [row for row in members if row["symbol"] in candidates]
             details["selection"] = evidence
+        if include_directory:
+            count = details.get("selection", {}).get("directory_unknown_count")
+            if count is None:
+                only = set(rule["symbols"]) if rule["type"] == "fixed" else None
+                audit = _stage_evidence(roots.data, build, grant, projection, date, only=only)
+                count = audit["directory_unknown_count"]
+            details.update(directory_unknown_count=count, membership_type=rule["type"])
         days.append({"date": date, "members": members, "count": len(members), **details})
     return {
         "scope": "development", "data_kind": projection["data_kind"],

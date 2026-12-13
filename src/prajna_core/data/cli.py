@@ -407,6 +407,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             for option in ("--version", "--date", "--as-of"):
                 command.add_argument(option, required=True, action=_SingleSourceOption)
             if name == "indicators":
+                command.add_argument("--assess-use", choices=("decision", "forward"), action=_SingleSourceOption)
                 command.add_argument("--fields", nargs="+", action=_SingleSourceOption,
                                      help="Distinct public formulas; default all")
                 command.add_argument("--filings", type=Path, action=_SingleSourceOption)
@@ -508,6 +509,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                                  help="Corroborate per-share dividend in a reported actions version (review only)")
             command.add_argument("--separate-cash", action="store_true", help="Show a separate cash leg (raw only)")
             command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption, required=True)
+            command.add_argument("--assess-use", choices=PURPOSES, action=_SingleSourceOption)
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")
@@ -628,13 +630,23 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 if args.filings and any(contains_root(root, args.filings) for root in (*protected, roots.data)):
                     raise ValueError("Supply filings outside managed assets")
                 report = explain_indicators(report, identities, calendar, args)
+                if args.assess_use:
+                    from prajna_core.data.use_evidence import assess_indicators
+
+                    report = assess_indicators(report, args.assess_use)
         elif args.command == "actions-daily":
             from prajna_core.data.daily_actions import explain_actions
             from prajna_core.data.market_storage import validate_market_roots
 
             validate_market_roots(roots)
+            if args.assess_use and args.assess_use not in (args.purpose, "decision"):
+                raise ValueError("Use assessment cannot widen the requested action purpose")
             report = explain_actions(roots.data, args.build, args.file, args.sha256, args.basis, args.purpose,
                                      separate_cash=args.separate_cash, reported_version=args.reported_version)
+            if args.assess_use:
+                from prajna_core.data.use_evidence import assess_action
+
+                report = assess_action(report, args.assess_use, separate_cash=args.separate_cash)
         elif args.command == "storage":
             from prajna_core.data.market_storage import market_storage
 

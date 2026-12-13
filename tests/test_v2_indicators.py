@@ -210,3 +210,64 @@ def test_raw_basis_retained_for_negative_equity_and_signed_zero(tmp_path, capsys
     for name in ("ps_annual", "net_margin_ytd"):
         assert stock["indicators"][name]["reason"] == "zero_denominator"
         assert stock["indicators"][name]["value"] is None
+
+
+def test_use_grade_depends_on_exact_formula_not_other_missing_fields(tmp_path, capsys):
+    audited = json.loads(FILINGS.read_text())
+    audited["observations"][0]["audit"] = {
+        "through": "2024-04-29T16:00:00+08:00", "reference": "independent-audit",
+    }
+    options = ("--assess-use", "decision", "--fields", "net_margin_ytd", "pe_annual")
+    report = _query(tmp_path, capsys, audited, *options)
+    assert report["scope"] == "use_assessment" and report["data_kind"] == "synthetic"
+    assert not report["formal_validation_eligible"] and not report["full_market_verified"]
+    assert report["evidence_level"] == "L3"
+    findings = {(r["symbols"][0], r["decision"]): r for r in report["assessments"]}
+    margin = findings["600083", "net_margin_ytd"]
+    assert margin["evidence_level"] == "L1"
+    assert margin["dependencies"] == ["net_profit", "revenue"]
+    assert margin["available"] and not margin["findings"]
+    multiple = findings["600083", "pe_annual"]
+    assert multiple["available"] and multiple["evidence_level"] == "L3"
+    assert multiple["findings"][0]["reason"] == "event_coverage_unverified"
+    assert multiple["dependencies"] == ["raw_close", "total_shares", "attributable_net_profit"]
+    assert not findings["000004", "net_margin_ytd"]["available"]
+    assert report["affected_dates"] == ["2024-04-29"]
+    assert report["affected_symbols"] == ["000004", "600083"]
+    assert report == _query(tmp_path, capsys, audited, *options)
+
+
+def test_known_late_receipt_invalid_for_forward_not_backdated_or_approximated(tmp_path, capsys):
+    audited = json.loads(FILINGS.read_text())
+    row = audited["observations"][0]
+    row["audit"] = {"through": "2024-04-29T16:00:00+08:00", "reference": "audit"}
+
+    def margin():
+        report = _query(tmp_path, capsys, audited, "--assess-use", "forward", "--fields", "net_margin_ytd")
+        return next(r for r in report["assessments"] if r["symbols"] == ["600083"])
+
+    assert margin()["evidence_level"] == "L3"
+    row["versions"][0]["received_at"] = "2024-04-29T16:00:01+08:00"
+    assert margin()["evidence_level"] == "L4"
+    row["versions"][0]["received_at"] = "2024-04-29T16:00:00+08:00"
+    assert margin()["evidence_level"] == "L1"
+
+
+def test_assessment_known_undefined_ratio_not_approximate_or_usable(tmp_path, capsys):
+    report = _query(tmp_path, capsys, None, "--fields", "pe_annual", "--assess-use", "decision",
+                    day="2024-04-30")
+    assert report["evidence_level"] == "L4" and report["use_limit"] == "diagnosis_only"
+    undefined, missing = report["assessments"]
+    assert undefined["findings"][0]["reason"] == "zero_denominator"
+    assert not undefined["available"] and undefined["evidence_level"] == "L4"
+    assert missing["evidence_level"] == "L3" and missing["use_limit"] == "exploration_only"
+
+
+def test_forward_grade_checks_only_consumed_share_event_receipts(tmp_path, capsys):
+    events = json.loads((EXAMPLES / "capital-synthetic.json").read_text())
+    events["events"][0]["received_at"] = "2024-04-29T16:00:01+08:00"
+    report = data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys, events),
+                         "--assess-use", "forward", "--fields", "total_market_cap", "circulating_a_market_cap")
+    rows = {r["decision"]: r for r in report["assessments"] if r["symbols"] == ["600083"]}
+    assert rows["total_market_cap"]["evidence_level"] == "L4"
+    assert rows["circulating_a_market_cap"]["evidence_level"] == "L3"

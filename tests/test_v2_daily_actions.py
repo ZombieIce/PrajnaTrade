@@ -218,3 +218,25 @@ def test_rounded_reference_never_replaces_gross_cash_in_total_return(tmp_path, c
     packet["notices"][1].update(adjusted_close="11.49")
     request = _request(tmp_path, capsys, packet)
     assert _view(tmp_path, capsys, request, code=2)["status"] == "error"
+
+
+def test_use_grade_does_not_relabel_retrospective_or_fabricate_missing_valuation(tmp_path, capsys):
+    args = _request(tmp_path, capsys)
+    review = _view(tmp_path, capsys, args, "retrospective", "review", "--assess-use", "review")
+    assert review["evidence_level"] == "L3"  # reference match alone is not independent terms coverage
+    assert review["assessments"][0]["available"]
+    rejected = _view(tmp_path, capsys, args, "retrospective", "review", "--assess-use", "decision")
+    assert rejected["evidence_digest"] == review["evidence_digest"]
+    assert rejected["evidence_level"] == "L4"
+    assert rejected["affected_decisions"] == ["retrospective"]
+    assert rejected["affected_dates"] == ["2026-11-26"]
+    assert "terms-v2" not in json.dumps(rejected)
+    assert "error" in _view(tmp_path, capsys, args, "total_return", "review",
+                            "--assess-use", "valuation", code=2)
+
+    packet = dict(_fixture(""), notices=[], response="failed")
+    missing = _view(tmp_path, capsys, _request(tmp_path, capsys, packet),
+                    "total_return", "valuation", "--assess-use", "valuation")
+    assert missing["evidence_level"] == "L3" and not missing["formal_validation_eligible"]
+    assert not missing["assessments"][0]["available"]
+    assert missing["assessments"][0]["findings"][0]["reason"] == "source_failed"

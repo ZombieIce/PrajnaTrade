@@ -62,3 +62,9 @@ symbols (omit for empty). Show clock lineage, selection gaps, held
 dispositions, unresolved delistings and sparse intents separately.
 Never infer positions from yesterday's targets, convert a blocked rank
 to liquidation or assume proceeds from a pending exit. Discovery only.
+
+For [F9 evidence by use](../../../docs/contracts/use-evidence.md), run
+`assess --name NAME --cycle ID --date DAY --coverage declared` with the exact
+strategy tag if bound. Use `--coverage full_market` to diagnose a broader claim.
+Report affected decisions and bounds; an L1 membership check is neither
+whole-market verification nor a Validation or simulation grant.
