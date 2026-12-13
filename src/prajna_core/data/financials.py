@@ -11,6 +11,7 @@ from prajna_core.market.pit import available_by, session_cutoff
 
 _STATEMENTS = {
     "total_assets": "balance_sheet",
+    "attributable_equity": "balance_sheet",
     "revenue": "income_statement",
     "net_profit": "income_statement",
     "attributable_net_profit": "income_statement",
@@ -46,8 +47,8 @@ def _validate_items(version, company, units):
         for key, value in items.items():
             if (basis == "instant") != (_STATEMENTS[key] == "balance_sheet"):
                 raise ValueError("Balance and flow items cannot be mixed")
-            if company == "parent" and key == "attributable_net_profit":
-                raise ValueError("Profit attributable to parent shareholders is consolidated only")
+            if company == "parent" and key in ("attributable_net_profit", "attributable_equity"):
+                raise ValueError("Items attributable to parent shareholders are consolidated only")
             if not re.fullmatch(r"-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,2})?", text(value, "CNY")):
                 raise ValueError("Expected exact CNY amount, not more than two decimal places")
             seen = True
@@ -238,7 +239,12 @@ def _query(row, sessions, cutoff, args):
 
 
 def query_financials(args):
-    raw = args.sample.read_bytes()
+    report, _ = select_filings(args.sample.read_bytes(), args)
+    return report
+
+
+def select_filings(raw: bytes, args, *, report_calendar_gap=False) -> tuple[dict, dict]:
+    """Select from one packet; operators can report uncovered dates without using any fields."""
     sample_id = sha256(raw).hexdigest()
     if args.sha256 is not None and sample_id != args.sha256:
         raise ValueError("Financial evidence digest mismatch")
@@ -247,7 +253,8 @@ def query_financials(args):
         raise ValueError("Independent digest required for non-synthetic filings")
     _validate_sample(meta, collected)
     cutoff = package_instant(args.as_of, "as_of")
-    if args.delay_sessions < 0 or cutoff.date().isoformat() not in meta["calendar"]:
+    covered = cutoff.date().isoformat() in meta["calendar"]
+    if args.delay_sessions < 0 or (not covered and not report_calendar_gap):
         raise ValueError("Expected nonnegative delay and calendar coverage of as-of")
     report_type = _report_type(args.period)
     fields = args.fields or list(_STATEMENTS)
@@ -260,17 +267,18 @@ def query_financials(args):
         exchange: sorted(day for day, opened in meta["calendar"].items() if exchange in opened)
         for exchange in ("SSE", "SZSE")
     }
-    symbols = {symbol: _blocked("no_matching_report") for symbol in selected}
+    missing = "no_matching_report" if covered else "filing_calendar_not_covered"
+    symbols = {symbol: _blocked(missing) for symbol in selected}
     for row in meta["observations"]:
         symbol = row["symbol"]
-        if row["period"] == args.period and row["company"] == args.company and symbol in symbols:
+        if covered and row["period"] == args.period and row["company"] == args.company and symbol in symbols:
             exchange = meta["securities"][symbol]["exchange"]
             symbols[symbol] = _query(row, sessions[exchange], cutoff, args)
     for report in symbols.values():
         report["missing_fields"] = sorted(set(fields) - report["fields"].keys())
         if not report["fields"] and "history" in report:
             report.update(_blocked("no_matching_fields"))
-    return {
+    report = {
         "sample_sha256": sample_id,
         "source": meta["source"],
         "license": meta["license"],
@@ -290,3 +298,4 @@ def query_financials(args):
         "as_of": cutoff.isoformat(),
         "delay_sessions": args.delay_sessions,
     }
+    return report, meta

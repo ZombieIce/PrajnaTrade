@@ -6,7 +6,7 @@ from pathlib import Path
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DateRange
 from prajna_core.data.calendar_preview import settlement_bound
-from prajna_core.data.capital import capital_bytes, checked_capital_history
+from prajna_core.data.capital import checked_capital_history, read_local_evidence
 from prajna_core.data.daily_builds import (
     daily_selection,
     read_build_manifest,
@@ -227,7 +227,7 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         protected = (registry(roots), roots.data, roots.strategies, roots.environment, roots.state_path.parent)
         if any(contains_root(root, capital) for root in protected):
             raise ValueError("Use a licensed import outside private managed assets")
-        raw = capital_bytes(capital, capital_sha256)
+        raw = read_local_evidence(capital, capital_sha256, "share-event")
         checked_capital_history(raw, build["data_kind"], _directory(roots.data, build, require_history=True))
         grant["capital_sha256"] = capital_sha256
         grant["membership_sources"] = sorted(set(grant["membership_sources"]) | {capital_sha256})

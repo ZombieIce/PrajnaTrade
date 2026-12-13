@@ -20,16 +20,15 @@ _SHARES = ("total_shares", "circulating_a_shares", "free_float_shares")
 _LIMIT = 32 * 1024 * 1024
 
 
-def capital_bytes(path, expected):
-    """Read once so an authorized private archive can pin exactly the checked bytes."""
+def read_local_evidence(path: Path, expected: str, label: str) -> bytes:
     path = path.absolute()
     safe_directory(path.parent)
     if ".." in path.parts or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
-        raise ValueError("Expected a local share-event file")
+        raise ValueError(f"Expected a local {label} file")
     with path.open("rb") as f:
         raw = f.read(_LIMIT + 1)
-    if len(raw) > _LIMIT or sha256(raw).hexdigest() != sha256_text(expected, "event digest"):
-        raise ValueError("Invalid share-event size or digest")
+    if len(raw) > _LIMIT or sha256(raw).hexdigest() != sha256_text(expected, f"{label} digest"):
+        raise ValueError(f"Invalid {label} size or digest")
     return raw
 
 
@@ -126,6 +125,13 @@ def _select(groups, day, cutoff):
     return selected
 
 
+def market_cap(close: str, shares: int) -> str:
+    """Multiply checked unadjusted CNY/share by an absolute number of shares."""
+    with localcontext() as ctx:
+        ctx.prec = 50  # up to 30 price digits and 19 integer share digits
+        return format(Decimal(close) * shares, "f")
+
+
 def _stock(events, bar, cutoff, stale):
     reasons = {}
     values = {}
@@ -153,9 +159,7 @@ def _stock(events, bar, cutoff, stale):
     else:
         reasons["raw_close"] = "missing_timely_close"
     if close and values["total_shares"]:
-        with localcontext() as ctx:
-            ctx.prec = 50  # up to 30 price digits and 19 integer share digits
-            cap = format(Decimal(close) * values["total_shares"], "f")
+        cap = market_cap(close, values["total_shares"])
     else:
         reasons["total_market_cap"] = "missing_input"
     return {**values, "raw_close": close, "close_available_at": available,
@@ -218,10 +222,18 @@ def _comparison(root, reported, report, identities):
 def read_capital(data_root: Path, version_id: str, path: Path, expected_sha256: str, *,
                  day: str, as_of: str, reported_version: str | None = None) -> dict:
     """Explain each historical member, keeping unknowns independent of the price union."""
+    report, _, _ = capital_snapshot(data_root, version_id, path, expected_sha256, day=day, as_of=as_of,
+                                    reported_version=reported_version)
+    return report
+
+
+def capital_snapshot(data_root: Path, version_id: str, path: Path, expected_sha256: str, *,
+                     day: str, as_of: str, reported_version: str | None = None) -> tuple[dict, dict, list]:
+    """Also retain pinned join dimensions on the operator host, without a second read."""
     version, rows, opened, cutoff = directory_day(data_root, version_id, day=day, as_of=as_of, table="daily")
     if contains_root(data_root, path):
         raise ValueError("Supply event evidence outside managed assets")
-    packet = _packet(capital_bytes(path, expected_sha256), version["data_kind"])
+    packet = _packet(read_local_evidence(path, expected_sha256, "share-event"), version["data_kind"])
     identities = {r["symbol"]: r for r in rows["securities"]}
     selected = _select(_history(packet, identities), day, cutoff)
     bars = {r["symbol"]: r for r in rows["daily"]}
@@ -239,6 +251,7 @@ def read_capital(data_root: Path, version_id: str, path: Path, expected_sha256: 
     report = {
         "scope": "historical_capital", "status": "completed", "data_kind": version["data_kind"],
         "date": day, "as_of": cutoff.isoformat(), "version_id": version_id,
+        "price_collected_at": version["collected_at"],
         "price_source": version["source"], "price_basis": version["price_basis"],
         "event_sha256": expected_sha256, "event_source": packet["source"],
         "event_collected_at": packet["collected_at"], "formula": "unadjusted_A_close * total_shares",
@@ -251,4 +264,4 @@ def read_capital(data_root: Path, version_id: str, path: Path, expected_sha256: 
     }
     if reported_version is not None:
         report["review_only"] = _comparison(data_root, reported_version, report, identities)
-    return report
+    return report, identities, rows["calendar"]
