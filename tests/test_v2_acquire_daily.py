@@ -697,6 +697,92 @@ def _board():
     return package
 
 
+@pytest.mark.parametrize(
+    ("role", "change", "expected"),
+    [
+        ("directory", "columns", "directory_schema_invalid"),
+        ("directory", {"code": "private marker"}, "directory_code_invalid"),
+        ("directory", {"code": "sz.600083"}, "directory_code_invalid"),
+        ("directory", {"status": "1"}, "directory_status_invalid"),
+        ("directory", {"status": "?"}, "directory_status_invalid"),
+        ("directory", {"ipoDate": ""}, "listing_date_invalid"),
+        ("directory", {"outDate": "private marker"}, "delisting_date_invalid"),
+        ("directory", {"outDate": "2010-01-05"}, "listing_interval_invalid"),
+        ("directory", "duplicate", "identity_ambiguous"),
+        ("directory", {"type": "2"}, "identity_missing"),
+        ("daily", "columns", "daily_schema_invalid"),
+        ("daily", "empty", "daily_empty"),
+        ("daily", "duplicate", "daily_duplicate"),
+        ("daily", {"date": DATES[1]}, "daily_date_mismatch"),
+        ("daily", {"code": "sh.000001"}, "daily_code_invalid"),
+        ("daily", {"adjustflag": "2"}, "daily_basis_invalid"),
+        ("daily", {"volume": "10.5"}, "daily_volume_invalid"),
+        ("daily", {"tradestatus": "?"}, "daily_flags_invalid"),
+        ("daily", {"isST": ""}, "daily_flags_invalid"),
+        ("daily", {"tradestatus": "0"}, "suspension_conflict"),
+        ("daily", {"turn": "private marker"}, "turnover_invalid"),
+        ("directory", {"ipoDate": "2010-01-09"}, "weekend_listing"),
+        ("daily", {"volume": "9223372036854775808"}, "daily_volume_invalid"),
+        ("daily", {"close": ""}, "price_invalid"),
+        ("daily", {"preclose": "0"}, "price_invalid"),
+        ("daily", {"high": "9"}, "ohlc_inconsistent"),
+        ("daily", {"amount": "private marker"}, "amount_invalid"),
+        ("daily", {"amount": "1100.000000000001"}, "amount_volume_inconsistent"),
+        ("daily", {"volume": "0", "amount": "0"}, "turnover_invalid"),
+    ],
+)
+def test_mainboard_rejection_identifies_only_the_failed_check(
+    tmp_path, capsys, monkeypatch, role, change, expected
+):
+    import subprocess
+
+    from prajna_core.data.cli import main
+
+    packet = _board()
+    day = DATES[0]
+    packet["calendar"]["rows"] = [[day, "1"]]
+    packet["bars"] = {day: packet["bars"][day]}
+    table = packet["directory"] if role == "directory" else packet["bars"][day]
+    if change == "columns":
+        table["fields"].reverse()
+    elif change == "empty":
+        table["rows"].clear()
+    elif change == "duplicate":
+        table["rows"].append(table["rows"][0])
+    else:
+        for field, value in change.items():
+            table["rows"][0][table["fields"].index(field)] = value
+
+    def respond(argv, *, input, **kwargs):
+        output = _worker_output(input, json.dumps(packet).encode(), requests=3)
+        return subprocess.CompletedProcess(argv, 0, output, stderr=b"private marker")
+
+    _controlled_worker(monkeypatch, respond)
+    scope = ("--start", day, "--end", day, *MAIN[4:])
+    assert main(["acquire-daily", "--workspace", str(tmp_path), *scope, "--execute"]) == 2
+    output = capsys.readouterr()
+    assert not output.err
+    assert json.loads(output.out) == {"status": "error", "stage": "acquire-daily", "error": expected}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("expected", ["evidence_outside_listing", "suspension_conflict"])
+def test_mainboard_rejects_conflicts_across_days(tmp_path, capsys, expected):
+    packet = _board()
+    if expected == "evidence_outside_listing":
+        packet["directory"]["rows"][0][2] = DATES[1]
+    else:
+        # The previous actual trade closed at 9. A flat halt at 10 conflicts.
+        packet["bars"][DATES[1]]["rows"][0][2:12] = ["10"] * 5 + ["0", "0", "3", "", "0"]
+    args = _args(tmp_path, packet, MAIN)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented",
+        *_pin(tmp_path, capsys, args), code=2,
+    )
+    assert report == {"status": "error", "stage": "acquire-daily", "error": expected}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
 def test_market_width_and_gaps_include_delisted_and_unreported_not_other_board(tmp_path, capsys):
     args = _args(tmp_path, _board(), MAIN)
     report = _run(

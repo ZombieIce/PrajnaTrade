@@ -7,6 +7,7 @@ from decimal import Decimal, localcontext
 from hashlib import sha256
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.acquisition import AcquisitionIssue
 from prajna_core.contracts.schema import session, text
 from prajna_core.data.calendar_preview import check_calendar, check_listing, unique_sample_keys
 from prajna_core.data.field_catalog import FIELDS
@@ -15,6 +16,14 @@ _HEADER = {"schema": "cn-daily-v1", "frequency": "1d", "timezone": "Asia/Shangha
 _PRICES = {"open", "high", "low", "close", "previous_close"}
 _BAR = _PRICES | {"volume", "amount", "turnover"}
 _FLAGS = {"st", "suspended"}
+
+
+class DailyValidationError(ValueError):
+    """Preserve the local validator message and identify the failed check for acquisition."""
+
+    def __init__(self, issue: AcquisitionIssue, message: str):
+        super().__init__(message)
+        self.issue = issue
 
 
 def require_columns(item, fields, name):
@@ -155,7 +164,7 @@ def _identities(securities, calendar, collected, historical):
             raise ValueError("Historical directory requires main-board stocks")
         _, listing = check_listing(symbol, item, calendar)
         if date.fromisoformat(listing).weekday() >= 5:
-            raise ValueError("Weekend listing")
+            raise DailyValidationError(AcquisitionIssue.WEEKEND_LISTING, "Weekend listing")
         if item["board"] != ("main" if item["security_type"] == "stock" else "etf"):
             raise ValueError("Invalid security board")
         end = item["delisting"]
@@ -176,10 +185,17 @@ def _identities(securities, calendar, collected, historical):
 
 def daily_decimal(value, key):
     if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?", value):
-        raise ValueError(f"Invalid exact decimal {key}")
+        message = f"Invalid exact decimal {key}"
+        if key in _PRICES:
+            raise DailyValidationError(AcquisitionIssue.PRICE_INVALID, message)
+        if key == "amount":
+            raise DailyValidationError(AcquisitionIssue.AMOUNT_INVALID, message)
+        if key in {"turn", "turnover"}:
+            raise DailyValidationError(AcquisitionIssue.TURNOVER_INVALID, message)
+        raise ValueError(message)
     result = Decimal(value)
     if key in _PRICES and result <= 0:
-        raise ValueError(f"Expected positive {key}")
+        raise DailyValidationError(AcquisitionIssue.PRICE_INVALID, f"Expected positive {key}")
     return result
 
 
@@ -193,20 +209,22 @@ def _bar(row, etf, available):
         raise ValueError("Daily bar unavailable before close")
     price = {key: daily_decimal(row[key], key) for key in sorted(_PRICES) if key != "previous_close" or row[key] is not None}
     if not all(price["low"] <= price[key] <= price["high"] for key in ("open", "close")):
-        raise ValueError("Inconsistent OHLC")
+        raise DailyValidationError(AcquisitionIssue.OHLC_INCONSISTENT, "Inconsistent OHLC")
     volume = row["volume"]
     if type(volume) is not int or not 0 <= volume < 2**63:
-        raise ValueError("Invalid volume")
+        raise DailyValidationError(AcquisitionIssue.DAILY_VOLUME_INVALID, "Invalid volume")
     # The package declares exact CNY and the same execution universe as the
     # high/low. Never guess an implicit lots multiplier or rounding tolerance.
     amount = daily_decimal(row["amount"], "amount")
     with localcontext() as context:
         context.prec = 50  # 30 price digits x up to 19 integer volume digits
         if not price["low"] * volume <= amount <= price["high"] * volume:
-            raise ValueError("Inconsistent amount, volume and OHLC units")
+            raise DailyValidationError(
+                AcquisitionIssue.AMOUNT_VOLUME_INCONSISTENT, "Inconsistent amount, volume and OHLC units"
+            )
     if row["turnover"] is not None:
         if etf or (daily_decimal(row["turnover"], "turnover") and not volume):
-            raise ValueError("Inconsistent turnover")
+            raise DailyValidationError(AcquisitionIssue.TURNOVER_INVALID, "Inconsistent turnover")
 
 
 def _records(package, name, collected, *, allow_empty=False):
@@ -229,7 +247,9 @@ def _records(package, name, collected, *, allow_empty=False):
         if item["exchange"] not in package["calendar"].get(day, ()):
             raise ValueError("Expected open session")
         if day < item["listing"] or (item["delisting"] is not None and day >= item["delisting"]):
-            raise ValueError("Evidence outside listing/delisting interval")
+            raise DailyValidationError(
+                AcquisitionIssue.EVIDENCE_OUTSIDE_LISTING, "Evidence outside listing/delisting interval"
+            )
         available = package_instant(row["available_at"], "available_at")
         if available > collected:
             raise ValueError("Availability later than collected_at")

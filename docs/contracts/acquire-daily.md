@@ -255,10 +255,29 @@ identifiers are omitted.
 | `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
 | `worker_count_invalid` | Missing, non-integer or out-of-range request count; ambiguous successful count or one inconsistent with the validated capture and plan |
 | `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
-| `normalization_rejected` | SDK capture rejected during normalization |
+| `normalization_rejected` | ETF normalization failure or an unclassified SDK normalization failure |
 | `archive_rejected` | Existing archive failed verification. Restore exact evidence |
 | `publication_incomplete` | Pinned version missing. Follow the recovery procedure above |
 | `unknown` | Unclassified error, including unexpected I/O failures |
+
+For main-board captures the following codes identify the first failed
+normalization check. They expose no row, date, symbol, count or value.
+Filtering, validation thresholds and the archive gate are unchanged.
+
+| Code | Check |
+|---|---|
+| `directory_schema_invalid`, `daily_schema_invalid` | Result status, fields or row shape for the directory or all-A slices, including missing or extra slices |
+| `directory_code_invalid`, `daily_code_invalid` | Exchange and security code in the corresponding result |
+| `directory_status_invalid` | Listing flag or its agreement with the presence of a delisting date |
+| `listing_date_invalid`, `delisting_date_invalid`, `listing_interval_invalid` | Date syntax or delisting no later than listing |
+| `identity_ambiguous`, `identity_missing` | Multiple matching directory records or no match for a main-board row |
+| `weekend_listing`, `evidence_outside_listing` | Weekend listing or daily evidence outside the security lifetime |
+| `daily_date_mismatch`, `daily_duplicate`, `daily_empty` | Wrong slice date, repeated code within a slice or empty slice |
+| `daily_basis_invalid`, `daily_volume_invalid` | Unadjusted basis or integer share volume |
+| `daily_flags_invalid`, `suspension_conflict` | Invalid trading/ST flag or evidence contradicting a halt |
+| `price_invalid`, `ohlc_inconsistent` | Invalid positive decimal price or open/close outside the low–high range |
+| `amount_invalid`, `amount_volume_inconsistent` | Invalid decimal amount or amount outside the exact low/high times volume bounds |
+| `turnover_invalid` | Invalid decimal turnover or nonzero turnover with zero volume |
 
 ### Volatile transport progress
 
