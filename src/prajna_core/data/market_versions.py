@@ -460,9 +460,14 @@ def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=No
 def archive_membership(data_root: Path, raw: bytes) -> str:
     """Publish validated membership intervals or whole snapshots under the daily market lock."""
     lake = market_lake(data_root, create=True)
-    key = sha256(raw).hexdigest()
     with legacy_v1.writer_lock(lake):
-        _archive(lake, _key("universe_sources", key), raw)
+        return archive_membership_locked(lake, raw)
+
+
+def archive_membership_locked(lake: Path, raw: bytes) -> str:
+    """Publish a validated membership dependency while the caller holds the market writer lock."""
+    key = sha256(raw).hexdigest()
+    _archive(lake, _key("universe_sources", key), raw)
     return key
 
 

@@ -30,10 +30,13 @@ def _parse(argv):
         if action == "bind":
             command.add_argument("--build", required=True)
             command.add_argument("--signal-cutoff")
+            command.add_argument("--capital", type=Path)
+            command.add_argument("--capital-sha256")
         command.add_argument("--universe", required=True)
         if action == "create":
             rule = command.add_mutually_exclusive_group(required=True)
             rule.add_argument("--selection", metavar="JSON")
+            command.add_argument("--pipeline", metavar="JSON")
             rule.add_argument("--history", type=Path)
             command.add_argument("--sha256")
             command.add_argument("--collected-at")
@@ -54,12 +57,14 @@ def main(argv=None):
         roots = resolve_workspace(args.workspace, data_root=args.data_root)
         if args.command == "create":
             report = create_definition(roots, args.universe, symbols=args.symbols,
-                                       market=args.market, selection=args.selection, description=args.description or "",
+                                       market=args.market, selection=args.selection, pipeline=args.pipeline,
+                                       description=args.description or "",
                                        history=args.history, expected=args.sha256, collected_at=args.collected_at,
                                        source=args.source, license_ref=args.license, data_kind=args.data_kind)
         elif args.command == "bind":
             clock = args.signal_cutoff if args.signal_cutoff is not None else "15:31"
-            report = bind_universe(roots, args.universe, args.version, args.name, args.build, clock)
+            report = bind_universe(roots, args.universe, args.version, args.name, args.build, clock,
+                                   capital=args.capital, capital_sha256=args.capital_sha256)
         elif args.command == "export":
             report = export_universe(roots, args.name, args.cycle, day=args.date)
         else:

@@ -411,3 +411,267 @@ def test_omitted_liquidation_evidence_not_false_and_disabled_exclusions_preserve
 def test_ambiguous_or_unbounded_selection_rejected(tmp_path, invoke, bad):
     assert "error" in invoke(tmp_path, "create", "--universe", "bad", "--selection", bad, code=2)
     assert not (tmp_path / "PrajnaUniverse").exists()
+
+
+B_FILTER = {"market": "cn_main_board_filtered", "exclude": ["st", "suspended"], "min_listing_days": 0}
+SMALL = {"id": "small", "from": "base", "field": "total_market_cap", "order": "asc", "take": 30}
+
+
+def pipeline_args(name, stages, **policy):
+    return ["create", "--universe", name, "--selection", json.dumps(B_FILTER),
+            "--pipeline", json.dumps({"stages": stages, **policy})]
+
+
+def test_pipeline_cycle_is_diagnostic_only_and_draft_is_never_a_grant(tmp_path, invoke):
+    cycle = [dict(SMALL, **{"from": "liquid"}), {"id": "liquid", "from": "small", "field": "volume",
+                                                 "op": "gt", "value": "0"}]
+    assert "cycle" in invoke(tmp_path, *pipeline_args("bad", cycle), code=2)["error"]
+    draft = invoke(tmp_path, *pipeline_args("plan", cycle, state="draft"))
+    assert draft["rule"]["pipeline"]["issues"] == ["dependency_cycle"]
+    assert invoke(tmp_path, "version", "--universe", "plan", "--version", draft["version"]) == draft
+    assert "draft" in invoke(tmp_path, "bind", "--universe", "plan", "--version", draft["version"],
+                             "--build", "a"*64, "--name", "plan", code=2)["error"]
+
+
+def bind_plan(ws, invoke, build, name, stages, *extra, **policy):
+    definition = invoke(ws, *pipeline_args(name, stages, **policy))
+    bound = invoke(ws, "bind", "--name", name, "--universe", name, "--version", definition["version"],
+                   "--build", build, *extra)
+    return ["export", "--name", name, "--cycle", bound["cycle_id"]]
+
+
+def test_stages_rank_against_named_reference_without_resurrecting_exclusions(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close", "volume"))
+    expensive = {"id": "expensive", "from": "base", "field": "close", "op": "gt", "value": "10"}
+    low = dict(SMALL, field="volume", take=1)
+    wide = bind_plan(tmp_path, invoke, build, "wide", [expensive, low])
+    narrow = bind_plan(tmp_path, invoke, build, "narrow", [expensive, {**low, "from": "expensive"}])
+    first, = invoke(tmp_path, *wide, "--date", "2024-04-29")["days"]
+    base, condition, ranking = first["selection"]["steps"]
+    assert base["members"] == ["000004", "600083"]
+    assert condition["excluded_by"] == {"condition": ["000004"]}
+    assert ranking["ranks"] == {"000004": 1, "600083": 2} and first["count"] == 0
+    second, = invoke(tmp_path, *narrow, "--date", "2024-04-29")["days"]
+    assert second["selection"]["steps"][-1]["ranks"] == {"600083": 1}
+    assert [m["symbol"] for m in second["members"]] == ["600083"]
+    assert second["selection"]["status"] == "completed"
+
+
+@pytest.mark.parametrize(("options", "blocked"), [
+    ({}, False), ({"missing": "strict"}, True),
+    ({"missing": "custom", "max_missing": 0}, True), ({"missing": "custom", "max_missing": 1}, False),
+])
+def test_frozen_missing_budget_propagates_through_complete_downstream_fields(tmp_path, invoke, options, blocked):
+    build = selection_build(tmp_path, fields=("st", "suspended", "delisting_period", "close"))
+    condition = {"id": "guard", "from": "base", "field": "delisting_period", "op": "eq", "value": False}
+    rank = {**SMALL, "from": "guard", "field": "close"}
+    query = bind_plan(tmp_path, invoke, build, "plan", [condition, rank], **options)
+    report = invoke(tmp_path, *query, "--date", "2024-04-29")
+    day, = report["days"]
+    selection = day["selection"]
+    assert selection["policy"]["missing"] == options.get("missing", "available")
+    assert selection["unknown"] == ["600083"] and not report["full_market_verified"]
+    assert selection["steps"][1]["missing"] == {"delisting_period": ["600083"]}
+    if blocked:
+        assert selection["status"] == "blocked" and selection["quality"] == "BLOCKED"
+        assert not day["members"] and all("ranks" not in s for s in selection["steps"])
+    else:
+        assert selection["steps"][-1]["rank_scope"] == "available_only"
+        assert selection["steps"][-1]["ranks"] == {"000004": 1}
+    empty, = invoke(tmp_path, *query, "--date", "2024-04-30")["days"]
+    # Known ST/halt vetoes both names; no remaining missing decision input.
+    assert empty["count"] == 0 and empty["selection"]["status"] == "completed"
+    unknown, = invoke(tmp_path, *query, "--date", "2024-05-06")["days"]
+    assert unknown["selection"]["unknown"] == ["002001"]
+    assert unknown["selection"]["status"] == "blocked"
+
+
+def capital_args(path):
+    from hashlib import sha256
+
+    return ["--capital", path, "--capital-sha256", sha256(path.read_bytes()).hexdigest()]
+
+
+def test_synthetic_b_two_session_top30_and_st_exit_over_exact_grant(tmp_path, capsys, invoke):
+    from hashlib import sha256
+
+    from cli_helpers import data_report, repo_root
+
+    directory = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
+    packet = json.loads((repo_root() / "examples/capital-synthetic.json").read_text())
+    # Independent invented 40-name cross-section: 6 caps below 600083,
+    # two overlapping vetoes and a tie for last place. No real source.
+    stock = directory["securities"]["600083"]
+    bar, flag, event = directory["daily"][1], directory["status"][1], packet["events"][0]
+    names = [f"600{i:03d}" for i in range(1, 40)]
+    directory.update(securities={"600083": stock}, daily=[], status=[])
+    packet["events"] = []
+    for i, symbol in reversed(list(enumerate(names + ["600083"], 1))):
+        directory["securities"][symbol] = dict(stock, first_trade=None)
+        shares = i if i <= 6 or i > 37 else 10001 + (29 if i == 30 else i)
+        if symbol == "600083":
+            shares = 10001
+        packet["events"].append(dict(event, symbol=symbol, value=shares))
+        for day in ("2024-04-29", "2024-05-06"):
+            later = day == "2024-05-06"
+            if i not in (38, 39):
+                directory["daily"].append(dict(bar, date=day, symbol=symbol, available_at=day + "T15:31:00+08:00"))
+            directory["status"].append(dict(flag, date=day, symbol=symbol, available_at=day + "T09:00:00+08:00",
+                                             st=i == 38 or (later and i in (1, 40)), suspended=i in (38, 39)))
+    path = tmp_path / "daily.json"
+    path.write_text(json.dumps(directory))
+    version = data_report(tmp_path, capsys, "import-daily", "--file", path, "--sha256",
+                          sha256(path.read_bytes()).hexdigest())["version_id"]
+    build = data_report(tmp_path, capsys, "build-daily", "--version", version, "--symbols", *names, "600083",
+                        "--fields", "close", "st", "suspended", "--start", "2024-04-29",
+                        "--end", "2024-05-08", "--as-of", directory["collected_at"])["build_id"]
+    path = tmp_path / "capital.json"
+    path.write_text(json.dumps(packet))
+    pin = capital_args(path)
+    query = bind_plan(tmp_path, invoke, build, "small", [SMALL], *pin)
+    path.unlink()
+    run = module_cli("prajna_core.universe", *query, "--date", "2024-04-29",
+                     cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 0, run.stderr or run.stdout
+    result = json.loads(run.stdout)
+    assert result["data_kind"] == "synthetic" and not result["full_market_verified"]
+    first, = result["days"]
+    base, ranking = first["selection"]["steps"]
+    assert first["selection"]["scope_count"] == 40 and base["member_count"] == 38
+    assert ranking["reference_count"] == 38 and ranking["ranks"]["600083"] == 7
+    assert ranking["ranks"]["600029"] == 30 and ranking["ranks"]["600030"] == 31
+    assert ranking["members"] == names[:29] + ["600083"] and first["count"] == 30
+    assert ranking["basis"] == "unadjusted_A_close * total_shares" and ranking["unit"] == "CNY"
+    for token in (pin[-1], version, build, query[-1], "2024-05-06", "new-listing", "10001", str(tmp_path)):
+        assert token not in run.stdout
+    second, = invoke(tmp_path, *query, "--date", "2024-05-06")["days"]
+    assert second["selection"]["scope_count"] == 40
+    base, ranking = second["selection"]["steps"]
+    assert base["member_count"] == 36 and "600083" in base["excluded_by"]["st"]
+    assert "600083" not in ranking["ranks"] and ranking["members"] == names[1:31]
+    assert "days" not in invoke(tmp_path, *query, "--date", "2024-05-07", code=2)
+    source, = (tmp_path / "PrajnaData").rglob(pin[-1])
+    source.write_text("corrupt")
+    assert "days" not in invoke(tmp_path, *query, "--date", "2024-04-29", code=2)
+
+
+def test_stages_only_reuse_explicit_dated_signal_not_future_or_unknown_rows(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    signal = invoke(tmp_path, *history_args(tmp_path, [
+        ("000004", "SZSE", "2024-04-29", "", "2024-04-29T15:31:01+08:00"),
+        ("600083", "SSE", "2024-04-29", "", "2024-04-29T15:31:00+08:00"),
+    ]))
+    positive = {"id": "picked", "from": "base",
+                "signal": {"universe": "outside", "version": signal["version"]}}
+    steps = [positive, {**SMALL, "from": "picked", "field": "close"}]
+    query = bind_plan(tmp_path, invoke, build, "signal", steps)
+    result = invoke(tmp_path, *query, "--date", "2024-04-29")
+    base, filtered, ranked = result["days"][0]["selection"]["steps"]
+    assert base["member_count"] == 2 and filtered["missing"] == {"signal": ["000004"]}
+    assert ranked["ranks"] == {"600083": 1} and ranked["rank_scope"] == "available_only"
+    assert signal["version"] not in json.dumps(result) and "15:31:01" not in json.dumps(result)
+    late = bind_plan(tmp_path, invoke, build, "late", steps, "--signal-cutoff", "15:32")
+    assert invoke(tmp_path, *late, "--date", "2024-04-29")["days"][0]["count"] == 2
+    source, = (tmp_path / "PrajnaData").rglob(signal["rule"]["sha256"])
+    source.write_bytes(b"changed")
+    assert "days" not in invoke(tmp_path, *query, "--date", "2024-04-29", code=2)
+
+
+def test_cap_stages_use_same_exact_event_chain_cutoff_and_close_authority(tmp_path, invoke):
+    from cli_helpers import repo_root
+
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    sample = json.loads((repo_root() / "examples/capital-synthetic.json").read_text())
+    first = dict(sample["events"][0], value=500000000000000000)
+    second = dict(sample["events"][3], value=1000000000000000001)
+    correction = dict(first, version=2, published="2024-04-29T15:31:01+08:00", value=500000000000000010,
+                      document="late")
+    sample["events"] = [correction, second, first]
+    src = tmp_path / "capital.json"
+    src.write_text(json.dumps(sample))
+    price = {"id": "cap", "from": "base", "field": "total_market_cap", "op": "lt",
+             "value": "10000000000000000010"}
+    early = bind_plan(tmp_path, invoke, build, "early", [SMALL, {**price, "from": "small"}], *capital_args(src))
+    day, = invoke(tmp_path, *early, "--date", "2024-04-29")["days"]
+    assert day["selection"]["steps"][1]["ranks"] == {"600083": 1, "000004": 2}
+    assert [m["symbol"] for m in day["members"]] == ["600083"]
+    late = bind_plan(tmp_path, invoke, build, "late", [SMALL], *capital_args(src), "--signal-cutoff", "15:32")
+    rank = invoke(tmp_path, *late, "--date", "2024-04-29")["days"][0]["selection"]["steps"][-1]
+    assert rank["ranks"] == {"000004": 1, "600083": 2}
+    sample["events"] = [first, dict(second, published="2024-04-29", received_at=None)]
+    src.write_text(json.dumps(sample))
+    missing = bind_plan(tmp_path, invoke, build, "missing", [SMALL], *capital_args(src))
+    rank = invoke(tmp_path, *missing, "--date", "2024-04-29")["days"][0]["selection"]["steps"][-1]
+    assert rank["rank_scope"] == "available_only" and rank["ranks"] == {"600083": 1}
+    assert rank["missing_reasons"] == {"000004": {"total_shares": "missing_effective_public_event"}}
+    assert invoke(tmp_path, *early, "--date", "2024-04-29")["days"] == [day]
+
+
+def test_unconfirmed_directory_identity_never_creates_a_complete_rank_or_leaks_name(tmp_path, capsys, invoke):
+    from hashlib import sha256
+
+    from cli_helpers import data_report, repo_root
+
+    sample = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
+    sample["securities"]["600083"]["listing_announced_at"] = None
+    path = tmp_path / "daily.json"
+    path.write_text(json.dumps(sample))
+    version = data_report(tmp_path, capsys, "import-daily", "--file", path, "--sha256",
+                          sha256(path.read_bytes()).hexdigest())["version_id"]
+    build = data_report(tmp_path, capsys, "build-daily", "--version", version, "--symbols", "000004", "600083",
+                        "--fields", "close", "st", "suspended", "--start", "2024-04-29",
+                        "--end", "2024-05-08", "--as-of", sample["collected_at"])["build_id"]
+    stages = [dict(SMALL, field="close")]
+    query = bind_plan(tmp_path, invoke, build, "test", stages)
+    report = invoke(tmp_path, *query, "--date", "2024-04-29")
+    assert "600083" not in json.dumps(report)
+    section = report["days"][0]["selection"]
+    assert section["directory_unknown_count"] == 1
+    assert section["steps"][-1]["rank_scope"] == "available_only"
+    strict = bind_plan(tmp_path, invoke, build, "strict", stages, missing="strict")
+    assert invoke(tmp_path, *strict, "--date", "2024-04-29")["days"][0]["selection"]["status"] == "blocked"
+
+
+@pytest.mark.parametrize(("stages", "options"), [
+    ([dict(SMALL, take=True)], {}), ([dict(SMALL, take=0)], {}),
+    ([dict(SMALL, order="up")], {}), ([dict(SMALL, field="st")], {}),
+    ([dict(SMALL, field="next_open")], {}), ([dict(SMALL, **{"from": "unknown"})], {}),
+    ([SMALL, SMALL], {}), ([SMALL], {"missing": "custom"}),
+    ([SMALL], {"missing": "custom", "max_missing": False}),
+    ([SMALL], {"missing": "available", "max_missing": 0}),
+    ([SMALL], {"missing": "impute"}), ([SMALL], {"state": "active"}),
+])
+def test_invalid_pipeline_never_creates_a_version(tmp_path, invoke, stages, options):
+    assert "error" in invoke(tmp_path, *pipeline_args("bad", stages, **options), code=2)
+    assert not (tmp_path / "PrajnaUniverse").exists()
+
+
+def test_cap_grant_requires_close_exact_source_and_frozen_policy(tmp_path, invoke, capsys):
+    from cli_helpers import data_report, repo_root
+
+    ungranted = selection_build(tmp_path)
+    build = selection_build(tmp_path, fields=("st", "suspended", "close", "volume"))
+    pool = invoke(tmp_path, *pipeline_args("cap", [SMALL]))
+    strict = invoke(tmp_path, *pipeline_args("cap", [SMALL], missing="strict"))
+    assert pool["version"] != strict["version"]
+    args = ["bind", "--universe", "cap", "--name", "cap", "--version", pool["version"], "--build"]
+    pin = capital_args(repo_root() / "examples/capital-synthetic.json")
+    assert "error" in invoke(tmp_path, *args, ungranted, *pin, code=2)
+    assert "error" in invoke(tmp_path, *args, build, code=2)
+    assert "error" in invoke(tmp_path, *args, build, *pin[:-1], "a"*64, code=2)
+    assert "settled" in invoke(tmp_path, *args, build, *pin, "--signal-cutoff", "15:30", code=2)["error"]
+    bound = invoke(tmp_path, *args, build, *pin)
+    assert bound["authorization"]["selection"]["fields"] == ["close", "st", "suspended"]
+    assert bound["authorization"]["capital_sha256"] == pin[-1]
+    assert "frozen" in invoke(tmp_path, *args[:-2], strict["version"], "--build", build, *pin, code=2)["error"]
+    grant = ["--name", "cap", "--cycle", bound["cycle_id"]]
+    assert "error" in data_report(tmp_path, capsys, "project-daily", *grant, code=2)
+    assert "days" not in invoke(tmp_path, "export", *grant, code=2)
+    day, = invoke(tmp_path, "export", *grant, "--date", "2024-04-29")["days"]
+    assert day["selection"]["steps"][-1]["ranks"] == {"000004": 1, "600083": 2}
+    assert day["selection"]["steps"][-1]["rank_scope"] == "declared_reference"
+    changed = tmp_path / "new.json"
+    changed.write_bytes(pin[1].read_bytes() + b" ")
+    new_pin = capital_args(changed)
+    assert "frozen" in invoke(tmp_path, *args, build, *new_pin, code=2)["error"]
+    assert not list((tmp_path / "PrajnaData").rglob(new_pin[-1]))

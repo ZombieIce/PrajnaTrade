@@ -5,6 +5,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from decimal import Decimal
 
+from prajna_core.data.capital import selection_caps
 from prajna_core.data.daily_builds import read_daily_build
 from prajna_core.data.membership import load_snapshots, select_membership
 from prajna_core.market.pit import observed_signal_cutoff
@@ -99,7 +100,8 @@ def _snapshot(history, step, main, day, clock):
     return {**result, "series": series, "members": selected, "unknown": unknown}
 
 
-def select_day(data, grant, projection, day, members, steps, references):
+def select_day(data, grant, projection, day, members, steps, references, *,
+               pipeline=None, capital_history=None, directory_unknown_count=0):
     """Trusted execution only, after checking the exact dated grant. No archive leaves this process."""
     if day not in projection["dev_calendar"]:
         raise ValueError("Expected a Discovery date")
@@ -137,9 +139,72 @@ def select_day(data, grant, projection, day, members, steps, references):
             selected = {"cn_etf": scope - main.keys(), "cn_main_board": main.keys(), "cn_all": scope}
             report = {**step, "members": sorted(selected[step["market"]]), "unknown": []}
         reports.append({**report, "member_count": len(report["members"])})
+    gaps = {}
+    if capital_history is not None:
+        cutoff = observed_signal_cutoff(day, grant["clock"])
+        for symbol, cap, reasons in selection_caps(capital_history, day, cutoff, reports[-1]["members"], inputs):
+            inputs[symbol]["total_market_cap"] = cap
+            if reasons:
+                gaps[symbol] = reasons
+    details = {}
+    if pipeline:
+        details = _stages(reports, inputs, pipeline, gaps, references, directory_unknown_count)
+        details["directory_unknown_count"] = directory_unknown_count
     return {
-        "scope_count": len(scope), "scope_members": sorted(scope),
+        **details, "scope_count": len(scope), "scope_members": sorted(scope),
         "as_of": observed_signal_cutoff(day, grant["clock"]).isoformat(),
         "steps": reports, "unknown": reports[-1]["unknown"],
-        "quality": "WARNING", "evidence_level": "L3", "formal_validation_eligible": False,
+        "quality": "BLOCKED" if details.get("status") == "blocked" else "WARNING",
+        "evidence_level": "L3", "formal_validation_eligible": False,
     }
+
+
+def _stages(reports, inputs, pipeline, gaps, references, directory_unknown_count):
+    policy = pipeline["policy"]
+    limit = 0 if policy["missing"] == "strict" else policy.get("max_missing")
+    pools = {"base": reports[-1]["members"]}
+    unknown = set(reports[-1]["unknown"])
+    for stage in pipeline["stages"]:
+        previous = set(reports[-1]["members"])
+        reference = pools[stage["from"]]
+        if "signal" in stage:
+            field = "signal"
+            rows = references[stage["signal"]["version"]]
+            missing = previous - {row["symbol"] for row in rows}
+            stage = {"id": stage["id"], "from": stage["from"], "basis": "positive_interval_signal"}
+        else:
+            field = stage["field"]
+            missing = {s for s in reference if inputs[s].get(field) is None}
+        unknown.update(missing)
+        report = {
+            **stage, "reference_members": reference, "reference_count": len(reference),
+            "missing": {field: sorted(missing)} if missing else {}, "unknown": sorted(unknown),
+        }
+        if field == "total_market_cap":
+            report.update(basis="unadjusted_A_close * total_shares", unit="CNY",
+                          missing_reasons={s: gaps[s] for s in missing}, estimated_count=0)
+        gap_count = len(unknown) + directory_unknown_count
+        over_budget = limit is not None and gap_count > limit
+        if over_budget or (gap_count and len(missing) == len(reference)):
+            reason = "missing_limit" if over_budget else "no_observations"
+            reports.append({**report, "status": "blocked", "reason": reason, "members": [], "member_count": 0})
+            return {"status": "blocked", "policy": policy, "blocked_at": stage["id"], "reason": reason}
+        if "order" in stage:
+            # Stable second key is always ascending symbol, even for descending values.
+            ranked = sorted((s for s in reference if s not in missing),
+                            key=lambda s: Decimal(inputs[s][field]), reverse=stage["order"] == "desc")
+            kept = previous.intersection(ranked[:stage["take"]])
+            reason = "rank"
+            report.update(ranks={s: i for i, s in enumerate(ranked, 1)}, tie_break="symbol_asc",
+                          rank_scope="available_only" if gap_count else "declared_reference")
+        elif field == "signal":
+            kept = previous - missing
+            reason = "signal"
+        else:
+            kept = set(_condition(stage, inputs, previous)["members"])
+            reason = "condition"
+        removed = previous - missing - kept
+        pools[stage["id"]] = sorted(kept)
+        reports.append({**report, "status": "completed", "members": sorted(kept), "member_count": len(kept),
+                        "excluded_by": {reason: sorted(removed)}, "excluded_count": len(removed)})
+    return {"status": "completed", "policy": policy}

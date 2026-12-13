@@ -1,5 +1,6 @@
 """Content-addressed private definitions. Never put historical members into strategy packages."""
 
+import graphlib
 import json
 import re
 from pathlib import Path
@@ -50,7 +51,9 @@ def read_definition(roots: WorkspaceRoots, name: str, version: str) -> dict:
 
 
 def create_definition(roots: WorkspaceRoots, name: str, *, symbols, market, description,
-                      history=None, selection=None, **provenance) -> dict:
+                      history=None, selection=None, pipeline=None, **provenance) -> dict:
+    if pipeline is not None and selection is None:
+        raise ValueError("A staged pipeline requires --selection")
     if not history and any(v is not None for v in provenance.values()):
         raise ValueError("Import provenance requires --history")
     if history:
@@ -60,6 +63,8 @@ def create_definition(roots: WorkspaceRoots, name: str, *, symbols, market, desc
         rule, raw = prepare_history(history, **provenance)
     elif selection is not None or market == "cn_main_board_filtered":
         rule = {"type": "selection", "steps": _steps(selection, market)}
+        if pipeline is not None:
+            rule["pipeline"] = _pipeline(pipeline)
     elif symbols:
         for symbol in symbols:
             symbol_identity(symbol)
@@ -153,3 +158,80 @@ def _steps(selection, market):
     if len(steps) > 63:
         raise ValueError("Too many selection steps")
     return steps
+
+
+def _stage_fields(stage):
+    field = stage.get("field")
+    keys = stage.keys() - {"id", "from"}
+    if keys == {"signal"}:
+        ref = stage["signal"]
+        if not isinstance(ref, dict) or ref.keys() != {"universe", "version"}:
+            raise ValueError("Expected a pinned interval signal")
+        _check_leaf(ref)
+    elif keys == {"field", "op", "value"}:
+        if field == "total_market_cap":
+            if (stage["op"] not in ("eq", "lt", "le", "gt", "ge")
+                    or not re.fullmatch(r"(?:0|[1-9][0-9]{0,36})(?:\.[0-9]{1,12})?", text(stage["value"], "cap"))):
+                raise ValueError("Expected exact nonnegative CNY threshold")
+        else:
+            _check_leaf({key: stage[key] for key in keys})
+    elif keys == {"field", "order", "take"}:
+        fields = daily_units({"stock", "etf"}, historical=True).keys() - {
+            "calendar", "security", "st", "suspended", "delisting_period",
+        } | {"total_market_cap"}
+        if not isinstance(field, str) or field not in fields:
+            raise ValueError("Expected a numeric ranking field")
+        if stage["order"] not in ("asc", "desc") or type(stage["take"]) is not int or stage["take"] < 1:
+            raise ValueError("Expected asc/desc and a positive integer take")
+    else:
+        raise ValueError("Unexpected stage options")
+
+
+def _pipeline(raw):
+    try:
+        plan = json.loads(raw, object_pairs_hook=unique_sample_keys)
+    except RecursionError:
+        raise ValueError("Pipeline too deep") from None
+    if not isinstance(plan, dict) or plan.keys() - {"state", "stages", "missing", "max_missing"}:
+        raise ValueError("Unknown pipeline options")
+    state, stages = plan.get("state", "ready"), plan.get("stages")
+    if state not in ("draft", "ready") or not isinstance(stages, list) or not 1 <= len(stages) <= 32:
+        raise ValueError("Expected a ready or draft pipeline with 1 to 32 stages")
+    # Each stage narrows its predecessor. A rank can use a wider, earlier reference.
+    graph, prior = {"base": set()}, "base"
+    for stage in stages:
+        if not isinstance(stage, dict):
+            raise ValueError("Expected a stage")
+        for key in ("id", "from"):
+            if not re.fullmatch("[a-z][a-z0-9_]{0,31}", text(stage.get(key), key)):
+                raise ValueError("Invalid stage name")
+        if stage["id"] in graph:
+            raise ValueError("Duplicate stage")
+        graph[stage["id"]] = {prior, stage["from"]}
+        prior = stage["id"]
+    issues = []
+    if set().union(*graph.values()) - graph.keys():
+        issues.append("unknown_reference")
+    try:
+        graphlib.TopologicalSorter(graph).prepare()
+    except graphlib.CycleError:
+        issues.append("dependency_cycle")
+    if issues and state != "draft":
+        raise ValueError(", ".join(issues))
+    prior = "base"
+    for stage in stages:
+        _stage_fields(stage)
+        if not issues and "order" not in stage and stage["from"] != prior:
+            raise ValueError("Conditions require the preceding stage as reference")
+        prior = stage["id"]
+    missing = plan.get("missing", "available")
+    if missing == "custom":
+        maximum = plan.get("max_missing")
+        if type(maximum) is not int or maximum < 0:
+            raise ValueError("Custom policy requires nonnegative max_missing")
+    elif missing not in ("available", "strict") or "max_missing" in plan:
+        raise ValueError("Unknown or ambiguous missing policy")
+    policy = {"missing": missing}
+    if missing == "custom":
+        policy["max_missing"] = maximum
+    return {"state": state, "issues": issues, "stages": stages, "policy": policy}

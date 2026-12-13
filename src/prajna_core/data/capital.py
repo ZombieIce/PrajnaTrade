@@ -20,7 +20,8 @@ _SHARES = ("total_shares", "circulating_a_shares", "free_float_shares")
 _LIMIT = 32 * 1024 * 1024
 
 
-def _packet(path, expected, kind):
+def capital_bytes(path, expected):
+    """Read once so an authorized private archive can pin exactly the checked bytes."""
     path = path.absolute()
     safe_directory(path.parent)
     if ".." in path.parts or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
@@ -29,6 +30,10 @@ def _packet(path, expected, kind):
         raw = f.read(_LIMIT + 1)
     if len(raw) > _LIMIT or sha256(raw).hexdigest() != sha256_text(expected, "event digest"):
         raise ValueError("Invalid share-event size or digest")
+    return raw
+
+
+def _packet(raw, kind):
     try:
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     except RecursionError:
@@ -101,9 +106,15 @@ def _history(packet, identities):
     return groups
 
 
-def _select(packet, identities, day, cutoff):
+def checked_capital_history(raw, kind, identities):
+    """Validate identities against the authorized directory, not an unscoped operator report."""
+    packet = _packet(raw, kind)
+    return package_instant(packet["collected_at"], "event collection"), _history(packet, identities)
+
+
+def _select(groups, day, cutoff):
     selected = {}
-    for (symbol, key, effective), chain in _history(packet, identities).items():
+    for (symbol, key, effective), chain in groups.items():
         if effective > day:
             continue
         for row in reversed(chain):
@@ -152,6 +163,19 @@ def _stock(events, bar, cutoff, stale):
             "total_market_cap": cap, "reasons": reasons}
 
 
+def selection_caps(history, day, cutoff, scope, inputs):
+    """Join only authorized, already clock-filtered Build rows. No operator metadata leaves."""
+    collected, groups = history
+    selected = _select(groups, day, cutoff)
+    for symbol in scope:
+        row = inputs.get(symbol, {})
+        bar = row if "close" in row else None
+        result = _stock(selected.get(symbol, {}), bar, cutoff, collected < cutoff)
+        yield symbol, result["total_market_cap"], {
+            key: reason for key, reason in result["reasons"].items() if key in ("raw_close", "total_shares")
+        }
+
+
 def _comparison(root, reported, report, identities):
     day = report["date"]
     meta, rows = read_field_version(root, reported, day=day)
@@ -197,9 +221,9 @@ def read_capital(data_root: Path, version_id: str, path: Path, expected_sha256: 
     version, rows, opened, cutoff = directory_day(data_root, version_id, day=day, as_of=as_of, table="daily")
     if contains_root(data_root, path):
         raise ValueError("Supply event evidence outside managed assets")
-    packet = _packet(path, expected_sha256, version["data_kind"])
+    packet = _packet(capital_bytes(path, expected_sha256), version["data_kind"])
     identities = {r["symbol"]: r for r in rows["securities"]}
-    selected = _select(packet, identities, day, cutoff)
+    selected = _select(_history(packet, identities), day, cutoff)
     bars = {r["symbol"]: r for r in rows["daily"]}
     stale = package_instant(packet["collected_at"], "event collection") < cutoff
     symbols, unresolved = {}, []
