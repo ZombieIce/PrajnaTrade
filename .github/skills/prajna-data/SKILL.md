@@ -89,6 +89,15 @@ calendar limits, first/last quotes, settled coverage, missing rows, reported
 zero volume and explicit suspensions separately. Never stitch sources or
 infer tradeability. See the [three-ETF synthetic walkthrough](../../../docs/contracts/minimal-etf.md).
 
+For a **single ex-date audit**, run `prajna-data actions-daily --workspace
+<outer> --build <raw-build> --file <terms.json> --sha256 <digest> --basis
+total_return --purpose decision` as operator. Verify the notice, license and
+time at source. Never use retrospective adjustments in signals, add cash to
+adjusted returns, treat plans as implementation or infer no action from an
+empty ETF response. Keep evidence private. Report the selected basis, clocks,
+reference comparison and gaps, not full-history coverage or an account credit.
+See [raw, PIT and review examples](../../../docs/contracts/daily-actions.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
@@ -97,6 +106,14 @@ impact and recovery per field. A reservation never triggers a source request;
 a financial timeout does not invalidate a stock close. This synthetic operator
 sample cannot certify actual coverage, authorize Validation or publish data.
 See the [field contract](../../../docs/contracts/field-diagnostics.md).
+
+For **ordinary-company statements** use the private operator command
+`prajna-data financials --sample examples/financials-synthetic.json --period 2023-12-31 --as-of 2024-04-29T15:31:00+08:00`.
+Confirm license and independent digest for real inputs. Report company
+scope, cumulative or quarterly basis, original notice, visible corrections,
+receipt, missing fields and evidence tier. Never backdate a vendor update,
+expose an operator report to Discovery or infer F9 or Validation permission.
+See [filing contract and C checks](../../../docs/contracts/financials.md).
 
 For an **offline synthetic calendar preview** only, run
 `prajna-data calendar --sample examples/calendar-synthetic.json --as-of 2026-11-29T18:00:00+08:00`

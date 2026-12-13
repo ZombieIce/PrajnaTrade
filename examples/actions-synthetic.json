@@ -1,0 +1,12 @@
+{
+  "schema":"cn-action-day-v1", "data_kind":"synthetic", "symbol":"000066",
+  "date":"2026-11-26", "unit":"CNY/share",
+  "source":"fixture-board", "license":{"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at":"2026-11-26T09:00:00+08:00",
+  "available_at":"2026-11-26T09:00:00+08:00",
+  "response":"records",
+  "notices":[
+    {"id":"plan-v1","status":"proposal","published":"2026-11-23","cash":"2.00","reference_cash":"2.00","bonus":"0","transfer":"0","conversion":"1"},
+    {"id":"terms-v2","status":"implemented","published":"2026-11-25","cash":"0.50","reference_cash":"0.50","bonus":"0","transfer":"0","conversion":"1"}
+  ]
+}

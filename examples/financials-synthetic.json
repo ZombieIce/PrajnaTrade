@@ -1,0 +1,175 @@
+{
+  "schema": "cn-fields-v1",
+  "data_kind": "synthetic",
+  "source": "synthetic-financial",
+  "license": {
+    "reference": "fixture-v1",
+    "scope": "private_research_and_archive"
+  },
+  "collected_at": "2024-05-10T12:00:00+08:00",
+  "price_basis": "reported_snapshot",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {
+    "net_profit": "CNY",
+    "operating_cash_flow": "CNY",
+    "total_assets": "CNY",
+    "revenue": "CNY",
+    "attributable_net_profit": "CNY"
+  },
+  "calendar": {
+    "2024-04-03": [
+      "SSE"
+    ],
+    "2024-04-04": [],
+    "2024-04-05": [],
+    "2024-04-06": [],
+    "2024-04-07": [],
+    "2024-04-08": [
+      "SSE"
+    ],
+    "2024-04-09": [
+      "SSE"
+    ],
+    "2024-04-10": [
+      "SSE"
+    ],
+    "2024-04-11": [
+      "SSE"
+    ],
+    "2024-04-12": [
+      "SSE"
+    ],
+    "2024-04-13": [],
+    "2024-04-14": [],
+    "2024-04-15": [
+      "SSE"
+    ],
+    "2024-04-16": [
+      "SSE"
+    ],
+    "2024-04-17": [
+      "SSE"
+    ],
+    "2024-04-18": [
+      "SSE"
+    ],
+    "2024-04-19": [
+      "SSE"
+    ],
+    "2024-04-20": [],
+    "2024-04-21": [],
+    "2024-04-22": [
+      "SSE"
+    ],
+    "2024-04-23": [
+      "SSE"
+    ],
+    "2024-04-24": [
+      "SSE"
+    ],
+    "2024-04-25": [
+      "SSE"
+    ],
+    "2024-04-26": [
+      "SSE"
+    ],
+    "2024-04-27": [],
+    "2024-04-28": [],
+    "2024-04-29": [
+      "SSE"
+    ],
+    "2024-04-30": [
+      "SSE"
+    ],
+    "2024-05-01": [],
+    "2024-05-02": [],
+    "2024-05-03": [],
+    "2024-05-04": [],
+    "2024-05-05": [],
+    "2024-05-06": [
+      "SSE"
+    ],
+    "2024-05-07": [
+      "SSE"
+    ],
+    "2024-05-08": [
+      "SSE"
+    ],
+    "2024-05-09": [
+      "SSE"
+    ]
+  },
+  "securities": {
+    "600083": {
+      "board": "main",
+      "delisting": null,
+      "delisting_announced_at": null,
+      "exchange": "SSE",
+      "listing": "2010-01-04",
+      "security_type": "stock"
+    },
+    "600519": {
+      "board": "main",
+      "delisting": null,
+      "delisting_announced_at": null,
+      "exchange": "SSE",
+      "listing": "2010-01-04",
+      "security_type": "stock"
+    }
+  },
+  "pack": "financial",
+  "convention": "ordinary-filings-v1",
+  "observations": [
+    {
+      "symbol": "600083",
+      "period": "2023-12-31",
+      "company": "consolidated",
+      "announcement": "2024-04-30",
+      "audit": null,
+      "versions": [
+        {
+          "version": 1,
+          "document": "fixture-600083",
+          "revision": null,
+          "received_at": "2024-05-06T10:00:00+08:00",
+          "instant": {
+            "total_assets": "1200.50"
+          },
+          "ytd": {
+            "revenue": "600",
+            "net_profit": "-20",
+            "attributable_net_profit": "-15",
+            "operating_cash_flow": "-12"
+          },
+          "quarter": {}
+        }
+      ]
+    },
+    {
+      "symbol": "600519",
+      "period": "2023-12-31",
+      "company": "consolidated",
+      "announcement": "2024-04-03",
+      "audit": null,
+      "versions": [
+        {
+          "version": 1,
+          "document": "fixture-600519",
+          "revision": null,
+          "received_at": "2024-05-06T10:00:00+08:00",
+          "instant": {
+            "total_assets": "5000"
+          },
+          "ytd": {
+            "revenue": "900",
+            "net_profit": "-20",
+            "attributable_net_profit": "-15",
+            "operating_cash_flow": "-12"
+          },
+          "quarter": {}
+        }
+      ]
+    }
+  ]
+}
