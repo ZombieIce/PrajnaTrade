@@ -38,12 +38,23 @@ inside an unused branch. Registration alone is not a syntax check.
   `root` indexes the output. Equal subexpressions share one column.
   `plan.history` gives the minimum required sessions; an explicit declaration
   may overestimate but never underestimate it.
-- Supply exactly `scope: synthetic`, 1–4096 strictly increasing ISO
+- Supply `scope: synthetic`, 1–4096 strictly increasing ISO
   `sessions` and `fields` containing every declared column, each the length
   of that axis. This is a complete **caller-supplied synthetic clock**,
   not a verified exchange calendar. Represent gaps with null, not carried
   valuations or deleted sessions. Only pass observations available at
   that session's close. This preview cannot verify external provenance.
+- For [returns, momentum, reversal](factor-returns.md) and other expression
+  previews, the only optional top-level key is `quote_status`: one of
+  `observed`, `suspended`, `stale`, `missing` per session. Anything but
+  observed masks that session's stock/ETF OHLC, volume, amount and stock
+  turnover **before** lag or rolling calculation; the status is the null
+  reason. No session is dropped. Reference prices and independent fields
+  such as ST are not masked. A declared true `suspended` field also vetoes
+  quotes; conflicting explicit statuses are blocked. Otherwise unflagged
+  non-null quotes are assumed observed. The synthetic clock and flags are
+  caller assertions; equal prices alone never prove a halt. This extension
+  does not change the separate Python fixture contract.
 - Only standalone raw, close-time Asset declarations with
   `missing_with_reason`, no upstream pins and `compute: {"expression":"1"}`
   are accepted. Input fields must permit decision use in the catalog.
@@ -74,7 +85,8 @@ Other operators take the maximum history of their operands including both
 branches. Like-unit operations, comparisons and branches allow a scalar
 threshold in field units. Integers widen to number, never to Boolean.
 Type and unit must match the output declaration. Missing results have a
-reason: `warmup`, `missing_input:FIELD`, `zero_denominator`, or `non_finite`.
+reason: `warmup`, `missing_input:FIELD`, `zero_denominator`, `non_finite`,
+or a masked quote status.
 Never skip a gap inside a rolling window or read a subsequent row to fill it.
 
 No new dependencies. Python's AST parser supplies syntax without executing
