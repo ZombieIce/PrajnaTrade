@@ -418,6 +418,7 @@ def test_operator_pins_do_not_justify_a_future_collection_claim(tmp_path, capsys
     ("real", "SYNTHETIC-ETF", "operator-archive-id"),
     ("replay", "prajna-invented-intervals", "operator-archive-id"),
     ("real", "fixture-bars", "operator-archive-id"),
+    ("real", "synthetic-daily", "operator-archive-id"),
 ])
 def test_reserved_fixture_origin_cannot_be_published_as_nonsynthetic(tmp_path, capsys, kind, source, reference):
     from prajna_core.data.market_versions import archived_pack

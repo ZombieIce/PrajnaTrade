@@ -76,7 +76,9 @@ def check_source_license(package):
 
 # Identities reserved by checked-in cn-daily-v1 examples, not a heuristic
 # over provider names. The fixture license never grants market-data rights.
-_FIXTURE_SOURCES = frozenset({"fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-etf"})
+_FIXTURE_SOURCES = frozenset({
+    "fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-daily", "synthetic-etf",
+})
 
 
 def check_local_origin(
