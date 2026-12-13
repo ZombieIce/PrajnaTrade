@@ -16,16 +16,18 @@ from prajna_core.workspace.roots import resolve_workspace
 def _parse(argv):
     parser = argparse.ArgumentParser(prog="prajna-universe")
     commands = parser.add_subparsers(dest="command", required=True)
-    for action in ("create", "version", "bind", "export"):
+    for action in ("create", "version", "bind", "export", "assess"):
         command = commands.add_parser(action, allow_abbrev=False)
         command.register("action", None, SingleSourceOption)
         command.add_argument("--workspace")
         command.add_argument("--data-root")
-        if action in ("bind", "export"):
+        if action in ("bind", "export", "assess"):
             command.add_argument("--name", required=True)
-        if action == "export":
+        if action in ("export", "assess"):
             command.add_argument("--cycle", required=True)
-            command.add_argument("--date")
+            command.add_argument("--date", required=action == "assess")
+            if action == "assess":
+                command.add_argument("--coverage", choices=("declared", "full_market"), required=True)
             continue
         if action == "bind":
             command.add_argument("--build", required=True)
@@ -65,12 +67,16 @@ def main(argv=None):
             clock = args.signal_cutoff if args.signal_cutoff is not None else "15:31"
             report = bind_universe(roots, args.universe, args.version, args.name, args.build, clock,
                                    capital=args.capital, capital_sha256=args.capital_sha256)
+        elif args.command == "assess":
+            from prajna_core.universe.assessment import assess_universe
+
+            report = assess_universe(roots, args.name, args.cycle, args.date, args.coverage)
         elif args.command == "export":
             report = export_universe(roots, args.name, args.cycle, day=args.date)
         else:
             report = read_definition(roots, args.universe, args.version)
     except (OSError, ValueError, RuntimeError, csv.Error, pa.ArrowException) as error:
-        reason = "Unavailable or unauthorized Discovery membership" if args.command == "export" else str(error)
+        reason = "Unavailable or unauthorized Discovery membership" if args.command in ("export", "assess") else str(error)
         print(json.dumps({"status": "blocked", "error": reason}))
         return 2
     print(json.dumps(report, sort_keys=True))

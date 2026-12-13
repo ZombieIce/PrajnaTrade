@@ -627,6 +627,11 @@ def test_unconfirmed_directory_identity_never_creates_a_complete_rank_or_leaks_n
     assert "600083" not in json.dumps(report)
     section = report["days"][0]["selection"]
     assert section["directory_unknown_count"] == 1
+    check = ["--date", "2024-04-29", "--coverage", "declared"]
+    assessment = invoke(tmp_path, "assess", *query[1:], *check)
+    assert assessment["evidence_level"] == "L3" and "600083" not in json.dumps(assessment)
+    fixed = bind_selection(tmp_path, invoke, build, "subset", "--symbols", "000004")
+    assert invoke(tmp_path, "assess", *fixed[1:], *check)["evidence_level"] == "L1"
     assert section["steps"][-1]["rank_scope"] == "available_only"
     strict = bind_plan(tmp_path, invoke, build, "strict", stages, missing="strict")
     assert invoke(tmp_path, *strict, "--date", "2024-04-29")["days"][0]["selection"]["status"] == "blocked"
@@ -675,3 +680,72 @@ def test_cap_grant_requires_close_exact_source_and_frozen_policy(tmp_path, invok
     new_pin = capital_args(changed)
     assert "frozen" in invoke(tmp_path, *args, build, *new_pin, code=2)["error"]
     assert not list((tmp_path / "PrajnaData").rglob(new_pin[-1]))
+
+
+def test_assess_rank_bound_is_for_declared_reference_not_full_market(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("close",))
+    rule = invoke(tmp_path, "create", "--universe", "rank", "--selection", '{"market":"cn_main_board"}',
+                  "--pipeline", json.dumps({"stages": [dict(SMALL, field="close", take=1)]}))
+    cycle = invoke(tmp_path, "bind", "--name", "rank", "--universe", "rank", "--version", rule["version"],
+                   "--build", build)
+    query = ["assess", "--name", "rank", "--cycle", cycle["cycle_id"], "--date", "2024-04-30", "--coverage"]
+    result = invoke(tmp_path, *query, "declared")
+    assert result["evidence_level"] == "L2" and result["data_kind"] == "synthetic"
+    assert not result["full_market_verified"] and not result["formal_validation_eligible"]
+    assert result["affected_symbols"] == ["000004", "600083"]
+    assert result["affected_decisions"] == ["small"]
+    gap, = result["assessments"][0]["findings"]
+    assert gap["missing"] == ["600083"] and gap["max_entrants"] == 1
+    assert gap["possible_displacements"] == ["000004"]
+    broader = invoke(tmp_path, *query, "full_market")
+    assert broader["evidence_digest"] == result["evidence_digest"] and broader["evidence_level"] == "L3"
+    assert "unverified_market_denominator" in json.dumps(broader)
+    for token in ("002001", "2024-05-07", cycle["cycle_id"], build, str(tmp_path)):
+        assert token not in json.dumps(result)
+    query[-2] = "2024-05-07"
+    assert "assessments" not in invoke(tmp_path, *query, "declared", code=2)
+
+
+def test_assess_conclusive_exclusions_record_missing_facts_without_penalizing_them(tmp_path, invoke):
+    build = selection_build(tmp_path)
+    query = bind_selection(tmp_path, invoke, build, "filtered", "--selection", json.dumps(B_FILTER))
+    args = [*query[1:], "--coverage", "declared", "--date"]
+    result = invoke(tmp_path, "assess", *args, "2024-04-30")
+    assert result["evidence_level"] == "L1" and not result["affected_dates"]
+    gap, = result["assessments"][0]["findings"]
+    assert gap["impact"] == "none" and gap["missing"] == {"st": ["600083"]}
+    assert gap["proven_exclusions"] == {"600083": ["suspended"]}
+    unresolved = invoke(tmp_path, "assess", *args, "2024-05-06")
+    assert unresolved["evidence_level"] == "L3"
+    assert unresolved["affected_symbols"] == ["002001"]
+    assert not result["formal_validation_eligible"]
+
+
+def test_assess_no_false_promotion_of_imported_intervals_or_declared_directory(tmp_path, invoke):
+    build = make_build(tmp_path)
+    rows = [("000066", "SZSE", "2026-11-25", "", "2026-11-25T15:30:00+08:00")]
+    pool = invoke(tmp_path, *history_args(tmp_path, rows))
+    cycle = invoke(tmp_path, "bind", "--universe", "outside", "--version", pool["version"],
+                   "--build", build, "--name", "outside")
+    args = ["assess", "--name", "outside", "--cycle", cycle["cycle_id"], "--date", "2026-11-25",
+            "--coverage", "declared"]
+    result = invoke(tmp_path, *args)
+    assert result["evidence_level"] == "L3" and not result["full_market_verified"]
+    assert "unverified_external_coverage" in json.dumps(result)
+
+
+def test_bounded_rank_cannot_bypass_frozen_missing_policy(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("close",))
+    rule = invoke(tmp_path, "create", "--universe", "rank", "--selection", '{"market":"cn_main_board"}',
+                  "--pipeline", json.dumps({"missing": "strict", "stages": [dict(SMALL, field="close", take=1)]}))
+    cycle = invoke(tmp_path, "bind", "--name", "rank", "--universe", "rank", "--version", rule["version"],
+                   "--build", build)
+    args = ["assess", "--name", "rank", "--cycle", cycle["cycle_id"], "--date", "2024-04-30",
+            "--coverage", "declared"]
+    result = module_cli("prajna_core.universe", *args, cwd=tmp_path, env=offline_env(tmp_path))
+    assert result.returncode == 0, result.stderr or result.stdout
+    report = json.loads(result.stdout)
+    assert report["evidence_level"] == "L3" and report["policy_inputs"]["missing"] == "strict"
+    assert not report["assessments"][0]["available"]
+    assert report["assessments"][0]["findings"][0]["reason"] == "missing_limit"
+    assert "max_entrants" not in result.stdout
