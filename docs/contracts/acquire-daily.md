@@ -234,8 +234,17 @@ unverifiable or mismatched SDK page index/capacity, a non-advancing page
 or inconsistent advancement result, missing row container, row-count
 overflow, unavailable continuation, or the page limit. The optional
 `failure_site` is the role and attempted page from the last validated
-query-start marker matching the child's final started count. Neither field
-displays the actual echo or unknown exception strings. These checks refer
+query-start marker. Attribution requires the complete startup and
+data-call sequence, a cleanup marker consistent with the final SDK call
+count, and a compatible page issue for that role. In particular, an
+advance-only issue cannot implicate a nonpaginated date slice or ETF
+query. The read-only telemetry check allows an independent calendar
+followed by full-directory pages then bounded all-A slices, or the
+calendar followed by selected ETF identity/daily pairs, without assigning
+or showing which ETF a call represents. Impossible or conflicting frames
+discard the attempt's telemetry. A plausible fragment may show an
+observation but cannot attribute a failure. Neither field displays the
+actual echo or unknown exception strings. These checks refer
 to SDK result state; in particular, the all-A route itself sets a local
 page and capacity in the SDK, not a page/date echo from the upstream
 service. That route's query date is checked against returned row dates

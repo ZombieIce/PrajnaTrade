@@ -1065,11 +1065,8 @@ def test_progress_relay_ignores_unapproved_fields_pages_and_trailing_text(
     stderr = (
         b"SDK exception secret IP price checksum and symbol\n"
         b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
-        b"prajna-acquire-progress-v1 security_directory 2 4\n"  # not allowed in ETF mode
-        b"prajna-acquire-progress-v1 all_a_date_slice 1 33\n"
         b"prajna-acquire-progress-v1 selected_etf_daily 1 3 511260-data\n"
         b"prajna-acquire-progress-v1 secret-symbol 1 3\n"
-        b"prajna-acquire-progress-v1 terminal 1 85\n"
         b"prajna-acquire-progress-v1 calendar 1 1\n"
     )
 
@@ -1172,10 +1169,12 @@ def test_invalid_page_preserves_substantive_stage_and_separate_cleanup(
             0,
             b'{"error":"invalid_page","page_issue":"page_not_advanced","requests":3}\n',
             stderr=(
+                b"prajna-acquire-progress-v1 resolve_connect 0 0\n"
+                b"prajna-acquire-progress-v1 login 0 0\n"
                 b"prajna-acquire-progress-v1 calendar 1 1\n"
+                b"prajna-acquire-progress-v1 security_directory 1 2\n"
                 b"prajna-acquire-progress-v1 security_directory 2 3\n"
                 b"prajna-acquire-progress-v1 terminal 0 3\n"
-                b"prajna-acquire-progress-v1 all_a_date_slice 1 4\n"  # impossible after cleanup
             ),
         )
 
@@ -1343,3 +1342,131 @@ def test_full_sixteenth_page_still_stops_before_any_seventeenth_page():
     )
     assert capture is None and reason == "invalid_page" and diagnosis == ["page_limit_reached"]
     assert advanced_pages == list(range(2, 17))
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        [
+            "calendar 1 1",
+            "security_directory 1 2",
+            "security_directory 2 3",
+            "all_a_date_slice 1 3",
+            "terminal 0 3",
+        ],
+        ["calendar 1 1", "security_directory 2 2", "terminal 0 3"],
+        ["calendar 1 1", "security_directory 1 2", "security_directory 2 3", "terminal 0 4"],
+    ],
+)
+def test_contradictory_source_progress_cannot_supply_a_failure_site(
+    tmp_path, capsys, monkeypatch, frames
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        wire = "".join(f"prajna-acquire-progress-v1 {frame}\n" for frame in frames)
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            b'{"error":"invalid_page","page_issue":"page_not_advanced","requests":3}\n',
+            stderr=wire.encode(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "invalid_page" and report["requests"] == 3
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": "invalid_page",
+            "last_observation": None,
+        }
+    ]
+    assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "frames, expected_role",
+    [
+        (["security_directory 2 3", "terminal 0 3"], "security_directory"),
+        (
+            ["calendar 1 1", "security_directory 1 2", "all_a_date_slice 1 3", "terminal 0 3"],
+            "all_a_date_slice",
+        ),
+        (
+            ["calendar 1 1", "security_directory 1 2", "security_directory 2 3"],
+            "security_directory",
+        ),
+    ],
+)
+def test_missing_prefix_or_nonpaged_reason_never_proves_a_failure_site(
+    tmp_path, capsys, monkeypatch, frames, expected_role
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        wire = "".join(f"prajna-acquire-progress-v1 {frame}\n" for frame in frames)
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            b'{"error":"invalid_page","page_issue":"page_not_advanced","requests":3}\n',
+            stderr=wire.encode(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    (attempt,) = report["source_progress"]
+    assert report["reason"] == "invalid_page" and report["requests"] == 3
+    assert attempt["last_observation"]["role"] == expected_role
+    assert not {"failure_site", "page_issue"} & attempt.keys()
+    assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "last, issue, expected_observation, expected_site",
+    [
+        (
+            "selected_etf_daily 1 5",
+            "page_continuation_unavailable",
+            "selected_etf_daily",
+            {"role": "selected_etf_daily", "page": 1},
+        ),
+        ("selected_etf_daily 1 5", "page_not_advanced", "selected_etf_daily", None),
+        ("security_directory 1 5", "page_continuation_unavailable", None, None),
+        ("all_a_date_slice 1 5", "page_index_unverifiable", None, None),
+    ],
+)
+def test_etf_progress_schedule_is_private_and_cannot_claim_stock_pages(
+    tmp_path, capsys, monkeypatch, last, issue, expected_observation, expected_site
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        frames = [
+            "resolve_connect 0 0",
+            "login 0 0",
+            "calendar 1 1",
+            "security_directory 1 2",
+            "selected_etf_daily 1 3",
+            "security_directory 1 4",
+            last,
+            "terminal 0 5",
+        ]
+        wire = "".join(f"prajna-acquire-progress-v1 {frame}\n" for frame in frames)
+        body = {"error": "invalid_page", "page_issue": issue, "requests": 5}
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            (json.dumps(body) + "\n").encode(),
+            stderr=wire.encode(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    (attempt,) = report["source_progress"]
+    assert report["reason"] == "invalid_page" and report["requests"] == 5
+    observed = attempt["last_observation"]
+    assert (observed["role"] if observed else None) == expected_observation
+    assert attempt.get("failure_site") == expected_site
+    assert attempt.get("page_issue") == (issue if expected_site else None)
+    assert not (tmp_path / "PrajnaData").exists()

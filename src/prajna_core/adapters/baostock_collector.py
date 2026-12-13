@@ -8,6 +8,7 @@ import sys
 import sysconfig
 import tempfile
 import time
+from datetime import date
 from hashlib import sha256
 from pathlib import Path
 
@@ -54,12 +55,32 @@ _PAGE_ISSUES = frozenset(
 )
 
 
-def _progress_summary(stderr, asset, query_limit):
-    """Keep the last active stage and cleanup separately; reject torn frames."""
-    summary = {"last_observation": None}
+def _call_paths(plan):
+    """Bounded possible data-call schedules; telemetry never chooses a query."""
+    calendar = [("calendar", 1)]
+    if plan["asset"] == "etf":
+        return [
+            calendar + [("security_directory", 1), ("selected_etf_daily", 1)] * len(plan["codes"])
+        ]
+    start, end = (date.fromisoformat(plan["interval"][edge]) for edge in ("start", "end"))
+    daily = [("all_a_date_slice", 1)] * ((end - start).days + 1)
+    return [
+        calendar + [("security_directory", page) for page in range(1, last + 1)] + daily
+        for last in range(1, 17)
+    ]
+
+
+def _progress_summary(stderr, plan, query_limit, final_count=None):
+    """Return sanitized progress and whether its sequence proves attribution."""
+    unavailable = {"last_observation": None}
     if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
-        return summary
-    last = None
+        return unavailable, False
+    if final_count is not None and final_count > query_limit:
+        return unavailable, False
+    paths = _call_paths(plan)
+    summary = unavailable.copy()
+    startup = []
+    observed = []
     # A timeout may interrupt the final line while the pipe is draining.
     for line in stderr.split(b"\n")[:-1]:
         match = _PROGRESS_RE.fullmatch(line)
@@ -67,25 +88,66 @@ def _progress_summary(stderr, asset, query_limit):
             continue
         name, page, started = match.groups()
         role, page, started = name.decode("ascii"), int(page), int(started)
-        if role == "all_a_date_slice" and asset != "stock":
-            continue
-        if role == "selected_etf_daily" and asset != "etf":
-            continue
-        if role in {"resolve_connect", "login", "terminal"}:
-            if page != 0 or (role != "terminal" and started != 0):
-                continue
-        else:
-            max_page = 16 if role == "security_directory" and asset == "stock" else 1
-            if not 1 <= page <= max_page or not page <= started:
-                continue
-        if started > query_limit or (last and started < last["queries_started"]):
-            continue
+        if (
+            started > query_limit
+            or (final_count is not None and started > final_count)
+            or "terminal_observation" in summary
+        ):
+            return unavailable, False
         entry = {"role": role, "page": page, "queries_started": started}
         if role == "terminal":
+            if (
+                page != 0
+                or (observed and started < observed[-1])
+                or (final_count is not None and started != final_count)
+            ):
+                return unavailable, False
             summary["terminal_observation"] = entry
-            break
-        last = summary["last_observation"] = entry
-    return summary
+            continue
+        if role in {"resolve_connect", "login"}:
+            if (
+                page != 0
+                or started != 0
+                or observed
+                or role in startup
+                or (role == "resolve_connect" and startup)
+            ):
+                return unavailable, False
+            startup.append(role)
+        else:
+            if started < 1 or (observed and started <= observed[-1]):
+                return unavailable, False
+            paths = [
+                path for path in paths if started <= len(path) and path[started - 1] == (role, page)
+            ]
+            if not paths:
+                return unavailable, False
+            observed.append(started)
+        summary["last_observation"] = entry
+
+    # Fragments may describe a plausible working stage, never a specific
+    # failure. Even a terminal marker is not a completed worker result.
+    proven = (
+        final_count is not None
+        and final_count > 0
+        and startup == ["resolve_connect", "login"]
+        and observed == list(range(1, final_count + 1))
+        and "terminal_observation" in summary
+    )
+    return summary, proven
+
+
+def _page_issue_matches(issue, last, asset):
+    if not isinstance(issue, str) or issue not in _PAGE_ISSUES:
+        return False
+    paged = asset == "stock" and last["role"] == "security_directory"
+    if issue in {"page_not_advanced", "page_advance_inconsistent"}:
+        return paged and last["page"] >= 2
+    if issue == "page_limit_reached":
+        return paged and last["page"] == 16
+    if issue == "page_continuation_unavailable":
+        return not paged
+    return True
 
 
 def _profile(libraries):
@@ -155,12 +217,12 @@ def _probe(request):
 
 
 def _attempt(request, query_limit):
-    asset = request["plan"]["asset"]
+    plan = request["plan"]
     try:
         result = _launch(request)
     except subprocess.TimeoutExpired as exc:
-        return "timeout", None, None, _progress_summary(exc.stderr, asset, query_limit)
-    progress = _progress_summary(result.stderr, asset, query_limit)
+        progress, _ = _progress_summary(exc.stderr, plan, query_limit)
+        return "timeout", None, None, progress
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
         raise ValueError("Acquisition worker did not complete")
@@ -170,13 +232,14 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise ValueError("Invalid source request count")
+    progress, proven = _progress_summary(result.stderr, plan, query_limit, count)
     error = response.get("error")
     if isinstance(error, str) and error in _FAILURES and not raw:
         issue = response.get("page_issue")
-        if error == "invalid_page" and isinstance(issue, str) and issue in _PAGE_ISSUES:
-            progress["page_issue"] = issue
+        if error == "invalid_page" and proven:
             last = progress["last_observation"]
-            if last and last["page"] and last["queries_started"] == count:
+            if _page_issue_matches(issue, last, plan["asset"]):
+                progress["page_issue"] = issue
                 progress["failure_site"] = {k: last[k] for k in ("role", "page")}
         return error, None, count, progress
     if not raw or response != {
