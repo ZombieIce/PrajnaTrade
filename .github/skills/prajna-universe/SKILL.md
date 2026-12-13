@@ -42,3 +42,13 @@ report as a signal. Check `days[0].selection.status`, missing policy,
 unknowns, reference counts and `ranks`. A blocked selection is not an
 empty target; available-only ranks are not whole-market ranks. Save
 unresolved definitions with `"state":"draft"`; never bind a draft.
+
+For a [scheduled target preview](../../../docs/contracts/universe-plan.md),
+bind a **separate authorized** selection with
+`--plan-policy '{"amount":10000,"rebalance":"month_first"}'`.
+On the trusted host run `prajna-universe plan --name NAME --cycle CYCLE
+--date YYYY-MM-DD --held 000004 600083` with the actual scenario's held
+symbols (omit for empty). Show clock lineage, selection gaps, held
+dispositions, unresolved delistings and sparse intents separately.
+Never infer positions from yesterday's targets, convert a blocked rank
+to liquidation or assume proceeds from a pending exit. Discovery only.

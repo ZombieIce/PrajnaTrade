@@ -101,7 +101,7 @@ def _snapshot(history, step, main, day, clock):
 
 
 def select_day(data, grant, projection, day, members, steps, references, *,
-               pipeline=None, capital_history=None, directory_unknown_count=0):
+               pipeline=None, capital_history=None, directory_unknown_count=0, calculation=None):
     """Trusted execution only, after checking the exact dated grant. No archive leaves this process."""
     if day not in projection["dev_calendar"]:
         raise ValueError("Expected a Discovery date")
@@ -139,6 +139,12 @@ def select_day(data, grant, projection, day, members, steps, references, *,
             selected = {"cn_etf": scope - main.keys(), "cn_main_board": main.keys(), "cn_all": scope}
             report = {**step, "members": sorted(selected[step["market"]]), "unknown": []}
         reports.append({**report, "member_count": len(report["members"])})
+    if calculation is not None:
+        # The base membership was captured on the update clock. Never use
+        # calculation-day data to revise it, or carry old values into a rank.
+        day = calculation["date"]
+        references = calculation["references"]
+        inputs = _observations(data, grant, day, set(reports[-1]["members"]) & calculation["active"])
     gaps = {}
     if capital_history is not None:
         cutoff = observed_signal_cutoff(day, grant["clock"])

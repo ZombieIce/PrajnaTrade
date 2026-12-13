@@ -27,6 +27,7 @@ from prajna_core.data.membership import load_snapshots
 from prajna_core.market.pit import available_by, observed_signal_clock, observed_signal_cutoff
 from prajna_core.universe.definitions import read_definition, registry
 from prajna_core.universe.history import history_rows
+from prajna_core.universe.schedule import plan_policy
 from prajna_core.universe.selection import select_day
 from prajna_core.workspace.roots import WorkspaceRoots, contains_root
 
@@ -179,7 +180,7 @@ def _stage_evidence(data, build, grant, projection, day):
 
 
 def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, signal_cutoff="15:31",
-                  *, capital=None, capital_sha256=None):
+                  *, plan_policy_json=None, capital=None, capital_sha256=None):
     """Trusted operator freezes a membership-only grant, no daily field entitlement."""
     if not re.fullmatch("[a-z][a-z0-9_-]{0,63}", name):
         raise ValueError("Invalid cycle name")
@@ -220,6 +221,12 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
             raise ValueError("Condition outside authorized Build")
         flags = set().union(*(step.get("exclude", []) for step in steps))
         grant["selection"]["fields"] = sorted(explicit | flags.intersection(build["fields"]))
+    if plan_policy_json is not None:
+        grant["plan_policy"] = plan_policy(plan_policy_json, definition["rule"])
+        grant["plan_fields"] = sorted({"st", "suspended", "delisting_period"} & set(build["fields"]))
+        for clock in grant["plan_policy"].values():
+            if isinstance(clock, dict) and "event" in clock and clock["event"] not in grant["plan_fields"]:
+                raise ValueError("Planning event requires authorized status in Build")
     if needs_cap:
         cutoff = observed_signal_cutoff(selection["start"], clock)
         if settlement_bound(cutoff.isoformat())[1] < selection["start"]:
@@ -260,8 +267,8 @@ def _visible_members(projection, date, intervals):
     ]
 
 
-def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None):
-    """Resolve an exact grant before any projection read. Never return metadata or paths."""
+def checked_universe(roots: WorkspaceRoots, name: str, cycle_id: str, day):
+    """Trusted host only: check exact entitlement before loading private plan inputs."""
     registry(roots)
     lake = market_lake(roots.data)
     record = next((r for r in daily_records(lake) if r["name"] == name and r["cycle_id"] == cycle_id), None)
@@ -277,6 +284,33 @@ def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None
     projection = load_daily_projection(lake, record["dev_snapshot_id"])
     if projection["scope"] != "development_universe" or projection["dev_calendar"] != record["development"]:
         raise ValueError("Inconsistent membership grant")
+    return grant, rule, build, projection
+
+
+def selection_evidence(roots, grant, rule, build, projection, update, calculate):
+    """Only after checked_universe: resolve both dates on the same grant."""
+    if update > calculate or update not in projection["dev_calendar"] or calculate not in projection["dev_calendar"]:
+        raise ValueError("Invalid selection lineage")
+    _references(roots, rule, build["data_kind"])
+    members = _visible_members(projection, update, projection["intervals"])
+    references = {key: _visible_members(projection, update, intervals)
+                  for key, intervals in projection["references"].items()}
+    pipeline = rule.get("pipeline")
+    extras = _stage_evidence(roots.data, build, grant, projection, update) if pipeline else {}
+    if pipeline and calculate != update:
+        extras["calculation"] = {
+            "date": calculate,
+            "active": {r["symbol"] for r in _visible_members(projection, calculate, projection["intervals"])},
+            "references": {key: _visible_members(projection, calculate, intervals)
+                           for key, intervals in projection["references"].items()},
+        }
+    return select_day(roots.data, grant, projection, update, members, rule["steps"], references,
+                      pipeline=pipeline, **extras)
+
+
+def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None):
+    """Issue only dated membership evidence after exact authorization."""
+    grant, rule, build, projection = checked_universe(roots, name, cycle_id, day)
     days = []
     selected = [day] if day else projection["dev_calendar"]
     if not day and len(selected) * len(projection["intervals"]) > 100_000:
@@ -285,13 +319,7 @@ def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None
         members = _visible_members(projection, date, projection["intervals"])
         details = {}
         if rule["type"] == "selection":
-            _references(roots, rule, build["data_kind"])
-            references = {key: _visible_members(projection, date, intervals)
-                          for key, intervals in projection["references"].items()}
-            pipeline = rule.get("pipeline")
-            extras = _stage_evidence(roots.data, build, grant, projection, date) if pipeline else {}
-            evidence = select_day(roots.data, grant, projection, date, members, rule["steps"], references,
-                                  pipeline=pipeline, **extras)
+            evidence = selection_evidence(roots, grant, rule, build, projection, date, date)
             candidates = set(evidence["steps"][-1]["members"])
             members = [row for row in members if row["symbol"] in candidates]
             details["selection"] = evidence
