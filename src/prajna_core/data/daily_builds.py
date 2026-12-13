@@ -22,7 +22,7 @@ def _names(values, name):
 
 
 _FIELDS = {
-    kind: daily_units({kind}).keys() - {"calendar", "security"} - ({"st"} if kind == "etf" else set())
+    kind: daily_units({kind}, historical=kind == "stock").keys() - {"calendar", "security"} - ({"st"} if kind == "etf" else set())
     for kind in ("etf", "stock")
 }
 
@@ -34,7 +34,7 @@ def daily_fields(kind: str, fields) -> set[str]:
 
 def _columns(fields, *, verify_only=False):
     columns = {"calendar": None, "securities": None}
-    status = {"st", "suspended"}
+    status = {"st", "suspended", "delisting_period"}
     for table, names in (("daily", set(fields) - status), ("status", set(fields) & status)):
         if names:
             values = sorted({name.removeprefix("etf_") for name in names})
@@ -59,7 +59,7 @@ def build_daily(data_root: Path, version_id: str, *, symbols, fields, start, end
     if len(securities) != len(symbols):
         raise ValueError("Unknown security in daily Build")
     kinds = {item["security_type"] for item in securities}
-    if not set(fields) <= set().union(*(_FIELDS[kind] for kind in kinds)):
+    if not set(fields) <= version["units"].keys() or not set(fields) <= set().union(*(_FIELDS[kind] for kind in kinds)):
         raise ValueError("Unknown or incompatible daily field")
     definition = {"type": "fixed", "symbols": symbols}
     manifest = {

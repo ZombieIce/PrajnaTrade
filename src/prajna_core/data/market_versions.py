@@ -115,7 +115,7 @@ def _partitions(rows: dict):
 
 def _parquet(records: list[dict], data_kind: str) -> bytes:
     # Explicit nullable types: all-null flags and prices must not change their type.
-    types = {"st": pa.bool_(), "suspended": pa.bool_(), "volume": pa.int64(),
+    types = {"delisting_period": pa.bool_(), "st": pa.bool_(), "suspended": pa.bool_(), "volume": pa.int64(),
              "open_exchanges": pa.list_(pa.string())}
     schema = pa.schema([(name, types.get(name, pa.string())) for name in sorted(records[0])])
     schema = schema.with_metadata({"scope": "market_data_version", "data_kind": data_kind})
@@ -316,16 +316,18 @@ def load_build(data_root: Path, build_id: str) -> dict:
     return manifest
 
 
-def audit_partitions(data_root, manifest, start, end):
+def audit_partitions(data_root, manifest, start, end, *, tables=None, with_clocks=False):
     """After preflight decode only overlapping daily or sparse event partitions."""
     lake = market_lake(data_root)
     for part in manifest["partitions"]:
         day, name = part["date"], part["table"]
-        if day is None:
+        if day is None or (tables is not None and name not in tables):
             continue
         if name == "observations" or start <= day <= end:
             raw = _checked(lake, "daily_parquet", part["sha256"])
             rows = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
+            if with_clocks and "clock_id" in part:
+                _attach_clocks(lake, part, rows)
             if name == "observations":
                 for row in rows:
                     row["value"] = json.loads(row["value"])

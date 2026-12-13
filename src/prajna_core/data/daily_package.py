@@ -22,9 +22,11 @@ def _exact(item, fields, name):
         raise ValueError(f"Unexpected or missing {name} fields")
 
 
-def daily_units(kinds) -> dict[str, str]:
+def daily_units(kinds, *, historical=False) -> dict[str, str]:
     """Use the diagnostic catalog for the included kinds; no lots or percentages."""
     names = {"calendar", "security", *_FLAGS}
+    if historical:
+        names.add("delisting_period")
     if "stock" in kinds:
         names.update(_BAR)
     if "etf" in kinds:
@@ -46,6 +48,8 @@ def package_instant(value, name):
 
 def _metadata(package, *, fields=False):
     header = {**_HEADER, "schema": "cn-fields-v1", "price_basis": "reported_snapshot"} if fields else _HEADER
+    if not fields and isinstance(package, dict) and "directory_basis" in package:
+        header = {**header, "directory_basis": "historical_intervals"}
     tables = {"pack", "observations", "convention"} if fields else {"daily", "status"}
     if fields and isinstance(package, dict) and package.get("source") == "eastmoney-dividend":
         tables.add("evidence")
@@ -66,12 +70,51 @@ def _metadata(package, *, fields=False):
     return package_instant(package["collected_at"], "collected_at")
 
 
-def _identities(securities, calendar, collected):
+def _notice(stamp, collected, name):
+    if isinstance(stamp, str) and len(stamp) == 10:
+        if session(stamp, name) > collected.date().isoformat():
+            raise ValueError(f"Future {name}")
+    elif package_instant(stamp, name) > collected:
+        raise ValueError(f"Future {name}")
+
+
+def _trade_dates(item, calendar, collected):
+    for key in ("first_trade", "last_trade"):
+        if item[key] is None:
+            continue
+        day = session(item[key], key)
+        if (day < item["listing"] or (item["delisting"] and day >= item["delisting"])
+                or date.fromisoformat(day).weekday() >= 5 or day > collected.date().isoformat()
+                or (day in calendar and item["exchange"] not in calendar[day])):
+            raise ValueError(f"Invalid {key} session")
+    if item["first_trade"] and item["last_trade"] and item["first_trade"] > item["last_trade"]:
+        raise ValueError("Invalid trade order")
+
+
+def _trade_evidence(securities, daily, status):
+    for symbol, item in securities.items():
+        first, last = item["first_trade"], item["last_trade"]
+        for day in (first, last):
+            if day and (daily.get((day, symbol), {}).get("volume") == 0
+                        or status.get((day, symbol), {}).get("suspended")):
+                raise ValueError("Declared trade conflicts with zero volume or suspension")
+    for (day, symbol), row in daily.items():
+        item = securities[symbol]
+        first, last = item["first_trade"], item["last_trade"]
+        if row["volume"] and ((first and day < first) or (last and day > last)):
+            raise ValueError("Positive volume outside trade interval")
+
+
+def _identities(securities, calendar, collected, historical):
     if not isinstance(securities, dict) or not securities:
         raise ValueError("Expected securities")
+    keys = {"exchange", "security_type", "board", "listing", "delisting", "delisting_announced_at"}
+    if historical:
+        keys.update({"listing_announced_at", "first_trade", "last_trade"})
     for symbol, item in securities.items():
-        _exact(item, {"exchange", "security_type", "board", "listing", "delisting",
-                      "delisting_announced_at"}, "security")
+        _exact(item, keys, "security")
+        if historical and item["security_type"] != "stock":
+            raise ValueError("Historical directory requires main-board stocks")
         _, listing = check_listing(symbol, item, calendar)
         if date.fromisoformat(listing).weekday() >= 5:
             raise ValueError("Weekend listing")
@@ -81,7 +124,15 @@ def _identities(securities, calendar, collected):
         if end is not None and session(end, "delisting") <= listing:
             raise ValueError("Invalid delisting date")
         announced = item["delisting_announced_at"]
-        if announced is not None and (end is None or package_instant(announced, "delisting announcement") > collected):
+        if historical:
+            _trade_dates(item, calendar, collected)
+            if item["listing_announced_at"] is not None:
+                _notice(item["listing_announced_at"], collected, "listing announcement")
+            if announced is not None:
+                if not end:
+                    raise ValueError("Missing delisting date")
+                _notice(announced, collected, "delisting announcement")
+        elif announced is not None and (end is None or package_instant(announced, "delisting announcement") > collected):
             raise ValueError("Unsubstantiated delisting announcement")
 
 
@@ -125,8 +176,10 @@ def _records(package, name, collected):
     if not isinstance(records, list) or not records:
         raise ValueError(f"Expected nonempty {name} records")
     seen = {}
+    fields = _BAR if name == "daily" else _FLAGS
+    if name == "status" and "directory_basis" in package:
+        fields = fields | {"delisting_period"}
     for row in records:
-        fields = _BAR if name == "daily" else _FLAGS
         _exact(row, {"date", "symbol", "available_at"} | fields, name)
         day, symbol = session(row["date"], "date"), text(row["symbol"], "symbol")
         key = day, symbol
@@ -146,7 +199,7 @@ def _records(package, name, collected):
         if name == "daily":
             _bar(row, etf, available)
         else:
-            for flag in sorted(_FLAGS):
+            for flag in sorted(fields):
                 if row[flag] is not None and (type(row[flag]) is not bool or (etf and flag == "st")):
                     raise ValueError(f"Invalid {flag} flag")
         seen[key] = row
@@ -159,7 +212,7 @@ def snapshot_header(raw: bytes, *, fields: bool) -> tuple[dict, datetime, dict]:
     calendar = package["calendar"]
     interval = check_calendar(calendar)
     securities = package["securities"]
-    _identities(securities, calendar, collected)
+    _identities(securities, calendar, collected, "directory_basis" in package)
     return package, collected, interval.to_json()
 
 
@@ -167,10 +220,13 @@ def decode_daily(raw: bytes) -> tuple[dict, dict]:
     """Validate before archiving anything; preserve missing rows, exact decimals and receipt clocks."""
     package, collected, interval = snapshot_header(raw, fields=False)
     calendar, securities = package["calendar"], package["securities"]
-    if package["units"] != daily_units({item["security_type"] for item in securities.values()}):
+    kinds = {item["security_type"] for item in securities.values()}
+    if package["units"] != daily_units(kinds, historical="directory_basis" in package):
         raise ValueError("Expected exact catalog units for the included security types")
     daily = _records(package, "daily", collected)
     status = _records(package, "status", collected)
+    if "directory_basis" in package:
+        _trade_evidence(securities, daily, status)
     for key, row in daily.items():
         if row["volume"] and status.get(key, {}).get("suspended"):
             raise ValueError("Positive volume while suspended")

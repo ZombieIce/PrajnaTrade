@@ -15,6 +15,14 @@ another version or expose raw data to Discovery. Publication is not coverage,
 Validation or provider certification. See the [contract and synthetic
 example](../../../docs/contracts/daily-import.md).
 
+For the **historical main-board directory** use a licensed historical
+interval package, never today's roster. Run `prajna-data directory
+--workspace <outer> --version <id> --date <day> --as-of <same-day-ISO-with-offset>`
+after settlement as operator. Report effective versus notice-supported
+members, retired names, unresolved identities and unknown flags separately.
+Keep private audit rows out of Discovery. See the [synthetic walkthrough
+and historical checks](../../../docs/contracts/historical-directory.md).
+
 For **Standard, Full or selected initialization** without a strategy, use
 `prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
 Confirm scope, license, independent hashes and estimate before dropping

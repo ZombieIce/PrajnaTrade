@@ -20,6 +20,9 @@ a Build, point-in-time eligibility, authorization or Validation. The operator
 can verify the version without the original file. Neither command is a
 `prajna-discovery` route.
 
+For a historical main-board shard, see the opt-in [directory extension](historical-directory.md).
+An ordinary security list alone does not qualify.
+
 ## Input contract
 
 - One licensed source per UTF-8 JSON file, up to 32 MiB for this local adapter.

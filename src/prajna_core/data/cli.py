@@ -335,6 +335,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("update-jobs", "Inspect, cancel or wake shared market updates"),
                        ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
                        ("import-daily", "Validate and publish a licensed local daily JSON package"),
+                       ("directory", "Inspect historical main-board membership and status on one open day"),
                        ("build-daily", "Pin an operator read list over one daily market version"),
                        ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("cycle-daily", "Freeze a named research cycle over a daily Build"),
@@ -364,12 +365,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs"}
+        protected_options = {"directory", "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "directory":
+            command.allow_abbrev = False
+            for option in ("--version", "--date", "--as-of"):
+                command.add_argument(option, required=True, action=_SingleSourceOption)
+            continue
         if name == "update-jobs":
             command.allow_abbrev = False
             command.add_argument("operation", choices=("wake", "status", "cancel", "resume", "list"))
@@ -531,6 +537,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = diagnose_fields(
                 args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
             )
+        elif args.command == "directory":
+            from prajna_core.data.historical_directory import read_directory
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            report = read_directory(roots.data, args.version, day=args.date, as_of=args.as_of)
         elif args.command == "storage":
             from prajna_core.data.market_storage import market_storage
 

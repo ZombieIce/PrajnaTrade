@@ -30,6 +30,7 @@ FIELDS = {
     "amount": Field("daily", "CNY"),
     "turnover": Field("daily", "ratio"),
     "st": Field("daily", "flag"),
+    "delisting_period": Field("daily", "flag"),
     "suspended": Field("daily", "flag"),
     "dividend": Field("daily", "CNY/share", _RETROSPECTIVE),
     "bonus_ratio": Field("daily", "ratio", _RETROSPECTIVE),
