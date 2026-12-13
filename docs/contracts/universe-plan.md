@@ -27,7 +27,8 @@ May 7 or a non-planning grant: exit 2 without rows.
 ## Clocks and scope
 
 Binding pins this policy and the Build's available status fields for
-internal risk/event evaluation, not a raw field export. As with membership,
+internal risk/event evaluation, not a raw field export. If bound with
+`--for-strategy ID`, supply that exact ID on `plan` too. As with membership,
 only pass the checked result, never access to the operator roots. Changing
 policy requires a separately authorized name. This is an L3 diagnostic
 of one after-close decision, not evidence for Validation. Supply the

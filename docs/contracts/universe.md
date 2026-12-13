@@ -5,6 +5,9 @@ outer workspace from [daily import](daily-import.md) and its
 [synthetic Build](daily-build.md) with both securities. Run the four
 commands on the trusted host. Keep the first three reports private.
 
+For history, changes, comparisons, distributions and strategy-scoped grants,
+see [pool analysis](universe-analysis.md).
+
 ## Offline example
 
 From the checkout, set `ws` to the outer workspace and `build` to the

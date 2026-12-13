@@ -18,11 +18,21 @@ example](../../../docs/contracts/universe.md). No strategy or network needed.
    `prajna-universe bind --universe ID --version SHA --build BUILD --name NAME`.
    This is a **new operator grant**, not a query or a Validation request.
    Report overlap privately; never change the clock or grant to recover missing data.
-4. For a research query, use only
+4. For a single membership query, use
    `prajna-universe export --name NAME --cycle CYCLE --date YYYY-MM-DD`.
    Send the checked output only, not the IDs, filesystem, definition,
    cycle receipts, full history or source. A blocked query stays blocked.
    No raw-data fallback, buy/sell inference or assumption of full-market coverage.
+
+For [historical analysis](../../../docs/contracts/universe-analysis.md),
+use `prajna-universe analyze --name NAME --cycle CYCLE --dates D1 D2 --symbol CODE`.
+Only compare a separately authorized `--compare-name NAME --compare-cycle CYCLE`
+with matching Build and clock. Bind the same exact definition under distinct
+`--for-strategy ID` grants for reuse. Repeat the tag on reads and use
+`--compare-strategy ID` for a tagged peer. Industry and cap distributions
+require explicit `--industry-snapshot` and `--cap-bands` bind grants respectively.
+Show missingness independently. No implicit benchmark, account turnover,
+zero substitution or exit from unknown evidence. Stage only checked JSON.
 
 For dated [selections](../../../docs/contracts/universe.md#dated-selection-241),
 show the frozen rules and reference scope. The filtered template excludes

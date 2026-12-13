@@ -217,3 +217,38 @@ def test_removal_cause_is_not_always_rank_and_rank_timing_is_explicit(tmp_path, 
     conditional = planning(tmp_path, invoke, build, {"amount": 100}, name="cheap", stages=[stage])
     result = invoke(tmp_path, *conditional, *day)
     assert result["dispositions"]["600083"] == "condition_exit"
+
+
+def test_plan_requires_exact_strategy_binding(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended", "close"))
+    definition = invoke(tmp_path, "create", "--universe", "private", "--selection", json.dumps(B_FILTER))
+    grant = invoke(tmp_path, "bind", "--universe", "private", "--name", "private",
+                   "--version", definition["version"], "--build", build, "--plan-policy", '{"amount":100}',
+                   "--for-strategy", "alpha")
+    args = ["plan", "--name", "private", "--cycle", grant["cycle_id"], "--date", "2024-04-29"]
+    assert "intent" not in invoke(tmp_path, *args, code=2)
+    assert "intent" not in invoke(tmp_path, *args, "--for-strategy", "beta", code=2)
+    result = invoke(tmp_path, *args, "--for-strategy", "alpha")
+    assert result["candidates"] == ["000004", "600083"] and "alpha" not in json.dumps(result)
+
+
+def test_etf_candidates_do_not_need_a_stock_only_st_flag(tmp_path, invoke):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    from prajna_core.data.daily_builds import build_daily
+    from prajna_core.data.market_versions import import_daily
+
+    sample = repo_root() / "examples/daily-synthetic.json"
+    data = tmp_path / "PrajnaData"
+    market = import_daily(data, sample, sha256(sample.read_bytes()).hexdigest())
+    build = build_daily(data, market["version_id"], symbols=["513300", "000066"],
+                        fields=["suspended", "st", "etf_close"], start="2026-11-25",
+                        end="2026-11-27", as_of="2026-11-27T17:00:00+08:00")
+    query = planning(tmp_path, invoke, build["build_id"], {"amount": 10_000}, base={"market": "cn_etf"},
+                     stages=[dict(SMALL, field="etf_close")])
+    result = invoke(tmp_path, *query, "--date", "2026-11-25")
+    assert result["intent"]["target_amounts"] == {"513300": 10000}
+    halted = invoke(tmp_path, *query, "--date", "2026-11-26", "--held", "513300")
+    assert halted["dispositions"]["513300"] == "suspended_wait" and not halted["intent"]

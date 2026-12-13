@@ -78,7 +78,13 @@ def _period(day, frequency):
     months = 3 if frequency == "quarter" else 1
     first = d.month - (d.month - 1) % months
     last = first + months - 1
-    return d.replace(month=first, day=1), d.replace(month=last, day=calendar.monthrange(d.year, last)[1])
+    begin = d.replace(month=first, day=1)
+    end = d.replace(month=last, day=calendar.monthrange(d.year, last)[1])
+    # The Build contract excludes weekend sessions even at a truncated edge.
+    if begin.weekday() >= 5:
+        begin += timedelta(days=7 - begin.weekday())
+    end -= timedelta(days=max(0, end.weekday() - 4))
+    return begin, end
 
 
 def due(clock, days, index, start, events):

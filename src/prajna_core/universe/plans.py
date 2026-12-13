@@ -48,7 +48,7 @@ def _exclusions(evidence):
     return reasons
 
 
-def _targets(policy, triggers, evidence, held, status, retired, day):
+def _targets(policy, triggers, evidence, held, status, retired, day, boards):
     blocked = evidence.get("status") == "blocked"
     candidates = set() if blocked else set(evidence["steps"][-1]["members"])
     known = set(evidence.get("scope_members", [])) - set(evidence["unknown"])
@@ -83,7 +83,7 @@ def _targets(policy, triggers, evidence, held, status, retired, day):
         elif alerts:
             reasons[symbol] = f"{alerts[0]}_veto"
         elif (suspended is None or symbol not in known
-              or policy["st"] != "selection" and flags.get("st") is None):
+              or boards[symbol] == "main" and policy["st"] != "selection" and flags.get("st") is None):
             reasons[symbol] = "missing_wait"
         elif blocked:
             reasons[symbol] = "blocked_wait"
@@ -109,8 +109,8 @@ def _targets(policy, triggers, evidence, held, status, retired, day):
     }
 
 
-def plan_universe(roots, name, cycle_id, day, held):
-    grant, rule, build, projection = checked_universe(roots, name, cycle_id, day)
+def plan_universe(roots, name, cycle_id, day, held, *, strategy_id=None):
+    grant, rule, build, projection = checked_universe(roots, name, cycle_id, day, strategy_id=strategy_id)
     policy = grant.get("plan_policy")
     if not policy:
         raise ValueError("No planning authorization")
@@ -127,7 +127,8 @@ def plan_universe(roots, name, cycle_id, day, held):
             rows = status if on == day else _status(roots.data, grant, projection, on, _known(projection, on))
             event_cache[on] = {}
             for flag in grant["plan_fields"]:
-                values = {r.get(flag) for r in rows.values()}
+                values = {row.get(flag) for symbol, row in rows.items()
+                          if flag == "suspended" or projection["boards"][symbol] == "main"}
                 event_cache[on][flag] = True if True in values else None if None in values else False
         return event_cache[on]
 
@@ -144,5 +145,5 @@ def plan_universe(roots, name, cycle_id, day, held):
         "selection_unknown": evidence["unknown"],
         "directory_unknown_count": evidence.get("directory_unknown_count"),
         "rank_scope": [step["rank_scope"] for step in evidence.get("steps", []) if "rank_scope" in step],
-        **_targets(policy, triggers, evidence, set(held), status, retired, day),
+        **_targets(policy, triggers, evidence, set(held), status, retired, day, projection["boards"]),
     }
