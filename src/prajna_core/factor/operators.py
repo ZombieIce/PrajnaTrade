@@ -11,9 +11,20 @@ _SCALAR = {
     "mul": operator.mul, "pos": operator.pos, "neg": operator.neg, "abs": abs,
     "lt": operator.lt, "le": operator.le, "ne": operator.ne,
 }
+
+
+def _rms(values):
+    # Even the Euclidean norm can overflow when the final RMS is finite.
+    scale = max(map(abs, values))
+    if scale == 0:
+        return 0.0
+    return scale * (math.hypot(*(x / scale for x in values)) / math.sqrt(len(values)))
+
+
 ROLLING = {
     "rolling_mean": statistics.fmean, "rolling_std": statistics.pstdev, "rolling_sum": sum,
     "rolling_min": min, "rolling_max": max,
+    "rolling_rms": _rms,
 }
 
 
@@ -32,7 +43,8 @@ def infer(op, operands):
             raise ValueError("Logical operations require booleans")
         return "boolean", "flag"
     if kinds <= {"number", "integer"}:
-        kind = "number" if "number" in kinds or op in ("div", "rolling_mean", "rolling_std") else "integer"
+        fractional = op in ("div", "rolling_mean", "rolling_std", "rolling_rms")
+        kind = "number" if "number" in kinds or fractional else "integer"
     elif len(kinds) == 1 and op in ("eq", "ne", "where"):
         kind = operands[0]["type"]
     else:

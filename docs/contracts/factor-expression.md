@@ -67,6 +67,7 @@ and five million rolling input cells per preview.
 | `where(test, x, y)` | Boolean test, compatible branches. After warmup only the selected branch contributes missingness. |
 | `lag(x, n)` | Exactly n sessions back; adds n to x's history. |
 | `rolling_mean`, `rolling_sum`, `rolling_min`, `rolling_max`, `rolling_std` | Each takes `(x, n)`; full trailing numeric window ending today, adds n − 1 sessions. Population standard deviation. |
+| `rolling_rms(x, n)` | Same full trailing window. Root mean square of all n numeric values, preserving the input unit. See [downside risk](factor-trend.md). |
 
 Use a positive integer literal or a declared integer parameter for n.
 Other operators take the maximum history of their operands including both

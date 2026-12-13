@@ -7,8 +7,10 @@ from packaging.version import Version
 
 from prajna_core.contracts.schema import digest, freeze_json, number, sha256_text, text
 from prajna_core.data.field_catalog import ACTION_BASES, FIELDS
+from prajna_core.factor.trend import trend_definitions
 
 BUILTINS = {
+    **trend_definitions(),
     "momentum": {
         "family": "momentum", "source": "platform", "kind": "expression",
         "formula": "close / lag(close, days) - 1",
