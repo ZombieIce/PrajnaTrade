@@ -172,7 +172,18 @@ def capture_result_set(result, columns, *, method, filters, daily=False, advance
         return None, reason
     if result.fields != columns.split(","):
         return None, "columns_changed"
-    fixed_fields = ("code", "frequency", "adjustflag", "start_date", "end_date")
+    # The official public history API can leave the adjustflag header
+    # blank. Only an explicit unadjusted daily request may substitute
+    # verified per-row flags, after the entire result set is complete.
+    row_basis_only = (
+        method == "query_history_k_data_plus"
+        and filters.get("frequency") == "d"
+        and filters.get("adjustflag") == "3"
+        and getattr(result, "adjustflag", None) == ""
+    )
+    fixed_fields = ("code", "frequency", "start_date", "end_date")
+    if not row_basis_only:
+        fixed_fields += ("adjustflag",)
     # The SDK exposes these from the initial response for the requests
     # that declare them. Daily All-A has no SDK echo of the day; check
     # every row against that date in the operator decoder instead.
@@ -207,6 +218,15 @@ def capture_result_set(result, columns, *, method, filters, daily=False, advance
             return None, reason
         if result.cur_page_num != str(page + 1) or advanced != bool(result.data):
             return None, "invalid_page"
+    if row_basis_only:
+        if not rows or result.fields.count("adjustflag") != 1:
+            return None, "response_echo_mismatch"
+        basis_index = result.fields.index("adjustflag")
+        if any(
+            not isinstance(row, list) or len(row) != len(result.fields) or row[basis_index] != "3"
+            for row in rows
+        ):
+            return None, "response_echo_mismatch"
     return {"error_code": "0", "fields": result.fields, "rows": rows}, None
 
 

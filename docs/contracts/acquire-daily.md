@@ -177,7 +177,13 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   disconnect/timeout. 0.2 s spacing per data query/page, 32 MiB socket
   input and serialized capture bounds per attempt. Verify the pinned SDK's
   available method/code/name-filter/frequency/basis/date-range echoes and page number,
-  capacity and final state. Full paginated pages need a verified next page
+  capacity and final state. The official anonymous daily history response can
+  leave its adjustment header empty. Only an explicit daily unadjusted query
+  with a complete, nonempty result and a single `adjustflag` column whose
+  every row is exactly `3` may use those flags as the basis evidence. No
+  missing or conflicting row flag, nonblank header conflict, SDK null, or
+  empty response with a blank header passes. Dates and identities are still
+  checked independently. Full paginated pages need a verified next page
   (including an explicitly empty terminal page); a full nonpaged response
   fails closed. The daily all-A SDK result has no date echo: all rows must
   match the one planned day. Counts exclude session

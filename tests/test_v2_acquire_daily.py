@@ -255,6 +255,7 @@ def test_installed_source_isolation_denies_new_connections_and_private_reads(tmp
         "status",
         "duplicate",
         "missing_day",
+        "outside_window",
         "nonfinal",
         "forged_origin",
     ],
@@ -278,6 +279,8 @@ def test_unusable_capture_never_crosses_archive_gate(tmp_path, capsys, fault):
         packet["bars"][FUNDS[0]]["rows"].append(row)
     elif fault == "missing_day":
         packet["calendar"]["rows"].pop()
+    elif fault == "outside_window":
+        row[0] = "2024-05-06"
     elif fault == "nonfinal":
         packet["directory"][FUNDS[0]]["error_code"] = "429"
     else:
@@ -894,3 +897,99 @@ def test_recovery_from_legacy_receipt_ignores_unrelated_corruption(tmp_path, cap
     (lake / "pack_receipts" / bad[:2] / bad).write_text("broken")
     replay = _run(tmp_path, capsys, args, "--offline", *pins)
     assert replay["version_id"] == run["version_id"] and replay["requests"] == 0
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("row_proves_unadjusted", None),
+        ("wrong_nonblank_header", "response_echo_mismatch"),
+        ("none_header", "response_echo_mismatch"),
+        ("mixed_row_basis", "response_echo_mismatch"),
+        ("blank_row_basis", "response_echo_mismatch"),
+        ("short_row", "response_echo_mismatch"),
+        ("missing_column", "response_echo_mismatch"),
+        ("empty", "response_echo_mismatch"),
+        ("other_basis", "response_echo_mismatch"),
+        ("wrong_code", "response_echo_mismatch"),
+        ("wrong_start", "response_echo_mismatch"),
+        ("wrong_end", "response_echo_mismatch"),
+        ("wrong_frequency", "response_echo_mismatch"),
+        ("full_page", "invalid_page"),
+        ("bad_terminal_page", "invalid_page"),
+        ("late_adjusted_row", "response_echo_mismatch"),
+    ],
+)
+def test_etf_daily_blank_adjustment_echo_needs_complete_exact_row_evidence(case, reason):
+    filters = {
+        "code": "sh.511260",
+        "start_date": "2024-04-29",
+        "end_date": "2024-04-30",
+        "frequency": "d",
+        "adjustflag": "3",
+    }
+    result = SimpleNamespace(
+        **{k: v for k, v in filters.items() if k != "adjustflag"},
+        adjustflag="",
+        fields=["date", "code", "adjustflag"],
+        error_code="0",
+        error_msg="",
+        method="query_history_k_data_plus",
+        user_id="anonymous",
+        cur_page_num="1",
+        per_page_count="2000",
+        data=[["2024-04-29", "sh.511260", "3"], ["2024-04-30", "sh.511260", "3"]],
+    )
+    advance = None
+    if case == "wrong_nonblank_header":
+        result.adjustflag = "2"
+    elif case == "none_header":
+        result.adjustflag = None
+    elif case == "mixed_row_basis":
+        result.data[-1][-1] = "2"
+    elif case == "blank_row_basis":
+        result.data[-1][-1] = ""
+    elif case == "short_row":
+        result.data[-1].pop()
+    elif case == "missing_column":
+        result.fields.pop()
+    elif case == "empty":
+        result.data.clear()
+    elif case == "other_basis":
+        filters["adjustflag"] = "2"
+        for row in result.data:
+            row[-1] = "2"
+    elif case == "wrong_code":
+        result.code = "sz.511260"
+    elif case == "wrong_start":
+        result.start_date = "2024-04-28"
+    elif case == "wrong_end":
+        result.end_date = "2024-05-01"
+    elif case == "wrong_frequency":
+        result.frequency = "w"
+    elif case in ("full_page", "bad_terminal_page", "late_adjusted_row"):
+        result.data = result.data[:1] * 2000
+        if case != "full_page":
+
+            def advance(result):
+                if case == "late_adjusted_row":
+                    result.cur_page_num = "2"
+                result.data = [["2024-04-30", "sh.511260", "2"]]
+                return True
+
+    captured, actual_reason = capture_result_set(
+        result,
+        ",".join(result.fields),
+        method=result.method,
+        filters=filters,
+        advance=advance,
+    )
+    assert actual_reason == reason
+    if reason:
+        assert captured is None
+    else:
+        assert captured["rows"] == [
+            ["2024-04-29", "sh.511260", "3"],
+            ["2024-04-30", "sh.511260", "3"],
+        ]
+        assert result.adjustflag == ""  # Do not rewrite evidence or manufacture an echo.
