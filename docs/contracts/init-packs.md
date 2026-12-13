@@ -1,0 +1,108 @@
+# Initialize licensed snapshots independently (#228)
+
+Use an operator shell with the platform installed, outside Discovery. From
+the checkout, exercise the [invented catalog](../../examples/init-packs/synthetic.json):
+
+```bash
+ws="$(mktemp -d)"
+ws="$(cd "$ws" && pwd -P)"
+catalog=examples/init-packs/synthetic.json
+prajna-data init-packs --workspace "$ws" --catalog "$catalog" --preview
+prajna-data init-packs --workspace "$ws" --catalog "$catalog"
+prajna-data init-packs --workspace "$ws" --catalog "$catalog" --profile full
+prajna-data init-packs --workspace "$ws" --catalog "$catalog" --pack etf --pack universe
+prajna-data version --workspace "$ws" --version <one_returned_version_id>
+```
+
+No strategy, live provider, API key, Build or Validation required. Standard
+(default) selects three base snapshot types. Full adds five supported
+extensions. Use repeated `--pack` instead for just the types you need. These
+are separate import units within the [four field families](field-diagnostics.md).
+
+| Profile | Type | Semantics |
+|---|---|---|
+| Standard | daily | stock-only [cn-daily-v1](daily-import.md), incl. main-board securities, exchange calendar and status |
+| Standard | etf | ETF-only cn-daily-v1 including calendar and status |
+| Standard | universe | reported-total-v1: total_shares, total_market_cap, circulating_a_shares |
+| Full | financial | consolidated-ytd-v1: total_assets, net_profit, operating_cash_flow |
+| Full | industry | reported-industry-v1: industry |
+| Full | index | reported-membership-v1: index_members |
+| Full | actions | reported-per-share-v1: dividend, bonus_ratio, split_ratio |
+| Full | nav | reported-nav-v1: etf_nav |
+
+Only the approved catalog is requested. Main-board daily history targets
+2010, financials 2007, ETF, shares and identity as far as listing. **These
+are goals, never inferred coverage.** The sample covers only a stock and
+an ETF over four calendar days. Nov 27 settled without bars. Expect daily
+through Nov 26, ETF through Nov 25; each enhanced snapshot is for Nov 25.
+`available_through` means latest settled observation in that shard, not
+continuity, common coverage, decision time or a certification. Inspect
+`first_observation`, `field_cutoffs`, counts, actual declared units and
+`missing_sessions` (absent listed daily bars, including halts, not zero
+volume; null for sparse enhancements). No implicit forward-fill, verified
+warmup, historical membership claim or eligibility.
+
+## Trust boundary and recovery
+
+* Use a **trusted, independently checked** UTF-8 catalog (≤4 MiB) with
+  declared kind, matching source, exact file length and SHA-256 per candidate.
+  Confirm archival rights first. Same license and clock rules as the
+  [single import](daily-import.md). Keep credentials and real data out of Git.
+  The catalog cannot execute a command or load a collector. Use regular
+  files alongside it, not symlinks. Split large packages into ordered shards
+  (≤32 MiB each). Each gets its **own** immutable version; no implicit union.
+* For one shard, provide 1–8 whole-source alternatives in priority order.
+  `scope_sha256` is the canonical `prajna_core.contracts.schema.digest`
+  of the input subset `schema, data_kind, units, calendar, securities` with
+  each date's exchange list sorted. Source identity and whole-response hash
+  are checked separately. Fixed pack, basis, frequency, time zone, conventions,
+  units, identities and requested calendar must agree. Never mix individual
+  rows. Check upstream semantics (e.g. industry taxonomy) **before** allowing
+  a backup. Hash checks do not independently authenticate vendor declarations.
+* A collector (e.g. separately maintained CNEquity or BaoStock) may export
+  normalized logical snapshots to these files. Alternatively set that
+  entry's `file` to null and explicitly pass `--collector-port N` for
+  `GET http://127.0.0.1:N/<source>/<sha256>`. Fixed Content-Length; no
+  redirects, proxy, secrets or code exchange. No provider software runs
+  inside PrajnaTrade. The port is operator-supplied, never read from data.
+  Timeout default 5 s (0.1–30) per transfer. Up to three tries for disconnect,
+  timeout, 408, 500, 502, 503 or 504 with 0.1/0.2 s backoff. HTTP 429
+  pauses that source for the rest of the run. Retry manually after cooldown.
+* Preview estimates serial input and largest source bytes across candidates,
+  request limit if enabled, and missing configuration. Not a RAM or Parquet
+  footprint prediction. On execution stderr streams the estimate then shard
+  progress; stdout is JSON. Exit 0 means planned or all requested shards
+  recorded, **not** all history covered. Exit 3 means partial/blocked:
+  inspect each shard's attempts, hashes, reasons, fallback and version.
+  Quarantine retains diagnostics, not rejected source data. Fix permissions
+  or input and rerun. Reuse verified bytes by digest even offline. Exit 2
+  includes invalid commands, root and published evidence corruption; stop
+  and restore exact evidence. Never repair by substituting another version.
+  `market_versions.read_pack_receipt(data_root, receipt_id)` verifies the
+  private receipt; the version command rechecks the referenced evidence.
+
+## Reported-field wire format
+
+Follow the [universe example](../../examples/init-packs/universe.json).
+`cn-fields-v1` reuses calendar, identity, license and timestamp checks, with
+`reported_snapshot` basis, `pack`, exact `convention` above and a nonempty
+subset of catalog fields and units. One observation per symbol, open date
+and field. Use JSON integers for shares, exact decimal strings for monetary
+amounts and ratios, strings for industry and unique string lists for index
+membership. The date is the reported snapshot session, *not* publication,
+receipt or fiscal period. Do not derive tradable values from these snapshots.
+Total market cap is supplier reference only, not reconstructed PIT market
+cap. Financials are retrospective consolidated balance and cumulative flows,
+not a filing ledger or proof of original revisions. Optional source
+`eastmoney-dividend` requires `evidence` (one captured vendor page for one
+stock); reuse the a-stock-data decoder to check each ex-date and convert
+per-ten cash to per-share. This establishes neither completeness nor payment.
+
+Private `market_versions.read_field_version` verifies enhanced data;
+daily Build readers accept only cn-daily-v1. This adds no dependencies.
+The provider adapters alone lack independent license, calendar, exact
+amount, shard and fallback guarantees. Reuse #224 Parquet, atomic writer
+and version storage, #223 field checks and standard-library HTTP. Test
+with `scripts/test.sh tests/test_v2_init_packs.py tests/test_v2_market_versions.py -q`.
+Tests use invented files and a loopback stub, **not** real provider health,
+actual market coverage or human acceptance.

@@ -1,0 +1,16 @@
+{
+  "schema": "cn-fields-v1",
+  "data_kind": "synthetic",
+  "source": "synthetic-financial",
+  "license": {"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at": "2026-11-28T09:00:00+08:00",
+  "price_basis": "reported_snapshot",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {"net_profit":"CNY","operating_cash_flow":"CNY","total_assets":"CNY"},
+  "calendar": {"2026-11-25":["SSE","SZSE"],"2026-11-26":["SSE","SZSE"],"2026-11-27":["SSE","SZSE"],"2026-11-28":[]},
+  "securities": {"000066":{"board":"main","delisting":null,"delisting_announced_at":null,"exchange":"SZSE","listing":"2026-11-25","security_type":"stock"}},
+  "pack": "financial",
+  "convention": "consolidated-ytd-v1",
+  "observations": [{"available_at":"2026-11-25T18:00:00+08:00","date":"2026-11-25","field":"total_assets","symbol":"000066","value":"50000"},{"available_at":"2026-11-25T18:00:00+08:00","date":"2026-11-25","field":"net_profit","symbol":"000066","value":"-200"},{"available_at":"2026-11-25T18:00:00+08:00","date":"2026-11-25","field":"operating_cash_flow","symbol":"000066","value":"900"}]
+}

@@ -44,10 +44,14 @@ def package_instant(value, name):
         raise ValueError(f"Invalid {name}") from None
 
 
-def _metadata(package):
-    _exact(package, _HEADER.keys() | {"data_kind", "source", "license", "collected_at", "units",
-                                      "calendar", "securities", "daily", "status"}, "package")
-    for key, expected in _HEADER.items():
+def _metadata(package, *, fields=False):
+    header = {**_HEADER, "schema": "cn-fields-v1", "price_basis": "reported_snapshot"} if fields else _HEADER
+    tables = {"pack", "observations", "convention"} if fields else {"daily", "status"}
+    if fields and isinstance(package, dict) and package.get("source") == "eastmoney-dividend":
+        tables.add("evidence")
+    _exact(package, header.keys() | {"data_kind", "source", "license", "collected_at", "units",
+                                      "calendar", "securities"} | tables, "package")
+    for key, expected in header.items():
         if package[key] != expected:
             raise ValueError(f"Expected {key}={expected}")
     if package["data_kind"] not in ("synthetic", "replay", "real"):
@@ -144,14 +148,20 @@ def _records(package, name, collected):
     return seen
 
 
-def decode_daily(raw: bytes) -> tuple[dict, dict]:
-    """Validate before archiving anything; preserve missing rows, exact decimals and receipt clocks."""
+def snapshot_header(raw: bytes, *, fields: bool) -> tuple[dict, datetime, dict]:
     package = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_sample_keys)
-    collected = _metadata(package)
+    collected = _metadata(package, fields=fields)
     calendar = package["calendar"]
     interval = check_calendar(calendar)
     securities = package["securities"]
     _identities(securities, calendar, collected)
+    return package, collected, interval.to_json()
+
+
+def decode_daily(raw: bytes) -> tuple[dict, dict]:
+    """Validate before archiving anything; preserve missing rows, exact decimals and receipt clocks."""
+    package, collected, interval = snapshot_header(raw, fields=False)
+    calendar, securities = package["calendar"], package["securities"]
     if package["units"] != daily_units({item["security_type"] for item in securities.values()}):
         raise ValueError("Expected exact catalog units for the included security types")
     daily = _records(package, "daily", collected)
@@ -168,5 +178,5 @@ def decode_daily(raw: bytes) -> tuple[dict, dict]:
     }
     return {
         **package, "scope": "market_data_version", "package_sha256": sha256(raw).hexdigest(),
-        "counts": {name: len(records) for name, records in rows.items()}, "interval": interval.to_json(),
+        "counts": {name: len(records) for name, records in rows.items()}, "interval": interval,
     }, rows
