@@ -185,8 +185,12 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   only with a socket-observed EOF or broken connection during the failed
   SDK exchange, and only while there is time for the 1 s backoff and
   another attempt; it gets only the time remaining. The SDK's generic
-  `disconnected` result alone (including idle timeouts and invalid
-  responses) is not restart evidence. Failure during cleanup does not
+  `disconnected` result alone cannot authorize a retry. On a full directory
+  page, SDK 0.9.4 can return `False` and leave the previous page unchanged
+  after a socket error. Only the continuation's own exchange can then
+  establish `disconnected` (EOF or broken stream) or `socket_timeout`
+  (socket I/O timeout, partial without retry). A repeated page or decoding
+  failure alone cannot trigger a retry. Failure during cleanup does not
   establish that an earlier exchange broke. A total deadline, invalid
   page or provider stop does not restart the directory.
   No overlapping sessions. Per-receive socket idle remains at most 5 s,

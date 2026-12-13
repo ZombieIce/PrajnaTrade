@@ -24,6 +24,7 @@ _FAILURES = {
     "rate_limit",
     "source_policy_stop",
     "disconnected",
+    "socket_timeout",
     "source_rejected",
     "isolation_unavailable",
     "invalid_page",

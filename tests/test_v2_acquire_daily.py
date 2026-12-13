@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from cli_helpers import assert_hex, data_report, module_cli, offline_env
 
-from prajna_core.adapters.baostock_worker import capture_result_set
+from prajna_core.adapters.baostock_worker import SingleStream, capture_result_set
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 WINDOW = ("--start", "2024-04-29", "--end", "2024-04-30")
@@ -200,6 +200,7 @@ def test_mainboard_disconnect_retry_spends_only_remaining_time(tmp_path, capsys,
     [
         ("disconnected", {"transport_disconnected": True}, 59.5, "partial"),
         ("disconnected", {}, 3, "partial"),
+        ("socket_timeout", {}, 5, "partial"),
         ("disconnected", {"transport_disconnected": 1}, 3, "partial"),
         ("disconnected", {"transport_disconnected": "true"}, 3, "partial"),
         ("disconnected", {"transport_disconnected": True, "page_issue": "page_not_advanced"},
@@ -1826,6 +1827,93 @@ def test_sdk_page_refusal_uses_fixed_reason_tokens(observed, expected):
         on_page_issue=reasons.append,
     )
     assert not table and reason == "invalid_page" and reasons == [expected]
+
+
+def _directory_continuation(stream, advance):
+    result = SimpleNamespace(
+        fields=["code"], error_code="0", error_msg="", code="", code_name="",
+        user_id="anonymous", method="query_stock_basic", cur_page_num="1",
+        per_page_count="2000", data=[["x"]] * 2000,
+    )
+
+    issues = []
+    table, reason = capture_result_set(
+        result, "code", method="query_stock_basic", filters={},
+        advance=advance, transport=stream, on_page_issue=issues.append,
+    )
+    assert table is None
+    return reason, issues
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [(None, "disconnected"), (ConnectionResetError, "disconnected"), (TimeoutError, "socket_timeout")],
+)
+def test_directory_continuation_socket_failure_is_not_a_page_error(failure, expected):
+    def receive(size):
+        if failure:
+            raise failure
+        return b""
+
+    stream = SingleStream(SimpleNamespace(sendall=lambda data: None, recv=receive))
+
+    def advance(current):
+        # BaoStock 0.9.4 swallows socket exceptions and leaves the previous page intact.
+        try:
+            stream.send(b"synthetic")
+            stream.recv(8192)
+        except OSError:
+            return False
+        pytest.fail("expected a failed exchange")
+
+    assert _directory_continuation(stream, advance) == (expected, [])
+
+
+@pytest.mark.parametrize(
+    "changed, expected",
+    [
+        ({"user_id": "other"}, "invalid_page"),
+        ({"method": "other"}, "invalid_page"),
+        ({"per_page_count": "1"}, "invalid_page"),
+        ({"cur_page_num": "2", "data": []}, "invalid_page"),
+        ({"error_code": "10002004"}, "invalid_page"),
+        ({"error_code": "10001011"}, "source_policy_stop"),
+        ({"error_code": "429"}, "rate_limit"),
+    ],
+)
+def test_directory_socket_failure_cannot_override_a_conflicting_reply(changed, expected):
+    stream = SingleStream(SimpleNamespace(sendall=lambda data: None, recv=lambda size: b""))
+
+    def advance(current):
+        stream.send(b"synthetic")
+        with pytest.raises(ConnectionError):
+            stream.recv(8192)
+        vars(current).update(changed)
+        return False
+
+    issues = ["page_advance_inconsistent"] if expected == "invalid_page" else []
+    assert _directory_continuation(stream, advance) == (expected, issues)
+
+
+def test_directory_continuation_decode_error_keeps_the_page_diagnosis():
+    stream = SingleStream(SimpleNamespace(sendall=lambda data: None, recv=lambda size: b"\xff"))
+
+    def advance(current):
+        stream.send(b"synthetic")
+        with pytest.raises(UnicodeDecodeError):
+            stream.recv(8192).decode()
+        return False
+
+    assert _directory_continuation(stream, advance) == ("invalid_page", ["page_not_advanced"])
+
+
+def test_directory_continuation_cannot_borrow_an_earlier_eof():
+    stream = SingleStream(SimpleNamespace(sendall=lambda data: None, recv=lambda size: b""))
+    stream.send(b"earlier")
+    with pytest.raises(ConnectionError):
+        stream.recv(8192)
+    reason, _ = _directory_continuation(stream, lambda current: False)
+    assert reason == "invalid_page"
 
 
 @pytest.mark.parametrize(

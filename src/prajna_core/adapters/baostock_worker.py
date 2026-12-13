@@ -99,7 +99,7 @@ def _probe(request, lib):
     with socket.socket(fileno=request["probe"]) as stream:
         peer = stream.getpeername()
         _restrict(request, lib)
-        transport = _SingleStream(stream)
+        transport = SingleStream(stream)
         sdk = b"not_installed"
         if (Path(request["site"]) / "baostock").exists():
             _provider(request, transport)
@@ -127,25 +127,30 @@ def _probe(request, lib):
         return sdk
 
 
-class _SingleStream:
+class SingleStream:
     """The SDK transport never creates or reconnects a socket, even on EOF."""
 
     def __init__(self, stream, deadline=None):
         self.stream = stream
         self.deadline = deadline
         self.remaining = 32 * 1024 * 1024
-        self.broken = False
+        self.exchanges = 0
+        self.failure = None
 
     def send(self, data):
         # One SDK send_msg exchange. A previous exchange's or logout's
         # result must never be used as evidence for a different call.
-        self.broken = False
+        self.exchanges += 1
+        self.failure = None
         if self.deadline is not None:
             self.stream.settimeout(_io_timeout(self.deadline))
         try:
             self.stream.sendall(data)
+        except TimeoutError:
+            self.failure = "socket_timeout"
+            raise
         except _BROKEN_STREAM:
-            self.broken = True
+            self.failure = "disconnected"
             raise
         return len(data)
 
@@ -154,11 +159,14 @@ class _SingleStream:
             self.stream.settimeout(_io_timeout(self.deadline))
         try:
             block = self.stream.recv(size)
+        except TimeoutError:
+            self.failure = "socket_timeout"
+            raise
         except _BROKEN_STREAM:
-            self.broken = True
+            self.failure = "disconnected"
             raise
         if not block:
-            self.broken = True
+            self.failure = "disconnected"
             raise ConnectionError("early EOF")
         self.remaining -= len(block)
         if self.remaining < 0:
@@ -227,8 +235,18 @@ def _page_number(value):
     return None
 
 
+def _directory_page_state(result):
+    # ResultData.next() replaces the rows and updates these echoes on a reply.
+    return (
+        result.error_code, result.error_msg, result.method, result.user_id,
+        result.cur_page_num, result.per_page_count, result.code, result.code_name,
+        tuple(result.fields), getattr(result, "msg_body_length", None),
+    )
+
+
 def capture_result_set(
-    result, columns, *, method, filters, daily=False, advance=None, on_page_issue=None
+    result, columns, *, method, filters, daily=False, advance=None, on_page_issue=None,
+    transport=None,
 ):
     """Check supplied SDK state; only advance may fetch, and page diagnostics are closed enums."""
 
@@ -295,8 +313,26 @@ def capture_result_set(
             return reject("page_continuation_unavailable")
         if page == 16:
             return reject("page_limit_reached")
+        if transport is not None:
+            previous = transport.exchanges
+            state = _directory_page_state(result)
         advanced = advance(result)
-        if reason := _status_reason(result):
+        reason = _status_reason(result)
+        if reason in _POLICY_STOPS:
+            return None, reason
+        # In 0.9.4 send_msg swallows socket exceptions. Only a fresh exchange
+        # and next() returning False on the unchanged directory page match this case.
+        if transport is not None and transport.failure is not None:
+            if (
+                transport.exchanges != previous + 1
+                or advanced is not False
+                or result.data is not values
+                or len(values) != capacity
+                or _directory_page_state(result) != state
+            ):
+                return reject("page_advance_inconsistent")
+            return None, transport.failure
+        if reason:
             return None, reason
         next_page = _page_number(getattr(result, "cur_page_num", None))
         if next_page is None:
@@ -319,7 +355,7 @@ def capture_result_set(
     return {"error_code": "0", "fields": result.fields, "rows": rows}, None
 
 
-def _query(counter, progress, role, func, columns, *, daily=False, paged=False, **kwargs):
+def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=None, **kwargs):
     def begin(page):
         time.sleep(0.2)
         counter["requests"] += 1
@@ -340,7 +376,8 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged=False, 
         method=func.__name__,
         filters=kwargs,
         daily=daily,
-        advance=advance if paged else None,
+        advance=advance if paged_stream is not None else None,
+        transport=paged_stream,
         on_page_issue=record_page_issue,
     )
     if reason:
@@ -348,7 +385,7 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged=False, 
     return capture
 
 
-def _collect(bs, plan, counter, progress):
+def _collect(bs, plan, counter, progress, transport):
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
     calendar = _query(
@@ -406,7 +443,7 @@ def _collect(bs, plan, counter, progress):
             "security_directory",
             bs.query_stock_basic,
             columns["directory"],
-            paged=True,
+            paged_stream=transport,
         )
         for day in days:
             bars[day] = _query(
@@ -438,17 +475,17 @@ def _main(transfer, progress):
         progress.emit("resolve_connect", 0, 0)
         with _open_public(request.get("deadline")) as stream:
             _restrict(request, lib)
-            transport = _SingleStream(stream, request.get("deadline"))
+            transport = SingleStream(stream, request.get("deadline"))
             bs = _provider(request, transport)
             progress.emit("login", 0, 0)
             if reason := _status_reason(bs.login()):
-                raise _Blocked(reason, broken_stream=transport.broken)
+                raise _Blocked(reason, broken_stream=transport.failure == "disconnected")
             stop = False
             try:
-                capture = _collect(bs, request["plan"], header, progress)
+                capture = _collect(bs, request["plan"], header, progress, transport)
             except _Blocked as error:
                 stop = str(error) in _POLICY_STOPS
-                error.broken_stream = transport.broken
+                error.broken_stream = transport.failure == "disconnected"
                 raise
             finally:
                 progress.emit("terminal", 0, header["requests"])
