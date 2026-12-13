@@ -25,6 +25,15 @@ gaps and blocked shard. Keep successes; retry after resolving the cause.
 Do not equate publication with market coverage, PIT or Validation.
 See [snapshot contract and offline exercise](../../../docs/contracts/init-packs.md).
 
+For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
+<outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
+`--symbol` for every requested ETF; the licensed single-source file must
+contain exactly that selection. For offline reuse replace the file and hash
+with `--version <version_id>`; subsets are allowed. Report data kind, source,
+calendar limits, first/last quotes, settled coverage, missing rows, reported
+zero volume and explicit suspensions separately. Never stitch sources or
+infer tradeability. See the [three-ETF synthetic walkthrough](../../../docs/contracts/minimal-etf.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
