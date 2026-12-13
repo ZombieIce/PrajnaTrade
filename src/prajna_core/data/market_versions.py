@@ -457,7 +457,7 @@ def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=No
 
 
 def archive_membership(data_root: Path, raw: bytes) -> str:
-    """Publish a validated CSV/Parquet original under the daily market lock."""
+    """Publish validated membership intervals or whole snapshots under the daily market lock."""
     lake = market_lake(data_root, create=True)
     key = sha256(raw).hexdigest()
     with legacy_v1.writer_lock(lake):

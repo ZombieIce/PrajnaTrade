@@ -1,0 +1,15 @@
+{
+  "schema": "cn-membership-v1",
+  "data_kind": "synthetic",
+  "source": "invented-index-and-industry",
+  "license": {"reference": "fixture-v1", "scope": "private_research_and_archive"},
+  "collected_at": "2024-05-08T16:00:00+08:00",
+  "snapshots": [
+    {"series":"hs300","query_date":"2024-04-29","update_date":"2024-04-29","effective_date":"2024-04-29","available_at":"2024-04-29T16:00:00+08:00","members":["600083","000004","300001","688001","600999"]},
+    {"series":"hs300","query_date":"2024-05-06","update_date":"2024-04-30","effective_date":"2024-05-07","available_at":"2024-04-30","members":["002001","300001"]},
+    {"series":"zz500","query_date":"2024-04-30","update_date":"2024-04-30","effective_date":"2024-04-30","available_at":"2024-04-30","members":["000004"]},
+    {"series":"sz50","query_date":"2024-05-06","update_date":"2024-04-30","effective_date":null,"available_at":null,"members":["600083"]},
+    {"series":"industry","query_date":"2024-04-30","update_date":"2024-04-30","effective_date":"2024-04-30","available_at":"2024-04-30T08:00:00Z","taxonomy":"invented","taxonomy_version":"v1","members":{"000004":"旧行业","600083":"旧行业"}},
+    {"series":"industry","query_date":"2024-05-06","update_date":"2024-05-06","effective_date":"2024-05-06","available_at":"2024-05-06T16:01:00+08:00","taxonomy":"invented","taxonomy_version":null,"members":{"600083":"新行业"}}
+  ]
+}

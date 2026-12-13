@@ -23,6 +23,17 @@ members, retired names, unresolved identities and unknown flags separately.
 Keep private audit rows out of Discovery. See the [synthetic walkthrough
 and historical checks](../../../docs/contracts/historical-directory.md).
 
+For **historical index members or industry**, pin a licensed whole-snapshot
+file with `prajna-data import-membership --workspace <outer> --file <json>
+--sha256 <digest>`. Query `prajna-data membership --workspace <outer>
+--version <historical-directory-id> --snapshots <snapshot-id> --series
+<hs300|sz50|zz500|industry> --date <day> --as-of <same-day-ISO-with-offset>`.
+Report source query and update dates, effective date, publication, excluded
+or missing counts and any staleness. Use earlier periods only within an
+explicit `--max-age-days`. Unknown timing is review-only, never a trading
+signal. No weights or strict eligibility. Keep the [operator reports
+private](../../../docs/contracts/membership.md).
+
 For **Standard, Full or selected initialization** without a strategy, use
 `prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
 Confirm scope, license, independent hashes and estimate before dropping
