@@ -1,12 +1,9 @@
 """Private operator maintenance of the synthetic daily fixture, never real evidence."""
 
 import hashlib
-import json
 
 import pytest
-from cli_helpers import assert_hex, module_cli, offline_env, repo_root
-
-from prajna_core.data.cli import main
+from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
 
 @pytest.fixture
@@ -15,8 +12,7 @@ def operator(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv("PRAJNA_STRATEGIES_DIR", raising=False)
 
     def run(command, *args, code=0, workspace=tmp_path):
-        assert main([command, "--workspace", str(workspace), *map(str, args)]) == code
-        return json.loads(capsys.readouterr().out)
+        return data_report(workspace, capsys, command, *args, code=code)
 
     return run
 
@@ -237,3 +233,28 @@ def test_two_frozen_cycles_share_a_protected_projection_across_restore(operator,
     assert operator("project-daily", *read, "--data-root", target) == visible
     _object(target, projection).unlink()
     assert "Missing" in operator("storage", "space", "--data-root", target, code=2)["error"]
+
+
+def test_cycle_storage_only_moves_validated_index_records(operator, tmp_path, frozen):
+    _, stock, _ = frozen
+    cycle = operator("cycle-daily", "--name", "pilot", "--build", stock)
+    start = operator("storage", "space")
+    source = tmp_path / "PrajnaData"
+    note = "market_data/daily_cycles/unmanaged.note"
+    (source / note).write_text("not market evidence")
+    backup = tmp_path / "archive"
+    migrated = tmp_path / "external"
+    restored = tmp_path / "restored"
+    saved = operator("storage", "backup", "--to", backup)
+    assert saved["snapshot_sha256"] == start["snapshot_sha256"] and not (backup / note).exists()
+    operator("storage", "migrate", "--to", migrated)
+    (backup / note).write_text("not in snapshot")
+    operator("storage", "restore", "--from", backup, "--sha256", saved["snapshot_sha256"], "--data-root", restored)
+    for target in (migrated, restored):
+        assert not (target / note).exists()
+        assert operator("cycle-daily", "--name", "pilot", "--build", stock, "--data-root", target) == cycle
+    assert (source / note).read_text() == "not market evidence"
+    record, = (source / note).parent.glob("*.json")
+    record.write_text("{}")
+    assert operator("storage", "backup", "--to", tmp_path / "bad", code=2)["status"] == "error"
+    assert not (tmp_path / "bad").exists()

@@ -38,7 +38,11 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         version_id = imported["version_id"]
     elif version_id is None or expected_sha256 is not None:
         raise ValueError("Provide --file with --sha256 or one --version")
-    manifest, rows = read_market_version(data_root, version_id)
+    manifest, rows = read_market_version(
+        data_root, version_id, symbols=symbols,
+        columns={"calendar": None, "securities": None, "daily": ["date", "symbol", "volume"],
+                 "status": ["date", "symbol", "suspended"]},
+    )
     _, bound = settlement_bound(manifest["collected_at"])
     funds = {s["symbol"]: s for s in rows["securities"] if s["security_type"] == "etf"}
     if missing := requested - funds.keys():

@@ -54,6 +54,10 @@ Keep results separate by symbol, field, requested interval and purpose.
 - `decision` (default) checks the synthetic Shanghai 15:31 signal on **each**
   session. `review`, `valuation` and `label` compare to the sample's explicit
   `as_of`; retrospective use never grants actual valuation or label access.
+  Also enforce the synthetic session's earliest observation: 09:30 for
+  opens, 15:00 for final daily high/low/close, volume, amount, turnover,
+  adjusted close, close-based market cap and ETF NAV. These bounds do not
+  apply to previous closes, identities, flags, shares or announcements.
   A timing check does not establish revision history, receipt or source health.
 
 ## Local evidence format

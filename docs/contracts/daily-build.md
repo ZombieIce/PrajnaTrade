@@ -37,7 +37,13 @@ reports private. These commands do not run strategies or contact providers.
   Select raw [package fields](daily-import.md#input-contract) by catalog name:
   stock `close` and ETF `etf_close` are distinct; `st` is stock-only and
   `suspended` covers both. Every observation carries date, symbol and its
-  declared `available_at`. The cutoff filters availability, **not** the
+  declared `available_at`. After a partial correction, apply the cutoff
+  per field, not to the vendor's replacement row. The row timestamp is
+  the latest visible selected field clock; when clocks differ the row also
+  reports `field_available_at` for those fields only. A field revised after
+  the cutoff is omitted, not replaced by a different version. A late close
+  never hides a previously available unchanged volume. The cutoff filters
+  availability, **not** the
   calendar. This is an operator snapshot, not proof of what was known at each
   historical decision. No forward receipt or Validation eligibility is implied.
 - Each read verifies the Build, version, source and referenced partitions

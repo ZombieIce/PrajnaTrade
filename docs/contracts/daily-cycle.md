@@ -39,8 +39,9 @@ selected security; each security needs at least one applicable field.
 For the current **fixed** Build, require all applicable fields together at
 the first decision and on `--warmup N` consecutive preceding open sessions
 (default 0). Require non-null values with declared availability by the
-same session's `--signal-cutoff` (Shanghai HH:MM, default 15:31); late rows
-are omitted, never backdated. Use settled market sessions through the
+same session's `--signal-cutoff` (Shanghai HH:MM, default 15:31). A correction
+or backfill with recorded collection must also have arrived by that cutoff.
+Omit only late fields; do not backdate them or drop unchanged timely fields. Use settled market sessions through the
 selected cutoff, not a union of quotes. Preserve later missing sessions.
 Split the post-warmup calendar once at floor(70%); both sides must exist.
 The Build does not yet represent dynamic historical membership. These are

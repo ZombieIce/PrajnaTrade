@@ -82,7 +82,8 @@ def freeze_daily_cycle(data_root: Path, name: str, build_id: str, *, warmup=0,
                 return same_name
             frozen = {key: match[key] for key in ("dev_snapshot_id", "development", "validation", "warmup", "data_kind")}
         else:
-            frozen = _materialize(lake, read_daily_build(data_root, build_id, **selected), warmup, clock)
+            view = read_daily_build(data_root, build_id, **selected, signal_clock=clock)
+            frozen = _materialize(lake, view, warmup, clock)
         overlap = validation_overlap(
             (r for r in records if r["data_kind"] == frozen["data_kind"]),
             set(frozen["warmup"] + frozen["development"]), set(frozen["validation"]),

@@ -537,9 +537,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = market_storage(roots, args.operation, args.to, args.archive, args.sha256)
         elif args.command in {"revision-impact", "recalculate-daily"}:
             from prajna_core.data.daily_revisions import recalculate_daily, revision_impact
-            from prajna_core.workspace.setup import validate_workspace_roots
+            from prajna_core.data.market_storage import validate_market_roots
 
-            validate_workspace_roots(roots)
+            validate_market_roots(roots)
             if args.command == "revision-impact":
                 report = revision_impact(roots.data, args.receipt)
             else:
@@ -550,10 +550,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = preview_calendar(args.sample, args.as_of)
         elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
                               "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
+            from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.market_versions import import_daily, version_report
-            from prajna_core.workspace.setup import validate_workspace_roots
 
-            validate_workspace_roots(roots)
+            validate_market_roots(roots)
 
             if args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates

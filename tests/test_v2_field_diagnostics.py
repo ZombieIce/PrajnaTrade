@@ -168,3 +168,30 @@ def test_unverifiable_evidence_never_produces_a_report(tmp_path):
         run = module_cli("prajna_core.data", "diagnose", "--sample", sample, cwd=tmp_path)
         assert run.returncode == 2, run.stderr
         assert json.loads(run.stdout)["status"] == "error"
+
+
+def test_diagnostic_rejects_future_daily_values_dated_before_the_session(tmp_path):
+    data = json.loads(SAMPLE.read_text())
+    stock = data["securities"]["600083"]["fields"]
+    day = "2026-11-27"
+    for key, unit in (("close", "CNY/share"), ("open", "CNY/share"),
+                      ("previous_close", "CNY/share"), ("total_shares", "shares")):
+        stock[key] = {
+            "source": "synthetic-source", "unit": unit,
+            "observations": {day: {"value": 10, "available_at": "2026-11-26T09:00:00+08:00"}},
+        }
+    stock["volume"]["observations"][day]["available_at"] = "2026-11-27T06:59:59Z"
+    data["securities"]["513300"]["fields"]["etf_close"]["observations"][day]["available_at"] = "2026-11-27T07:00:00Z"
+    path = tmp_path / "clock.json"
+    path.write_text(json.dumps(data))
+    run = module_cli("prajna_core.data", "diagnose", "--sample", path, "--purpose", "decision",
+                     "--start", day, "--end", day, cwd=tmp_path)
+    assert run.returncode == 0, run.stderr
+    symbols = json.loads(run.stdout)["symbols"]
+    for key in ("close", "open", "volume"):
+        result = symbols["600083"][key]
+        assert result["quality"] == result["checks"]["time_leakage"] == "BLOCKED"
+        assert result["affected_dates"] == [day] and result["available_through"] is None
+    assert symbols["513300"]["etf_close"]["quality"] == "PASS"
+    for key in ("total_shares", "previous_close"):
+        assert symbols["600083"][key]["quality"] == "PASS"

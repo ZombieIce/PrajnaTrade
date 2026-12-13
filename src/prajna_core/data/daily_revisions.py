@@ -10,6 +10,7 @@ from prajna_core.data.daily_cycles import read_daily_projection
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.market_versions import (
     archive_pack_receipt,
+    field_clock,
     load_daily_projection,
     market_lake,
     read_market_version,
@@ -79,20 +80,22 @@ def _changed(table, before, after, kinds):
         if table == "observations":
             yield row, {field}
             continue
-        names = {k for k in row if k not in {"symbol", "date", "available_at"}}
+        names = row.keys() - {"symbol", "date", "available_at", "_clocks"}
         if kinds[symbol] == "etf":
             names.discard("st")
             if table == "daily":
                 names.discard("turnover")
                 names = {"etf_" + k for k in names}
-        # The release timestamp is shared by a row. A correction to close
-        # does not retract the previously reported, unchanged volume.
-        changed = {
-            k
-            for k in names
-            if not previous or previous[k.removeprefix("etf_")] != row[k.removeprefix("etf_")]
-        }
-        yield row, changed or names  # A clock-only correction affects all row fields.
+        # Pre-clock receipts inferred changes from values alone unless
+        # *only* the clock changed. Preserve their original replay identity.
+        changed = {name for name in names if not previous or
+                   previous[name.removeprefix("etf_")] != row[name.removeprefix("etf_")]}
+        if previous and "_clocks" in row:
+            for name in names - changed:
+                raw = name.removeprefix("etf_")
+                if field_clock(previous, raw) != field_clock(row, raw):
+                    changed.add(name)
+        yield row, changed or names
 
 
 def _matches(selection, row, names):
@@ -250,16 +253,18 @@ def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dic
         day = part["date"]
         decision = min(ceiling, observed_signal_cutoff(day, view["clock"]))
         for row, fields in _changed(part["table"], before, after, kinds):
-            published = package_instant(row["available_at"], "available_at")
             for field in sorted(fields.intersection(selection["fields"])):
+                stamp, collected = field_clock(row, field.removeprefix("etf_"))
+                published = package_instant(stamp, "available_at")
+                arrival = package_instant(collected, "collected_at") if collected else received
                 changes.append(
                     {
                         "date": day,
                         "symbol": row["symbol"],
                         "field": field,
-                        "available_at": row["available_at"],
+                        "available_at": stamp,
                         "revised": row[field.removeprefix("etf_")],
-                        "applied_at_decision": max(received, published) <= decision,
+                        "applied_at_decision": max(arrival, published) <= decision,
                     }
                 )
     if not changes:

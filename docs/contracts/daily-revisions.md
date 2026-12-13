@@ -75,8 +75,11 @@ only for invented bytes; real transfers require independent provenance.
   corrections in the named descendant, without moving the calendar,
   grant or cut. Only dates in that projection can contribute. Timing
   gates require both declared availability and the new collection clock
-  by the old signal and grant cutoffs. For a chain the latest collection
-  is a conservative bound. Later corrections stay in the operator's
+  by the old signal and grant cutoffs. Updated daily and status partitions
+  pin sparse per-symbol field clocks alongside, not inside, the original
+  vendor data. Use each changed field's own publication and collection;
+  repeated rechecks do not retime it. Without field evidence the update
+  collection remains the conservative bound. Later corrections stay in the operator's
   retrospective comparison, never in a historical decision. Reject
   unrelated, unchanged, partial or Validation-only updates.
 - Compare affected symbol/field values and exact totals with non-null

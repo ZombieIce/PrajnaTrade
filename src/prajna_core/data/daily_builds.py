@@ -5,7 +5,13 @@ from pathlib import Path
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_package import daily_units, package_instant
-from prajna_core.data.market_versions import archive_build, load_build, read_market_version
+from prajna_core.data.market_versions import (
+    archive_build,
+    field_clock,
+    load_build,
+    read_market_version,
+)
+from prajna_core.market.pit import observed_signal_cutoff
 
 
 def _names(values, name):
@@ -75,7 +81,7 @@ def read_build_manifest(data_root: Path, build_id: str) -> dict:
     return load_build(data_root, build_id)
 
 
-def _project(rows, symbols, fields, interval, cutoff):
+def _project(rows, symbols, fields, interval, cutoff, signal_clock):
     securities = {item["symbol"]: item for item in rows["securities"]}
     if set(securities) != set(symbols):
         raise ValueError("Daily Build security identity mismatch")
@@ -90,13 +96,28 @@ def _project(rows, symbols, fields, interval, cutoff):
         result[table] = []
         for row in rows[table]:
             item = securities.get(row["symbol"])
-            if not item or package_instant(row["available_at"], "available_at") > cutoff:
+            if not item:
                 continue
             allowed = _FIELDS[item["security_type"]]
-            values = {field: row[field.removeprefix("etf_")] for field in fields
-                      if field in allowed and field.removeprefix("etf_") in row}
+            limit = min(cutoff, observed_signal_cutoff(row["date"], signal_clock)) if signal_clock else cutoff
+            values, stamps = {}, {}
+            for field in fields:
+                key = field.removeprefix("etf_")
+                if field not in allowed or key not in row:
+                    continue
+                stamp, received = field_clock(row, key)
+                when = package_instant(stamp, "available_at")
+                if when > limit or (signal_clock and received and package_instant(received, "collected_at") > limit):
+                    continue
+                values[field] = row[key]
+                stamps[field] = (when, stamp)
             if values:
-                result[table].append({**values, **{key: row[key] for key in ("symbol", "date", "available_at")}})
+                # Keep one symbol-session row. Its clock covers exactly the
+                # retained fields; a narrower read recomputes that clock.
+                values["available_at"] = max(stamps.values())[1]
+                if len(set(stamps.values())) > 1:
+                    values["field_available_at"] = {k: v[1] for k, v in stamps.items()}
+                result[table].append({**values, "symbol": row["symbol"], "date": row["date"]})
     return result
 
 
@@ -127,7 +148,7 @@ def verify_daily_selection(data_root: Path, build_id: str, selection: dict) -> N
 
 
 def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=None, start=None, end=None,
-                     as_of=None) -> dict:
+                     as_of=None, signal_clock=None) -> dict:
     """Verify a pinned operator selection, allowing only narrower reads."""
     manifest = read_build_manifest(data_root, build_id)
     selected = daily_selection(manifest, symbols=symbols, fields=fields, start=start, end=end, as_of=as_of)
@@ -135,12 +156,12 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
     cutoff = package_instant(selected["as_of"], "as_of")
     symbols, fields = selected["symbols"], selected["fields"]
     _, rows = read_market_version(
-        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=_columns(fields),
+        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=_columns(fields), with_clocks=True,
     )
     return {
         "scope": "daily_build_read", "data_kind": manifest["data_kind"], "status": "completed",
         "price_basis": manifest["price_basis"], "quality": manifest["quality"],
         "interval": interval.to_json(), "as_of": cutoff.isoformat(),
         "units": {field: manifest["units"][field] for field in fields},
-        "rows": _project(rows, symbols, fields, interval, cutoff),
+        "rows": _project(rows, symbols, fields, interval, cutoff, signal_clock),
     }

@@ -49,8 +49,12 @@ bytes of cleanup.
   the canonical map of relative evidence names to file SHA-256. It does
   not depend on the mount, lock file, timestamp or redundant scratch.
 - Scope is the new daily market archive: original packages, Parquet,
-  versions, Build lists, rejections, pack receipts and private daily
-  cycle and projection files when present. This is **not** a workspace
+  versions, field-clock evidence, Build lists, rejections, pack and
+  revision receipts and private daily cycle and projection files when
+  present. Only numbered, digest-checked records in the cycle sequence
+  are managed. Non-JSON notes there are neither copied nor deleted; invalid
+  JSON index entries block the operation. Keep data roots outside workspace
+  metadata (`.prajna`) for all daily operator commands. This is **not** a workspace
   backup. Legacy archives, research runs, Validation receipts, account
   ledgers, strategies and workspace settings are neither migrated nor
   deleted. No evidence or credentials go to Discovery.

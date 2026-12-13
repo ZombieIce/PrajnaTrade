@@ -50,8 +50,10 @@ reported event evidence, not daily coverage. Run
   coverage. Wider daily inputs cannot replace rows outside the audit.
   New and old calendars must agree on overlapping dates. Collection may not
   precede the base collection or exceed the requested clock. A changed
-  existing row requires availability **after** the base collection. Old
-  evidence may not disappear. A newly supplied historical row is a
+  existing row requires availability **after** the collection that last
+  verified that table/date partition in the base. A narrow recheck does
+  not advance the clocks of untouched partitions. A no-change result
+  reuses the same immutable version. Old evidence may not disappear. A newly supplied historical row is a
   backfill, not proof it was received at its original effective time.
 - For sparse reported snapshots include both effective dates in range
   and releases in range even if effective earlier or later. This includes
@@ -70,6 +72,11 @@ reported event evidence, not daily coverage. Run
   earlier unaudited history, provider health or research eligibility passed.
   Exit 3 retains the old base; inspect the failure and retry. Exit 2
   signals invalid input, incompatible versions or storage failure.
+- Before importing anything, the operator verifies the pinned sources,
+  dimensions, partition and field-clock hashes. A missing base object
+  blocks publication even if identical bytes are in the incoming shard.
+  Restore the original evidence explicitly. Queue status can still record
+  the failed attempt. Version checks stream hashes without decoding rows.
 - A valid standalone input may be archived as `patch_version` even when
   catch-up fails. Only a successful `version_id` is the next base. No
   mutable latest pointer, cycle or automatic upgrade. Unchanged reruns

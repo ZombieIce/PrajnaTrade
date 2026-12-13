@@ -30,6 +30,9 @@ For **catch-up or historical audit** of one licensed shard use
 Include five prior sessions plus all missed ones; crossing a month or
 `--monthly` widens to 20. Use `--recheck START END` instead for history
 only. Report settled versus available dates, gaps, changes and event axes.
+Keep the data root outside `.prajna`. Restore missing base evidence before
+attempting updates. Check corrections against the relevant partition, not
+the latest unrelated audit. A late close must not hide unchanged volume.
 Never promote an input shard, partial update or stale evidence. Keep the
 existing base unless a successful update returns its replacement.
 Default on-demand and `--trigger manual` share work. Only schedule with

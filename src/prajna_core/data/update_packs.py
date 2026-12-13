@@ -12,6 +12,7 @@ from prajna_core.data.market_versions import (
     publish_range,
     read_field_version,
     read_market_version,
+    verify_dated_partitions,
 )
 
 
@@ -104,7 +105,9 @@ def _row_map(rows, table, start, end, event_days):
     }
 
 
-def _audit(report, before, after, start, end, previous, event_days):
+def _audit(report, before, after, start, end, base, event_days, edits):
+    checked = {(p["table"], p["date"]): p.get("checked_at", base["collected_at"])
+               for p in base["partitions"]}
     changes = []
     count = 0
     for table in ("daily", "status") if "daily" in before else ("observations",):
@@ -116,9 +119,13 @@ def _audit(report, before, after, start, end, previous, event_days):
             prior = old.get(key)
             if row == prior:
                 continue
-            if prior and package_instant(row["available_at"], "availability") <= previous:
-                return "revision_clock"
+            if prior:
+                previous = package_instant(checked[table, key[0]], "checked_at")
+                if package_instant(row["available_at"], "availability") <= previous:
+                    return "revision_clock"
             if prior or key[0] <= report["previous_settled"] or key[0] in event_days:
+                if table != "observations":
+                    edits.setdefault((table, key[0]), []).append((prior, row))
                 count += 1
                 if count <= 100:
                     changes.append(
@@ -145,6 +152,7 @@ def update_pack(root, args, *, checkpoint=None):
         else {"dimensions_only": True}
     )
     base, before = reader(root, args.base, **dimensions)
+    verify_dated_partitions(root, base)
     previous, prior_bound = settlement_bound(base["collected_at"])
     old = _calendar(before)
     prior = _sessions(old, base.get("checked_through", prior_bound))
@@ -250,17 +258,16 @@ def update_pack(root, args, *, checkpoint=None):
         if len(before[table]) + len(rows) > len(after[table]):
             return _blocked(root, report, "would_drop_evidence")
         before[table].extend(rows)
-    if reason := _audit(report, before, after, start, end, previous, event_days):
+    edits = {}
+    if reason := _audit(report, before, after, start, end, base, event_days, edits):
         return _blocked(root, report, reason)
     if checkpoint:
         checkpoint(publishing=True)
     merged = [{"date": k, "open_exchanges": v} for k, v in sorted(calendar.items())]
     if not report["change_count"] and watermark == prior[-1] and calendar == old:
         version_id = args.base
-    elif not explicit and new == calendar and start == min(new) and end == max(new):
-        version_id = imported["version_id"]
     else:
-        version_id = publish_range(root, base, patch, merged, start, end, watermark, event_days)
+        version_id = publish_range(root, base, patch, merged, start, end, watermark, event_days, edits)
     report.update(status="completed", version_id=version_id, reused=version_id == args.base)
     # Transfer diagnostics vary on an offline replay; the logical audit does not.
     return {

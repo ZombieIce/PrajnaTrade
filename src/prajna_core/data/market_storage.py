@@ -20,7 +20,7 @@ from prajna_core.workspace.upgrade import safe_directory
 # A prefix is not authority to copy or remove a user's files.
 _OBJECTS = frozenset({
     "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
-    "daily_rejections", "daily_projections", "pack_receipts",
+    "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts",
 })
 
 
@@ -47,7 +47,11 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
     for group in lake.iterdir():
         if group.name == "daily_cycles":
             _verify_directory(group)
-            for record in group.iterdir():
+            for record in group.glob("*.json"):
+                # Only the numbered append-only index is managed. _references
+                # verifies its sequence, body IDs, grants and projections.
+                if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{64}\.json", record.name):
+                    raise ValueError("Unexpected daily cycle index entry")
                 files[record.relative_to(lake)] = _fingerprint(record)
             continue
         if group.name not in _OBJECTS:
@@ -95,13 +99,14 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             raise ValueError(f"Missing {group} evidence")
         return fingerprint
 
-    cycles = {
-        record["cycle_id"]: {
+    cycles = {}
+    for record in read_cycle_index(root / "market_data" / "daily_cycles"):
+        if record["scope"] != "daily_cycle" or record["status"] != "recorded":
+            raise ValueError("Invalid daily cycle evidence")
+        cycles[record["cycle_id"]] = {
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),
         }
-        for record in read_cycle_index(root / "market_data" / "daily_cycles")
-    }
     comparisons = {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
     for key in files:
@@ -134,6 +139,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 "sources": [require("daily_sources", item) for item in
                             version.get("source_sha256s", [version["package_sha256"]])],
                 "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]],
+                "field_clocks": [require("daily_clocks", p["clock_id"])
+                                 for p in version["partitions"] if "clock_id" in p],
             }
     return {
         "cycle_inputs": cycles, "comparison_inputs": comparisons,
@@ -142,10 +149,19 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
     }
 
 
-def _paths(roots, operation, target, archive, expected):
-    validate_workspace_roots(roots)
-    if ".." in roots.data.parts or roots.data.resolve().is_relative_to(roots.state_path.parent.resolve()):
+def _outside_metadata(path: Path) -> None:
+    if ".." in path.parts or any(name.casefold() == ".prajna" for name in path.parts):
         raise ValueError("Expected a direct data root outside workspace metadata")
+
+
+def validate_market_roots(roots: WorkspaceRoots) -> None:
+    """All daily operator entry points must agree on maintainable roots."""
+    validate_workspace_roots(roots)
+    _outside_metadata(roots.data)
+
+
+def _paths(roots, operation, target, archive, expected):
+    validate_market_roots(roots)
     if operation == "restore":
         if target is not None or archive is None:
             raise ValueError("Restore needs --from and --sha256, not --to")
@@ -163,8 +179,7 @@ def _paths(roots, operation, target, archive, expected):
     other = (archive or target).expanduser().absolute()
     # The source workspace's pin must remain intact. Check external root
     # boundaries separately, not by changing that workspace's recorded paths.
-    if ".." in other.parts:
-        raise ValueError("Storage paths cannot contain '..'")
+    _outside_metadata(other)
     safe_directory(other)
     for path in (roots.data, roots.platform, roots.strategies, roots.environment, roots.state_path.parent):
         if (other.resolve().is_relative_to(path.resolve()) or path.resolve().is_relative_to(other.resolve())

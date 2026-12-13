@@ -94,8 +94,13 @@ def _decimal(value, key):
     return result
 
 
+def daily_close(day: str) -> datetime:
+    """Earliest possible final daily bar in the Shanghai snapshot convention."""
+    return datetime.combine(date.fromisoformat(day), time(15), legacy_v1.CN_TZ)
+
+
 def _bar(row, etf, available):
-    if available < datetime.combine(date.fromisoformat(row["date"]), time(15), legacy_v1.CN_TZ):
+    if available < daily_close(row["date"]):
         raise ValueError("Daily bar unavailable before close")
     price = {key: _decimal(row[key], key) for key in sorted(_PRICES) if key != "previous_close" or row[key] is not None}
     if not all(price["low"] <= price[key] <= price["high"] for key in ("open", "close")):

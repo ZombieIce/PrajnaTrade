@@ -84,6 +84,16 @@ def cli_env(
     return env
 
 
+def data_report(root: Path, capsys, command: str, *args, code: int = 0) -> dict:
+    """Capture one operator invocation, retaining CLI diagnostics on failure."""
+    from prajna_core.data.cli import main
+
+    status = main([command, "--workspace", str(root), *map(str, args)])
+    result = capsys.readouterr()
+    assert status == code, result.out or result.err
+    return json.loads(result.out)
+
+
 def module_cli(
     module: str, *args: str, cwd: Path | None = None,
     env: dict[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT_SECONDS,

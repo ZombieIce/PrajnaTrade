@@ -5,9 +5,8 @@ import json
 import sys
 
 import pytest
-from cli_helpers import assert_hex, module_cli, offline_env, repo_root
+from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
-from prajna_core.data.cli import main
 from prajna_core.data.daily_builds import build_daily
 from prajna_core.data.market_versions import import_daily
 
@@ -35,8 +34,7 @@ def _build(root, *, amend=False, trailing=None):
 
 
 def _report(capsys, root, *args, code=0):
-    assert main([*args, "--workspace", str(root)]) == code
-    return json.loads(capsys.readouterr().out)
+    return data_report(root, capsys, *args, code=code)
 
 
 def test_named_cycle_retains_gap_and_cut_and_discloses_overlap(tmp_path, capsys):

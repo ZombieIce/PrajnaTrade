@@ -3,9 +3,7 @@
 import json
 from hashlib import sha256
 
-from cli_helpers import assert_hex, module_cli, offline_env, repo_root
-
-from prajna_core.data.cli import main
+from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
 EXAMPLES = repo_root() / "examples/init-packs"
 CATALOG = EXAMPLES / "synthetic.json"
@@ -54,10 +52,7 @@ def test_selected_offline_initialization_and_pinned_readback(tmp_path):
 
 
 def _run(root, capsys, *args, catalog=CATALOG, code=0):
-    status = main(["init-packs", "--workspace", str(root), "--catalog", str(catalog), *args])
-    output = capsys.readouterr()
-    assert status == code, output.out or output.err
-    return json.loads(output.out)
+    return data_report(root, capsys, "init-packs", "--catalog", catalog, *args, code=code)
 
 
 def test_standard_and_full_publish_independent_versioned_evidence(tmp_path, capsys):
@@ -67,8 +62,8 @@ def test_standard_and_full_publish_independent_versioned_evidence(tmp_path, caps
     (universe,) = standard["packs"]["universe"]
     assert universe["schema"] == "cn-fields-v1" and universe["units"]["total_shares"] == "shares"
     assert universe["counts"]["observations"] == 2
-    assert main(["version", "--workspace", str(tmp_path), "--version", universe["version_id"]]) == 0
-    assert json.loads(capsys.readouterr().out)["package_sha256"] == universe["package_sha256"]
+    version = data_report(tmp_path, capsys, "version", "--version", universe["version_id"])
+    assert version["package_sha256"] == universe["package_sha256"]
     full = _run(tmp_path, capsys, "--profile", "full")
     assert set(full["packs"]) == {
         "daily",
@@ -310,5 +305,11 @@ def test_rejection_keeps_other_licensed_versions_and_does_not_relabel_or_escape(
     for key in ["daily", "etf"]:
         assert failed["packs"][key][0]["attempts"][0]["status"] == "quarantined"
     assert failed["packs"]["universe"][0]["status"] == "recorded"
-    assert main(["version", "--workspace", str(tmp_path), "--version", original]) == 0
-    assert json.loads(capsys.readouterr().out)["source"] == "synthetic-daily"
+    assert data_report(tmp_path, capsys, "version", "--version", original)["source"] == "synthetic-daily"
+
+
+def test_market_init_rejects_workspace_metadata_before_writing(tmp_path, capsys):
+    for directory in (".prajna", ".prajna/other", "other/../lake"):
+        result = _run(tmp_path, capsys, "--pack", "daily", "--data-root", directory, code=2)
+        assert result["status"] == "error"
+        assert not list(tmp_path.iterdir())

@@ -6,10 +6,10 @@ from datetime import date, timedelta
 from hashlib import sha256
 
 import pytest
+from cli_helpers import data_report as _run
 from cli_helpers import repo_root
 
 from prajna_core.contracts.schema import digest
-from prajna_core.data.cli import main
 
 EXAMPLES = repo_root() / "examples/init-packs"
 START = date(2026, 7, 1)
@@ -54,13 +54,6 @@ def _catalog(root, payload):
     path = root / "plan.json"
     path.write_text(json.dumps(plan))
     return ["--catalog", str(path), "--pack", name]
-
-
-def _run(root, capsys, command, *args, code=0):
-    status = main([command, "--workspace", str(root), *args])
-    result = capsys.readouterr()
-    assert status == code, result.out or result.err
-    return json.loads(result.out)
 
 
 def _base(root, capsys, payload):
@@ -736,3 +729,110 @@ def test_impact_does_not_depend_on_the_first_hundred_change_examples(tmp_path, c
     )
     assert result["comparison"][0]["point_in_time"]["total"] == "0"
     assert result["comparison"][0]["retrospective_only"]["total"] == "42"
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_append_cannot_repair_an_overlapping_broken_base(tmp_path, capsys, damage):
+    from prajna_core.data.market_versions import read_version_manifest
+
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    data = tmp_path / "PrajnaData"
+    manifest = read_version_manifest(data, base)
+    key = next(p["sha256"] for p in manifest["partitions"]
+               if p["date"] == SESSIONS[6] and p["table"] == "daily")
+    target = next(p for p in data.rglob("*") if p.is_file() and sha256(p.read_bytes()).hexdigest() == key)
+    if damage == "missing":
+        target.unlink()
+    else:
+        target.write_bytes(b"corrupt")
+
+    def publications():
+        return {p: p.read_bytes() for p in data.rglob("*") if p.is_file() and len(p.name) == 64}
+
+    before = publications()
+    _run(tmp_path, capsys, "version", "--version", base, code=2)
+    failed = _update(tmp_path, capsys, base, _snapshot(5, 12), code=2)
+    assert "version_id" not in failed and publications() == before
+    _run(tmp_path, capsys, "version", "--version", base, code=2)
+
+
+def test_revision_clock_tracks_only_the_rechecked_partition(tmp_path, capsys):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))  # July 15, 19:00
+    narrow = _snapshot(8, 9)
+    narrow["collected_at"] = "2026-07-16T19:00:00+08:00"
+    narrow["daily"][0].update(close="12.00", available_at="2026-07-16T17:00:00+08:00")
+    first = _update(tmp_path, capsys, base, narrow, "--recheck", SESSIONS[8], SESSIONS[9])
+    assert first["version_id"] != base
+    wider = _snapshot(0, 9)
+    wider["collected_at"] = "2026-07-17T19:00:00+08:00"
+    wider["daily"][8] = narrow["daily"][0]
+    wider["daily"][2].update(close="11.98", available_at="2026-07-16T16:00:00+08:00")
+    opts = ["--recheck", SESSIONS[0], SESSIONS[9]]
+    second = _update(tmp_path, capsys, first["version_id"], wider, *opts)
+    assert second["change_count"] == 1 and second["changes"][0]["date"] == "2026-07-03"
+    assert _update(tmp_path, capsys, second["version_id"], wider, *opts)["reused"]
+    for index, stamp in [(2, "2026-07-15T19:00:00+08:00"), (8, "2026-07-16T18:00:00+08:00")]:
+        prior = wider["daily"][index]
+        wider["daily"][index] = {**prior, "close": "11.97", "available_at": stamp}
+        blocked = _update(tmp_path, capsys, first["version_id"], wider, *opts, code=3)
+        assert blocked["reason"] == "revision_clock" and "version_id" not in blocked
+        wider["daily"][index] = prior
+
+
+def test_late_close_preserves_unchanged_volume_clock_across_reads_and_cycles(tmp_path, capsys):
+    initial = _snapshot(0, 9)
+    base, _, volume = _frozen(tmp_path, capsys, initial, ("volume",), "volume")
+    original = _run(tmp_path, capsys, "project-daily", "--name", "volume", "--cycle", volume["cycle_id"])
+    update = _correct(tmp_path, capsys, base, 2)
+    impact = _run(tmp_path, capsys, "revision-impact", "--receipt", update["receipt_id"])
+    assert impact["cycles"] == [] and impact["build_ids"] == []
+    _run(tmp_path, capsys, "recalculate-daily", "--receipt", update["receipt_id"],
+         "--name", "volume", "--cycle", volume["cycle_id"], code=2)
+
+    def freeze(version, name):
+        build = _run(tmp_path, capsys, "build-daily", "--version", version,
+                     "--fields", "volume", "close", "--symbols", "000066", "--start", SESSIONS[0],
+                     "--end", SESSIONS[9], "--as-of", "2026-07-21T19:00:00+08:00")["build_id"]
+        bound = _run(tmp_path, capsys, "read-build", "--build", build, "--as-of", initial["collected_at"])
+        assert bound["rows"]["daily"][2] == original["rows"]["daily"][2]
+        current = _run(tmp_path, capsys, "read-build", "--build", build)["rows"]["daily"][2]
+        assert current["close"] == "12.00" and current["volume"] == 100
+        for subset in (["--fields", "volume"], []):
+            label = name if subset else name + "-both"
+            grant = _run(tmp_path, capsys, "cycle-daily", "--build", build, "--name", label, *subset)
+            got = _run(tmp_path, capsys, "project-daily", "--name", label, "--cycle", grant["cycle_id"])
+            assert len(got["rows"]["daily"]) == 7
+            assert got["rows"]["daily"][2] == original["rows"]["daily"][2]
+            if subset:
+                assert got == original and grant["dev_snapshot_id"] == volume["dev_snapshot_id"]
+
+    freeze(update["version_id"], "revised")
+    append = _snapshot(0, 12)
+    append["daily"][2].update(close="12.00", available_at=update["collected_at"])
+    wider = _update(tmp_path, capsys, update["version_id"], append, "--monthly")
+    freeze(wider["version_id"], "appended")
+
+
+def test_field_clocks_survive_mixed_revisions_and_are_required_on_restore(tmp_path, capsys):
+    base, _, cycle = _frozen(tmp_path, capsys, _snapshot(0, 9))
+    first = _correct(tmp_path, capsys, base, 2)
+    patch = _snapshot(0, 9)
+    patch["collected_at"] = "2026-07-20T19:00:00+08:00"
+    patch["daily"][2].update(close="12.00", volume=101, available_at="2026-07-20T16:00:00+08:00")
+    second = _update(tmp_path, capsys, first["version_id"], patch, "--recheck", SESSIONS[0], SESSIONS[9])
+    args = ["recalculate-daily", "--receipt", second["receipt_id"], "--name", "pilot", "--cycle", cycle["cycle_id"]]
+    result = _run(tmp_path, capsys, *args)
+    assert [(r["field"], r["available_at"], r["applied_at_decision"]) for r in result["changes"]] == [
+        ("close", first["collected_at"], False), ("volume", "2026-07-20T16:00:00+08:00", False),
+    ]
+    copy = tmp_path / "archive"
+    saved = _run(tmp_path, capsys, "storage", "backup", "--to", copy)
+    clock, = saved["version_inputs"][second["version_id"]]["field_clocks"]
+    assert _run(tmp_path, capsys, *args, "--data-root", copy) == result
+    pin = next(p for p in copy.rglob("*") if p.is_file() and sha256(p.read_bytes()).hexdigest() == clock)
+    pin.unlink()
+    _run(tmp_path, capsys, "version", "--version", second["version_id"], "--data-root", copy, code=2)
+    target = tmp_path / "restored"
+    _run(tmp_path, capsys, "storage", "restore", "--from", copy, "--sha256", saved["snapshot_sha256"],
+         "--data-root", target, code=2)
+    assert not target.exists()

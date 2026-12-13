@@ -13,7 +13,9 @@ from prajna_core.data.calendar_preview import (
     settlement_bound,
     unique_sample_keys,
 )
+from prajna_core.data.daily_package import daily_close, package_instant
 from prajna_core.data.field_catalog import FIELDS, catalog
+from prajna_core.market.pit import session_cutoff
 
 
 def _coverage(days: list[str], present: list[str]) -> str:
@@ -53,12 +55,20 @@ def plausible_field(key: str, value: object, symbol: str) -> bool:
     return amount > 0
 
 
-def _row_checks(key: str, symbol: str, row: dict, cutoff: datetime, source: str) -> dict:
+def _row_checks(key: str, symbol: str, day: str, row: dict, cutoff: datetime, source: str) -> dict:
     if (not isinstance(row, dict) or "value" not in row
             or row.keys() - {"value", "available_at", "reference"}):
         return {"structure": False}
     try:
-        timely = legacy_v1.evidence_instant(row.get("available_at"), "available_at") <= cutoff
+        known = package_instant(row.get("available_at"), "available_at")
+        timely = known <= cutoff
+        # Prior closes, identities, statuses and announcements may predate a session.
+        field = key.removeprefix("etf_")
+        if field == "open":
+            timely = timely and known >= session_cutoff(day, opening=True)
+        elif field in {"high", "low", "close", "volume", "amount", "turnover",
+                       "adjusted_close", "total_market_cap", "nav"}:
+            timely = timely and known >= daily_close(day)
     except (ValueError, OverflowError):
         timely = False
     checks = {
@@ -107,7 +117,7 @@ def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: s
         for day in present:
             cutoff = (datetime.combine(date.fromisoformat(day), time(15, 31), legacy_v1.CN_TZ)
                       if purpose == "decision" else instant)
-            for check, ok in _row_checks(key, symbol, observations[day], cutoff, evidence["source"]).items():
+            for check, ok in _row_checks(key, symbol, day, observations[day], cutoff, evidence["source"]).items():
                 if not ok:
                     checks[check] = "BLOCKED"
                     rejected.setdefault(day, []).append(check)

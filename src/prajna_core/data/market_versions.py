@@ -1,7 +1,7 @@
 """Private operator publication. Only the final immutable manifest constitutes a version."""
 
 import json
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import groupby
 from pathlib import Path
 
@@ -49,6 +49,48 @@ def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
     return legacy_v1.checked_bytes(target, fingerprint, group)
 
 
+def _verify(lake: Path, group: str, fingerprint: str) -> None:
+    """Hash without materializing a source file or decoding an unselected partition."""
+    path = _object(lake, _key(group, fingerprint))
+    if not path.is_file():
+        raise ValueError(f"Missing {group} evidence")
+    with path.open("rb") as stream:
+        if file_digest(stream, "sha256").hexdigest() != fingerprint:
+            raise ValueError(f"Hash mismatch in {group}")
+
+
+def _verify_part(lake, part):
+    _verify(lake, "daily_parquet", part["sha256"])
+    if "clock_id" in part:
+        _verify(lake, "daily_clocks", part["clock_id"])
+
+
+def _clocks(lake, part):
+    if "clock_id" not in part:
+        return {}
+    return json.loads(_checked(lake, "daily_clocks", part["clock_id"]))["symbols"]
+
+
+def _attach_clocks(lake, part, rows):
+    clocks = _clocks(lake, part)
+    for row in rows:
+        if row["symbol"] in clocks:
+            row["_clocks"] = {k: v for k, v in clocks[row["symbol"]].items() if k in row}
+
+
+def field_clock(row, field):
+    """First release and (for a correction/backfill) receipt, not a later recheck."""
+    return tuple(row.get("_clocks", {}).get(field, (row["available_at"], None)))
+
+
+def verify_dated_partitions(data_root, manifest):
+    """Preflight an update before its candidate can recreate missing base objects."""
+    lake = market_lake(data_root)
+    for part in manifest["partitions"]:
+        if part["date"] is not None:
+            _verify_part(lake, part)
+
+
 def _partitions(rows: dict):
     for name, records in rows.items():
         if name in ("daily", "status", "observations"):
@@ -86,6 +128,7 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
+    with_clocks: bool = False,
 ) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
     lake = market_lake(data_root)
@@ -93,7 +136,7 @@ def read_market_version(
     if manifest["schema"] != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
-        _checked(lake, "daily_sources", source)
+        _verify(lake, "daily_sources", source)
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
@@ -102,13 +145,20 @@ def read_market_version(
         if columns is not None and part["table"] not in columns:
             continue
         selected = columns[part["table"]] if columns is not None else None
-        raw = _checked(lake, "daily_parquet", part["sha256"])
-        if selected == []:  # Verify without decoding the bars when binding a read list.
+        if selected == []:
+            _verify_part(lake, part)
             continue
+        raw = _checked(lake, "daily_parquet", part["sha256"])
         table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected)
         if wanted is not None and part["table"] != "calendar":
             table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
-        rows[part["table"]].extend(table.to_pylist())
+        batch = table.to_pylist()
+        if "clock_id" in part:
+            if with_clocks:
+                _attach_clocks(lake, part, batch)
+            else:
+                _verify(lake, "daily_clocks", part["clock_id"])
+        rows[part["table"]].extend(batch)
     return manifest, rows
 
 
@@ -124,7 +174,7 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
     if manifest["schema"] != "cn-fields-v1":
         raise ValueError("Expected a field market data version")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
-        _checked(lake, "daily_sources", source)
+        _verify(lake, "daily_sources", source)
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
         if dimensions_only and part["date"]:
@@ -137,9 +187,12 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
 
 
 def version_report(data_root: Path, version_id: str) -> dict:
-    header = read_version_manifest(data_root, version_id)
-    reader = read_field_version if header.get("schema") == "cn-fields-v1" else read_market_version
-    manifest, _ = reader(data_root, version_id)
+    lake = market_lake(data_root)
+    manifest = read_version_manifest(data_root, version_id)
+    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        _verify(lake, "daily_sources", source)
+    for part in manifest["partitions"]:
+        _verify_part(lake, part)
     return _report(manifest, version_id)
 
 
@@ -251,14 +304,14 @@ def load_build(data_root: Path, build_id: str) -> dict:
 
 
 def audit_partitions(data_root, manifest, start, end):
-    """Check retained evidence too; decode only overlapping daily or sparse event partitions."""
+    """After preflight decode only overlapping daily or sparse event partitions."""
     lake = market_lake(data_root)
     for part in manifest["partitions"]:
         day, name = part["date"], part["table"]
         if day is None:
             continue
-        raw = _checked(lake, "daily_parquet", part["sha256"])
         if name == "observations" or start <= day <= end:
+            raw = _checked(lake, "daily_parquet", part["sha256"])
             rows = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
             if name == "observations":
                 for row in rows:
@@ -266,14 +319,43 @@ def audit_partitions(data_root, manifest, start, end):
             yield name, day, rows
 
 
-def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days):
-    """Replace a checked range atomically. Only the joined calendar needs new encoding."""
+def _revised_clocks(lake, prior, edits, patch):
+    # A vendor replacement carries just one timestamp. Preserve any previously
+    # observed cells it did not change. A timestamp-only change retimes all.
+    clocks = _clocks(lake, prior)
+    for old, row in edits:
+        symbol = row["symbol"]
+        fields = row.keys() - {"symbol", "date", "available_at"}
+        changed = {k for k in fields if not old or old[k] != row[k]} or fields
+        earlier = clocks.get(symbol, {})
+        clocks[symbol] = {
+            k: [row["available_at"], patch["collected_at"]] if k in changed
+            else earlier.get(k, [old["available_at"], None])
+            for k in fields
+        }
+    return {"scope": "daily_field_clocks", "data_kind": patch["data_kind"], "symbols": clocks}
+
+
+def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days, edits):
+    """Replace a checked range atomically. Clock deltas never duplicate market values."""
     lake = market_lake(data_root)
+    previous = {(p["table"], p["date"]): p for p in base["partitions"]}
+    clocks = {}
     parts = []
     for manifest, inside in ((base, False), (patch, True)):
         for part in manifest["partitions"]:
             if part["date"] and (start <= part["date"] <= end or part["date"] in event_days) == inside:
-                parts.append(part)
+                # Retained history was not re-observed at the new collection.
+                item = {"checked_at": manifest["collected_at"], **part}
+                key = part["table"], part["date"]
+                old = previous.get(key, {})
+                if key in edits:
+                    evidence = _revised_clocks(lake, old, edits[key], patch)
+                    item["clock_id"] = digest(evidence)
+                    clocks[item["clock_id"]] = canonical_json(evidence).encode("ascii")
+                elif "clock_id" in old:
+                    item["clock_id"] = old["clock_id"]
+                parts.append(item)
     parts.sort(key=lambda item: (item["table"], item["date"]))
     parts.extend(p for p in patch["partitions"] if p["table"] == "securities")
     blob = _parquet(calendar, patch["data_kind"])
@@ -297,6 +379,8 @@ def publish_range(data_root, base, patch, calendar, start, end, checked_through,
     version_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
         _archive(lake, _key("daily_parquet", fingerprint), blob)
+        for key, raw in clocks.items():
+            _archive(lake, _key("daily_clocks", key), raw)
         _archive(lake, _key("daily_versions", version_id), canonical_json(manifest).encode("ascii"))
     return version_id
 
@@ -320,23 +404,28 @@ def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=No
     def checked_parts(identity):
         version = read_version_manifest(data_root, identity)
         for source in version.get("source_sha256s", [version["package_sha256"]]):
-            _checked(lake, "daily_sources", source)
+            _verify(lake, "daily_sources", source)
         parts = {}
         for part in version["partitions"]:
-            _checked(lake, "daily_parquet", part["sha256"])
+            _verify_part(lake, part)
             day = part["date"]
             if not day or (dates is not None and day not in dates):
                 continue
             if part["table"] == "observations" or day <= update["previous_settled"]:
-                parts[part["table"], day] = part["sha256"]
+                parts[part["table"], day] = part
         return parts
 
-    def rows(key):
-        if key is None:
+    def rows(part):
+        if part is None:
             return {}
-        raw = _checked(lake, "daily_parquet", key)
-        values = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
-        return {(r["symbol"], r.get("field")): r for r in values if symbols is None or r["symbol"] in symbols}
+        raw = _checked(lake, "daily_parquet", part["sha256"])
+        table = pq.ParquetFile(pa.BufferReader(raw)).read()
+        if symbols is not None:
+            table = table.filter(pc.is_in(table["symbol"], value_set=pa.array(sorted(symbols))))
+        values = table.to_pylist()
+        if "clock_id" in part:
+            _attach_clocks(lake, part, values)
+        return {(r["symbol"], r.get("field")): r for r in values}
 
     before = checked_parts(update["base"])
     if update["version_id"] == update["base"]:
@@ -345,8 +434,8 @@ def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=No
     if before.keys() - after.keys():
         raise ValueError("Missing revised partition")
     for key, latest in sorted(after.items()):
-        original = before.get(key)
-        if original != latest:
+        original = before.get(key, {})
+        if original.get("sha256") != latest["sha256"] or original.get("clock_id") != latest.get("clock_id"):
             table, day = key
-            yield ({"table": table, "date": day, "before": original, "after": latest},
-                   rows(original), rows(latest))
+            yield ({"table": table, "date": day, "before": original.get("sha256"), "after": latest["sha256"]},
+                   rows(original or None), rows(latest))
