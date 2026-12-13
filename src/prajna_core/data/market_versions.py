@@ -180,7 +180,8 @@ def _report(manifest: dict, version_id: str) -> dict:
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
 
 
-def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False) -> tuple[dict, dict]:
+def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False,
+                       day: str | None = None) -> tuple[dict, dict]:
     """Reported snapshots only, not daily Build inputs or reconstructed values."""
     lake = market_lake(data_root)
     manifest = read_version_manifest(data_root, version_id)
@@ -190,10 +191,10 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
         _verify(lake, "daily_sources", source)
     rows = {name: [] for name in manifest["counts"]}
     for part in manifest["partitions"]:
-        if dimensions_only and part["date"]:
+        if part["date"] and (dimensions_only or (day is not None and part["date"] != day)):
             continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
-        rows[part["table"]].extend(pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist())
+        rows[part["table"]].extend(pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=day is None).to_pylist())
     for row in rows["observations"]:
         row["value"] = json.loads(row["value"])
     return manifest, rows

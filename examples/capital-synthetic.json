@@ -1,0 +1,15 @@
+{
+  "schema":"cn-share-events-v1",
+  "data_kind":"synthetic",
+  "source":"prajna-invented-events",
+  "license":{"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at":"2024-05-08T17:00:00+08:00",
+  "units":{"total_shares":"shares","circulating_a_shares":"shares","free_float_shares":"shares"},
+  "events":[
+    {"symbol":"600083","listing":"2024-04-29","effective":"2024-04-29","field":"total_shares","value":10001,"basis":"change","document":"new-listing","version":1,"published":"2024-04-26","received_at":null},
+    {"symbol":"600083","listing":"2024-04-29","effective":"2024-04-29","field":"circulating_a_shares","value":8000,"basis":"change","document":"new-listing","version":1,"published":"2024-04-26","received_at":null},
+    {"symbol":"600083","listing":"2024-04-29","effective":"2024-04-29","field":"free_float_shares","value":7000,"basis":"change","document":"vendor-definition","version":1,"published":"2024-04-26","received_at":null},
+    {"symbol":"000004","listing":"2024-04-26","effective":"2024-04-26","field":"total_shares","value":5000,"basis":"change","document":"earlier","version":1,"published":"2024-04-26","received_at":"2024-04-26T17:00:00+08:00"},
+    {"symbol":"000004","listing":"2024-04-26","effective":"2024-04-29","field":"total_shares","value":5100,"basis":"change","document":"delayed","version":1,"published":"2024-04-30","received_at":null}
+  ]
+}
