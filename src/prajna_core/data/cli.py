@@ -358,6 +358,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
                        ("recalculate-daily", "Compare a revision against frozen Discovery inputs"),
                        ("revision-impact", "Trace a completed market update to pinned Builds and daily cycles"),
+                       ("indicators", "Explain public indicator formulas and dated inputs (operator only)"),
                        ("capital", "Reconstruct market cap from known share events and unadjusted closes"),
                        ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
@@ -385,7 +386,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.set_defaults(command=name)
         protected_options = {"membership", "import-membership",
                              "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
-                             "actions-daily", "directory", "capital"}
+                             "actions-daily", "directory", "capital", "indicators"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
@@ -396,7 +397,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
             command.add_argument("--sha256", required=True, action=_SingleSourceOption)
             continue
-        if name in {"directory", "membership", "capital"}:
+        if name in {"directory", "membership", "capital", "indicators"}:
             if name == "membership":
                 command.add_argument("--snapshots", required=True, action=_SingleSourceOption)
                 command.add_argument("--series", required=True, action=_SingleSourceOption)
@@ -405,7 +406,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.allow_abbrev = False
             for option in ("--version", "--date", "--as-of"):
                 command.add_argument(option, required=True, action=_SingleSourceOption)
-            if name == "capital":
+            if name == "indicators":
+                command.add_argument("--fields", nargs="+", action=_SingleSourceOption,
+                                     help="Distinct public formulas; default all")
+                command.add_argument("--filings", type=Path, action=_SingleSourceOption)
+                command.add_argument("--filings-sha256", action=_SingleSourceOption)
+                command.add_argument("--period", action=_SingleSourceOption, help="Exact filing period end")
+                command.add_argument("--delay-sessions", type=int, action=_SingleSourceOption)
+            if name in {"capital", "indicators"}:
                 command.add_argument("--reported-version", action=_SingleSourceOption,
                                      help="Review only: compare a reported universe snapshot, never fill gaps")
                 command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
@@ -601,8 +609,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
             validate_market_roots(roots)
             report = read_directory(roots.data, args.version, day=args.date, as_of=args.as_of)
-        elif args.command == "capital":
-            from prajna_core.data.capital import read_capital
+        elif args.command in {"capital", "indicators"}:
+            from prajna_core.data.capital import capital_snapshot
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.workspace.roots import contains_root
 
@@ -610,8 +618,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
             if any(contains_root(root, args.file) for root in protected):
                 raise ValueError("Supply event evidence outside managed assets")
-            report = read_capital(roots.data, args.version, args.file, args.sha256,
-                                  day=args.date, as_of=args.as_of, reported_version=args.reported_version)
+            report, identities, calendar = capital_snapshot(
+                roots.data, args.version, args.file, args.sha256, day=args.date,
+                as_of=args.as_of, reported_version=args.reported_version,
+            )
+            if args.command == "indicators":
+                from prajna_core.data.indicators import explain_indicators
+
+                if args.filings and any(contains_root(root, args.filings) for root in (*protected, roots.data)):
+                    raise ValueError("Supply filings outside managed assets")
+                report = explain_indicators(report, identities, calendar, args)
         elif args.command == "actions-daily":
             from prajna_core.data.daily_actions import explain_actions
             from prajna_core.data.market_storage import validate_market_roots

@@ -1,0 +1,212 @@
+"""#239 public operator seam: invented prices, filings and share counts only."""
+
+import json
+from hashlib import sha256
+
+import pytest
+from cli_helpers import data_report, module_cli, offline_env, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+EXAMPLES = repo_root() / "examples"
+
+
+def _digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def _base(tmp_path, capsys, events=None, day="2024-04-29"):
+    daily = EXAMPLES / "directory-synthetic.json"
+    version = data_report(tmp_path, capsys, "import-daily", "--file", daily, "--sha256", _digest(daily))
+    path = EXAMPLES / "capital-synthetic.json"
+    if events is not None:
+        path = tmp_path / "events.json"
+        path.write_text(json.dumps(events))
+    return ["--version", version["version_id"], "--file", path, "--sha256", _digest(path),
+            "--date", day, "--as-of", day + "T16:00:00+08:00"]
+
+
+def test_public_caps_separate_share_conflict_from_total(tmp_path, capsys):
+    events = json.loads((EXAMPLES / "capital-synthetic.json").read_text())
+    events["events"][1]["value"] = 11000
+    result = module_cli("prajna_core.data", "indicators", *_base(tmp_path, capsys, events),
+                        cwd=tmp_path, env=offline_env(tmp_path))
+    assert result.returncode == 0, result.stderr or result.stdout
+    report = json.loads(result.stdout)
+    assert report["data_kind"] == "synthetic" and not report["formal_validation_eligible"]
+    assert report["price_source"] == "prajna-invented-intervals"
+    assert report["event_source"] == "prajna-invented-events"
+    definition = report["definitions"]["total_market_cap"]
+    assert (definition["formula"], definition["unit"]) == ("unadjusted_A_close * total_shares", "CNY")
+    stock = report["symbols"]["600083"]
+    assert stock["events"]["circulating_a_shares"]["value"] == 11000
+    items = stock["indicators"]
+    assert items["total_market_cap"]["value"] == "200020"
+    assert items["circulating_a_market_cap"]["value"] is None
+    assert items["circulating_a_market_cap"]["reason"] == "exceeds_total_shares"
+    assert items["free_float_market_cap"]["status"] == "RESERVED"
+
+
+FILINGS = EXAMPLES / "indicators-filings-synthetic.json"
+
+
+def _query(tmp_path, capsys, filings=None, *extra, day="2024-04-29", period="2023-12-31", code=0):
+    path = FILINGS
+    if filings is not None:
+        path = tmp_path / "filings.json"
+        path.write_text(json.dumps(filings))
+    return data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys, day=day),
+                       "--filings", path, "--filings-sha256", _digest(path), "--period", period, *extra, code=code)
+
+
+def test_multiple_bases_auditable_to_signed_consolidated_fields(tmp_path, capsys):
+    report = _query(tmp_path, capsys)
+    assert report["filings"]["source"] == "prajna-invented-filings"
+    assert report["filings"]["sample_sha256"] == _digest(FILINGS)
+    assert report["filings"]["period"] == "2023-12-31"
+    assert report["definitions"]["pe_annual"]["denominator"] == "attributable_net_profit"
+    stock = report["symbols"]["600083"]
+    assert stock["filing"]["version"] == 1
+    assert stock["filing"]["available_at"] == "2024-04-29T15:45:00+08:00"
+    assert stock["filing"]["reason"] == "revision_coverage_unverified"
+    items = stock["indicators"]
+    assert items["circulating_a_market_cap"]["value"] == "160000"
+    assert items["pe_annual"]["value"] == "-20"
+    assert items["pe_annual"]["denominator_value"] == "-10001"
+    assert items["pe_annual"]["flags"] == ["negative_denominator", "revision_coverage_unverified"]
+    assert items["pb_period"]["value"] == "2"
+    assert items["ps_annual"]["value"] == "4"
+    assert items["net_margin_ytd"]["value"] == "0.1"
+    assert items["pe_ttm"]["status"] == "RESERVED"
+    other = report["symbols"]["000004"]["indicators"]
+    assert other["pe_annual"]["reason"] == "no_public_version"
+    after = _query(tmp_path, capsys, day="2024-04-30")["symbols"]["000004"]["indicators"]
+    assert after["pe_annual"]["value"] is None and after["pe_annual"]["reason"] == "zero_denominator"
+    assert after["pb_period"]["reason"] == "missing_attributable_equity"
+    assert after["ps_annual"]["value"] == "2.5"
+
+
+def test_selected_formulas_at_an_interim_date_do_not_annualize_or_assume_ttm(tmp_path, capsys):
+    data = json.loads(FILINGS.read_text())
+    data["observations"][0]["period"] = "2024-03-31"
+    report = _query(tmp_path, capsys, data, "--fields", "pe_annual", "pb_period", "net_margin_ytd",
+                    period="2024-03-31")
+    items = report["symbols"]["600083"]["indicators"]
+    assert set(items) == set(report["definitions"]) == {"pe_annual", "pb_period", "net_margin_ytd"}
+    assert items["pe_annual"]["reason"] == "requires_annual_report"
+    assert items["pe_annual"]["denominator_value"] is items["pe_annual"]["value"] is None
+    assert items["pb_period"]["value"] == "2" and items["net_margin_ytd"]["value"] == "0.1"
+    for fields in (["pe"], ["pb_period", "pb_period"]):
+        assert _query(tmp_path, capsys, None, "--fields", *fields, code=2)["status"] == "error"
+
+
+def test_stale_filing_packet_cannot_claim_updated_values(tmp_path, capsys):
+    data = json.loads(FILINGS.read_text())
+    data["collected_at"] = "2024-04-29T15:59:59+08:00"
+    report = _query(tmp_path, capsys, data)
+    items = report["symbols"]["600083"]["indicators"]
+    assert items["total_market_cap"]["value"] == "200020"
+    assert items["pe_annual"]["status"] == "STALE"
+    assert items["pe_annual"]["reason"] == "stale_filing_snapshot"
+    assert items["pe_annual"]["value"] is None
+    assert items["pe_ttm"]["status"] == "RESERVED"
+
+
+def test_revision_is_atomic_and_margin_does_not_depend_on_quotes(tmp_path, capsys):
+    data = json.loads(FILINGS.read_text())
+    row = data["observations"][0]
+    correction = dict(row["versions"][0], version=2, document="restatement",
+                      revision="2024-04-29T16:00:01+08:00", instant={},
+                      ytd={"net_profit": "-2", "revenue": "3"}, quarter={"attributable_net_profit": "10"})
+    row["versions"].append(correction)
+    before = _query(tmp_path, capsys, data)["symbols"]["600083"]
+    assert before["indicators"]["pe_annual"]["value"] == "-20" and "restatement" not in json.dumps(before)
+    correction["revision"] = "2024-04-29T16:00:00+08:00"
+    row["audit"] = {"through": "2024-04-29T16:00:00+08:00", "reference": "audit"}
+    after = _query(tmp_path, capsys, data)["symbols"]["600083"]
+    assert after["filing"]["history"][-1]["document"] == "restatement"
+    assert after["filing"]["tier"] == "verified_pit"
+    assert after["indicators"]["pe_annual"]["reason"] == "missing_attributable_net_profit"
+    assert after["indicators"]["pb_period"]["value"] is None
+    assert after["indicators"]["ps_annual"]["flags"] == []
+    late = _query(tmp_path, capsys, data, "--delay-sessions", "1")["symbols"]["600083"]
+    assert late["indicators"]["pe_annual"]["reason"] == "no_public_version"
+    next_day = _query(tmp_path, capsys, data, day="2024-04-30")["symbols"]["600083"]["indicators"]
+    assert next_day["ps_annual"]["reason"] == "missing_total_market_cap"
+    assert next_day["net_margin_ytd"]["value"] == "-0." + "6" * 49 + "7"
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("listing", "identity_conflict"),
+    ("calendar", "calendar_conflict"),
+    ("retrospective", "unknown_original"),
+    ("parent", "no_matching_report"),
+])
+def test_bad_or_unverified_join_does_not_poison_other_indicators(tmp_path, capsys, case, reason):
+    data = json.loads(FILINGS.read_text())
+    row = data["observations"][1]
+    if case == "listing":
+        data["securities"]["000004"]["listing"] = "2024-04-25"
+    elif case == "calendar":
+        data["calendar"]["2024-04-29"] = ["SSE"]
+    elif case == "retrospective":
+        row["versions"][0].update(version=None, updated_on="2024-04-30")
+    else:
+        row["company"] = "parent"
+        row["versions"][0]["ytd"] = {"revenue": "20000"}
+    report = _query(tmp_path, capsys, data, day="2024-04-30")
+    items = report["symbols"]["000004"]["indicators"]
+    assert items["ps_annual"]["reason"] == reason and items["ps_annual"]["value"] is None
+    assert items["total_market_cap"]["value"] == "50000"
+    assert report["symbols"]["600083"]["indicators"]["net_margin_ytd"]["value"] == "0.1"
+
+
+@pytest.mark.parametrize("case", ["scope", "unit", "parent_equity", "flow_equity", "digest", "link"])
+def test_reject_incompatible_pins_and_scopes(tmp_path, capsys, case):
+    data = json.loads(FILINGS.read_text())
+    row = data["observations"][0]
+    if case == "scope":
+        data["data_kind"] = "replay"
+    elif case == "unit":
+        data["units"]["attributable_equity"] = "thousand CNY"
+    elif case == "parent_equity":
+        row["company"] = "parent"
+        row["versions"][0]["ytd"] = {}
+    elif case == "flow_equity":
+        row["versions"][0]["quarter"] = {"attributable_equity": "2000"}
+    else:
+        path = FILINGS
+        if case == "link":
+            path = tmp_path / "linked.json"
+            path.symlink_to(FILINGS)
+        bad = data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys), "--filings", path,
+                          "--filings-sha256", _digest(path) if case == "link" else "0" * 64,
+                          "--period", "2023-12-31", code=2)
+        assert bad["status"] == "error" and "symbols" not in bad
+        return
+    assert _query(tmp_path, capsys, data, code=2)["status"] == "error"
+
+
+def test_filing_calendar_gap_is_not_a_price_gap(tmp_path, capsys):
+    data = json.loads(FILINGS.read_text())
+    data["calendar"] = {"2024-04-29": ["SSE", "SZSE"]}
+    items = _query(tmp_path, capsys, data, day="2024-04-30")["symbols"]["000004"]["indicators"]
+    assert items["ps_annual"]["reason"] == "filing_calendar_not_covered"
+    assert items["ps_annual"]["value"] is None and items["total_market_cap"]["value"] == "50000"
+
+
+def test_raw_basis_retained_for_negative_equity_and_signed_zero(tmp_path, capsys):
+    data = json.loads(FILINGS.read_text())
+    version = data["observations"][0]["versions"][0]
+    version["instant"]["attributable_equity"] = "-100010"
+    version["ytd"]["revenue"] = "-0.00"
+    report = _query(tmp_path, capsys, data)
+    assert report["price_collected_at"] == "2024-05-08T17:00:00+08:00"
+    assert report["definitions"]["pb_period"]["denominator_unit"] == "CNY"
+    stock = report["symbols"]["600083"]
+    assert stock["filing"]["fields"]["revenue"]["value"] == "-0.00"
+    assert stock["filing"]["fields"]["attributable_equity"]["basis"] == "instant"
+    assert stock["indicators"]["pb_period"]["value"] == "-2"
+    assert "negative_denominator" in stock["indicators"]["pb_period"]["flags"]
+    for name in ("ps_annual", "net_margin_ytd"):
+        assert stock["indicators"][name]["reason"] == "zero_denominator"
+        assert stock["indicators"][name]["value"] is None

@@ -126,6 +126,13 @@ free float, retrospective reports or unpublished year-end counts as substitutes.
 Keep optional `--reported-version` comparison separate and private.
 See [event contract and offline example](../../../docs/contracts/capital.md).
 
+For **public valuation formulas** run `prajna-data indicators` with the
+same capital options. Add `--filings <json> --filings-sha256 <digest>
+--period <YYYY-MM-DD>` for consolidated filings. Trace unit, denominator,
+visible revision and flags. Never substitute free float, quarter earnings
+or vendor ratios. READY means calculable, not verified history. Keep this
+operator result private. See [examples and limits](../../../docs/contracts/indicators.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.

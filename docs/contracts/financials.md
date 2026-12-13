@@ -41,7 +41,10 @@ bytes, not truth, authorization or filing completeness.
   are Q1, half-year, Q3 and annual. Each version names a distinct original
   or correction evidence reference and includes all three maps. Omit
   unavailable fields. No splicing: a missing revised item stays missing.
-- `instant.total_assets` is the period-end balance sheet total. In `ytd`
+- `instant.total_assets` is the period-end balance sheet total. Optional
+  `instant.attributable_equity` is 归属于母公司所有者权益合计 (consolidated
+  only, not total equity or total assets); see [indicators](indicators.md).
+  In `ytd`
   (default, Jan 1 through period end) or `quarter` (standalone quarter),
   `revenue` is 营业收入, **not** 营业总收入. `net_profit` is 净利润, not
   `attributable_net_profit` (归母净利润, consolidated only).
