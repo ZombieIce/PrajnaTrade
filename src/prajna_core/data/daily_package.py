@@ -77,7 +77,7 @@ def check_source_license(package):
 # Identities reserved by checked-in cn-daily-v1 examples, not a heuristic
 # over provider names. The fixture license never grants market-data rights.
 _FIXTURE_SOURCES = frozenset({
-    "fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-daily", "synthetic-etf",
+    "fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-daily", "synthetic-etf", "synthetic-baostock-sdk",
 })
 
 
@@ -257,6 +257,23 @@ def snapshot_header(raw: bytes, *, fields: bool) -> tuple[dict, datetime, dict]:
 def decode_daily(raw: bytes) -> tuple[dict, dict]:
     """Validate before archiving anything; preserve missing rows, exact decimals and receipt clocks."""
     package, collected, interval = snapshot_header(raw, fields=False)
+    rows = _daily_rows(package, collected)
+    del package["calendar"], package["securities"]
+    return {
+        **package, "scope": "market_data_version", "package_sha256": sha256(raw).hexdigest(),
+        "counts": {name: len(records) for name, records in rows.items()}, "interval": interval,
+    }, rows
+
+
+def transient_daily_rows(candidate: dict) -> dict:
+    """Inspect a source in memory, without manufacturing any license or publication."""
+    collected = package_instant(candidate["collected_at"], "collected_at")
+    check_calendar(candidate["calendar"])
+    _identities(candidate["securities"], candidate["calendar"], collected, False)
+    return _daily_rows(candidate.copy(), collected)
+
+
+def _daily_rows(package, collected):
     calendar, securities = package["calendar"], package["securities"]
     kinds = {item["security_type"] for item in securities.values()}
     if package["units"] != daily_units(kinds, historical="directory_basis" in package):
@@ -268,14 +285,9 @@ def decode_daily(raw: bytes) -> tuple[dict, dict]:
     for key, row in daily.items():
         if row["volume"] and status.get(key, {}).get("suspended"):
             raise ValueError("Positive volume while suspended")
-    del package["calendar"], package["securities"]
-    rows = {
+    return {
         "calendar": [{"date": day, "open_exchanges": sorted(markets)} for day, markets in sorted(calendar.items())],
         "securities": [{"symbol": symbol, **item} for symbol, item in sorted(securities.items())],
         "daily": [daily[key] for key in sorted(daily)],
         "status": [status[key] for key in sorted(status)],
     }
-    return {
-        **package, "scope": "market_data_version", "package_sha256": sha256(raw).hexdigest(),
-        "counts": {name: len(records) for name, records in rows.items()}, "interval": interval,
-    }, rows

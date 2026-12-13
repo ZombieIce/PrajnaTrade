@@ -193,6 +193,35 @@ def read_market_version(
 SOURCE_ASSURANCE = "declaration_only"
 
 
+def source_assurance(manifest):
+    if "acquisition" not in manifest:
+        return SOURCE_ASSURANCE
+    return "synthetic_capture" if manifest["data_kind"] == "synthetic" else "isolated_public_sdk"
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Locate only an exact immutable handoff, never the newest observation."""
+    sha256_text(request_id, "request_id")
+    if not (data_root / "market_data").exists():
+        return None
+    versions = market_lake(data_root) / "daily_versions"
+    safe_directory(versions)
+    if not versions.exists():
+        return None
+    match = None
+    for folder in versions.iterdir():
+        safe_directory(folder)
+        for path in folder.iterdir():
+            if len(path.name) != 64 or path.name[:2] != folder.name:
+                continue
+            manifest = read_version_manifest(data_root, path.name)
+            if manifest.get("acquisition", {}).get("request_id") == request_id:
+                if match is not None:
+                    raise ValueError("Ambiguous acquisition; pin a version")
+                match = version_report(data_root, path.name)
+    return match
+
+
 def _report(manifest: dict, version_id: str) -> dict:
     return {**{k: v for k, v in manifest.items() if k != "partitions"},
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
@@ -289,7 +318,8 @@ def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
-def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256) -> dict:
+def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
+                acquisition=None, capture=None) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -301,10 +331,15 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
     except ValueError as error:
         raise PackRejected(str(error)[:160]) from error
     lake = market_lake(data_root, create=True)
-    return {**_publish(data_root, lake, raw, manifest, rows), **summary}
+    if acquisition is not None:
+        capture_id = sha256(capture).hexdigest()
+        if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
+            raise PackRejected("Capture integrity mismatch")
+        manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
+    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture), **summary}
 
 
-def _publish(data_root, lake, raw, manifest, rows):
+def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
@@ -318,6 +353,11 @@ def _publish(data_root, lake, raw, manifest, rows):
     with legacy_v1.writer_lock(lake):
         if _object(lake, commit).exists():
             return version_report(data_root, version_id)
+        if capture is not None:
+            handoff = manifest["acquisition"]
+            if acquired_version(data_root, handoff["request_id"]):
+                raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
+            _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
         _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
         for fingerprint, blob in blobs.items():
             _archive(lake, _key("daily_parquet", fingerprint), blob)

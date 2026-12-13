@@ -338,6 +338,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
     for name, text in (("diagnose", "Inspect daily market fields offline"),
+                       ("acquire-daily", "Plan or collect a bounded free daily source shard"),
                        ("init-packs", "Initialize licensed Standard, Full or selected market packages"),
                        ("update-jobs", "Inspect, cancel or wake shared market updates"),
                        ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
@@ -377,7 +378,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
+        protected_options = {"acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
                              "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators"}
         root_option = _SingleSourceOption if name in protected_options else "store"
@@ -385,6 +386,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "acquire-daily":
+            from prajna_core.data.acquisition import add_options
+
+            add_options(command, root_option)
+            continue
         if name == "diagnose":
             command.allow_abbrev = False
             evidence = command.add_mutually_exclusive_group()
@@ -689,12 +695,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
+        elif args.command in {"acquire-daily", "import-daily", "version", "minimal-etf", "build-daily", "read-build",
                               "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.market_versions import (
-                SOURCE_ASSURANCE,
                 import_daily,
+                source_assurance,
                 version_report,
             )
 
@@ -707,7 +713,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 if any(contains_root(root, args.file) for root in protected):
                     raise ValueError("Supply a daily package outside managed assets")
 
-            if args.command in {"update-packs", "update-jobs"}:
+            if args.command == "acquire-daily":
+                from prajna_core.data.acquisition import acquire_daily
+
+                report = acquire_daily(roots, args)
+            elif args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates
 
                 report = manage_updates(roots.data, args)
@@ -751,7 +761,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
             # Presentation only: never change a pack's persisted receipt or its digest.
             if args.command in {"import-daily", "minimal-etf", "version"} and report["status"] == "recorded":
-                report["source_assurance"] = SOURCE_ASSURANCE
+                report["source_assurance"] = source_assurance(report)
         elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 

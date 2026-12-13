@@ -1,0 +1,192 @@
+"""Convert only the pinned BaoStock result-set schema, never provider code or URLs."""
+
+import json
+import re
+from decimal import localcontext
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.schema import session
+from prajna_core.data.calendar_preview import check_calendar, unique_sample_keys
+from prajna_core.data.daily_package import daily_decimal, require_columns, transient_daily_rows
+from prajna_core.data.pack_snapshot import snapshot_summary
+
+COLUMNS = {
+    "stock": (
+        "date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,"
+        "pctChg,peTTM,pbMRQ,psTTM,pcfNcfTTM,isST"
+    ),
+    "calendar": "calendar_date,is_trading_day",
+    "directory": "code,code_name,ipoDate,outDate,type,status",
+    "etf": "date,code,open,high,low,close,preclose,volume,amount,adjustflag,tradestatus",
+}
+
+
+def _rows(table, role):
+    require_columns(table, {"fields", "rows", "error_code"}, role)
+    if table["error_code"] != "0" or table["fields"] != COLUMNS[role].split(","):
+        raise ValueError("Provider result code or fields changed")
+    if not isinstance(table["rows"], list):
+        raise ValueError("Expected result rows")
+    for row in table["rows"]:
+        if not isinstance(row, list) or not all(isinstance(item, str) for item in row):
+            raise ValueError("Expected SDK strings")
+        yield dict(zip(table["fields"], row, strict=True))
+
+
+def _flag(value):
+    if value not in ("0", "1"):
+        raise ValueError("Unexpected provider status")
+    return value == "1"
+
+
+def _calendar(table, interval):
+    calendar = {}
+    for row in _rows(table, "calendar"):
+        day = session(row["calendar_date"], "provider calendar")
+        if day in calendar:
+            raise ValueError("Duplicate session")
+        calendar[day] = ["SSE", "SZSE"] if _flag(row["is_trading_day"]) else []
+    if check_calendar(calendar).to_json() != interval:
+        raise ValueError("Provider calendar does not match request")
+    return calendar
+
+
+def _security(row, *, etf=True):
+    code = row["code"]
+    if row["type"] != ("5" if etf else "1") or _flag(row["status"]) == bool(row["outDate"]):
+        raise ValueError("Unexpected provider asset or listing status")
+    return {
+        "exchange": "SSE" if code.startswith("sh.") else "SZSE",
+        "security_type": "etf" if etf else "stock",
+        "board": "etf" if etf else "main",
+        "listing": row["ipoDate"],
+        "delisting": row["outDate"] or None,
+        "delisting_announced_at": None,
+    }
+
+
+def _bar(candidate, row):
+    if row["adjustflag"] != "3" or not re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", row["volume"]):
+        raise ValueError("Expected unadjusted daily shares or fund units")
+    identity = {
+        "symbol": row["code"][3:],
+        "date": row["date"],
+        "available_at": candidate["collected_at"],
+    }
+    suspended = not _flag(row["tradestatus"])
+    st = _flag(row["isST"]) if "isST" in row else None
+    candidate["status"].append({**identity, "st": st, "suspended": suspended})
+    turnover = None
+    if row.get("turn"):
+        with localcontext() as context:
+            context.prec = 32
+            turnover = format(daily_decimal(row["turn"], "turn") / 100, "f")
+    if suspended and all(not row[k] for k in ("open", "high", "low", "close")):
+        if int(row["volume"]) or daily_decimal(row["amount"], "amount") or row.get("turn"):
+            raise ValueError("Contradictory suspension")
+        return
+    candidate["daily"].append(
+        {
+            **identity,
+            **{key: row[key] for key in ("open", "high", "low", "close", "amount")},
+            "volume": int(row["volume"]),
+            "previous_close": row["preclose"] or None,
+            "turnover": turnover,
+        }
+    )
+
+
+def normalize_sdk(plan, capture, collected_at):
+    tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
+    require_columns(tables, {"calendar", "directory", "bars"}, "capture")
+    calendar = _calendar(tables["calendar"], plan["interval"])
+    candidate = {
+        "schema": "cn-daily-v1",
+        "frequency": "1d",
+        "price_basis": "unadjusted",
+        "timezone": "Asia/Shanghai",
+        "calendar": calendar,
+        "securities": {},
+        "units": plan["units"],
+        "collected_at": collected_at,
+        "daily": [],
+        "status": [],
+    }
+    if plan["asset"] == "etf":
+        upstream = _funds(plan, tables, candidate)
+    else:
+        upstream = _board(plan, tables, candidate)
+    rows = transient_daily_rows(candidate)
+    coverage = {
+        **snapshot_summary(candidate, rows),
+        "counts": {k: len(v) for k, v in rows.items()},
+        "zero_volume_rows": sum(row["volume"] == 0 for row in rows["daily"]),
+        "suspended_rows": sum(row["suspended"] for row in rows["status"]),
+        "upstream_daily_rows": upstream,
+        "historical_membership_verified": False,
+    }
+    return candidate, coverage
+
+
+def _funds(plan, tables, candidate):
+    require_columns(tables["directory"], set(plan["codes"]), "ETF identity")
+    require_columns(tables["bars"], set(plan["codes"]), "ETF response")
+    for code in plan["codes"]:
+        (security,) = _rows(tables["directory"][code], "directory")
+        if security["code"] != code:
+            raise ValueError("ETF identity mismatch")
+        candidate["securities"][code[3:]] = _security(security)
+        for row in _rows(tables["bars"][code], "etf"):
+            if row["code"] != code:
+                raise ValueError("ETF response mismatch")
+            _bar(candidate, row)
+    return sum(len(table["rows"]) for table in tables["bars"].values())
+
+
+def _main_code(code):
+    if not re.fullmatch(r"(?:sh|sz|bj)\.[0-9]{6}", code):
+        raise ValueError("Invalid exchange/code")
+    # Keep only the platform's supported ordinary A-share namespace. The
+    # code alone is never an identity; require a matching dated basic record.
+    if code.startswith("bj.") or not code[3:].startswith(("60", "00")):
+        return False
+    legacy_v1.stock_code("SSE" if code.startswith("sh.") else "SZSE", code[3:])
+    return True
+
+
+def _board(plan, tables, candidate):
+    start, end = plan["interval"]["start"], plan["interval"]["end"]
+    identities = candidate["securities"]
+    for row in _rows(tables["directory"], "directory"):
+        code = row["code"]
+        # Index identifiers such as sh.000001 are not stocks.
+        if row["type"] != "1" or not _main_code(code):
+            continue
+        item = _security(row, etf=False)
+        listed = session(item["listing"], "listing")
+        out = item["delisting"]
+        if out and session(out, "delisting") <= listed:
+            raise ValueError("Invalid listing interval")
+        if listed > end or (out and out <= start):
+            continue
+        if code[3:] in identities:
+            raise ValueError("Ambiguous security intervals")
+        identities[code[3:]] = item
+    days = {day for day, opened in candidate["calendar"].items() if opened}
+    require_columns(tables["bars"], days, "daily stock responses")
+    upstream = 0
+    for day in sorted(days):
+        seen = set()
+        for row in _rows(tables["bars"][day], "stock"):
+            code = row["code"]
+            if day != row["date"] or code in seen:
+                raise ValueError("Stock response date or uniqueness")
+            seen.add(code)
+            if _main_code(code):
+                if code[3:] not in identities:
+                    raise ValueError("No matching security")
+                _bar(candidate, row)
+        if not seen:
+            raise ValueError("Empty stock session")
+        upstream += len(seen)
+    return upstream

@@ -1,0 +1,276 @@
+"""One anonymous SDK session. Launched directly with -I -S -B, not imported by readers."""
+
+import ctypes
+import errno
+import ipaddress
+import json
+import os
+import socket
+import sys
+import time
+from contextlib import redirect_stdout
+from datetime import date, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+_ENDPOINT = ("public-api.baostock.com", 10030)
+_PY_TREE = "0d4165e1bb0234dfba477be925db107186f6620dbf5c2688c5f307b684e5ca08"
+
+
+class _Blocked(Exception):
+    pass
+
+
+def _bootstrap():
+    if sys.platform != "darwin":
+        raise _Blocked("isolation_unavailable")
+    lib = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    if lib.sandbox_check(os.getpid(), None, 0) != 0:
+        raise _Blocked("isolation_unavailable")
+    return lib
+
+
+def _open_public():
+    # Trusted stdlib bootstrap, before any SDK import. No payload until
+    # sandbox_init succeeds; no destination, DNS answer or FD from the CLI.
+    try:
+        address = ipaddress.IPv4Address(socket.gethostbyname(_ENDPOINT[0]))
+        if not address.is_global or address.is_multicast:
+            raise _Blocked("non_public_resolution")
+        target = str(address), _ENDPOINT[1]
+        stream = socket.create_connection(target, timeout=5)
+        if stream.getpeername() != target:
+            stream.close()
+            raise _Blocked("source_rejected")
+        return stream
+    except OSError:
+        raise _Blocked("disconnected") from None
+
+
+def _restrict(request, lib):
+    profile = request["profile"]
+    install = lib.sandbox_init
+    install.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_char_p)]
+    install.restype = ctypes.c_int
+    if install(profile.encode(), 0, ctypes.byref(ctypes.c_char_p())):
+        raise _Blocked("isolation_unavailable")
+    try:
+        Path(request["canary"]).read_bytes()
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM):
+            raise _Blocked("isolation_unavailable") from None
+    else:
+        raise _Blocked("isolation_unavailable")
+
+
+def _probe(request, lib):
+    # Local stream only. Exercise the same SDK socket hook if installed; no login.
+    with socket.socket(fileno=request["probe"]) as stream:
+        peer = stream.getpeername()
+        _restrict(request, lib)
+        transport = _SingleStream(stream)
+        sdk = b"not_installed"
+        if (Path(request["site"]) / "baostock").exists():
+            _provider(request, stream)
+            from baostock.common import context
+            from baostock.util import socketutil
+
+            socketutil.SocketUtil().connect("0")
+            transport = context.default_socket
+            sdk = b"pinned_stream"
+        if transport.recv(1) != b"?":
+            raise _Blocked("isolation_unavailable")
+        transport.send(b"!")
+        for operation in ("connect", "listen"):
+            try:
+                with socket.socket() as other:
+                    other.settimeout(1)
+                    if operation == "connect":
+                        other.connect(peer)
+                    else:
+                        other.bind(("127.0.0.1", 0))
+                        other.listen()
+            except PermissionError:
+                continue
+            raise _Blocked("isolation_unavailable")
+        return sdk
+
+
+class _SingleStream:
+    """The SDK transport never creates or reconnects a socket, even on EOF."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.remaining = 32 * 1024 * 1024
+
+    def send(self, data):
+        self.stream.sendall(data)
+        return len(data)
+
+    def recv(self, size):
+        block = self.stream.recv(size)
+        if not block:
+            raise ConnectionError("early EOF")
+        self.remaining -= len(block)
+        if self.remaining < 0:
+            raise _Blocked("response_too_large")
+        return block
+
+    def close(self):
+        self.stream.close()
+
+
+def _provider(request, stream):
+    site = Path(request["site"])
+    base = site / "baostock"
+    identity = sha256()
+    for path in sorted(base.rglob("*.py")):
+        identity.update(
+            str(path.relative_to(base)).encode() + b"\0" + sha256(path.read_bytes()).digest()
+        )
+    if identity.hexdigest() != _PY_TREE:
+        raise _Blocked("sdk_pin_required")
+    sys.path.append(str(site))
+    import baostock as bs
+    from baostock.common import contants as constants
+
+    if (
+        bs.__version__ != "00.9.40"
+        or Path(bs.__file__) != base / "__init__.py"
+        or (constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT) != _ENDPOINT
+    ):
+        raise _Blocked("sdk_pin_required")
+    from baostock.common import context
+    from baostock.util import socketutil
+
+    def attach(_client, api_key):
+        if api_key != "0" or hasattr(context, "default_socket"):
+            raise _Blocked("source_rejected")
+        context.default_socket = _SingleStream(stream)
+
+    # Public 0.9.4 login still constructs and verifies the anonymous protocol.
+    # Its connect hook accepts only our one existing socket, never a URL.
+    socketutil.SocketUtil.connect = attach
+    return bs
+
+
+def _status(result):
+    code = result.error_code
+    if code in {"10001005", "10004016", "429"} or any(
+        token in result.error_msg.lower()
+        for token in ("频繁", "限流", "rate limit", "too many", "上限")
+    ):
+        raise _Blocked("rate_limit")
+    if code.startswith("10002"):
+        raise _Blocked("disconnected")
+    if code != "0":
+        raise _Blocked("source_rejected")
+
+
+def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
+    counter["requests"] += 1
+    time.sleep(0.2)
+    result = func(**kwargs)
+    _status(result)
+    if result.fields != columns.split(","):
+        raise _Blocked("columns_changed")
+    # SDK.next() can return False on a failed next-page transfer. Verify
+    # page movement even for a terminal empty page or reject the entire shard.
+    rows = []
+    for page in range(1, 17):
+        if int(result.cur_page_num) != page or not isinstance(result.data, list):
+            raise _Blocked("invalid_page")
+        rows.extend(result.data)
+        if len(result.data) < (20000 if daily else 2000):
+            break
+        if not paged or len(result.data) != 2000 or page == 16:
+            raise _Blocked("invalid_page")
+        result.cur_row_num = len(result.data)
+        counter["requests"] += 1
+        time.sleep(0.2)
+        advanced = result.next()
+        _status(result)
+        if int(result.cur_page_num) != page + 1 or advanced != bool(result.data):
+            raise _Blocked("invalid_page")
+    return {"error_code": "0", "fields": result.fields, "rows": rows}
+
+
+def _collect(bs, plan, counter):
+    start, end = plan["interval"]["start"], plan["interval"]["end"]
+    columns = plan["columns"]
+    calendar = _query(
+        counter, bs.query_trade_dates, columns["calendar"], start_date=start, end_date=end
+    )
+    # Validate *before* turning a response into new requests.
+    days = []
+    cursor = date.fromisoformat(start)
+    for day, flag in calendar["rows"]:
+        if day != cursor.isoformat() or day > end or flag not in ("0", "1"):
+            raise _Blocked("invalid_calendar")
+        if flag == "1":
+            if cursor.weekday() >= 5:
+                raise _Blocked("invalid_calendar")
+            days.append(day)
+        cursor += timedelta(days=1)
+    if cursor != date.fromisoformat(end) + timedelta(days=1):
+        raise _Blocked("invalid_calendar")
+    if not days:
+        raise _Blocked("no_open_session")
+    directory, bars = {}, {}
+    if plan["asset"] == "etf":
+        for code in plan["codes"]:
+            directory[code] = _query(counter, bs.query_stock_basic, columns["directory"], code=code)
+            bars[code] = _query(
+                counter,
+                bs.query_history_k_data_plus,
+                columns["etf"],
+                code=code,
+                fields=columns["etf"],
+                start_date=start,
+                end_date=end,
+                frequency="d",
+                adjustflag="3",
+            )
+    else:
+        directory = _query(counter, bs.query_stock_basic, columns["directory"], paged=True)
+        for day in days:
+            bars[day] = _query(
+                counter, bs.query_daily_history_k_AStock, columns["stock"], daily=True, date=day
+            )
+    return {"calendar": calendar, "directory": directory, "bars": bars}
+
+
+def _main():
+    request = json.load(sys.stdin)
+    header = {"requests": 0}
+    raw = b""
+    try:
+        with redirect_stdout(sys.stderr):
+            lib = _bootstrap()
+            if "probe" in request:
+                sys.__stdout__.buffer.write(_probe(request, lib))
+                return
+            with _open_public() as stream:
+                _restrict(request, lib)
+                bs = _provider(request, stream)
+                _status(bs.login())
+                try:
+                    capture = _collect(bs, request["plan"], header)
+                finally:
+                    bs.logout()
+            encoded = json.dumps(
+                capture, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("ascii")
+            if len(encoded) > 32 * 1024 * 1024:
+                raise _Blocked("response_too_large")
+            raw = encoded
+            header.update(size=len(raw), sha256=sha256(raw).hexdigest(), plan_id=request["plan_id"])
+    except _Blocked as error:
+        header["error"] = str(error)
+    except Exception:
+        header["error"] = "worker_failure"
+    sys.stdout.buffer.write(json.dumps(header).encode("ascii") + b"\n" + raw)
+
+
+if __name__ == "__main__":
+    _main()

@@ -1,0 +1,449 @@
+"""Public operator acquisition contract. No external network or market data."""
+
+import json
+
+import pytest
+from cli_helpers import assert_hex, data_report, module_cli, offline_env
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+WINDOW = ("--start", "2024-04-29", "--end", "2024-04-30")
+ETF = (*WINDOW, "--asset", "etf", "--profile", "minimal", "--symbols", "518880", "513300", "511260")
+MAIN = (*WINDOW, "--asset", "stock", "--profile", "standard", "--market", "cn_main_board")
+
+
+def test_preview_separates_selected_funds_from_all_stock_upstream(tmp_path, capsys):
+    result = module_cli(
+        "prajna_core.data",
+        "acquire-daily",
+        "--workspace",
+        tmp_path,
+        *ETF,
+        "--preview",
+        cwd=tmp_path,
+        env=offline_env(tmp_path),
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    funds = json.loads(result.stdout)
+    assert funds["status"] == "planned" and funds["retention"] == "none"
+    assert funds["requests"] == 0 and funds["estimate"]["queries"] == 7
+    assert funds["plan"]["codes"] == ["sh.511260", "sh.513300", "sh.518880"]
+    assert funds["plan"]["upstream"] == "exact_etfs"
+    assert_hex(funds["plan_id"])
+    board = data_report(tmp_path, capsys, "acquire-daily", *MAIN, "--preview")
+    assert board["plan"]["codes"] == []
+    assert board["plan"]["upstream"] == "all_security_directory_and_daily_all_a"
+    assert board["estimate"]["queries"] == 4
+    assert board["plan_id"] != funds["plan_id"]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+DATES = ["2024-04-29", "2024-04-30"]
+FUNDS = ["sh.511260", "sh.513300", "sh.518880"]
+
+
+def _table(fields, rows):
+    return {"fields": fields.split(","), "rows": rows, "error_code": "0"}
+
+
+def _invented():
+    return {
+        "calendar": _table("calendar_date,is_trading_day", [[day, "1"] for day in DATES]),
+        "directory": {
+            code: _table(
+                "code,code_name,ipoDate,outDate,type,status",
+                [[code, "fund", "2020-01-06", "", "5", "1"]],
+            )
+            for code in FUNDS
+        },
+        "bars": {
+            code: _table(
+                "date,code,open,high,low,close,preclose,volume,amount,adjustflag,tradestatus",
+                [[day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"] for day in DATES],
+            )
+            for code in FUNDS
+        },
+    }
+
+
+def _args(tmp_path, tables, scope=ETF):
+    from hashlib import sha256
+
+    packet = tmp_path / "invented"
+    packet.write_bytes(json.dumps(tables).encode())
+    return (*scope, "--synthetic-sha256", sha256(packet.read_bytes()).hexdigest())
+
+
+def _run(root, capsys, args, *options, code=0):
+    return data_report(root, capsys, "acquire-daily", *args, *options, code=code)
+
+
+def test_fixture_has_distinct_origin_pins_and_publication_gate(tmp_path, capsys):
+    args = _args(tmp_path, _invented())
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", code=3
+    )
+    assert report["data_kind"] == "synthetic" and report["requests"] == 0
+    assert report["reason"] == "archive_permission_required"
+    assert report["coverage"]["counts"] == {"daily": 6, "status": 6, "securities": 3, "calendar": 2}
+    assert report["coverage"]["first_observation"] == DATES[0]
+    assert report["coverage"]["available_through"] == DATES[1]
+    assert report["coverage"]["missing_sessions"] == 0
+    assert "version_id" not in report and "package_sha256" not in report
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def _board():
+    package = _invented()
+    package["directory"] = _table(
+        "code,code_name,ipoDate,outDate,type,status",
+        [
+            ["sh.600083", "Old", "2010-01-05", "2025-06-09", "1", "0"],
+            ["sz.000066", "Main", "2010-01-05", "", "1", "1"],
+            ["sz.300001", "Other", "2010-01-05", "", "1", "1"],
+        ],
+    )
+    package["bars"] = {
+        day: _table(
+            "date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,pctChg,peTTM,pbMRQ,psTTM,pcfNcfTTM,isST",
+            [
+                [
+                    day,
+                    code,
+                    "10",
+                    "11",
+                    "8",
+                    "9",
+                    "9",
+                    "100",
+                    "950",
+                    "3",
+                    "0.25",
+                    "1",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "0",
+                ]
+                for code in ["sh.600083", "sz.300001"]
+            ],
+        )
+        for day in DATES
+    }
+    return package
+
+
+def test_market_width_and_gaps_include_delisted_and_unreported_not_other_board(tmp_path, capsys):
+    args = _args(tmp_path, _board(), MAIN)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", code=3
+    )
+    coverage = report["coverage"]
+    assert coverage["counts"] == {"daily": 2, "status": 2, "calendar": 2, "securities": 2}
+    assert coverage["upstream_daily_rows"] == 4 and coverage["missing_sessions"] == 2
+    assert not coverage["historical_membership_verified"]
+
+
+def _pin(root, capsys, args):
+    plan = _run(root, capsys, args, "--preview")
+    return ("--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"])
+
+
+def test_exact_permission_pinned_before_publish_and_cache_replay(tmp_path, capsys):
+    args = _args(tmp_path, _invented())
+    pins = _pin(tmp_path, capsys, args)
+    packet = tmp_path / "invented"
+    wrong = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", packet, *pins[:-1], "f" * 64, code=2
+    )
+    assert "plan" in wrong["error"] and not (tmp_path / "PrajnaData").exists()
+    accepted = _run(tmp_path, capsys, args, "--execute", "--synthetic-sdk", packet, *pins)
+    assert accepted["status"] == "recorded" and accepted["data_kind"] == "synthetic"
+    assert_hex(accepted["receipt_id"])
+    version = data_report(tmp_path, capsys, "version", "--version", accepted["version_id"])
+    assert version["acquisition"]["capture_sha256"] == args[-1] != version["package_sha256"]
+    assert version["acquisition"]["plan_id"] == pins[-1]
+    assert version["source_assurance"] == "synthetic_capture"
+    packet.unlink()
+    cached = _run(tmp_path, capsys, args, "--offline", *pins)
+    assert cached["version_id"] == accepted["version_id"] and cached["reused"]
+    assert cached["requests"] == 0 and cached["collected_at"] == accepted["collected_at"]
+    assert cached["coverage"] == accepted["coverage"]
+    diagnosed = data_report(
+        tmp_path,
+        capsys,
+        "diagnose",
+        "--version",
+        accepted["version_id"],
+        "--symbols",
+        "513300",
+        "--fields",
+        "etf_close",
+        "--purpose",
+        "decision",
+    )
+    assert diagnosed["publication"]["source_assurance"] == "synthetic_capture"
+    assert diagnosed["publication"]["collected_at"] == cached["collected_at"]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    (lake / "daily_sources" / args[-1][:2] / args[-1]).write_bytes(b"changed")
+    _run(tmp_path, capsys, args, "--offline", *pins, code=2)
+    data_report(tmp_path, capsys, "version", "--version", accepted["version_id"], code=2)
+
+
+def test_ordinary_worker_failure_and_rate_limit_do_not_create_evidence(
+    tmp_path, capsys, monkeypatch
+):
+    # External process seam. Never import a provider or contact the network.
+    import subprocess
+
+    def fail(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 0, b'{"error":"rate_limit","requests":2}\n')
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert report["status"] == "paused" and report["reason"] == "rate_limit"
+    assert report["requests"] == 2 and report["attempts"] == 1
+    assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+def test_non_public_resolution_fails_before_provider_requests(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    def refused(*args, **kwargs):
+        assert kwargs["close_fds"] and kwargs["cwd"] == "/"
+        assert not any("PRAJNA" in key for key in kwargs["env"])
+        return subprocess.CompletedProcess(
+            args[0], 0, b'{"error":"non_public_resolution","requests":0}\n'
+        )
+
+    monkeypatch.setattr(subprocess, "run", refused)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert report["reason"] == "non_public_resolution"
+    assert report["requests"] == 0 and report["attempts"] == 1
+
+
+@pytest.mark.isolation
+def test_installed_source_isolation_denies_new_connections_and_private_reads(tmp_path, capsys):
+    report = _run(tmp_path, capsys, ETF, "--check-isolation")
+    assert report["data_kind"] == "synthetic" and report["requests"] == 0
+    assert report["status"] == "completed"
+    import importlib.util
+
+    expected = "pinned_stream" if importlib.util.find_spec("baostock") else "not_installed"
+    assert report["sdk_probe"] == expected
+    assert report["isolation"] == {
+        "already_connected_stream": "verified",
+        "read_private": "denied",
+        "connect": "denied",
+        "listen": "denied",
+    }
+    assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "columns",
+        "volume",
+        "code",
+        "listing",
+        "adjusted",
+        "status",
+        "duplicate",
+        "missing_day",
+        "nonfinal",
+        "forged_origin",
+    ],
+)
+def test_unusable_capture_never_crosses_archive_gate(tmp_path, capsys, fault):
+    packet = _invented()
+    row = packet["bars"][FUNDS[0]]["rows"][0]
+    if fault == "columns":
+        packet["bars"][FUNDS[0]]["fields"].reverse()
+    elif fault == "volume":
+        row[7] = "1"  # lots, incompatible with same-turnover CNY
+    elif fault == "code":
+        row[1] = "sz.511260"
+    elif fault == "listing":
+        packet["directory"][FUNDS[0]]["rows"][0][2] = "2024-04-30"
+    elif fault == "adjusted":
+        row[9] = "1"
+    elif fault == "status":
+        row[10] = "0"
+    elif fault == "duplicate":
+        packet["bars"][FUNDS[0]]["rows"].append(row)
+    elif fault == "missing_day":
+        packet["calendar"]["rows"].pop()
+    elif fault == "nonfinal":
+        packet["directory"][FUNDS[0]]["error_code"] = "429"
+    else:
+        packet["data_kind"] = "real"
+    args = _args(tmp_path, packet)
+    report = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+        code=2,
+    )
+    assert "version_id" not in report
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("fault", ["short", "hash", "other_plan"])
+def test_reject_damaged_worker_handoff_without_any_writes(tmp_path, capsys, monkeypatch, fault):
+    import subprocess
+    from hashlib import sha256
+
+    def malformed(*args, **kwargs):
+        plan_id = json.loads(kwargs["input"])["plan_id"]
+        raw = b"{}"
+        header = {
+            "size": 3 if fault == "short" else 2,
+            "requests": 7,
+            "sha256": "a" * 64 if fault == "hash" else sha256(raw).hexdigest(),
+            "plan_id": "b" * 64 if fault == "other_plan" else plan_id,
+        }
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(header).encode() + b"\n" + raw)
+
+    monkeypatch.setattr(subprocess, "run", malformed)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=2)
+    assert "integrity" in report["error"]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_disconnection_retries_once_and_never_switches_origin(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    scopes = []
+
+    def disconnect(*args, **kwargs):
+        scopes.append(json.loads(kwargs["input"])["plan_id"])
+        return subprocess.CompletedProcess(args[0], 0, b'{"error":"disconnected","requests":1}\n')
+
+    monkeypatch.setattr(subprocess, "run", disconnect)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert scopes == [report["plan_id"]] * 2
+    assert report["requests"] == report["attempts"] == 2
+    assert "version_id" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+def test_held_stock_turnover_and_nonretrospective_clock(tmp_path, capsys):
+    from prajna_core.data.market_versions import read_market_version
+
+    packet = _board()
+    packet["bars"][DATES[-1]]["rows"][0][7:12] = ["0", "0", "3", "", "0"]
+    args = _args(tmp_path, packet, MAIN)
+    report = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    version = report["version_id"]
+    manifest, rows = read_market_version(tmp_path / "PrajnaData", version)
+    assert rows["daily"][0]["turnover"] == "0.0025"
+    assert rows["daily"][1]["volume"] == 0 and rows["daily"][1]["turnover"] is None
+    assert rows["status"][1]["suspended"] is True
+    assert all(
+        r["available_at"] == manifest["collected_at"] for r in rows["daily"] + rows["status"]
+    )
+    # A failed independent follow-up cannot damage this version.
+    packet["bars"][DATES[-1]]["rows"][0][10] = "12"
+    other = _args(tmp_path, packet, MAIN)
+    _run(
+        tmp_path,
+        capsys,
+        other,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, other),
+        code=2,
+    )
+    assert data_report(tmp_path, capsys, "version", "--version", version)["status"] == "recorded"
+    audit = data_report(tmp_path, capsys, "storage", "space")
+    assert report["capture_sha256"] in audit["version_inputs"][version]["sources"]
+
+
+def test_bad_scope_or_ambiguous_permission_stops_before_requests(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("must not start collector"))
+    for invalid in (
+        ETF + ("511260",),
+        ETF + ("600000",),
+        MAIN[0:3] + ("2024-05-08",) + MAIN[4:],
+        MAIN[:-4] + ("--profile", "minimal") + MAIN[-2:],
+    ):
+        _run(tmp_path, capsys, invalid, "--preview", code=2)
+    plan = _run(tmp_path, capsys, ETF, "--preview")
+    for license_ref in ("unknown", "fixture-v1", "unverified"):
+        _run(
+            tmp_path,
+            capsys,
+            ETF,
+            "--execute",
+            "--archive-reference",
+            license_ref,
+            "--confirm-private-archive",
+            plan["plan_id"],
+            code=2,
+        )
+    _run(tmp_path, capsys, ETF, "--execute", "--archive-reference", "reviewed-id", code=2)
+    miss = _run(tmp_path, capsys, ETF, "--offline", code=3)
+    assert miss["requests"] == 0 and "version_id" not in miss
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_offline_version_cannot_be_reused_for_different_window_or_origin(tmp_path, capsys):
+    args = _args(tmp_path, _invented())
+    pins = _pin(tmp_path, capsys, args)
+    report = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins
+    )
+    assert report["status"] == "recorded"
+    different = (*args[:3], DATES[0], *args[4:])
+    miss = _run(
+        tmp_path, capsys, different, "--offline", *_pin(tmp_path, capsys, different), code=3
+    )
+    assert miss["requests"] == 0 and "version_id" not in miss
+    _run(tmp_path, capsys, ETF, "--offline", *pins, code=2)
+
+
+def test_receipt_names_bounds_and_separates_reported_zero_from_halt_gap(tmp_path, capsys):
+    tables = _invented()
+    tables["bars"][FUNDS[0]]["rows"][0][7:9] = ["0", "0"]
+    tables["bars"][FUNDS[1]]["rows"][0][2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+    tables["bars"][FUNDS[2]]["rows"].pop()
+    args = _args(tmp_path, tables)
+    report = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    assert report["estimate"]["capture_bytes_limit"] == 32 * 1024 * 1024
+    assert report["coverage"]["zero_volume_rows"] == 1
+    assert report["coverage"]["suspended_rows"] == 1
+    assert report["coverage"]["missing_sessions"] == 2
+    assert report["coverage"]["upstream_daily_rows"] == 5
+
+
+def test_documented_synthetic_capture_is_reproducible():
+    from hashlib import sha256
+    from cli_helpers import repo_root
+
+    raw = (repo_root() / "examples" / "sdk-daily-synthetic.json").read_bytes()
+    assert raw == (json.dumps(_invented(), sort_keys=True, separators=(",", ":")) + "\n").encode()
+    assert sha256(raw).hexdigest() == "08b77a51cf1f23cab5a49cb39b33160a00664087b523837e7c1c7b9fe0954e16"

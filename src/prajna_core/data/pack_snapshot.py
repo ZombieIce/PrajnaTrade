@@ -113,7 +113,7 @@ def _decode_fields(raw, name):
     }, rows
 
 
-def _summary(meta, rows):
+def snapshot_summary(meta, rows):
     _, bound = settlement_bound(meta["collected_at"])
     sessions = [row for row in rows["calendar"] if row["date"] <= bound and row["open_exchanges"]]
     records = rows.get("daily", rows.get("observations"))
@@ -166,4 +166,4 @@ def decode_pack(raw, name, source, kind, scope_sha256):
     expected_kind = "etf" if name in ("etf", "nav") else "stock"
     if any(s["security_type"] != expected_kind for s in rows["securities"]):
         raise ValueError("Wrong asset type")
-    return meta, rows, _summary(meta, rows)
+    return meta, rows, snapshot_summary(meta, rows)
