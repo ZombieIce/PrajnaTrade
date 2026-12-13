@@ -5,6 +5,7 @@ workspace outside Git**, not a strategy or its Discovery process:
 
 ```bash
 ws="$(mktemp -d)"
+ws="$(cd "$ws" && pwd -P)"
 prajna-data import-daily --workspace "$ws" --file examples/daily-synthetic.json \
   --sha256 fee06138695e48bffa9fbd18170973ecbc4e73991a669d406e9f3f2b575e5e36
 prajna-data version --workspace "$ws" --version <version_id>
