@@ -21,6 +21,11 @@ _FIELDS = {
 }
 
 
+def daily_fields(kind: str, fields) -> set[str]:
+    """Applicable field names (stock and ETF units are deliberately distinct)."""
+    return _FIELDS[kind].intersection(fields)
+
+
 def _columns(fields, *, verify_only=False):
     columns = {"calendar": None, "securities": None}
     status = {"st", "suspended"}
@@ -95,10 +100,8 @@ def _project(rows, symbols, fields, interval, cutoff):
     return result
 
 
-def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=None, start=None, end=None,
-                     as_of=None) -> dict:
-    """Verify a pinned operator selection, allowing only narrower reads."""
-    manifest = read_build_manifest(data_root, build_id)
+def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, end=None, as_of=None) -> dict:
+    """Normalize a grant against a checked Build before opening any market partitions."""
     allowed = manifest["universe"]["symbols"]
     bounds = manifest["interval"]
     symbols = allowed if symbols is None else _names(symbols, "symbols")
@@ -109,6 +112,28 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
     if (not set(symbols) <= set(allowed) or not set(fields) <= set(manifest["fields"])
             or interval.start < bounds["start"] or interval.end > bounds["end"] or cutoff > ceiling):
         raise ValueError("Selection outside daily Build")
+    return {"symbols": symbols, "fields": fields, **interval.to_json(), "as_of": cutoff.isoformat()}
+
+
+def verify_daily_selection(data_root: Path, build_id: str, selection: dict) -> None:
+    """Check pinned bytes on cache hits without decoding a protected session."""
+    manifest = read_build_manifest(data_root, build_id)
+    if daily_selection(manifest, **selection) != selection:
+        raise ValueError("Noncanonical daily selection")
+    read_market_version(
+        data_root, manifest["version_id"], interval=DateRange(selection["start"], selection["end"]),
+        columns={table: [] for table in _columns(selection["fields"])},
+    )
+
+
+def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=None, start=None, end=None,
+                     as_of=None) -> dict:
+    """Verify a pinned operator selection, allowing only narrower reads."""
+    manifest = read_build_manifest(data_root, build_id)
+    selected = daily_selection(manifest, symbols=symbols, fields=fields, start=start, end=end, as_of=as_of)
+    interval = DateRange(selected["start"], selected["end"])
+    cutoff = package_instant(selected["as_of"], "as_of")
+    symbols, fields = selected["symbols"], selected["fields"]
     _, rows = read_market_version(
         data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=_columns(fields),
     )

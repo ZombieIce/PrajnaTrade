@@ -50,7 +50,7 @@ reports private. These commands do not run strategies or contact providers.
   keywords. `read_build_manifest(data_root, build_id)` verifies **only** the
   private list. None of these are interfaces for untrusted code. A Build ID
   is not a grant. Research requires separate cycle authorization and a
-  restricted projection; neither operator command is available through
+  [restricted projection](daily-cycle.md); neither operator command is available through
   `prajna-discovery`.
 
 Reuses the V2 workspace boundary, date and package checks, canonical digest,

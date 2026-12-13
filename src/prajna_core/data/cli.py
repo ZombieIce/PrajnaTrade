@@ -334,6 +334,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     for name, text in (("import-daily", "Validate and publish a licensed local daily JSON package"),
                        ("build-daily", "Pin an operator read list over one daily market version"),
                        ("read-build", "Read an operator daily Build or a narrower selection"),
+                       ("cycle-daily", "Freeze a named research cycle over a daily Build"),
+                       ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
                        ("version", "Verify one pinned market data version offline"),
                        ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
@@ -363,10 +365,21 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.add_argument("--file", type=Path, required=True)
             command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
             continue
-        if name in {"build-daily", "read-build"}:
+        if name in {"cycle-daily", "project-daily"}:
+            command.allow_abbrev = False
+            command.add_argument("--name", action=_SingleSourceOption, required=True)
+            if name == "project-daily":
+                command.add_argument("--cycle", action=_SingleSourceOption, required=True)
+                command.add_argument("--label-from", action=_SingleSourceOption, help="First Discovery session")
+                command.add_argument("--horizon", type=int, action=_SingleSourceOption, help="Forward sessions")
+                continue
+        if name in {"build-daily", "read-build", "cycle-daily"}:
             create = name == "build-daily"
             command.allow_abbrev = False
             command.add_argument("--version" if create else "--build", action=_SingleSourceOption, required=True)
+            if name == "cycle-daily":
+                command.add_argument("--warmup", type=int, action=_SingleSourceOption, help="Prior complete sessions")
+                command.add_argument("--signal-cutoff", action=_SingleSourceOption, help="Shanghai HH:MM (15:31)")
             for selector in ("--symbols", "--fields"):
                 command.add_argument(selector, action=_SingleSourceOption, nargs="+", required=create)
             for bound in ("--start", "--end"):
@@ -463,19 +476,33 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
-        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build"}:
+        elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
+                              "cycle-daily", "project-daily"}:
             from prajna_core.data.market_versions import import_daily, version_report
             from prajna_core.workspace.setup import validate_workspace_roots
 
             validate_workspace_roots(roots)
 
-            if args.command in {"build-daily", "read-build"}:
+            if args.command == "project-daily":
+                from prajna_core.data.daily_cycles import read_daily_projection
+
+                report = read_daily_projection(
+                    roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
+                )
+            elif args.command in {"build-daily", "read-build", "cycle-daily"}:
                 from prajna_core.data.daily_builds import build_daily, read_daily_build
 
                 selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
                                  as_of=args.as_of)
                 if args.command == "build-daily":
                     report = build_daily(roots.data, args.version, **selection)
+                elif args.command == "cycle-daily":
+                    from prajna_core.data.daily_cycles import freeze_daily_cycle
+
+                    report = freeze_daily_cycle(
+                        roots.data, args.name, args.build, warmup=args.warmup or 0,
+                        signal_cutoff=args.signal_cutoff, **selection,
+                    )
                 else:
                     report = read_daily_build(roots.data, args.build, **selection)
             elif args.command == "minimal-etf":

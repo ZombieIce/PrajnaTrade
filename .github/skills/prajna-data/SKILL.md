@@ -23,6 +23,15 @@ never select a different version as a fallback. Do not send operator rows,
 IDs or paths to Discovery. A read list is not a research authorization or
 a quality verdict. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
 
+For a **named fixed daily cycle**, the trusted operator runs
+`prajna-data cycle-daily --name <name> --build <build_id>` with the
+narrowest required fields, symbols, bounds and warmup. Replay with the
+same name; a new name starts a separate cycle. Disclose Validation overlap
+privately, never move an existing cut. Use `prajna-data project-daily
+--name <name> --cycle <cycle_id>` for Discovery rows only. Never grant
+the cache or Build to research code. See the [cycle and isolated
+handoff](../../../docs/contracts/daily-cycle.md).
+
 For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
 <outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must
