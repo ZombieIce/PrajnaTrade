@@ -1,7 +1,7 @@
 """Offline synthetic calendar preview. No acquisition, Build or strategy access."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from prajna_core.adapters import legacy_v1
@@ -11,14 +11,14 @@ from prajna_core.contracts.schema import session
 _EXCHANGES = ("SSE", "SZSE")
 
 
-def _unique(pairs):
+def unique_sample_keys(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Duplicate key in calendar sample")
+        raise ValueError("Duplicate key in local sample")
     return result
 
 
-def _check_calendar(calendar: dict) -> DateRange:
+def check_calendar(calendar: dict) -> DateRange:
     if not isinstance(calendar, dict) or not calendar:
         raise ValueError("Expected a nonempty calendar")
     interval = DateRange(min(calendar), max(calendar))
@@ -34,16 +34,21 @@ def _check_calendar(calendar: dict) -> DateRange:
     return interval
 
 
-def _check_security(symbol: str, item: dict, calendar: dict) -> None:
-    if not isinstance(item, dict) or item.keys() != {"exchange", "security_type", "listing", "halts", "volume"}:
-        raise ValueError(f"Invalid security fields for {symbol}")
-    exchange, kind = item["exchange"], item["security_type"]
+def check_listing(symbol: str, item: dict, calendar: dict) -> tuple[str, str]:
+    exchange, kind = item.get("exchange"), item.get("security_type")
     if exchange not in _EXCHANGES or kind not in ("stock", "etf") or not symbol.isascii():
         raise ValueError(f"Expected Shanghai/Shenzhen stock or ETF: {symbol}")
     legacy_v1.stock_code(exchange, symbol, etf=kind == "etf")
-    listing = session(item["listing"], "listing")
+    listing = session(item.get("listing"), "listing")
     if listing in calendar and exchange not in calendar[listing]:
         raise ValueError(f"{symbol} listing on a closed date")
+    return exchange, listing
+
+
+def _check_security(symbol: str, item: dict, calendar: dict) -> None:
+    if not isinstance(item, dict) or item.keys() != {"exchange", "security_type", "listing", "halts", "volume"}:
+        raise ValueError(f"Invalid security fields for {symbol}")
+    exchange, listing = check_listing(symbol, item, calendar)
     halts, volume = item["halts"], item["volume"]
     if (not isinstance(halts, list) or not all(isinstance(day, str) for day in halts)
             or len(halts) != len(set(halts))):
@@ -73,19 +78,24 @@ def _state(day: str, opened: list[str], bound: str, security: dict) -> str:
     return "reported" if security["volume"][day] else "zero_volume"
 
 
-def preview_calendar(sample: Path, as_of: str) -> dict:
-    """Apply the platform daily settlement cutoff to explicit market sessions, not quotes."""
+def settlement_bound(as_of: object) -> tuple[datetime, str]:
     try:
         instant = legacy_v1.evidence_instant(as_of, "as_of").astimezone(legacy_v1.CN_TZ)
         bound = legacy_v1.latest_settled_day(instant)
     except OverflowError as error:
         raise ValueError("as_of is outside the supported settlement range") from error
-    data = json.loads(sample.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    return instant, bound
+
+
+def preview_calendar(sample: Path, as_of: str) -> dict:
+    """Apply the platform daily settlement cutoff to explicit market sessions, not quotes."""
+    instant, bound = settlement_bound(as_of)
+    data = json.loads(sample.read_text(encoding="utf-8"), object_pairs_hook=unique_sample_keys)
     if (not isinstance(data, dict) or data.keys() != {"calendar", "securities", "data_kind"}
             or data["data_kind"] != "synthetic"):
         raise ValueError("Expected a synthetic sample with calendar and securities")
     calendar, securities = data["calendar"], data["securities"]
-    interval = _check_calendar(calendar)
+    interval = check_calendar(calendar)
     if not isinstance(securities, dict) or not securities:
         raise ValueError("Expected a nonempty securities map")
     for symbol, item in securities.items():

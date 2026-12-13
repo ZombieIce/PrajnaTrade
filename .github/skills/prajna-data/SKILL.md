@@ -5,6 +5,15 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For **offline field diagnostics**, use `prajna-data diagnose` to list the four
+packages and reservation reasons. From the platform checkout, try
+`prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
+Report availability separately from quality, missing dates, usable cutoff,
+impact and recovery per field. A reservation never triggers a source request;
+a financial timeout does not invalidate a stock close. This synthetic operator
+sample cannot certify actual coverage, authorize Validation or publish data.
+See the [field contract](../../../docs/contracts/field-diagnostics.md).
+
 For an **offline synthetic calendar preview** only, run
 `prajna-data calendar --sample examples/calendar-synthetic.json --as-of 2026-11-29T18:00:00+08:00`
 from the platform checkout (or supply the sample's absolute path).

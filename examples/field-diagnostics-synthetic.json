@@ -1,0 +1,54 @@
+{
+  "data_kind": "synthetic",
+  "as_of": "2026-11-29T18:00:00+08:00",
+  "calendar": {
+    "2026-11-25": ["SSE", "SZSE"],
+    "2026-11-26": ["SSE", "SZSE"],
+    "2026-11-27": ["SSE", "SZSE"],
+    "2026-11-28": [],
+    "2026-11-29": []
+  },
+  "securities": {
+    "600083": {
+      "exchange": "SSE", "security_type": "stock", "listing": "2026-11-25",
+      "fields": {
+        "close": {
+          "source": "synthetic-daily", "unit": "CNY/share",
+          "observations": {
+            "2026-11-25": {"value": 10, "available_at": "2026-11-25T15:30:00+08:00"},
+            "2026-11-26": {"value": 11, "available_at": "2026-11-26T15:30:00+08:00"},
+            "2026-11-27": {"value": 12, "available_at": "2026-11-27T15:30:00+08:00"}
+          }
+        },
+        "volume": {
+          "source": "synthetic-daily", "unit": "shares",
+          "observations": {
+            "2026-11-25": {"value": 0, "available_at": "2026-11-25T15:30:00+08:00"},
+            "2026-11-27": {"value": 500, "available_at": "2026-11-27T15:30:00+08:00"}
+          }
+        },
+        "total_shares": {
+          "source": "synthetic-capital", "unit": "shares",
+          "observations": {
+            "2026-11-25": {"value": 10000, "available_at": "2026-11-25T09:00:00+08:00"},
+            "2026-11-26": {"value": 10000, "available_at": "2026-11-26T09:00:00+08:00"}
+          }
+        },
+        "net_profit": {"failure": "source_timeout"}
+      }
+    },
+    "513300": {
+      "exchange": "SSE", "security_type": "etf", "listing": "2026-11-25",
+      "fields": {
+        "etf_close": {
+          "source": "synthetic-etf", "unit": "CNY/unit",
+          "observations": {
+            "2026-11-25": {"value": 1, "available_at": "2026-11-25T07:30:00Z"},
+            "2026-11-26": {"value": 1.01, "available_at": "2026-11-26T07:30:00Z"},
+            "2026-11-27": {"value": 1.02, "available_at": "2026-11-27T07:30:00Z"}
+          }
+        }
+      }
+    }
+  }
+}

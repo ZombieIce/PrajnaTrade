@@ -311,6 +311,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     if not discovery_only:
+        from prajna_core.data.field_catalog import PACKAGES, PURPOSES
+
+        diagnose = commands.add_parser("diagnose", help="Inspect daily market fields offline")
+        diagnose.add_argument("--fields", nargs="+", help="Specific field names")
+        diagnose.add_argument("--package", choices=tuple(PACKAGES))
+        diagnose.add_argument("--sample", type=Path, help="Local synthetic field evidence JSON")
+        diagnose.add_argument("--symbols", nargs="+", help="Symbols in the sample")
+        diagnose.add_argument("--purpose", choices=PURPOSES)
+        diagnose.add_argument("--start", help="First sample date, YYYY-MM-DD (requires --end)")
+        diagnose.add_argument("--end", help="Last sample date, YYYY-MM-DD (requires --start)")
         calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
@@ -402,9 +412,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
     try:
-        if args.command != "calendar":
+        if args.command not in {"calendar", "diagnose"}:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
-        if args.command == "calendar":
+        if args.command == "diagnose":
+            from prajna_core.data.field_diagnostics import diagnose_fields
+
+            report = diagnose_fields(
+                args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
+            )
+        elif args.command == "calendar":
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)

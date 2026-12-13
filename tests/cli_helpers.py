@@ -352,3 +352,12 @@ def round_validate_argv(
         "--snapshot-store", str(snapshots), "--round-id", round_id,
         "--version-id",
     ]
+
+
+def offline_env(tmp_path: Path) -> dict[str, str]:
+    # A network attempt fails the process even if the CLI would catch the error.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os, sys\n"
+        "sys.addaudithook(lambda event, args: os._exit(86) if event.startswith('socket.') else None)\n"
+    )
+    return {"PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}

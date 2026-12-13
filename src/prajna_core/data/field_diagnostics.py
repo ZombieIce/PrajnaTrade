@@ -1,0 +1,185 @@
+"""Read-only, use-scoped diagnostics. This is not a source or a version publisher."""
+
+import json
+from datetime import date, datetime, time
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.data import DateRange
+from prajna_core.contracts.schema import number
+from prajna_core.data.calendar_preview import (
+    check_calendar,
+    check_listing,
+    settlement_bound,
+    unique_sample_keys,
+)
+from prajna_core.data.field_catalog import FIELDS, catalog
+
+
+def _coverage(days: list[str], present: list[str]) -> str:
+    if not present:
+        return "UNAVAILABLE"
+    if days == present:
+        return "READY"
+    return "STALE" if days[:len(present)] == present else "PARTIAL"
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _plausible(key: str, value: object, symbol: str) -> bool:
+    unit = FIELDS[key].unit
+    if key == "calendar":
+        return value is True
+    if key == "security":
+        return value == symbol
+    if unit == "flag":
+        return type(value) is bool
+    if unit == "classification":
+        return _text(value)
+    if unit == "index_codes":
+        return isinstance(value, list) and all(map(_text, value)) and len(set(value)) == len(value)
+    if unit in {"shares", "units"}:
+        return type(value) is int and (value >= 0 if key.endswith("volume") else value > 0)
+    try:
+        amount = number(value, key)
+    except (ValueError, OverflowError):
+        return False
+    if key in {"net_profit", "operating_cash_flow", "pe", "pb", "ps"}:
+        return True
+    if key in {"amount", "etf_amount", "dividend", "turnover", "bonus_ratio", "total_assets"}:
+        return amount >= 0
+    return amount > 0
+
+
+def _row_checks(key: str, symbol: str, row: dict, cutoff: datetime, source: str) -> dict:
+    if (not isinstance(row, dict) or "value" not in row
+            or row.keys() - {"value", "available_at", "reference"}):
+        return {"structure": False}
+    try:
+        timely = legacy_v1.evidence_instant(row.get("available_at"), "available_at") <= cutoff
+    except (ValueError, OverflowError):
+        timely = False
+    checks = {
+        "structure": True, "market_plausibility": _plausible(key, row["value"], symbol),
+        "time_leakage": timely,
+    }
+    if "reference" in row:
+        ref = row["reference"]
+        checks["cross_source"] = (
+            isinstance(ref, dict) and ref.keys() == {"source", "value"}
+            and _text(ref["source"]) and ref["source"] != source
+            and _plausible(key, ref["value"], symbol) and ref["value"] == row["value"]
+        )
+    return checks
+
+
+def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: str, instant: datetime) -> dict:
+    field = FIELDS[key]
+    failure = field.reserved_reason
+    if not failure and key not in ("calendar", "security", "suspended"):
+        if (field.package == "etf") != (security["security_type"] == "etf"):
+            failure = "incompatible_security_type"
+    evidence = {} if failure else security["fields"].get(key, {})
+    if not isinstance(evidence, dict):
+        failure, evidence = "structure", {}
+    if evidence.keys() == {"failure"} and evidence["failure"] in ("source_timeout", "rate_limit", "not_authorized"):
+        failure = evidence["failure"]
+    elif evidence and (evidence.keys() != {"source", "unit", "observations"}
+                       or not _text(evidence.get("source")) or evidence.get("unit") != field.unit
+                       or not isinstance(evidence.get("observations"), dict)):
+        failure = "structure"
+    observations = evidence.get("observations", {})
+    if not isinstance(observations, dict):
+        observations = {}
+    present = [day for day in days if day in observations]
+    missing = [day for day in days if day not in observations]
+    availability = "RESERVED" if field.reserved_reason else _coverage(days, present)
+    checks = dict.fromkeys(("structure", "market_plausibility", "time_leakage", "cross_source"))
+    checks["history_completeness"] = {
+        "READY": "PASS", "PARTIAL": "WARNING", "STALE": "WARNING",
+    }.get(availability, "BLOCKED")
+    if failure == "structure":
+        checks["structure"] = "BLOCKED"
+    rejected = {}
+    if not failure:
+        for day in present:
+            cutoff = (datetime.combine(date.fromisoformat(day), time(15, 31), legacy_v1.CN_TZ)
+                      if purpose == "decision" else instant)
+            for check, ok in _row_checks(key, symbol, observations[day], cutoff, evidence["source"]).items():
+                if not ok:
+                    checks[check] = "BLOCKED"
+                    rejected.setdefault(day, []).append(check)
+                elif checks[check] is None:
+                    checks[check] = "PASS"
+    failure = failure or (None if days else "no_settled_sessions")
+    if not failure and purpose not in field.uses:
+        failure = "unsupported_purpose"
+    quality = "BLOCKED" if failure or rejected else checks["history_completeness"]
+    usable = [day for day in present if not failure and day not in rejected]
+    reason = failure or next((issues[0] for issues in rejected.values()), None)
+    if field.reserved_reason:
+        recovery = "await_verified_source_do_not_fetch"
+    elif quality == "PASS":
+        recovery = "none"
+    else:
+        recovery = {
+            "unsupported_purpose": "restrict_to_allowed_uses",
+            "incompatible_security_type": "select_matching_security_fields",
+            "no_settled_sessions": "check_listing_calendar_and_cutoff",
+            "time_leakage": "restore_timely_evidence",
+            "cross_source": "reconcile_sources_without_splicing",
+            "structure": "verify_schema_and_units",
+            "market_plausibility": "verify_original_values",
+        }.get(reason, "supply_verified_missing_sessions")
+    return {
+        "availability": availability, "quality": quality,
+        "source": evidence.get("source") if failure != "structure" else None,
+        "checks": checks, "rejected_dates": rejected, "available_through": usable[-1] if usable else None,
+        "missing_dates": missing, "affected_dates": sorted(set(days) - set(usable)),
+        "reason": reason or ("missing_sessions" if missing else None),
+        "impact": {"PASS": "complete", "WARNING": "subset_only", "BLOCKED": "do_not_use"}[quality],
+        "recovery": recovery,
+    }
+
+
+def diagnose_fields(sample: Path | None, names: list[str] | None, package: str | None,
+                    symbols: list[str] | None, purpose: str | None, start: str | None, end: str | None) -> dict:
+    report = catalog(names, package)
+    if sample is None:
+        if symbols or purpose or start is not None or end is not None:
+            raise ValueError("Range, symbol and purpose diagnostics require --sample")
+        return report
+    data = json.loads(sample.read_text(encoding="utf-8"), object_pairs_hook=unique_sample_keys)
+    if not isinstance(data, dict) or data.get("data_kind") != "synthetic":
+        raise ValueError("Expected synthetic diagnostic evidence")
+    calendar = data.get("calendar")
+    coverage = check_calendar(calendar)
+    interval = coverage if start is None and end is None else DateRange(start, end)
+    if interval.start < coverage.start or interval.end > coverage.end:
+        raise ValueError("Requested dates outside the sample calendar")
+    purpose = purpose or "decision"
+    securities = data.get("securities")
+    if not isinstance(securities, dict) or not securities:
+        raise ValueError("Expected a nonempty securities map")
+    if symbols and (len(symbols) != len(set(symbols)) or set(symbols) - securities.keys()):
+        raise ValueError("Expected distinct symbols in the sample")
+    instant, bound = settlement_bound(data.get("as_of"))
+    sessions = {exchange: [day for day in sorted(calendar) if exchange in calendar[day] and day <= bound]
+                for exchange in ("SSE", "SZSE")}
+    results, assessed = {}, {}
+    for symbol in symbols or securities:
+        security = securities[symbol]
+        if not isinstance(security, dict) or not isinstance(security.get("fields"), dict):
+            raise ValueError("Expected security and fields map")
+        exchange, listing = check_listing(symbol, security, calendar)
+        days = [day for day in sessions[exchange] if max(listing, interval.start) <= day <= interval.end]
+        assessed[symbol] = days
+        results[symbol] = {key: _diagnose(key, symbol, security, days, purpose, instant) for key in report["fields"]}
+    return {
+        **report, "scope": "field_diagnostics", "data_kind": "synthetic", "symbols": results,
+        "query_interval": interval.to_json(), "as_of": instant.isoformat(), "purpose": purpose,
+        "latest_settled_by_exchange": {k: v[-1] if v else None for k, v in sessions.items()},
+        "assessed_sessions": assessed, "formal_validation_eligible": False,
+    }

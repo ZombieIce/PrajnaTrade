@@ -3,21 +3,16 @@
 import json
 
 import pytest
-from cli_helpers import module_cli, repo_root
+from cli_helpers import module_cli, offline_env, repo_root
 
 SAMPLE = repo_root() / "examples/calendar-synthetic.json"
 WEEKEND = "2026-11-29T18:00:00+08:00"
 
 
 def test_calendar_does_not_lose_whole_pool_omissions_or_infer_halts(tmp_path):
-    # A network attempt fails the process even if the CLI would catch the error.
-    (tmp_path / "sitecustomize.py").write_text(
-        "import os, sys\n"
-        "sys.addaudithook(lambda event, args: os._exit(86) if event.startswith('socket.') else None)\n"
-    )
     run = module_cli(
         "prajna_core.data", "calendar", "--sample", SAMPLE, "--as-of", WEEKEND,
-        cwd=tmp_path, env={"PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"},
+        cwd=tmp_path, env=offline_env(tmp_path),
     )
     assert run.returncode == 0, run.stderr or run.stdout
     assert [path.name for path in tmp_path.iterdir()] == ["sitecustomize.py"]
