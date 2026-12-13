@@ -74,17 +74,31 @@ def check_source_license(package):
             raise ValueError(f"Expected a non-secret {name} identifier")
 
 
-def check_local_origin(manifest: dict, source: str | None, license_reference: str | None) -> None:
+# Identities reserved by checked-in cn-daily-v1 examples, not a heuristic
+# over provider names. The fixture license never grants market-data rights.
+_FIXTURE_SOURCES = frozenset({"fixture-bars", "prajna-invented-intervals", "prajna-synthetic-fixture", "synthetic-etf"})
+
+
+def check_local_origin(
+    manifest: dict, source: str | None, license_reference: str | None, expected_data_kind: str | None,
+) -> None:
     """Compare the manual operator's pins. This is not authentication or a license grant."""
     origin = manifest["source"], manifest["license"]["reference"]
+    synthetic = manifest["data_kind"] == "synthetic"
+    if not synthetic and (origin[0].casefold() in _FIXTURE_SOURCES or origin[1].casefold() == "fixture-v1"):
+        raise ValueError("A reserved synthetic fixture source or license cannot be used for real or replay data")
+    if expected_data_kind is not None and expected_data_kind != manifest["data_kind"]:
+        raise ValueError("Expected --expect-data-kind to match the package")
     if any(value.casefold() in {"unknown", "none", "null", "unverified", "na", "not_authorized"}
            for value in origin):
         raise ValueError("Expected named source and license identifiers, not placeholders")
-    if manifest["data_kind"] == "synthetic" and source is None and license_reference is None:
+    if synthetic and source is None and license_reference is None:
         return
     if (source, license_reference) != origin:
         raise ValueError("Expected --source and --license-reference matching the package")
-    if manifest["data_kind"] != "synthetic":
+    if not synthetic:
+        if expected_data_kind is None:
+            raise ValueError("Provide --expect-data-kind for real or replay files")
         collected = package_instant(manifest["collected_at"], "collected_at")
         if collected > datetime.now(legacy_v1.CN_TZ):
             raise ValueError("Future collected_at: verify the package and the operator clock")

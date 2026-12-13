@@ -35,7 +35,7 @@ def test_selected_offline_initialization_and_pinned_readback(tmp_path):
     ]
     assert list(report["packs"]) == ["daily"]
     (shard,) = report["packs"]["daily"]
-    assert shard["status"] == "recorded"
+    assert shard["status"] == "recorded" and "source_assurance" not in shard
     assert shard["available_through"] == "2026-11-26"
     assert shard["latest_settled"] == "2026-11-27"
     assert shard["first_observation"] == "2026-11-25"
@@ -51,7 +51,9 @@ def test_selected_offline_initialization_and_pinned_readback(tmp_path):
         env=offline_env(tmp_path),
         cwd=tmp_path,
     )
-    assert json.loads(follow.stdout)["source"] == "synthetic-daily"
+    display = json.loads(follow.stdout)
+    assert display["source"] == "synthetic-daily"
+    assert display["source_assurance"] == "declaration_only"
 
 
 def _run(root, capsys, *args, catalog=CATALOG, code=0):

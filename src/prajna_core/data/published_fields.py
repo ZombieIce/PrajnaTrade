@@ -65,7 +65,7 @@ def diagnose_published(root: Path, version: str, names, package, symbols, purpos
         "units", "pack", "convention", "source_sha256s", "parent_version",
     ) if key in manifest}
     publication["source_assurance"] = SOURCE_ASSURANCE
-    report.update(status="completed", version_id=version, publication=publication)
+    report.update(status="completed", version_id=version, publication=publication, quality_scope="field_evidence_only")
     securities = {item["symbol"]: {**item, "fields": {}} for item in rows["securities"]}
     for item in securities.values():
         applicable = daily_fields(item["security_type"], selected) if daily else selected

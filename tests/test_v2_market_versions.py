@@ -279,7 +279,8 @@ def test_direct_library_reserves_workspace_names_before_creating_anything(tmp_pa
 def test_local_source_pins_do_not_change_identity_or_prove_supplier_rights(tmp_path, capsys):
     original = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:])
     pinned = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:],
-                         "--source", "prajna-synthetic-fixture", "--license-reference", "fixture-v1")
+                         "--source", "prajna-synthetic-fixture", "--license-reference", "fixture-v1",
+                         "--expect-data-kind", "synthetic")
     assert pinned == original
     assert pinned["source_assurance"] == "declaration_only"
     version = pinned["version_id"]
@@ -287,6 +288,7 @@ def test_local_source_pins_do_not_change_identity_or_prove_supplier_rights(tmp_p
     report = data_report(tmp_path, capsys, "diagnose", "--version", version, "--symbols", "513300",
                          "--fields", "etf_close", "--purpose", "decision")
     assert report["version_id"] == version
+    assert report["quality_scope"] == "field_evidence_only"
     for key in ("source_assurance", "package_sha256", "source", "license", "collected_at", "units"):
         assert report["publication"][key] == pinned[key]
     assert report["symbols"]["513300"]["etf_close"]["available_through"] == "2026-11-25"
@@ -303,7 +305,11 @@ def test_local_declarations_cannot_supply_operator_pins(tmp_path, capsys, kind, 
 
     # Malformed claims on an invented fixture, never real evidence.
     path = tmp_path / "untrusted.json"
-    path.write_text(json.dumps(dict(json.loads(SAMPLE.read_text()), data_kind=kind)))
+    packet = json.loads(SAMPLE.read_text())
+    if kind != "synthetic":
+        packet.update(data_kind=kind, source="operator-fixture-source")
+        packet["license"]["reference"] = "operator-archive-case"
+    path.write_text(json.dumps(packet))
     error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:], *pins, code=2)
     assert "--source" in error["error"] and "--license-reference" in error["error"]
     assert "version_id" not in error and error["data_kind"] == "unverified"
@@ -396,9 +402,48 @@ def test_duplicate_archive_links_block_publication_reuse_and_consumption(tmp_pat
 def test_operator_pins_do_not_justify_a_future_collection_claim(tmp_path, capsys):
     # A deliberately impossible claim about a synthetic file, not a replay sample.
     packet = json.loads(SAMPLE.read_text())
-    packet.update(data_kind="replay", collected_at="9999-12-30T12:00:00+08:00")
+    packet.update(data_kind="replay", source="operator-fixture-source", collected_at="9999-12-30T12:00:00+08:00")
+    packet["license"]["reference"] = "operator-archive-case"
     path = tmp_path / "future.json"
     path.write_text(json.dumps(packet))
     report = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
-                         "--source", "prajna-synthetic-fixture", "--license-reference", "fixture-v1", code=2)
+                         "--source", "operator-fixture-source", "--license-reference", "operator-archive-case",
+                         "--expect-data-kind", "replay", code=2)
     assert "collected_at" in report["error"] and "version_id" not in report
+
+
+@pytest.mark.parametrize("kind,source,reference", [
+    ("real", "prajna-synthetic-fixture", "operator-archive-id"),
+    ("replay", "external-operator-record", "fixture-v1"),
+    ("real", "SYNTHETIC-ETF", "operator-archive-id"),
+    ("replay", "prajna-invented-intervals", "operator-archive-id"),
+    ("real", "fixture-bars", "operator-archive-id"),
+])
+def test_reserved_fixture_origin_cannot_be_published_as_nonsynthetic(tmp_path, capsys, kind, source, reference):
+    from prajna_core.data.market_versions import archived_pack
+
+    # Contradictory metadata on an invented packet; this is not a real/replay dataset.
+    packet = json.loads(SAMPLE.read_text())
+    packet.update(data_kind=kind, source=source)
+    packet["license"]["reference"] = reference
+    path = tmp_path / "relabelled.json"
+    path.write_text(json.dumps(packet))
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
+                        "--source", source, "--license-reference", reference, "--expect-data-kind", kind, code=2)
+    assert "synthetic fixture" in error["error"] and error["data_kind"] == "unverified"
+    assert "version_id" not in error
+    assert archived_pack(tmp_path / "PrajnaData", error["package_sha256"]) is None
+
+
+@pytest.mark.parametrize("kind,expected", [("synthetic", "replay"), ("real", None), ("replay", "real")])
+def test_operator_kind_expectation_is_separate_from_source_and_license(tmp_path, capsys, kind, expected):
+    packet = json.loads(SAMPLE.read_text())
+    packet.update(data_kind=kind, source="operator-fixture-source")
+    packet["license"]["reference"] = "operator-archive-case"
+    path = tmp_path / "mismatched-kind.json"
+    path.write_text(json.dumps(packet))
+    expectation = ["--expect-data-kind", expected] if expected else []
+    error = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path, path)[3:],
+                        "--source", "operator-fixture-source", "--license-reference", "operator-archive-case",
+                        *expectation, code=2)
+    assert "--expect-data-kind" in error["error"] and "version_id" not in error

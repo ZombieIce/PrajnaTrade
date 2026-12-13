@@ -178,7 +178,7 @@ def test_minimal_file_checks_the_same_local_origin_but_version_never_accepts_new
     from prajna_core.data.cli import main
 
     request = _request(tmp_path)
-    pins = ["--source", "synthetic-etf", "--license-reference", "fixture-v1"]
+    pins = ["--expect-data-kind", "synthetic", "--source", "synthetic-etf", "--license-reference", "fixture-v1"]
     assert main([*request, *_file(SAMPLE), *pins]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["source_assurance"] == "declaration_only"

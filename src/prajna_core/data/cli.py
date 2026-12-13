@@ -482,6 +482,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                                  help="Independent source ID (required with real/replay --file)")
             command.add_argument("--license-reference", action=_SingleSourceOption,
                                  help="Independent archival license ID (required with real/replay --file)")
+            command.add_argument("--expect-data-kind", choices=("synthetic", "replay", "real"), action=_SingleSourceOption,
+                                 help="Expected label from the operator record (required with real/replay --file)")
         if name == "import-daily":
             command.add_argument("--file", type=Path, required=True, action=root_option)
             command.add_argument("--sha256", required=True, action=root_option, help="Independent package SHA-256")
@@ -690,7 +692,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         elif args.command in {"import-daily", "version", "minimal-etf", "build-daily", "read-build",
                               "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
             from prajna_core.data.market_storage import validate_market_roots
-            from prajna_core.data.market_versions import import_daily, version_report
+            from prajna_core.data.market_versions import (
+                SOURCE_ASSURANCE,
+                import_daily,
+                version_report,
+            )
 
             validate_market_roots(roots)
 
@@ -735,12 +741,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 from prajna_core.data.minimal_etf import minimal_etf
 
                 report = minimal_etf(roots.data, args.symbol, args.file, args.sha256, args.version,
-                                     source=args.source, license_reference=args.license_reference)
+                                     source=args.source, license_reference=args.license_reference,
+                                     expected_data_kind=args.expect_data_kind)
             elif args.command == "import-daily":
                 report = import_daily(roots.data, args.file, args.sha256, source=args.source,
-                                      license_reference=args.license_reference)
+                                      license_reference=args.license_reference, expected_data_kind=args.expect_data_kind)
             else:
                 report = version_report(roots.data, args.version)
+
+            # Presentation only: never change a pack's persisted receipt or its digest.
+            if args.command in {"import-daily", "minimal-etf", "version"} and report["status"] == "recorded":
+                report["source_assurance"] = SOURCE_ASSURANCE
         elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 

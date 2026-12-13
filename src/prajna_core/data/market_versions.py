@@ -195,8 +195,7 @@ SOURCE_ASSURANCE = "declaration_only"
 
 def _report(manifest: dict, version_id: str) -> dict:
     return {**{k: v for k, v in manifest.items() if k != "partitions"},
-            "version_id": version_id, "status": "recorded", "source_assurance": SOURCE_ASSURANCE,
-            "formal_validation_eligible": False}
+            "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
 
 
 def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False,
@@ -238,7 +237,8 @@ def version_report(data_root: Path, version_id: str) -> dict:
 
 def import_daily(data_root: Path, path: Path, expected_sha256: str, *,
                  etf_symbols: frozenset[str] | None = None,
-                 source: str | None = None, license_reference: str | None = None) -> dict:
+                 source: str | None = None, license_reference: str | None = None,
+                 expected_data_kind: str | None = None) -> dict:
     lake = market_lake(data_root, create=True)
     actual = None
     try:
@@ -250,7 +250,7 @@ def import_daily(data_root: Path, path: Path, expected_sha256: str, *,
         if actual != expected_sha256:
             raise ValueError("Daily package SHA-256 mismatch")
         manifest, rows = decode_daily(raw)
-        check_local_origin(manifest, source, license_reference)
+        check_local_origin(manifest, source, license_reference, expected_data_kind)
         # Minimal archives the original bytes. Check the same decode before any
         # publication, never reopen a preflighted file or stash extra instruments.
         if etf_symbols is not None:

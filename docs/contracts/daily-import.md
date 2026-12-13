@@ -31,20 +31,24 @@ An ordinary security list alone does not qualify.
 ## Manual import and migration
 
 For a **real or replay file**, obtain the expected source ID, private archive
-license reference and exact file digest separately from the untrusted file.
+license reference, data kind and exact file digest separately from the
+untrusted file.
 Confirm that the license covers this package, purpose and retention. If any
 are unknown, stop. Do not copy these values from a response, hash arbitrary
 bytes as approval or supply secret tokens. The manual operator command is:
 
 ```bash
 prajna-data import-daily --workspace "$ws" --file "$package" --sha256 "$expected_sha256" \
-  --source "$expected_source" --license-reference "$archive_license_id"
+  --source "$expected_source" --license-reference "$archive_license_id" --expect-data-kind "$expected_kind"
 ```
 
-Older manual file commands for real/replay must add **both** named pins:
-a package-only declaration was not a comparison against the operator's
-expectations. Neither pin is required for an invented synthetic fixture;
-if supplied, both must match, even on reuse. Use each option once, without
+Older manual file commands for real/replay must add the three explicit
+expectations. A matching hash does not check the operator's intended source,
+license or data kind. None is required for an invented synthetic fixture;
+if supplied, the kind must match, and source and license must be supplied and
+match together, even on reuse. The checked-in daily fixture sources and
+the `fixture-v1` license reference are reserved for `synthetic`: changing the
+package label and restating it on the command line cannot promote a fixture. Use each option once, without
 abbreviation. A non-synthetic collection cannot postdate the operator clock.
 An unknown placeholder such as `unknown` or `unverified` is not a reference.
 The same rules apply to [minimal-etf file imports](minimal-etf.md).
@@ -53,7 +57,8 @@ The pins are checks, **not** proof of authenticity, independence or rights.
 The version binds the original package, not the invocation. No change to v1
 bytes, version identity or reads of previous versions; `version` and `diagnose`
 do not ask for new pins or assert they were provided historically.
-`source_assurance: declaration_only` distinguishes what the version proves
+`source_assurance: declaration_only` is a display field, not an archived
+claim or a change to existing pack receipts and IDs. It distinguishes what the version proves
 from any additional acquisition evidence. The local route neither fetches
 data nor replaces #319's separately trusted producer and acquisition receipts.
 A reported `real` label is not a trust upgrade.
@@ -119,7 +124,7 @@ fallback to latest. An amended package creates a separate version.
 Trusted operator APIs in `prajna_core.data.market_versions` take the external
 **PrajnaData** root, not its market subdirectory:
 
-- `import_daily(data_root, path, expected_sha256, source=..., license_reference=...)`
+- `import_daily(data_root, path, expected_sha256, source=..., license_reference=..., expected_data_kind=...)`
   returns the operator report. The same manual origin rules apply.
   `read_import_rejection(data_root, rejection_id)` verifies a rejection.
 - `read_market_version(data_root, version_id)` returns `(manifest, rows)` after
