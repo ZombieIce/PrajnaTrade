@@ -38,7 +38,7 @@ def _quotes(root, version, day, cutoff, securities):
     }
     spans, today = {}, {}
     for _, date, rows in audit_partitions(
-        root, version, start, day, tables={"daily"}, with_clocks=True,
+        root, version, start, day, tables={"daily"}, with_clocks=True, use_threads=False,
     ):
         for row in rows:
             symbol = row["symbol"]
@@ -88,8 +88,10 @@ def read_directory(data_root: Path, version_id: str, *, day: str, as_of: str) ->
     _, bound = settlement_bound(as_of)
     if day != cutoff.date().isoformat() or day > bound:
         raise ValueError("Expected the session's own settled Shanghai cutoff")
+    # Keep both short-lived reads serial. On macOS, Arrow 26 can hang in
+    # ThreadPool::Shutdown after the CLI has already produced its output.
     version, rows = read_market_version(
-        data_root, version_id, interval=DateRange(day, day), with_clocks=True,
+        data_root, version_id, interval=DateRange(day, day), with_clocks=True, use_threads=False,
         columns={"calendar": None, "securities": None, "status": None},
     )
     if version.get("directory_basis") != "historical_intervals":

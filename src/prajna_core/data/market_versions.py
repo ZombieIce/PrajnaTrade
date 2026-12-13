@@ -141,7 +141,7 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
-    with_clocks: bool = False,
+    with_clocks: bool = False, use_threads: bool = True,
 ) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
     lake = market_lake(data_root)
@@ -162,7 +162,7 @@ def read_market_version(
             _verify_part(lake, part)
             continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
-        table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected)
+        table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected, use_threads=use_threads)
         if wanted is not None and part["table"] != "calendar":
             table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
         batch = table.to_pylist()
@@ -316,7 +316,7 @@ def load_build(data_root: Path, build_id: str) -> dict:
     return manifest
 
 
-def audit_partitions(data_root, manifest, start, end, *, tables=None, with_clocks=False):
+def audit_partitions(data_root, manifest, start, end, *, tables=None, with_clocks=False, use_threads=True):
     """After preflight decode only overlapping daily or sparse event partitions."""
     lake = market_lake(data_root)
     for part in manifest["partitions"]:
@@ -325,7 +325,7 @@ def audit_partitions(data_root, manifest, start, end, *, tables=None, with_clock
             continue
         if name == "observations" or start <= day <= end:
             raw = _checked(lake, "daily_parquet", part["sha256"])
-            rows = pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist()
+            rows = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=use_threads).to_pylist()
             if with_clocks and "clock_id" in part:
                 _attach_clocks(lake, part, rows)
             if name == "observations":
