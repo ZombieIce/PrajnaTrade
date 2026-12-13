@@ -7,6 +7,7 @@ from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview
+from prajna_core.factor.labels import label_preview
 from prajna_core.factor.python import prepare_python, run_python
 from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
 from prajna_core.factor.shapes import shape_preview
@@ -28,6 +29,8 @@ def _run(args):
                                basis="auto" if args.basis is None else args.basis,
                                purpose="decision" if args.purpose is None else args.purpose)
         return shape_preview(aligned, "Asset" if args.shape is None else args.shape)
+    if args.command == "labels":
+        return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
     if args.command == "resume":
         return resume_study(roots, args.study, strategy_id=args.for_strategy)
@@ -60,6 +63,10 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    labels = commands.add_parser("labels", allow_abbrev=False)
+    labels.register("action", None, SingleSourceOption)
+    labels.add_argument("--workspace")
+    labels.add_argument("--request", metavar="JSON", required=True)
     align = commands.add_parser("align", allow_abbrev=False)
     align.register("action", None, SingleSourceOption)
     align.add_argument("--workspace")

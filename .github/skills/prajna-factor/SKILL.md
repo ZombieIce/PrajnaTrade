@@ -36,6 +36,13 @@ may run it (see below).
    for the synthetic preview. Keep its null reasons and synthetic label;
    never present it as research evidence or a change to a pinned study.
 
+For a [synthetic Discovery label comparison](../../../docs/contracts/factor-labels.md)
+use `labels --request JSON` with a Discovery-only calendar and explicit
+`discovery_end`. Compare the T+1 open proxy with statistical controls,
+report horizon-specific clipping, missing reasons, return basis, costs
+and maturity. Never treat a proxy as a fill, use labels in a decision,
+or extend the calendar into Validation.
+
 Report `definition_pinned` as **not computed / Untested**. Pinning does not
 open a data cycle, run a formula, verify dependency availability, access
 Validation, authorize a decision or simulate an account. Do not expose the
