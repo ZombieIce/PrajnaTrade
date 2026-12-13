@@ -12,6 +12,7 @@ from prajna_core.adapters.baostock_collector import (
     collect_sdk,
 )
 from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import check_local_origin, daily_units
@@ -175,39 +176,54 @@ def _permission(report, args):
     return license_info
 
 
+def _checked(issue, check, *args):
+    try:
+        return check(*args)
+    except AcquisitionRejected:
+        raise
+    except ValueError:
+        raise AcquisitionRejected(issue) from None
+
+
 def _inspect(plan, raw, collected):
     try:
         return normalize_sdk(plan, raw, collected)
     except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
-        raise ValueError(
-            "Rejected SDK fields, identity, interval, status or units; inspect provider"
-        ) from None
+        raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
 
 
 def acquire_daily(roots, args):
     """A producer for exactly one daily shard, not Standard/Full completeness."""
-    report = _plan(args)
+    report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
-    license_info = _permission(report, args)
+    license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, _permission, report, args)
     if args.mode == "preview":
         return report
     if args.mode == "check-isolation":
         if license_info or plan["fixture_sha256"]:
-            raise ValueError("Isolation check requires no files or grant")
+            raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
         return collect_sdk(roots, report, probe=True)
     request_id = digest({"plan": plan, "license": license_info})
-    cached = acquired_version(roots.data, request_id) if license_info else None
+    cached = None
+    if license_info:
+        cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
     if cached:
         collected = cached["collected_at"]
-        raw = archived_pack(roots.data, cached["acquisition"]["capture_sha256"])
+        raw = _checked(
+            AcquisitionIssue.ARCHIVE_REJECTED, archived_pack, roots.data,
+            cached["acquisition"]["capture_sha256"],
+        )
         if not raw or (
             plan["fixture_sha256"] and sha256(raw).hexdigest() != plan["fixture_sha256"]
         ):
-            raise ValueError("Missing or altered capture")
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
     elif args.mode == "offline":
         return {**report, "status": "partial", "reason": "no_authorized_exact_handoff"}
     else:
-        raw = _fixture(roots, args, plan) if plan["fixture_sha256"] else collect_sdk(roots, report)
+        if plan["fixture_sha256"]:
+            raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
+        else:
+            raw = collect_sdk(roots, report)
         if raw is None:
             return report
         collected = datetime.now(legacy_v1.CN_TZ).isoformat()
@@ -238,7 +254,7 @@ def acquire_daily(roots, args):
             or cached["source"] != plan["source"]
             or cached["data_kind"] != plan["data_kind"]
         ):
-            raise ValueError("Archived handoff mismatch; restore exact evidence")
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
         version = cached
     else:
         scope = {

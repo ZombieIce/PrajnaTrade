@@ -13,6 +13,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import check_local_origin, decode_daily
@@ -267,7 +268,7 @@ def acquired_version(data_root: Path, request_id: str) -> dict | None:
     if version_id is None:
         return None
     if not _object(market_lake(data_root), _key("daily_versions", version_id)).exists():
-        raise ValueError(f"Incomplete acquisition publication: missing pinned version {version_id}; no fetch")
+        raise AcquisitionRejected(AcquisitionIssue.PUBLICATION_INCOMPLETE)
     version = version_report(data_root, version_id)
     if version.get("acquisition", {}).get("request_id") != request_id:
         raise ValueError("Acquisition binding points to a different request")

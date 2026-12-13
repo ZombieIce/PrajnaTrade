@@ -884,7 +884,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        report = {"status": "error", "stage": args.command, "error": str(error)}
+        if args.command == "acquire-daily":
+            from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+
+            reason = AcquisitionIssue.UNKNOWN
+            if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
+                reason = error.issue
+        else:
+            reason = str(error)
+        report = {"status": "error", "stage": args.command, "error": reason}
     print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii="display_labels" not in report))
     return EXIT_CODES.get(report["status"], 2)
 

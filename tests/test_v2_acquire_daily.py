@@ -232,6 +232,81 @@ def test_mainboard_retry_requires_both_time_and_unambiguous_transport_evidence(
     assert not (tmp_path / "PrajnaData").exists()
 
 
+def test_mainboard_private_roots_must_be_isolated(tmp_path, capsys, monkeypatch):
+    _controlled_worker(monkeypatch, lambda *a, **kw: pytest.fail("must not launch a worker"))
+    report = _run(
+        tmp_path, capsys, MAIN, "--execute", "--strategies-root", "/usr/lib", code=2,
+    )
+    assert report["error"] == "isolation_unavailable"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "failure", [ValueError("worker_incomplete"), OSError("private marker"), RuntimeError("private marker")]
+)
+def test_mainboard_unknown_exception_cannot_supply_a_diagnosis(tmp_path, capsys, monkeypatch, failure):
+    from prajna_core.data.cli import main
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    _controlled_worker(monkeypatch, fail)
+    assert main(["acquire-daily", "--workspace", str(tmp_path), *MAIN, "--execute"]) == 2
+    output = capsys.readouterr()
+    assert not output.err
+    assert json.loads(output.out) == {"status": "error", "stage": "acquire-daily", "error": "unknown"}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    ("returncode", "output", "expected"),
+    [
+        (1, b"{}\n", "worker_incomplete"),
+        (0, b"truncated", "worker_incomplete"),
+        (0, b"not-json\n", "worker_envelope_invalid"),
+        (0, b"\xff\n", "worker_envelope_invalid"),
+        (0, b"[]\n", "worker_envelope_invalid"),
+        (0, b'{"requests":true}\n', "worker_count_invalid"),
+        (0, b'{"requests":34}\n', "worker_count_invalid"),
+        (0, b'{"requests":1}\ninvalid', "worker_transfer_rejected"),
+    ],
+)
+def test_mainboard_worker_rejection_is_a_closed_diagnosis(
+    tmp_path, capsys, monkeypatch, returncode, output, expected
+):
+    import subprocess
+
+    def respond(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, returncode, output, stderr=b"private marker")
+
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
+    assert report == {"status": "error", "stage": "acquire-daily", "error": expected}
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_mainboard_verified_transfer_can_fail_normalization(tmp_path, capsys, monkeypatch):
+    import subprocess
+    from hashlib import sha256
+
+    def respond(argv, *, input, **kwargs):
+        raw = b'{"unexpected":"private marker"}'
+        header = {
+            "plan_id": json.loads(input)["plan_id"],
+            "requests": 4,
+            "size": len(raw),
+            "sha256": sha256(raw).hexdigest(),
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(header).encode() + b"\n" + raw)
+
+    _controlled_worker(monkeypatch, respond)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=2)
+    assert report == {
+        "status": "error", "stage": "acquire-daily", "error": "normalization_rejected"
+    }
+    assert not (tmp_path / "PrajnaData").exists()
+
+
 def test_mainboard_rejects_conflicting_transport_evidence_in_worker_header(
     tmp_path, capsys, monkeypatch
 ):
@@ -278,6 +353,8 @@ def test_fixture_has_distinct_origin_pins_and_publication_gate(tmp_path, capsys)
     assert report["data_kind"] == "synthetic" and report["requests"] == 0
     assert report["reason"] == "archive_permission_required"
     assert report["coverage"]["counts"] == {"daily": 6, "status": 6, "securities": 3, "calendar": 2}
+    missing = _run(tmp_path, capsys, args, "--execute", code=2)
+    assert missing["error"] == "fixture_rejected"
     assert report["coverage"]["first_observation"] == DATES[0]
     assert report["coverage"]["available_through"] == DATES[1]
     assert report["coverage"]["missing_sessions"] == 0
@@ -350,7 +427,7 @@ def test_exact_permission_pinned_before_publish_and_cache_replay(tmp_path, capsy
     wrong = _run(
         tmp_path, capsys, args, "--execute", "--synthetic-sdk", packet, *pins[:-1], "f" * 64, code=2
     )
-    assert "plan" in wrong["error"] and not (tmp_path / "PrajnaData").exists()
+    assert wrong["error"] == "permission_rejected" and not (tmp_path / "PrajnaData").exists()
     accepted = _run(tmp_path, capsys, args, "--execute", "--synthetic-sdk", packet, *pins)
     assert accepted["status"] == "recorded" and accepted["data_kind"] == "synthetic"
     assert_hex(accepted["receipt_id"])
@@ -380,7 +457,8 @@ def test_exact_permission_pinned_before_publish_and_cache_replay(tmp_path, capsy
     assert diagnosed["publication"]["collected_at"] == cached["collected_at"]
     lake = tmp_path / "PrajnaData" / "market_data"
     (lake / "daily_sources" / args[-1][:2] / args[-1]).write_bytes(b"changed")
-    _run(tmp_path, capsys, args, "--offline", *pins, code=2)
+    altered = _run(tmp_path, capsys, args, "--offline", *pins, code=2)
+    assert altered["error"] == "archive_rejected"
     data_report(tmp_path, capsys, "version", "--version", accepted["version_id"], code=2)
 
 
@@ -503,6 +581,7 @@ def test_unusable_capture_never_crosses_archive_gate(tmp_path, capsys, fault):
         *_pin(tmp_path, capsys, args),
         code=2,
     )
+    assert report["error"] == "normalization_rejected"
     assert "version_id" not in report
     assert not (tmp_path / "PrajnaData").exists()
 
@@ -525,7 +604,7 @@ def test_reject_damaged_worker_handoff_without_any_writes(tmp_path, capsys, monk
 
     monkeypatch.setattr(subprocess, "run", malformed)
     report = _run(tmp_path, capsys, ETF, "--execute", code=2)
-    assert "integrity" in report["error"]
+    assert report["error"] == "worker_transfer_rejected"
     assert not (tmp_path / "PrajnaData").exists()
 
 
@@ -611,10 +690,11 @@ def test_bad_scope_or_ambiguous_permission_stops_before_requests(tmp_path, capsy
         MAIN[0:3] + ("2024-05-08",) + MAIN[4:],
         MAIN[:-4] + ("--profile", "minimal") + MAIN[-2:],
     ):
-        _run(tmp_path, capsys, invalid, "--preview", code=2)
+        failure = _run(tmp_path, capsys, invalid, "--preview", code=2)
+        assert failure["error"] == "plan_rejected"
     plan = _run(tmp_path, capsys, ETF, "--preview")
     for license_ref in ("unknown", "fixture-v1", "unverified"):
-        _run(
+        failure = _run(
             tmp_path,
             capsys,
             ETF,
@@ -625,6 +705,7 @@ def test_bad_scope_or_ambiguous_permission_stops_before_requests(tmp_path, capsy
             plan["plan_id"],
             code=2,
         )
+        assert failure["error"] == "permission_rejected"
     _run(tmp_path, capsys, ETF, "--execute", "--archive-reference", "reviewed-id", code=2)
     miss = _run(tmp_path, capsys, ETF, "--offline", code=3)
     assert miss["requests"] == 0 and "version_id" not in miss
@@ -1046,9 +1127,10 @@ def test_interrupted_write_after_durable_pin_cannot_refetch_or_publish(
         return original(lake, payload, path)
 
     monkeypatch.setattr(legacy_v1, "archive_raw", stop_before_payload)
-    _run(
+    interrupted = _run(
         tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins, code=2
     )
+    assert interrupted["error"] == "unknown"
     lake = tmp_path / "PrajnaData" / "market_data"
     assert len(list((lake / "daily_acquisition_commits").glob("*/*"))) == 1
     assert not (lake / "daily_sources").exists() and not (lake / "daily_versions").exists()
@@ -1056,7 +1138,9 @@ def test_interrupted_write_after_durable_pin_cannot_refetch_or_publish(
     again = _run(
         tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins, code=2
     )
-    assert "Incomplete acquisition publication" in again["error"] and "no fetch" in again["error"]
+    assert again == {
+        "status": "error", "stage": "acquire-daily", "error": "publication_incomplete"
+    }
     data_report(tmp_path, capsys, "storage", "backup", "--to", tmp_path / "backup", code=2)
     assert not (tmp_path / "backup").exists()
     assert not (lake / "daily_sources").exists() and not (lake / "daily_versions").exists()

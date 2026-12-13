@@ -88,9 +88,9 @@ Under the writer lock, write the immutable witness for the exact version
 after the version is durable. If the version and all its bytes already
 exist, rerun with the same active grant to verify and recover its exact ID
 without networking, even with no lookup link or run receipt. A crash after
-the witness but before a full version instead reports `Incomplete acquisition
-publication` with the pinned ID before any source request. Use `version
---version <ID>` to check a complete candidate. If an independently
+the witness but before a full version reports `publication_incomplete`
+before any source request. Obtain the pinned ID from the private witness
+and use `version --version <ID>` to check a complete candidate. If an independently
 verified exact backup exists, restore it in a new private workspace with
 [storage](daily-storage.md) and repeat `--offline`. Otherwise leave the
 request blocked; do not delete the witness or bypass it. These are durable
@@ -221,6 +221,26 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   Retry the same narrow task after resolving the cause. On corruption
   restore exact evidence. An incomplete attempt does not replace a version.
 
+
+### Exit 2 diagnostics
+
+After argument parsing, an `acquire-daily` error report contains only
+`{"status":"error","stage":"acquire-daily","error":"<code>"}`.
+The code identifies the rejecting check. It cannot establish a provider
+cause. Exception text, worker output and private identifiers are omitted.
+
+| Code | Check |
+|---|---|
+| `plan_rejected`, `permission_rejected`, `fixture_rejected` | Request scope, archive confirmation or synthetic input, respectively |
+| `isolation_unavailable` | Private roots overlap interpreter libraries or the isolation probe failed |
+| `worker_incomplete` | Worker exit, missing frame separator or frame size limit |
+| `worker_envelope_invalid` | Header cannot be decoded as a JSON object |
+| `worker_count_invalid` | Missing, non-integer or out-of-range request count |
+| `worker_transfer_rejected` | Missing payload or failed envelope, length, digest or plan check |
+| `normalization_rejected` | SDK capture rejected during normalization |
+| `archive_rejected` | Existing archive failed verification. Restore exact evidence |
+| `publication_incomplete` | Pinned version missing. Follow the recovery procedure above |
+| `unknown` | Unclassified error, including unexpected I/O failures |
 
 ### Volatile transport progress
 

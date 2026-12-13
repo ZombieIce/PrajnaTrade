@@ -12,6 +12,7 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.schema import canonical_json
 
 ETF_ATTEMPT_SECONDS = 35
@@ -241,7 +242,7 @@ def _probe(request):
                     or peer.recv(1) != b"!"
                     or result.stderr != b"prajna-acquire-progress-v1 terminal 0 0\n"
                 ):
-                    raise ValueError("Source isolation unavailable")
+                    raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE)
     return {
         "sdk_probe": result.stdout.decode("ascii"),
         "progress_channel": "verified",
@@ -267,13 +268,16 @@ def _attempt(request, query_limit):
         return "timeout", None, None, progress, False
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
-        raise ValueError("Acquisition worker did not complete")
-    response = json.loads(header)
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_INCOMPLETE)
+    try:
+        response = json.loads(header)
+    except ValueError:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_ENVELOPE_INVALID) from None
     if not isinstance(response, dict):
-        raise ValueError("Invalid acquisition response")
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_ENVELOPE_INVALID)
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
-        raise ValueError("Invalid source request count")
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     progress, proven = _progress_summary(result.stderr, plan, query_limit, count)
     error = response.get("error")
     if isinstance(error, str) and error in _FAILURES and not raw:
@@ -298,7 +302,7 @@ def _attempt(request, query_limit):
         "plan_id": request["plan_id"],
         "requests": count,
     }:
-        raise ValueError("Acquisition transfer integrity mismatch")
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     return None, raw, count, progress, False
 
 
@@ -323,7 +327,7 @@ def collect_sdk(roots, report, *, probe=False):
             private.resolve().is_relative_to(p) or p.is_relative_to(private.resolve())
             for p in libraries
         ):
-            raise ValueError("Interpreter libraries cannot overlap private roots")
+            raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE)
     with tempfile.TemporaryDirectory(prefix="daily-source-") as directory:
         canary = Path(directory) / "protected"
         canary.write_text("isolation probe")
