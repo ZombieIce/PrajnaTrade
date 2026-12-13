@@ -209,9 +209,9 @@ def _bar(row, etf, available):
             raise ValueError("Inconsistent turnover")
 
 
-def _records(package, name, collected):
+def _records(package, name, collected, *, allow_empty=False):
     records = package.pop(name)
-    if not isinstance(records, list) or not records:
+    if not isinstance(records, list) or (not records and not allow_empty):
         raise ValueError(f"Expected nonempty {name} records")
     seen = {}
     fields = _BAR if name == "daily" else _FLAGS
@@ -270,16 +270,16 @@ def transient_daily_rows(candidate: dict) -> dict:
     collected = package_instant(candidate["collected_at"], "collected_at")
     check_calendar(candidate["calendar"])
     _identities(candidate["securities"], candidate["calendar"], collected, False)
-    return _daily_rows(candidate.copy(), collected)
+    return _daily_rows(candidate.copy(), collected, allow_empty=True)
 
 
-def _daily_rows(package, collected):
+def _daily_rows(package, collected, *, allow_empty=False):
     calendar, securities = package["calendar"], package["securities"]
     kinds = {item["security_type"] for item in securities.values()}
     if package["units"] != daily_units(kinds, historical="directory_basis" in package):
         raise ValueError("Expected exact catalog units for the included security types")
-    daily = _records(package, "daily", collected)
-    status = _records(package, "status", collected)
+    daily = _records(package, "daily", collected, allow_empty=allow_empty)
+    status = _records(package, "status", collected, allow_empty=allow_empty)
     if "directory_basis" in package:
         _trade_evidence(securities, daily, status)
     for key, row in daily.items():

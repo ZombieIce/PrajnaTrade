@@ -199,27 +199,30 @@ def source_assurance(manifest):
     return "synthetic_capture" if manifest["data_kind"] == "synthetic" else "isolated_public_sdk"
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
-    """Locate only an exact immutable handoff, never the newest observation."""
+def acquisition_link(data_root: Path, request_id: str) -> str | None:
+    """Read one direct request binding, without listing other manifests."""
     sha256_text(request_id, "request_id")
     if not (data_root / "market_data").exists():
         return None
-    versions = market_lake(data_root) / "daily_versions"
-    safe_directory(versions)
-    if not versions.exists():
+    lake = market_lake(data_root)
+    path = _object(lake, _key("daily_acquisitions", request_id))
+    if not path.exists():
         return None
-    match = None
-    for folder in versions.iterdir():
-        safe_directory(folder)
-        for path in folder.iterdir():
-            if len(path.name) != 64 or path.name[:2] != folder.name:
-                continue
-            manifest = read_version_manifest(data_root, path.name)
-            if manifest.get("acquisition", {}).get("request_id") == request_id:
-                if match is not None:
-                    raise ValueError("Ambiguous acquisition; pin a version")
-                match = version_report(data_root, path.name)
-    return match
+    raw = read_local_packet(path, "acquisition link")
+    if len(raw) != 64:
+        raise ValueError("Malformed acquisition link; restore the exact evidence")
+    return sha256_text(raw.decode("ascii"), "acquisition version ID")
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Verify an exact published handoff, never the newest observation."""
+    version_id = acquisition_link(data_root, request_id)
+    if version_id is None:
+        return None
+    version = version_report(data_root, version_id)
+    if version.get("acquisition", {}).get("request_id") != request_id:
+        raise ValueError("Acquisition link points to a different request")
+    return version
 
 
 def _report(manifest: dict, version_id: str) -> dict:
@@ -351,17 +354,27 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
     version_id = digest(manifest)
     commit = _key("daily_versions", version_id)
     with legacy_v1.writer_lock(lake):
-        if _object(lake, commit).exists():
-            return version_report(data_root, version_id)
+        request_id = None
         if capture is not None:
             handoff = manifest["acquisition"]
-            if acquired_version(data_root, handoff["request_id"]):
-                raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
-            _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
-        _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
-        for fingerprint, blob in blobs.items():
-            _archive(lake, _key("daily_parquet", fingerprint), blob)
-        _archive(lake, commit, canonical_json(manifest).encode("ascii"))
+            request_id = handoff["request_id"]
+            if existing := acquired_version(data_root, request_id):
+                if existing["version_id"] != version_id:
+                    raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
+                return existing
+        if _object(lake, commit).exists():
+            version_report(data_root, version_id)
+        else:
+            if capture is not None:
+                _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
+            _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
+            for fingerprint, blob in blobs.items():
+                _archive(lake, _key("daily_parquet", fingerprint), blob)
+            _archive(lake, commit, canonical_json(manifest).encode("ascii"))
+        if request_id:
+            # Fully durable version first, then the operator lookup (commit
+            # point for acquisition). No half-version or unrelated lookup.
+            _archive(lake, _key("daily_acquisitions", request_id), version_id.encode("ascii"))
     return _report(manifest, version_id)
 
 
@@ -456,6 +469,7 @@ def publish_range(data_root, base, patch, calendar, start, end, checked_through,
         "partitions": parts,
         "counts": counts,
     }
+    manifest.pop("acquisition", None)
     version_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
         _archive(lake, _key("daily_parquet", fingerprint), blob)

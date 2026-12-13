@@ -12,6 +12,7 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.market_versions import (
+    acquisition_link,
     market_lake,
     read_pack_receipt,
     read_version_manifest,
@@ -26,7 +27,7 @@ from prajna_core.workspace.upgrade import safe_directory
 # A prefix is not authority to copy or remove a user's files.
 _OBJECTS = frozenset({
     "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
-    "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
+    "daily_rejections", "daily_acquisitions", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
 })
 
 
@@ -67,6 +68,9 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
                 if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
                     temporary[key] = fingerprint
                 elif path.name == fingerprint and shard.name == fingerprint[:2]:
+                    files[key] = fingerprint
+                elif (group.name == "daily_acquisitions" and re.fullmatch("[0-9a-f]{64}", path.name)
+                      and shard.name == path.name[:2]):
                     files[key] = fingerprint
                 else:
                     raise ValueError("Hash mismatch in daily market storage")
@@ -111,9 +115,15 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),
         }
-    comparisons = {}
+    comparisons, acquisitions = {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
     for key in files:
+        if key.parts[0] == "daily_acquisitions" and re.fullmatch("[0-9a-f]{64}", key.name):
+            version_id = require("daily_versions", acquisition_link(root, key.name))
+            version = read_version_manifest(root, version_id)
+            if version.get("acquisition", {}).get("request_id") != key.name:
+                raise ValueError("Invalid acquisition link")
+            acquisitions[key.name] = version_id
         if key.name != files[key]:  # Not a content-addressed publication.
             continue
         if key.parts[0] == "pack_receipts":
@@ -147,7 +157,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                                  for p in version["partitions"] if "clock_id" in p],
             }
     return {
-        "cycle_inputs": cycles, "comparison_inputs": comparisons,
+        "cycle_inputs": cycles, "comparison_inputs": comparisons, "acquisition_inputs": acquisitions,
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
         "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",
     }

@@ -336,6 +336,7 @@ def test_held_stock_turnover_and_nonretrospective_clock(tmp_path, capsys):
     from prajna_core.data.market_versions import read_market_version
 
     packet = _board()
+    packet["bars"][DATES[-1]]["rows"][0][2:6] = ["9", "9", "9", "9"]
     packet["bars"][DATES[-1]]["rows"][0][7:12] = ["0", "0", "3", "", "0"]
     args = _args(tmp_path, packet, MAIN)
     report = _run(
@@ -350,7 +351,8 @@ def test_held_stock_turnover_and_nonretrospective_clock(tmp_path, capsys):
     version = report["version_id"]
     manifest, rows = read_market_version(tmp_path / "PrajnaData", version)
     assert rows["daily"][0]["turnover"] == "0.0025"
-    assert rows["daily"][1]["volume"] == 0 and rows["daily"][1]["turnover"] is None
+    assert len(rows["daily"]) == 1
+    assert report["coverage"]["halt_price_placeholders"] == 1
     assert rows["status"][1]["suspended"] is True
     assert all(
         r["available_at"] == manifest["collected_at"] for r in rows["daily"] + rows["status"]
@@ -446,4 +448,256 @@ def test_documented_synthetic_capture_is_reproducible():
 
     raw = (repo_root() / "examples" / "sdk-daily-synthetic.json").read_bytes()
     assert raw == (json.dumps(_invented(), sort_keys=True, separators=(",", ":")) + "\n").encode()
-    assert sha256(raw).hexdigest() == "08b77a51cf1f23cab5a49cb39b33160a00664087b523837e7c1c7b9fe0954e16"
+    assert (
+        sha256(raw).hexdigest()
+        == "08b77a51cf1f23cab5a49cb39b33160a00664087b523837e7c1c7b9fe0954e16"
+    )
+
+
+def test_reuse_does_not_read_unrelated_manifest_and_minimal_keeps_origin(tmp_path, capsys):
+    tables = _invented()
+    args = _args(tmp_path, tables)
+    pins = _pin(tmp_path, capsys, args)
+    first = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins
+    )
+    tables["bars"][FUNDS[0]]["rows"][0][3] = "12"
+    other = _args(tmp_path, tables)
+    second = _run(
+        tmp_path,
+        capsys,
+        other,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, other),
+    )
+    manifest = tmp_path / "PrajnaData" / "market_data" / "daily_versions"
+    bad = second["version_id"]
+    (manifest / bad[:2] / bad).write_text("invalid")
+    cached = _run(tmp_path, capsys, args, "--offline", *pins)
+    assert cached["requests"] == 0 and cached["version_id"] == first["version_id"]
+    projected = data_report(
+        tmp_path, capsys, "minimal-etf", "--symbol", "511260", "--version", cached["version_id"]
+    )
+    assert projected["source_assurance"] == "synthetic_capture"
+    assert list(projected["securities"]) == ["511260"] and "acquisition" not in projected
+
+
+def test_halt_requires_consistent_zero_and_flat_reference_prices(tmp_path, capsys):
+    tables = _invented()
+    tables["bars"][FUNDS[0]]["rows"][0][7:11] = ["0", "0", "3", "0"]
+    args = _args(tmp_path, tables)
+    _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+        code=2,
+    )
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_halt_reference_must_match_previous_actual_trade_not_exchange_preclose(tmp_path, capsys):
+    data = _invented()
+    # Placeholders report 9, previous actual close 9; exchange reference at
+    # the halt row differs and must not be used instead.
+    rows = data["bars"][FUNDS[0]]["rows"]
+    rows[1][2:] = ["9", "9.0", "9.00", "9", "8", "0", "0", "3", "0"]
+    args = _args(tmp_path, data)
+    ready = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    assert ready["coverage"]["halt_price_placeholders"] == 1
+    assert ready["coverage"]["missing_sessions"] == 1
+    assert ready["coverage"]["unverified_halt_reference_rows"] == 0
+    rows[1][2:6] = ["8", "8", "8", "8"]
+    wrong = _args(tmp_path, data)
+    _run(
+        tmp_path,
+        capsys,
+        wrong,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, wrong),
+        code=2,
+    )
+
+
+def test_worker_rejects_echo_and_page_conflicts_before_capture(tmp_path, capsys, monkeypatch):
+    # Exercise the pinned SDK result-state interface without network, then
+    # feed the worker's return envelope to the ordinary operator CLI.
+    import subprocess
+    from types import SimpleNamespace
+    from prajna_core.adapters import _baostock_worker as worker
+
+    result = SimpleNamespace(
+        fields=["code"],
+        error_code="0",
+        error_msg="",
+        method="query_stock_basic",
+        code="sz.511260",
+        code_name="",
+        user_id="anonymous",
+        cur_page_num="1",
+        per_page_count="2000",
+        data=[["sh.511260"]],
+    )
+
+    def source(**kwargs):
+        return result
+
+    source.__name__ = "query_stock_basic"
+
+    def relay(*args, **kwargs):
+        count = {"requests": 0}
+        try:
+            worker._query(count, source, "code", code="sh.511260")
+        except worker._Blocked as exc:
+            count["error"] = str(exc)
+        return subprocess.CompletedProcess(args[0], 0, json.dumps(count).encode() + b"\n")
+
+    monkeypatch.setattr(subprocess, "run", relay)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    report = _run(tmp_path, capsys, ETF, "--execute", code=3)
+    assert report["reason"] == "response_echo_mismatch"
+    result.code = "sh.511260"
+    result.per_page_count = "500"
+    assert _run(tmp_path, capsys, ETF, "--execute", code=3)["reason"] == "invalid_page"
+    result.per_page_count = "2000"
+    result.data = [["sh.511260"]] * 2000
+    assert _run(tmp_path, capsys, ETF, "--execute", code=3)["reason"] == "invalid_page"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_acquisition_link_transfers_with_backup_and_fails_closed_on_repoint(tmp_path, capsys):
+    args = _args(tmp_path, _invented())
+    pins = _pin(tmp_path, capsys, args)
+    prior = _run(
+        tmp_path, capsys, args, "--execute", "--synthetic-sdk", tmp_path / "invented", *pins
+    )
+    backup = tmp_path / "backup"
+    snapshot = data_report(tmp_path, capsys, "storage", "backup", "--to", backup)
+    assert snapshot["acquisition_inputs"] == {prior["request_id"]: prior["version_id"]}
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    data_report(
+        restored,
+        capsys,
+        "storage",
+        "restore",
+        "--from",
+        backup,
+        "--sha256",
+        snapshot["snapshot_sha256"],
+    )
+    match = _run(restored, capsys, args, "--offline", *pins)
+    assert match["requests"] == 0 and match["version_id"] == prior["version_id"]
+    assert (
+        match["capture_sha256"] == prior["capture_sha256"]
+        and match["collected_at"] == prior["collected_at"]
+    )
+    request = prior["request_id"]
+    link = restored / "PrajnaData" / "market_data" / "daily_acquisitions" / request[:2] / request
+    link.write_text("a" * 64)
+    _run(restored, capsys, args, "--execute", *pins, code=2)
+    # Repointing the request does not modify the original version.
+    assert (
+        data_report(restored, capsys, "version", "--version", prior["version_id"])["status"]
+        == "recorded"
+    )
+
+
+def test_unanchored_halt_placeholder_is_reported_but_not_a_bar(tmp_path, capsys):
+    data = _invented()
+    data["bars"][FUNDS[0]]["rows"][0][2:] = ["9", "9", "9", "9", "8", "0", "0", "3", "0"]
+    args = _args(tmp_path, data)
+    report = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+    )
+    assert report["coverage"]["unverified_halt_reference_rows"] == 1
+    assert report["coverage"]["counts"]["daily"] == 5
+    assert report["coverage"]["counts"]["status"] == 6
+
+
+def test_only_halted_etfs_report_untradable_coverage_without_publishing(tmp_path, capsys):
+    tables = _invented()
+    for table in tables["bars"].values():
+        for row in table["rows"]:
+            row[2:] = ["9", "9", "9", "9", "9", "0", "0", "3", "0"]
+    args = _args(tmp_path, tables)
+    report = _run(
+        tmp_path,
+        capsys,
+        args,
+        "--execute",
+        "--synthetic-sdk",
+        tmp_path / "invented",
+        *_pin(tmp_path, capsys, args),
+        code=3,
+    )
+    assert report["reason"] == "no_publishable_daily_rows"
+    assert report["coverage"]["counts"]["daily"] == 0
+    assert report["coverage"]["counts"]["status"] == 6
+    assert report["coverage"]["available_through"] is None
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("fault", [None, "stationary", "changed_capacity", "wrong_method"])
+def test_worker_directory_needs_a_consistent_terminal_page(monkeypatch, fault):
+    from types import SimpleNamespace
+    from prajna_core.adapters import _baostock_worker as worker
+
+    # BaoStock 0.9.4's returned ResultData for an uncoded basic query.
+    result = SimpleNamespace(
+        code="",
+        fields=["code"],
+        error_code="0",
+        error_msg="",
+        user_id="anonymous",
+        method="query_stock_basic",
+        data=[["sh.600000"]] * 2000,
+        cur_page_num="1",
+        per_page_count="2000",
+    )
+
+    def advance():
+        if fault == "changed_capacity":
+            result.per_page_count = "100"
+        if fault == "wrong_method":
+            result.method = "query_trade_dates"
+        if fault != "stationary":
+            result.cur_page_num = "2"
+        result.data = []
+        return False
+
+    result.next = advance
+
+    def query_stock_basic():
+        return result
+
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    count = {"requests": 0}
+    if fault is None:
+        accepted = worker._query(count, query_stock_basic, "code", paged=True)
+        assert accepted["error_code"] == "0" and len(accepted["rows"]) == 2000
+    else:
+        with pytest.raises(worker._Blocked, match="invalid_page"):
+            worker._query(count, query_stock_basic, "code", paged=True)
+    assert count["requests"] == 2

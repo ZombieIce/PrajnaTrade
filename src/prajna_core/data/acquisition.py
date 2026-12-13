@@ -207,6 +207,8 @@ def acquire_daily(roots, args):
     report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
     if not license_info:
         return {**report, "status": "partial", "reason": "archive_permission_required"}
+    if not candidate["daily"]:
+        return {**report, "status": "partial", "reason": "no_publishable_daily_rows"}
     candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
     check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
     normalized = canonical_json(candidate).encode("ascii")

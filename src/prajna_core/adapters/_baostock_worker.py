@@ -174,23 +174,39 @@ def _query(counter, func, columns, *, daily=False, paged=False, **kwargs):
     _status(result)
     if result.fields != columns.split(","):
         raise _Blocked("columns_changed")
-    # SDK.next() can return False on a failed next-page transfer. Verify
-    # page movement even for a terminal empty page or reject the entire shard.
+    fixed_fields = ("code", "frequency", "adjustflag", "start_date", "end_date")
+    # The SDK exposes these from the initial response for the requests
+    # that declare them. Daily All-A has no SDK echo of the day; check
+    # every row against that date in the operator decoder instead.
+    if any(getattr(result, key, None) != kwargs[key] for key in fixed_fields if key in kwargs):
+        raise _Blocked("response_echo_mismatch")
+    if paged and getattr(result, "code", None) != "":
+        raise _Blocked("response_echo_mismatch")
+    # ResultData.next() only refreshes these page fields; initial code,
+    # date range, and column fields are not exposed per later page.
+    capacity = 20000 if daily else 2000
     rows = []
     for page in range(1, 17):
-        if int(result.cur_page_num) != page or not isinstance(result.data, list):
+        if (
+            result.method != func.__name__
+            or result.user_id != "anonymous"
+            or result.cur_page_num != str(page)
+            or result.per_page_count != str(capacity)
+            or not isinstance(result.data, list)
+            or len(result.data) > capacity
+        ):
             raise _Blocked("invalid_page")
         rows.extend(result.data)
-        if len(result.data) < (20000 if daily else 2000):
+        if len(result.data) < capacity:
             break
-        if not paged or len(result.data) != 2000 or page == 16:
+        if not paged or page == 16:
             raise _Blocked("invalid_page")
         result.cur_row_num = len(result.data)
         counter["requests"] += 1
         time.sleep(0.2)
         advanced = result.next()
         _status(result)
-        if int(result.cur_page_num) != page + 1 or advanced != bool(result.data):
+        if result.cur_page_num != str(page + 1) or advanced != bool(result.data):
             raise _Blocked("invalid_page")
     return {"error_code": "0", "fields": result.fields, "rows": rows}
 

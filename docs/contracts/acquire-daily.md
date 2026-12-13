@@ -66,14 +66,16 @@ rights. No bundled real-data grant. No redistribution.
 On subsequent identical runs repeat the currently valid grant and exact
 scope. `--offline` instead of `--execute` refuses a miss without a network
 request. Reuse means **the same historical observation**, not a refresh or
-a claim that the source has not revised history. The operator locates an
-exact request fingerprint by scanning immutable version manifests, verifies
-all source and partition bytes, re-normalizes using the original receipt
-clock, and compares the binding. No fallback to latest. Old local versions
-remain declaration-only; even identical manual packages cannot create the
-acquisition binding. Keep the platform install and operator store trusted.
-Lookup is linear in version manifests, not a full table scan. Storage
-backup uses existing source, version and pack-receipt references.
+a claim that the source has not revised history. The operator reads only the
+exact request's immutable link, verifies the referenced manifest and all
+source and partition bytes, re-normalizes using the original receipt clock,
+and checks the binding. No scan of other manifests or fallback to latest.
+Old local versions remain declaration-only; even identical manual packages
+cannot create the acquisition binding. Keep the platform install and operator
+store trusted. The link is committed after the durable version under the
+existing writer lock. Interruption before that point may leave a complete
+unlinked version, never an alias to incomplete evidence. Backup/restore
+includes the link, its byte digest and its bound market version.
 
 ## Reproduce the offline contract only
 
@@ -137,14 +139,25 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   and [daily market fields](https://www.baostock.com/mainContent?file=DailyUpdates.md)
   use unadjusted flag 3, shares/fund units (not lots), CNY, provider reference
   preclose, stock turnover percent divided by 100, stock ST and suspension
-  separate. Missing bars, zero volume and suspended records are distinct.
+  separate. A halt has zero volume/amount, blank turnover, and either no
+  OHLC or flat OHLC. When uninterrupted in-scope evidence establishes the
+  most recent actual trade, the placeholder must match that close, not the
+  separate exchange reference preclose. Keep the status and report any
+  unverified placeholder reference; never use a halt's placeholder as a
+  daily bar. Missing bars, reported zero volume and suspended records are
+  distinct. A shard without any publishable bars is reported, not published.
   Use the **actual receipt** for availability. The [planned daily release](https://www.baostock.com/mainContent?file=home.md)
   at 17:30 does not prove earlier 15:31 visibility, or any historical
   publication timestamp. [Local export examples](https://www.baostock.com/mainContent?file=localdatafactorInfo.md)
   do not confer blanket archival rights.
 * Up to two serial attempts, 35 s each with 1 s between attempts for
   disconnect/timeout. 0.2 s spacing per data query/page, 32 MiB socket
-  input and serialized capture bounds per attempt. Counts exclude session
+  input and serialized capture bounds per attempt. Verify the pinned SDK's
+  available method/code/frequency/basis/date-range echoes and page number,
+  capacity and final state. Full paginated pages need a verified next page
+  (including an explicitly empty terminal page); a full nonpaged response
+  fails closed. The daily all-A SDK result has no date echo: all rows must
+  match the one planned day. Counts exclude session
   login/logout; timeout with no final count reports null. Rate limits
   pause the source; wait for clearance. No approved alternate, no mixing.
   `non_public_resolution`: system DNS did not yield a public address; stop

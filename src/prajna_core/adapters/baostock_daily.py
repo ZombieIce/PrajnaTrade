@@ -2,7 +2,7 @@
 
 import json
 import re
-from decimal import localcontext
+from decimal import Decimal, localcontext
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import session
@@ -81,10 +81,17 @@ def _bar(candidate, row):
         with localcontext() as context:
             context.prec = 32
             turnover = format(daily_decimal(row["turn"], "turn") / 100, "f")
-    if suspended and all(not row[k] for k in ("open", "high", "low", "close")):
-        if int(row["volume"]) or daily_decimal(row["amount"], "amount") or row.get("turn"):
+    if suspended:
+        prices = [row[k] for k in ("open", "high", "low", "close")]
+        if (
+            int(row["volume"])
+            or daily_decimal(row["amount"], "amount")
+            or row.get("turn")
+            or (any(prices) and len({daily_decimal(price, "close") for price in prices}) != 1)
+        ):
             raise ValueError("Contradictory suspension")
-        return
+        if not any(prices):
+            return
     candidate["daily"].append(
         {
             **identity,
@@ -94,6 +101,51 @@ def _bar(candidate, row):
             "turnover": turnover,
         }
     )
+
+
+def _without_halt_prices(candidate, rows):
+    # Confirm continuity without filling a missing row or enlarging the
+    # query. A flat halt is a source placeholder, never a reported trade.
+    opened = {
+        exchange: {
+            day: index
+            for index, day in enumerate(
+                day for day, markets in sorted(candidate["calendar"].items()) if exchange in markets
+            )
+        }
+        for exchange in ("SSE", "SZSE")
+    }
+    quoted = {(row["date"], row["symbol"]): row for row in rows["daily"]}
+    last = {}
+    placeholders = set()
+    unknown = 0
+    for state in rows["status"]:
+        day, symbol = state["date"], state["symbol"]
+        calendar = opened[candidate["securities"][symbol]["exchange"]]
+        index = calendar[day]
+        prev, price = last.get(symbol, (None, None))
+        if prev != index - 1:
+            price = None
+        bar = quoted.get((day, symbol))
+        if state["suspended"]:
+            if bar is not None:
+                placeholders.add((day, symbol))
+                if price is None:
+                    unknown += 1
+                elif Decimal(bar["close"]) != price:
+                    raise ValueError("Halt placeholder disagrees with preceding actual trade")
+        elif bar is not None and bar["volume"]:
+            price = Decimal(bar["close"])
+        else:
+            price = None
+        last[symbol] = index, price
+    candidate["daily"] = [
+        row for row in candidate["daily"] if (row["date"], row["symbol"]) not in placeholders
+    ]
+    rows["daily"] = [
+        row for row in rows["daily"] if (row["date"], row["symbol"]) not in placeholders
+    ]
+    return len(placeholders), unknown
 
 
 def normalize_sdk(plan, capture, collected_at):
@@ -117,8 +169,11 @@ def normalize_sdk(plan, capture, collected_at):
     else:
         upstream = _board(plan, tables, candidate)
     rows = transient_daily_rows(candidate)
+    halt_prices, unverified_halts = _without_halt_prices(candidate, rows)
     coverage = {
-        **snapshot_summary(candidate, rows),
+        "halt_price_placeholders": halt_prices,
+        "unverified_halt_reference_rows": unverified_halts,
+        **snapshot_summary(candidate, rows, allow_empty=True),
         "counts": {k: len(v) for k, v in rows.items()},
         "zero_volume_rows": sum(row["volume"] == 0 for row in rows["daily"]),
         "suspended_rows": sum(row["suspended"] for row in rows["status"]),

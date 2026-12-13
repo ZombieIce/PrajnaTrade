@@ -760,7 +760,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 report = version_report(roots.data, args.version)
 
             # Presentation only: never change a pack's persisted receipt or its digest.
-            if args.command in {"import-daily", "minimal-etf", "version"} and report["status"] == "recorded":
+            if args.command in {"import-daily", "version"} and report["status"] == "recorded":
                 report["source_assurance"] = source_assurance(report)
         elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment

@@ -19,6 +19,7 @@ _FAILURES = {
     "source_rejected",
     "isolation_unavailable",
     "invalid_page",
+    "response_echo_mismatch",
     "columns_changed",
     "invalid_calendar",
     "no_open_session",
@@ -102,6 +103,8 @@ def _attempt(request):
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
         raise ValueError("Acquisition worker did not complete")
     response = json.loads(header)
+    if not isinstance(response, dict):
+        raise ValueError("Invalid acquisition response")
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise ValueError("Invalid source request count")
