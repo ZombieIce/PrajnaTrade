@@ -28,7 +28,7 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _plausible(key: str, value: object, symbol: str) -> bool:
+def plausible_field(key: str, value: object, symbol: str) -> bool:
     unit = FIELDS[key].unit
     if key == "calendar":
         return value is True
@@ -62,7 +62,7 @@ def _row_checks(key: str, symbol: str, row: dict, cutoff: datetime, source: str)
     except (ValueError, OverflowError):
         timely = False
     checks = {
-        "structure": True, "market_plausibility": _plausible(key, row["value"], symbol),
+        "structure": True, "market_plausibility": plausible_field(key, row["value"], symbol),
         "time_leakage": timely,
     }
     if "reference" in row:
@@ -70,7 +70,7 @@ def _row_checks(key: str, symbol: str, row: dict, cutoff: datetime, source: str)
         checks["cross_source"] = (
             isinstance(ref, dict) and ref.keys() == {"source", "value"}
             and _text(ref["source"]) and ref["source"] != source
-            and _plausible(key, ref["value"], symbol) and ref["value"] == row["value"]
+            and plausible_field(key, ref["value"], symbol) and ref["value"] == row["value"]
         )
     return checks
 

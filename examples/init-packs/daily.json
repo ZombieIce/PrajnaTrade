@@ -1,0 +1,15 @@
+{
+  "schema": "cn-daily-v1",
+  "data_kind": "synthetic",
+  "source": "synthetic-daily",
+  "license": {"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at": "2026-11-28T09:00:00+08:00",
+  "price_basis": "unadjusted",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {"amount":"CNY","calendar":"open_flag","close":"CNY/share","high":"CNY/share","low":"CNY/share","open":"CNY/share","previous_close":"CNY/share","security":"symbol","st":"flag","suspended":"flag","turnover":"ratio","volume":"shares"},
+  "calendar": {"2026-11-25":["SSE","SZSE"],"2026-11-26":["SSE","SZSE"],"2026-11-27":["SSE","SZSE"],"2026-11-28":[]},
+  "securities": {"000066":{"board":"main","delisting":null,"delisting_announced_at":null,"exchange":"SZSE","listing":"2026-11-25","security_type":"stock"}},
+  "daily": [{"amount":"1101.00","available_at":"2026-11-25T15:31:00+08:00","close":"11.99","date":"2026-11-25","high":"12.00","low":"10.00","open":"11.01","previous_close":null,"symbol":"000066","turnover":"0.001","volume":100},{"amount":"0","available_at":"2026-11-26T15:31:00+08:00","close":"11.99","date":"2026-11-26","high":"11.99","low":"11.99","open":"11.99","previous_close":"11.99","symbol":"000066","turnover":"0","volume":0}],
+  "status": [{"available_at":"2026-11-25T09:00:00+08:00","date":"2026-11-25","st":false,"suspended":false,"symbol":"000066"},{"available_at":"2026-11-26T09:00:00+08:00","date":"2026-11-26","st":true,"suspended":false,"symbol":"000066"}]
+}

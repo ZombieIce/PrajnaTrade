@@ -1,0 +1,15 @@
+{
+  "schema": "cn-daily-v1",
+  "data_kind": "synthetic",
+  "source": "synthetic-etf",
+  "license": {"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at": "2026-11-28T09:00:00+08:00",
+  "price_basis": "unadjusted",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {"calendar":"open_flag","etf_amount":"CNY","etf_close":"CNY/unit","etf_high":"CNY/unit","etf_low":"CNY/unit","etf_open":"CNY/unit","etf_previous_close":"CNY/unit","etf_volume":"units","security":"symbol","st":"flag","suspended":"flag"},
+  "calendar": {"2026-11-25":["SSE","SZSE"],"2026-11-26":["SSE","SZSE"],"2026-11-27":["SSE","SZSE"],"2026-11-28":[]},
+  "securities": {"513300":{"board":"etf","delisting":null,"delisting_announced_at":null,"exchange":"SSE","listing":"2026-11-25","security_type":"etf"}},
+  "daily": [{"amount":"1001.00","available_at":"2026-11-25T15:31:00+08:00","close":"1.001","date":"2026-11-25","high":"1.001","low":"1.001","open":"1.001","previous_close":null,"symbol":"513300","turnover":null,"volume":1000}],
+  "status": [{"available_at":"2026-11-25T09:00:00+08:00","date":"2026-11-25","st":null,"suspended":false,"symbol":"513300"},{"available_at":"2026-11-26T09:00:00+08:00","date":"2026-11-26","st":null,"suspended":true,"symbol":"513300"}]
+}

@@ -48,7 +48,7 @@ def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
 
 def _partitions(rows: dict):
     for name, records in rows.items():
-        if name in ("daily", "status"):
+        if name in ("daily", "status", "observations"):
             for day, batch in groupby(records, key=lambda r: r["date"]):
                 yield name, day, list(batch)
         else:
@@ -90,8 +90,26 @@ def _report(manifest: dict, version_id: str) -> dict:
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
 
 
+def read_field_version(data_root: Path, version_id: str) -> tuple[dict, dict]:
+    """Reported snapshots only, not daily Build inputs or reconstructed values."""
+    lake = _lake(data_root)
+    manifest = json.loads(_checked(lake, "daily_versions", version_id))
+    if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-fields-v1":
+        raise ValueError("Expected a field market data version")
+    _checked(lake, "daily_sources", manifest["package_sha256"])
+    rows = {name: [] for name in manifest["counts"]}
+    for part in manifest["partitions"]:
+        raw = _checked(lake, "daily_parquet", part["sha256"])
+        rows[part["table"]].extend(pq.ParquetFile(pa.BufferReader(raw)).read().to_pylist())
+    for row in rows["observations"]:
+        row["value"] = json.loads(row["value"])
+    return manifest, rows
+
+
 def version_report(data_root: Path, version_id: str) -> dict:
-    manifest, _ = read_market_version(data_root, version_id)
+    header = json.loads(_checked(_lake(data_root), "daily_versions", version_id))
+    reader = read_field_version if header.get("schema") == "cn-fields-v1" else read_market_version
+    manifest, _ = reader(data_root, version_id)
     return _report(manifest, version_id)
 
 
@@ -118,6 +136,47 @@ def import_daily(data_root: Path, path: Path, expected_sha256: str) -> dict:
         with legacy_v1.writer_lock(lake):
             _archive(lake, _key("daily_rejections", rejection_id), canonical_json(rejection).encode("ascii"))
         return {**rejection, "rejection_id": rejection_id}
+    return _publish(data_root, lake, raw, manifest, rows)
+
+
+class PackRejected(ValueError):
+    """Only rejected candidates may trigger an alternate source, never corruption of a published version."""
+
+
+def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
+    lake = _lake(data_root, create=True)
+    path = _object(lake, _key("daily_sources", package_sha256))
+    return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
+
+
+def archive_pack_receipt(data_root: Path, receipt: dict) -> str:
+    lake = _lake(data_root, create=True)
+    fingerprint = digest(receipt)
+    with legacy_v1.writer_lock(lake):
+        _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
+    return fingerprint
+
+
+def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
+    return json.loads(_checked(_lake(data_root), "pack_receipts", receipt_id))
+
+
+def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256) -> dict:
+    from prajna_core.data.pack_snapshot import decode_pack
+
+    if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
+        raise PackRejected("Snapshot integrity mismatch")
+    try:
+        manifest, rows, summary = decode_pack(raw, name, source, data_kind, scope_sha256)
+    except (RecursionError, OverflowError, UnicodeError) as error:
+        raise PackRejected("Malformed response") from error
+    except ValueError as error:
+        raise PackRejected(str(error)[:160]) from error
+    lake = _lake(data_root, create=True)
+    return {**_publish(data_root, lake, raw, manifest, rows), **summary}
+
+
+def _publish(data_root, lake, raw, manifest, rows):
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
@@ -131,7 +190,7 @@ def import_daily(data_root: Path, path: Path, expected_sha256: str) -> dict:
     with legacy_v1.writer_lock(lake):
         if _object(lake, commit).exists():
             return version_report(data_root, version_id)
-        _archive(lake, _key("daily_sources", expected_sha256), raw)
+        _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
         for fingerprint, blob in blobs.items():
             _archive(lake, _key("daily_parquet", fingerprint), blob)
         _archive(lake, commit, canonical_json(manifest).encode("ascii"))
