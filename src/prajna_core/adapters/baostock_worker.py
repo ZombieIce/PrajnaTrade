@@ -183,8 +183,26 @@ def _status_reason(result):
     return None if code == "0" else "source_rejected"
 
 
-def capture_result_set(result, columns, *, method, filters, daily=False, advance=None):
-    """Verify supplied SDK state. The optional callback alone may fetch a next page."""
+def _page_number(value):
+    # ResultData exposes decimal page metadata as strings. Treat malformed
+    # SDK state as unverifiable rather than echoing it into a diagnosis.
+    if isinstance(value, str) and value.isascii() and value.isdigit() and 1 <= len(value) <= 5:
+        parsed = int(value)
+        if parsed and str(parsed) == value:
+            return parsed
+    return None
+
+
+def capture_result_set(
+    result, columns, *, method, filters, daily=False, advance=None, on_page_issue=None
+):
+    """Check supplied SDK state; only advance may fetch, and page diagnostics are closed enums."""
+
+    def reject(issue):
+        if on_page_issue is not None:
+            on_page_issue(issue)
+        return None, "invalid_page"
+
     if reason := _status_reason(result):
         return None, reason
     if result.fields != columns.split(","):
@@ -216,25 +234,45 @@ def capture_result_set(result, columns, *, method, filters, daily=False, advance
     capacity = 20000 if daily else 2000
     rows = []
     for page in range(1, 17):
-        if (
-            result.method != method
-            or result.user_id != "anonymous"
-            or result.cur_page_num != str(page)
-            or result.per_page_count != str(capacity)
-            or not isinstance(result.data, list)
-            or len(result.data) > capacity
-        ):
-            return None, "invalid_page"
-        rows.extend(result.data)
-        if len(result.data) < capacity:
+        identity = (getattr(result, "method", None), getattr(result, "user_id", None))
+        if any(not isinstance(value, str) or not value for value in identity):
+            return reject("page_identity_unverifiable")
+        if identity != (method, "anonymous"):
+            return reject("page_identity_mismatch")
+        index = _page_number(getattr(result, "cur_page_num", None))
+        if index is None:
+            return reject("page_index_unverifiable")
+        if index != page:
+            return reject("page_index_mismatch")
+        limit = _page_number(getattr(result, "per_page_count", None))
+        if limit is None:
+            return reject("page_capacity_unverifiable")
+        if limit != capacity:
+            return reject("page_capacity_mismatch")
+        values = getattr(result, "data", None)
+        if not isinstance(values, list):
+            return reject("page_rows_unverifiable")
+        if len(values) > capacity:
+            return reject("page_row_count_exceeds_capacity")
+        rows.extend(values)
+        if len(values) < capacity:
             break
-        if advance is None or page == 16:
-            return None, "invalid_page"
+        if advance is None:
+            return reject("page_continuation_unavailable")
+        if page == 16:
+            return reject("page_limit_reached")
         advanced = advance(result)
         if reason := _status_reason(result):
             return None, reason
-        if result.cur_page_num != str(page + 1) or advanced != bool(result.data):
-            return None, "invalid_page"
+        next_page = _page_number(getattr(result, "cur_page_num", None))
+        if next_page is None:
+            return reject("page_index_unverifiable")
+        if next_page <= page:
+            return reject("page_not_advanced")
+        if next_page != page + 1:
+            return reject("page_index_mismatch")
+        if advanced != bool(getattr(result, "data", None)):
+            return reject("page_advance_inconsistent")
     if row_basis_only:
         if not rows or result.fields.count("adjustflag") != 1:
             return None, "response_echo_mismatch"
@@ -258,6 +296,9 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged=False, 
         begin(int(result.cur_page_num) + 1)
         return result.next()
 
+    def record_page_issue(issue):
+        counter["page_issue"] = issue
+
     begin(1)
     capture, reason = capture_result_set(
         func(**kwargs),
@@ -266,6 +307,7 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged=False, 
         filters=kwargs,
         daily=daily,
         advance=advance if paged else None,
+        on_page_issue=record_page_issue,
     )
     if reason:
         raise _Blocked(reason)

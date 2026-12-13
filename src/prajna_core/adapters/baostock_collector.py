@@ -36,12 +36,29 @@ _PROGRESS_RE = re.compile(
     rb" (0|[1-9][0-9]?) (0|[1-9][0-9]?)"
 )
 _MAX_PROGRESS_BYTES = 4096
+_PAGE_ISSUES = frozenset(
+    {
+        "page_identity_unverifiable",
+        "page_identity_mismatch",
+        "page_index_unverifiable",
+        "page_index_mismatch",
+        "page_not_advanced",
+        "page_capacity_unverifiable",
+        "page_capacity_mismatch",
+        "page_rows_unverifiable",
+        "page_row_count_exceeds_capacity",
+        "page_continuation_unavailable",
+        "page_limit_reached",
+        "page_advance_inconsistent",
+    }
+)
 
 
-def _last_progress(stderr, asset, query_limit):
-    """Ignore ordinary stderr, unsafe shapes and incomplete trailing frames."""
+def _progress_summary(stderr, asset, query_limit):
+    """Keep the last active stage and cleanup separately; reject torn frames."""
+    summary = {"last_observation": None}
     if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
-        return None
+        return summary
     last = None
     # A timeout may interrupt the final line while the pipe is draining.
     for line in stderr.split(b"\n")[:-1]:
@@ -63,8 +80,12 @@ def _last_progress(stderr, asset, query_limit):
                 continue
         if started > query_limit or (last and started < last["queries_started"]):
             continue
-        last = {"role": role, "page": page, "queries_started": started}
-    return last
+        entry = {"role": role, "page": page, "queries_started": started}
+        if role == "terminal":
+            summary["terminal_observation"] = entry
+            break
+        last = summary["last_observation"] = entry
+    return summary
 
 
 def _profile(libraries):
@@ -138,8 +159,8 @@ def _attempt(request, query_limit):
     try:
         result = _launch(request)
     except subprocess.TimeoutExpired as exc:
-        return "timeout", None, None, _last_progress(exc.stderr, asset, query_limit)
-    last = _last_progress(result.stderr, asset, query_limit)
+        return "timeout", None, None, _progress_summary(exc.stderr, asset, query_limit)
+    progress = _progress_summary(result.stderr, asset, query_limit)
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
         raise ValueError("Acquisition worker did not complete")
@@ -149,8 +170,15 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise ValueError("Invalid source request count")
-    if response.get("error") in _FAILURES and not raw:
-        return response["error"], None, count, last
+    error = response.get("error")
+    if isinstance(error, str) and error in _FAILURES and not raw:
+        issue = response.get("page_issue")
+        if error == "invalid_page" and isinstance(issue, str) and issue in _PAGE_ISSUES:
+            progress["page_issue"] = issue
+            last = progress["last_observation"]
+            if last and last["page"] and last["queries_started"] == count:
+                progress["failure_site"] = {k: last[k] for k in ("role", "page")}
+        return error, None, count, progress
     if not raw or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
@@ -158,7 +186,7 @@ def _attempt(request, query_limit):
         "requests": count,
     }:
         raise ValueError("Acquisition transfer integrity mismatch")
-    return None, raw, count, last
+    return None, raw, count, progress
 
 
 def collect_sdk(roots, report, *, probe=False):
@@ -193,12 +221,14 @@ def collect_sdk(roots, report, *, probe=False):
         report["source_progress"] = []
         for attempt in (1, 2):
             report["attempts"] = attempt
-            error, raw, count, last = _attempt(request, report["estimate"]["max_pages_per_attempt"])
+            error, raw, count, progress = _attempt(
+                request, report["estimate"]["max_pages_per_attempt"]
+            )
             report["source_progress"].append(
                 {
                     "attempt": attempt,
                     "outcome": error or "transferred",
-                    "last_observation": last,
+                    **progress,
                 }
             )
             previous = report["requests"]

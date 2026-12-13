@@ -1026,7 +1026,8 @@ def test_timeout_reports_last_safe_stage_of_each_attempt_not_complete_counts(
             b"prajna-acquire-progress-v1 login 0 0\n"
             b"prajna-acquire-progress-v1 calendar 1 1\n"
             b"prajna-acquire-progress-v1 security_directory 1 2\n"
-            b"prajna-acquire-progress-v1 all_a_date_slice 1 3\n",
+            b"prajna-acquire-progress-v1 all_a_date_slice 1 3\n"
+            b"prajna-acquire-progress-v1 terminal 0 3",  # torn cleanup marker
         ]
     )
 
@@ -1121,7 +1122,8 @@ def test_positive_captured_output_unchanged_with_sanitized_progress(tmp_path, ca
         {
             "attempt": 1,
             "outcome": "transferred",
-            "last_observation": {"role": "terminal", "page": 0, "queries_started": 7},
+            "last_observation": None,
+            "terminal_observation": {"role": "terminal", "page": 0, "queries_started": 7},
         }
     ]
     assert not {"version_id", "receipt_id", "capture_sha256"} & report.keys()
@@ -1146,10 +1148,198 @@ def test_terminal_progress_never_substitutes_for_final_result(
     monkeypatch.setattr(subprocess, "run", wait)
     report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
     assert report["reason"] == "timeout" and report["requests"] is None
-    expected = None if oversized else {"role": "terminal", "page": 0, "queries_started": 3}
+    expected = (
+        {}
+        if oversized
+        else {"terminal_observation": {"role": "terminal", "page": 0, "queries_started": 3}}
+    )
     assert report["source_progress"] == [
-        {"attempt": attempt, "outcome": "timeout", "last_observation": expected}
+        {"attempt": attempt, "outcome": "timeout", "last_observation": None, **expected}
         for attempt in (1, 2)
     ]
     assert not {"coverage", "version_id", "receipt_id", "capture_sha256"} & report.keys()
     assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_invalid_page_preserves_substantive_stage_and_separate_cleanup(
+    tmp_path, capsys, monkeypatch
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            b'{"error":"invalid_page","page_issue":"page_not_advanced","requests":3}\n',
+            stderr=(
+                b"prajna-acquire-progress-v1 calendar 1 1\n"
+                b"prajna-acquire-progress-v1 security_directory 2 3\n"
+                b"prajna-acquire-progress-v1 terminal 0 3\n"
+                b"prajna-acquire-progress-v1 all_a_date_slice 1 4\n"  # impossible after cleanup
+            ),
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == "invalid_page" and report["requests"] == 3
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": "invalid_page",
+            "page_issue": "page_not_advanced",
+            "failure_site": {"role": "security_directory", "page": 2},
+            "last_observation": {"role": "security_directory", "page": 2, "queries_started": 3},
+            "terminal_observation": {"role": "terminal", "page": 0, "queries_started": 3},
+        }
+    ]
+    assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize(
+    "observed, expected",
+    [
+        ({"method": None}, "page_identity_unverifiable"),
+        ({"user_id": "synthetic-wrong-scope"}, "page_identity_mismatch"),
+        ({"cur_page_num": "?"}, "page_index_unverifiable"),
+        ({"cur_page_num": "2"}, "page_index_mismatch"),
+        ({"per_page_count": ""}, "page_capacity_unverifiable"),
+        ({"per_page_count": "100"}, "page_capacity_mismatch"),
+        ({"data": {"unexpected": True}}, "page_rows_unverifiable"),
+        ({"data": [["x"]] * 2001}, "page_row_count_exceeds_capacity"),
+        ({"data": [["x"]] * 2000}, "page_continuation_unavailable"),
+    ],
+)
+def test_sdk_page_refusal_uses_fixed_reason_tokens(observed, expected):
+    fields = {
+        "fields": ["code"],
+        "error_code": "0",
+        "error_msg": "",
+        "code": "",
+        "code_name": "",
+        "method": "query_stock_basic",
+        "user_id": "anonymous",
+        "cur_page_num": "1",
+        "per_page_count": "2000",
+        "data": [["sh.600000"]],
+        **observed,
+    }
+    reasons = []
+    table, reason = capture_result_set(
+        SimpleNamespace(**fields),
+        "code",
+        method="query_stock_basic",
+        filters={},
+        on_page_issue=reasons.append,
+    )
+    assert not table and reason == "invalid_page" and reasons == [expected]
+
+
+@pytest.mark.parametrize(
+    "new_index, advanced, rows, expected",
+    [
+        ("1", False, [], "page_not_advanced"),
+        ("3", True, [["x"]], "page_index_mismatch"),
+        ("", False, [], "page_index_unverifiable"),
+        ("2", False, [["x"]], "page_advance_inconsistent"),
+    ],
+)
+def test_advanced_page_diagnostics_distinguish_a_stationary_result_from_a_normal_end(
+    new_index, advanced, rows, expected
+):
+    result = SimpleNamespace(
+        fields=["code"],
+        error_code="0",
+        error_msg="",
+        code="",
+        code_name="",
+        user_id="anonymous",
+        method="query_stock_basic",
+        cur_page_num="1",
+        per_page_count="2000",
+        data=[["x"]] * 2000,
+    )
+
+    def advance(current):
+        current.cur_page_num = new_index
+        current.data = rows
+        return advanced
+
+    reasons = []
+    table, reason = capture_result_set(
+        result,
+        "code",
+        method="query_stock_basic",
+        filters={},
+        advance=advance,
+        on_page_issue=reasons.append,
+    )
+    assert table is None and reason == "invalid_page" and reasons == [expected]
+
+
+@pytest.mark.parametrize(
+    "error, issue",
+    [
+        ("invalid_page", "vendor phrase with sensitive input"),
+        ("invalid_page", {"user": "synthetic fake identity"}),
+        ("rate_limit", "page_not_advanced"),
+    ],
+)
+def test_page_issue_is_only_exposed_as_an_allowed_invalid_page_diagnosis(
+    tmp_path, capsys, monkeypatch, error, issue
+):
+    import subprocess
+
+    def rejected(*args, **kwargs):
+        body = {"error": error, "page_issue": issue, "requests": 1}
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            json.dumps(body).encode() + b"\n",
+            stderr=b"prajna-acquire-progress-v1 calendar 1 1\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", rejected)
+    report = _run(tmp_path, capsys, MAIN, "--execute", code=3)
+    assert report["reason"] == error
+    assert report["source_progress"] == [
+        {
+            "attempt": 1,
+            "outcome": error,
+            "last_observation": {"role": "calendar", "page": 1, "queries_started": 1},
+        }
+    ]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_full_sixteenth_page_still_stops_before_any_seventeenth_page():
+    result = SimpleNamespace(
+        fields=["code"],
+        error_code="0",
+        error_msg="",
+        code="",
+        code_name="",
+        user_id="anonymous",
+        method="query_stock_basic",
+        cur_page_num="1",
+        per_page_count="2000",
+        data=[["x"]] * 2000,
+    )
+    advanced_pages = []
+
+    def advance(current):
+        index = int(current.cur_page_num) + 1
+        advanced_pages.append(index)
+        current.cur_page_num = str(index)
+        return True
+
+    diagnosis = []
+    capture, reason = capture_result_set(
+        result,
+        "code",
+        method="query_stock_basic",
+        filters={},
+        advance=advance,
+        on_page_issue=diagnosis.append,
+    )
+    assert capture is None and reason == "invalid_page" and diagnosis == ["page_limit_reached"]
+    assert advanced_pages == list(range(2, 17))

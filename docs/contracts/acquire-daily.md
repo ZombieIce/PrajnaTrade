@@ -204,9 +204,11 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
 
 The final `--execute` JSON can include `source_progress` for each source
 attempt. The attempt number and parent-observed outcome are separate from
-`last_observation` (null if no trusted frame was available). It holds only
-a stage from the fixed list below, a stage-local page number and the number
-of data-query calls **started** in that attempt:
+`last_observation` (the latest verified non-terminal marker, or null).
+It holds only a stage, a stage-local expected page and the number of
+data-query calls **started** in that attempt. An observed cleanup marker
+appears separately as `terminal_observation` and never replaces the
+last working stage:
 
 | Role | Page |
 |---|---|
@@ -226,9 +228,23 @@ credentials, hashes, prices or exception strings. A torn marker on
 timeout is ignored; prior safe observations remain visible. No progress
 marker is written to the market store or persisted in acquisition receipts.
 
+For an `invalid_page` result, a known cause is reported only as a fixed
+`page_issue` enum: unverifiable or mismatched SDK method/session identity,
+unverifiable or mismatched SDK page index/capacity, a non-advancing page
+or inconsistent advancement result, missing row container, row-count
+overflow, unavailable continuation, or the page limit. The optional
+`failure_site` is the role and attempted page from the last validated
+query-start marker matching the child's final started count. Neither field
+displays the actual echo or unknown exception strings. These checks refer
+to SDK result state; in particular, the all-A route itself sets a local
+page and capacity in the SDK, not a page/date echo from the upstream
+service. That route's query date is checked against returned row dates
+instead.
+
 Use the last observation to locate the next diagnostic step, **not** to
-infer where a network request definitely failed or how many pages arrived.
-Even a terminal marker followed by timeout has no completed transfer.
+infer which network requests reached the endpoint or how many pages
+arrived. Even a terminal marker followed by timeout has no completed
+transfer.
 `transferred` means the child returned a full verified transfer envelope,
 not that normalization, coverage or permission passed. When no final
 count is available, `requests` remains null; neither progress nor partial
