@@ -67,6 +67,61 @@ def _combine(step, reports):
             "overlap_count": len(a & b), "removed": sorted(a - possible)}
 
 
+def _without_halt(step, held):
+    """Membership bounds for attribution only. Change known halts, never missing facts."""
+    members = held.intersection(step["members"])
+    unknown = held.intersection(step["unknown"])
+    reasons = {}
+    if step.get("field") == "suspended":
+        members = set() if step["value"] else held - unknown
+    elif step.get("market") == "cn_main_board_filtered":
+        rejected = step["excluded_by"]
+        reasons = {s: flag for flag, names in rejected.items() if flag != "suspended"
+                   for s in names if s in held}
+        restored = held.intersection(rejected.get("suspended", ())) - reasons.keys()
+        for missing in step["missing"].values():
+            unknown.update(restored.intersection(missing))
+        members.update(restored - unknown)
+    return {"members": members, "unknown": unknown, "reasons": reasons}
+
+
+def removal_reasons(steps, held):
+    """Explain final removals without treating discarded branch vetoes as binding."""
+    if not held:
+        return {}
+    bounds = []
+    for step in steps:
+        if "id" in step:  # A pipeline narrows its immediate predecessor; never rerun a rank.
+            break
+        if "operation" not in step:
+            bounds.append(_without_halt(step, held))
+            continue
+        combined = _combine(step, bounds)
+        left, right = (bounds[i] for i in step["inputs"])
+        reasons = left["reasons"].copy()
+        if step["operation"] in ("union", "intersection"):
+            reasons.update(right["reasons"])
+        else:
+            for symbol in right["members"]:
+                reasons.pop(symbol, None)
+        removed = held - set(combined["members"]) - set(combined["unknown"])
+        combined["reasons"] = {s: cause for s, cause in reasons.items() if s in removed}
+        bounds.append(combined)
+
+    base = steps[len(bounds) - 1]
+    result = bounds[-1]["reasons"]
+    # If the dated set could admit the name without its confirmed halt,
+    # resumption requires another screen. This never changes the actual set.
+    excluded = held - set(base["members"]) - set(base["unknown"])
+    for names in (bounds[-1]["members"], bounds[-1]["unknown"]):
+        result.update(dict.fromkeys(excluded.intersection(names), "suspended"))
+    for stage in steps[len(bounds):]:
+        for cause, names in stage.get("excluded_by", {}).items():
+            reason = "suspended" if stage.get("field") == "suspended" and not stage["value"] else cause
+            result.update(dict.fromkeys(held.intersection(names), reason))
+    return result
+
+
 def _condition(step, inputs, scope):
     compare = {"eq": operator.eq, "lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
     threshold = step["value"]

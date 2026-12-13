@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from cli_helpers import module_cli, offline_env
+from cli_helpers import module_cli, offline_env, repo_root
 from universe_helpers import B_FILTER, SMALL, bind_selection, selection_build, universe_cli
 
 invoke = pytest.fixture(universe_cli)
@@ -11,9 +11,10 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
 def planning(ws, invoke, build, policy, *, name="scheduled", stages=None, base=B_FILTER, **options):
-    pipeline = {"stages": stages or [dict(SMALL, field="close", take=1)], **options}
-    definition = invoke(ws, "create", "--universe", name, "--selection", json.dumps(base),
-                        "--pipeline", json.dumps(pipeline))
+    if stages is None:
+        stages = [dict(SMALL, field="close", take=1)]
+    extra = ["--pipeline", json.dumps({"stages": stages, **options})] if stages else []
+    definition = invoke(ws, "create", "--universe", name, "--selection", json.dumps(base), *extra)
     grant = invoke(ws, "bind", "--universe", name, "--version", definition["version"],
                    "--build", build, "--name", name, "--plan-policy", json.dumps(policy))
     return ["plan", "--name", name, "--cycle", grant["cycle_id"]]
@@ -88,8 +89,6 @@ def test_published_screen_is_latched_but_today_risk_can_veto_on_a_non_update_day
 
 def synthetic_extension(ws, *, next_st=True):
     from hashlib import sha256
-
-    from cli_helpers import repo_root
 
     from prajna_core.data.daily_builds import build_daily
     from prajna_core.data.market_versions import import_daily
@@ -236,8 +235,6 @@ def test_plan_requires_exact_strategy_binding(tmp_path, invoke):
 def test_etf_candidates_do_not_need_a_stock_only_st_flag(tmp_path, invoke):
     from hashlib import sha256
 
-    from cli_helpers import repo_root
-
     from prajna_core.data.daily_builds import build_daily
     from prajna_core.data.market_versions import import_daily
 
@@ -253,3 +250,56 @@ def test_etf_candidates_do_not_need_a_stock_only_st_flag(tmp_path, invoke):
     assert result["intent"]["target_amounts"] == {"513300": 10000}
     halted = invoke(tmp_path, *query, "--date", "2026-11-26", "--held", "513300")
     assert halted["dispositions"]["513300"] == "suspended_wait" and not halted["intent"]
+
+
+MAIN = {"market": "cn_main_board"}
+NO_HALT = {"field": "suspended", "op": "eq", "value": False}
+HALT_FILTER = dict(B_FILTER, exclude=["suspended"])
+
+
+@pytest.mark.parametrize("base,stages", [
+    (HALT_FILTER, []),
+    ({"intersection": [MAIN, NO_HALT]}, []),
+    (MAIN, [{**NO_HALT, "id": "trading", "from": "base"}]),
+])
+@pytest.mark.parametrize("suspended", [True, None])
+def test_halt_removal_is_not_an_exit_after_resumption_until_rescreened(tmp_path, invoke, base, stages, suspended):
+    sample = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
+    sample["status"][3]["suspended"] = suspended
+    build = selection_build(tmp_path, sample=sample)
+    policy = {"amount": 500, "screen": {"dates": ["2024-04-30"]}}
+    query = planning(tmp_path, invoke, build, policy, base=base, stages=stages)
+    held = ["--held", "600083"]
+    halted = invoke(tmp_path, *query, "--date", "2024-04-30", *held)
+    assert halted["dispositions"]["600083"] == ("suspended_wait" if suspended else "missing_wait")
+    resumed = invoke(tmp_path, *query, "--date", "2024-05-06", *held)
+    assert resumed["screen_inputs"]["screen"] == "2024-04-30"
+    assert resumed["selection_unknown"] == ([] if suspended else ["600083"])
+    assert resumed["dispositions"]["600083"] == ("wait_fresh_screen" if suspended else "missing_wait")
+    assert resumed["intent"] is None and not resumed["funds_released"]
+    fresh = planning(tmp_path, invoke, build, {"amount": 500}, name="fresh", base=base, stages=stages)
+    current = invoke(tmp_path, *fresh, "--date", "2024-05-06", *held)
+    assert current["intent"]["target_amounts"]["600083"] == 500
+
+
+@pytest.mark.parametrize("base,expected", [
+    ({"difference": [MAIN, MAIN]}, "membership_exit"),
+    ({"difference": [{"union": [HALT_FILTER, MAIN]}, MAIN]}, "membership_exit"),
+    ({"difference": [MAIN, dict(NO_HALT, value=True)]}, "wait_fresh_screen"),
+    ({"complement": dict(NO_HALT, value=True), "within": MAIN}, "wait_fresh_screen"),
+    ({"intersection": [HALT_FILTER, {"market": "cn_etf"}]}, "membership_exit"),
+])
+def test_disposition_follows_effective_set_not_discarded_halt_trace(tmp_path, invoke, base, expected):
+    build = selection_build(tmp_path)
+    policy = {"amount": 500, "st": "selection", "screen": {"dates": ["2024-04-30"]}}
+    query = planning(tmp_path, invoke, build, policy, base=base, stages=[])
+    result = invoke(tmp_path, *query, "--date", "2024-05-06", "--held", "600083")
+    assert result["dispositions"]["600083"] == expected
+    assert not result["funds_released"]
+    if "union" in base.get("difference", [{}])[0]:
+        audit, = invoke(tmp_path, "export", *query[1:], "--date", "2024-04-30")["days"]
+        assert audit["selection"]["steps"][0]["excluded_by"]["suspended"] == ["000004", "600083"]
+    if expected == "membership_exit":
+        assert result["intent"]["target_amounts"] == {"600083": 0}
+    else:
+        assert result["intent"] is None

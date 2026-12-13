@@ -70,6 +70,13 @@ Do not feed previous planned targets back as if they had filled.
   exclusions include a negative flag condition or a filtered template.
   For complex sets check the expanded policy; one vetoing branch of
   a union need not exclude ST. No implicit override of membership.
+* When a held name was excluded by a confirmed suspension, a later
+  resumption alone does not request an exit. Expect `wait_fresh_screen`
+  until a fresh screen resolves the name. This applies to template flags,
+  equivalent conditions in expressions or stages, and subtracting halted
+  names. Preserve every branch in the audit, but use only effective vetoes:
+  an unrestricted union followed by an independent membership removal
+  still produces a normal exit. An unknown suspension stays `missing_wait`.
 * Independent risk can request exit even if selection is not ready.
   A veto blocks stale buys. A confirmed halt keeps a queued risk exit
   waiting, not sold. Unknown or missing inputs do not liquidate a name.

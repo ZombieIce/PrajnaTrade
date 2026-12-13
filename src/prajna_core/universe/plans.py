@@ -7,6 +7,7 @@ from prajna_core.data.market_versions import read_market_version
 from prajna_core.market.pit import observed_signal_cutoff
 from prajna_core.universe.cycles import checked_universe, selection_evidence
 from prajna_core.universe.schedule import scheduled, visible_policy
+from prajna_core.universe.selection import removal_reasons
 
 
 def _known(projection, day):
@@ -39,20 +40,11 @@ def _retired(data, build, known, day, cutoff, held):
                   if visible_notice(r["delisting_announced_at"], day, cutoff))
 
 
-def _exclusions(evidence):
-    reasons = {}
-    for step in evidence.get("steps", []):
-        for cause, symbols in step.get("excluded_by", {}).items():
-            for symbol in symbols:
-                reasons[symbol] = cause
-    return reasons
-
-
 def _targets(policy, triggers, evidence, held, status, retired, day, boards):
     blocked = evidence.get("status") == "blocked"
     candidates = set() if blocked else set(evidence["steps"][-1]["members"])
     known = set(evidence.get("scope_members", [])) - set(evidence["unknown"])
-    exclusions = _exclusions(evidence)
+    exclusions = {} if blocked else removal_reasons(evidence["steps"], (held & known) - candidates)
     amounts, reasons, waiting = {}, {}, []
     risk = False
     for symbol in sorted(held | candidates):
