@@ -5,11 +5,12 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.factor.expression import expression_preview
 from prajna_core.factor.python import prepare_python, run_python
 from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
 from prajna_core.workspace import resolve_workspace
 
-_SELECTION = ("resolve", "start", "prepare-python", "python")
+_SELECTION = ("resolve", "start", "expression", "prepare-python", "python")
 
 
 def _object(raw):
@@ -33,6 +34,8 @@ def _run(args):
         if args.command == "start":
             return start_study(roots, args.factor, hypothesis=args.hypothesis, **selection)
         resolved = resolve_factor(roots, args.factor, **selection)
+        if args.command == "expression":
+            return expression_preview(resolved, None if args.sample is None else _object(args.sample))
         if args.command == "prepare-python":
             return prepare_python(roots, resolved)
         if args.command == "python":
@@ -64,7 +67,8 @@ def main(argv=None):
             command.add_argument("--version", required=action == "deprecate")
         if action == "python":
             command.add_argument("--environment-lock", required=True)
-            command.add_argument("--sample", metavar="JSON", required=True)
+        if action in ("expression", "python"):
+            command.add_argument("--sample", metavar="JSON", required=action == "python")
         if action == "start":
             command.add_argument("--hypothesis")
         if action in _SELECTION:
