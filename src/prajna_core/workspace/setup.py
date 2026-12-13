@@ -16,6 +16,7 @@ from .storage import pending_storage, private_storage
 from .upgrade import (
     CLIENTS,
     DISCOVERY,
+    FACTOR,
     OLD_RESEARCH,
     OPERATORS,
     RETIRED_ROUTES,
@@ -127,9 +128,10 @@ def _skill_names(roots: WorkspaceRoots, *, retro: bool = False) -> tuple[str, ..
     sources = roots.platform / ".github/skills"
     safe_directory(sources)
     saved = read_workspace_state(roots.root).get("installation", {}).get("skills", [])
-    defaults = V2_SKILLS
-    if not (sources / UNIVERSE).exists() and UNIVERSE not in saved:
-        defaults = tuple(name for name in V2_SKILLS if name != UNIVERSE)
+    defaults = tuple(
+        name for name in V2_SKILLS
+        if name not in (UNIVERSE, FACTOR) or (sources / name).exists() or name in saved
+    )
     # Repair and verification follow the pinned generation, never a new release by accident.
     if not (sources / DISCOVERY).exists() and (sources / OLD_RESEARCH).exists():
         defaults = ("prajna-data", OLD_RESEARCH, "prajna-define")

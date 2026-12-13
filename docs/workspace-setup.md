@@ -67,7 +67,7 @@ diagnostics show both commits. Only an explicit upgrade activates a new pin.
 Run `prajna-setup init` again to fill missing infrastructure and resynchronize
 the locked environment. It uses recorded roots and pins and preserves strategy,
 data and unrelated user files. It never replaces conflicting skill directories.
-Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-universe`, `prajna-discovery`,
+Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-universe`, `prajna-factor`, `prajna-discovery`,
 `prajna-validation` and `prajna-shadow` in both clients. Pass `--with-retro` to
 include `prajna-retro`. Older pins may predate both operator skills. Native
 `ml4t-*` and `a-stock-data` skills remain environment-provided. The standalone
@@ -77,6 +77,11 @@ V1 entry remains in the platform checkout, not in the V2 defaults.
 `PrajnaUniverse/` registry in the outer workspace on first publication.
 Back it up separately from the market library. Existing pins predating
 the skill keep their registrations until an explicit upgrade.
+
+[Independent factors](contracts/factor-registry.md) add `PrajnaFactors/` on
+first workspace publication. Keep that registry, strategy-local definitions
+and `PrajnaData/factor_studies/` in your private backup. No new root setting
+or automatic migration of existing packages is required.
 
 ## Explicit release upgrade (#215)
 

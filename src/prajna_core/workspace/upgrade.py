@@ -14,7 +14,8 @@ DISCOVERY = "prajna-discovery"
 OLD_RESEARCH = "prajna-research"
 OPERATORS = ("prajna-validation", "prajna-shadow")
 UNIVERSE = "prajna-universe"
-V2_SKILLS = ("prajna-data", UNIVERSE, DISCOVERY, "prajna-define", *OPERATORS)
+FACTOR = "prajna-factor"
+V2_SKILLS = ("prajna-data", UNIVERSE, FACTOR, DISCOVERY, "prajna-define", *OPERATORS)
 RETRO = "prajna-retro"
 RETIRED_ROUTES = (OLD_RESEARCH, "prajnatrade-research")
 
