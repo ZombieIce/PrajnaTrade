@@ -1846,16 +1846,28 @@ def _directory_continuation(stream, advance):
 
 
 @pytest.mark.parametrize(
-    "failure, expected",
-    [(None, "disconnected"), (ConnectionResetError, "disconnected"), (TimeoutError, "socket_timeout")],
+    "send_error, recv_error, expected",
+    [
+        (None, None, "disconnected"),
+        (None, ConnectionResetError, "disconnected"),
+        (None, TimeoutError, "socket_timeout"),
+        (BrokenPipeError, None, "disconnected"),
+        (TimeoutError, None, "socket_timeout"),
+    ],
 )
-def test_directory_continuation_socket_failure_is_not_a_page_error(failure, expected):
+def test_directory_continuation_socket_failure_is_not_a_page_error(send_error, recv_error, expected):
+    def sendall(data):
+        if send_error:
+            raise send_error
+
     def receive(size):
-        if failure:
-            raise failure
+        if send_error:
+            pytest.fail("unexpected receive after send failure")
+        if recv_error:
+            raise recv_error
         return b""
 
-    stream = SingleStream(SimpleNamespace(sendall=lambda data: None, recv=receive))
+    stream = SingleStream(SimpleNamespace(sendall=sendall, recv=receive))
 
     def advance(current):
         # BaoStock 0.9.4 swallows socket exceptions and leaves the previous page intact.

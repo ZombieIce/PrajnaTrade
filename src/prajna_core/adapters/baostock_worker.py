@@ -137,6 +137,16 @@ class SingleStream:
         self.exchanges = 0
         self.failure = None
 
+    def _socket_call(self, operation, argument):
+        try:
+            return operation(argument)
+        except TimeoutError:
+            self.failure = "socket_timeout"
+            raise
+        except _BROKEN_STREAM:
+            self.failure = "disconnected"
+            raise
+
     def send(self, data):
         # One SDK send_msg exchange. A previous exchange's or logout's
         # result must never be used as evidence for a different call.
@@ -144,27 +154,13 @@ class SingleStream:
         self.failure = None
         if self.deadline is not None:
             self.stream.settimeout(_io_timeout(self.deadline))
-        try:
-            self.stream.sendall(data)
-        except TimeoutError:
-            self.failure = "socket_timeout"
-            raise
-        except _BROKEN_STREAM:
-            self.failure = "disconnected"
-            raise
+        self._socket_call(self.stream.sendall, data)
         return len(data)
 
     def recv(self, size):
         if self.deadline is not None:
             self.stream.settimeout(_io_timeout(self.deadline))
-        try:
-            block = self.stream.recv(size)
-        except TimeoutError:
-            self.failure = "socket_timeout"
-            raise
-        except _BROKEN_STREAM:
-            self.failure = "disconnected"
-            raise
+        block = self._socket_call(self.stream.recv, size)
         if not block:
             self.failure = "disconnected"
             raise ConnectionError("early EOF")
