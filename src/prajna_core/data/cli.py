@@ -341,6 +341,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
                        ("recalculate-daily", "Compare a revision against frozen Discovery inputs"),
                        ("revision-impact", "Trace a completed market update to pinned Builds and daily cycles"),
+                       ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
                        ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
@@ -364,7 +365,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs"}
+        protected_options = {"revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
+                             "actions-daily"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
@@ -445,6 +447,20 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 command.add_argument(bound, action=_SingleSourceOption, required=create)
             command.add_argument("--as-of", action=_SingleSourceOption, required=create,
                                  help="Availability cutoff with timezone")
+            continue
+        if name == "actions-daily":
+            from prajna_core.data.field_catalog import ACTION_BASES
+
+            command.allow_abbrev = False
+            for flag in ("--build", "--sha256"):
+                command.add_argument(flag, action=_SingleSourceOption, required=True)
+            command.add_argument("--file", type=Path, action=_SingleSourceOption, required=True)
+            command.add_argument("--basis", choices=ACTION_BASES,
+                                 action=_SingleSourceOption, required=True)
+            command.add_argument("--reported-version", action=_SingleSourceOption,
+                                 help="Corroborate per-share dividend in a reported actions version (review only)")
+            command.add_argument("--separate-cash", action="store_true", help="Show a separate cash leg (raw only)")
+            command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption, required=True)
             continue
         if name == "version":
             command.add_argument("--version", required=True, help="Exact Market Data Version ID")
@@ -531,6 +547,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             report = diagnose_fields(
                 args.sample, args.fields, args.package, args.symbols, args.purpose, args.start, args.end,
             )
+        elif args.command == "actions-daily":
+            from prajna_core.data.daily_actions import explain_actions
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            report = explain_actions(roots.data, args.build, args.file, args.sha256, args.basis, args.purpose,
+                                     separate_cash=args.separate_cash, reported_version=args.reported_version)
         elif args.command == "storage":
             from prajna_core.data.market_storage import market_storage
 

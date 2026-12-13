@@ -89,6 +89,15 @@ calendar limits, first/last quotes, settled coverage, missing rows, reported
 zero volume and explicit suspensions separately. Never stitch sources or
 infer tradeability. See the [three-ETF synthetic walkthrough](../../../docs/contracts/minimal-etf.md).
 
+For a **single ex-date audit**, run `prajna-data actions-daily --workspace
+<outer> --build <raw-build> --file <terms.json> --sha256 <digest> --basis
+total_return --purpose decision` as operator. Verify the notice, license and
+time at source. Never use retrospective adjustments in signals, add cash to
+adjusted returns, treat plans as implementation or infer no action from an
+empty ETF response. Keep evidence private. Report the selected basis, clocks,
+reference comparison and gaps, not full-history coverage or an account credit.
+See [raw, PIT and review examples](../../../docs/contracts/daily-actions.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
