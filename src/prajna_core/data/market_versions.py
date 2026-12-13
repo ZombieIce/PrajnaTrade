@@ -73,14 +73,24 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
+def read_version_manifest(data_root: Path, version_id: str) -> dict:
+    """Verify the manifest alone; the caller must still check referenced bytes."""
+    lake = market_lake(data_root)
+    manifest = json.loads(_checked(lake, "daily_versions", version_id))
+    if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
+            or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
 ) -> tuple[dict, dict]:
     """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
     lake = market_lake(data_root)
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
-    if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-daily-v1":
+    manifest = read_version_manifest(data_root, version_id)
+    if manifest["schema"] != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _checked(lake, "daily_sources", source)
@@ -110,8 +120,8 @@ def _report(manifest: dict, version_id: str) -> dict:
 def read_field_version(data_root: Path, version_id: str, *, dimensions_only=False) -> tuple[dict, dict]:
     """Reported snapshots only, not daily Build inputs or reconstructed values."""
     lake = market_lake(data_root)
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
-    if manifest.get("scope") != "market_data_version" or manifest.get("schema") != "cn-fields-v1":
+    manifest = read_version_manifest(data_root, version_id)
+    if manifest["schema"] != "cn-fields-v1":
         raise ValueError("Expected a field market data version")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _checked(lake, "daily_sources", source)
@@ -127,7 +137,7 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
 
 
 def version_report(data_root: Path, version_id: str) -> dict:
-    header = json.loads(_checked(market_lake(data_root), "daily_versions", version_id))
+    header = read_version_manifest(data_root, version_id)
     reader = read_field_version if header.get("schema") == "cn-fields-v1" else read_market_version
     manifest, _ = reader(data_root, version_id)
     return _report(manifest, version_id)

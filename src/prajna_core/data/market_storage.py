@@ -1,0 +1,223 @@
+"""Offline, operator-only maintenance of daily market evidence, never research grants."""
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import tempfile
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.daily_builds import read_build_manifest
+from prajna_core.data.market_versions import market_lake, read_pack_receipt, read_version_manifest
+from prajna_core.data.research_cycles import read_cycle_index
+from prajna_core.workspace.roots import WorkspaceRoots
+from prajna_core.workspace.setup import validate_workspace_roots
+from prajna_core.workspace.upgrade import safe_directory
+
+# A prefix is not authority to copy or remove a user's files.
+_OBJECTS = frozenset({
+    "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
+    "daily_rejections", "daily_projections", "pack_receipts",
+})
+
+
+def _check_file(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError("Expected a private, unlinked ordinary market file")
+
+
+def _verify_directory(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError("Expected a direct owner-managed market directory")
+
+
+def _fingerprint(path: Path) -> str:
+    _check_file(path)
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
+    files, temporary = {}, {}
+    for group in lake.iterdir():
+        if group.name == "daily_cycles":
+            _verify_directory(group)
+            for record in group.iterdir():
+                files[record.relative_to(lake)] = _fingerprint(record)
+            continue
+        if group.name not in _OBJECTS:
+            continue
+        _verify_directory(group)
+        for shard in group.iterdir():
+            _verify_directory(shard)
+            if not re.fullmatch("[0-9a-f]{2}", shard.name):
+                raise ValueError("Unexpected daily archive shard")
+            for path in shard.iterdir():
+                fingerprint = _fingerprint(path)
+                key = path.relative_to(lake)
+                if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                    temporary[key] = fingerprint
+                elif path.name == fingerprint and shard.name == fingerprint[:2]:
+                    files[key] = fingerprint
+                else:
+                    raise ValueError("Hash mismatch in daily market storage")
+    if not files:
+        raise ValueError("No daily market evidence to maintain")
+    # Immutable references use digest keys only. Even in the writer's own
+    # scratch namespace, retain every sole copy. Never infer safety by age.
+    duplicates = {}
+    for key, fingerprint in temporary.items():
+        if key.with_name(fingerprint) in files:
+            duplicates[key] = fingerprint
+        else:
+            files[key] = fingerprint
+    return files, duplicates
+
+
+def _clean(lake: Path, duplicates: dict[Path, str]) -> None:
+    for key, fingerprint in duplicates.items():
+        scratch = lake / key
+        safe_directory(scratch.parent)
+        if _fingerprint(scratch.with_name(fingerprint)) != fingerprint or _fingerprint(scratch) != fingerprint:
+            raise ValueError("Writer scratch or retained object changed; inspect storage")
+        scratch.unlink()
+
+
+def _references(root: Path, files: dict[Path, str]) -> dict:
+    def require(group: str, fingerprint: str) -> str:
+        sha256_text(fingerprint, group)
+        if Path(group, fingerprint[:2], fingerprint) not in files:
+            raise ValueError(f"Missing {group} evidence")
+        return fingerprint
+
+    cycles = {
+        record["cycle_id"]: {
+            "build": require("daily_builds", record["authorization"]["build_id"]),
+            "projection": require("daily_projections", record["dev_snapshot_id"]),
+        }
+        for record in read_cycle_index(root / "market_data" / "daily_cycles")
+    }
+    builds, versions, receipts, kinds = {}, {}, {}, set()
+    for key in files:
+        if key.name != files[key]:  # Not a content-addressed publication.
+            continue
+        if key.parts[0] == "pack_receipts":
+            receipt = read_pack_receipt(root, key.name)
+            kinds.add(receipt["data_kind"])
+            ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
+                   for item in pack if "version_id" in item}
+            ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            receipts[key.name] = sorted(require("daily_versions", item) for item in ids)
+        elif key.parts[0] == "daily_builds":
+            build = read_build_manifest(root, key.name)
+            builds[key.name] = require("daily_versions", build["version_id"])
+        elif key.parts[0] == "daily_versions":
+            version = read_version_manifest(root, key.name)
+            kinds.add(version["data_kind"])
+            versions[key.name] = {
+                "source": require("daily_sources", version["package_sha256"]),
+                "sources": [require("daily_sources", item) for item in
+                            version.get("source_sha256s", [version["package_sha256"]])],
+                "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]],
+            }
+    return {
+        "cycle_inputs": cycles,
+        "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
+        "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",
+    }
+
+
+def _paths(roots, operation, target, archive, expected):
+    validate_workspace_roots(roots)
+    if ".." in roots.data.parts or roots.data.resolve().is_relative_to(roots.state_path.parent.resolve()):
+        raise ValueError("Expected a direct data root outside workspace metadata")
+    if operation == "restore":
+        if target is not None or archive is None:
+            raise ValueError("Restore needs --from and --sha256, not --to")
+        sha256_text(expected, "backup snapshot")
+    elif archive is not None or expected is not None:
+        raise ValueError("--from and --sha256 are only for restore")
+    elif operation in {"backup", "migrate"}:
+        if target is None:
+            raise ValueError("Supply a new external data root with --to")
+    elif operation not in {"space", "cleanup"} or target is not None:
+        raise ValueError("Unexpected storage operation or destination")
+    else:
+        return roots.data, None
+
+    other = (archive or target).expanduser().absolute()
+    # The source workspace's pin must remain intact. Check external root
+    # boundaries separately, not by changing that workspace's recorded paths.
+    if ".." in other.parts:
+        raise ValueError("Storage paths cannot contain '..'")
+    safe_directory(other)
+    for path in (roots.data, roots.platform, roots.strategies, roots.environment, roots.state_path.parent):
+        if (other.resolve().is_relative_to(path.resolve()) or path.resolve().is_relative_to(other.resolve())
+                or (path.exists() and any(p.exists() and p.samefile(path) for p in other.parents))):
+            raise ValueError("Storage roots must not overlap")
+    if any((parent / ".git").exists() or (parent / "src/prajna_core").is_dir()
+           for parent in (other, *other.parents)):
+        raise ValueError("Market storage must be outside Git and the platform")
+    source, destination = (other, roots.data) if archive else (roots.data, other)
+    if destination.exists():
+        raise ValueError("Storage destination must be new; never overwrite or merge evidence")
+    return source, destination
+
+
+def _transfer(lake: Path, files: dict[Path, str], destination: Path) -> None:
+    # Stage on the destination filesystem. Never reuse an existing tree,
+    # remove the source, or switch a workspace pin.
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".market-") as scratch:
+        copied = market_lake(Path(scratch), create=True)
+        (copied / ".writer.lock").touch(mode=0o600)
+        for key in files:
+            out = copied / key
+            out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (lake / key).open("rb") as stream, out.open("xb") as target:
+                os.fchmod(target.fileno(), 0o600)
+                shutil.copyfileobj(stream, target)
+                target.flush()
+                os.fsync(target.fileno())
+        if _inventory(copied) != (files, {}):
+            raise ValueError("Staged snapshot differs from source")
+        destination.mkdir(mode=0o700)
+        _verify_directory(destination)
+        legacy_v1.store_root(destination)
+        copied.rename(destination / "market_data")
+
+
+def market_storage(roots: WorkspaceRoots, operation: str, target: Path | None = None,
+                   archive: Path | None = None, expected: str | None = None) -> dict:
+    source, destination = _paths(roots, operation, target, archive, expected)
+    lake = market_lake(source)
+    _verify_directory(source)
+    _verify_directory(lake)
+    _check_file(lake / ".writer.lock")
+    with legacy_v1.writer_lock(lake):
+        files, duplicates = _inventory(lake)
+        snapshot = digest({str(path): value for path, value in files.items()})
+        if expected is not None and snapshot != expected:
+            raise ValueError("Backup snapshot SHA-256 mismatch")
+        try:
+            references = _references(source, files)
+        except (KeyError, TypeError, AttributeError, RecursionError) as error:
+            raise ValueError("Malformed market evidence; restore the original snapshot") from error
+        report = {
+            "scope": "daily_market_storage", "status": "completed", "operation": operation,
+            "snapshot_sha256": snapshot,
+            "protected_bytes": sum((lake / path).stat().st_size for path in files),
+            "reclaimable_bytes": sum((lake / key).stat().st_size for key in duplicates),
+            **references,
+        }
+        if operation == "cleanup":
+            _clean(lake, duplicates)
+            report["reclaimed_bytes"] = report.pop("reclaimable_bytes")
+        if destination:
+            _transfer(lake, files, destination)
+            report.update(data_root=str(destination), source_retained=True, workspace_changed=False)
+        return report

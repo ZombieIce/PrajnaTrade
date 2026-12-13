@@ -42,6 +42,16 @@ never select a different version as a fallback. Do not send operator rows,
 IDs or paths to Discovery. A read list is not a research authorization or
 a quality verdict. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
 
+For **private daily market storage**, start with `prajna-data storage space
+--workspace <outer>`. Report protected and reclaimable bytes and affected
+references only to the operator. Use `backup` or `migrate` with `--to` a new
+private data root. Keep the backup digest separately. Use `restore --from
+<backup> --sha256 <snapshot_sha256>` into a fresh data root, then compare
+the snapshot and original frozen Build read. Migration never switches a pin
+or deletes the original. Only `cleanup` may remove verified duplicate writer
+scratch. Stop on missing or changed evidence. This does not move legacy
+archives or research ledgers. See the [offline steps](../../../docs/contracts/daily-storage.md).
+
 For a **named fixed daily cycle**, the trusted operator runs
 `prajna-data cycle-daily --name <name> --build <build_id>` with the
 narrowest required fields, symbols, bounds and warmup. Replay with the
