@@ -35,3 +35,42 @@ def check_scalar(kind, value, name):
         raise ValueError(f"Expected {kind} for {name}")
     elif kind == "integer":
         number(value, name)
+
+
+# A carried ledger mark is not a quote. Do not mask independent status
+# fields (e.g. ST) or a published reference price with today's quote status.
+_QUOTE_FIELDS = {
+    "open", "high", "low", "close", "volume", "amount", "turnover",
+    "etf_open", "etf_high", "etf_low", "etf_close", "etf_volume", "etf_amount",
+}
+
+
+def expression_status(definition, sample):
+    """Validate an expression fixture while keeping the Python sample contract closed."""
+    if not isinstance(sample, dict):
+        raise ValueError("Expected synthetic sample")
+    body = sample.copy()
+    body.pop("quote_status", None)
+    check_sample(definition, body)
+    size = len(body["sessions"])
+    status = sample.get("quote_status", ["observed"] * size)
+    if (not isinstance(status, list) or len(status) != size
+            or any(s not in ("observed", "stale", "suspended", "missing") for s in status)):
+        raise ValueError("Expected one valid quote_status per session")
+    for i, halted in enumerate(body["fields"].get("suspended", ())):
+        if "quote_status" not in sample:
+            if halted:
+                status[i] = "suspended"
+        elif (halted and status[i] == "observed") or (halted is False and status[i] == "suspended"):
+            raise ValueError("Contradictory quote_status and suspension field")
+    return status
+
+
+def expression_column(name, values, status):
+    column = []
+    for value, state in zip(values, status, strict=True):
+        if name in _QUOTE_FIELDS and state != "observed":
+            column.append((None, state))
+        else:
+            column.append((value, None if value is not None else f"missing_input:{name}"))
+    return column

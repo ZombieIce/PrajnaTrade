@@ -27,7 +27,11 @@ may run it (see below).
 
 4. `expression --factor NAME [--version SHA] [--parameters JSON]` plans
    [Expression v1](../../../docs/contracts/factor-expression.md). Report
-   the bound operators and inclusive history. Only use `--sample JSON`
+   the bound operators and inclusive history. For
+   [returns, momentum and reversal](../../../docs/contracts/factor-returns.md)
+   use `--scope builtin`, positive `days` and the correct stock or ETF field.
+   Keep suspended and stale marks off the quote history via `quote_status`.
+   Only use `--sample JSON`
    for the synthetic preview. Keep its null reasons and synthetic label;
    never present it as research evidence or a change to a pinned study.
 

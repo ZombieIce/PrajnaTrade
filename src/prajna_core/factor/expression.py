@@ -6,7 +6,7 @@ from prajna_core.contracts.schema import digest, number
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.factor.definitions import instance
 from prajna_core.factor.operators import ROLLING, apply_row, infer
-from prajna_core.factor.sample import check_sample
+from prajna_core.factor.sample import expression_column, expression_status
 
 _BINARY = {ast.Div: "div", ast.Sub: "sub", ast.Add: "add", ast.Mult: "mul"}
 _COMPARISONS = {ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le"}
@@ -94,7 +94,7 @@ def _parse(definition):
     return tree.body
 
 
-def _evaluate(plan, sample):
+def _evaluate(plan, sample, status):
     columns = []
     size = len(sample["sessions"])
     work = sum(max(0, size + 1 - n["history"]) * n["window"]
@@ -105,7 +105,7 @@ def _evaluate(plan, sample):
         op = node["op"]
         if op == "field":
             name = node["name"]
-            column = [(v, None if v is not None else f"missing_input:{name}") for v in sample["fields"][name]]
+            column = expression_column(name, sample["fields"][name], status)
         elif op in ("literal", "parameter"):
             column = [(node["value"], None)] * size
         else:
@@ -139,6 +139,6 @@ def expression_preview(resolution, sample=None):
     result = {"resolution": resolution, "scope": "synthetic", "data_kind": "synthetic",
               "plan": plan, "status": "planned"}
     if sample is not None:
-        check_sample(builder.definition, sample)
-        result.update(status="preview", rows=_evaluate(plan, sample))
+        status = expression_status(builder.definition, sample)
+        result.update(status="preview", rows=_evaluate(plan, sample, status))
     return result
