@@ -20,9 +20,11 @@ from prajna_core.data.market_versions import (
     membership_source,
     read_market_version,
 )
+from prajna_core.data.membership import load_snapshots
 from prajna_core.market.pit import available_by, observed_signal_clock, observed_signal_cutoff
 from prajna_core.universe.definitions import read_definition, registry
 from prajna_core.universe.history import history_rows
+from prajna_core.universe.selection import select_day
 from prajna_core.workspace.roots import WorkspaceRoots
 
 
@@ -85,7 +87,7 @@ def _project(data, rule, securities, days, clock):
     return intervals
 
 
-def _materialize(data: Path, lake, build, grant, rule):
+def _materialize(data: Path, lake, build, grant, rule, references):
     selection, clock = grant["selection"], grant["clock"]
     interval = DateRange(selection["start"], selection["end"])
     manifest, rows = read_market_version(
@@ -102,15 +104,41 @@ def _materialize(data: Path, lake, build, grant, rule):
     days = list(open_venues)
     cut = research_cut(days)
     development = days[:cut]
+    extras = {}
+    base = rule
+    if rule["type"] == "selection":
+        main_only = all("operation" in s or "snapshots" in s or s.get("market") in
+                        ("cn_main_board_filtered", "cn_main_board") for s in rule["steps"])
+        base = {"type": "market", "market": "cn_main_board" if main_only else "cn_all"}
+    intervals = _project(data, base, rows["securities"], development, clock)
+    if rule["type"] == "selection":
+        projected = {r["symbol"] for r in intervals}
+        extras["boards"] = {r["symbol"]: r["board"] for r in rows["securities"] if r["symbol"] in projected}
+        extras["references"] = {
+            version: _project(data, ref, rows["securities"], development, clock)
+            for version, ref in references.items()
+        }
     snapshot = archive_daily_projection(lake, {
         "scope": "development_universe", "data_kind": build["data_kind"],
         "clock": clock, "dev_calendar": development,
         "open_exchanges": {day: open_venues[day] for day in development},
         "directory_basis": manifest.get("directory_basis", "declared_identities"),
-        "intervals": _project(data, rule, rows["securities"], development, clock),
+        **extras, "intervals": intervals,
     })
     return {"dev_snapshot_id": snapshot, "warmup": [], "development": development,
             "validation": days[cut:], "data_kind": build["data_kind"]}
+
+
+def _references(roots, steps, data_kind):
+    result = {}
+    for step in steps:
+        if "universe" not in step:
+            continue
+        ref = read_definition(roots, step["universe"], step["version"])["rule"]
+        if ref["type"] not in ("history", "fixed", "market") or ref.get("data_kind", data_kind) != data_kind:
+            raise ValueError("Expected a compatible base membership definition")
+        result[step["version"]] = ref
+    return result
 
 
 def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, signal_cutoff="15:31"):
@@ -130,6 +158,20 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         if definition["rule"]["data_kind"] != build["data_kind"]:
             raise ValueError("Membership and Build data kinds differ")
         grant["membership_source"] = definition["rule"]["sha256"]
+    references = {}
+    if definition["rule"]["type"] == "selection":
+        steps = definition["rule"]["steps"]
+        references = _references(roots, steps, build["data_kind"])
+        snapshots = {step["snapshots"] for step in steps if "snapshots" in step}
+        for identity in snapshots:
+            load_snapshots(roots.data, identity, build["data_kind"])
+        histories = {ref["sha256"] for ref in references.values() if ref["type"] == "history"}
+        grant["membership_sources"] = sorted(histories | snapshots)
+        explicit = {step["field"] for step in steps if "field" in step}
+        if not explicit.issubset(build["fields"]):
+            raise ValueError("Condition outside authorized Build")
+        flags = set().union(*(step.get("exclude", []) for step in steps))
+        grant["selection"]["fields"] = sorted(explicit | flags.intersection(build["fields"]))
     lake = market_lake(roots.data)
     with legacy_v1.writer_lock(lake):
         records = daily_records(lake)
@@ -139,8 +181,20 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
                     raise ValueError("Daily cycle is frozen; choose a new name")
                 load_daily_projection(lake, record["dev_snapshot_id"])
                 return record
-        frozen = _materialize(roots.data, lake, build, grant, definition["rule"])
+        frozen = _materialize(roots.data, lake, build, grant, definition["rule"], references)
         return publish_daily_cycle(lake, records, name, grant, frozen)
+
+
+def _visible_members(projection, date, intervals):
+    decision = observed_signal_cutoff(date, projection["clock"])
+    return [
+        {k: v for k, v in row.items() if k != "until"}
+        for row in intervals
+        if row["exchange"] in projection["open_exchanges"][date]
+        and row["effective_from"] <= date and (not row["until"] or date < row["until"])
+        and _known(row["available_at"], date, decision)
+        and _known(row["listing_announced_at"], date, decision)
+    ]
 
 
 def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None):
@@ -152,7 +206,9 @@ def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None
             or (day is not None and day not in record["development"])):
         raise ValueError("No matching Discovery grant")
     grant = record["authorization"]
-    read_definition(roots, grant["universe"], grant["universe_version"])
+    rule = read_definition(roots, grant["universe"], grant["universe_version"])["rule"]
+    if rule["type"] == "selection" and not day:
+        raise ValueError("Selection requires one Discovery date")
     build = read_build_manifest(roots.data, grant["build_id"])
     verify_daily_selection(roots.data, grant["build_id"], daily_selection(build))
     projection = load_daily_projection(lake, record["dev_snapshot_id"])
@@ -163,16 +219,17 @@ def export_universe(roots: WorkspaceRoots, name: str, cycle_id: str, *, day=None
     if not day and len(selected) * len(projection["intervals"]) > 100_000:
         raise ValueError("Select one Discovery session with --date")
     for date in selected:
-        decision = observed_signal_cutoff(date, projection["clock"])
-        members = [
-            {k: v for k, v in row.items() if k != "until"}
-            for row in projection["intervals"]
-            if row["exchange"] in projection["open_exchanges"][date]
-            and row["effective_from"] <= date and (not row["until"] or date < row["until"])
-            and _known(row["available_at"], date, decision)
-            and _known(row["listing_announced_at"], date, decision)
-        ]
-        days.append({"date": date, "members": members, "count": len(members)})
+        members = _visible_members(projection, date, projection["intervals"])
+        details = {}
+        if rule["type"] == "selection":
+            _references(roots, rule["steps"], build["data_kind"])
+            references = {key: _visible_members(projection, date, intervals)
+                          for key, intervals in projection["references"].items()}
+            evidence = select_day(roots.data, grant, projection, date, members, rule["steps"], references)
+            candidates = set(evidence["steps"][-1]["members"])
+            members = [row for row in members if row["symbol"] in candidates]
+            details["selection"] = evidence
+        days.append({"date": date, "members": members, "count": len(members), **details})
     return {
         "scope": "development", "data_kind": projection["data_kind"],
         "clock": projection["clock"], "days": days, "quality": "unassessed",

@@ -235,3 +235,179 @@ def test_create_cannot_import_from_protected_workspace_even_with_a_hash(tmp_path
     args = history_args(protected, [("000066", "SZSE", "2026-11-25", "", "2026-11-25")])
     assert "error" in invoke(tmp_path, *args, code=2)
     assert not (tmp_path / "PrajnaUniverse").exists()
+
+
+def selection_build(ws, *, fields=("st", "suspended", "delisting_period"), warmup=0):
+    from datetime import date, timedelta
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    from prajna_core.data.daily_builds import build_daily
+    from prajna_core.data.market_versions import import_daily
+
+    sample = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
+    start = date(2024, 4, 29)
+    while warmup:
+        start -= timedelta(days=1)
+        opened = start.weekday() < 5
+        sample["calendar"][start.isoformat()] = ["SSE", "SZSE"] if opened else []
+        warmup -= opened
+    if start < date(2024, 4, 29):
+        sample["securities"]["600083"].update(listing=start.isoformat(), listing_announced_at="2023-12-01")
+        sample["status"][1]["delisting_period"] = False
+        sample["status"][3].update(st=False, suspended=False)
+        # Keep both boundary dates inside the first 70% of this invented calendar.
+        for offset in range(1, 46):
+            day = date(2024, 5, 8) + timedelta(days=offset)
+            sample["calendar"][day.isoformat()] = ["SSE", "SZSE"] if day.weekday() < 5 else []
+        sample["collected_at"] = "2024-06-23T17:00:00+08:00"
+    path = ws / "directory.json"
+    path.write_text(json.dumps(sample))
+    data = ws / "PrajnaData"
+    market = import_daily(data, path, sha256(path.read_bytes()).hexdigest())
+    return build_daily(data, market["version_id"], symbols=list(sample["securities"]),
+                       fields=list(fields), start=start.isoformat(), end=max(sample["calendar"]),
+                       as_of=sample["collected_at"])["build_id"]
+
+
+def bind_selection(ws, invoke, build, name, *options, clock="15:31"):
+    pool = invoke(ws, "create", "--universe", name, *options)
+    cycle = invoke(ws, "bind", "--universe", name, "--version", pool["version"],
+                   "--build", build, "--name", name, "--signal-cutoff", clock)
+    return ["export", "--name", name, "--cycle", cycle["cycle_id"]]
+
+
+def test_filtered_main_board_explains_overlaps_unknowns_and_closed_grant(tmp_path, invoke, capsys):
+    from cli_helpers import data_report
+
+    build = selection_build(tmp_path)
+    query = bind_selection(tmp_path, invoke, build, "filtered", "--market", "cn_main_board_filtered")
+    result = invoke(tmp_path, *query, "--date", "2024-04-30")
+    day, = result["days"]
+    assert day["count"] == 0 and day["selection"]["scope_count"] == 2
+    step, = day["selection"]["steps"]
+    assert step["excluded_by"] == {"st": ["000004"], "suspended": ["000004", "600083"],
+                                    "listing_days": ["600083"]}
+    assert step["missing"] == {"delisting_period": ["000004"], "st": ["600083"],
+                               "listing_days": ["000004"]}
+    assert step["excluded_count"] == 2 and step["overlap_count"] == 2
+    for token in ("002001", "2024-05-06", "2024-05-07", query[-1], build, str(tmp_path)):
+        assert token not in json.dumps(result)
+    assert "days" not in invoke(tmp_path, *query, "--date", "2024-05-07", code=2)
+    assert "error" in data_report(tmp_path, capsys, "project-daily", *query[1:], code=2)
+
+
+def test_sixtieth_open_session_and_explicit_status_only_filter(tmp_path, invoke):
+    build = selection_build(tmp_path, warmup=58)
+    query = bind_selection(tmp_path, invoke, build, "filtered", "--market", "cn_main_board_filtered")
+    first, = invoke(tmp_path, *query, "--date", "2024-04-29")["days"]
+    assert first["count"] == 0 and first["selection"]["steps"][0]["excluded_by"]["listing_days"] == [
+        "000004", "600083",
+    ]
+    second, = invoke(tmp_path, *query, "--date", "2024-04-30")["days"]
+    # No current bar; listing day counts, as do open sessions without quotes.
+    assert [m["symbol"] for m in second["members"]] == ["600083"]
+    rule = {"market": "cn_main_board_filtered", "exclude": ["st", "suspended"], "min_listing_days": 0}
+    basic = bind_selection(tmp_path, invoke, build, "basic", "--selection", json.dumps(rule))
+    assert invoke(tmp_path, *basic, "--date", "2024-04-29")["days"][0]["count"] == 2
+    assert invoke(tmp_path, *basic, "--date", "2024-04-30")["days"][0]["count"] == 1
+    assert invoke(tmp_path, *basic, "--date", "2024-05-06")["days"][0]["count"] == 0
+
+
+def test_set_operations_bound_to_visible_identities_and_decision_clock(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("close", "st"))
+    market = {"market": "cn_main_board"}
+    low = {"field": "close", "op": "le", "value": "10"}
+    risk = {"field": "st", "op": "eq", "value": True}
+    expression = {"difference": [
+        {"intersection": [market, {"union": [low, risk]}]},
+        {"complement": low, "within": market},
+    ]}
+    query = bind_selection(tmp_path, invoke, build, "mixed", "--selection", json.dumps(expression))
+    first, = invoke(tmp_path, *query, "--date", "2024-04-29")["days"]
+    assert [r["symbol"] for r in first["members"]] == ["000004"]
+    assert [step["members"] for step in first["selection"]["steps"]][-2] == ["600083"]
+    # At 15:30 close is not yet available. Negation must not promote unknown to true.
+    negative = {"complement": low, "within": market}
+    query = bind_selection(tmp_path, invoke, build, "early", "--selection", json.dumps(negative), clock="15:30")
+    early, = invoke(tmp_path, *query, "--date", "2024-04-29")["days"]
+    assert early["members"] == [] and early["selection"]["unknown"] == ["000004", "600083"]
+    assert "days" not in invoke(tmp_path, *query, code=2)
+    ungranted = invoke(tmp_path, "create", "--universe", "hidden", "--selection",
+                       '{"field":"volume","op":"gt","value":"0"}')
+    assert "error" in invoke(tmp_path, "bind", "--universe", "hidden", "--name", "hidden",
+                             "--version", ungranted["version"], "--build", build, code=2)
+
+
+def test_external_members_join_visible_index_and_industry_without_expanding_scope(tmp_path, invoke):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    from prajna_core.data.membership import import_membership
+
+    build = selection_build(tmp_path)
+    src = repo_root() / "examples/membership-synthetic.json"
+    key = import_membership(tmp_path / "PrajnaData", src, sha256(src.read_bytes()).hexdigest())["snapshot_id"]
+    args = history_args(tmp_path, [
+        ("000004", "SZSE", "2024-04-29", "", "2024-04-30T16:01:00+08:00"),
+        ("600083", "SSE", "2024-04-29", "", "2024-04-30T16:01:01+08:00"),
+    ])
+    ref = invoke(tmp_path, *args)
+    group = {"intersection": [{"index": "hs300", "snapshots": key, "max_age_days": 1},
+                              {"industry": "旧行业", "snapshots": key}]}
+    expr = {"intersection": [group, {"universe": "outside", "version": ref["version"]}]}
+    query = bind_selection(tmp_path, invoke, build, "mixed", "--selection", json.dumps(expr), clock="16:01")
+    run = module_cli("prajna_core.universe", *query, "--date", "2024-04-30",
+                     cwd=tmp_path, env=offline_env(tmp_path))
+    assert run.returncode == 0, run.stderr or run.stdout
+    day, = json.loads(run.stdout)["days"]
+    assert [m["symbol"] for m in day["members"]] == ["000004"]
+    index, industry, _, external, _ = day["selection"]["steps"]
+    assert (index["source_count"], index["excluded_count"], index["outside_main_board_count"]) == (5, 3, 2)
+    assert index["coverage"] == "STALE" and "incomplete_index_roster" in index["issues"]
+    assert industry["members"] == ["000004", "600083"] and industry["taxonomy_version"] == "v1"
+    assert external["members"] == ["000004"]
+    for token in (key, ref["version"], "600999", "688001", "300001", "002001", "2024-05-06", "16:01:01"):
+        assert token not in run.stdout
+    prior, = invoke(tmp_path, *query, "--date", "2024-04-29")["days"]
+    assert prior["count"] == 0 and prior["selection"]["steps"][1]["quality"] == "BLOCKED"
+    future, = invoke(tmp_path, *query, "--date", "2024-05-06")["days"]
+    assert future["selection"]["steps"][0]["quality"] == "BLOCKED"
+    assert future["selection"]["steps"][1]["unknown"] == ["000004", "002001"]
+    path, = (tmp_path / "PrajnaData").rglob(key)
+    path.write_text("corrupted")
+    assert "days" not in invoke(tmp_path, *query, "--date", "2024-04-30", code=2)
+
+
+def test_omitted_liquidation_evidence_not_false_and_disabled_exclusions_preserve_missing_bars(tmp_path, invoke):
+    build = selection_build(tmp_path, fields=("st", "suspended"))
+    rule = {"market": "cn_main_board_filtered", "min_listing_days": 0}
+    query = bind_selection(tmp_path, invoke, build, "guarded", "--selection", json.dumps(rule))
+    day, = invoke(tmp_path, *query, "--date", "2024-04-29")["days"]
+    assert day["selection"]["unknown"] == ["000004", "600083"] and day["members"] == []
+    assert day["selection"]["quality"] == "WARNING"
+    assert day["selection"]["steps"][0]["missing"] == {"delisting_period": ["000004", "600083"]}
+    query = bind_selection(tmp_path, invoke, build, "explicit", "--selection", json.dumps({**rule, "exclude": []}))
+    day, = invoke(tmp_path, *query, "--date", "2024-05-06")["days"]
+    assert [m["symbol"] for m in day["members"]] == ["000004", "002001", "600083"]
+    assert not day["selection"]["unknown"]
+
+
+@pytest.mark.parametrize("bad", [
+    '{"market":"cn_main_board_filtered","exclude":["st","st"]}',
+    '{"market":"cn_main_board_filtered","min_listing_days":true}',
+    '{"market":"cn_main_board_filtered","exclude":["price"]}',
+    '{"market":"cn_main_board","market":"cn_all"}',
+    '{"complement":{"market":"cn_etf"}}',
+    '{"union":[{"market":"cn_all"}]}',
+    '{"field":"future_open","op":"gt","value":"0"}',
+    '{"field":"st","op":"eq","value":0}',
+    '{"field":"amount","op":"ge","value":0.1}',
+    '{"index":"hs300","snapshots":"latest"}',
+    '{"universe":"outside","version":"latest"}',
+])
+def test_ambiguous_or_unbounded_selection_rejected(tmp_path, invoke, bad):
+    assert "error" in invoke(tmp_path, "create", "--universe", "bad", "--selection", bad, code=2)
+    assert not (tmp_path / "PrajnaUniverse").exists()

@@ -39,7 +39,7 @@ whole-market coverage from these examples.
 * Use lower-case ASCII names, beginning with a letter, then letters,
   digits, underscores or hyphens; 64 characters maximum. Supply one rule:
   distinct six-digit `--symbols`, `--market cn_main_board|cn_etf|cn_all`
-  **within the pinned Build**, or `--history`. Optional `--description`
+  **within the pinned Build**, `--history`, or the [selection](#dated-selection-241) below. Optional `--description`
   is private. Fixed symbols are order-independent. Repeating the same
   definition returns the same version. Change a rule, description or
   original bytes and a new version coexists. No current pointer.
@@ -104,7 +104,7 @@ Operator Python seam: `prajna_core.universe.cycles.export_universe(roots,
 name, cycle_id, day=...)` with `resolve_workspace(...)` roots. Do not
 grant the CLI, registry, original history, workspace or cycle index to
 research code. Stage only the checked result under existing process
-isolation. No selector, ranking, Validation, account or debit here.
+isolation. No ranking, Validation, account or debit here.
 
 No new dependencies. Reuse the V2 symbol checks, canonical digests,
 operator storage, pinned PyArrow, stdlib CSV, Build checks, cycle index
@@ -113,3 +113,81 @@ daily projections wait for simultaneous observations and omit lifetime
 events. Reproduce with `scripts/test.sh tests/test_v2_universe.py
 tests/test_v2_daily_cycles.py tests/test_workspace_setup.py -q` on a
 Mac allowing native sandbox and loopback tests.
+
+## Dated selection (#241)
+
+Use the synthetic [historical directory](historical-directory.md) import in a
+new workspace. Set `v` to its version ID, then fill the returned Build,
+definition and cycle IDs in order. The dates are invented, not market evidence.
+
+```bash
+prajna-data build-daily --workspace "$ws" --version "$v" \
+  --symbols 000004 000540 002001 600083 --fields st suspended delisting_period close \
+  --start 2024-04-29 --end 2024-05-08 --as-of 2024-05-08T17:00:00+08:00
+prajna-universe create --workspace "$ws" --universe basic \
+  --selection '{"market":"cn_main_board_filtered","exclude":["st","suspended"],"min_listing_days":0}'
+prajna-universe bind --workspace "$ws" --name basic --universe basic --version "$version" --build "$build"
+prajna-universe export --workspace "$ws" --name basic --cycle "$cycle" --date 2024-04-30
+```
+
+April 29: both names qualify. April 30: neither. ST and suspension overlap
+on 000004; 600083 is suspended with ST unknown. May 6: no confirmed
+candidates; 002001 is unknown. May 7 is protected: exit 2, no rows.
+Only the final command may supply a checked result to Discovery.
+
+* `--market cn_main_board` is the original unfiltered membership, even
+  for ST, recent listings, suspensions or absent quotes.
+  `--market cn_main_board_filtered` expands to
+  `{"market":"cn_main_board_filtered","exclude":["delisting_period","st","suspended"],"min_listing_days":60}`.
+  This is **not** the status-only rule above. ST covers *ST. Count the listing
+  session and each subsequent open session on that venue through the decision
+  date, including a halt. Session 59 fails, 60 qualifies. If listing predates
+  the Build and observed sessions cannot prove the minimum, report unknown.
+  Empty exclusions and zero are explicit. No price, turnover, capitalization,
+  limit, execution or future-survival test.
+* A selection is a JSON tree, at most 63 nodes, root depth zero through 12.
+  Use `{"intersection":[A,B]}`, `{"union":[A,B]}`, `{"difference":[A,B]}`
+  or `{"complement":B,"within":A}` (A minus B), replacing A/B with objects.
+  No implicit global complement. See `version` for canonical steps and
+  zero-based input indices. For example:
+  `{"intersection":[{"market":"cn_main_board"},{"field":"close","op":"le","value":"10"}]}`.
+  Use any listed market or `{"universe":"sample","version":"<digest>"}`
+  for an exact prior fixed, market or external history definition. An
+  external interval contributes only once effective **and** known. Reuse
+  a composite by binding it directly, not as an interval reference.
+* Explicit conditions require Build fields. Compare flags with `eq` and a
+  JSON boolean. For raw daily values use `eq|lt|le|gt|ge` and an exact
+  nonnegative decimal string in the Build unit. A missing, late, inapplicable
+  or withheld value is unknown, not zero. Template exclusions absent from
+  the Build are unknown, including unconfirmed liquidation status.
+* Use [snapshot imports](membership.md) for
+  `{"index":"hs300","snapshots":"<digest>","max_age_days":1}`
+  (also zz500 or sz50) or `{"industry":"旧行业","snapshots":"<digest>"}`.
+  Both use whole decision snapshots only, age default zero. With the
+  linked synthetic inputs, bind at `--signal-cutoff 16:01` for April 30.
+  The former has 5 reported names, 3 excluded (2 off-board), 2 matches,
+  stale by one day. The latter matches both. Missing industry and unavailable
+  snapshots stay unknown; for incomplete indices, absence does not prove
+  nonmembership. Inspect source counts, issues and taxonomy before use.
+
+Selections require a single Discovery `--date`. The operator checks all
+definition, source, Build and cycle pins. Binding authorizes only the
+dated membership trace over the selected Build scope, including intermediate
+sets. It does **not** grant raw values or a daily field export. Only the
+trusted operator resolves the frozen snapshot and session-specific inputs;
+never hand a worker the registry, private history, archive IDs or data paths.
+`days[0].selection` shows scope, ordered steps, missing reasons and unresolved
+names. `overlap_count` for exclusions counts repeated hits beyond the first;
+`excluded_count` counts distinct rejected names. A confirmed veto wins even
+if another flag is missing. Intersection needs both yes, union either yes,
+difference a yes and a confirmed no. Unknown is not reversed into yes by
+complement. Only definite candidates appear in `days[0].members`. These are
+exploratory results, not eligibility for execution or Validation.
+
+No dependency change. The small selection interpreter is necessary because
+a fixed daily projection requires common observations and ordinary set
+subtraction silently promotes missing evidence. Reuse the existing daily
+field clocks, interval grants, snapshot selector and Python decimal/set
+operations. Offline regressions:
+`scripts/test.sh tests/test_v2_universe.py tests/test_v2_membership.py tests/test_v2_daily_cycles.py -q`.
+No real or network data, whole-market checks or human acceptance here.

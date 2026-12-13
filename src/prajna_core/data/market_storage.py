@@ -110,6 +110,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             raise ValueError("Invalid daily cycle evidence")
         if "membership_source" in record["authorization"]:
             require("universe_sources", record["authorization"]["membership_source"])
+        for identity in record["authorization"].get("membership_sources", []):
+            require("universe_sources", identity)
         cycles[record["cycle_id"]] = {
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),

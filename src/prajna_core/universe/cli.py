@@ -33,6 +33,7 @@ def _parse(argv):
         command.add_argument("--universe", required=True)
         if action == "create":
             rule = command.add_mutually_exclusive_group(required=True)
+            rule.add_argument("--selection", metavar="JSON")
             rule.add_argument("--history", type=Path)
             command.add_argument("--sha256")
             command.add_argument("--collected-at")
@@ -40,7 +41,7 @@ def _parse(argv):
             command.add_argument("--license")
             command.add_argument("--source")
             rule.add_argument("--symbols", nargs="+")
-            rule.add_argument("--market", choices=("cn_main_board", "cn_etf", "cn_all"))
+            rule.add_argument("--market", choices=("cn_main_board", "cn_main_board_filtered", "cn_etf", "cn_all"))
             command.add_argument("--description")
         else:
             command.add_argument("--version", required=True)
@@ -53,7 +54,7 @@ def main(argv=None):
         roots = resolve_workspace(args.workspace, data_root=args.data_root)
         if args.command == "create":
             report = create_definition(roots, args.universe, symbols=args.symbols,
-                                       market=args.market, description=args.description or "",
+                                       market=args.market, selection=args.selection, description=args.description or "",
                                        history=args.history, expected=args.sha256, collected_at=args.collected_at,
                                        source=args.source, license_ref=args.license, data_kind=args.data_kind)
         elif args.command == "bind":

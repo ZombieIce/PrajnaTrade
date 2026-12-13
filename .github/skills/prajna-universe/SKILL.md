@@ -1,6 +1,6 @@
 ---
 name: prajna-universe
-description: Create and reuse independent historical membership definitions and export only Discovery members, without a strategy, selection filters or orders.
+description: Create and reuse independent historical membership definitions and export only Discovery members, including explicit filters and set operations, without a strategy or orders.
 ---
 
 Run from the trusted outer workspace. Use the [operator contract and offline
@@ -8,7 +8,8 @@ example](../../../docs/contracts/universe.md). No strategy or network needed.
 
 1. Use `prajna-universe create --universe ID` with **one** of
    `--symbols 000066 513300`, `--market cn_main_board`, `--market cn_etf`,
-   `--market cn_all` or the contract's `--history` import. Check private
+   `--market cn_all`, `--market cn_main_board_filtered`, the contract's
+   `--selection` JSON or `--history` import. Check private
    archival permission, data kind, source, collection time and SHA-256
    before importing CSV/Parquet. Don't infer a six-digit code from a number.
 2. Verify `prajna-universe version --universe ID --version SHA`. Reuse
@@ -22,3 +23,12 @@ example](../../../docs/contracts/universe.md). No strategy or network needed.
    Send the checked output only, not the IDs, filesystem, definition,
    cycle receipts, full history or source. A blocked query stays blocked.
    No raw-data fallback, buy/sell inference or assumption of full-market coverage.
+
+For dated [selections](../../../docs/contracts/universe.md#dated-selection-241),
+show the frozen rules and reference scope. The filtered template excludes
+ST (including *ST), liquidation period, suspension and listings younger
+than 60 venue sessions. To exclude **only** ST and suspension use
+`--selection '{"market":"cn_main_board_filtered","exclude":["st","suspended"],"min_listing_days":0}'`.
+Do not add price or liquidity rules. Check missing and overlapping reasons,
+unknown candidates and index exclusions. Use only the pinned decision
+snapshot, never a later classification, membership or execution result.
