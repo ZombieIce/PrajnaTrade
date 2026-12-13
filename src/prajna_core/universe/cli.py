@@ -1,0 +1,71 @@
+"""Operator entry point. Only a checked export crosses the research boundary."""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import pyarrow as pa
+
+from prajna_core.data.cli import SingleSourceOption
+from prajna_core.universe.cycles import bind_universe, export_universe
+from prajna_core.universe.definitions import create_definition, read_definition
+from prajna_core.workspace.roots import resolve_workspace
+
+
+def _parse(argv):
+    parser = argparse.ArgumentParser(prog="prajna-universe")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("create", "version", "bind", "export"):
+        command = commands.add_parser(action, allow_abbrev=False)
+        command.register("action", None, SingleSourceOption)
+        command.add_argument("--workspace")
+        command.add_argument("--data-root")
+        if action in ("bind", "export"):
+            command.add_argument("--name", required=True)
+        if action == "export":
+            command.add_argument("--cycle", required=True)
+            command.add_argument("--date")
+            continue
+        if action == "bind":
+            command.add_argument("--build", required=True)
+            command.add_argument("--signal-cutoff")
+        command.add_argument("--universe", required=True)
+        if action == "create":
+            rule = command.add_mutually_exclusive_group(required=True)
+            rule.add_argument("--history", type=Path)
+            command.add_argument("--sha256")
+            command.add_argument("--collected-at")
+            command.add_argument("--data-kind", choices=("synthetic", "real", "replay"))
+            command.add_argument("--license")
+            command.add_argument("--source")
+            rule.add_argument("--symbols", nargs="+")
+            rule.add_argument("--market", choices=("cn_main_board", "cn_etf", "cn_all"))
+            command.add_argument("--description")
+        else:
+            command.add_argument("--version", required=True)
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse(argv)
+    try:
+        roots = resolve_workspace(args.workspace, data_root=args.data_root)
+        if args.command == "create":
+            report = create_definition(roots, args.universe, symbols=args.symbols,
+                                       market=args.market, description=args.description or "",
+                                       history=args.history, expected=args.sha256, collected_at=args.collected_at,
+                                       source=args.source, license_ref=args.license, data_kind=args.data_kind)
+        elif args.command == "bind":
+            clock = args.signal_cutoff if args.signal_cutoff is not None else "15:31"
+            report = bind_universe(roots, args.universe, args.version, args.name, args.build, clock)
+        elif args.command == "export":
+            report = export_universe(roots, args.name, args.cycle, day=args.date)
+        else:
+            report = read_definition(roots, args.universe, args.version)
+    except (OSError, ValueError, RuntimeError, csv.Error, pa.ArrowException) as error:
+        reason = "Unavailable or unauthorized Discovery membership" if args.command == "export" else str(error)
+        print(json.dumps({"status": "blocked", "error": reason}))
+        return 2
+    print(json.dumps(report, sort_keys=True))
+    return 0

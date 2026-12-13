@@ -32,6 +32,9 @@ class _SingleSourceOption(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+SingleSourceOption = _SingleSourceOption
+
+
 def _package(roots, strategy_id: str):
     from prajna_core.registry.packages import load_package, strategies_root
 

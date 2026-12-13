@@ -1,0 +1,24 @@
+---
+name: prajna-universe
+description: Create and reuse independent historical membership definitions and export only Discovery members, without a strategy, selection filters or orders.
+---
+
+Run from the trusted outer workspace. Use the [operator contract and offline
+example](../../../docs/contracts/universe.md). No strategy or network needed.
+
+1. Use `prajna-universe create --universe ID` with **one** of
+   `--symbols 000066 513300`, `--market cn_main_board`, `--market cn_etf`,
+   `--market cn_all` or the contract's `--history` import. Check private
+   archival permission, data kind, source, collection time and SHA-256
+   before importing CSV/Parquet. Don't infer a six-digit code from a number.
+2. Verify `prajna-universe version --universe ID --version SHA`. Reuse
+   exact definitions. Never substitute the newest file after a failed check.
+3. With an authorized daily Build and cycle name, run
+   `prajna-universe bind --universe ID --version SHA --build BUILD --name NAME`.
+   This is a **new operator grant**, not a query or a Validation request.
+   Report overlap privately; never change the clock or grant to recover missing data.
+4. For a research query, use only
+   `prajna-universe export --name NAME --cycle CYCLE --date YYYY-MM-DD`.
+   Send the checked output only, not the IDs, filesystem, definition,
+   cycle receipts, full history or source. A blocked query stays blocked.
+   No raw-data fallback, buy/sell inference or assumption of full-market coverage.
