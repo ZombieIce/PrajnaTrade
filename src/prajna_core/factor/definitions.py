@@ -7,18 +7,10 @@ from packaging.version import Version
 
 from prajna_core.contracts.schema import digest, freeze_json, number, sha256_text, text
 from prajna_core.data.field_catalog import ACTION_BASES, FIELDS
+from prajna_core.factor.returns import return_definitions
 
 BUILTINS = {
-    "momentum": {
-        "family": "momentum", "source": "platform", "kind": "expression",
-        "formula": "close / lag(close, days) - 1",
-        "parameters": {"days": {"type": "integer", "minimum": 1, "default": 20}},
-        "inputs": {"close": {"type": "number", "unit": "CNY/share"}},
-        "price_basis": "raw", "timing": "close", "history": "infer",
-        "output": {"shape": "Asset", "type": "number", "unit": "ratio"},
-        "quality": "missing_with_reason",
-        "dependencies": {"upstream": {}, "compute": {"expression": "1"}},
-    }
+    **return_definitions(),
 }
 
 

@@ -3,14 +3,7 @@
 import json
 
 import pytest
-
-
-def sample(close, **other):
-    return json.dumps({
-        "scope": "synthetic",
-        "sessions": [f"2026-01-{i+1:02d}" for i in range(len(close))],
-        "fields": {"close": close, **other},
-    })
+from factor_helpers import sample
 
 
 def test_builtin_uses_bound_window_and_explicit_historical_version(factor):
