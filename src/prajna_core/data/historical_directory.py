@@ -8,7 +8,7 @@ from prajna_core.data.daily_package import package_instant
 from prajna_core.data.market_versions import audit_partitions, field_clock, read_market_version
 
 
-def _visible(row, key, cutoff):
+def field_visible(row, key, cutoff):
     stamp, received = field_clock(row, key)
     return package_instant(stamp, "available_at") <= cutoff and (
         not received or package_instant(received, "collected_at") <= cutoff
@@ -19,7 +19,7 @@ def _flags(row, cutoff):
     result, stamps = {}, {}
     for key in ("st", "suspended", "delisting_period"):
         result[key] = None
-        if row is not None and _visible(row, key, cutoff):
+        if row is not None and field_visible(row, key, cutoff):
             result[key] = row[key]
             stamps[key] = field_clock(row, key)[0]
     return {**result, "status_available_at": stamps}
@@ -42,20 +42,20 @@ def _quotes(root, version, day, cutoff, securities):
     ):
         for row in rows:
             symbol = row["symbol"]
-            if (symbol, date) in endpoints and row["volume"] and _visible(row, "volume", cutoff):
+            if (symbol, date) in endpoints and row["volume"] and field_visible(row, "volume", cutoff):
                 endpoints.remove((symbol, date))
-            if not _visible(row, "close", cutoff):
+            if not field_visible(row, "close", cutoff):
                 continue
             first, last = spans.get(symbol, (date, date))
             spans[symbol] = min(date, first), max(date, last)
             if date == day:
                 today[symbol] = "volume_unknown"
-                if _visible(row, "volume", cutoff):
+                if field_visible(row, "volume", cutoff):
                     today[symbol] = "reported" if row["volume"] else "zero_volume"
     return spans, today, endpoints
 
 
-def _notice(stamp, day, cutoff):
+def visible_notice(stamp, day, cutoff):
     if stamp is None:
         return None
     # The caller checks the exchange is open. Date-only disclosures cannot
@@ -65,7 +65,7 @@ def _notice(stamp, day, cutoff):
 
 
 def _identity(item, day, cutoff, span, missing):
-    announcement = _notice(item["delisting_announced_at"], day, cutoff)
+    announcement = visible_notice(item["delisting_announced_at"], day, cutoff)
     first, last = item["first_trade"], item["last_trade"]
     if (item["symbol"], first) in missing:
         first = None
@@ -74,7 +74,7 @@ def _identity(item, day, cutoff, span, missing):
     end = item["delisting"] if announcement else None
     return {
         **{k: item[k] for k in ("symbol", "exchange", "board", "security_type", "listing")},
-        "listing_announced_at": _notice(item["listing_announced_at"], day, cutoff),
+        "listing_announced_at": visible_notice(item["listing_announced_at"], day, cutoff),
         "first_trade": first if first and first <= day else None,
         "last_trade": last if end and day >= end else None,
         "first_quote": span[0], "last_quote": span[1],
@@ -82,8 +82,8 @@ def _identity(item, day, cutoff, span, missing):
     }
 
 
-def read_directory(data_root: Path, version_id: str, *, day: str, as_of: str) -> dict:
-    """Return effective identities in the declared shard, never a full-market certification."""
+def directory_day(data_root: Path, version_id: str, *, day: str, as_of: str, table: str):
+    """Resolve one settled historical session and its identities for a trusted operator."""
     cutoff = package_instant(as_of, "as_of")
     _, bound = settlement_bound(as_of)
     if day != cutoff.date().isoformat() or day > bound:
@@ -92,13 +92,19 @@ def read_directory(data_root: Path, version_id: str, *, day: str, as_of: str) ->
     # ThreadPool::Shutdown after the CLI has already produced its output.
     version, rows = read_market_version(
         data_root, version_id, interval=DateRange(day, day), with_clocks=True, use_threads=False,
-        columns={"calendar": None, "securities": None, "status": None},
+        columns={"calendar": None, "securities": None, table: None},
     )
     if version.get("directory_basis") != "historical_intervals":
         raise ValueError("Expected a historical interval directory, not an unqualified security list")
     opened = {c["date"]: c["open_exchanges"] for c in rows["calendar"]}.get(day)
     if not opened or day > settlement_bound(version["collected_at"])[1]:
         raise ValueError("Expected a settled open date in the pinned directory")
+    return version, rows, opened, cutoff
+
+
+def read_directory(data_root: Path, version_id: str, *, day: str, as_of: str) -> dict:
+    """Return effective identities in the declared shard, never a full-market certification."""
+    version, rows, opened, cutoff = directory_day(data_root, version_id, day=day, as_of=as_of, table="status")
     spans, today, missing = _quotes(data_root, version, day, cutoff, rows["securities"])
     status = {row["symbol"]: row for row in rows["status"]}
     members, retired, unresolved = [], [], []

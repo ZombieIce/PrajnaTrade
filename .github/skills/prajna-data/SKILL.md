@@ -106,6 +106,15 @@ empty ETF response. Keep evidence private. Report the selected basis, clocks,
 reference comparison and gaps, not full-history coverage or an account credit.
 See [raw, PIT and review examples](../../../docs/contracts/daily-actions.md).
 
+For **historical total market cap**, use `prajna-data capital --workspace
+<outer> --version <directory-version> --file <events.json> --sha256
+<digest> --date <session> --as-of <same-session-offset-timestamp>`.
+Use only licensed evidence. Report unadjusted A-share close, effective
+and published total shares, units and gaps. Never use circulating A shares,
+free float, retrospective reports or unpublished year-end counts as substitutes.
+Keep optional `--reported-version` comparison separate and private.
+See [event contract and offline example](../../../docs/contracts/capital.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
