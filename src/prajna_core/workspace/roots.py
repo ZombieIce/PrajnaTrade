@@ -4,6 +4,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from unicodedata import normalize
 
 STATE_PATH = Path(".prajna/workspace.json")
 
@@ -29,6 +30,29 @@ class WorkspaceRoots:
             name: str(getattr(self, name))
             for name in ("platform", "strategies", "data", "environment")
         }
+
+
+def contains_root(parent: Path, path: Path) -> bool:
+    """Include physical aliases and planned roots, without creating either path."""
+    parent, path = parent.resolve(), path.resolve()
+    if path.is_relative_to(parent):
+        return True
+    if parent.exists():
+        # resolve() need not canonicalize the spelling on case-insensitive volumes.
+        return any(p.exists() and p.samefile(parent) for p in (path, *path.parents))
+
+    # Two not-yet-created paths can share an existing ancestor under different
+    # spellings. Reserve ambiguous missing suffixes, not distinct existing trees.
+    base = next(p for p in parent.parents if p.exists())
+    anchor = next(p for p in (path, *path.parents) if p.exists())
+    if not base.samefile(anchor):
+        return False
+
+    def suffix(value: Path, root: Path) -> tuple[str, ...]:
+        return tuple(normalize("NFD", part.casefold()) for part in value.relative_to(root).parts)
+
+    prefix = suffix(parent, base)
+    return suffix(path, anchor)[:len(prefix)] == prefix
 
 
 def read_workspace_state(root: Path) -> dict:

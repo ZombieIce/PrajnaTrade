@@ -10,6 +10,8 @@ from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_r
 from prajna_core.data.daily_builds import build_daily
 from prajna_core.data.market_versions import import_daily
 
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
 
 def _build(root, *, amend=False, trailing=None):
     package = json.loads((repo_root() / "examples/daily-synthetic.json").read_text())

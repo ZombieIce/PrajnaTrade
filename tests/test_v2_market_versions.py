@@ -8,6 +8,8 @@ from cli_helpers import assert_hex, module_cli, offline_env, repo_root
 
 from prajna_core.data.cli import main
 
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
 SAMPLE = repo_root() / "examples/daily-synthetic.json"
 
 
@@ -200,3 +202,75 @@ def test_invalid_units_cannot_be_hidden_behind_a_valid_unit_declaration(tmp_path
     path.write_text(json.dumps(package))
     assert main(_args(tmp_path, path)) == 2
     assert "amount" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_operator_child_accepts_explicit_private_roots(tmp_path):
+    workspace = tmp_path / "workspace"
+    external = tmp_path / "external"
+    env = {
+        **offline_env(tmp_path),
+        "PRAJNA_WORKSPACE_DIR": str(workspace),
+        "PRAJNA_STRATEGIES_DIR": str(external / "strategies"),
+        "PRAJNA_DATA_DIR": str(external / "data"),
+    }
+    command, _, _, *selection = _args(workspace)
+    run = module_cli("prajna_core.data", command, *selection, env=env, cwd=tmp_path)
+    assert run.returncode == 0, run.stdout
+    version = json.loads(run.stdout)["version_id"]
+    assert main(["version", "--workspace", str(workspace), "--data-root",
+                 str(external / "data"), "--version", version]) == 0
+    assert not (workspace / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_import_rejects_overlapping_strategy_alias_before_creating_data(tmp_path, existing, capsys):
+    strategies = tmp_path / "Private" / "Strategies"
+    if existing:
+        strategies.mkdir(parents=True, mode=0o700)
+    alias = tmp_path / "Private" / "STRATEGIES"
+    if existing and not alias.exists():  # case-sensitive: use the actual ancestor
+        alias = strategies
+    data = alias / "nested" / "data"
+    args = [*_args(tmp_path), "--strategies-root", str(strategies), "--data-root", str(data)]
+    assert main(args) == 2
+    assert "overlap" in json.loads(capsys.readouterr().out)["error"]
+    assert not (alias / "nested").exists()
+
+
+@pytest.mark.parametrize("role", ["data", "market_data"])
+def test_import_rejects_foreign_private_directory_before_opening_source(tmp_path, monkeypatch, role):
+    import os
+    import stat
+
+    from prajna_core.data.market_versions import import_daily
+
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    target = data if role == "data" else data / "market_data"
+    target.mkdir(mode=0o700, exist_ok=True)
+    # Change only the selected directory's reported owner, never its permissions.
+    info = target.stat()
+    fstat = os.fstat
+
+    def synthetic_owner(fd):
+        result = fstat(fd)
+        if not os.path.samestat(info, result):
+            return result
+        fields = list(result)
+        fields[stat.ST_UID] = info.st_uid + 1
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", synthetic_owner)
+        with pytest.raises(ValueError, match="[Oo]wner"):
+            import_daily(data, tmp_path / "absent", "0" * 64)
+    assert not list(target.iterdir())
+
+
+@pytest.mark.parametrize("directory", [".Prajna/updates", "PrajnaStrategies/data", "private/../other"])
+def test_direct_library_reserves_workspace_names_before_creating_anything(tmp_path, directory):
+    from prajna_core.data.market_versions import market_lake
+
+    with pytest.raises(ValueError):
+        market_lake(tmp_path / directory, create=True)
+    assert not list(tmp_path.iterdir())

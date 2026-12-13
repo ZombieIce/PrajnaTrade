@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .migration import migration_plan
 from .preflight import isolation_precheck
-from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
+from .roots import WorkspaceRoots, contains_root, read_workspace_state, resolve_workspace
 from .storage import pending_storage, private_storage
 from .upgrade import (
     CLIENTS,
@@ -61,14 +61,10 @@ def validate_workspace_roots(roots: WorkspaceRoots) -> None:
         raise ValueError(f"Outer research workspace must be outside Git: {roots.root}")
     paths = (roots.platform, roots.strategies, roots.data, roots.environment)
     for index, first in enumerate(paths):
-        if first.resolve() == roots.root.resolve() or roots.root.resolve().is_relative_to(
-            first.resolve()
-        ):
+        if contains_root(first, roots.root):
             raise ValueError(f"Asset root cannot contain the outer workspace: {first}")
         for second in paths[index + 1 :]:
-            if first.resolve().is_relative_to(second.resolve()) or second.resolve().is_relative_to(
-                first.resolve()
-            ):
+            if contains_root(first, second) or contains_root(second, first):
                 raise ValueError(f"Workspace roots must not overlap: {first}, {second}")
     for path in (roots.strategies, roots.data):
         if any(

@@ -11,9 +11,14 @@ from pathlib import Path
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
-from prajna_core.data.market_versions import market_lake, read_pack_receipt, read_version_manifest
+from prajna_core.data.market_versions import (
+    market_lake,
+    read_pack_receipt,
+    read_version_manifest,
+    validate_market_path,
+)
 from prajna_core.data.research_cycles import read_cycle_index
-from prajna_core.workspace.roots import WorkspaceRoots
+from prajna_core.workspace.roots import WorkspaceRoots, contains_root
 from prajna_core.workspace.setup import validate_workspace_roots
 from prajna_core.workspace.upgrade import safe_directory
 
@@ -149,15 +154,12 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
     }
 
 
-def _outside_metadata(path: Path) -> None:
-    if ".." in path.parts or any(name.casefold() == ".prajna" for name in path.parts):
-        raise ValueError("Expected a direct data root outside workspace metadata")
-
-
 def validate_market_roots(roots: WorkspaceRoots) -> None:
     """All daily operator entry points must agree on maintainable roots."""
     validate_workspace_roots(roots)
-    _outside_metadata(roots.data)
+    validate_market_path(roots.data)
+    if contains_root(roots.state_path.parent, roots.data):
+        raise ValueError("Data root must be outside workspace metadata")
 
 
 def _paths(roots, operation, target, archive, expected):
@@ -179,11 +181,9 @@ def _paths(roots, operation, target, archive, expected):
     other = (archive or target).expanduser().absolute()
     # The source workspace's pin must remain intact. Check external root
     # boundaries separately, not by changing that workspace's recorded paths.
-    _outside_metadata(other)
-    safe_directory(other)
+    validate_market_path(other)
     for path in (roots.data, roots.platform, roots.strategies, roots.environment, roots.state_path.parent):
-        if (other.resolve().is_relative_to(path.resolve()) or path.resolve().is_relative_to(other.resolve())
-                or (path.exists() and any(p.exists() and p.samefile(path) for p in other.parents))):
+        if contains_root(other, path) or contains_root(path, other):
             raise ValueError("Storage roots must not overlap")
     if any((parent / ".git").exists() or (parent / "src/prajna_core").is_dir()
            for parent in (other, *other.parents)):

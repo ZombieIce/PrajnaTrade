@@ -13,12 +13,25 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import decode_daily
+from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
+
+
+def validate_market_path(data_root: Path) -> None:
+    """Path-only guard; operators additionally validate configured workspace roots."""
+    data = data_root.absolute()
+    reserved = {".prajna", "prajnastrategies", "prajnatrade", ".venv", ".."}
+    if any(part.casefold() in reserved for part in data.parts):
+        raise ValueError("Expected a direct data root outside workspace metadata and reserved assets")
+    lake = data / "market_data"
+    safe_directory(lake)
+    validate_private_directory(data)
+    validate_private_directory(lake)
 
 
 def market_lake(data_root: Path, *, create: bool = False) -> Path:
     """Resolve the private daily store before any trusted operator access."""
-    safe_directory(data_root / "market_data")
+    validate_market_path(data_root)
     data = legacy_v1.store_root(data_root, create=create)
     lake = legacy_v1.store_root(data / "market_data", create=create)
     if (lake / ".writer.lock").is_symlink():

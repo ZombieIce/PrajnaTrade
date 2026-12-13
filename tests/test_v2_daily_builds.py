@@ -8,6 +8,8 @@ from cli_helpers import assert_hex, module_cli, offline_env, repo_root
 
 from prajna_core.data.cli import main
 
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
 SAMPLE = repo_root() / "examples/daily-synthetic.json"
 WINDOW = ["--start", "2026-11-25", "--end", "2026-11-27", "--as-of", "2026-11-27T16:00:00+08:00"]
 

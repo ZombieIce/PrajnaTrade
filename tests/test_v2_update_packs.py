@@ -11,6 +11,8 @@ from cli_helpers import repo_root
 
 from prajna_core.contracts.schema import digest
 
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
 EXAMPLES = repo_root() / "examples/init-packs"
 START = date(2026, 7, 1)
 CALENDAR = {

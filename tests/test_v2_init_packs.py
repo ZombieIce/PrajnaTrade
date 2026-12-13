@@ -3,7 +3,10 @@
 import json
 from hashlib import sha256
 
+import pytest
 from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 EXAMPLES = repo_root() / "examples/init-packs"
 CATALOG = EXAMPLES / "synthetic.json"

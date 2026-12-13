@@ -1,7 +1,10 @@
 """#223: four independent packages through the offline data operator."""
 import json
 
+import pytest
 from cli_helpers import module_cli, offline_env, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 SAMPLE = repo_root() / "examples/field-diagnostics-synthetic.json"
 

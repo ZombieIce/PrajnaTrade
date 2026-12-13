@@ -3,7 +3,10 @@
 import hashlib
 import json
 
+import pytest
 from cli_helpers import assert_hex, module_cli, offline_env, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 SAMPLE = repo_root() / "examples/minimal-etf-synthetic.json"
 THREE = ("511260", "513300", "518880")

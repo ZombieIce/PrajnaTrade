@@ -85,6 +85,15 @@ Trusted operator APIs in `prajna_core.data.market_versions` take the external
   `prajna_core.data.daily_package.daily_units({"etf"})` gives the single-kind
   unit map. Do not promote this format to a live feed.
 
+Use a direct owner-private root outside Git. Existing data and market
+directories must be owned by the operator with mode 0700; import does not
+repair them. Path-only APIs reject parent traversal and reserved directory
+names (`.prajna`, `PrajnaStrategies`, `PrajnaTrade`, `.venv`) but cannot infer
+custom roots. For a configured workspace, use the CLI or first call
+`prajna_core.data.market_storage.validate_market_roots(roots)` and pass
+`roots.data`. CLI and storage checks compare actual ancestor identity and
+reserve ambiguous case or Unicode variants of not-yet-created paths.
+
 No dependency added. Reuse V2 catalog and listing checks, the legacy adapter's
 private storage, writer lock, fsynced atomic archive and hash verification,
 and locked PyArrow Parquet. Existing Build writers bind a strategy snapshot

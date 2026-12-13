@@ -5,12 +5,11 @@ import hashlib
 import pytest
 from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
 
 @pytest.fixture
-def operator(tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv("PRAJNA_DATA_DIR", raising=False)
-    monkeypatch.delenv("PRAJNA_STRATEGIES_DIR", raising=False)
-
+def operator(tmp_path, capsys):
     def run(command, *args, code=0, workspace=tmp_path):
         return data_report(workspace, capsys, command, *args, code=code)
 
@@ -258,3 +257,13 @@ def test_cycle_storage_only_moves_validated_index_records(operator, tmp_path, fr
     record.write_text("{}")
     assert operator("storage", "backup", "--to", tmp_path / "bad", code=2)["status"] == "error"
     assert not (tmp_path / "bad").exists()
+
+
+def test_backup_reserves_planned_strategy_root_but_permits_nested_siblings(operator, tmp_path, frozen):
+    directory = tmp_path / "external"
+    directory.mkdir()
+    args = ("storage", "backup", "--strategies-root", directory / "strategies", "--to")
+    assert operator(*args, directory / "STRATEGIES", code=2)["status"] == "error"
+    assert not list(directory.iterdir())
+    report = operator(*args, directory / "strategies-backup")
+    assert report["snapshot_sha256"] == operator("storage", "space")["snapshot_sha256"]
