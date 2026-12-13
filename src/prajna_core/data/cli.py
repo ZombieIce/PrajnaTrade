@@ -328,6 +328,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         diagnose.add_argument("--purpose", choices=PURPOSES)
         diagnose.add_argument("--start", help="First sample date, YYYY-MM-DD (requires --end)")
         diagnose.add_argument("--end", help="Last sample date, YYYY-MM-DD (requires --start)")
+        financials = commands.add_parser("financials", help="Check licensed ordinary-company filings offline")
+        financials.add_argument("--sample", required=True, type=Path)
+        financials.add_argument("--sha256", help="Independent sample digest (required outside synthetic)")
+        financials.add_argument("--period", required=True, help="Exact report end, YYYY-MM-DD")
+        financials.add_argument("--as-of", required=True, help="ISO timestamp with timezone")
+        financials.add_argument("--symbols", nargs="+")
+        financials.add_argument("--company", choices=("consolidated", "parent"), default="consolidated")
+        financials.add_argument("--flow", choices=("ytd", "quarter"), default="ytd")
+        financials.add_argument("--fields", nargs="+")
+        financials.add_argument("--purpose", choices=("decision", "forward", "review"), default="decision")
+        financials.add_argument("--delay-sessions", type=int, default=0)
         calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
@@ -529,7 +540,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
     try:
-        if args.command not in {"calendar", "diagnose"}:
+        if args.command not in {"calendar", "diagnose", "financials"}:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
             from prajna_core.data.field_diagnostics import diagnose_fields
@@ -556,6 +567,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 report = revision_impact(roots.data, args.receipt)
             else:
                 report = recalculate_daily(roots.data, args.receipt, args.name, args.cycle)
+        elif args.command == "financials":
+            from prajna_core.data.financials import query_financials
+
+            report = query_financials(args)
         elif args.command == "calendar":
             from prajna_core.data.calendar_preview import preview_calendar
 
