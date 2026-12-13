@@ -1,12 +1,15 @@
-"""Operator-only factor registry; JSON declarations are never evaluated."""
+"""Operator registry; custom code runs only via an explicit restricted command."""
 
 import argparse
 import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.factor.python import prepare_python, run_python
 from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
 from prajna_core.workspace import resolve_workspace
+
+_SELECTION = ("resolve", "start", "prepare-python", "python")
 
 
 def _object(raw):
@@ -23,11 +26,18 @@ def _run(args):
     selection = {"strategy_id": args.for_strategy, "namespace": args.scope}
     if args.command == "versions":
         return versions(roots, args.factor, **selection)
-    if args.command in ("resolve", "start"):
+    if args.command == "python" and not args.version:
+        raise ValueError("Run only a pinned Python source: supply --version from prepare-python")
+    if args.command in _SELECTION:
         selection.update(version=args.version, parameters=None if args.parameters is None else _object(args.parameters))
         if args.command == "start":
             return start_study(roots, args.factor, hypothesis=args.hypothesis, **selection)
-        return resolve_factor(roots, args.factor, **selection)
+        resolved = resolve_factor(roots, args.factor, **selection)
+        if args.command == "prepare-python":
+            return prepare_python(roots, resolved)
+        if args.command == "python":
+            return run_python(roots, resolved, args.environment_lock, _object(args.sample))
+        return resolved
     selection["namespace"] = args.scope or "workspace"
     if args.command == "deprecate":
         return change(roots, args.factor, deprecate=args.version, **selection)
@@ -40,7 +50,7 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
-    for action in ("resolve", "register", "upgrade", "alias", "deprecate", "versions", "start", "resume"):
+    for action in (*_SELECTION, "register", "upgrade", "alias", "deprecate", "versions", "resume"):
         command = commands.add_parser(action, allow_abbrev=False)
         command.register("action", None, SingleSourceOption)
         command.add_argument("--workspace")
@@ -50,11 +60,14 @@ def main(argv=None):
             continue
         command.add_argument("--factor", required=True)
         command.add_argument("--scope", choices=("builtin", "workspace", "strategy"))
-        if action in ("deprecate", "resolve", "start"):
+        if action == "deprecate" or action in _SELECTION:
             command.add_argument("--version", required=action == "deprecate")
+        if action == "python":
+            command.add_argument("--environment-lock", required=True)
+            command.add_argument("--sample", metavar="JSON", required=True)
         if action == "start":
             command.add_argument("--hypothesis")
-        if action in ("resolve", "start"):
+        if action in _SELECTION:
             command.add_argument("--parameters", metavar="JSON")
         elif action == "alias":
             command.add_argument("--alias", required=True)

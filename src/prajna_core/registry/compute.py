@@ -113,12 +113,12 @@ def _closure(installed, requirements):
     return selected
 
 
-def _resolved_files(requirements, additional, installed):
+def _resolved_files(requirements, additional, installed, defaults):
     """Only recorded wheel payloads, never site-packages, scripts or .pth startup hooks."""
     for dist in distributions(path=[str(additional)]):
         if dist.read_text("RECORD") is not None:
             installed[canonicalize_name(dist.name)] = dist
-    selected = _closure(installed, (*DEFAULTS, *requirements))
+    selected = _closure(installed, (*defaults, *requirements))
     files = {}
     for name, dist in selected.items():
         for file in dist.files:
@@ -181,6 +181,7 @@ def _publish(destination, lock, files):
     with TemporaryDirectory(dir=destination.parent) as temporary:
         stage = Path(temporary)
         library = stage / "lib"
+        library.mkdir()
         for name, source in files.items():
             target = library / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +211,7 @@ def _check(path, mode):
 class ComputeEnvironment:
     root: Path
     key: str
+    scope: str = "strategy_compute"
 
     def verify(self, package):
         """A frozen request may never silently fall back to the current workspace stack."""
@@ -220,7 +222,7 @@ class ComputeEnvironment:
             _check(folder, stat.S_IFDIR | 0o500)
             _check(folder / "lock.json", stat.S_IFREG | 0o400)
             lock = json.loads((folder / "lock.json").read_text())
-            if (digest(lock) != self.key or lock["runtime"] != _runtime()
+            if (digest(lock) != self.key or lock["scope"] != self.scope or lock["runtime"] != _runtime()
                     or lock["requirements"] != _requests(package)):
                 raise ValueError("Compute lock differs from runtime or declaration")
             library = folder / "lib"
@@ -247,8 +249,11 @@ def _raise(error):
     raise error
 
 
-def prepare_environment(root: Path, package, *, environment_lock=None, wheelhouse=None):
-    """Return a lock-bound Strategy Package and an operator receipt, without importing strategy code."""
+def prepare_library(root: Path, package, *, scope, environment_lock=None, wheelhouse=None):
+    """Seal a scoped runtime. Strategies include the platform stack; factors only their closure."""
+    if scope not in ("strategy_compute", "factor_compute"):
+        raise ValueError("Unknown compute scope")
+    defaults = DEFAULTS if scope == "strategy_compute" else ()
     if environment_lock is not None:
         if wheelhouse is not None:
             raise ValueError("A frozen lock cannot be re-resolved with new wheels")
@@ -261,17 +266,23 @@ def prepare_environment(root: Path, package, *, environment_lock=None, wheelhous
             installed = _workspace_stack()
             if wheelhouse is not None and requests:
                 _install(wheelhouse, requests, additional, installed)
-            versions, files = _resolved_files(requests, additional, installed)
+            versions, files = _resolved_files(requests, additional, installed, defaults)
             lock = {
-                "scope": "strategy_compute", "data_kind": "configuration",
+                "scope": scope, "data_kind": "configuration",
                 "runtime": _runtime(), "packages": versions, "requirements": requests,
                 "contents": _contents(files),
             }
             key = digest(lock)
             destination = store / key
             reused = destination.exists() or _publish(destination, lock, files)
-    environment = ComputeEnvironment(root.resolve(strict=True), key)
+    environment = ComputeEnvironment(root.resolve(strict=True), key, scope)
     _, lock = environment.verify(package)
+    return environment, {"status": "ready", "environment_lock": key, "reused": reused, **lock}
+
+
+def prepare_environment(root: Path, package, *, environment_lock=None, wheelhouse=None):
+    """Return a lock-bound Strategy Package and an operator receipt, without importing strategy code."""
+    environment, receipt = prepare_library(root, package, scope="strategy_compute",
+                                           environment_lock=environment_lock, wheelhouse=wheelhouse)
     bound = replace(package, environment=environment)
-    return bound, {"status": "ready", "environment_lock": key, "reused": reused,
-                   "strategy_code_identity": bound.identity().to_json(), **lock}
+    return bound, {"strategy_code_identity": bound.identity().to_json(), **receipt}

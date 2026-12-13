@@ -2,24 +2,7 @@
 
 import json
 
-import pytest
 from cli_helpers import assert_hex
-
-
-@pytest.fixture
-def factor(tmp_path, capsys, monkeypatch):
-    from prajna_core.factor.cli import main
-
-    for key in ("PRAJNA_DATA_DIR", "PRAJNA_STRATEGIES_DIR"):
-        monkeypatch.delenv(key, raising=False)
-
-    def invoke(action, *args, code=0):
-        status = main([action, "--workspace", str(tmp_path), *args])
-        result = capsys.readouterr()
-        assert status == code, result.out or result.err
-        return json.loads(result.out)
-
-    return invoke
 
 
 def test_without_strategy_resolve_builtin_and_bind_parameters(factor):

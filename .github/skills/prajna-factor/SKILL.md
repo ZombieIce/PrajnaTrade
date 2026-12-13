@@ -5,7 +5,9 @@ description: Register, inspect, version and pin reusable factor declarations for
 
 Use the installed `prajna-factor` command in the private outer workspace on the
 trusted host. See [factor declarations](../../../docs/contracts/factor-registry.md)
-for the JSON schema, examples and limitations. Do not run submitted code.
+for the JSON schema, examples and limitations. Never import submitted
+code on the host. Only an explicitly requested, isolated Python calculation
+may run it (see below).
 
 1. Use `versions --factor NAME` and `resolve --factor NAME`. Show the
    canonical name, selected scope, shadowed names, version, calculation ID,
@@ -23,7 +25,17 @@ for the JSON schema, examples and limitations. Do not run submitted code.
    (and the same strategy context, if any), not a fresh latest resolution.
    An explicitly selected deprecated version is historical reuse, not a recommendation.
 
-Report `definition_pinned` as **not computed / Untested**. This entry does not
+Report `definition_pinned` as **not computed / Untested**. Pinning does not
 open a data cycle, run a formula, verify dependency availability, access
 Validation, authorize a decision or simulate an account. Do not expose the
 registry, private sources, workspace or study archive to research processes.
+
+For the [Python sample](../../../docs/contracts/python-factor.md), check
+explicit history, exact platform dependency pins and typed fields. Use
+`prepare-python --factor NAME` to seal the library without executing code.
+Only for a requested calculation, run
+`python --factor NAME --version SHA --environment-lock SHA --sample JSON`
+with the returned pins, same scope and requested `--parameters JSON`. Report
+the synthetic last-session value, window digest and execution ID, not
+Validation or market evidence. If history, lock or preflight fails, report
+the blocker. Do not run on the host or install packages to bypass it.

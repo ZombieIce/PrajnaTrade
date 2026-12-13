@@ -81,7 +81,7 @@ def main():
         emit({"status": "ok"})
         return
     try:
-        replay = request["operation"] == "replay"
+        replay = request["operation"] in ("replay", "factor")
         if replay:
             # Each independent replay starts from the same stdlib seed, regardless of scheduling.
             random.seed(0)
@@ -94,6 +94,12 @@ def main():
         sys.path.insert(0, request["bundle"])
         module = importlib.import_module(request["module"])
         canonical = json.dumps(request["parameters"], sort_keys=True, allow_nan=False)
+        if request["operation"] == "factor":
+            compute = getattr(module, request["attribute"])
+            emit({"status": "ok"})
+            for frame in sys.stdin.buffer:
+                emit({"status": "ok", "value": compute(json.loads(frame), json.loads(canonical))})
+            return
         normalize = getattr(module, "normalize_plugin_parameters", None)
         parameters = json.loads(canonical)
         if normalize is not None:

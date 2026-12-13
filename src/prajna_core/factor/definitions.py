@@ -57,7 +57,10 @@ def _check_declaration(definition):
         "family", "source", "kind", "formula", "parameters", "inputs", "output", "history",
         "dependencies", "price_basis", "timing", "quality",
     }
-    if _object(definition, "definition").keys() - {"display_name", "description"} != expected:
+    _object(definition, "definition")
+    if definition.get("kind") == "python" and "history" not in definition:
+        raise ValueError("Python requires explicit history in sessions")
+    if definition.keys() - {"display_name", "description"} != expected:
         raise ValueError("Missing or unknown definition metadata")
     freeze_json(definition)
     for key in ("family", "source", "formula", "timing", "quality", "display_name", "description"):

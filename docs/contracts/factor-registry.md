@@ -34,6 +34,10 @@ resolution and hypothesis. It is **Untested**, not a completed study.
 A duplicate registration/alias, stale `--previous`, unrecognized field,
 wrong unit or `--parameters '{"days":0}'` returns a blocked result.
 
+To execute a standalone synthetic window of a pinned Python declaration,
+use the separate [restricted Python operator](python-factor.md). None of
+the registry actions above execute submitted code.
+
 ## Visibility and identity
 
 - Names are lower-case identifiers (up to 64 characters). With
