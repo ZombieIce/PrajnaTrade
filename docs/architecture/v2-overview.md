@@ -159,9 +159,10 @@ real five-ETF acceptance result.
 
 ## 3. Six Core Modules & Skills Boundary
 
-1. **Research Layer:** The default [workspace](../workspace-setup.md) registers five V2 skills:
+1. **Research Layer:** The default [workspace](../workspace-setup.md) registers these V2 skills:
    - [prajna-define](../../.github/skills/prajna-define/SKILL.md): preview defaults and their sources, confirm a cash-only starter. No market reads.
    - [prajna-data](../../.github/skills/prajna-data/SKILL.md): acquire evidence, disclose gaps and materialize Discovery 数据.
+   - [prajna-universe](../contracts/universe.md): version independent pools and issue Discovery members. No strategy required.
    - [prajna-discovery](../../.github/skills/prajna-discovery/SKILL.md): compare variants on that projection. ML4T can support exploration.
    - [prajna-validation](../../.github/skills/prajna-validation/SKILL.md): authorized operator freeze, replay, report and human admission.
    - [prajna-shadow](../../.github/skills/prajna-shadow/SKILL.md): update an admitted simulated account. Keep replay separate from forward returns.

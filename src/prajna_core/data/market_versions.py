@@ -452,3 +452,20 @@ def revision_partitions(data_root: Path, update: dict, *, dates=None, symbols=No
             table, day = key
             yield ({"table": table, "date": day, "before": original.get("sha256"), "after": latest["sha256"]},
                    rows(original or None), rows(latest))
+
+
+def archive_membership(data_root: Path, raw: bytes) -> str:
+    """Publish a validated CSV/Parquet original under the daily market lock."""
+    lake = market_lake(data_root, create=True)
+    key = sha256(raw).hexdigest()
+    with legacy_v1.writer_lock(lake):
+        _archive(lake, _key("universe_sources", key), raw)
+    return key
+
+
+def membership_source(data_root: Path, identity: str, *, verify_only=False) -> bytes | None:
+    lake = market_lake(data_root)
+    if verify_only:
+        _verify(lake, "universe_sources", identity)
+        return None
+    return _checked(lake, "universe_sources", identity)

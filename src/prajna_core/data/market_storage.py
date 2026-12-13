@@ -25,7 +25,7 @@ from prajna_core.workspace.upgrade import safe_directory
 # A prefix is not authority to copy or remove a user's files.
 _OBJECTS = frozenset({
     "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
-    "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts",
+    "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
 })
 
 
@@ -108,6 +108,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
     for record in read_cycle_index(root / "market_data" / "daily_cycles"):
         if record["scope"] != "daily_cycle" or record["status"] != "recorded":
             raise ValueError("Invalid daily cycle evidence")
+        if "membership_source" in record["authorization"]:
+            require("universe_sources", record["authorization"]["membership_source"])
         cycles[record["cycle_id"]] = {
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),

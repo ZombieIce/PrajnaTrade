@@ -30,6 +30,10 @@ def _index(lake: Path) -> Path:
     return directory
 
 
+def daily_records(lake: Path) -> list[dict]:
+    return read_cycle_index(_index(lake))
+
+
 def _eligible(view, warmup, clock):
     """Require complete decision inputs only through the anchor, never filter later gaps."""
     rows = view["rows"]
@@ -84,17 +88,23 @@ def freeze_daily_cycle(data_root: Path, name: str, build_id: str, *, warmup=0,
         else:
             view = read_daily_build(data_root, build_id, **selected, signal_clock=clock)
             frozen = _materialize(lake, view, warmup, clock)
-        overlap = validation_overlap(
-            (r for r in records if r["data_kind"] == frozen["data_kind"]),
-            set(frozen["warmup"] + frozen["development"]), set(frozen["validation"]),
-            lambda r: set(r["validation"]),
-        )
-        return append_cycle(directory, records, {
-            **frozen, "scope": "daily_cycle", "status": "recorded",
-            "formal_validation_eligible": False, "name": name, "authorization": grant,
-            "previous_cycle_id": records[-1]["cycle_id"] if records else None,
-            "validation_overlap": list(overlap),
-        })
+        return publish_daily_cycle(lake, records, name, grant, frozen)
+
+
+def publish_daily_cycle(lake, records, name, grant, frozen):
+    """One index and overlap record for every daily grant. Caller holds the lake lock."""
+    directory = _index(lake)
+    overlap = validation_overlap(
+        (r for r in records if r["data_kind"] == frozen["data_kind"]),
+        set(frozen["warmup"] + frozen["development"]), set(frozen["validation"]),
+        lambda r: set(r["validation"]),
+    )
+    return append_cycle(directory, records, {
+        **frozen, "scope": "daily_cycle", "status": "recorded",
+        "formal_validation_eligible": False, "name": name, "authorization": grant,
+        "previous_cycle_id": records[-1]["cycle_id"] if records else None,
+        "validation_overlap": list(overlap),
+    })
 
 
 def _materialize(lake, view, warmup, clock):
@@ -125,9 +135,9 @@ def _checked_projection(data_root, lake, record):
 def read_daily_projection(data_root: Path, name: str, cycle_id: str, *, label_from=None, horizon=None) -> dict:
     """Trusted issuance only: never accept a cache ID, Build selector or path as a grant."""
     lake = market_lake(data_root)
-    records = read_cycle_index(_index(lake))
+    records = daily_records(lake)
     record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id), None)
-    if record is None:
+    if record is None or "universe_version" in record["authorization"]:
         raise ValueError("No matching daily research cycle")
     if label_from is None and horizon is None:
         return _checked_projection(data_root, lake, record)

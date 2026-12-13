@@ -30,7 +30,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 - **Single-cut 70/30 boundary:** Discovery uses only the materialized research projection. Strategy code (策略代码) runs in isolation. Daily updates never move a cycle's cut.
 - **Observed daily policy in this revision:** observations do not certify exchange coverage or opening eligibility. Record Validation usage and acknowledge repeats on overlap. Complete, explainable candidate and benchmark results plus a valid receipt allow human admission regardless of returns. Replay is not forward performance.
 - **Compatibility:** omitted archived date axes still mean `authority`, with original quotas, keys and calculations. [Verify your pin](docs/workspace-setup.md) before using the new workflow.
-- **Default skills:** `prajna-define`, `prajna-data`, `prajna-discovery`, `prajna-validation` and `prajna-shadow`. `prajna-retro` is optional. V1 has a separate entry point.
+- **Default skills:** `prajna-define`, `prajna-data`, `prajna-universe`, `prajna-discovery`, `prajna-validation` and `prajna-shadow`. `prajna-retro` is optional. V1 has a separate entry point.
 - **Resume [Discovery](.github/skills/prajna-discovery/SKILL.md):** From the active workspace, use `prajna-discovery runs --strategy etf_daily` for completed variants or `prajna-discovery progress --batches` for [interrupted scans](docs/contracts/discovery-scans.md#bounded-scheduling-progress-and-recovery).
 - **A-share invariants:** Preserves [ADR 0002](docs/adr/0002-actual-daily-open-execution.md) (`actual-open-v1`) and [ADR 0003](docs/adr/0003-suspended-holding-carry-forward-valuation.md) (`carry-forward-suspended-v1`); whole-lot sizing applies strictly to A-share markets.
 

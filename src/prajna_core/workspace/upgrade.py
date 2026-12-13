@@ -13,7 +13,8 @@ CLIENTS = (".agents", ".github")
 DISCOVERY = "prajna-discovery"
 OLD_RESEARCH = "prajna-research"
 OPERATORS = ("prajna-validation", "prajna-shadow")
-V2_SKILLS = ("prajna-data", DISCOVERY, "prajna-define", *OPERATORS)
+UNIVERSE = "prajna-universe"
+V2_SKILLS = ("prajna-data", UNIVERSE, DISCOVERY, "prajna-define", *OPERATORS)
 RETRO = "prajna-retro"
 RETIRED_ROUTES = (OLD_RESEARCH, "prajnatrade-research")
 

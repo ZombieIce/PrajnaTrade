@@ -505,13 +505,20 @@ def test_installed_discovery_recovers_archived_run_but_cannot_dispatch_operators
             env=env, text=True, capture_output=True, timeout=60,
         )
 
+    universe = subprocess.run(
+        [workspace / ".venv/bin/prajna-universe", "create", "--universe", "example", "--symbols", "000066"],
+        cwd=workspace, env={k: v for k, v in env.items() if not k.startswith("PRAJNA_")},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert universe.returncode == 0, universe.stdout or universe.stderr
+    assert json.loads(universe.stdout)["rule"] == {"type": "fixed", "symbols": ["000066"]}
     found = installed("runs", "--strategy", "etf_daily", "--run", "base")
     assert found.returncode == 0, found.stdout or found.stderr
     archived, = json.loads(found.stdout)["runs"]
     assert archived["research_run"] == "base" and "cycle_id" in archived["not_recorded"]
     assert archived["research_identity"] == "ec0c8d1e8ec3b1a09d616531a5b2dafab53aad2051e2a267820c0d3f2f96190b"
     for args in (("sync", "--help"), ("calendar", "--help"), ("validation", "--help"),
-                 ("shadow", "--help"), ("cancel", "--task", "private")):
+                 ("shadow", "--help"), ("export", "--help"), ("bind", "--help"), ("cancel", "--task", "private")):
         refused = installed(*args)
         assert refused.returncode == 2 and "usage: prajna-discovery" in refused.stderr
     for path in (receipt, comparison):
@@ -649,6 +656,9 @@ def publish_skills(platform, *names, historical=False):
     if not historical and "prajna-validation" in names:
         shutil.copytree(repo_root() / ".github/skills/prajna-discovery",
                         repository / ".github/skills/prajna-discovery")
+    if not historical and ("prajna-validation" in names or "prajna-discovery" in names):
+        shutil.copytree(repo_root() / ".github/skills/prajna-universe",
+                        repository / ".github/skills/prajna-universe")
     for name in names:
         target = repository / ".github/skills" / name
         target.mkdir()
@@ -665,7 +675,7 @@ def publish_skills(platform, *names, historical=False):
 
 def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platform):
     release = publish_skills(platform, "prajna-validation", "prajna-shadow", "prajnatrade-research", "other")
-    expected = {"prajna-define", "prajna-discovery", "prajna-data", "prajna-validation", "prajna-shadow"}
+    expected = {"prajna-universe", "prajna-define", "prajna-discovery", "prajna-data", "prajna-validation", "prajna-shadow"}
     for name, flags in (("default", []), ("retro", ["--with-retro"])):
         workspace = tmp_path / name
         result = initialize(workspace, release, *flags)
@@ -753,7 +763,7 @@ def test_upgrade_from_pre_discovery_five_skill_pin_preserves_custom_research(tmp
     assert receipt["discovery"]["preserved_custom_links"] == [str(custom)]
     assert custom.readlink() == tmp_path / "owner-skill"
     for client in (".agents", ".github"):
-        for skill in ("prajna-discovery", "prajna-validation", "prajna-shadow", "prajna-retro"):
+        for skill in ("prajna-universe", "prajna-discovery", "prajna-validation", "prajna-shadow", "prajna-retro"):
             assert (workspace / client / "skills" / skill / "SKILL.md").is_file()
     assert command("verify", cwd=workspace, env=target[2]).returncode == 0
 

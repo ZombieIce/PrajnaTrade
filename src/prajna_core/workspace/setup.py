@@ -20,6 +20,7 @@ from .upgrade import (
     OPERATORS,
     RETIRED_ROUTES,
     RETRO,
+    UNIVERSE,
     V2_SKILLS,
     activate,
     discovery_upgrade,
@@ -127,6 +128,8 @@ def _skill_names(roots: WorkspaceRoots, *, retro: bool = False) -> tuple[str, ..
     safe_directory(sources)
     saved = read_workspace_state(roots.root).get("installation", {}).get("skills", [])
     defaults = V2_SKILLS
+    if not (sources / UNIVERSE).exists() and UNIVERSE not in saved:
+        defaults = tuple(name for name in V2_SKILLS if name != UNIVERSE)
     # Repair and verification follow the pinned generation, never a new release by accident.
     if not (sources / DISCOVERY).exists() and (sources / OLD_RESEARCH).exists():
         defaults = ("prajna-data", OLD_RESEARCH, "prajna-define")
