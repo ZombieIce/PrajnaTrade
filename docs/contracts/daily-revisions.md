@@ -70,6 +70,11 @@ only for invented bytes; real transfers require independent provenance.
   affected Discovery or warmup dates means a null result ID. Prior
   comparisons on affected fields are in `comparison_ids`. Dependency
   impact does not establish that a historical decision changed.
+  For universe cycles, include each frozen internal planning field and
+  the optional cap distribution's close in this inventory. Those fields
+  remain internal: a universe grant cannot run `recalculate-daily` or
+  read a raw daily projection. Rebind a new authorized cycle to compare
+  results rather than overwriting the old one.
 - `recalculate-daily` requires an **explicit** cycle name and ID. It
   compares the frozen Discovery projection (including warmup) with
   corrections in the named descendant, without moving the calendar,

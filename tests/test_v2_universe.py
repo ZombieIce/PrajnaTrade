@@ -4,20 +4,10 @@ import json
 
 import pytest
 from cli_helpers import assert_hex, module_cli, offline_env
+from universe_helpers import B_FILTER, SMALL, bind_selection, selection_build, universe_cli
 
+invoke = pytest.fixture(universe_cli)
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
-
-
-@pytest.fixture
-def invoke(tmp_path, capsys):
-    from prajna_core.universe.cli import main
-
-    def call(ws, action, *args, code=0):
-        status = main([action, "--workspace", str(ws), *map(str, args)])
-        result = capsys.readouterr()
-        assert status == code, result.out or result.err
-        return json.loads(result.out)
-    return call
 
 
 def test_fixed_versions_reusable_without_strategy_and_no_implicit_latest(tmp_path, invoke):
@@ -237,47 +227,6 @@ def test_create_cannot_import_from_protected_workspace_even_with_a_hash(tmp_path
     assert not (tmp_path / "PrajnaUniverse").exists()
 
 
-def selection_build(ws, *, fields=("st", "suspended", "delisting_period"), warmup=0):
-    from datetime import date, timedelta
-    from hashlib import sha256
-
-    from cli_helpers import repo_root
-
-    from prajna_core.data.daily_builds import build_daily
-    from prajna_core.data.market_versions import import_daily
-
-    sample = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
-    start = date(2024, 4, 29)
-    while warmup:
-        start -= timedelta(days=1)
-        opened = start.weekday() < 5
-        sample["calendar"][start.isoformat()] = ["SSE", "SZSE"] if opened else []
-        warmup -= opened
-    if start < date(2024, 4, 29):
-        sample["securities"]["600083"].update(listing=start.isoformat(), listing_announced_at="2023-12-01")
-        sample["status"][1]["delisting_period"] = False
-        sample["status"][3].update(st=False, suspended=False)
-        # Keep both boundary dates inside the first 70% of this invented calendar.
-        for offset in range(1, 46):
-            day = date(2024, 5, 8) + timedelta(days=offset)
-            sample["calendar"][day.isoformat()] = ["SSE", "SZSE"] if day.weekday() < 5 else []
-        sample["collected_at"] = "2024-06-23T17:00:00+08:00"
-    path = ws / "directory.json"
-    path.write_text(json.dumps(sample))
-    data = ws / "PrajnaData"
-    market = import_daily(data, path, sha256(path.read_bytes()).hexdigest())
-    return build_daily(data, market["version_id"], symbols=list(sample["securities"]),
-                       fields=list(fields), start=start.isoformat(), end=max(sample["calendar"]),
-                       as_of=sample["collected_at"])["build_id"]
-
-
-def bind_selection(ws, invoke, build, name, *options, clock="15:31"):
-    pool = invoke(ws, "create", "--universe", name, *options)
-    cycle = invoke(ws, "bind", "--universe", name, "--version", pool["version"],
-                   "--build", build, "--name", name, "--signal-cutoff", clock)
-    return ["export", "--name", name, "--cycle", cycle["cycle_id"]]
-
-
 def test_filtered_main_board_explains_overlaps_unknowns_and_closed_grant(tmp_path, invoke, capsys):
     from cli_helpers import data_report
 
@@ -411,10 +360,6 @@ def test_omitted_liquidation_evidence_not_false_and_disabled_exclusions_preserve
 def test_ambiguous_or_unbounded_selection_rejected(tmp_path, invoke, bad):
     assert "error" in invoke(tmp_path, "create", "--universe", "bad", "--selection", bad, code=2)
     assert not (tmp_path / "PrajnaUniverse").exists()
-
-
-B_FILTER = {"market": "cn_main_board_filtered", "exclude": ["st", "suspended"], "min_listing_days": 0}
-SMALL = {"id": "small", "from": "base", "field": "total_market_cap", "order": "asc", "take": 30}
 
 
 def pipeline_args(name, stages, **policy):
@@ -917,3 +862,62 @@ def test_analysis_strategy_grant_required_on_every_public_read(tmp_path, invoke)
     run = module_cli("prajna_core.universe", "analyze", *grant, "--for-strategy", "tagged",
                      "--dates", "2026-11-25", "2026-11-27", cwd=tmp_path, env=offline_env(tmp_path))
     assert run.returncode == 2 and set(json.loads(run.stdout)) == {"status", "error"} and not run.stderr
+
+
+@pytest.mark.parametrize("definition", [
+    ["--market", "cn_main_board"], ["--selection", '{"market":"cn_main_board"}'],
+    ["--symbols", "600083", "000004", "002001"],
+])
+def test_analysis_withholds_churn_and_peer_differences_for_unnamed_directory_gaps(tmp_path, invoke, definition):
+    from cli_helpers import repo_root
+
+    sample = json.loads((repo_root() / "examples/directory-synthetic.json").read_text())
+    # April 30 has only a same-date delisting notice. May 6 has a different, unannounced listing.
+    sample["securities"]["000004"]["delisting"] = "2024-04-30"
+    sample["securities"]["002001"]["listing_announced_at"] = None
+    for table in ("daily", "status"):
+        sample[table] = [r for r in sample[table] if r["symbol"] != "000004" or r["date"] == "2024-04-29"]
+    build = selection_build(tmp_path, sample=sample)
+    whole = bind_selection(tmp_path, invoke, build, "whole", *definition)
+    known = bind_selection(tmp_path, invoke, build, "known", "--symbols", "600083")
+    dates = ["--dates", "2024-04-29", "2024-04-30", "2024-05-06"]
+    report = invoke(tmp_path, "analyze", *whole[1:], *dates, "--symbol", "000004",
+                    "--compare-name", "known", "--compare-cycle", known[-1])
+    assert report["status"] == "partial" and "002001" not in json.dumps(report)
+    first, second, third = report["days"]
+    assert first["count"] == 2 and first["comparison"]["overlap"] == 0.5
+    assert [day["directory_unknown_count"] for day in report["days"]] == [0, 1, 1]
+    for day in (second, third):
+        assert day["status"] == "partial" and day["count"] == 1
+        assert day["stock"]["event"] is None and day["peer"]["status"] == "completed"
+        for delta in (day["change"], day["comparison"]):
+            assert delta == {"status": "partial", "added": None, "removed": None, "common_count": 1,
+                             "turnover": None, "overlap": None}
+    reverse = invoke(tmp_path, "analyze", *known[1:], *dates, "--compare-name", "whole",
+                     "--compare-cycle", whole[-1])
+    assert reverse["status"] == "partial" and "002001" not in json.dumps(reverse)
+    assert reverse["days"][1]["change"]["turnover"] == 0
+    assert reverse["days"][1]["comparison"] == second["comparison"]
+    assert reverse["days"][2]["peer"]["directory_unknown_count"] == 1
+
+
+def test_planning_clocks_do_not_overwrite_settled_cap_cutoff(tmp_path, invoke):
+    from cli_helpers import repo_root
+
+    build = selection_build(tmp_path, fields=("close", "st", "suspended"))
+    sample = json.loads((repo_root() / "examples/capital-synthetic.json").read_text())
+    sample["events"][0].update(value=1000, published="2024-04-29T15:32:00+08:00")
+    src = tmp_path / "capital.json"
+    src.write_text(json.dumps(sample))
+    definition = invoke(tmp_path, *pipeline_args("planned", [dict(SMALL, take=1)]))
+    bind = ["bind", "--universe", "planned", "--version", definition["version"], "--name", "scheduled",
+            "--build", build, *capital_args(src), "--cap-bands", "30000", "--plan-policy", '{"amount":500}',
+            "--signal-cutoff"]
+    assert "settled" in invoke(tmp_path, *bind, "15:30", code=2)["error"]
+    cycle = invoke(tmp_path, *bind, "15:32")
+    grant = ["--name", "scheduled", "--cycle", cycle["cycle_id"]]
+    plan = invoke(tmp_path, "plan", *grant, "--date", "2024-04-29")
+    assert plan["candidates"] == ["600083"]
+    report = invoke(tmp_path, "analyze", *grant, "--dates", "2024-04-29")
+    assert report["clock"]["signal_cutoff"] == "15:32"
+    assert report["days"][0]["total_market_cap"]["counts"] == [1, 0]

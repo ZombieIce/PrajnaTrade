@@ -64,6 +64,8 @@ delisting or a known upcoming entry. Only a transition between supplied
 observations generates an event. A missing decision is not an exit.
 A partial day shows confirmed members and unknowns. Ratios are withheld
 across a partial day; unassignable directory gaps also withhold changes.
+Check directory gaps independently on both sides for each requested date,
+including unstaged selections. A fixed pool checks only its own identities.
 Blocked computations (including unresolved empty samples) have null
 members, counts and comparisons. Known empty sets have count zero.
 Overall status summarizes both membership histories, not the optional

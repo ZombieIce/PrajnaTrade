@@ -4,8 +4,9 @@ import json
 
 import pytest
 from cli_helpers import module_cli, offline_env
-from test_v2_universe import B_FILTER, SMALL, bind_selection, invoke, selection_build
+from universe_helpers import B_FILTER, SMALL, bind_selection, selection_build, universe_cli
 
+invoke = pytest.fixture(universe_cli)
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 

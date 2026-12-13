@@ -262,3 +262,13 @@ def test_absent_quarter_and_unmapped_conventions_are_not_qualified(tmp_path):
     assert entry["tier"] is None and entry["reason"] == "no_matching_fields"
     assert not results["f9_assessed"]
     _run(tmp_path, "2024-05-06T15:31:00+08:00", "--fields", "pe", code=2)
+
+
+def test_filing_sample_cannot_exceed_local_evidence_limit(tmp_path):
+    path = tmp_path / "large.json"
+    with path.open("wb") as stream:
+        stream.write(SAMPLE.read_bytes())
+        for _ in range(32):
+            stream.write(b" " * (1024 * 1024))
+    result = _run(tmp_path, "2024-05-06T15:00:00+08:00", sample=path, code=2)
+    assert "symbols" not in result

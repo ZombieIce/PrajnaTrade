@@ -8,6 +8,7 @@ from hashlib import sha256
 import pytest
 from cli_helpers import data_report as _run
 from cli_helpers import repo_root
+from universe_helpers import universe_cli
 
 from prajna_core.contracts.schema import digest
 
@@ -838,3 +839,57 @@ def test_field_clocks_survive_mixed_revisions_and_are_required_on_restore(tmp_pa
     _run(tmp_path, capsys, "storage", "restore", "--from", copy, "--sha256", saved["snapshot_sha256"],
          "--data-root", target, code=2)
     assert not target.exists()
+
+
+def test_impact_traces_plan_and_distribution_inputs_without_granting_raw_fields(tmp_path, capsys):
+    invoke = universe_cli(capsys)
+    initial = _snapshot(0, 9)
+    initial["directory_basis"] = "historical_intervals"
+    initial["securities"]["000066"].update(
+        listing_announced_at="2026-06-30", first_trade=SESSIONS[0], last_trade=None,
+    )
+    initial["units"]["delisting_period"] = "flag"
+    for row in initial["status"]:
+        row["delisting_period"] = False
+    base = _base(tmp_path, capsys, initial)
+    build = _run(
+        tmp_path, capsys, "build-daily", "--version", base, "--fields", "close", "st",
+        "--symbols", "000066", "--start", SESSIONS[0], "--end", SESSIONS[9],
+        "--as-of", initial["collected_at"],
+    )["build_id"]
+    pool = invoke(tmp_path, "create", "--universe", "base", "--selection", '{"market":"cn_main_board"}')
+    bind = ["bind", "--universe", "base", "--version", pool["version"], "--build", build]
+    plan = invoke(tmp_path, *bind, "--name", "plan", "--plan-policy", '{"amount":100,"risk":{"event":"st"}}')
+    packet = json.loads((EXAMPLES.parent / "capital-synthetic.json").read_text())
+    event = dict(packet["events"][0], symbol="000066", listing=SESSIONS[0], effective=SESSIONS[0],
+                 published="2026-06-30")
+    packet.update(events=[event], collected_at=initial["collected_at"])
+    src = tmp_path / "capital.json"
+    src.write_text(json.dumps(packet))
+    bands = invoke(tmp_path, *bind, "--name", "bands", "--cap-bands", "120000",
+                   "--capital", src, "--capital-sha256", sha256(src.read_bytes()).hexdigest())
+    invoke(tmp_path, *bind, "--name", "membership")
+    plan_args = ["plan", "--name", "plan", "--cycle", plan["cycle_id"], "--date", SESSIONS[1]]
+    cap_args = ["analyze", "--name", "bands", "--cycle", bands["cycle_id"], "--dates", SESSIONS[2]]
+    before = invoke(tmp_path, *plan_args), invoke(tmp_path, *cap_args)
+    assert before[0]["due"]["risk"] is False
+    assert before[1]["days"][0]["total_market_cap"]["counts"] == [1, 0]
+
+    initial["collected_at"] = SESSIONS[11] + "T19:00:00+08:00"
+    initial["status"][1].update(st=True, available_at=initial["collected_at"])
+    initial["daily"][2].update(close="12.00", available_at=initial["collected_at"])
+    initial["status"][3].update(available_at=initial["collected_at"])  # timing-only correction
+    update = _update(tmp_path, capsys, base, initial, "--recheck", SESSIONS[0], SESSIONS[9])
+    receipt = ["--receipt", update["receipt_id"]]
+    impact = _run(tmp_path, capsys, "revision-impact", *receipt)
+    hits = {row["name"]: row for row in impact["cycles"]}
+    assert hits.keys() == {"plan", "bands"}
+    assert hits["plan"]["development"] == [SESSIONS[1], SESSIONS[3]]
+    assert hits["bands"]["development"] == [SESSIONS[2]]
+    for cycle in (plan, bands):
+        row = hits[cycle["name"]]
+        assert row["cycle_id"] == cycle["cycle_id"] and row["result_id"] == cycle["dev_snapshot_id"]
+        assert cycle["authorization"]["selection"]["fields"] == []
+        _run(tmp_path, capsys, "recalculate-daily", *receipt, "--name", row["name"],
+             "--cycle", row["cycle_id"], code=2)
+    assert before == (invoke(tmp_path, *plan_args), invoke(tmp_path, *cap_args))

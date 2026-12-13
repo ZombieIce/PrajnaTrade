@@ -159,6 +159,10 @@ def test_notice_contract_rejects_ambiguous_units_duplicates_and_impossible_timin
 
 def test_reported_actions_version_only_corroborates_the_ex_date_in_review(tmp_path, capsys):
     request = _request(tmp_path, capsys)
+    bars = _fixture("bars-")
+    bars["securities"]["000066"]["listing"] = "2026-11-24"
+    other_listing = _request(tmp_path, capsys, bars=bars)
+    assert _view(tmp_path, capsys, other_listing, "total_return", "review")["return"] == "0"
     packs = EXAMPLES / "init-packs"
     plan = json.loads((packs / "synthetic.json").read_text())
     snapshot = json.loads((packs / "actions.json").read_text())
@@ -183,6 +187,10 @@ def test_reported_actions_version_only_corroborates_the_ex_date_in_review(tmp_pa
             assert result["reason"] == reason and result["return"] is None
         else:
             assert result["reported_cash_check"] == "PASS" and result["return"] == "0"
+            mismatch = _view(tmp_path, capsys, [*other_listing, "--reported-version", version],
+                             "total_return", "review", code=3)
+            assert mismatch["reason"] == "reported_identity_conflict"
+            assert mismatch["reported_cash_check"] == "BLOCKED" and mismatch["return"] is None
         assert _view(tmp_path, capsys, options, code=2)["status"] == "error"
 
 

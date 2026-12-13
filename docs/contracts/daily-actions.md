@@ -67,7 +67,8 @@ non-raw basis also fails. No second cash entry is allowed.
   not authorize worker access. Keep IDs, dates and evidence operator-side.
 * Optional `--reported-version <version_id>` in a **stock review** of action
   terms independently checks a different-source [actions snapshot](init-packs.md)
-  for a matching symbol, ex date and exact per-share `dividend`. A missing,
+  for a matching active listing (symbol, listing date, exchange, type and
+  board), ex date and exact per-share `dividend`. A missing,
   late or conflicting comparison blocks that result. Reported values alone
   cannot establish implementation, payment, PIT or history.
 

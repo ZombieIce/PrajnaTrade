@@ -32,7 +32,8 @@ Use the example structure and [snapshot header](init-packs.md), including
 a contiguous Shanghai-time calendar, listed main-board stock identities,
 source, collection time and private research/archive permission. Confirm
 licensing and evidence out of band. Pass `--sha256 <independently-pinned-digest>`
-for every non-synthetic file. Keep real data outside Git. The digest pins
+for every non-synthetic file. As with share-event packets, use a direct
+regular file (no links) of at most 32 MiB. Keep real data outside Git. The digest pins
 bytes, not truth, authorization or filing completeness.
 
 - `pack: financial`, `convention: ordinary-filings-v1`. One row per symbol,

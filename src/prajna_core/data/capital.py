@@ -12,22 +12,16 @@ from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.daily_package import check_source_license, package_instant, require_columns
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.data.historical_directory import directory_day, field_visible, visible_notice
+from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import field_clock, read_field_version
 from prajna_core.workspace.roots import contains_root
-from prajna_core.workspace.upgrade import safe_directory
 
 _SHARES = ("total_shares", "circulating_a_shares", "free_float_shares")
-_LIMIT = 32 * 1024 * 1024
 
 
 def read_local_evidence(path: Path, expected: str, label: str) -> bytes:
-    path = path.absolute()
-    safe_directory(path.parent)
-    if ".." in path.parts or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
-        raise ValueError(f"Expected a local {label} file")
-    with path.open("rb") as f:
-        raw = f.read(_LIMIT + 1)
-    if len(raw) > _LIMIT or sha256(raw).hexdigest() != sha256_text(expected, f"{label} digest"):
+    raw = read_local_packet(path, label)
+    if sha256(raw).hexdigest() != sha256_text(expected, f"{label} digest"):
         raise ValueError(f"Invalid {label} size or digest")
     return raw
 
@@ -145,11 +139,11 @@ def _stock(events, bar, cutoff, stale):
             reasons[field] = "missing_effective_public_event"
         else:
             values[field] = events[field]["value"]
-    if values["total_shares"] == 0:
+    total, circulating = values["total_shares"], values["circulating_a_shares"]
+    if total == 0:
         values["total_shares"] = None
         reasons["total_shares"] = "nonpositive_total_shares"
-    elif (values["total_shares"] is not None and values["circulating_a_shares"] is not None
-          and values["circulating_a_shares"] > values["total_shares"]):
+    if total is not None and circulating is not None and circulating > total:
         values["circulating_a_shares"] = None
         reasons["circulating_a_shares"] = "exceeds_total_shares"
     close = available = correction = cap = None

@@ -233,8 +233,8 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
     if plan_policy_json is not None:
         grant["plan_policy"] = plan_policy(plan_policy_json, definition["rule"])
         grant["plan_fields"] = sorted({"st", "suspended", "delisting_period"} & set(build["fields"]))
-        for clock in grant["plan_policy"].values():
-            if isinstance(clock, dict) and "event" in clock and clock["event"] not in grant["plan_fields"]:
+        for schedule in grant["plan_policy"].values():
+            if isinstance(schedule, dict) and "event" in schedule and schedule["event"] not in grant["plan_fields"]:
                 raise ValueError("Planning event requires authorized status in Build")
     if industry_snapshot is not None:
         load_snapshots(roots.data, industry_snapshot, build["data_kind"])
@@ -247,7 +247,7 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
             raise ValueError("Expected raw close and 1–32 increasing positive CNY boundaries")
         grant["cap_distribution"] = {"bands": list(cap_bands), "field": "close", "pin": capital_sha256}
     if archive_cap:
-        cutoff = observed_signal_cutoff(selection["start"], clock)
+        cutoff = observed_signal_cutoff(selection["start"], grant["clock"])
         if settlement_bound(cutoff.isoformat())[1] < selection["start"]:
             raise ValueError("Market cap requires a settled decision clock")
         protected = (registry(roots), roots.data, roots.strategies, roots.environment, roots.state_path.parent)

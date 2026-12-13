@@ -27,7 +27,8 @@ May 7 or a non-planning grant: exit 2 without rows.
 ## Clocks and scope
 
 Binding pins this policy and the Build's available status fields for
-internal risk/event evaluation, not a raw field export. If bound with
+internal risk/event evaluation, not a raw field export. Planning schedules
+do not change the Shanghai signal cutoff for ranking or cap bands. If bound with
 `--for-strategy ID`, supply that exact ID on `plan` too. As with membership,
 only pass the checked result, never access to the operator roots. Changing
 policy requires a separately authorized name. This is an L3 diagnostic

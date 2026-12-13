@@ -144,7 +144,7 @@ def _stock(day, summary, symbol):
 def _summary(day):
     evidence = day.get("selection", {})
     gaps = evidence.get("unknown", [])
-    unresolved = evidence.get("directory_unknown_count", 0)
+    unresolved = day["directory_unknown_count"]
     status = "partial" if gaps or unresolved else "completed"
     reason = evidence.get("reason")
     if evidence.get("status") == "blocked" or (status == "partial" and not day["members"]):
@@ -175,7 +175,8 @@ def analyze_universe(roots, name, cycle_id, dates, *, symbol=None, compare_name=
     days = []
     previous = None
     for date in dates:
-        export = export_universe(roots, name, cycle_id, day=date, strategy_id=strategy_id)
+        export = export_universe(roots, name, cycle_id, day=date, strategy_id=strategy_id,
+                                 include_directory=True)
         day, = export["days"]
         current = _summary(day)
         current.update(_distributions(roots.data, record, current))
@@ -184,7 +185,7 @@ def analyze_universe(roots, name, cycle_id, dates, *, symbol=None, compare_name=
             current["stock"] = _stock(day, current, symbol)
         if compare:
             peer, = export_universe(roots, compare_name, compare_cycle, day=date,
-                                    strategy_id=compare_strategy)["days"]
+                                    strategy_id=compare_strategy, include_directory=True)["days"]
             reference = _summary(peer)
             current["peer"] = reference
             current["comparison"] = _change(current, reference)

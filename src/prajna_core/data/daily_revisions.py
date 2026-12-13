@@ -106,6 +106,15 @@ def _matches(selection, row, names):
     )
 
 
+def _impact_selection(grant):
+    """Frozen input dependencies for operator impact only, never a research grant."""
+    selection = grant["selection"]
+    fields = set(selection["fields"]).union(grant.get("plan_fields", ()))
+    if "cap_distribution" in grant:
+        fields.add(grant["cap_distribution"]["field"])
+    return {**selection, "fields": fields}
+
+
 def revision_impact(root: Path, receipt: str) -> dict:
     """Trace all changed rows, not the update report's first hundred examples."""
     lake = market_lake(root)
@@ -122,6 +131,7 @@ def revision_impact(root: Path, receipt: str) -> dict:
             if manifest["version_id"] in ancestors:
                 builds[key] = daily_selection(manifest)
         cycles = [r for r in _cycles(lake) if r["authorization"]["build_id"] in builds]
+    dependencies = {r["cycle_id"]: _impact_selection(r["authorization"]) for r in cycles}
     changed_inputs = defaultdict(set)
     partitions, affected, dates = [], set(), {r["cycle_id"]: set() for r in cycles}
     for part, before, after in revision_partitions(root, update):
@@ -129,7 +139,7 @@ def revision_impact(root: Path, receipt: str) -> dict:
         for row, fields in _changed(part["table"], before, after, kinds):
             affected.update(k for k, grant in builds.items() if _matches(grant, row, fields))
             for cycle in cycles:
-                if _matches(cycle["authorization"]["selection"], row, fields):
+                if _matches(dependencies[cycle["cycle_id"]], row, fields):
                     dates[cycle["cycle_id"]].add(row["date"])
                     if (
                         (cycle["warmup"] or cycle["development"])[0]

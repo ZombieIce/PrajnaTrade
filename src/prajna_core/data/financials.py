@@ -7,6 +7,7 @@ from hashlib import sha256
 from prajna_core.contracts.schema import session, text
 from prajna_core.data.daily_package import package_instant, snapshot_header
 from prajna_core.data.field_catalog import FIELDS
+from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.market.pit import available_by, session_cutoff
 
 _STATEMENTS = {
@@ -239,7 +240,7 @@ def _query(row, sessions, cutoff, args):
 
 
 def query_financials(args):
-    report, _ = select_filings(args.sample.read_bytes(), args)
+    report, _ = select_filings(read_local_packet(args.sample, "filing"), args)
     return report
 
 

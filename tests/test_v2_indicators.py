@@ -49,12 +49,12 @@ def test_public_caps_separate_share_conflict_from_total(tmp_path, capsys):
 FILINGS = EXAMPLES / "indicators-filings-synthetic.json"
 
 
-def _query(tmp_path, capsys, filings=None, *extra, day="2024-04-29", period="2023-12-31", code=0):
+def _query(tmp_path, capsys, filings=None, *extra, day="2024-04-29", period="2023-12-31", events=None, code=0):
     path = FILINGS
     if filings is not None:
         path = tmp_path / "filings.json"
         path.write_text(json.dumps(filings))
-    return data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys, day=day),
+    return data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys, events, day=day),
                        "--filings", path, "--filings-sha256", _digest(path), "--period", period, *extra, code=code)
 
 
@@ -271,3 +271,44 @@ def test_forward_grade_checks_only_consumed_share_event_receipts(tmp_path, capsy
     rows = {r["decision"]: r for r in report["assessments"] if r["symbols"] == ["600083"]}
     assert rows["total_market_cap"]["evidence_level"] == "L4"
     assert rows["circulating_a_market_cap"]["evidence_level"] == "L3"
+
+
+def test_zero_total_does_not_hide_simultaneous_float_conflict(tmp_path, capsys):
+    packet = json.loads((EXAMPLES / "capital-synthetic.json").read_text())
+    packet["events"][0]["value"] = 0
+    args = [*_base(tmp_path, capsys, packet), "--fields", "total_market_cap", "circulating_a_market_cap"]
+    stock = data_report(tmp_path, capsys, "indicators", *args)["symbols"]["600083"]
+    assert stock["events"]["total_shares"]["value"] == 0
+    assert stock["events"]["circulating_a_shares"]["value"] == 8000
+    assert stock["reasons"]["total_shares"] == "nonpositive_total_shares"
+    assert stock["reasons"]["circulating_a_shares"] == "exceeds_total_shares"
+    for item in stock["indicators"].values():
+        assert item["value"] is None and item["status"] == "UNAVAILABLE"
+    report = data_report(tmp_path, capsys, "indicators", *args, "--assess-use", "decision")
+    for row in report["assessments"]:
+        if row["symbols"] == ["600083"]:
+            assert row["evidence_level"] == "L4" and not row["available"]
+
+    packet["events"][0]["value"] = 10001
+    packet["events"][1]["value"] = 0
+    report = data_report(tmp_path, capsys, "indicators", *_base(tmp_path, capsys, packet))
+    item = report["symbols"]["600083"]["indicators"]["circulating_a_market_cap"]
+    assert item["status"] == "READY" and item["value"] == "0"
+
+
+def test_bad_total_is_invalid_for_every_consuming_ratio_but_not_margin(tmp_path, capsys):
+    events = json.loads((EXAMPLES / "capital-synthetic.json").read_text())
+    events["events"][0]["value"] = 0
+    audited = json.loads(FILINGS.read_text())
+    audited["observations"][0]["audit"] = {
+        "through": "2024-04-29T16:00:00+08:00", "reference": "independent-audit",
+    }
+    affected = ["total_market_cap", "pe_annual", "ps_annual", "pb_period"]
+    report = _query(tmp_path, capsys, audited, "--fields", *affected, "net_margin_ytd",
+                    "--assess-use", "decision", events=events)
+    rows = {r["decision"]: r for r in report["assessments"] if r["symbols"] == ["600083"]}
+    for name in affected:
+        assert not rows[name]["available"] and rows[name]["evidence_level"] == "L4"
+        assert any(f["reason"] == "nonpositive_total_shares" and f["impact"] == "invalid"
+                   for f in rows[name]["findings"])
+    assert rows["net_margin_ytd"]["available"] and rows["net_margin_ytd"]["evidence_level"] == "L1"

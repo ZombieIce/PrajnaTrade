@@ -91,16 +91,22 @@ def _ratio(value, base):
         return str(change) if change else "0"
 
 
-def _corroborate(root, version, report, cutoff):
+def _corroborate(root, version, report, cutoff, security):
     # A reported observation has no implementation status. Never promote it,
     # use it to bridge missing terms, or rely on it for a historical signal.
-    meta, fields = read_field_version(root, version)
+    meta, fields = read_field_version(root, version, day=report["date"])
     if (meta["pack"] != "actions" or meta["data_kind"] != report["data_kind"]
             or meta["source"] == report["source"]):
         raise ValueError("Expected an independent reported stock actions version of the same kind")
     report.update(reported_version=version, reported_source=meta["source"], reported_cash_check="BLOCKED")
     if package_instant(meta["collected_at"], "reported collection") > cutoff:
         return "reported_version_not_available"
+    issuer = next((r for r in fields["securities"] if r["symbol"] == report["symbol"]), None)
+    if issuer is None:
+        return "missing_reported_identity"
+    if (any(issuer[key] != security[key] for key in ("listing", "exchange", "security_type", "board"))
+            or (issuer["delisting"] and issuer["delisting"] <= report["date"])):
+        return "reported_identity_conflict"
     for row in fields["observations"]:
         if (row["symbol"], row["date"], row["field"]) == (report["symbol"], report["date"], "dividend"):
             if package_instant(row["available_at"], "reported available") > cutoff:
@@ -205,7 +211,7 @@ def explain_actions(root, build, path, expected, basis, purpose, *, separate_cas
     terms, = implemented
     report["terms"] = terms
     if reported_version is not None:
-        reason = _corroborate(root, reported_version, report, cutoff)
+        reason = _corroborate(root, reported_version, report, cutoff, security)
         if reason:
             return {**report, "status": "partial", "reason": reason}
     report["reported_reference"] = current.get(ref_key)

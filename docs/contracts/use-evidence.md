@@ -61,7 +61,10 @@ historical decision, while PE still has unverified share-event coverage.
 Forward use additionally checks receipts for the selected filing, share
 events and close as applicable. Unknown is L3, one second late is L4.
 Archival collection cannot establish an original quote's receipt.
-A zero denominator is known invalid, not a missing estimate. No current
+A zero denominator is known invalid, not a missing estimate. A known
+zero total invalidates PE, PS and PB, not an independent margin. Positive
+circulating shares against that zero also invalidate the circulating cap;
+the raw counts remain diagnostic evidence. No current
 trading readiness follows.
 
 For [one action interval](daily-actions.md), keep the original `--purpose`
