@@ -54,7 +54,7 @@ def _roots_hash(roots: WorkspaceRoots) -> str:
     return hashlib.sha256(json.dumps(roots.to_json(), sort_keys=True).encode()).hexdigest()
 
 
-def _validate_roots(roots: WorkspaceRoots) -> None:
+def validate_workspace_roots(roots: WorkspaceRoots) -> None:
     for path in (roots.root, roots.platform, roots.strategies, roots.data, roots.environment):
         safe_directory(path)
     if any((parent / ".git").exists() for parent in (roots.root, *roots.root.parents)):
@@ -274,7 +274,7 @@ def initialize(args: argparse.Namespace) -> dict:
         strategies_root=args.strategies_root,
         data_root=args.data_root,
     )
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     if roots.environment.exists() and not (roots.environment / "pyvenv.cfg").is_file():
         raise ValueError(f"Path conflict: not a virtual environment: {roots.environment}")
     state = read_workspace_state(roots.root)
@@ -358,7 +358,7 @@ def _snapshots(roots: WorkspaceRoots) -> dict:
 
 def verify(args: argparse.Namespace) -> dict:
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state:
         raise ValueError(f"Workspace is not initialized: {roots.state_path}")
@@ -418,7 +418,7 @@ def verify(args: argparse.Namespace) -> dict:
 def repair(args: argparse.Namespace) -> dict:
     """Recover managed directories and links without reinstalling or rewriting state."""
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state:
         raise ValueError(f"Workspace is not initialized: {roots.state_path}; run init first")
@@ -436,7 +436,7 @@ def upgrade(args: argparse.Namespace) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         raise ValueError("Upgrade requires a full lowercase 40-character commit SHA")
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state or not state.get("installation"):
         raise ValueError(f"Missing installation evidence: {roots.state_path}")

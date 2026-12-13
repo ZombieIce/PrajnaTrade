@@ -324,7 +324,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
         calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
         calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
-    for name, text in (("plan", "Preview automatic history; no writes or fetches"),
+    for name, text in (("import-daily", "Validate and publish a licensed local daily JSON package"),
+                       ("version", "Verify one pinned market data version offline"),
+                       ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
                        ("runs", "Find completed research by strategy, variant, cycle or run"),
@@ -347,6 +349,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", help="External Strategy Workspace override")
         command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if name == "import-daily":
+            command.add_argument("--file", type=Path, required=True)
+            command.add_argument("--sha256", required=True, help="Expected package SHA-256 from the supplier")
+            continue
+        if name == "version":
+            command.add_argument("--version", required=True, help="Exact Market Data Version ID")
+            continue
         if name == "prepare":
             command.add_argument("--strategy", required=True)
             command.add_argument("--environment-lock")
@@ -424,6 +433,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
+        elif args.command in {"import-daily", "version"}:
+            from prajna_core.data.market_versions import import_daily, version_report
+            from prajna_core.workspace.setup import validate_workspace_roots
+
+            validate_workspace_roots(roots)
+
+            if args.command == "import-daily":
+                report = import_daily(roots.data, args.file, args.sha256)
+            else:
+                report = version_report(roots.data, args.version)
         elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 

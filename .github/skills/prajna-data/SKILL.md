@@ -5,6 +5,16 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For **local daily packages**, confirm the source, archival permission and
+independent SHA-256 first. Run `prajna-data import-daily --workspace <outer>
+--file <package.json> --sha256 <digest>` as operator. Verify offline with
+`prajna-data version --workspace <outer> --version <version_id>`. Report
+scope, data kind, source, license, interval and counts, or the rejection
+reason and ID. Retry the same request after interruption. Never substitute
+another version or expose raw data to Discovery. Publication is not coverage,
+Validation or provider certification. See the [contract and synthetic
+example](../../../docs/contracts/daily-import.md).
+
 For **offline field diagnostics**, use `prajna-data diagnose` to list the four
 packages and reservation reasons. From the platform checkout, try
 `prajna-data diagnose --sample examples/field-diagnostics-synthetic.json --symbols 600083 --fields close volume total_shares net_profit free_float_shares --purpose decision`.
