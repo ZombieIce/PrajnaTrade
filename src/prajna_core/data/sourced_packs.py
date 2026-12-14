@@ -30,6 +30,9 @@ def add_options(command, once):
     origin.add_argument("--event-version", action=once)
     origin.add_argument("--daily-collection", action=once, help="Compose verified Mainboard references only")
     origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
+    origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
+    origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
+    command.add_argument("--resume-history", action=once, help="Extend a verified inventory without fetching")
     command.add_argument("--share-event-versions", nargs="+", action=once)
     command.add_argument("--share-report-versions", nargs="+", action=once)
     for name in ("directory-version", "reported-version", "sha256", "input-source"):
@@ -212,7 +215,7 @@ def _range_receipt(data_root, report, board):
     return receipt
 
 
-def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
+def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None):
     """Trusted, read-only consumer seam. Never choose latest or accept partial by default."""
     stored = read_pack_receipt(roots.data, collection_id)
     try:
@@ -230,7 +233,7 @@ def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
         if report["plan_id"] != stored["plan_id"] or digest(plan) != report["plan_id"]:
             raise ValueError("Incorrect range plan")
         results = []
-        board = BoardRange(plan["interval"])
+        board = BoardRange(plan["interval"], enclosing=enclosing)
         for shard, pin in zip(slices, plan["shards"], strict=True):
             shard.mode = "offline"
             shard.archive_reference = stored["retention"]["reference"]

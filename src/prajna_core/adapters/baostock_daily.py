@@ -206,15 +206,23 @@ def _check_successful_requests(plan, tables, calendar, requests):
 class BoardRange:
     """Compare original captures while available. Never alter single-shard coverage or identities."""
 
-    def __init__(self, interval):
+    def __init__(self, interval, *, enclosing=None):
         self.interval = interval
+        self._enclosing = enclosing
         self._calendar = {}
         self._last = {}
         self._directory = None
         self._unknown = 0
         self._conflict = None
 
+    def break_continuity(self):
+        """An uncovered calendar interval proves neither a holiday nor a preceding trade."""
+        self._calendar.clear()
+        self._last.clear()
+
     def observe(self, directory, candidate, rows, empty_halts):
+        if self._enclosing is not None:
+            self._enclosing.observe(directory, candidate, rows, empty_halts)
         if self._conflict:
             return
         # A record can be invisible to this slice yet active elsewhere in
