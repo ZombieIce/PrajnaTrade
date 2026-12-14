@@ -71,11 +71,19 @@ def main():
         set_limit(resource.RLIMIT_FSIZE, request["output_bytes"])
         set_limit(resource.RLIMIT_CORE, 0)
         set_limit(resource.RLIMIT_NOFILE, 64)
-        if not install_sandbox(request):
-            emit({"status": "isolation_unavailable"})
-            return
+        isolated = install_sandbox(request)
     except (OSError, ValueError, AttributeError):
+        isolated = False
+    if not isolated:
         emit({"status": "isolation_unavailable"})
+        if request["operation"] in ("replay", "factor"):
+            # The parent's PID accounting must still work until it observes
+            # this terminal refusal. No package code is reachable; the parent
+            # owns the existing deadline/kill and closing stdin also ends us.
+            try:
+                sys.stdin.buffer.read(1)
+            except OSError:
+                pass
         return
     if request["operation"] == "probe":
         emit({"status": "ok"})
