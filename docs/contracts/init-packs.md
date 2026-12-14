@@ -318,12 +318,10 @@ prajna-data init-packs --workspace "$ws" --selected-standard-version "$s" --offl
 
 Use a market span and ETF codes, not an internal input catalog. This plans
 the exact existing Mainboard daily slices and Minimal ETF request. It
-does not give market access or discover a replacement provider. This
-front door is **preview, exact offline verification and synthetic
-execution only**. Coordinated real execution is not implemented: even a
-valid real plan and both grants produce a partial result with
-`real_shared_budget_execution_unavailable` and zero provider requests.
-The standalone acquisition commands retain their existing behavior.
+does not give market access or discover a replacement provider. By default
+a real plan is preview or exact offline verification only. Real execution
+without an explicit transport selection remains disabled and makes no
+provider requests. Standalone acquisition commands are unchanged.
 
 ```bash
 prepare() {
@@ -340,6 +338,17 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   --confirm-private-archive "$p" --stock-collection "$c" --etf-price-version "$e" --offline
 ```
 
+For a separately authorized live run, use
+`--standard-transport isolated-baostock` on both preview and execute,
+with `--execute --confirm-private-archive <new-plan-id>` only after checking
+each selected grant and the actual acquisition limits. The transport is
+part of the plan identity; an older preview does not authorize this mode.
+Omit an unlicensed package's grant to leave it blocked. To verify outputs
+offline, use the same plan and transport selector with `--offline` and
+the exact collection and/or ETF version IDs; the selector does not enable
+network access in offline mode. Unknown archive rights or a zero-retention
+agreement prohibit this publication path.
+
 * The real preview shows bounded common date span (up to eight five-day
   Mainboard shards), prices and units, actual source scope (the full source
   directory and all-A responses on the stock side versus exact ETF codes),
@@ -347,15 +356,21 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   estimates. These estimates are **not** observed requests.
   `--query-budget` (1–256, default 64 SDK data queries) and
   `--source-time-budget` (1–180, default 180 seconds) bind the exact plan.
-  Only the allowlisted synthetic file execution creates a shared operator
-  budget for the existing producers. Real coordinated execution remains
-  disabled before that budget or a worker is started. No implicit broad
-  collection from the 2010 or listing-date historical goals.
+  Synthetic execution and explicit governed real execution each create one
+  serial budget for the existing isolated producers. The transport uses the
+  native source policy: rate limits and terminal stops prevent further
+  requests to that source, while a package that exceeds the remaining
+  allowance does not run. A sibling can still reuse verified evidence or
+  run within its own grant and the remaining budget. No implicit broad
+  collection from the 2010 or listing-date historical goals or fallback
+  to an unverified alternative.
 * A grant from one package cannot authorize the other, and a report cannot
   verify legal rights or expiry. Only use an independently verified,
   current permission for every published input. Offline verification
   reopens the exact stock collection/ETF acquisition with the original
-  scope, source clock, package grant and bytes. Missing, damaged,
+  scope, source clock, package grant and bytes. Check typed metadata
+  and the requested grant and scope before reading any market payload
+  for that package. Missing, damaged,
   lookalike or differently authorized references stay partial. Nothing
   contacts a provider, changes historical objects, looks up a newer
   version, or attributes a healthy sibling's evidence to an invalid input.
@@ -381,21 +396,25 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   the selected source budget. A source timeout or stop observed in
   the bounded transport cannot grant another query; the offline test
   driver verifies this over local inherited streams, not a real source.
-* `execution.mode` is `preview`, `fixture_only`, `offline_exact` or
-  `external_disabled`. `execution.data_queries_reserved` is a
+* `execution.mode` is `preview`, `fixture_only`, `offline_exact`,
+  `external_disabled` or `governed_transport`. `execution.data_queries_reserved` is a
   worst-case reserved allowance, not actual queries. The package and
   aggregate `requests` report observed SDK data-query starts; an unknown
   count stays null, not zero, and session login/logout are excluded. The
-  selected mode and transient execution accounting do not change the
-  existing confirmed plan ID. No option or license identifier activates
-  a real coordinated source.
+  operation and its transient accounting do not change the confirmed
+  plan ID; selecting a transport or changing a scope, grant or limit does.
 * Inspect each package's observed first and last dates, progress emitted
   on stderr, exact output versions and explicit reasons. If an approved
   package has no evidence, leave it partial. The absence of independent
   capital-event and report inputs has its own blocked reasons. Use the
-  existing typed commands separately to ingest and combine them; this
-  planner never signs a Standard handoff, grants a Build or decides an
-  as-of cutoff. For individual #223 field review use the pinned version.
+  [typed share commands](#local-share-evidence) with independently checked
+  inputs for each exact stock shard. Compose the stock collection and
+  share versions with `--daily-collection`, then use `--stock-reference`
+  and the exact ETF price version to build a selected reference. Finish
+  at [the Standard handoff publisher](#publish-verified-standard-input-references)
+  and verify that exact ID offline. Acquisition alone never signs a
+  Standard handoff, grants a Build or decides an as-of cutoff. For
+  individual #223 field review use the pinned version.
   Unavailable alternate sources are not used to override any missing right.
 
 ## Publish verified Standard input references

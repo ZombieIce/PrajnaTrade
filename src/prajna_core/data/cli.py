@@ -774,7 +774,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     initialize = initialize_standard_plan
                 elif any(getattr(args, key) is not None for key in (
                     "stock_archive_reference", "etf_archive_reference", "stock_collection", "etf_price_version",
-                    "query_budget", "source_time_budget",
+                    "query_budget", "source_time_budget", "standard_transport",
                 )):
                     raise ValueError("Standard source options require --standard-source")
                 elif args.publish_standard is not None or args.standard_handoff_version is not None:
@@ -958,7 +958,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        if acquisition or (args.command == "init-packs" and args.source):
+        sourced_run = args.command == "init-packs" and (args.source or (
+            args.standard_source and args.standard_transport and args.execute
+        ))
+        if acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN

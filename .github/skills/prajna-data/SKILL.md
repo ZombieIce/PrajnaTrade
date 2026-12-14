@@ -206,12 +206,13 @@ research grant.
 To [prepare a no-catalog Standard source plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
 preview `init-packs --standard-source baostock-public-daily --start ...
 --end ... --etf-symbols ...`. Separate verified stock and ETF grants change
-the confirmation. Reopen only the exact original collection/version with
-`--offline`, not a newer version. Real coordinated execution is unavailable;
-the integrated execution route is for explicitly pinned synthetic files only.
-Report the execution mode, observed requests versus reserved query allowance,
-and the stop/block reason. An unknown count is not zero. Use the existing
-standalone rules for any separately authorized access. This planner never
+the confirmation. A separately authorized real run needs a new preview with
+`--standard-transport isolated-baostock`, and the same transport and exact
+plan ID at execution. Do not run on unknown rights or zero-retention authority.
+Reopen only the exact original collection/version with `--offline`, not a
+newer version; no worker starts during preview or offline replay. Report the
+execution mode, observed requests versus reserved query allowance, and the
+stop/block reason. An unknown count is not zero. This planner never
 substitutes missing share evidence or publishes a Standard handoff.
 
 To [publish a verified Standard input handoff](../../../docs/contracts/init-packs.md#publish-verified-standard-input-references),

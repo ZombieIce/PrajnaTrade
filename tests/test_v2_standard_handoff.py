@@ -244,6 +244,28 @@ def test_verified_offline_handoff_rechecks_exact_roster_share_approval_and_price
     assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == first
 
 
+def test_standard_offline_wrong_etf_type_does_not_read_its_bound_daily_payload(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import acquisition, market_versions
+
+    _, _, _, reports, _ = selected(tmp_path, capsys)
+    options = (
+        "init-packs", "--standard-source", "synthetic-baostock-sdk", "--start", OPEN[0], "--end", OPEN[1],
+        "--etf-symbols", "511260", "--etf-archive-reference", "fixture-v1",
+        "--synthetic-sha256", "0" * 64, "1" * 64,
+    )
+    plan = data_report(tmp_path, capsys, *options, "--preview")
+
+    def deny(*_args, **_kwargs):
+        pytest.fail("Wrong market version type must be rejected by metadata alone")
+
+    monkeypatch.setattr(market_versions, "_verify_payload", deny)
+    monkeypatch.setattr(acquisition, "archived_pack", deny)
+    result = data_report(tmp_path, capsys, *options, "--confirm-private-archive", plan["plan_id"],
+                         "--etf-price-version", reports[0], "--offline", code=3)
+    assert result["packages"]["etf"]["reason"] == "exact_reference_not_verified"
+    assert result["requests"] == 0
+
+
 def test_standard_clock_and_historical_delisting_stay_observational(tmp_path, capsys):
     reference, board_ids, events, reports, etf = selected(tmp_path, capsys)
     result = commit(tmp_path, capsys, handoff(reference))

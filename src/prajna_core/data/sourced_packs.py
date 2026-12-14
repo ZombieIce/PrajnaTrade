@@ -26,6 +26,8 @@ def add_options(command, once):
     origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
     origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
     origin.add_argument("--standard-source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    command.add_argument("--standard-transport", choices=("isolated-baostock",), action=once,
+                         help="Select the isolated shared transport in a new Standard source plan")
     for name in ("stock-archive-reference", "etf-archive-reference", "stock-collection", "etf-price-version"):
         command.add_argument("--" + name, action=once)
     for name in ("query-budget", "source-time-budget"):
@@ -255,13 +257,17 @@ def _range_receipt(data_root, report, board):
     return receipt
 
 
-def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None):
+def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None,
+                     expected_plan_id=None, expected_retention=None):
     """Trusted, read-only consumer seam. Never choose latest or accept partial by default."""
     stored = read_pack_receipt(roots.data, collection_id)
     try:
         plan = stored["plan"]
         if plan["source"] not in (_SYNTHETIC, "baostock-public-daily") or plan["market"] != "cn_main_board":
             raise ValueError("Not a Mainboard daily collection")
+        if ((expected_plan_id is not None and stored["plan_id"] != expected_plan_id)
+                or (expected_retention is not None and stored["retention"] != expected_retention)):
+            raise ValueError("Daily collection is outside the requested source plan or grant")
         args = Namespace(
             source=plan["source"], market=plan["market"], pack=["daily"],
             start=plan["interval"]["start"], end=plan["interval"]["end"],

@@ -273,8 +273,10 @@ refusal keeps its native failure classification. A reported rate/policy stop sti
 the source. An exact local archive conflict does not stop an independently
 eligible sibling. These limits add no source permission, decision readiness
 or new retry mode. Standalone CLI behavior is unchanged, and
-`init-packs --standard-source baostock-public-daily --execute` **still cannot
-start coordinated real transport**.
+coordinated real transport remains disabled by default. It requires a new
+[Standard plan](init-packs.md#prepare-a-governed-standard-source-plan)
+that explicitly selects `--standard-transport isolated-baostock` and
+an exact execution confirmation.
 
 
 ### Exit 2 diagnostics

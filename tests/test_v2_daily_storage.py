@@ -8,6 +8,59 @@ from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_r
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
+@pytest.mark.parametrize("case", [
+    "daily", "legacy_receipt", "incomplete", "unbound", "wrong_type", "wrong_request", "wrong_plan", "wrong_grant",
+])
+def test_acquisition_reader_validates_metadata_before_payload(monkeypatch, tmp_path, case):
+    from types import SimpleNamespace
+
+    from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data import market_versions as versions
+
+    plan = {"asset": "stock"}
+    grant = {"reference": "fixture"}
+    request = digest({"plan": plan, "license": grant})
+    version = "a" * 64
+    metadata = {
+        "scope": "market_data_version", "schema": "cn-daily-v1", "license": grant,
+        "acquisition": {"plan": plan, "plan_id": digest(plan), "request_id": request},
+    }
+    if case == "wrong_type":
+        metadata["schema"] = "cn-fields-v1"
+    elif case == "wrong_request":
+        metadata["acquisition"]["request_id"] = "b" * 64
+    elif case == "wrong_plan":
+        metadata["acquisition"]["plan_id"] = "c" * 64
+    elif case == "wrong_grant":
+        metadata["license"] = {"reference": "different-fixture"}
+    reads = []
+    indexed = case not in ("legacy_receipt", "unbound")
+    monkeypatch.setattr(versions, "acquisition_link", lambda *args: version if indexed else None)
+    monkeypatch.setattr(versions, "_receipt_binding", lambda *args: version if case == "legacy_receipt" else None)
+    monkeypatch.setattr(versions, "market_lake", lambda root: root)
+    monkeypatch.setattr(versions, "_object", lambda *args: SimpleNamespace(exists=lambda: case != "incomplete"))
+    monkeypatch.setattr(versions, "_version_header", lambda *args: metadata)
+    monkeypatch.setattr(versions, "_verify_payload", lambda lake, manifest: reads.append((lake, manifest)))
+
+    if case in ("daily", "legacy_receipt"):
+        assert versions.acquired_version(tmp_path, request)["version_id"] == version
+        assert reads == [(tmp_path, metadata)]
+    elif case == "unbound":
+        assert versions.acquired_version(tmp_path, request) is None
+        assert not reads
+    elif case == "incomplete":
+        with pytest.raises(AcquisitionRejected) as error:
+            versions.acquired_version(tmp_path, request)
+        assert error.value.issue == AcquisitionIssue.PUBLICATION_INCOMPLETE
+        assert not reads
+    else:
+        # In-memory metadata only: no fixture objects are changed or opened.
+        with pytest.raises(ValueError):
+            versions.acquired_version(tmp_path, request)
+        assert not reads
+
+
 @pytest.fixture
 def operator(tmp_path, capsys):
     def run(command, *args, code=0, workspace=tmp_path):
