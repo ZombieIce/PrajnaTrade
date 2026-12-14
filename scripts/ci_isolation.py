@@ -185,12 +185,15 @@ def validate_collection(report):
 def probe(args, *, assignment=None):
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "observed.json"
+        # Before loading this plugin, pytest uses existing path-like arguments
+        # to pick its root/config. Bind external artifact paths to their option
+        # so a pre-existing shard assignment cannot become a collection path.
         command = [sys.executable, "-m", "pytest", "-p", "scripts.ci_isolation_probe",
-                   "--isolation-observer", str(report), *args]
+                   f"--isolation-observer={report}", *args]
         if assignment is not None:
             selection = Path(directory) / "assignment.json"
             write(selection, sorted(assignment))
-            command += ["--isolation-assignment", str(selection)]
+            command.append(f"--isolation-assignment={selection}")
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         start = time.monotonic()
         outcome = subprocess.run(command, env=env, check=False)

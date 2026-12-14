@@ -40,6 +40,22 @@ def suite(tmp_path):
     return root
 
 
+@pytest.fixture
+def foreign_spool(suite, monkeypatch):
+    # The assignment already exists by pytest's bootstrap/config discovery.
+    # Include a separate absolute pytest config with no isolation registration.
+    spool = (suite.parent / "foreign temp" / "deeper").resolve()
+    spool.mkdir(parents=True)
+    (spool / "pytest.ini").write_text("[pytest]\n")
+    monkeypatch.setenv("TMPDIR", str(spool))
+
+
+def relocated_checkout(suite):
+    alternate = suite.parent / "different absolute checkout" / "deep" / "source"
+    alternate.parent.mkdir(parents=True)
+    return shutil.copytree(suite, alternate)
+
+
 def invoke(root, *args, expected=0, fixture=True):
     env = {name: value for name, value in os.environ.items() if not name.startswith((
         "CI_", "GITHUB_", "PYTEST_", "PYTHONPATH", "PYTHONHOME", "RUNNER_",
@@ -60,7 +76,7 @@ def test_collection_is_independent_deterministic_and_redacted(suite):
     first = suite.parent / "first.json"
     second = suite.parent / "second.json"
     invoke(suite, "collect", first)
-    invoke(suite, "collect", second)
+    invoke(relocated_checkout(suite), "collect", second)
     manifest = json.loads(first.read_text())
     assert first.read_bytes() == second.read_bytes()
     assert sorted(map(len, manifest["shards"])) == [2, 2]
@@ -70,13 +86,15 @@ def test_collection_is_independent_deterministic_and_redacted(suite):
     assert "canary-do-not-disclose" not in first.read_text()
 
 
+@pytest.mark.usefixtures("foreign_spool")
 def test_real_pytest_phases_and_shard_partition(suite):
     plan = suite.parent / "plan.json"
     receipts = [suite.parent / f"{arm}.json" for arm in ("single", "first", "second")]
     summary = suite.parent / "summary.json"
     invoke(suite, "collect", plan)
     for arm, receipt in zip(("full", "0", "1"), receipts, strict=True):
-        invoke(suite, "run", plan, arm, receipt)
+        observed = invoke(suite, "run", plan, arm, receipt)
+        assert "PytestUnknownMarkWarning" not in observed.stdout + observed.stderr
     invoke(suite, "compare", plan, *receipts, summary)
     result = json.loads(summary.read_text())
     assert result["matched"] == 4
@@ -139,6 +157,9 @@ def test_history_is_content_pinned_and_deterministic_for_new_cases(suite):
     assert [len(bucket) for bucket in result["shards"]] == [1, 3]
     assert result["shards"][0] == [by_name["test_a"]]
     assert result["history_sha256"] == digest
+    relocated = suite.parent / "weighted-elsewhere.json"
+    invoke(relocated_checkout(suite), "collect", relocated, "--history", history, "--history-sha256", digest)
+    assert relocated.read_bytes() == output.read_bytes()
     stale = json.loads(history.read_text())
     stale.update(schema=1, scope="hosted-macos")
     history.write_text(json.dumps(stale))
@@ -204,6 +225,7 @@ def test_structural_fixture_never_certifies_hosted_or_missing_native_sentinel(su
         assert not output.exists()
 
 
+@pytest.mark.usefixtures("foreign_spool")
 def test_all_arms_with_matching_unapproved_skips_still_fail(suite):
     fixture = suite / "tests" / "test_native.py"
     fixture.write_text(
