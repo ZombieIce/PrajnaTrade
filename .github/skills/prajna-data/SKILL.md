@@ -40,7 +40,17 @@ explicit `--max-age-days`. Unknown timing is review-only, never a trading
 signal. No weights or strict eligibility. Keep the [operator reports
 private](../../../docs/contracts/membership.md).
 
-For **Standard, Full or selected initialization** without a strategy, use
+For **selected Mainboard daily initialization** with no hand-written catalog,
+use `prajna-data init-packs --workspace <outer> --source baostock-public-daily
+--market cn_main_board --pack daily --start <date> --end <date> --preview`.
+Inspect all-security directory and all-A upstream scope, 1–40 calendar days,
+serial estimate, license and the exact **range** plan. No implicit access or
+retention: only with explicit rights for the entire SDK capture and normalized
+archive use the [range execution and recovery contract](../../../docs/contracts/init-packs.md#selected-mainboard-daily-range).
+A zero-retention grant does **not** authorize this publication. Report individual
+version IDs and gaps; a partial halt set must never imply full bars or PIT.
+
+For **catalog-based Standard, Full or selected initialization** without a strategy, use
 `prajna-data init-packs --workspace <outer> --catalog <trusted-plan> --preview`.
 Confirm scope, license, independent hashes and estimate before dropping
 `--preview`. Standard is the default; choose `--profile full` or repeat

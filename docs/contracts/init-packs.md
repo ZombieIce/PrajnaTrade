@@ -1,5 +1,74 @@
 # Initialize licensed snapshots independently (#228)
 
+## Selected Mainboard daily range
+
+Use the installed operator outside Discovery, with a private workspace.
+Preview is read-only, does not contact a provider and needs no catalog:
+
+```bash
+board() {
+  prajna-data init-packs --workspace "$ws" --market cn_main_board \
+    --source baostock-public-daily --pack daily \
+    --start 2024-04-29 --end 2024-05-08 "$@"
+}
+board --preview
+```
+
+The range pins two [acquire-daily](acquire-daily.md) plans: April 29–May 3,
+May 4–8 inclusive. See the source scope **before** granting permissions:
+the upstream receives calendar, all-security directory (including excluded
+securities) and all-A queries, not just the main board. The source calendar
+alone defines open dates. Each worker receives at most five natural dates;
+one invocation accepts at most eight serial shards, including a shorter final
+shard. Review the displayed order, field list, units and aggregate ceilings:
+here at most 88 query pages including retry budgets, 360 source seconds and
+64 MiB captured across two successful shards. These are not observed calls,
+memory/disk requirements or an end-to-end deadline. Worker isolation,
+page validation, spacing, bounded recovery and source policy stops are
+unchanged. No outer retries, substitute provider or parallel requests.
+
+**Stop at preview unless separately permitted.** Only a verified, current,
+private archival grant covering all upstream results, normalized versions
+and evidence allows `board --execute --archive-reference "$grant"
+--confirm-private-archive "$range_plan_id"`. Use the preview's **outer** plan
+ID, not an individual shard ID or a collection ID. The operator attests the
+grant; the tool cannot establish legal rights. No such grant is supplied.
+For a zero-retention check use **acquire-daily**, not this publishing path.
+
+* Execution emits the estimate, then per-shard progress to stderr. Inspect
+  JSON `packs.daily` for source, coverage, gap counts, request/plan IDs and
+  each immutable `version_id`. Check `version --version <id>` and
+  `diagnose --version <id> --symbols <code> --fields close` in that workspace.
+  A pause or failed transfer stops the sequence. A rejected input or archive
+  exits 2; fix the cause, never replace evidence. With the same current grant,
+  `--offline` instead of `--execute` rechecks exact cached versions without
+  contacting a source; a missing shard exits 3. An authorized rerun reuses
+  verified successes and can acquire missing shards. Reuse is not a refresh.
+* `collection_id` names a content-addressed pack receipt binding ordered
+  licensed versions, not a Build. First/last observations are report dates,
+  not a reliable PIT interval. Exit 0 on publication covers only the reported
+  directory. No historical membership certification or decision readiness.
+  Closed dates in a shard keep calendar evidence without bars. A shard
+  entirely without publishable bars, a directory conflict, or unaccounted
+  missing observations blocks the range (exit 3, no set). A verified
+  status-only suspension with unknown volume remains **partial** (exit 3):
+  its version set is for explicit inspection only, not complete bars.
+* Trusted consumers call `prajna_core.data.sourced_packs.read_daily_range(roots,
+  collection_id)` with authorized workspace roots and the pinned ID. It
+  replays all bindings, bytes, clocks, coverage and directory checks read-only;
+  partial sets are rejected unless explicitly requested with
+  `allow_partial=True`. Never treat the result as PIT, Build or Validation
+  approval. No strategy or Discovery access. This slice adds no Standard
+  or Full field coverage.
+* Offline exercise: `scripts/test.sh tests/test_v2_sourced_packs.py
+  tests/test_v2_init_packs.py -q`. The invented May example selects
+  `--source synthetic-baostock-sdk` with `--synthetic-sha256 <sha1> <sha2>`
+  in date order (both SHA-256), then adds `--synthetic-sdk <file1> <file2>`
+  on execution and confirms with `fixture-v1`. A changed order is a new
+  plan. Neither the synthetic path nor a real-source preview is live evidence.
+
+## Existing trusted catalog
+
 Use an operator shell with the platform installed, outside Discovery. From
 the checkout, exercise the [invented catalog](../../examples/init-packs/synthetic.json):
 

@@ -202,6 +202,17 @@ def _inspect(plan, raw, collected, *, successful_requests=None):
 
 def acquire_daily(roots, args):
     """A producer for exactly one daily shard, not Standard/Full completeness."""
+    return _acquire_daily(roots, args, write_receipt=True)
+
+
+def read_acquired_daily(roots, args):
+    """Recheck one exact archived handoff without fetching or writing a receipt."""
+    if args.mode != "offline":
+        raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+    return _acquire_daily(roots, args, write_receipt=False)
+
+
+def _acquire_daily(roots, args, *, write_receipt):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, _permission, report, args)
@@ -301,6 +312,8 @@ def acquire_daily(roots, args):
         version_id=version["version_id"],
         **binding,
     )
+    if not write_receipt:
+        return report
     # Transient worker observations are display-only, including on a
     # licensed publication. They are neither evidence nor a stored receipt.
     receipt = {k: v for k, v in report.items() if k != "source_progress"}
