@@ -1,19 +1,24 @@
-"""Synthetic public Minimal ETF import and pinned operator reads only."""
+"""Synthetic public Minimal ETF acquisition, import and pinned operator coverage."""
 
 import hashlib
 import json
 
 import pytest
-from cli_helpers import assert_hex, module_cli, offline_env, repo_root
+from cli_helpers import assert_hex, data_report, module_cli, offline_env, repo_root
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 SAMPLE = repo_root() / "examples/minimal-etf-synthetic.json"
 THREE = ("511260", "513300", "518880")
+WINDOW = ("--start", "2024-04-29", "--end", "2024-04-30")
+
+
+def _symbols(symbols=THREE):
+    return [arg for s in symbols for arg in ("--symbol", s)]
 
 
 def _request(root, symbols=THREE):
-    return ["minimal-etf", "--workspace", str(root), *(arg for s in symbols for arg in ("--symbol", s))]
+    return ["minimal-etf", "--workspace", str(root), *_symbols(symbols)]
 
 
 def _file(path):
@@ -186,3 +191,242 @@ def test_minimal_file_checks_the_same_local_origin_but_version_never_accepts_new
     assert "--file" in json.loads(capsys.readouterr().out)["error"]
     assert main([*request, *_file(SAMPLE), *pins[:-1], "another"]) == 2
     assert "--license-reference" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_minimal_preview_from_empty_workspace_is_the_exact_etf_plan(tmp_path, capsys):
+    report = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), *WINDOW, "--preview")
+    producer = data_report(tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+                           "--symbols", *THREE, *WINDOW, "--preview")
+    assert report["scope"] == "minimal_etf"
+    assert report["plan_id"] == producer["plan_id"]
+    assert report["plan"]["upstream"] == "exact_etfs" and report["plan"]["market"] is None
+    assert report["plan"]["codes"] == ["sh.511260", "sh.513300", "sh.518880"]
+    assert report["estimate"]["queries"] == 7 and report["requests"] == 0
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def _capture(tmp_path):
+    tables = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_text())
+    bars = tables["bars"]
+    bars["sh.511260"]["rows"][1][7:9] = ["0", "0"]
+    bars["sh.513300"]["rows"].pop(0)
+    bars["sh.518880"]["rows"][1][2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+    packet = tmp_path / "invented.json"
+    packet.write_text(json.dumps(tables))
+    return packet
+
+
+def _sample_query(packet):
+    return ["minimal-etf", *_symbols(), *WINDOW, "--synthetic-sha256", hashlib.sha256(packet.read_bytes()).hexdigest()]
+
+
+def test_installed_minimal_initializes_only_selected_funds_and_reuses_without_input(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    packet = _capture(tmp_path)
+    env = {**os.environ, **offline_env(tmp_path)}
+    entry = Path(sys.executable).with_name("prajna-data")
+    query = [*WINDOW, "--synthetic-sha256", hashlib.sha256(packet.read_bytes()).hexdigest()]
+
+    def installed(*options):
+        run = subprocess.run(
+            [entry, *_request(tmp_path), *options], cwd=tmp_path, env=env,
+            capture_output=True, text=True, timeout=60,
+        )
+        assert run.returncode == 0, run.stdout or run.stderr
+        return json.loads(run.stdout)
+
+    preview = installed(*query, "--preview")
+    pins = ["--archive-reference", "fixture-v1", "--confirm-private-archive", preview["plan_id"]]
+    first = installed(*query, *pins, "--execute", "--synthetic-sdk", packet)
+    assert first["scope"] == "minimal_etf" and not first["reused"]
+    assert first["data_kind"] == "synthetic" and first["source_assurance"] == "synthetic_capture"
+    assert first["units"]["etf_volume"] == "units" and first["units"]["etf_close"] == "CNY/unit"
+    assert first["price_basis"] == "unadjusted" and first["formal_validation_eligible"] is False
+    assert_hex(first["version_id"])
+    assert_hex(first["receipt_id"])
+    funds = first["securities"]
+    assert set(funds) == set(THREE)
+    assert funds["511260"]["zero_volume_dates"] == ["2024-04-30"]
+    assert funds["511260"]["missing_dates"] == []
+    assert funds["513300"]["first_quote"] == "2024-04-30"
+    assert funds["513300"]["missing_dates"] == ["2024-04-29"]
+    assert funds["518880"]["last_quote"] == "2024-04-29"
+    assert funds["518880"]["missing_dates"] == funds["518880"]["suspended_dates"] == ["2024-04-30"]
+    assert funds["518880"]["zero_volume_dates"] == []
+    packet.unlink()
+    replay = installed(*query, *pins, "--offline")
+    assert replay["requests"] == 0 and replay["reused"]
+    assert replay["version_id"] == first["version_id"]
+    assert replay["securities"] == installed("--version", first["version_id"])["securities"] == funds
+
+
+def test_minimal_transient_gaps_are_not_a_publication_or_an_offline_cache(tmp_path, capsys):
+    packet = _capture(tmp_path)
+    query = _sample_query(packet)
+    transient = data_report(tmp_path, capsys, *query, "--execute", "--synthetic-sdk", packet, code=3)
+    assert transient["reason"] == "archive_permission_required" and transient["retention"] == "none"
+    assert transient["securities"]["511260"]["zero_volume_dates"] == ["2024-04-30"]
+    assert transient["securities"]["513300"]["missing_dates"] == ["2024-04-29"]
+    assert transient["securities"]["518880"] == {
+        "first_quote": "2024-04-29", "last_quote": "2024-04-29",
+        "zero_volume_dates": [], "missing_dates": ["2024-04-30"], "suspended_dates": ["2024-04-30"],
+    }
+    assert transient["units"]["etf_volume"] == "units"
+    assert not set(transient) & {"version_id", "package_sha256", "capture_sha256", "receipt_id", "license"}
+    miss = data_report(tmp_path, capsys, *query, "--offline", code=3)
+    assert miss["reason"] == "no_authorized_exact_handoff" and miss["requests"] == 0
+    assert "securities" not in miss and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("extra", [
+    ("--symbol", "511260"), ("--symbol", "600000"), ("--source", "other"),
+    ("--sha256", "a" * 64), ("--expect-data-kind", "real"), ("--license-reference", "other"),
+])
+def test_minimal_plan_rejects_ambiguous_symbol_or_file_options(tmp_path, capsys, extra):
+    rejection = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), *WINDOW, "--preview", *extra, code=2)
+    assert rejection["error"] == "plan_rejected"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_minimal_local_options_do_not_silently_ignore_online_scope(tmp_path, capsys):
+    for inputs in (_file(SAMPLE), ["--version", "a" * 64]):
+        rejection = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), *inputs, *WINDOW, code=2)
+        assert "Do not combine" in rejection["error"]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_minimal_plan_must_match_grant_before_publication_and_offline_reuse(tmp_path, capsys):
+    packet = _capture(tmp_path)
+    query = _sample_query(packet)
+    plan = data_report(tmp_path, capsys, *query, "--preview")
+    pins = ["--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"]]
+    for mode in ("--offline", "--execute"):
+        rejected = data_report(tmp_path, capsys, *query, *pins[:-1], "a" * 64, mode, code=2)
+        assert rejected["error"] == "permission_rejected"
+    assert not (tmp_path / "PrajnaData").exists()
+    published = data_report(tmp_path, capsys, *query, *pins, "--execute", "--synthetic-sdk", packet)
+    version = published["version_id"]
+    diagnosed = data_report(tmp_path, capsys, "diagnose", "--version", version, "--symbols", "511260",
+                            "--fields", "etf_close", "--purpose", "decision")
+    assert diagnosed["publication"]["source_assurance"] == "synthetic_capture"
+    assert diagnosed["publication"]["collected_at"] == published["collected_at"]
+    # Break the archived upstream capture; a fresh copy is still available, but must not be used.
+    key = published["capture_sha256"]
+    (tmp_path / "PrajnaData" / "market_data" / "daily_sources" / key[:2] / key).write_bytes(b"damaged")
+    for options in (("--offline",), ("--execute", "--synthetic-sdk", packet)):
+        failed = data_report(tmp_path, capsys, *query, *pins, *options, code=2)
+        assert failed["error"] == "archive_rejected" and "securities" not in failed
+
+
+def test_minimal_empty_etfs_with_permission_remain_unpublished(tmp_path, capsys):
+    packet = _capture(tmp_path)
+    tables = json.loads(packet.read_text())
+    for bars in tables["bars"].values():
+        bars["rows"] = []
+    packet.write_text(json.dumps(tables))
+    query = _sample_query(packet)
+    plan = data_report(tmp_path, capsys, *query, "--preview")
+    report = data_report(tmp_path, capsys, *query, "--archive-reference", "fixture-v1",
+                         "--confirm-private-archive", plan["plan_id"], "--execute", "--synthetic-sdk", packet, code=3)
+    assert report["reason"] == "no_publishable_daily_rows" and "version_id" not in report
+    assert set(report["securities"]) == set(THREE)
+    for security in report["securities"].values():
+        assert security["first_quote"] is security["last_quote"] is None
+        assert security["missing_dates"] == ["2024-04-29", "2024-04-30"]
+        assert not security["zero_volume_dates"]
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_minimal_no_retry_preview_lowers_only_execution_budget(tmp_path, capsys):
+    options = ["minimal-etf", *_symbols(), *WINDOW, "--preview"]
+    normal = data_report(tmp_path, capsys, *options)
+    once = data_report(tmp_path, capsys, *options, "--no-retry")
+    assert normal["estimate"]["attempt_limit"] == 2
+    assert once["estimate"] == {**normal["estimate"], "attempt_limit": 1}
+    assert once["estimate"]["queries"] == 7 and once["estimate"]["seconds_per_attempt"] == 35
+    assert once["plan"] == normal["plan"] and once["plan_id"] == normal["plan_id"]
+    assert once["requests"] == 0 and once["retention"] == "none"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "disconnected", "eof"])
+@pytest.mark.parametrize("once", [False, True])
+def test_minimal_no_retry_caps_worker_starts_and_skips_backoff(tmp_path, capsys, monkeypatch, failure, once):
+    import subprocess
+    import time
+
+    starts, sleeps = [], []
+
+    def failed(argv, *, input, timeout, **kwargs):
+        starts.append((json.loads(input)["plan"]["codes"], timeout))
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        header = {"error": "disconnected", "requests": 1}
+        if failure == "eof":
+            header["transport_disconnected"] = True
+        return subprocess.CompletedProcess(argv, 0, json.dumps(header).encode() + b"\n", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    policy = ["--no-retry"] if once else []
+    result = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), *WINDOW, "--execute", *policy, code=3)
+    attempts = 1 if once else 2
+    assert starts == [(["sh.511260", "sh.513300", "sh.518880"], 35)] * attempts
+    assert sleeps == ([] if once else [1])
+    assert result["attempts"] == result["estimate"]["attempt_limit"] == attempts
+    reason = "timeout" if failure == "timeout" else "disconnected"
+    assert result["reason"] == reason and result["status"] == "partial"
+    assert result["requests"] == (None if failure == "timeout" else attempts)
+    assert [item["outcome"] for item in result["source_progress"]] == [reason] * attempts
+    assert not {"securities", "coverage", "version_id", "receipt_id"} & result.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("options", [
+    ("--version", "a" * 64), ("--file", str(SAMPLE), "--sha256", "a" * 64),
+    (*WINDOW, "--offline"), (*WINDOW, "--check-isolation"),
+    (*WINDOW, "--preview", "--synthetic-sha256", "a" * 64),
+    (*WINDOW, "--execute", "--synthetic-sha256", "a" * 64, "--synthetic-sdk", str(SAMPLE)),
+])
+def test_no_retry_rejects_non_source_modes_before_io(tmp_path, capsys, monkeypatch, options):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected worker"))
+    result = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), "--no-retry", *options, code=2)
+    if options[0] in ("--version", "--file"):
+        assert "Do not combine" in result["error"]
+    else:
+        assert result["error"] == "plan_rejected"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_no_retry_does_not_change_generic_mainboard_acquisition(tmp_path, capsys):
+    from prajna_core.data.cli import main
+
+    board = ["acquire-daily", "--asset", "stock", "--market", "cn_main_board", "--profile", "standard",
+             *WINDOW, "--preview"]
+    report = data_report(tmp_path, capsys, *board)
+    assert report["estimate"]["attempt_limit"] == 2 and report["estimate"]["command_budget_seconds"] == 180
+    with pytest.raises(SystemExit) as error:
+        main([*board, "--workspace", str(tmp_path), "--no-retry"])
+    assert error.value.code == 2 and "--no-retry" in capsys.readouterr().err
+
+
+def test_no_retry_does_not_authorize_retention_or_weaken_scope_binding(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected worker"))
+    request = ["minimal-etf", *_symbols(), *WINDOW, "--no-retry"]
+    plan = data_report(tmp_path, capsys, *request, "--preview")
+    for invalid in (
+        ["--confirm-private-archive", plan["plan_id"]],
+        ["--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"]],
+        ["--archive-reference", "unverified", "--confirm-private-archive", "a" * 64],
+    ):
+        result = data_report(tmp_path, capsys, *request, "--execute", *invalid, code=2)
+        assert result["error"] == "permission_rejected"
+    assert not (tmp_path / "PrajnaData").exists()

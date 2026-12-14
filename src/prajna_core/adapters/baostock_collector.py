@@ -380,7 +380,7 @@ def collect_sdk(roots, report, *, probe=False):
             if not error:
                 return transfer
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
-            if attempt == 2 or not retry:
+            if attempt >= report["estimate"]["attempt_limit"] or not retry:
                 break
             if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
                 break
