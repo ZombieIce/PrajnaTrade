@@ -365,10 +365,12 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   and exact confirmation. Missing grant does not even read that package's
   original. Fix malformed input and retry the same authorized plan; the
   native exact cache preserves a verified sibling. A package-specific
-  object-store path or I/O refusal reports `package_archive_unavailable`
-  without a local path or a replacement version. Inspect the object
-  boundary and restore exact evidence if needed. An uncompleted durable
-  witness remains pending, not a new acquisition. These are invented
+  object-store path or I/O refusal reports `package_archive_unavailable`;
+  confirmed immutable byte disagreement reports
+  `package_archive_integrity_conflict`. Neither reveals local paths or
+  fabricates a version. Inspect the object boundary and restore exact
+  evidence if needed. The tool never rewrites corrupt originals, and
+  an uncompleted durable witness stays pending. These are invented
   data only; no live execution, evidence upgrade, network retry or
   fallback. Real source pause accounting remains with the existing
   standalone commands, not this planner.

@@ -253,3 +253,79 @@ def test_package_archive_write_fault_is_bounded_but_programmer_assertion_is_not(
     monkeypatch.setattr(legacy_v1, "archive_raw", programmer_error)
     with pytest.raises(AssertionError, match="do not hide programmer failure"):
         data_report(other, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute", "--synthetic-sdk", *paths)
+
+
+@pytest.mark.parametrize("blocked_package", ["daily", "etf"])
+def test_corrupt_existing_package_bytes_do_not_skip_sibling_or_overwrite_the_witness(
+    tmp_path, capsys, captures, blocked_package,
+):
+    args, paths = captures
+    preview = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
+    confirm = ("--confirm-private-archive", preview["plan_id"])
+    execute = (*args, *FIXTURE_GRANTS, *confirm, "--execute", "--synthetic-sdk", *paths)
+    root = tmp_path
+    raw = paths[0 if blocked_package == "daily" else 1].read_bytes()
+    fingerprint = sha256(raw).hexdigest()
+    for name in ("PrajnaData", "market_data", "daily_sources", fingerprint[:2]):
+        root /= name
+        root.mkdir(mode=0o700)
+    target = root / fingerprint
+    corrupt = b"x" + raw[1:]
+    assert len(corrupt) == len(raw) and corrupt != raw
+    target.write_bytes(corrupt)
+    original_stamp = target.stat().st_mtime_ns
+    result = data_report(tmp_path, capsys, *execute, code=3)
+    failed = result["packages"][blocked_package]
+    assert failed["reason"] == "package_archive_integrity_conflict"
+    assert failed["recovery"] == "inspect_or_restore_exact_archive_evidence"
+    assert not {"version_id", "collection_id"} & failed.keys()
+    assert fingerprint not in str(result) and "Raw evidence hash mismatch" not in str(result)
+    assert target.read_bytes() == corrupt and target.stat().st_mtime_ns == original_stamp
+    good = "etf" if blocked_package == "daily" else "daily"
+    key = "version_id" if good == "etf" else "collection_id"
+    identity = result["packages"][good][key]
+    switched = "--etf-price-version" if good == "etf" else "--stock-collection"
+    exact = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *confirm, "--offline", switched, identity, code=3)
+    assert exact["packages"][good][key] == identity
+    # The operator restoring original capture bytes alone cannot create the
+    # missing market version manifest behind an already-durable witness.
+    target.write_bytes(raw)
+    checked = data_report(tmp_path, capsys, *execute, code=3)
+    assert checked["packages"][blocked_package]["reason"] == "publication_incomplete"
+    assert checked["packages"][good][key] == identity
+
+
+def test_committed_source_requires_exact_valid_evidence_after_corruption(tmp_path, capsys, captures):
+    args, paths = captures
+    preview = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
+    arm = ("--confirm-private-archive", preview["plan_id"])
+    ready = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *arm, "--execute", "--synthetic-sdk", *paths, code=3)
+    stock, etf = ready["packages"]["daily"]["collection_id"], ready["packages"]["etf"]["version_id"]
+    etf_capture = sha256(paths[1].read_bytes()).hexdigest()
+    share = tmp_path / "verified-copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", share)
+    target = tmp_path / "PrajnaData/market_data/daily_sources" / etf_capture[:2] / etf_capture
+    raw = target.read_bytes()
+    bad = b"0" + raw[1:]
+    target.write_bytes(bad)
+    args = (*args, *FIXTURE_GRANTS, *arm, "--offline", "--stock-collection", stock, "--etf-price-version", etf)
+    partial = data_report(tmp_path, capsys, *args, code=3)
+    assert partial["packages"]["daily"]["collection_id"] == stock
+    assert partial["packages"]["etf"]["reason"] == "exact_reference_not_verified"
+    restored = data_report(tmp_path, capsys, *args, "--data-root", share, code=3)
+    assert restored["packages"]["daily"]["collection_id"] == stock
+    assert restored["packages"]["etf"]["version_id"] == etf
+    assert target.read_bytes() == bad  # A healthy exact copy never silently repairs another root.
+
+
+def test_unwitnessed_legacy_value_error_is_not_relabelled_as_object_integrity(tmp_path, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+    from prajna_core.data import market_versions
+
+    def unexpected(_lake, _raw, path):
+        raise ValueError(f"Raw evidence hash mismatch at {path}.")
+
+    monkeypatch.setattr(legacy_v1, "archive_raw", unexpected)
+    with pytest.raises(ValueError, match="Raw evidence hash mismatch") as seen:
+        market_versions.archive_pack_receipt(tmp_path / "PrajnaData", {"status": "synthetic-test"})
+    assert type(seen.value) is ValueError

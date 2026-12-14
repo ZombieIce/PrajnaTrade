@@ -10,7 +10,11 @@ from prajna_core.data.acquisition import (
     plan_archive_permission,
     read_minimal_etf_handoff,
 )
-from prajna_core.data.market_versions import MarketObjectIOError, MarketObjectPathError
+from prajna_core.data.market_versions import (
+    MarketObjectIntegrityError,
+    MarketObjectIOError,
+    MarketObjectPathError,
+)
 from prajna_core.data.minimal_etf import minimal_etf
 from prajna_core.data.sourced_packs import initialize_packs, read_daily_range
 
@@ -148,11 +152,12 @@ def _fixture_package(roots, key, native, emit):
         return _etf_report(acquire_selected_etfs(roots, native))
     except AcquisitionRejected as error:
         return _blocked(error.issue.value)
-    except (MarketObjectIOError, MarketObjectPathError):
+    except (MarketObjectIOError, MarketObjectPathError, MarketObjectIntegrityError) as error:
         # Report only the known object-store boundary; never reveal local paths
         # or treat a prepared candidate as committed. An eligible sibling can continue.
-        return {**_blocked("package_archive_unavailable"),
-                "recovery": "inspect_or_restore_exact_archive_evidence"}
+        reason = ("package_archive_integrity_conflict" if isinstance(error, MarketObjectIntegrityError)
+                  else "package_archive_unavailable")
+        return {**_blocked(reason), "recovery": "inspect_or_restore_exact_archive_evidence"}
 
 
 def initialize_standard_plan(roots, args, emit):
