@@ -210,6 +210,284 @@ prajna-data init-packs --workspace "$ws" --standard-version "$standard_version" 
   negative checks: `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No
   claim of live acquisition, licensed real local coverage or human acceptance.
 
+## Review approved Standard windows offline
+
+This operator-only inventory joins **existing** Mainboard Standard references.
+It cannot acquire a missing window, expand a grant, or select a newer version.
+Check current rights to each input. Use the exact approved `standard_version`
+IDs, **not** daily collections, files, dates or hand-written catalogs.
+
+```bash
+history_set() { prajna-data init-packs --workspace "$ws" --profile standard "$@"; }
+history_set --standard-windows "$a" "$c" --preview
+# Check the ordered windows, gaps, license and displayed plan_id ($p).
+history_set --standard-windows "$a" "$c" --execute --confirm-private-archive "$p"
+# Capture history_version as $h. Exit 3 is an incomplete inventory, not a completed history.
+history_set --history-version "$h" --offline
+# Only after independently publishing $b: preview the expanded set, then
+# repeat with --execute --confirm-private-archive and its new plan_id.
+history_set --resume-history "$h" --standard-windows "$b" --preview
+```
+
+* The final selection must contain 2–32 distinct, non-overlapping windows
+  with the same daily source, data kind and declared archive grant. Each
+  retains the original cap of eight five-calendar-day shards per request.
+  This is a bounded local review, not default 2010 history or a larger
+  collection request. There are no provider calls. Only a reference
+  receipt is written after exact confirmation. Resume rechecks the old
+  inventory first and verifies the combined set again. Input order does
+  not matter; resuming A+C with B and selecting A+B+C give the same
+  flattened identity. Old receipts do not change. No recursive chains.
+* Read `plan.first_observation` and `available_through` as the first and
+  last reported bar dates, **not** tradeability, reliable start or latest
+  complete date. `open_sessions` and `closed_dates` cover only verified
+  windows. `uncovered_intervals` are intervening natural dates with no
+  selected window, not assumed closures. `missing_sessions` counts absent
+  security/session bars within the selected windows (verified status-only
+  halts, counted in `status_only_by_date`), not the unknown intervals.
+  Zero-volume bars are not missing. Inspect each window’s gaps and its
+  original `--standard-version` for share inputs, source and grant details.
+* The reader replays the original directories over the combined span
+  and checks halt reference prices across adjacent windows. Known
+  closures preserve continuity. An unknown interval breaks that chain;
+  unresolved references remain counted. Conflicting lifetimes or prices,
+  missing dependencies, wrong pins or overlapping windows exit 2.
+  Restore exact evidence rather than replacing a previous version.
+* Publication and reopen always return **partial** (exit 3). The trusted
+  `standard_history.read_standard_history(roots, history_version,
+  allow_partial=True)` reader requires explicit opt-in. No Build, research
+  grant, warmup, Development split, PIT, decision or Validation eligibility.
+  Uses the same range verifier, serial calendar/status projection and
+  receipt store. No new dependencies. Offline fixtures:
+  `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No real local
+  archive, live source or manual acceptance claim.
+
+## Full components: whole index and industry snapshots
+
+Publish a selected **reference**, not a new roster, from an existing
+[whole-snapshot import](membership.md). Before import or reuse check
+current source entitlement for the entire original (including other series
+in a mixed file), private research, archival and intended reuse. Stop if
+unclear. The digest and recorded license are declarations, not proof.
+Example with the [invented input](../../examples/membership-synthetic.json):
+
+```bash
+prajna-data import-membership --workspace "$ws" \
+  --file examples/membership-synthetic.json \
+  --sha256 19ef2077b297bbf003c34ff95fc68f880f5dcc453b42a2277b281397dc469b95
+# h = snapshot_id
+rosters() {
+  prajna-data init-packs --workspace "$ws" --pack index \
+    --membership-snapshot "$h" --expect-data-kind synthetic \
+    --input-source invented-index-and-industry --archive-reference fixture-v1 "$@"
+}
+rosters --preview
+# Review the selected family, scope and gaps; p = plan_id
+rosters --execute --confirm-private-archive "$p"
+# m = membership_version
+prajna-data init-packs --workspace "$ws" --pack index --membership-version "$m" --offline
+prajna-data diagnose --workspace "$ws" --membership-version "$m" \
+  --fields index_members --purpose review
+```
+
+* Repeat separately with `--pack industry`, a new approval, and `--fields
+  industry`. The same bytes can support both; neither version authorizes the
+  other. A plan covers only that family, source, kind, license and snapshot.
+  Missing family, wrong pins or damaged evidence fail (exit 2). Restore
+  exact evidence or import and approve a new snapshot. Existing catalog
+  field versions remain distinct and cannot substitute for whole snapshots.
+* Publication (exit 0, `recorded`) adds a single immutable receipt; no new
+  raw bytes or network requests. Inspect stderr for estimate and result.
+  Offline reads revalidate source bytes, declarations and dates. Trusted
+  operators use `membership_publication.read_membership_publication(root,
+  membership_version, pack="index")` with the **data root**, not a Build.
+  Only that pack's rows are returned. Never expose raw snapshots to research.
+* Review reports first/last **query** and **reported update** dates separately,
+  unknown effective dates, unknown/date-only availability, absent series
+  and short rosters or missing taxonomy versions. The example includes an
+  SZ50 observation with both clocks unknown. Even 50 names do not prove a
+  complete index. No inferred publication time, weights or reliable start.
+  This is inventory only: no per-stock diagnosis without verified directory
+  and calendar, no as-of selection, decision, complete Full profile or
+  Formal authority.
+* Reuses the native snapshot validator, content-addressed store and source
+  checks. No new dependencies. Offline synthetic tests:
+  `scripts/test.sh tests/test_v2_membership_publication.py tests/test_v2_membership.py -q`.
+  Real local authorization, live sources and human acceptance remain separate.
+
+## Full component: original ordinary filings
+
+Publish one approved [ordinary-filings-v1 history](financials.md), not a
+reported `consolidated-ytd-v1` snapshot. Verify current source permission
+for private research, reuse **and storage of the complete original** before
+import. Use a separately pinned SHA-256 and a regular, unlinked local file
+outside managed assets (≤32 MiB). No provider requests or paid credentials.
+The [example](../../examples/financials-synthetic.json) is a controlled
+synthetic model. “Original” here means the supplied JSON packet and its
+declared version-1 records, not the supplier feed or a verified issuer PDF.
+Use only this dedicated digest-bound path, not generic `--catalog`:
+
+```bash
+filings() {
+  prajna-data init-packs --workspace "$ws" --pack financial \
+    --local-filings examples/financials-synthetic.json \
+    --sha256 2c554407a5015a34425025ae4e0cb0e92201a9ce39a06d5213c2640ca9dd4544 \
+    --input-source synthetic-financial --archive-reference fixture-v1 \
+    --expect-data-kind synthetic "$@"
+}
+filings --preview
+# Verify file identity, source, license and kind. p = plan_id
+filings --execute --confirm-private-archive "$p"
+# f = filing_version (not approval_id or a market version)
+prajna-data init-packs --workspace "$ws" --pack financial --filing-version "$f" --offline
+prajna-data diagnose --workspace "$ws" --filing-version "$f" --purpose review
+```
+
+* Reuse the ordinary-filing validator for company scope, period, statement
+  basis, exact amounts, receipts and ordered corrections. Reject the whole
+  packet if **any** original is unknown. Current-only values remain separately
+  reviewable with `financials`. Do not splice original values into corrections.
+  See the estimate and publication progress on stderr. Both offline commands
+  verify original bytes, approval, source declarations and the entire version.
+* `recorded` means archived, not known at a decision. Read `originals` and
+  `revisions` separately. A statement count means that many versions have
+  **at least one** item in that statement. Only fields with values contribute;
+  basis lists summarize the packet, not any one issuer or period. The example
+  has two original filings, no corrections, two date-only disclosures and
+  no independent revision audit. An audit reference is not proof of coverage.
+  Report periods are not disclosure cutoffs or a reliable historical start.
+  No issuer authentication, per-stock as-of diagnosis, PIT eligibility,
+  complete Full, Build, Discovery or Formal authority.
+* The operator-only `filing_publication.read_filing_publication(data_root, f)`
+  returns the verified inventory and unchanged private bytes. Never expose
+  them to research. Storage reuses the original-evidence journal, digest
+  store and writer lock. Only a final version commits. On interruption check
+  `storage space` for `pending_filing_plans`, then retry the exact approved
+  input. For damaged committed dependencies restore the exact backup. Input
+  or approval mismatch exits 2. For new evidence preview and approve a new
+  version. Never modify a previous version or use generic range updates.
+* Managed originals cannot be used as [standalone samples](financials.md).
+  Preparing the approval also prevents using identical external bytes in
+  [indicators](indicators.md#independent-filing-input) in this data root.
+  The standalone workspace-free command cannot identify detached copies.
+  Copies alone never establish an independent source or grant.
+* Offline synthetic checks: `scripts/test.sh tests/test_v2_filing_publication.py
+  tests/test_v2_financials.py -q`. No new dependencies, real local evidence,
+  network acceptance or human experience.
+
+## Full component: one action response
+
+This archives one approved `cn-action-day-v1` response, **not** an issuer
+verification, adjustment, entitlement, payment or evidence that nothing
+happened. A reported `reported-per-share-v1` snapshot or dividend page cannot
+replace it. Confirm current research, archival and reuse rights for the
+response and daily identity version before use. Pin independently checked
+bytes from a direct unlinked local file (≤1 MiB) outside managed roots.
+A path under `market_data/universe_sources` is not an independent input,
+even in another workspace or a migrated data root. Reopen that archive's
+typed version instead. No cross-root search for detached copies is made.
+Use the [invented example](../../examples/actions-synthetic.json):
+
+```bash
+prajna-data import-daily --workspace "$ws" --file examples/actions-bars-synthetic.json \
+  --sha256 d7be25a922beda633d92d6d21b99887b3ab3f9fbba8d0056a647e2dca262e17e
+# v = daily version_id, not a Build
+terms() {
+  prajna-data init-packs --workspace "$ws" --pack actions \
+    --local-actions examples/actions-synthetic.json --directory-version "$v" \
+    --sha256 5b230bb55c068b89a75eaf8d253bd2a3aa5288898a3ed93a3a4f7b341b8f8b74 \
+    --input-source fixture-board --archive-reference fixture-v1 \
+    --expect-data-kind synthetic "$@"
+}
+terms --preview
+# Check the plan, declared evidence and gaps. p = plan_id
+terms --execute --confirm-private-archive "$p"
+# a = action_version; review only
+prajna-data init-packs --workspace "$ws" --pack actions --action-version "$a" --offline
+prajna-data diagnose --workspace "$ws" --action-version "$a" --purpose review
+```
+
+* Reuse the [action audit](daily-actions.md) wire checks for terms, units,
+  response shape, notice IDs and publication clocks. Bind that exact daily
+  version, symbol, listed interval and open exchange session, not a Build
+  or an equivalent directory. The evidence packet and directory each need
+  valid source declarations. There are zero provider requests. Inspect
+  the estimate and publication progress on stderr.
+* One uncontradicted **declared** implementation gives `recorded` (exit 0).
+  The example also has a separate proposal. Proposal, approval or cancellation
+  alone gives `partial / no_implemented_terms`. An empty or failed response,
+  including an empty ETF reply, gives `partial / source_empty` or
+  `partial / source_failed`. These are review evidence only (exit 3 on
+  publication and offline reopen); none prove no event. Diagnostics inspect
+  the response, not its usability. No account, adjustment, decision, Full
+  coverage, historical completeness, public-availability or Formal authority.
+* The trusted `action_publication.read_action_publication(data_root, a)`
+  reader verifies approval, original bytes and exact directory dependencies.
+  It returns the private response unchanged and refuses partial observations
+  unless explicitly opened with `allow_partial=True`. Never expose the
+  original to Discovery. Only a final receipt commits. On interruption
+  inspect `storage space` for `pending_action_plans` and resume only the
+  exact approved input. Restore missing evidence from backup. Corrected
+  evidence requires new approval. Invalid evidence or wrong pins exit 2.
+* Before confirming, note that the prepared approval restricts the exact
+  packet to typed review in this data root. The [legacy action audit](daily-actions.md#inputs-and-clocks)
+  cannot independently authorize managed paths, links or matching bytes
+  from an external file, even after a failed commit or loss of the original.
+  Use a different, independently substantiated input for that audit.
+* No new dependency. Offline synthetic checks:
+  `scripts/test.sh tests/test_v2_action_publication.py tests/test_v2_daily_actions.py -q`.
+  No real local, live or human evidence claimed.
+
+## Full component: bound reported ETF unit NAV
+
+Use an **already authorized, committed** Minimal ETF source version and a
+separately authorized `cn-fields-v1/reported-nav-v1` input. A Minimal ETF
+zero-retention output, an arbitrary local price import, and the legacy NAV
+catalog version cannot substitute for the acquired version.
+
+```bash
+nav() {
+  prajna-data init-packs --workspace "$ws" --pack nav --local-etf-nav "$file" \
+    --directory-version "$price_version" --input-source "$source" \
+    --expect-data-kind "$kind" --archive-reference "$grant" --sha256 "$sha" "$@"
+}
+nav --preview
+nav --execute --confirm-private-archive "$plan_id"
+# Capture nav_version even though incomplete evidence returns exit 3.
+prajna-data init-packs --workspace "$ws" --pack nav --nav-version "$nav_version" --offline
+prajna-data diagnose --workspace "$ws" --nav-version "$nav_version" --fields etf_nav --purpose review
+```
+
+The NAV input must contain **one ETF**, at most 366 explicit natural dates,
+and match the pinned price version's identity, dates and corresponding
+exchange calendar. Include closed dates explicitly. Match acquisition and
+NAV data kinds; the sources and private rights are independently scoped.
+Source names and digests are not proof of entitlement: verify rights
+before archiving either input. Reported unit NAV is a positive decimal
+string in CNY/unit, with a declared availability timestamp no earlier
+than its observation session’s Shanghai close (15:00 local, comparing
+actual timezone offsets). Such a timestamp does not prove when the market
+actually received it.
+
+Review shows first/last reported observations and distinguishes missing
+NAV from missing price bars. The `price.gap_interval` is the selected
+NAV span only; `price.acquisition_interval` separately identifies the
+verified parent price version’s wider range. Neither gap list evaluates
+any dates outside the NAV span. One can exist without the other. Prices,
+trading/valuation signals and eligibility are not filled, revised,
+or inferred from NAV. ETF shares, size, tracking-index, conversion and
+dividend history remain unverified and unsupported. The output stays
+partial even if there are no gaps within the small selected interval.
+A prepared plan or a broken source, approval, acquisition or version
+cannot be reopened as a committed reference; see storage then restore
+exact evidence or approve a separately verified packet. No provider
+requests. The independent `--catalog` interface is unchanged.
+
+Offline synthetic regression:
+`scripts/test.sh tests/test_v2_nav_publication.py tests/test_v2_minimal_etf.py -q`.
+No actual provider, licensing proof, long-history, complete Full or
+manual acceptance claim.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

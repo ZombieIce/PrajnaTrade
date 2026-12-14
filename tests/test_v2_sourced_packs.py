@@ -533,3 +533,205 @@ def test_standard_partial_read_keeps_short_projections_serial(tmp_path, capsys, 
                           "--share-event-versions", event)
     assert _read_bundle(tmp_path, capsys, out["standard_version"]) == out
     assert modes and not any(modes)
+
+
+def _approved_window(root, capsys, tables, *, partial=False):
+    import json
+    from hashlib import sha256
+
+    files = []
+    for index, packet in enumerate(tables):
+        f = root / f"window-{index}"
+        f.write_text(json.dumps(packet))
+        files.append(f)
+    options = ("init-packs", *BOARD, "--source", "synthetic-baostock-sdk",
+               "--start", tables[0]["calendar"]["rows"][0][0], "--end", tables[-1]["calendar"]["rows"][-1][0],
+               "--synthetic-sha256", *(sha256(f.read_bytes()).hexdigest() for f in files))
+    preview = data_report(root, capsys, *options, "--preview")
+    report = data_report(root, capsys, *options, "--execute", "--archive-reference", "fixture-v1",
+                         "--confirm-private-archive", preview["plan_id"], "--synthetic-sdk", *files,
+                         code=3 if partial else 0)
+    for f in files:
+        f.unlink()
+    return _publish_bundle(root, capsys, "--daily-collection", report["collection_id"])["standard_version"]
+
+
+def test_historical_windows_keep_known_closures_and_missing_status_only_bars_separate(tmp_path, capsys):
+    from prajna_core.workspace.roots import resolve_workspace
+
+    one, two = _may()
+    two["bars"]["2024-05-06"]["rows"][0][2:12] = ["9"] * 4 + ["9", "", "", "3", "", "0"]
+    a = _approved_window(tmp_path, capsys, [one])
+    b = _approved_window(tmp_path, capsys, [two], partial=True)
+    report = _publish_bundle(tmp_path, capsys, "--standard-windows", b, a)
+    assert not report["decision_ready"] and not report["profile_complete"] and report["reliable_start"] is None
+    assert not report["formal_validation_eligible"] and report["requests"] == 0
+    assert report["status"] == "partial"
+    plan = report["plan"]
+    assert plan["first_observation"] == "2024-04-29" and plan["available_through"] == "2024-05-08"
+    assert plan["uncovered_intervals"] == []
+    assert plan["closed_dates"] == [f"2024-05-0{i}" for i in range(1, 6)]
+    assert plan["status_only_by_date"] == {"2024-05-06": 1}
+    assert plan["range_unverified_halt_reference_rows"] == 0
+    assert plan["open_sessions"] == 5 and plan["missing_sessions"] == 1
+    assert [w["standard_version"] for w in plan["windows"]] == [a, b]
+    assert _publish_bundle(tmp_path, capsys, "--standard-windows", a, b) == report
+    pin = report["history_version"]
+    from prajna_core.data.standard_history import read_standard_history
+
+    with pytest.raises(ValueError):
+        read_standard_history(resolve_workspace(tmp_path), pin)
+    assert read_standard_history(resolve_workspace(tmp_path), pin, allow_partial=True) == report
+
+
+def test_resume_approved_windows_only_rechecks_all_receipts_and_preserves_old_holes(tmp_path, capsys):
+    a, b = (_approved_window(tmp_path, capsys, [t]) for t in _may())
+    c = _approved_window(tmp_path, capsys, [_tables(["2024-05-09"], ["2024-05-09"])])
+    unfilled = _publish_bundle(tmp_path, capsys, "--standard-windows", a, c)
+    assert unfilled["plan"]["uncovered_intervals"] == [{"start": "2024-05-04", "end": "2024-05-08"}]
+    assert "2024-05-04" not in unfilled["plan"]["closed_dates"]
+    extra = ("--standard-windows", b, "--resume-history", unfilled["history_version"])
+    data_report(tmp_path, capsys, "init-packs", *extra, "--execute", "--confirm-private-archive",
+                unfilled["plan_id"], code=2)
+    filled = _publish_bundle(tmp_path, capsys, *extra)
+    assert filled["plan"]["uncovered_intervals"] == []
+    assert _publish_bundle(tmp_path, capsys, "--standard-windows", c, b, a) == filled
+    old = ("init-packs", "--history-version", unfilled["history_version"], "--offline")
+    new = ("init-packs", "--history-version", filled["history_version"], "--offline")
+    assert data_report(tmp_path, capsys, *old, code=3) == unfilled
+    assert data_report(tmp_path, capsys, *new, code=3) == filled
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", tmp_path / "copy")
+    f = tmp_path / "PrajnaData" / "market_data" / "pack_receipts" / b[:2] / b
+    f.unlink()
+    data_report(tmp_path, capsys, *new, code=2)
+    data_report(tmp_path, capsys, "storage", "space", code=2)
+    assert not f.exists() and data_report(tmp_path, capsys, *old, code=3) == unfilled
+    assert data_report(tmp_path, capsys, *new, "--data-root", tmp_path / "copy", code=3) == filled
+
+
+@pytest.mark.parametrize("conflict", ["late_listing", "halt", "overlap"])
+def test_conflicting_adjacent_windows_cannot_publish(tmp_path, capsys, conflict):
+    one, two = _may()
+    if conflict == "halt":
+        two["bars"]["2024-05-06"]["rows"][0][2:12] = ["8"] * 4 + ["9", "", "", "3", "", "0"]
+    elif conflict == "late_listing":
+        two["directory"]["rows"][0][2] = "2024-05-06"
+        one["directory"]["rows"].pop(0)
+        for t in one["bars"].values():
+            t["rows"].pop(0)
+    a = _approved_window(tmp_path, capsys, [one])
+    b = _approved_window(tmp_path, capsys, [one, two] if conflict == "overlap" else [two], partial=conflict == "halt")
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    data_report(tmp_path, capsys, "init-packs", "--standard-windows", a, b, "--preview", code=2)
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+def test_history_beyond_one_request_is_a_read_only_reuse_not_a_larger_acquisition(tmp_path, capsys):
+    from datetime import date, timedelta
+
+    origin = date(2024, 3, 4)
+    windows = []
+    for index in range(9):
+        days = [origin + timedelta(days=5 * index + offset) for offset in range(5)]
+        windows.append(_tables([d.isoformat() for d in days], [d.isoformat() for d in days if d.weekday() < 5]))
+    a = _approved_window(tmp_path, capsys, windows[:8])
+    b = _approved_window(tmp_path, capsys, windows[8:])
+    before = data_report(tmp_path, capsys, "storage", "space")
+    history = _publish_bundle(tmp_path, capsys, "--standard-windows", a, b)
+    assert history["plan"]["interval"] == {"start": "2024-03-04", "end": "2024-04-17"}
+    assert history["plan"]["first_observation"] == "2024-03-04"
+    assert history["plan"]["available_through"] == "2024-04-17"
+    assert history["plan"]["open_sessions"] == 33
+    after = data_report(tmp_path, capsys, "storage", "space")
+    assert before["version_inputs"] == after["version_inputs"]
+    assert after["receipt_versions"].keys() - before["receipt_versions"].keys() == {history["history_version"]}
+    data_report(tmp_path, capsys, "init-packs", *BOARD, "--source", "baostock-public-daily",
+                "--start", "2024-03-04", "--end", "2024-04-17", "--preview", code=2)
+
+
+def test_unknown_calendar_resets_the_prior_trade_without_implying_a_holiday(tmp_path, capsys):
+    a = _approved_window(tmp_path, capsys, [_tables(["2024-04-29"], ["2024-04-29"])])
+    two = _may()[1]
+    two["bars"]["2024-05-06"]["rows"][0][2:12] = ["8"] * 4 + ["9", "", "", "3", "", "0"]
+    b = _approved_window(tmp_path, capsys, [two], partial=True)
+    report = _publish_bundle(tmp_path, capsys, "--standard-windows", a, b)
+    assert report["plan"]["range_unverified_halt_reference_rows"] == 1
+    assert report["plan"]["uncovered_intervals"] == [{"start": "2024-04-30", "end": "2024-05-03"}]
+    assert report["plan"]["closed_dates"] == ["2024-05-04", "2024-05-05"]
+    assert report["plan"]["status_only_by_date"] == {"2024-05-06": 1}
+    assert report["plan"]["open_sessions"] == 4
+
+
+def test_history_rejects_unapproved_nested_or_out_of_scope_replays(tmp_path, capsys):
+    from prajna_core.data.market_versions import archive_pack_receipt, read_pack_receipt
+
+    a, b = (_approved_window(tmp_path, capsys, [t]) for t in _may())
+    opts = ("--standard-windows", a, b)
+    history = _publish_bundle(tmp_path, capsys, *opts)
+    key = history["history_version"]
+    root = tmp_path / "PrajnaData"
+    raw = read_pack_receipt(root, key)
+    invalid = archive_pack_receipt(root, {**raw, "status": "completed"})
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for flags in (
+        (*opts, "--execute"), (*opts, "--offline"), (*opts, "--profile", "full", "--preview"),
+        (*opts, "--preview", "--share-report-versions", a),
+        ("--standard-windows", a, a, "--preview"), ("--standard-windows", *[f"{i:064x}" for i in range(33)], "--preview"),
+        ("--standard-windows", a, key, "--preview"), ("--history-version", invalid, "--offline"),
+        ("--history-version", key, "--offline", "--resume-history", key),
+        ("--standard-windows", a, "--resume-history", key, "--preview"),
+        ("--standard-version", key, "--offline"),
+    ):
+        data_report(tmp_path, capsys, "init-packs", *flags, code=2)
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+def test_membership_receipts_coexist_with_approved_standard_windows(tmp_path, capsys):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    a, b = (_approved_window(tmp_path, capsys, [t]) for t in _may())
+    history = _publish_bundle(tmp_path, capsys, "--standard-windows", a, b)
+    read_history = ("init-packs", "--history-version", history["history_version"], "--offline")
+
+    fixture = repo_root() / "examples/membership-synthetic.json"
+    raw = fixture.read_bytes()
+    source_id = sha256(raw).hexdigest()
+    imported = data_report(tmp_path, capsys, "import-membership", "--file", fixture, "--sha256", source_id)
+    assert imported["snapshot_id"] == source_id
+    options = ("init-packs", "--pack", "index", "--membership-snapshot", source_id, "--input-source",
+               imported["source"], "--archive-reference", imported["license"]["reference"],
+               "--expect-data-kind", imported["data_kind"])
+    plan = data_report(tmp_path, capsys, *options, "--preview")
+    receipt = data_report(tmp_path, capsys, *options, "--execute", "--confirm-private-archive", plan["plan_id"])
+    version = receipt["membership_version"]
+    read_index = ("init-packs", "--pack", "index", "--membership-version", version, "--offline")
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for flags in (
+        (*options, "--resume-history", history["history_version"], "--preview"),
+        (*options, "--share-report-versions", a, "--preview"),
+        ("init-packs", "--standard-windows", a, version, "--preview"),
+        ("init-packs", "--standard-version", version, "--offline"),
+    ):
+        data_report(tmp_path, capsys, *flags, code=2)
+    assert data_report(tmp_path, capsys, *read_history, code=3) == history
+    assert data_report(tmp_path, capsys, *read_index) == receipt
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+    copy = tmp_path / "copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    # Losing the shared roster original must not affect an unrelated Standard
+    # window, but must be reported by storage maintenance as a dangling pin.
+    lake = tmp_path / "PrajnaData" / "market_data"
+    roster = lake / "universe_sources" / source_id[:2] / source_id
+    roster.unlink()
+    data_report(tmp_path, capsys, *read_index, code=2)
+    assert data_report(tmp_path, capsys, *read_history, code=3) == history
+    data_report(tmp_path, capsys, "storage", "space", code=2)
+    roster.write_bytes(raw)
+    # The reverse failure is independent as well; migration preserves both.
+    (lake / "pack_receipts" / a[:2] / a).unlink()
+    data_report(tmp_path, capsys, *read_history, code=2)
+    assert data_report(tmp_path, capsys, *read_index) == receipt
+    assert data_report(tmp_path, capsys, *read_history, "--data-root", copy, code=3) == history
+    assert data_report(tmp_path, capsys, *read_index, "--data-root", copy) == receipt

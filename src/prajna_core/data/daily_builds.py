@@ -149,7 +149,7 @@ def verify_daily_selection(data_root: Path, build_id: str, selection: dict) -> N
 
 
 def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=None, start=None, end=None,
-                     as_of=None, signal_clock=None) -> dict:
+                     as_of=None, signal_clock=None, use_threads: bool = True) -> dict:
     """Verify a pinned operator selection, allowing only narrower reads."""
     manifest = read_build_manifest(data_root, build_id)
     selected = daily_selection(manifest, symbols=symbols, fields=fields, start=start, end=end, as_of=as_of)
@@ -157,7 +157,8 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
     cutoff = package_instant(selected["as_of"], "as_of")
     symbols, fields = selected["symbols"], selected["fields"]
     _, rows = read_market_version(
-        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=daily_columns(fields), with_clocks=True,
+        data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=daily_columns(fields),
+        with_clocks=True, use_threads=use_threads,
     )
     return {
         "scope": "daily_build_read", "data_kind": manifest["data_kind"], "status": "completed",

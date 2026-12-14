@@ -141,6 +141,18 @@ calendar limits, first/last quotes, settled coverage, missing rows, reported
 zero volume and explicit suspensions separately. Never stitch sources or
 infer tradeability. See the [three-ETF synthetic walkthrough](../../../docs/contracts/minimal-etf.md).
 
+To [archive one declared action response](../../../docs/contracts/init-packs.md#full-component-one-action-response),
+use `init-packs --pack actions --local-actions` with an independently
+pinned digest, source, archive grant, kind and daily directory version.
+Check the preview before authorizing. Reopen `--action-version` offline
+and diagnose it for review. An empty response is not an absence of events;
+a declared implementation does not confirm settlement, issuer authenticity
+or decision eligibility. Do not feed managed archive paths, including
+those in another or migrated data root, to either file input. Review the
+stored version instead. Detached copies are tracked by exact digest only
+in the selected data root; matching bytes remain review-only once the
+action input approval is prepared.
+
 For a **single ex-date audit**, run `prajna-data actions-daily --workspace
 <outer> --build <raw-build> --file <terms.json> --sha256 <digest> --basis
 total_return --purpose decision` as operator. Verify the notice, license and
@@ -173,6 +185,39 @@ before publication. Recheck with `--standard-version <id> --offline`.
 Exit 3 remains partial, including when all share references are present.
 Report missing inputs and cutoffs. Never claim complete Standard coverage,
 PIT eligibility, or authorization to collect further data.
+
+To [review multiple approved windows](../../../docs/contracts/init-packs.md#review-approved-standard-windows-offline),
+preview `init-packs --standard-windows <ids>`, optionally adding
+`--resume-history <history_version>`. Confirm only the exact expanded set.
+Recheck with `--history-version <id> --offline`. Distinguish uncovered dates
+from verified closures and status-only halts. This is partial, not a fetch,
+a Build, a reliable history or a new research grant.
+
+For [whole index and industry inventories](../../../docs/contracts/init-packs.md#full-components-whole-index-and-industry-snapshots),
+verify current rights for the full source. Use `init-packs --pack index`
+or `--pack industry` with `--membership-snapshot`, source, license and kind.
+Preview and confirm each pack independently. Read its `--membership-version`
+offline and diagnose the corresponding field for **review only**. Distinguish
+query, reported update, economic effect and public disclosure. Do not infer
+full historical membership or a decision cutoff from the number of names.
+
+For [original ordinary filings](../../../docs/contracts/init-packs.md#full-component-original-ordinary-filings),
+preview `init-packs --pack financial --local-filings` with separately verified
+hash, source, kind and archive grant. Confirm the exact plan; read
+`--filing-version` offline or diagnose it with `--purpose review`. Distinguish
+originals from revisions, unknown receipts and missing audits. A prepared
+plan, unversioned current snapshot or reported cumulative value cannot
+substitute for the original. Never infer PIT or complete coverage. Never
+pass a managed original or copy to `financials` or `indicators`. Use
+independently authorized external inputs. The standalone sample command
+cannot trace detached copies; indicators checks exact bytes in this data root.
+
+For [reported unit ETF NAV](../../../docs/contracts/init-packs.md#full-component-bound-reported-etf-unit-nav),
+use the dedicated `--pack nav --local-etf-nav` reference with an exact
+archived Minimal ETF price version and independent input rights. Review
+`--nav-version` only; keep unit NAV, missing price bars, declared
+availability and unsupported ETF histories distinct. No substitution
+for prices or authority to obtain or retain more data.
 
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256

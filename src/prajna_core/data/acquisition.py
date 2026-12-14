@@ -1,6 +1,7 @@
 """Operator-only, bounded single-source plans. Never a Discovery or strategy route."""
 
 import re
+from argparse import Namespace
 from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -22,6 +23,7 @@ from prajna_core.data.market_versions import (
     archive_pack_receipt,
     archived_pack,
     import_pack,
+    read_version_manifest,
     source_assurance,
 )
 from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
@@ -245,6 +247,31 @@ def read_acquired_daily(roots, args, *, board_range=None):
     if args.mode != "offline":
         raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
     return _acquire_daily(roots, args, write_receipt=False, board_range=board_range)
+
+
+def read_minimal_etf_handoff(roots, version):
+    """Replay an exact Minimal acquisition, not a local or lookalike price version."""
+    manifest = read_version_manifest(roots.data, version)
+    try:
+        handoff = manifest["acquisition"]
+        plan = handoff["plan"]
+        if (manifest["schema"] != "cn-daily-v1" or manifest["units"] != daily_units({"etf"})
+                or plan["asset"] != "etf" or plan["profile"] != "minimal"
+                or plan["upstream"] != "exact_etfs" or plan["market"] is not None):
+            raise ValueError("Expected an approved Minimal ETF acquisition")
+        args = Namespace(
+            asset="etf", profile="minimal", market=None, mode="offline", synthetic_sdk=None,
+            symbols=[code.split(".", 1)[1] for code in plan["codes"]],
+            start=plan["interval"]["start"], end=plan["interval"]["end"],
+            synthetic_sha256=plan["fixture_sha256"], archive_reference=manifest["license"]["reference"],
+            confirm_private_archive=handoff["plan_id"],
+        )
+        verified = read_acquired_daily(roots, args)
+        if verified.get("version_id") != version or verified.get("plan") != plan:
+            raise ValueError("Cannot verify the exact Minimal ETF acquisition")
+        return verified
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError("Expected an approved Minimal ETF acquisition") from exc
 
 
 def _acquire_daily(roots, args, *, write_receipt, board_range):

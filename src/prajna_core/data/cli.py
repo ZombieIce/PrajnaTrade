@@ -395,6 +395,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.allow_abbrev = False
             evidence = command.add_mutually_exclusive_group()
             evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--action-version", action=root_option, help="Single action response review only")
+            evidence.add_argument("--nav-version", action=root_option, help="Reported unit NAV review only")
+            evidence.add_argument("--filing-version", action=root_option, help="Original filing history review only")
+            evidence.add_argument("--membership-version", action=root_option, help="Whole snapshot review only")
             evidence.add_argument("--event-version", action=root_option, help="Pinned original share events, review only")
             evidence.add_argument("--version", action=root_option, help="Pinned Market Data Version (requires --symbols)")
             command.add_argument("--fields", nargs="+", action=root_option, help="Specific field names")
@@ -619,13 +623,32 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
             selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
-            if args.version is not None or args.event_version is not None:
+            if any(v is not None for v in (
+                args.version, args.event_version, args.membership_version, args.filing_version, args.action_version,
+                args.nav_version,
+            )):
                 from prajna_core.data.market_storage import validate_market_roots
                 from prajna_core.data.published_fields import diagnose_events, diagnose_published
 
                 roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
                 validate_market_roots(roots)
-                if args.event_version is not None:
+                if args.action_version is not None:
+                    from prajna_core.data.action_publication import diagnose_action
+
+                    report = diagnose_action(roots.data, args.action_version, *selection)
+                elif args.nav_version is not None:
+                    from prajna_core.data.nav_publication import diagnose_nav
+
+                    report = diagnose_nav(roots, args.nav_version, *selection)
+                elif args.filing_version is not None:
+                    from prajna_core.data.filing_publication import diagnose_filings
+
+                    report = diagnose_filings(roots.data, args.filing_version, *selection)
+                elif args.membership_version is not None:
+                    from prajna_core.data.membership_publication import diagnose_membership
+
+                    report = diagnose_membership(roots.data, args.membership_version, *selection)
+                elif args.event_version is not None:
                     report = diagnose_events(roots.data, args.event_version, *selection)
                 else:
                     report = diagnose_published(roots.data, args.version, *selection)
@@ -666,7 +689,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 if args.filings and any(contains_root(root, args.filings) for root in (*protected, roots.data)):
                     raise ValueError("Supply filings outside managed assets")
-                report = explain_indicators(report, identities, calendar, args)
+                report = explain_indicators(report, identities, calendar, args, data_root=roots.data)
                 if args.assess_use:
                     from prajna_core.data.use_evidence import assess_indicators
 
@@ -674,8 +697,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         elif args.command == "actions-daily":
             from prajna_core.data.daily_actions import explain_actions
             from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.workspace.roots import contains_root
 
             validate_market_roots(roots)
+            protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+            if any(contains_root(root, args.file) for root in protected):
+                raise ValueError("Supply action evidence outside managed assets")
             if args.assess_use and args.assess_use not in (args.purpose, "decision"):
                 raise ValueError("Use assessment cannot widen the requested action purpose")
             report = explain_actions(roots.data, args.build, args.file, args.sha256, args.basis, args.purpose,
@@ -740,6 +767,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     args.daily_collection, args.standard_version, args.share_event_versions, args.share_report_versions,
                 ))
                 initialize = compose_references if compose else initialize_packs
+                if any(v is not None for v in (args.standard_windows, args.history_version, args.resume_history)):
+                    from prajna_core.data.standard_history import initialize_history
+
+                    initialize = initialize_history
                 report = initialize(roots, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
             elif args.command == "project-daily":
                 from prajna_core.data.daily_cycles import read_daily_projection
@@ -762,7 +793,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                         signal_cutoff=args.signal_cutoff, **selection,
                     )
                 else:
-                    report = read_daily_build(roots.data, args.build, **selection)
+                    # A short-lived operator process must exit after projecting the report.
+                    # Leave the default reader policy unchanged for research workers.
+                    report = read_daily_build(roots.data, args.build, use_threads=False, **selection)
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 

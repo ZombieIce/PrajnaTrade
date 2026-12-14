@@ -24,10 +24,9 @@ fi
 
 case "$mode" in
   fast)
-    shift
     echo "mode: fast (excludes tests marked 'isolation')"
     echo "+ $PYTHON -m pytest -q ${xdist_args[*]} -m \"not isolation\""
-    exec "$PYTHON" -m pytest -q "${xdist_args[@]}" -m "not isolation" "$@"
+    exec "$PYTHON" -m pytest -q "${xdist_args[@]}" -m "not isolation"
     ;;
   full)
     echo "mode: full (entire suite)"

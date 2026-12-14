@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -33,6 +34,7 @@ def candidate(tmp_path):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("base")
+    shutil.copy2(CI, tmp_path / "scripts/ci.py")
     git(tmp_path, "add", ".")
     git(tmp_path, "commit", "-qm", "base")
     base = git(tmp_path, "rev-parse", "HEAD")
@@ -59,6 +61,12 @@ def plan(path, env):
         [sys.executable, str(CI), "plan"], cwd=path, env={**os.environ, **env},
     )
     return json.loads(result)
+
+
+def exact_fixture_env(**settings):
+    """Model a clean job; intentional synthetic overrides go in settings."""
+    refused = {"PYTHONPATH", "PYTHONHOME", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
+    return {**{key: value for key, value in os.environ.items() if key not in refused}, **settings}
 
 
 def test_all_commits_and_consumers_in_shadow_plan(tmp_path, candidate):
@@ -151,16 +159,24 @@ def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tm
 def test_protected_checks_and_no_event_path_filter():
     import yaml
 
+    # Byte equality against the accepted integration belongs to external
+    # release review. This test also runs in isolated instrumentation pilots
+    # with the same public check and event contracts.
+    assert sorted(f.name for f in (ROOT / ".github/workflows").glob("*.yml")) == [
+        "ml4t-research.yml", "package-imports.yml", "tests.yml",
+    ]
     names = {}
     for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
         workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         triggers = workflow[True]  # YAML 1.1 "on"
         assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
-        group = workflow["concurrency"]["group"]
-        assert all(key in group for key in (
-            "github.workflow", "github.event.pull_request.number", "github.run_attempt",
-            "github.run_id", "317", "ci:full",
-        ))
+        if filename == "tests.yml":
+            assert workflow["concurrency"] == {
+                "group": "tests-${{ github.workflow }}-${{ github.ref }}",
+                "cancel-in-progress": True,
+            }
+        else:
+            assert "concurrency" not in workflow
         assert workflow["permissions"] == {"contents": "read"}
         for job in workflow["jobs"].values():
             assert "if" not in job
@@ -170,6 +186,83 @@ def test_protected_checks_and_no_event_path_filter():
         "fast suite with ML4T research dependencies": "ubuntu-latest",
         "Python imports (${{ matrix.install }})": "ubuntu-latest", "ruff": "ubuntu-latest",
     }
+
+
+def test_off_dag_ml4t_probe_uses_stock_pip_environment_and_junit(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
+        (tmp_path / f"{module}.py").write_text(
+            "import os\n"
+            "def test_stock_shell():\n"
+            "    assert os.environ['PYTHONPATH'] == 'src'\n"
+            "    assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
+        )
+    result = subprocess.run(
+        [sys.executable, str(CI), "ml4t"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTHON": str(tmp_path / "wrong-python"), "PYTEST_WORKERS": "0"},
+        check=True, capture_output=True, text=True,
+    )
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["passed"] == 2 and not receipt["skipped"]
+
+
+@pytest.fixture
+def receipt_checkout(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "fixture")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(CI, scripts / "ci.py")
+    testfile = tmp_path / "test_import_boundaries.py"
+    testfile.write_text("def test_expected(): pass\n")
+    (tmp_path / "README.md").write_text("tracked input\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic exact source")
+    return testfile
+
+
+def exact_probe(path, lane, script=None):
+    env = exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA=git(path, "rev-parse", "HEAD"),
+                            PYTEST_XDIST_AUTO_NUM_WORKERS="1")
+    return subprocess.run(
+        [sys.executable, "-I", str(script or path / "scripts/ci.py"), lane],
+        cwd=path, env=env, capture_output=True, text=True,
+    )
+
+
+@pytest.mark.parametrize("change", ("clean", "body", "staged", "hidden", "foreign-tool"))
+def test_exact_receipt_is_bound_to_checked_out_inputs(tmp_path, receipt_checkout, change):
+    if change in ("body", "staged"):
+        # Same collected ID; even Git's assume-unchanged bit must not hide it.
+        if change == "body":
+            git(tmp_path, "update-index", "--assume-unchanged", receipt_checkout.name)
+        receipt_checkout.write_text("def test_expected(): assert False\n")
+        if change == "staged":
+            git(tmp_path, "add", receipt_checkout.name)
+    if change == "hidden":
+        (tmp_path / ".git/info/exclude").write_text("test_hidden.py\n")
+        (tmp_path / "test_hidden.py").write_text("def test_hidden(): pass\n")
+    result = exact_probe(tmp_path, "lint", CI if change == "foreign-tool" else None)
+    if change == "clean":
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["source_verified"] is True
+    else:
+        assert result.returncode != 0
+        assert "no exact CI evidence" in result.stderr and not result.stdout
+
+
+def test_successful_pytest_cannot_emit_complete_receipt_after_input_changes(tmp_path, receipt_checkout):
+    receipt_checkout.write_text(
+        "from pathlib import Path\n"
+        "def test_expected(): Path('README.md').write_text('changed during test')\n"
+    )
+    git(tmp_path, "add", receipt_checkout.name)
+    git(tmp_path, "commit", "-qm", "synthetic test mutates exact input")
+    result = exact_probe(tmp_path, "fast")
+    assert result.returncode != 0 and "no exact CI evidence" in result.stderr
+    assert "passed_ids_sha256" not in result.stdout
 
 
 def test_low_risk_leaves_select_both_consumers(tmp_path, candidate):
@@ -196,8 +289,8 @@ def test_shadow_refuses_empty_consumers_even_when_a_boundary_passed(tmp_path, ca
     env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
     assert plan(tmp_path, env)["eligible"]
     result = subprocess.run(
-        [sys.executable, str(CI), "fast"], cwd=tmp_path,
-        env={**os.environ, **env, "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        [sys.executable, str(tmp_path / "scripts/ci.py"), "fast"], cwd=tmp_path,
+        env=exact_fixture_env(**env, PYTEST_XDIST_AUTO_NUM_WORKERS="1"),
         capture_output=True, text=True,
     )
     assert result.returncode != 0
@@ -227,13 +320,15 @@ def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path
     if action == "clip":
         env["PYTEST_ADDOPTS"] = '-k "not clipped"'
     result = subprocess.run(
-        [sys.executable, str(CI), "fast"], cwd=tmp_path,
-        env={**os.environ, **env, "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        [sys.executable, str(tmp_path / "scripts/ci.py"), "fast"], cwd=tmp_path,
+        env=exact_fixture_env(**env, PYTEST_XDIST_AUTO_NUM_WORKERS="1"),
         capture_output=True, text=True,
     )
     assert (result.returncode == 0) == ok, result.stderr
     if ok:
         assert "mapped_ids_sha256" in result.stdout
+    elif action == "clip":
+        assert "overridden test inputs" in result.stderr and "passed_ids_sha256" not in result.stdout
     else:
         assert "mapped" in result.stderr
 

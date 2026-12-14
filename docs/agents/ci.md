@@ -1,8 +1,11 @@
 # #218 CI scheduling and review
 
-**Rollout: shadow only.** A mapped plan is **not** a successful run.
-`scripts/ci.py` reports what L1 would select but still executes **all** tests.
-No branch rules, release authority or business dependencies change. See the
+**Rollout: shadow tooling only, not wired into production Actions.**
+`scripts/ci.py plan` reports what L1 would select, without executing a test.
+Its explicit test commands still run **all** tests allowed by the lane marker.
+The committed workflows and `scripts/test.sh` stay byte-identical to the
+existing full-CI integration baseline; the tool changes no active scheduling,
+checks, branch rules, release authority or business dependencies. See the
 [observed baseline and pilot matrix](ci-baseline.md). The 1 / 2–5 / 10–20 minute
 L0/L1/L2 goals are observations to measure, never timeout or test-count budgets.
 
@@ -24,7 +27,7 @@ If the target moves, reconcile the actual merge result, rerun affected checks,
 and refresh the review when behavior or evidence changes. Do not push straight
 to integration or main.
 
-## L1: integration feature PRs only
+## Shadow scope for eventual L1: integration feature PRs only
 
 Three workflows retain all six job names and no trigger path filters:
 
@@ -34,8 +37,9 @@ Three workflows retain all six job names and no trigger path filters:
   install and import outside the checkout with `-I`; cache pip downloads only.
 * `ruff` always checks the repository.
 
-Inspect the JSON before each job's checks. To reproduce the **plan** from the
-exact checked-out GitHub merge in an isolated worktree with full history:
+Production jobs do not invoke the shadow tool. A reviewer can reproduce the
+**plan** from the exact checked-out GitHub merge in an isolated worktree with
+full history, or inspect it in a separately approved disposable experiment:
 
 ```sh
 GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=codex/issue-218-v2 \
@@ -59,9 +63,10 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
   isolation, dependency manifests, CI, test helpers, structural changes and
   unmapped edits force full. So do stale ancestry, incomplete Git access,
   empty diffs and missing mapped tests. A checkout SHA mismatch is a hard error.
-  Treat semantic risk in a mapped leaf as full too: set `ci:full` **before**
-  opening or synchronizing the PR, if available. Labels alone don't trigger runs;
-  require fresh evidence with `execute=full`. Without it, do not merge.
+  Treat semantic risk in a mapped leaf as full too. The eventual active policy
+  would read `ci:full` at the PR event, if available; a label alone does not
+  trigger a run. At this stage ordinary checks are already full independently
+  of any label or selector output.
 * Require a nonempty report, successful process exit (including teardown),
   real Discovery isolation, base boundary checks and both ML4T extra modules on
   their respective lanes. Distinguish explicitly listed platform/optional skips
@@ -78,7 +83,8 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
   passing case on its lane. Both are non-isolation tests: the
   hosted macOS isolation lane does **not** cover them. Check them separately
   on native macOS via `python -m pytest -m 'not isolation' tests/test_v2_python_factor.py tests/test_v2_strategy_registry.py`.
-  Missing, skipped or clipped mapped coverage outside those exceptions blocks the PR.
+  In a pilot, missing, skipped or clipped mapped coverage outside those
+  exceptions fails the pilot; it never changes an ordinary PR gate.
 * Independent feature review, public entry validation, these six successes and
   any further actual required checks must hold for the candidate and current
   baseline. Failure, cancellation, skip, neutral or absent evidence is not green.
@@ -87,9 +93,11 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 
 `pull_request` on #317 runs every integrated update in full, including Draft.
 No duplicate integration push trigger. Keep main push and other PRs full.
-Concurrency keys isolate workflows and PRs; only first-attempt ordinary PRs
-share a key with superseding commits. #317, ci:full, main and reruns have run/attempt
-keys. Freeze integration while reviewing a stage. For an exact full replay,
+The original active concurrency policy remains unchanged. The staged proposal
+isolates workflows and PRs; only first-attempt ordinary feature PRs share a key
+with superseding commits. #317, ci:full, main and reruns would have run/attempt
+keys. A rehearsal is not a change to that policy. Freeze the candidate while
+reviewing a stage. For an exact full replay,
 use `gh run rerun RUN_ID` for **each** of its three original full runs (not
 `--failed`). A replay of a selected run is not a full run. If a run expired or
 the SHA is unavailable, obtain fresh full runs and review the new candidate;
@@ -100,9 +108,14 @@ digest, run IDs/attempts, runner image/OS/arch, Python and package fingerprint,
 selection and per-lane passed-ID digests/skips. Compare against checkout and job
 logs. Only reuse identical complete successful evidence for the same tested SHA,
 baseline, workflows, environment and coverage. Missing metadata is not a match.
-The API's PR head alone is insufficient.
+The API's PR head alone is insufficient. The exact shadow receipt checks the
+tool path, actual source bytes and modes, index, and extra inputs before any
+test and rechecks after. Failed boundaries or drift never emit a successful
+coverage receipt. The ML4T probe pins the executed child interpreter to the
+fingerprinted Python. Local probes without `GITHUB_SHA` mark
+`source_verified=false`: they are not reusable CI evidence.
 
-All three pytest lanes emit `skip_details`, one [type, reason category] pair
+All three explicit shadow pytest probes emit `skip_details`, one [type, reason category] pair
 per `skipped` ID in the same order, including unmapped full runs. Never log
 the raw JUnit skip message, text, arbitrary type or path in the receipt.
 Only the exact public IDs in the lane inventory may appear as skipped:
@@ -127,14 +140,16 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
 
 ## Activation and rollback
 
-1. Keep shadow full during comparison. For low/high/unknown PRs compare selected
-   tests and omissions against the actual full results. Record failures, recovery,
-   stale cancellation, frozen replay and timings per the baseline matrix.
-2. Only after acceptance, full CI, independent review and integration of #327,
-   use a separate reviewed policy PR to change `ENABLE_L1` and update the
-   shadow assertion in `test_ci_plan.py`. This change itself forces full. Verify
-   the next #317 full run and first eligible feature run. Record measured costs
-   in #327; no estimated times as successes.
+1. Leave all six existing jobs full during the #329 tool delivery. In approved
+   isolated experiments compare low/high/unknown changes against actual full
+   results and validate failures, recovery, stale cancellation and frozen replay.
+   Review and run full CI on the exact current #329 merge candidate; historic
+   experiments alone cannot sign it off.
+2. Only after the acceptance above and an independently reviewed cold L1
+   comparison and rollback drill, consider a separate reviewed policy change
+   to connect workflows, modify concurrency and change `ENABLE_L1`. The policy
+   change itself must run full. Verify the next #317 full run and first eligible
+   feature run. Record measured costs in #327; no estimated times as successes.
 3. Suspected omission or cancellation error: freeze affected merges, require fresh
    full evidence, restore shadow via a separate full-CI PR (or revert the CI PR
    if the wrapper is suspect), verify all six checks and #317. Any change to
@@ -143,8 +158,8 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
 ### Hosted acceptance drill (required before activation; not yet observed)
 
 Coordinate with the project owner/scheduler before creating any disposable
-branches, jobs or PRs. Use dedicated, never-merge PRs targeting the same frozen
-integration baseline, **not** ordinary business PRs. Do not alter protections,
+branches, jobs or PRs. Use dedicated, never-merge PRs targeting a disposable
+overlay of a frozen reviewed baseline, **not** ordinary business PRs. Do not alter protections,
 push to integration, change #317 or consume data/Validation. If a safe drill
 is unavailable, leave shadow enabled and mark the evidence outstanding.
 

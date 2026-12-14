@@ -255,34 +255,78 @@ def is_acquisition_receipt(receipt):
             and receipt.get("status") == "recorded")
 
 
-def _receipt_binding(data_root, request_id):
-    """Recovery for old publications whose only surviving binding is a receipt."""
+def _pack_receipts(data_root, *, strict):
+    """Stream immutable receipt objects. Only acquisition recovery can ignore corrupt evidence."""
     if not (data_root / "market_data").exists():
-        return None
+        return
     receipts = market_lake(data_root) / "pack_receipts"
     safe_directory(receipts)
     if not receipts.exists():
-        return None
-    matches = set()
+        return
     for shard in receipts.iterdir():
         if not re.fullmatch("[0-9a-f]{2}", shard.name):
+            if strict:
+                raise ValueError("Unexpected receipt shard; inspect storage")
             continue
         safe_directory(shard)
         for path in shard.iterdir():
             if not re.fullmatch(shard.name + "[0-9a-f]{62}", path.name):
+                if strict and not re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                    raise ValueError("Unexpected pack receipt; inspect storage")
                 continue
             try:
                 validate_market_file(path)
                 raw = read_local_packet(path, "pack receipt")
                 if sha256(raw).hexdigest() != path.name:
-                    continue
+                    raise ValueError("Pack receipt digest mismatch")
                 receipt = json.loads(raw)
+                if strict and canonical_json(receipt).encode("ascii") != raw:
+                    raise ValueError("Noncanonical pack receipt")
             except (OSError, ValueError, RecursionError):
-                # Not trusted positive evidence. Backup/restore separately
-                # verifies the entire lake, including unrelated receipts.
+                if strict:
+                    raise ValueError("Cannot verify receipt inventory; inspect storage") from None
                 continue
-            if is_acquisition_receipt(receipt) and receipt.get("request_id") == request_id:
-                matches.add(sha256_text(receipt.get("version_id"), "receipt version ID"))
+            yield receipt
+
+
+def require_independent_filing(data_root, source_id):
+    """Exclude typed filing evidence from legacy independent-file evaluation."""
+    _require_independent_original(data_root, source_id, family="filing")
+
+
+def require_independent_action(data_root, source_id):
+    """Exclude typed action evidence from legacy independent-file evaluation."""
+    _require_independent_original(data_root, source_id, family="action")
+
+
+def _require_independent_original(data_root, source_id, *, family):
+    lake = market_lake(data_root)
+    if _object(lake, _key("universe_sources", source_id)).exists():
+        raise ValueError(f"Managed {family} evidence; use --{family}-version for review only")
+    # Losing the original does not erase the family-specific approval. The
+    # same strict journal iterator also detects corruption across families.
+    for receipt in _pack_receipts(data_root, strict=True):
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("scope"), str):
+            raise ValueError("Invalid pack receipt; inspect storage")
+        if receipt["scope"] == f"{family}_input_approval_v1":
+            plan = receipt.get("plan")
+            if not isinstance(plan, dict) or digest(plan) != receipt.get("plan_id"):
+                raise ValueError(f"Invalid {family} approval; inspect storage")
+            key = plan.get("sha256")
+        elif receipt["scope"] == f"{family}_publication_v1":
+            key = receipt.get(f"{family}_sha256")
+        else:
+            continue
+        if sha256_text(key, f"{family} digest") == source_id:
+            raise ValueError(f"Managed {family} evidence; restore the exact version for review")
+
+
+def _receipt_binding(data_root, request_id):
+    """Recovery for old publications whose only surviving binding is a receipt."""
+    matches = set()
+    for receipt in _pack_receipts(data_root, strict=False):
+        if is_acquisition_receipt(receipt) and receipt.get("request_id") == request_id:
+            matches.add(sha256_text(receipt.get("version_id"), "receipt version ID"))
     if len(matches) > 1:
         raise ValueError("Conflicting acquisition receipts; inspect the original evidence")
     return next(iter(matches), None)
@@ -407,22 +451,29 @@ def share_approval(plan):
             "data_kind": plan["data_kind"], "directory_version": plan["directory_version"], "plan": plan}
 
 
-def _prepare_share(lake, approval):
+def _prepare_input(lake, approval):
     _archive(lake, _key("pack_receipts", digest(approval)), canonical_json(approval).encode("ascii"))
 
 
 def archive_share_events(data_root, raw, evidence, approval):
-    """Only the final event receipt commits; an interrupted plan may be resumed without deletion."""
-    lake = market_lake(data_root)
+    return archive_original(data_root, raw, evidence, approval, evidence["event_sha256"])
+
+
+def archive_original(data_root, raw, evidence, approval, source_id):
+    """Only the final receipt commits; an interrupted plan may be resumed without deletion."""
+    if (digest(approval) != evidence["approval_id"] or source_id != approval["plan"]["sha256"]
+            or sha256(raw).hexdigest() != source_id):
+        raise ValueError("Original evidence does not match its approval")
+    lake = market_lake(data_root, create=True)
     identity = digest(evidence)
     commit = _key("pack_receipts", identity)
     with legacy_v1.writer_lock(lake):
         if _object(lake, commit).exists():
             _verify(lake, "pack_receipts", identity)
             _verify(lake, "pack_receipts", evidence["approval_id"])
-            _verify(lake, "universe_sources", evidence["event_sha256"])
+            _verify(lake, "universe_sources", source_id)
         else:
-            _prepare_share(lake, approval)
+            _prepare_input(lake, approval)
             archive_membership_locked(lake, raw)
             _archive(lake, commit, canonical_json(evidence).encode("ascii"))
     return identity
@@ -482,7 +533,7 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
             version_report(data_root, version_id)
         else:
             if approval is not None:
-                _prepare_share(lake, approval)
+                _prepare_input(lake, approval)
             if capture is not None:
                 _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
             _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)

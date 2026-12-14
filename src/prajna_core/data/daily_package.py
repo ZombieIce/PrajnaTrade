@@ -115,6 +115,23 @@ def check_local_origin(
             raise ValueError("Future collected_at: verify the package and the operator clock")
 
 
+def check_publication_origin(meta, kind, plan=None):
+    """Verify declarations and operator pins at the point of reuse, never attest actual rights."""
+    check_source_license(meta)
+    package_instant(meta["collected_at"], "collected_at")
+    source, grant = meta["source"], meta["license"]["reference"]
+    if "quarantined" in (source.casefold(), grant.casefold()):
+        raise ValueError("Quarantined input")
+    check_local_origin(meta, plan["source"] if plan else source,
+                       plan["license_reference"] if plan else grant, kind)
+    if kind != "synthetic" and source.casefold() in {
+        "prajna-invented-events", "prajna-invented-filings", "fixture-board", "synthetic",
+        "synthetic-capital", "synthetic-universe", "synthetic-financial", "synthetic-index",
+        "synthetic-industry", "synthetic-actions", "synthetic-nav", "invented-index-and-industry",
+    }:
+        raise ValueError("Synthetic example cannot provide real published evidence")
+
+
 def _notice(stamp, collected, name):
     if isinstance(stamp, str) and len(stamp) == 10:
         if session(stamp, name) > collected.date().isoformat():

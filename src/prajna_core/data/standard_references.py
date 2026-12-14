@@ -17,8 +17,8 @@ def _events(root, version):
     )}
 
 
-def _compose(roots, collection, events, reports):
-    daily = read_daily_range(roots, collection, allow_partial=True)
+def _compose(roots, collection, events, reports, *, enclosing=None):
+    daily = read_daily_range(roots, collection, allow_partial=True, enclosing=enclosing)
     pins = daily["packs"]["daily"]
     shards = {
         pin["version_id"]: {
@@ -69,7 +69,7 @@ def _compose(roots, collection, events, reports):
     }
 
 
-def read_standard_references(roots, version, *, allow_partial=False):
+def read_standard_references(roots, version, *, allow_partial=False, enclosing=None):
     """Verify all content and approvals even on an offline read. No implicit partial consumer."""
     if allow_partial is not True:
         raise ValueError("This reference inventory is partial; explicit review only")
@@ -81,7 +81,7 @@ def read_standard_references(roots, version, *, allow_partial=False):
         shards = plan["shards"]
         events = [s["events"]["event_version"] for s in shards if s["events"] is not None]
         reports = [s["report"]["version_id"] for s in shards if s["report"] is not None]
-        expected = _compose(roots, plan["daily_collection"], events, reports)
+        expected = _compose(roots, plan["daily_collection"], events, reports, enclosing=enclosing)
         if digest(expected) != version:
             raise ValueError("Standard references do not match their verified inputs")
         return {**expected, "standard_version": version}

@@ -28,8 +28,19 @@ def add_options(command, once):
     origin.add_argument("--local-share-events", type=Path, action=once)
     origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)
+    origin.add_argument("--local-actions", type=Path, action=once, help="Private single-day action response")
+    origin.add_argument("--action-version", action=once, help="Review a pinned action response offline")
+    origin.add_argument("--local-etf-nav", type=Path, action=once, help="Bound reported ETF unit NAV only")
+    origin.add_argument("--nav-version", action=once, help="Verify the pinned unit NAV report offline")
+    origin.add_argument("--local-filings", type=Path, action=once, help="Private ordinary-filings-v1 packet")
+    origin.add_argument("--filing-version", action=once, help="Verify the pinned filing history offline")
+    origin.add_argument("--membership-snapshot", action=once, help="Pin a whole-roster or industry snapshot by SHA-256")
+    origin.add_argument("--membership-version", action=once, help="Recheck a typed membership publication")
     origin.add_argument("--daily-collection", action=once, help="Compose verified Mainboard references only")
     origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
+    origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
+    origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
+    command.add_argument("--resume-history", action=once, help="Extend a verified inventory without fetching")
     command.add_argument("--share-event-versions", nargs="+", action=once)
     command.add_argument("--share-report-versions", nargs="+", action=once)
     for name in ("directory-version", "reported-version", "sha256", "input-source"):
@@ -109,6 +120,22 @@ def _preview(roots, args, slices):
 
 
 def initialize_packs(roots, args, emit):
+    if args.local_actions is not None or args.action_version is not None:
+        from prajna_core.data.action_publication import publish_action
+
+        return publish_action(roots, args, emit)
+    if args.local_etf_nav is not None or args.nav_version is not None:
+        from prajna_core.data.nav_publication import publish_nav
+
+        return publish_nav(roots, args, emit)
+    if args.local_filings is not None or args.filing_version is not None:
+        from prajna_core.data.filing_publication import publish_filings
+
+        return publish_filings(roots, args, emit)
+    if args.membership_snapshot is not None or args.membership_version is not None:
+        from prajna_core.data.membership_publication import publish_membership
+
+        return publish_membership(roots.data, args, emit)
     if any(v is not None for v in (args.local_share_events, args.local_share_report, args.event_version)):
         from prajna_core.data.share_publication import initialize_events
 
@@ -212,7 +239,7 @@ def _range_receipt(data_root, report, board):
     return receipt
 
 
-def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
+def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None):
     """Trusted, read-only consumer seam. Never choose latest or accept partial by default."""
     stored = read_pack_receipt(roots.data, collection_id)
     try:
@@ -230,7 +257,7 @@ def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
         if report["plan_id"] != stored["plan_id"] or digest(plan) != report["plan_id"]:
             raise ValueError("Incorrect range plan")
         results = []
-        board = BoardRange(plan["interval"])
+        board = BoardRange(plan["interval"], enclosing=enclosing)
         for shard, pin in zip(slices, plan["shards"], strict=True):
             shard.mode = "offline"
             shard.archive_reference = stored["retention"]["reference"]

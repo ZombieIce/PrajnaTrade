@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ GROUPS = {
     "sources": """
         v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
         v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs
+        v2_action_publication v2_filing_publication v2_membership_publication v2_nav_publication
         v2_universe v2_universe_plan v2_factor_market
     """,
     "universe": "v2_universe v2_universe_plan v2_membership v2_capital v2_factor_alignment",
@@ -116,13 +118,63 @@ def digest(values):
     return hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()
 
 
+def verify_checkout(tested, *, after=False):
+    """Bind an exact receipt to actual source and index, not just a ref."""
+    root = Path.cwd().resolve()
+    try:
+        if (not re.fullmatch("[a-f0-9]{40}", tested)
+                or Path(git("rev-parse", "--show-toplevel").strip()).resolve() != root
+                or Path(__file__).resolve() != root / "scripts/ci.py"
+                or git("rev-parse", "HEAD").strip() != tested):
+            raise ValueError
+        git("diff-index", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none", tested, "--")
+        tracked = set()
+        for entry in git("ls-tree", "-rz", "--full-tree", tested).split("\0")[:-1]:
+            metadata, name = entry.split("\t", 1)
+            mode, kind, oid = metadata.split()
+            path = root / name
+            if path.parent.resolve() != path.parent or kind != "blob":
+                raise ValueError
+            actual = path.lstat().st_mode
+            if mode == "120000" and stat.S_ISLNK(actual):
+                raw = os.fsencode(path.readlink())
+            elif (mode in ("100644", "100755") and stat.S_ISREG(actual)
+                  and (mode == "100755") == bool(actual & stat.S_IXUSR)):
+                raw = path.read_bytes()
+            else:
+                raise ValueError
+            blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
+            if hashlib.sha1(blob, usedforsecurity=False).hexdigest() != oid:
+                raise ValueError
+            tracked.add(name)
+        # Do not depend on repository, global or local ignore rules. These
+        # exact build/cache roots are outputs, never alternative source roots.
+        for name in git("ls-files", "--others", "-z", "--exclude=/.venv/", "--exclude=/build/",
+                        "--exclude=/.pytest_cache/", "--exclude=/.ruff_cache/").split("\0")[:-1]:
+            path = Path(name)
+            if (path.parent == Path("src/prajnatrade.egg-info") and path.name in {
+                "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt",
+                "requires.txt", "top_level.txt",
+            } and (root / path).is_file() and not (root / path).is_symlink()):
+                continue
+            if after and path.parent.name == "__pycache__" and path.suffix == ".pyc":
+                original = path.parent.parent / (path.name.partition(".")[0] + ".py")
+                if original.as_posix() in tracked and not (root / path).is_symlink():
+                    continue
+            raise ValueError
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        raise SystemExit("unverified checkout, index or test inputs; no exact CI evidence") from None
+
+
 def evidence(lane):
     tested = os.getenv("GITHUB_SHA")
-    if tested and git("rev-parse", "HEAD").strip() != tested:
-        raise SystemExit("wrong checkout; no CI evidence")
+    if tested:
+        if any(os.getenv(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH")):
+            raise SystemExit("overridden test inputs; no exact CI evidence")
+        verify_checkout(tested)
     packages = [f"{d.name}=={d.version}" for d in importlib.metadata.distributions()]
     return dict(
-        lane=lane, run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+        lane=lane, source_verified=bool(tested), run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
         workflow=os.getenv("GITHUB_WORKFLOW_SHA"), workflow_ref=os.getenv("GITHUB_WORKFLOW_REF"),
         workflow_files=digest([hashlib.sha256(path.read_bytes()).hexdigest()
                                for path in Path(".github/workflows").glob("*.yml")]),
@@ -265,15 +317,23 @@ def run_tests(lane, decision):
     if audit:
         scope = expected_cases(lane, marker, audit)
     if lane == "ml4t":
-        command = ["scripts/test.sh", "fast"]
+        # Keep the deployed fast entry byte-identical. The explicit probe uses
+        # the existing pytest passthrough so JUnit and paths are not discarded.
+        workers = os.getenv("PYTEST_WORKERS", "auto")
+        command = ["scripts/test.sh", "-q", "-m", marker]
+        if workers != "0":
+            command.extend(("-n", workers, "--dist", "worksteal"))
     else:
         command = [sys.executable, "-m", "pytest", "-m", marker, "-n", "auto",
                    "--dist", "worksteal", "-q", "--durations=25"]
         if lane == "mac":
             command.append("--maxprocesses=4")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if lane == "ml4t":
+        env["PYTHON"] = sys.executable
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "report.xml"
-        code = subprocess.call([*command, f"--junitxml={report}", *paths])
+        code = subprocess.call([*command, f"--junitxml={report}", *paths], env=env)
         if not report.is_file():
             raise SystemExit(code or "missing pytest report")
         cases = ET.parse(report).findall(".//testcase")
@@ -298,8 +358,6 @@ def run_tests(lane, decision):
     verify_case_ids(lane, passing, skipped)
     if audit:
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
-    print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
-                          skipped=skipped, skip_details=details)), flush=True)
     # A green job must exercise its distinguishing boundary, even on small PRs.
     required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
                 "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
@@ -307,6 +365,10 @@ def run_tests(lane, decision):
     if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
                                       for name in skipped):
         raise SystemExit("missing or skipped required lane probes")
+    if tested := os.getenv("GITHUB_SHA"):
+        verify_checkout(tested, after=True)
+    print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
+                          skipped=skipped, skip_details=details)), flush=True)
 
 
 def main():
