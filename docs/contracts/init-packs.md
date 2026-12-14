@@ -210,6 +210,58 @@ prajna-data init-packs --workspace "$ws" --standard-version "$standard_version" 
   negative checks: `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No
   claim of live acquisition, licensed real local coverage or human acceptance.
 
+## Review approved Standard windows offline
+
+This operator-only inventory joins **existing** Mainboard Standard references.
+It cannot acquire a missing window, expand a grant, or select a newer version.
+Check current rights to each input. Use the exact approved `standard_version`
+IDs, **not** daily collections, files, dates or hand-written catalogs.
+
+```bash
+history_set() { prajna-data init-packs --workspace "$ws" --profile standard "$@"; }
+history_set --standard-windows "$a" "$c" --preview
+# Check the ordered windows, gaps, license and displayed plan_id ($p).
+history_set --standard-windows "$a" "$c" --execute --confirm-private-archive "$p"
+# Capture history_version as $h. Exit 3 is an incomplete inventory, not a completed history.
+history_set --history-version "$h" --offline
+# Only after independently publishing $b: preview the expanded set, then
+# repeat with --execute --confirm-private-archive and its new plan_id.
+history_set --resume-history "$h" --standard-windows "$b" --preview
+```
+
+* The final selection must contain 2–32 distinct, non-overlapping windows
+  with the same daily source, data kind and declared archive grant. Each
+  retains the original cap of eight five-calendar-day shards per request.
+  This is a bounded local review, not default 2010 history or a larger
+  collection request. There are no provider calls. Only a reference
+  receipt is written after exact confirmation. Resume rechecks the old
+  inventory first and verifies the combined set again. Input order does
+  not matter; resuming A+C with B and selecting A+B+C give the same
+  flattened identity. Old receipts do not change. No recursive chains.
+* Read `plan.first_observation` and `available_through` as the first and
+  last reported bar dates, **not** tradeability, reliable start or latest
+  complete date. `open_sessions` and `closed_dates` cover only verified
+  windows. `uncovered_intervals` are intervening natural dates with no
+  selected window, not assumed closures. `missing_sessions` counts absent
+  security/session bars within the selected windows (verified status-only
+  halts, counted in `status_only_by_date`), not the unknown intervals.
+  Zero-volume bars are not missing. Inspect each window’s gaps and its
+  original `--standard-version` for share inputs, source and grant details.
+* The reader replays the original directories over the combined span
+  and checks halt reference prices across adjacent windows. Known
+  closures preserve continuity. An unknown interval breaks that chain;
+  unresolved references remain counted. Conflicting lifetimes or prices,
+  missing dependencies, wrong pins or overlapping windows exit 2.
+  Restore exact evidence rather than replacing a previous version.
+* Publication and reopen always return **partial** (exit 3). The trusted
+  `standard_history.read_standard_history(roots, history_version,
+  allow_partial=True)` reader requires explicit opt-in. No Build, research
+  grant, warmup, Development split, PIT, decision or Validation eligibility.
+  Uses the same range verifier, serial calendar/status projection and
+  receipt store. No new dependencies. Offline fixtures:
+  `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No real local
+  archive, live source or manual acceptance claim.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

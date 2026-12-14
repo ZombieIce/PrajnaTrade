@@ -174,6 +174,13 @@ Exit 3 remains partial, including when all share references are present.
 Report missing inputs and cutoffs. Never claim complete Standard coverage,
 PIT eligibility, or authorization to collect further data.
 
+To [review multiple approved windows](../../../docs/contracts/init-packs.md#review-approved-standard-windows-offline),
+preview `init-packs --standard-windows <ids>`, optionally adding
+`--resume-history <history_version>`. Confirm only the exact expanded set.
+Recheck with `--history-version <id> --offline`. Distinguish uncovered dates
+from verified closures and status-only halts. This is partial, not a fetch,
+a Build, a reliable history or a new research grant.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.
