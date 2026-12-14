@@ -28,6 +28,10 @@ def add_options(command, once):
     origin.add_argument("--local-share-events", type=Path, action=once)
     origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)
+    origin.add_argument("--daily-collection", action=once, help="Compose verified Mainboard references only")
+    origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
+    command.add_argument("--share-event-versions", nargs="+", action=once)
+    command.add_argument("--share-report-versions", nargs="+", action=once)
     for name in ("directory-version", "reported-version", "sha256", "input-source"):
         command.add_argument("--" + name, action=once)
     command.add_argument("--expect-data-kind", choices=("synthetic", "replay", "real"), action=once)

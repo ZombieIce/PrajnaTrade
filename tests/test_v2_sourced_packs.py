@@ -325,3 +325,162 @@ def test_verified_range_keeps_shard_and_cross_boundary_counts_separate(tmp_path,
     verified = read_daily_range(resolve_workspace(tmp_path), report["collection_id"], allow_partial=True)
     assert verified["range_directory_sha256"] == report["range_directory_sha256"]
     assert verified["range_unverified_halt_reference_rows"] == 0
+
+
+def _board_versions(root, capsys, tables=None, *, partial=False):
+    args, auth, files = _prepare(root, capsys, tables or _may())
+    report = data_report(root, capsys, "init-packs", *args, *auth, "--execute", "--synthetic-sdk",
+                         *files, code=3 if partial else 0)
+    return report["collection_id"], [r["version_id"] for r in report["packs"]["daily"]]
+
+
+def _share_input(root, capsys, directory, index, *, report=False, value=15000):
+    import json
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    examples = repo_root() / "examples"
+    day = ("2024-04-29", "2024-05-06")[index]
+    if report:
+        packet = json.loads((examples / "init-packs/universe.json").read_text())
+        packet["calendar"] = {day: ["SSE", "SZSE"]}
+        packet["securities"]["000066"]["listing"] = "2010-01-05"
+        packet["observations"] = [dict(packet["observations"][0], date=day, value=value)]
+        packet["units"] = {"total_shares": "shares"}
+    else:
+        packet = json.loads((examples / "capital-synthetic.json").read_text())
+        packet["events"] = [dict(packet["events"][0], symbol="000066", listing="2010-01-05",
+                                 effective=day, value=value)]
+    path = root / "local"
+    path.write_text(json.dumps(packet))
+    flag = "--local-share-report" if report else "--local-share-events"
+    opts = ("init-packs", "--pack", "universe", flag, path, "--input-source", packet["source"],
+            "--sha256", sha256(path.read_bytes()).hexdigest(), "--directory-version", directory,
+            "--archive-reference", "fixture-v1", "--expect-data-kind", "synthetic")
+    plan = data_report(root, capsys, *opts, "--preview")
+    publication = data_report(root, capsys, *opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    return publication["version_id" if report else "event_version"]
+
+
+def _read_bundle(root, capsys, key, *args, code=3):
+    return data_report(root, capsys, "init-packs", "--profile", "standard", "--standard-version", key,
+                       "--offline", *args, code=code)
+
+
+def _publish_bundle(root, capsys, *options):
+    plan = data_report(root, capsys, "init-packs", *options, "--preview")
+    assert plan["requests"] == 0 and plan["status"] == "planned" and "standard_version" not in plan
+    return data_report(root, capsys, "init-packs", *options, "--execute",
+                       "--confirm-private-archive", plan["plan_id"], code=3)
+
+
+def test_standard_composes_pinned_shards_without_publishing_new_market_data(tmp_path, capsys):
+    from prajna_core.workspace.roots import resolve_workspace
+
+    key, versions = _board_versions(tmp_path, capsys)
+    events = [_share_input(tmp_path, capsys, v, i) for i, v in enumerate(versions)]
+    report = _share_input(tmp_path, capsys, versions[1], 1, report=True)
+    opts = ("--daily-collection", key, "--share-report-versions", report, "--share-event-versions")
+    root = tmp_path / "PrajnaData" / "market_data"
+    before = set(root.rglob("*"))
+    out = _publish_bundle(tmp_path, capsys, *opts, *reversed(events))
+    assert out["status"] == "partial" and out["data_kind"] == "synthetic"
+    assert not out["formal_validation_eligible"] and not out["decision_ready"] and not out["profile_complete"]
+    assert "etf" in out["missing_components"] and out["reliable_start"] is None
+    assert not out["historical_coverage_verified"] and out["requests"] == 0
+    first, second = out["plan"]["shards"]
+    assert [s["directory_version"] for s in (first, second)] == versions
+    assert [s["events"]["event_version"] for s in (first, second)] == events
+    assert first["report"] is None and "missing_report" in first["gaps"]
+    assert second["report"]["version_id"] == report and not second["report"]["decision_input"]
+    assert second["report"]["missing_fields"] == ["circulating_a_shares", "total_market_cap"]
+    assert second["report"]["missing_total_share_identities"] == 1
+    assert second["events"]["missing_total_share_identities"] == 1
+    assert "15000" not in str(out) and "new-listing" not in str(out)
+    version = out["standard_version"]
+    assert_hex(version)
+    assert {p for p in set(root.rglob("*")) - before if p.is_file()} == {root / "pack_receipts" / version[:2] / version}
+    assert _publish_bundle(tmp_path, capsys, *opts, *events) == out
+    from prajna_core.data.standard_references import read_standard_references
+
+    with pytest.raises(ValueError):
+        read_standard_references(resolve_workspace(tmp_path), version)
+    state = {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    assert _read_bundle(tmp_path, capsys, version) == out
+    assert state == {p: p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    copy = tmp_path / "copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    assert _read_bundle(tmp_path, capsys, version, "--data-root", copy) == out
+
+
+def test_standard_approval_cannot_cover_a_different_child_range_or_selection(tmp_path, capsys):
+    key, versions = _board_versions(tmp_path, capsys)
+    first = _share_input(tmp_path, capsys, versions[0], 0)
+    amended = _share_input(tmp_path, capsys, versions[0], 0, value=101)
+    other = _may()
+    for part in other:
+        part["directory"]["rows"][0][2] = "2010-01-06"
+    different, other_versions = _board_versions(tmp_path, capsys, other)
+    foreign = _share_input(tmp_path, capsys, other_versions[0], 0, report=True)
+    prefix = ("init-packs", "--daily-collection", key)
+    events = ("--share-event-versions", first)
+    plan = data_report(tmp_path, capsys, *prefix, *events, "--preview")
+    approve = ("--execute", "--confirm-private-archive", plan["plan_id"])
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for options in (
+        (*events, first, "--preview"), (*events, amended, "--preview"),
+        (*events, "--share-report-versions", foreign, "--preview"),
+        ("--share-report-versions", versions[1], "--preview"),
+        (*events, "--profile", "full", "--preview"), ("--archive-reference", "fixture-v1", "--preview"),
+        (*events, "--execute"), ("--share-event-versions", amended, *approve), approve,
+    ):
+        data_report(tmp_path, capsys, *prefix, *options, code=2)
+    data_report(tmp_path, capsys, "init-packs", "--daily-collection", different, *events, "--preview", code=2)
+    data_report(tmp_path, capsys, "init-packs", "--daily-collection", different, "--share-report-versions",
+                foreign, *approve, code=2)
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+@pytest.mark.parametrize("failure", ["directory", "report", "event", "range"])
+def test_standard_rechecks_exact_child_graph_and_does_not_repair(tmp_path, capsys, failure):
+    key, versions = _board_versions(tmp_path, capsys)
+    event = _share_input(tmp_path, capsys, versions[0], 0)
+    report = _share_input(tmp_path, capsys, versions[0], 0, report=True)
+    opts = ("--daily-collection", key, "--share-event-versions", event, "--share-report-versions", report)
+    result = _publish_bundle(tmp_path, capsys, *opts)
+    category, digest = {
+        "directory": ("daily_versions", versions[1]), "report": ("daily_versions", report),
+        "event": ("pack_receipts", event), "range": ("pack_receipts", key),
+    }[failure]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    file = lake / category / digest[:2] / digest
+    raw = file.read_bytes()
+    file.unlink()
+    _read_bundle(tmp_path, capsys, result["standard_version"], code=2)
+    data_report(tmp_path, capsys, "init-packs", *opts, "--execute",
+                "--confirm-private-archive", result["plan_id"], code=2)
+    assert not file.exists()
+    data_report(tmp_path, capsys, "storage", "space", code=2)
+    file.write_bytes(raw)
+    assert _read_bundle(tmp_path, capsys, result["standard_version"]) == result
+
+
+def test_standard_preserves_halts_and_absent_sources_and_never_promotes_partial_evidence(tmp_path, capsys):
+    from prajna_core.data.market_versions import archive_pack_receipt, read_pack_receipt
+
+    tables = _may()
+    tables[1]["bars"]["2024-05-07"]["rows"][0][2:12] = ["9"] * 4 + ["8", "", "", "3", "", "0"]
+    key, _ = _board_versions(tmp_path, capsys, tables, partial=True)
+    result = _publish_bundle(tmp_path, capsys, "--daily-collection", key)
+    assert result["plan"]["status_only_halts"] == result["plan"]["missing_sessions"] == 1
+    assert result["plan"]["observation_coverage"] == "partial"
+    assert set(result["missing_components"]) == {"etf", "events", "report"}
+    assert _read_bundle(tmp_path, capsys, result["standard_version"]) == result
+    store = tmp_path / "PrajnaData"
+    stored = read_pack_receipt(store, result["standard_version"])
+    forged = archive_pack_receipt(store, {**stored, "status": "completed", "decision_ready": True})
+    _read_bundle(tmp_path, capsys, forged, code=2)
+    stored["plan"]["shards"].reverse()
+    reordered = archive_pack_receipt(store, stored)
+    _read_bundle(tmp_path, capsys, reordered, code=2)

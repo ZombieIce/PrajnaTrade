@@ -141,6 +141,15 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            if receipt.get("scope") == "standard_mainboard_references_v1":
+                plan = receipt["plan"]
+                require("pack_receipts", plan["daily_collection"])
+                for shard in plan["shards"]:
+                    ids.add(shard["directory_version"])
+                    if shard["events"] is not None:
+                        require("pack_receipts", shard["events"]["event_version"])
+                    if shard["report"] is not None:
+                        ids.add(shard["report"]["version_id"])
             if receipt.get("scope") == "share_input_approval_v1":
                 prepared[key.name] = receipt["plan_id"]
                 ids.add(receipt["directory_version"])
