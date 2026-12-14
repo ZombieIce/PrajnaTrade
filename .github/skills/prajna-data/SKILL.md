@@ -189,6 +189,14 @@ offline and diagnose the corresponding field for **review only**. Distinguish
 query, reported update, economic effect and public disclosure. Do not infer
 full historical membership or a decision cutoff from the number of names.
 
+For [original ordinary filings](../../../docs/contracts/init-packs.md#full-component-original-ordinary-filings),
+preview `init-packs --pack financial --local-filings` with separately verified
+hash, source, kind and archive grant. Confirm the exact plan; read
+`--filing-version` offline or diagnose it with `--purpose review`. Distinguish
+originals from revisions, unknown receipts and missing audits. A prepared
+plan, unversioned current snapshot or reported cumulative value cannot
+substitute for the original. Never infer PIT or complete coverage.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.

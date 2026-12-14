@@ -315,6 +315,58 @@ prajna-data diagnose --workspace "$ws" --membership-version "$m" \
   `scripts/test.sh tests/test_v2_membership_publication.py tests/test_v2_membership.py -q`.
   Real local authorization, live sources and human acceptance remain separate.
 
+## Full component: original ordinary filings
+
+Publish one approved [ordinary-filings-v1 history](financials.md), not a
+reported `consolidated-ytd-v1` snapshot. Verify current source permission
+for private research, reuse **and storage of the complete original** before
+import. Use a separately pinned SHA-256 and a regular, unlinked local file
+outside managed assets (≤32 MiB). No provider requests or paid credentials.
+The [example](../../examples/financials-synthetic.json) is invented:
+
+```bash
+filings() {
+  prajna-data init-packs --workspace "$ws" --pack financial \
+    --local-filings examples/financials-synthetic.json \
+    --sha256 2c554407a5015a34425025ae4e0cb0e92201a9ce39a06d5213c2640ca9dd4544 \
+    --input-source synthetic-financial --archive-reference fixture-v1 \
+    --expect-data-kind synthetic "$@"
+}
+filings --preview
+# Verify file identity, source, license and kind. p = plan_id
+filings --execute --confirm-private-archive "$p"
+# f = filing_version (not approval_id or a market version)
+prajna-data init-packs --workspace "$ws" --pack financial --filing-version "$f" --offline
+prajna-data diagnose --workspace "$ws" --filing-version "$f" --purpose review
+```
+
+* Reuse the ordinary-filing validator for company scope, period, statement
+  basis, exact amounts, receipts and ordered corrections. Reject the whole
+  packet if **any** original is unknown. Current-only values remain separately
+  reviewable with `financials`. Do not splice original values into corrections.
+  See the estimate and publication progress on stderr. Both offline commands
+  verify original bytes, approval, source declarations and the entire version.
+* `recorded` means archived, not known at a decision. Read `originals` and
+  `revisions` separately. A statement count means that many versions have
+  **at least one** item in that statement. Only fields with values contribute;
+  basis lists summarize the packet, not any one issuer or period. The example
+  has two original filings, no corrections, two date-only disclosures and
+  no independent revision audit. An audit reference is not proof of coverage.
+  Report periods are not disclosure cutoffs or a reliable historical start.
+  No issuer authentication, per-stock as-of diagnosis, PIT eligibility,
+  complete Full, Build, Discovery or Formal authority.
+* The operator-only `filing_publication.read_filing_publication(data_root, f)`
+  returns the verified inventory and unchanged private bytes. Never expose
+  them to research. Storage reuses the original-evidence journal, digest
+  store and writer lock. Only a final version commits. On interruption check
+  `storage space` for `pending_filing_plans`, then retry the exact approved
+  input. For damaged committed dependencies restore the exact backup. Input
+  or approval mismatch exits 2. For new evidence preview and approve a new
+  version. Never modify a previous version or use generic range updates.
+* Offline synthetic checks: `scripts/test.sh tests/test_v2_filing_publication.py
+  tests/test_v2_financials.py -q`. No new dependencies, real local evidence,
+  network acceptance or human experience.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

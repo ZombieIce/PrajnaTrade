@@ -407,22 +407,29 @@ def share_approval(plan):
             "data_kind": plan["data_kind"], "directory_version": plan["directory_version"], "plan": plan}
 
 
-def _prepare_share(lake, approval):
+def _prepare_input(lake, approval):
     _archive(lake, _key("pack_receipts", digest(approval)), canonical_json(approval).encode("ascii"))
 
 
 def archive_share_events(data_root, raw, evidence, approval):
-    """Only the final event receipt commits; an interrupted plan may be resumed without deletion."""
-    lake = market_lake(data_root)
+    return archive_original(data_root, raw, evidence, approval, evidence["event_sha256"])
+
+
+def archive_original(data_root, raw, evidence, approval, source_id):
+    """Only the final receipt commits; an interrupted plan may be resumed without deletion."""
+    if (digest(approval) != evidence["approval_id"] or source_id != approval["plan"]["sha256"]
+            or sha256(raw).hexdigest() != source_id):
+        raise ValueError("Original evidence does not match its approval")
+    lake = market_lake(data_root, create=True)
     identity = digest(evidence)
     commit = _key("pack_receipts", identity)
     with legacy_v1.writer_lock(lake):
         if _object(lake, commit).exists():
             _verify(lake, "pack_receipts", identity)
             _verify(lake, "pack_receipts", evidence["approval_id"])
-            _verify(lake, "universe_sources", evidence["event_sha256"])
+            _verify(lake, "universe_sources", source_id)
         else:
-            _prepare_share(lake, approval)
+            _prepare_input(lake, approval)
             archive_membership_locked(lake, raw)
             _archive(lake, commit, canonical_json(evidence).encode("ascii"))
     return identity
@@ -482,7 +489,7 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
             version_report(data_root, version_id)
         else:
             if approval is not None:
-                _prepare_share(lake, approval)
+                _prepare_input(lake, approval)
             if capture is not None:
                 _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
             _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
