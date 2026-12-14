@@ -531,8 +531,8 @@ def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
 
 @pytest.mark.parametrize(("scenario", "expected"), [
     ("startup", "mapped pytest collection failed"),
-    ("truncated", "incomplete or oversized mapped pytest collection"),
-    ("oversized", "incomplete or oversized mapped pytest collection"),
+    ("truncated", "incomplete mapped pytest collection"),
+    ("oversized", "mapped pytest collection exceeded its byte limit"),
     ("inconsistent", "incomplete or inconsistent mapped pytest collection"),
     ("encoding", "unreadable mapped pytest collection"),
 ])
@@ -575,7 +575,10 @@ def test_mapped_collection_failure_exposes_only_its_status(tmp_path, candidate, 
     telemetry = [json.loads(line) for line in result.stdout.splitlines()]
     assert telemetry[0]["source_verified"] is True
     assert telemetry[-1]["pytest_phase"] == "collect"
-    assert (telemetry[-1]["pytest_exit"] != 0) == (scenario == "startup")
+    if scenario == "oversized":
+        assert "pytest_exit" not in telemetry[-1]
+    else:
+        assert (telemetry[-1]["pytest_exit"] != 0) == (scenario == "startup")
 
 @pytest.mark.parametrize(("scenario", "expected"), [
     ("launch", "could not launch or read pytest run"),
@@ -613,3 +616,64 @@ done
     assert "passed_ids_sha256" not in result.stdout
     if scenario == "signal":
         assert json.loads(result.stdout.splitlines()[-1])["pytest_exit"] < 0
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("overflow", "mapped pytest collection exceeded its byte limit"),
+    ("timeout", "mapped pytest collection timed out"),
+    ("closed-pipe", "mapped pytest collection timed out"),
+])
+def test_private_collection_stops_and_reaps_owned_hanging_process(
+    tmp_path, monkeypatch, capsys, mode, expected,
+):
+    import runpy
+
+    # Test the same real child-process seam as the CLI against a small budget;
+    # the production CLI exposes no time or byte-limit override.
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    monkeypatch.setitem(probe.__globals__, "MAX_COLLECT_BYTES", 1024)
+    monkeypatch.setitem(probe.__globals__, "COLLECTION_TIMEOUT_SECONDS", 1.5)
+    ready = tmp_path / "ready"
+    late = tmp_path / "late"
+    program = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+ready, late = (Path(value) for value in sys.argv[1:3])
+if sys.argv[3] == "overflow":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    bridge = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def stop(*unused):
+        bridge.wait(timeout=2)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+ready.write_text(str(os.getpid()))
+if sys.argv[3] == "overflow":
+    os.write(1, b"PRIVATE_SYNTHETIC_PRODUCER " + b"X" * 32768)
+    os.write(2, b"PRIVATE_SYNTHETIC_PRODUCER")
+elif sys.argv[3] == "closed-pipe":
+    os.close(1)
+time.sleep(4)
+late.touch()
+"""
+    sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with pytest.raises(SystemExit, match=expected):
+            probe([sys.executable, "-c", program, str(ready), str(late), mode],
+                  os.environ.copy(), phase="collect")
+        assert sibling.poll() is None
+        assert ready.is_file() and not late.exists()
+        pid = int(ready.read_text())
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+        child_output = capsys.readouterr()
+        assert "PRIVATE_SYNTHETIC_PRODUCER" not in child_output.out + child_output.err
+        assert "passed_ids_sha256" not in child_output.out
+    finally:
+        if sibling.poll() is None:
+            sibling.terminate()
+            sibling.wait(timeout=3)

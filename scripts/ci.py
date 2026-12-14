@@ -7,19 +7,23 @@ import importlib.util
 import json
 import os
 import re
+import selectors
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from contextlib import nullcontext
 from pathlib import Path
 
 # Rollout requires a separate reviewed, full-CI policy change. No env override.
 ENABLE_L1 = False
 INTEGRATION = "codex/issue-218-v2"
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
+COLLECTION_TIMEOUT_SECONDS = 120
+COLLECTION_TERM_GRACE_SECONDS = 0.2
+COLLECTION_REAP_SECONDS = 3
 
 # Closed map of leaves. Shared writers, engine, capabilities, installation,
 # contracts, policy, fixtures and everything unknown intentionally default full.
@@ -225,6 +229,95 @@ def skip_detail(skip):
     return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
 
 
+def stop_collection(process):
+    # This PID is the leader of our new session and has not been reaped.
+    # Keep it reserved until both group signals have been sent.
+    def signal_group(sig):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    try:
+        try:
+            signal_group(signal.SIGTERM)
+        except PermissionError:
+            pass  # Still attempt the hard stop and verify the outcome.
+        time.sleep(COLLECTION_TERM_GRACE_SECONDS)
+    finally:
+        kill_denied = False
+        try:
+            signal_group(signal.SIGKILL)
+        except PermissionError:
+            # Darwin can deny signaling a group containing only an unreaped
+            # exited leader. Treat the denial as benign only if it is gone.
+            kill_denied = True
+        finally:
+            try:
+                process.wait(timeout=COLLECTION_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise SystemExit("could not reap mapped pytest collection; no coverage receipt") from None
+        if kill_denied:
+            error = "could not verify mapped pytest collection stopped; no coverage receipt"
+            try:
+                os.killpg(process.pid, 0)  # Existence check only; never signal after reaping.
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise SystemExit(error) from None
+            else:
+                raise SystemExit(error)
+
+
+def collect_stdout(argv, env):
+    # A default SIGCHLD handler keeps the unreaped leader's PID from being
+    # reused before cleanup. Never fall back to signaling our own group.
+    if os.name != "posix" or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
+    deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
+    payload = bytearray()
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+        return seconds
+
+    process = subprocess.Popen(argv, env=env, start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with selectors.DefaultSelector() as selector:
+            fd = process.stdout.fileno()
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                if not selector.select(remaining()):
+                    raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+                block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
+                if not block:
+                    break
+                if len(payload) + len(block) > MAX_COLLECT_BYTES:
+                    raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
+                payload.extend(block)
+        while True:
+            # A short wait with SIGINT masked makes reaping and publishing
+            # returncode atomic with respect to Python's KeyboardInterrupt.
+            interval = min(0.05, remaining())
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+            try:
+                try:
+                    return process.wait(timeout=interval), payload
+                except subprocess.TimeoutExpired:
+                    pass
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    except BaseException:
+        if process.returncode is None:
+            stop_collection(process)
+        raise
+    finally:
+        process.stdout.close()
+
+
 def pytest_probe(argv, env, *, phase, report=None):
     # The child transcript is not evidence. It can contain item names,
     # parameter values, arbitrary warnings/tracebacks, and duration rows.
@@ -237,12 +330,11 @@ def pytest_probe(argv, env, *, phase, report=None):
     started = time.monotonic()
     collected = None
     try:
-        output = tempfile.TemporaryFile() if phase == "collect" else nullcontext(subprocess.DEVNULL)
-        with output as sink:
-            code = subprocess.run(argv, env=env, check=False, stdout=sink, stderr=subprocess.DEVNULL).returncode
-            if phase == "collect" and code == 0:
-                sink.seek(0)
-                collected = sink.read(MAX_COLLECT_BYTES + 1)
+        if phase == "collect":
+            code, collected = collect_stdout(argv, env)
+        else:
+            code = subprocess.run(argv, env=env, check=False,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
     except OSError:
         raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
     except KeyboardInterrupt:
@@ -250,9 +342,9 @@ def pytest_probe(argv, env, *, phase, report=None):
         raise SystemExit(130) from None
     print(json.dumps({"pytest_phase": phase, "pytest_exit": code,
                       "elapsed_ms": round((time.monotonic() - started) * 1000)}), flush=True)
-    if collected is not None:
-        if len(collected) > MAX_COLLECT_BYTES or not collected.endswith(b"\n"):
-            raise SystemExit("incomplete or oversized mapped pytest collection; no coverage receipt")
+    if collected is not None and code == 0:
+        if not collected.endswith(b"\n"):
+            raise SystemExit("incomplete mapped pytest collection; no coverage receipt")
         try:
             return code, collected.decode("utf-8")
         except UnicodeDecodeError:
