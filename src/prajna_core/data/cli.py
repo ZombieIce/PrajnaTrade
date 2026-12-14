@@ -771,7 +771,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                         signal_cutoff=args.signal_cutoff, **selection,
                     )
                 else:
-                    report = read_daily_build(roots.data, args.build, **selection)
+                    # A short-lived operator process must exit after projecting the report.
+                    # Leave the default reader policy unchanged for research workers.
+                    report = read_daily_build(roots.data, args.build, use_threads=False, **selection)
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 

@@ -76,6 +76,43 @@ def test_operator_reads_requested_fields_only_before_the_cutoff_and_keeps_open_g
                                     "etf_close": "1.001", "available_at": "2026-11-25T15:31:00+08:00"}
 
 
+def test_short_operator_read_build_disables_parquet_read_threads_without_changing_reader_default(
+    tmp_path, capsys, monkeypatch,
+):
+    import pyarrow.parquet as pq
+
+    from prajna_core.data.daily_builds import read_daily_build
+
+    version = _import(tmp_path)
+    build = _report(capsys, _build(tmp_path, version, "--symbols", "513300", "000066",
+                                  "--fields", "volume", "etf_close", "suspended", "st"))
+    modes = []
+    original = pq.ParquetFile.read
+
+    def tracked(file, *args, **kwargs):
+        modes.append(kwargs.get("use_threads", True))
+        return original(file, *args, **kwargs)
+
+    def inventory():
+        return {path: (path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).digest())
+                for path in (tmp_path / "PrajnaData").rglob("*") if path.is_file()}
+
+    before = inventory()
+    read = ["read-build", "--workspace", str(tmp_path), "--build", build["build_id"],
+            "--symbols", "000066", "--fields", "volume", "st"]
+    monkeypatch.setattr(pq.ParquetFile, "read", tracked)
+    report = _report(capsys, read)
+    assert modes and not any(modes)
+    modes.clear()
+    result = read_daily_build(tmp_path / "PrajnaData", build["build_id"], symbols=["000066"],
+                              fields=["volume", "st"])
+    assert modes and all(modes)
+    assert result == report
+    child = module_cli("prajna_core.data", *read, cwd=tmp_path, env=offline_env(tmp_path))
+    assert child.returncode == 0, child.stderr or child.stdout
+    assert json.loads(child.stdout) == report and inventory() == before
+
+
 def test_selectors_require_supported_fields_and_cannot_widen_bounds(tmp_path, capsys):
     version = _import(tmp_path)
     for symbol, field in [("600083", "close"), ("513300", "close"), ("513300", "st"),
