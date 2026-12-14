@@ -28,6 +28,8 @@ def add_options(command, once):
     origin.add_argument("--local-share-events", type=Path, action=once)
     origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)
+    origin.add_argument("--local-actions", type=Path, action=once, help="Private single-day action response")
+    origin.add_argument("--action-version", action=once, help="Review a pinned action response offline")
     origin.add_argument("--local-filings", type=Path, action=once, help="Private ordinary-filings-v1 packet")
     origin.add_argument("--filing-version", action=once, help="Verify the pinned filing history offline")
     origin.add_argument("--membership-snapshot", action=once, help="Pin a whole-roster or industry snapshot by SHA-256")
@@ -116,6 +118,10 @@ def _preview(roots, args, slices):
 
 
 def initialize_packs(roots, args, emit):
+    if args.local_actions is not None or args.action_version is not None:
+        from prajna_core.data.action_publication import publish_action
+
+        return publish_action(roots, args, emit)
     if args.local_filings is not None or args.filing_version is not None:
         from prajna_core.data.filing_publication import publish_filings
 

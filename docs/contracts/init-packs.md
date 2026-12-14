@@ -375,6 +375,69 @@ prajna-data diagnose --workspace "$ws" --filing-version "$f" --purpose review
   tests/test_v2_financials.py -q`. No new dependencies, real local evidence,
   network acceptance or human experience.
 
+## Full component: one action response
+
+This archives one approved `cn-action-day-v1` response, **not** an issuer
+verification, adjustment, entitlement, payment or evidence that nothing
+happened. A reported `reported-per-share-v1` snapshot or dividend page cannot
+replace it. Confirm current research, archival and reuse rights for the
+response and daily identity version before use. Pin independently checked
+bytes from a direct unlinked local file (≤1 MiB) outside managed roots.
+A path under `market_data/universe_sources` is not an independent input,
+even in another workspace or a migrated data root. Reopen that archive's
+typed version instead. No cross-root search for detached copies is made.
+Use the [invented example](../../examples/actions-synthetic.json):
+
+```bash
+prajna-data import-daily --workspace "$ws" --file examples/actions-bars-synthetic.json \
+  --sha256 d7be25a922beda633d92d6d21b99887b3ab3f9fbba8d0056a647e2dca262e17e
+# v = daily version_id, not a Build
+terms() {
+  prajna-data init-packs --workspace "$ws" --pack actions \
+    --local-actions examples/actions-synthetic.json --directory-version "$v" \
+    --sha256 5b230bb55c068b89a75eaf8d253bd2a3aa5288898a3ed93a3a4f7b341b8f8b74 \
+    --input-source fixture-board --archive-reference fixture-v1 \
+    --expect-data-kind synthetic "$@"
+}
+terms --preview
+# Check the plan, declared evidence and gaps. p = plan_id
+terms --execute --confirm-private-archive "$p"
+# a = action_version; review only
+prajna-data init-packs --workspace "$ws" --pack actions --action-version "$a" --offline
+prajna-data diagnose --workspace "$ws" --action-version "$a" --purpose review
+```
+
+* Reuse the [action audit](daily-actions.md) wire checks for terms, units,
+  response shape, notice IDs and publication clocks. Bind that exact daily
+  version, symbol, listed interval and open exchange session, not a Build
+  or an equivalent directory. The evidence packet and directory each need
+  valid source declarations. There are zero provider requests. Inspect
+  the estimate and publication progress on stderr.
+* One uncontradicted **declared** implementation gives `recorded` (exit 0).
+  The example also has a separate proposal. Proposal, approval or cancellation
+  alone gives `partial / no_implemented_terms`. An empty or failed response,
+  including an empty ETF reply, gives `partial / source_empty` or
+  `partial / source_failed`. These are review evidence only (exit 3 on
+  publication and offline reopen); none prove no event. Diagnostics inspect
+  the response, not its usability. No account, adjustment, decision, Full
+  coverage, historical completeness, public-availability or Formal authority.
+* The trusted `action_publication.read_action_publication(data_root, a)`
+  reader verifies approval, original bytes and exact directory dependencies.
+  It returns the private response unchanged and refuses partial observations
+  unless explicitly opened with `allow_partial=True`. Never expose the
+  original to Discovery. Only a final receipt commits. On interruption
+  inspect `storage space` for `pending_action_plans` and resume only the
+  exact approved input. Restore missing evidence from backup. Corrected
+  evidence requires new approval. Invalid evidence or wrong pins exit 2.
+* Before confirming, note that the prepared approval restricts the exact
+  packet to typed review in this data root. The [legacy action audit](daily-actions.md#inputs-and-clocks)
+  cannot independently authorize managed paths, links or matching bytes
+  from an external file, even after a failed commit or loss of the original.
+  Use a different, independently substantiated input for that audit.
+* No new dependency. Offline synthetic checks:
+  `scripts/test.sh tests/test_v2_action_publication.py tests/test_v2_daily_actions.py -q`.
+  No real local, live or human evidence claimed.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From
