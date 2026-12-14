@@ -57,6 +57,28 @@ def test_three_etfs_gap_on_whole_pool_absence_and_offline_reuse(tmp_path):
     assert run.stdout == read.stdout
 
 
+def test_minimal_short_lived_commands_read_parquet_serially(tmp_path, capsys, monkeypatch):
+    import pyarrow.parquet as pq
+
+    # Decode the synthetic partitions normally while observing the Arrow boundary.
+    # Checking JSON alone would miss an intermittent shutdown hang.
+    modes = []
+    read = pq.ParquetFile.read
+
+    def observed(file, *args, **kwargs):
+        modes.append(kwargs.get("use_threads", True))
+        return read(file, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", observed)
+    command = ["minimal-etf", *_symbols()]
+    first = data_report(tmp_path, capsys, *command, *_file(SAMPLE))
+    assert modes and all(mode is False for mode in modes)
+    modes.clear()
+    pinned = data_report(tmp_path, capsys, *command, "--version", first["version_id"])
+    assert modes and all(mode is False for mode in modes)
+    assert pinned == first
+
+
 def test_only_requested_etfs_can_be_archived_and_offline_selection_must_exist(tmp_path, capsys):
     from prajna_core.data.cli import main
 
