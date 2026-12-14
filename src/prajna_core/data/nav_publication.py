@@ -6,7 +6,7 @@ from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.acquisition import read_minimal_etf_handoff
 from prajna_core.data.calendar_preview import settlement_bound
-from prajna_core.data.daily_package import check_publication_origin, package_instant
+from prajna_core.data.daily_package import check_publication_origin, daily_close, package_instant
 from prajna_core.data.local_evidence import read_local_packet, require_external_original
 from prajna_core.data.market_versions import (
     archive_original,
@@ -33,8 +33,9 @@ def _bind_price(roots, plan, dimensions, calendar, interval, settled):
     if price["data_kind"] != kind or price["plan"]["price_basis"] != "unadjusted":
         raise ValueError("Expected an unadjusted price acquisition of the same data kind")
     symbol = dimensions["symbol"]
+    span = DateRange(**interval)
     meta, quotes = read_market_version(
-        roots.data, pin, interval=DateRange(**interval), symbols=[symbol], use_threads=False,
+        roots.data, pin, interval=span, symbols=[symbol], use_threads=False,
         columns={"calendar": None, "securities": None, "daily": ["date", "symbol"]},
     )
     check_publication_origin(meta, kind)
@@ -42,7 +43,10 @@ def _bind_price(roots, plan, dimensions, calendar, interval, settled):
     if (len(quotes["securities"]) != 1
             or key != {name: quotes["securities"][0][name] for name in _IDENTITY}):
         raise ValueError("NAV identity does not match the pinned price acquisition")
-    opens = {r["date"]: r["open_exchanges"] for r in quotes["calendar"]}
+    # The date-less calendar partition includes the full price acquisition.
+    # Compare exact NAV dates only; daily partitions are already range-clipped.
+    opens = {r["date"]: r["open_exchanges"] for r in quotes["calendar"]
+             if span.start <= r["date"] <= span.end}
     exchange, listing, delisting = key["exchange"], key["listing"], key["delisting"]
     for item in calendar:
         day = item["date"]
@@ -53,7 +57,8 @@ def _bind_price(roots, plan, dimensions, calendar, interval, settled):
     coverage = {
         "version_id": pin, "plan_id": price["plan_id"], "request_id": price["request_id"],
         "source": meta["source"], "source_assurance": price["source_assurance"], "license": meta["license"],
-        "price_basis": meta["price_basis"], "collected_at": meta["collected_at"], "interval": meta["interval"],
+        "price_basis": meta["price_basis"], "collected_at": meta["collected_at"],
+        "acquisition_interval": meta["interval"], "gap_interval": interval,
         "missing_dates": sorted(expected - {row["date"] for row in quotes["daily"]}),
     }
     return key, expected, coverage
@@ -69,8 +74,8 @@ def _inspect(roots, plan, raw):
         _, settled = settlement_bound(meta["collected_at"])
         stamps = {r["date"]: package_instant(r["available_at"], "NAV available_at")
                   for r in rows["observations"]}
-        if any(day > stamp.date().isoformat() or day > settled for day, stamp in stamps.items()):
-            raise ValueError("NAV declaration predates its session or has no settled session")
+        if any(stamp < daily_close(day) or day > settled for day, stamp in stamps.items()):
+            raise ValueError("Final NAV declaration predates the Shanghai close or has no settled session")
         identity, expected, price = _bind_price(
             roots, plan, rows["securities"][0], rows["calendar"], interval, settled,
         )

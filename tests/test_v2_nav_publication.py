@@ -182,3 +182,34 @@ def test_exact_nav_binding_and_legacy_nav_stay_distinct(tmp_path, capsys, nav, p
     decision = data_report(tmp_path, capsys, "diagnose", "--version", old, "--symbols", "513300",
                            "--fields", "etf_nav", "--purpose", "decision")
     assert decision["symbols"]["513300"]["etf_nav"]["reason"] == "reported_snapshot_only"
+
+
+@pytest.mark.parametrize("day, price_gaps", [("2024-04-29", ["2024-04-29"]), ("2024-04-30", [])])
+def test_nav_gap_counts_use_only_the_packet_subinterval(tmp_path, capsys, nav, price, day, price_gaps):
+    nav["calendar"] = {day: ["SSE", "SZSE"]}
+    nav["observations"][0].update(date=day, available_at=f"{day}T18:00:00+08:00")
+    report = _publish(tmp_path, capsys, _pins(tmp_path, nav, price["version_id"]))
+    exact = {"start": day, "end": day}
+    assert report["interval"] == exact
+    assert report["nav_missing_dates"] == [] and report["price"]["missing_dates"] == price_gaps
+    assert report["price"]["gap_interval"] == exact
+    assert report["price"]["acquisition_interval"] == {"start": "2024-04-29", "end": "2024-04-30"}
+
+
+@pytest.mark.parametrize("available, expected", [
+    ("2024-04-29T14:59:59+08:00", None),
+    ("2024-04-29T06:59:59Z", None),
+    ("2024-04-29T15:00:00+08:00", "2024-04-29T15:00:00+08:00"),
+    ("2024-04-29T07:00:00Z", "2024-04-29T15:00:00+08:00"),
+    ("2024-04-28T23:00:00-08:00", "2024-04-29T15:00:00+08:00"),
+    ("2024-04-29T07:00:01Z", "2024-04-29T15:00:01+08:00"),
+])
+def test_final_nav_declared_clock_cannot_predate_shanghai_close(tmp_path, capsys, nav, price, available, expected):
+    nav["observations"][0]["available_at"] = available
+    opts = _pins(tmp_path, nav, price["version_id"])
+    before = data_report(tmp_path, capsys, "storage", "space")
+    result = data_report(tmp_path, capsys, *opts, "--preview", code=2 if expected is None else 0)
+    if expected is not None:
+        assert result["latest_declared_availability"] == expected and result["declared_clocks_only"]
+        assert not result["decision_ready"]
+    assert data_report(tmp_path, capsys, "storage", "space") == before

@@ -465,11 +465,15 @@ NAV data kinds; the sources and private rights are independently scoped.
 Source names and digests are not proof of entitlement: verify rights
 before archiving either input. Reported unit NAV is a positive decimal
 string in CNY/unit, with a declared availability timestamp no earlier
-than its observation session. Such a timestamp does not prove when the
-market actually received it.
+than its observation session’s Shanghai close (15:00 local, comparing
+actual timezone offsets). Such a timestamp does not prove when the market
+actually received it.
 
 Review shows first/last reported observations and distinguishes missing
-NAV from missing price bars. One can exist without the other. Prices,
+NAV from missing price bars. The `price.gap_interval` is the selected
+NAV span only; `price.acquisition_interval` separately identifies the
+verified parent price version’s wider range. Neither gap list evaluates
+any dates outside the NAV span. One can exist without the other. Prices,
 trading/valuation signals and eligibility are not filled, revised,
 or inferred from NAV. ETF shares, size, tracking-index, conversion and
 dividend history remain unverified and unsupported. The output stays
