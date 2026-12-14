@@ -1,8 +1,9 @@
-"""Minimal operator coverage: one pinned daily package, no network or quote-union calendar."""
+"""Selected ETF coverage from one verified input; no network or quote-union calendar."""
 
 from pathlib import Path
 
 from prajna_core.data.calendar_preview import settlement_bound
+from prajna_core.data.daily_package import transient_daily_rows
 from prajna_core.data.market_versions import import_daily, read_market_version, source_assurance
 
 
@@ -48,9 +49,29 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         columns={"calendar": None, "securities": None, "daily": ["date", "symbol", "volume"],
                  "status": ["date", "symbol", "suspended"]},
     )
-    _, bound = settlement_bound(manifest["collected_at"])
+    result = _summarize(symbols, manifest["interval"]["start"], manifest["collected_at"], rows)
+    return {
+        **{k: manifest[k] for k in ("data_kind", "source", "license", "package_sha256", "interval",
+                                    "collected_at", "price_basis", "units")},
+        "scope": "minimal_etf", "status": "recorded", "formal_validation_eligible": False,
+        "version_id": version_id, "securities": result, "source_assurance": source_assurance(manifest),
+    }
+
+
+def transient_etf_gaps(candidate: dict) -> dict:
+    """Display coverage only, never raw values, listing records or an archival identity."""
+    report = _summarize(
+        candidate["securities"], min(candidate["calendar"]), candidate["collected_at"],
+        transient_daily_rows(candidate),
+    )
+    fields = ("first_quote", "last_quote", "missing_dates", "zero_volume_dates", "suspended_dates")
+    return {symbol: {k: item[k] for k in fields} for symbol, item in report.items()}
+
+
+def _summarize(symbols, calendar_start, collected_at, rows):
+    _, bound = settlement_bound(collected_at)
     funds = {s["symbol"]: s for s in rows["securities"] if s["security_type"] == "etf"}
-    if missing := requested - funds.keys():
+    if missing := set(symbols) - funds.keys():
         raise ValueError(f"ETFs not in pinned version: {', '.join(sorted(missing))}")
     volumes = {s: {} for s in symbols}
     suspended = {s: [] for s in symbols}
@@ -66,11 +87,6 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         sessions = [r["date"] for r in rows["calendar"]
                     if item["exchange"] in r["open_exchanges"] and r["date"] <= bound]
         result[symbol] = _coverage(
-            item, manifest["interval"]["start"], sessions, volumes[symbol], suspended[symbol],
+            item, calendar_start, sessions, volumes[symbol], suspended[symbol],
         )
-    return {
-        **{k: manifest[k] for k in ("data_kind", "source", "license", "package_sha256", "interval",
-                                    "collected_at", "price_basis", "units")},
-        "scope": "minimal_etf", "status": "recorded", "formal_validation_eligible": False,
-        "version_id": version_id, "securities": result, "source_assurance": source_assurance(manifest),
-    }
+    return result
