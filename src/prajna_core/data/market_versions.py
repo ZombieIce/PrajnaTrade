@@ -544,8 +544,19 @@ def _revised_clocks(lake, prior, edits, patch):
     return {"scope": "daily_field_clocks", "data_kind": patch["data_kind"], "symbols": clocks}
 
 
+def require_range_input(manifest):
+    """A catalog range cannot carry independent approvals for inherited report partitions."""
+    if "share_approval_id" in manifest or "share_directory_version" in manifest:
+        raise ValueError(
+            "Cannot update a directory-bound share report by range; publish a newly authorized full report "
+            "with init-packs --pack universe --local-share-report"
+        )
+
+
 def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days, edits):
     """Replace a checked range atomically. Clock deltas never duplicate market values."""
+    require_range_input(base)
+    require_range_input(patch)
     lake = market_lake(data_root)
     previous = {(p["table"], p["date"]): p for p in base["partitions"]}
     clocks = {}

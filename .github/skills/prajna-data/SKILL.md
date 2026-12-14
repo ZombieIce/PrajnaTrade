@@ -142,7 +142,9 @@ source, data kind, license and existing directory version; follow the
 No data grant follows from a hash. Keep event version and reported version
 distinct. A prepared approval is not a version. Check `storage space` for
 `pending_share_plans` after interruption; retry only the same authorized
-input, never delete shared evidence. Use `diagnose --event-version <id> --symbols <codes> --fields
+input, never delete shared evidence. Replace a bound report only by
+previewing and authorizing a new complete `--local-share-report` input, not
+by `update-packs`. Use `diagnose --event-version <id> --symbols <codes> --fields
 total_shares --purpose review` to inspect original presence only. Do not
 infer PIT availability, coverage or a usable total market cap from this.
 

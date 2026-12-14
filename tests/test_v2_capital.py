@@ -462,7 +462,7 @@ def _replay(packet, source):
     return dict(packet, data_kind="replay", source=source, license=dict(packet["license"], reference="archive-id"))
 
 
-def _catalog_version(root, capsys, name, packet):
+def _catalog_path(root, name, packet):
     from prajna_core.contracts.schema import digest
 
     raw = json.dumps(packet).encode()
@@ -473,6 +473,11 @@ def _catalog_version(root, capsys, name, packet):
             "packs": {name: [{"scope_sha256": digest(scope), "sources": [source]}]}}
     path = root / "plan"
     path.write_text(json.dumps(plan))
+    return path
+
+
+def _catalog_version(root, capsys, name, packet):
+    path = _catalog_path(root, name, packet)
     report = data_report(root, capsys, "init-packs", "--pack", name, "--catalog", path)
     version = report["packs"][name][0]["version_id"]
     assert data_report(root, capsys, "version", "--version", version)["status"] == "recorded"
@@ -600,3 +605,49 @@ def test_bound_report_requires_own_directory_even_with_equivalent_event_dimensio
     assert data_report(tmp_path, capsys, *check) == original
     assert data_report(tmp_path, capsys, *check, "--reported-version", legacy)["reported_reference"]["version_id"] == legacy
     assert data_report(tmp_path, capsys, "version", "--version", legacy)["status"] == "recorded"
+
+
+def test_generic_update_cannot_strip_a_bound_report_approval(tmp_path, capsys):
+    original = _pin_events(tmp_path, capsys)
+    report = _reported_packet()
+    report["observations"].append(dict(report["observations"][0], date="2024-04-30", value=10002))
+    legacy = _catalog_version(tmp_path, capsys, "universe", report)
+    path = tmp_path / "packet"
+    opts = _report_options(original["directory_version"], path)
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    first = data_report(tmp_path, capsys, *opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    bound = first["version_id"]
+    assert bound != legacy
+
+    # Same bytes at both bases; revise only the second day so a composite
+    # would otherwise inherit the first day's partition without its approval.
+    report["collected_at"] = "2024-05-09T17:00:00+08:00"
+    report["observations"][-1].update(available_at="2024-05-09T10:00:00+08:00", value=10003)
+    catalog = _catalog_path(tmp_path, "universe", report)
+    command = ("update-packs", "--pack", "universe", "--as-of", report["collected_at"], "--base")
+    recheck = ("--recheck", "2024-04-30", "2024-04-30")
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for options in (recheck, ("--enqueue",), ("--monthly",), ("--schedule-at", report["collected_at"])):
+        denied = data_report(tmp_path, capsys, *command, bound, "--catalog", catalog, *options, code=2)
+        assert "--local-share-report" in denied["error"] and "version_id" not in denied
+    denied = data_report(tmp_path, capsys, *command, bound, "--catalog", tmp_path / "absent", code=2)
+    assert "--local-share-report" in denied["error"]
+    assert not data_report(tmp_path, capsys, "update-jobs", "list")["subscriptions"]
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+    legacy_update = data_report(tmp_path, capsys, *command, legacy, "--catalog", catalog, *recheck)
+    assert legacy_update["change_count"] == 1 and legacy_update["version_id"] != legacy
+    revised = _report_options(original["directory_version"], path)
+    plan = data_report(tmp_path, capsys, *revised, "--preview")
+    second = data_report(tmp_path, capsys, *revised, "--execute", "--confirm-private-archive", plan["plan_id"])
+    assert second["approval_id"] != first["approval_id"] and second["version_id"] != bound
+    pair = ("init-packs", "--pack", "universe", "--offline", "--event-version", original["event_version"],
+            "--reported-version")
+    assert data_report(tmp_path, capsys, *pair, bound)["reported_reference"]["version_id"] == bound
+    pin = first["approval_id"]
+    (tmp_path / "PrajnaData" / "market_data" / "pack_receipts" / pin[:2] / pin).unlink()
+    data_report(tmp_path, capsys, *pair, bound, code=2)
+    data_report(tmp_path, capsys, "diagnose", "--version", bound, "--symbols", "600083",
+                "--fields", "total_shares", code=2)
+    for version in (second["version_id"], legacy, legacy_update["version_id"]):
+        assert data_report(tmp_path, capsys, *pair, version)["reported_reference"]["version_id"] == version

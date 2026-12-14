@@ -143,6 +143,9 @@ prajna-data diagnose --workspace "$ws" --event-version "$e" \
   Reading, diagnosing or pairing a locally published report rechecks its
   own approved directory manifest, sources, partitions and clocks. A
   matching calendar and identities on another version cannot replace it.
+  Never patch this binding with [generic range updates](update-packs.md).
+  A revision needs a complete new `--local-share-report` preview and approval;
+  the previous version is not rewritten.
 * To pair a verified, compatible reference on read, add
   `--reported-version <version_id>` to the event `--offline` command.
   Pairing neither authenticates independent provenance nor fills missing
