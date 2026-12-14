@@ -283,6 +283,8 @@ class FixtureLoopback:
                     request = json.loads(line)
                     transcript.append(request)
                     method = request["role"]
+                    if method == "login" and scenario == "login_broken":
+                        return
                     if method == "clock" or (
                         method == "query_trade_dates"
                         and scenario in {"timeout", "wire_overrun", "swallowed_query_timeout"}
@@ -865,3 +867,127 @@ def test_physical_connect_timeout_stops_only_the_governed_source(monkeypatch, tm
         assert launches == ["stock", "etf"] and len(transport.finish()) == 1
     else:
         assert launches == ["stock"] and transport.finish() == []
+
+
+def zero_phase(*roles):
+    return b"".join(f"prajna-acquire-progress-v1 {role} 0 0\n".encode("ascii") for role in roles)
+
+
+_STARTING = ("resolve_connect",)
+_LOGIN = (*_STARTING, "login")
+_TERMINAL = (*_LOGIN, "terminal")
+
+
+@pytest.mark.parametrize("reason,phases,wire,valid", [
+    ("disconnected", (), True, False),
+    ("disconnected", ("login",), True, False),
+    ("disconnected", ("login", "resolve_connect"), True, False),
+    ("disconnected", ("resolve_connect", "login", "login"), True, False),
+    ("disconnected", _STARTING, True, False),
+    ("disconnected", _TERMINAL, True, False),
+    ("disconnected", _LOGIN, True, True),
+    ("disconnected", _STARTING, False, True),
+    ("disconnected", (), False, False),
+    ("disconnected", _LOGIN, False, True),
+    ("non_public_resolution", _STARTING, False, True),
+    ("non_public_resolution", _LOGIN, False, False),
+    ("sdk_pin_required", _STARTING, False, True),
+    ("sdk_pin_required", (), False, False),
+    ("isolation_unavailable", (), False, True),
+    ("isolation_unavailable", _STARTING, False, True),
+    ("isolation_unavailable", _LOGIN, False, False),
+    ("worker_failure", (), False, True),
+    ("timeout", (), False, False),
+    ("timeout", _STARTING, False, True),
+    ("timeout", _TERMINAL, False, True),
+    ("socket_timeout", _STARTING, False, True),
+    ("socket_timeout", _LOGIN, False, True),
+    ("rate_limit", _STARTING, False, False),
+    ("rate_limit", _LOGIN, False, True),
+    ("source_policy_stop", _TERMINAL, False, True),
+    ("source_policy_stop", ("resolve_connect", "terminal"), False, False),
+    ("source_query_bound", _LOGIN, False, True),
+    ("source_query_bound", (), False, False),
+])
+def test_zero_count_worker_envelope_requires_matching_startup_phase(
+        monkeypatch, tmp_path, reason, phases, wire, valid):
+    import json
+    import subprocess
+
+    from prajna_core.contracts.acquisition import AcquisitionRejected
+    from prajna_core.data.acquisition import acquire_daily
+
+    roots = resolve_workspace(tmp_path)
+    args = scoped_options(roots, "stock")
+    args.mode = "preview"
+    args.archive_reference = args.confirm_private_archive = None
+    report = acquire_daily(roots, args)
+    request = {"plan": report["plan"], "plan_id": report["plan_id"], "data_query_limit": 19}
+    payload = {"error": reason, "requests": 0}
+    if wire:
+        payload["transport_disconnected"] = True
+
+    def launch(_request):
+        return subprocess.CompletedProcess([], 0, json.dumps(payload).encode() + b"\n", zero_phase(*phases))
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    if not valid:
+        with pytest.raises(AcquisitionRejected, match="worker_count_invalid"):
+            collector._attempt(request, 19)
+    else:
+        error, raw, count, _progress, may_retry = collector._attempt(request, 19)
+        assert (error, raw, count, may_retry) == (reason, None, 0, wire)
+
+
+@pytest.mark.parametrize("stderr", [
+    zero_phase(*_LOGIN)[:-1],
+    zero_phase(*_STARTING) + b"unexpected line\n" + zero_phase("login"),
+    b"garbage bytes\n" + zero_phase(*_LOGIN),
+    b"",
+])
+def test_impossible_broken_stream_progress_does_not_refund_or_start_sibling(monkeypatch, tmp_path, stderr):
+    import subprocess
+
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+    launches = []
+
+    def launch(request):
+        launches.append(request["plan"]["asset"])
+        payload = b'{"error":"disconnected","requests":0,"transport_disconnected":true}\n'
+        return subprocess.CompletedProcess([], 0, payload, stderr)
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    budget = SharedAcquisitionBudget(45, 12)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    sibling = acquire_daily(roots, fund, shared_budget=budget)
+    assert result["reason"] == sibling["reason"] == "source_budget_protocol_invalid"
+    assert result["requests"] is None and result["attempts"] == 1
+    assert sibling["attempts"] == sibling["requests"] == 0 and budget.reserved_queries == 19
+    assert launches == ["stock"] and not lake_files(roots.data)
+
+
+def test_real_local_login_break_can_retry_exact_stock_then_use_remainder(monkeypatch, tmp_path):
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    transport = FixtureLoopback(monkeypatch, ["login_broken", "success", "success"])
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+    budget = SharedAcquisitionBudget(41, 15)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    sibling = acquire_daily(roots, fund, shared_budget=budget)
+    assert result["status"] == sibling["status"] == "recorded"
+    assert result["attempts"] == 2 and result["requests"] == 4
+    assert result["source_progress"][0] == {
+        "attempt": 1, "outcome": "disconnected",
+        "last_observation": {"role": "login", "page": 0, "queries_started": 0},
+    }
+    assert sibling["attempts"] == 1 and sibling["requests"] == 3
+    assert budget.reserved_queries == 41 and budget.stop_reason is None
+    roles = transport.finish()
+    assert roles[0] == ["clock", "login"]
+    assert all(frame[0]["deadline"] == budget.deadline for frame in transport.transcripts)

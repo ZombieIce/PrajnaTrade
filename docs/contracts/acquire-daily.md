@@ -261,6 +261,9 @@ cache reuse and offline verification need no reservation. A timeout with no
 verified worker envelope remains an unknown observation count, not zero. An
 invalid or over-budget envelope is discarded and stops the shared source;
 its permitted fields and reported count must match private worker progress.
+Before data starts, a refused connection can report zero after the resolve
+marker, but a zero-count broken-stream claim must also have a verified login
+marker. Malformed or incomplete startup frames do not grant another attempt.
 The package's original capture must also verify that count before the shared
 transport slot is released. Neither an SDK wrapper swallowing a transport
 timeout nor a successful capture followed by an uncertain logout timeout

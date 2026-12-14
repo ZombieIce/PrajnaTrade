@@ -51,6 +51,12 @@ def main():
             def disconnected():
                 return SimpleNamespace(error_code="10002004", error_msg="")
 
+            if scenario == "login_broken" and role == "login":
+                try:
+                    self.stream.recv(1)
+                except ConnectionError:
+                    return disconnected()
+                raise AssertionError("the login peer should close without responding")
             if scenario == "wire_overrun" and role == "query_trade_dates":
                 try:
                     sender(self.stream, {"role": "unexpected_extra_query"})

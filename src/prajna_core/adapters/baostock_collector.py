@@ -24,7 +24,24 @@ _SHARED_INVALID_ENVELOPE = {
     AcquisitionIssue.WORKER_COUNT_INVALID, AcquisitionIssue.WORKER_TRANSFER_REJECTED,
 }
 _BEFORE_DATA_FAILURES = {"non_public_resolution", "isolation_unavailable", "sdk_pin_required"}
-_AFTER_DATA_FAILURES = {"invalid_page", "response_echo_mismatch", "columns_changed", "invalid_calendar", "no_open_session"}
+_ZERO_COUNT_PHASES = {
+    "isolation_unavailable": {None, "resolve_connect"},  # Bootstrap or sandbox setup.
+    "non_public_resolution": {"resolve_connect"},
+    "sdk_pin_required": {"resolve_connect"},  # SDK pin is checked before login.
+    "disconnected": {"resolve_connect", "login"},
+    "source_rejected": {"resolve_connect", "login"},
+    "socket_timeout": {"resolve_connect", "login"},
+    "timeout": {"resolve_connect", "login"},
+    "source_query_bound": {"login"},
+    "rate_limit": {"login"},
+    "source_policy_stop": {"login"},
+    "response_too_large": {"login"},
+    "worker_failure": {None, "resolve_connect", "login"},
+}
+_ZERO_COUNT_TERMINAL_ERRORS = {
+    "timeout", "socket_timeout", "source_query_bound", "rate_limit", "source_policy_stop",
+    "response_too_large", "worker_failure",
+}
 
 _FAILURES = {
     "non_public_resolution",
@@ -91,11 +108,13 @@ def _call_paths(plan):
     ]
 
 
-def _progress_summary(stderr, plan, query_limit, final_count=None):
+def _progress_summary(stderr, plan, query_limit, final_count=None, *, governed=False):
     """Summarize progress, attribution and compatible directory depth privately."""
     unavailable = {"last_observation": None}
     rejected = unavailable, False, frozenset()
     if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
+        return rejected
+    if governed and stderr and not stderr.endswith(b"\n"):
         return rejected
     if final_count is not None and final_count > query_limit:
         return rejected
@@ -113,6 +132,8 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
     for line in stderr.split(b"\n")[:-1]:
         match = _PROGRESS_RE.fullmatch(line)
         if match is None:
+            if governed:
+                return rejected
             continue
         name, page, started = match.groups()
         role, page, started = name.decode("ascii"), int(page), int(started)
@@ -129,6 +150,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or (observed and started < observed[-1])
                 or (final_count is not None and started != final_count)
                 or not any(len(path) >= started for path in paths)
+                or (governed and startup != ["resolve_connect", "login"])
             ):
                 return rejected
             summary["terminal_observation"] = entry
@@ -140,6 +162,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or observed
                 or role in startup
                 or (role == "resolve_connect" and startup)
+                or (governed and role == "login" and startup != ["resolve_connect"])
             ):
                 return rejected
             startup.append(role)
@@ -282,7 +305,17 @@ def _governed_error(response, plan, progress):
         extra != {"transport_disconnected"} or error != "disconnected" or response["transport_disconnected"] is not True
     ):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
-    if (count == 0 and error in _AFTER_DATA_FAILURES) or (count != 0 and error in _BEFORE_DATA_FAILURES):
+    if count == 0:
+        marker = progress["last_observation"]
+        phase = marker["role"] if marker is not None else None
+        ended_collection = "terminal_observation" in progress
+        if (
+            phase not in _ZERO_COUNT_PHASES.get(error, ())
+            or (ended_collection and error not in _ZERO_COUNT_TERMINAL_ERRORS)
+            or (extra == {"transport_disconnected"} and phase != "login")
+        ):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    elif error in _BEFORE_DATA_FAILURES:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     if error in {"invalid_calendar", "no_open_session"} and count != 1:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
@@ -314,7 +347,9 @@ def _attempt(request, query_limit):
             raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
         if len(pairs) != len(response):
             raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
-    progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
+    progress, proven, directory_depths = _progress_summary(
+        result.stderr, plan, query_limit, count, governed=governed,
+    )
     if governed and (not directory_depths or (count > 0 and not proven)):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     error = response.get("error")
