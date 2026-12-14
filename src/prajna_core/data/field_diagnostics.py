@@ -93,7 +93,7 @@ def _row_checks(key: str, symbol: str, day: str, row: dict, cutoff: datetime, so
 
 
 def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: str, instant: datetime,
-              *, reported: bool) -> dict:
+              *, basis: str | None) -> dict:
     field = FIELDS[key]
     failure = field.reserved_reason
     if not failure and key not in ("calendar", "security", "suspended"):
@@ -116,8 +116,10 @@ def _diagnose(key: str, symbol: str, security: dict, days: list[str], purpose: s
     availability = "RESERVED" if field.reserved_reason else _coverage(days, present)
     failure = failure or (None if days else "no_settled_sessions")
     restriction = failure
-    if not restriction and reported and evidence and purpose == "decision":
+    if not restriction and basis == "reported_snapshot" and evidence and purpose == "decision":
         restriction = "reported_snapshot_only"
+    if not restriction and basis == "original_share_event" and evidence and purpose != "review":
+        restriction = "original_event_only"
     if not restriction and purpose not in field.uses:
         restriction = "unsupported_purpose"
     rejected, details = {}, {}
@@ -174,6 +176,7 @@ def _conclusion(quality, reason, reserved):
     else:
         recovery = {
             "reported_snapshot_only": "supply_point_in_time_evidence",
+            "original_event_only": "verify_event_timing_and_revisions_before_use",
             "unsupported_purpose": "restrict_to_allowed_uses",
             "incompatible_security_type": "select_matching_security_fields",
             "no_settled_sessions": "check_listing_calendar_and_cutoff",
@@ -204,7 +207,7 @@ def diagnose_fields(sample: Path | None, names: list[str] | None, package: str |
 
 def assess_fields(data, report, symbols, purpose, requested):
     """Assess normalized observations. Provenance comes from the caller, not the sample."""
-    reported = report.get("publication", {}).get("price_basis") == "reported_snapshot"
+    basis = report.get("publication", {}).get("price_basis")
     calendar = data.get("calendar")
     coverage = check_calendar(calendar)
     interval = requested or coverage
@@ -230,7 +233,7 @@ def assess_fields(data, report, symbols, purpose, requested):
                 and (not end_exclusive or day < end_exclusive)]
         assessed[symbol] = days
         results[symbol] = {
-            key: _diagnose(key, symbol, security, days, purpose, instant, reported=reported)
+            key: _diagnose(key, symbol, security, days, purpose, instant, basis=basis)
             for key in report["fields"]
         }
     return {

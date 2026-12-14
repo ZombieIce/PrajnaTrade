@@ -14,7 +14,7 @@ from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.acquisition_progress import AcquisitionCancelled, lease_active
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.init_packs import update_selection
-from prajna_core.data.market_versions import market_lake, read_version_manifest
+from prajna_core.data.market_versions import market_lake, read_version_manifest, require_range_input
 from prajna_core.data.update_packs import update_pack
 
 _SCOPE = {"scope": "pack_update_job", "formal_validation_eligible": False}
@@ -55,6 +55,7 @@ def _queue(root):
 
 def _request(root, args):
     base = read_version_manifest(root, args.base)
+    require_range_input(base)
     args.catalog = args.catalog.parent.resolve() / args.catalog.name
     fingerprint, kind, _ = update_selection(Namespace(**{**vars(args), "pack": [args.pack]}))
     if kind != base["data_kind"]:
@@ -303,6 +304,7 @@ def manage_updates(root, args):
             plan = json.loads(row["plan"])
             if digest(plan) != row["fingerprint"]:
                 raise ValueError("Update request digest mismatch")
+            require_range_input(read_version_manifest(root, plan["base"]))
             _, sub = _subscribe(conn, plan, row["trigger"], row["due"])
             return _status(conn, lease, sub)
         return _status(conn, lease, args.subscription, cancel=args.operation == "cancel")

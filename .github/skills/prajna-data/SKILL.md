@@ -150,6 +150,20 @@ empty ETF response. Keep evidence private. Report the selected basis, clocks,
 reference comparison and gaps, not full-history coverage or an account credit.
 See [raw, PIT and review examples](../../../docs/contracts/daily-actions.md).
 
+For **licensed local share input**, select `init-packs --pack universe`
+with either `--local-share-events` (versioned original notices/filings) or
+`--local-share-report` (reported values only). Pin the external file digest,
+source, data kind, license and existing directory version; follow the
+[private preview and publication steps](../../../docs/contracts/init-packs.md#local-share-evidence).
+No data grant follows from a hash. Keep event version and reported version
+distinct. A prepared approval is not a version. Check `storage space` for
+`pending_share_plans` after interruption; retry only the same authorized
+input, never delete shared evidence. Replace a bound report only by
+previewing and authorizing a new complete `--local-share-report` input, not
+by `update-packs`. Use `diagnose --event-version <id> --symbols <codes> --fields
+total_shares --purpose review` to inspect original presence only. Do not
+infer PIT availability, coverage or a usable total market cap from this.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.

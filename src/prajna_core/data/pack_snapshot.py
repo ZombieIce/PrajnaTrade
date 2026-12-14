@@ -152,7 +152,8 @@ def snapshot_summary(meta, rows, *, allow_empty=False):
     }
 
 
-def decode_pack(raw, name, source, kind, scope_sha256):
+def inspect_pack(raw, name, source, kind):
+    """Derive declared scope from validated bytes; this by itself never authorizes publication."""
     meta, rows = decode_daily(raw) if name in {"daily", "etf"} else _decode_fields(raw, name)
     if source == "eastmoney-dividend" and name != "actions":
         raise ValueError("Eastmoney dividend capture is for actions only")
@@ -161,9 +162,16 @@ def decode_pack(raw, name, source, kind, scope_sha256):
     scope["securities"] = {
         s["symbol"]: {k: v for k, v in s.items() if k != "symbol"} for s in rows["securities"]
     }
-    if meta["source"] != source or meta["data_kind"] != kind or digest(scope) != scope_sha256:
+    if meta["source"] != source or meta["data_kind"] != kind:
         raise ValueError("Snapshot scope mismatch")
     expected_kind = "etf" if name in ("etf", "nav") else "stock"
     if any(s["security_type"] != expected_kind for s in rows["securities"]):
         raise ValueError("Wrong asset type")
-    return meta, rows, snapshot_summary(meta, rows)
+    return meta, rows, snapshot_summary(meta, rows), digest(scope)
+
+
+def decode_pack(raw, name, source, kind, scope_sha256):
+    meta, rows, summary, observed = inspect_pack(raw, name, source, kind)
+    if observed != scope_sha256:
+        raise ValueError("Snapshot scope mismatch")
+    return meta, rows, summary

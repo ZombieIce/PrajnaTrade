@@ -92,3 +92,40 @@ def diagnose_published(root: Path, version: str, names, package, symbols, purpos
         "securities": securities,
     }
     return assess_fields(data, report, symbols, purpose, interval)
+
+
+def diagnose_events(root, version, names, package, symbols, purpose, start, end):
+    """Presence on the literal effective session only; no as-of joins or revision selection."""
+    from prajna_core.data.share_publication import read_share_publication
+
+    if not symbols or len(symbols) != len(set(symbols)):
+        raise ValueError("Select distinct --symbols in the pinned directory")
+    pin, packet = read_share_publication(root, version)
+    interval = None if start is None and end is None else DateRange(start, end)
+    report = catalog(names, package or "universe")
+    _, rows = read_market_version(
+        root, pin["directory_version"], symbols=symbols, columns={"calendar": None, "securities": None},
+        use_threads=False,
+    )
+    selected = report["fields"].keys() & pin["units"].keys()
+    securities = {
+        r["symbol"]: {
+            **r, "fields": {
+                k: {"unit": pin["units"][k], "observations": {}, "source": pin["source"]} for k in selected
+            },
+        } for r in rows["securities"] if r["security_type"] == "stock" and r["board"] == "main"
+    }
+    for event in packet["events"]:
+        if event["version"] != 1 or event["symbol"] not in securities or event["field"] not in selected:
+            continue
+        observations = securities[event["symbol"]]["fields"][event["field"]]["observations"]
+        observations[event["effective"]] = {"value": event["value"], "available_at": pin["collected_at"]}
+    data = {
+        "data_kind": pin["data_kind"], "as_of": pin["collected_at"], "securities": securities,
+        "calendar": {r["date"]: r["open_exchanges"] for r in rows["calendar"]},
+    }
+    report.update(
+        status="completed", event_version=version, quality_scope="original_event_evidence_only",
+        decision_ready=False, publication={**pin, "price_basis": "original_share_event"},
+    )
+    return assess_fields(data, report, symbols, purpose, interval)

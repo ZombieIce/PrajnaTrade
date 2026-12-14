@@ -9,6 +9,15 @@ A snapshot can come from a file or the same explicitly enabled loopback
 collector. Never treat an unknown provider, a fallback with a different
 source, or a changed security master as a compatible correction.
 
+**Bound share reports are not generic range bases.** A
+[local share report](init-packs.md#local-share-evidence) has its own exact
+directory and approval. Partial replacements cannot carry that authorization
+over to inherited rows. `update-packs` rejects the request before reading
+the catalog or subscribing, and workers recheck earlier queued jobs before
+transfer. Preview a complete replacement via `init-packs --pack universe
+--local-share-report`, then publish only with a fresh approval for that
+input and directory. Historical reads and legacy catalog updates are unchanged.
+
 ## Offline walkthrough
 
 Use the synthetic catalog from the checkout. No live source, strategy,
