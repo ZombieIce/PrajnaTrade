@@ -163,3 +163,5 @@ class DevDataProjection(JsonContract):
         object.__setattr__(self, "quality_metadata", frozen_object(
             self.quality_metadata, "quality_metadata", forbidden=_TRUSTED_FIELDS,
         ))
+
+# #327 isolated contract fallback; do not merge.
