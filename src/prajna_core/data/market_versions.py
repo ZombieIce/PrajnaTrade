@@ -144,14 +144,29 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
-def read_version_manifest(data_root: Path, version_id: str) -> dict:
-    """Verify the manifest alone; the caller must still check referenced bytes."""
-    lake = market_lake(data_root)
+def _version_header(lake: Path, version_id: str) -> dict:
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
             or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
         raise ValueError("Expected a daily market data version")
-    if "share_approval_id" in manifest:
+    return manifest
+
+
+def _verify_payload(lake, manifest):
+    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        _verify(lake, "daily_sources", source)
+    for part in manifest["partitions"]:
+        _verify_part(lake, part)
+
+
+def read_version_manifest(data_root: Path, version_id: str) -> dict:
+    """Verify the manifest and any bound share input; callers check the selected payload."""
+    lake = market_lake(data_root)
+    manifest = _version_header(lake, version_id)
+    if "share_approval_id" in manifest or "share_directory_version" in manifest:
+        if (manifest["schema"] != "cn-fields-v1" or manifest.get("pack") != "universe"
+                or not {"share_approval_id", "share_directory_version"} <= manifest.keys()):
+            raise ValueError("Invalid report binding")
         approval = read_pack_receipt(data_root, manifest["share_approval_id"])
         if approval != share_approval({
             "scope": "share_report_publication_v1", "directory_version": manifest["share_directory_version"],
@@ -159,6 +174,13 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
             "license_reference": manifest["license"]["reference"], "data_kind": manifest["data_kind"],
         }):
             raise ValueError("Mismatched report authorization")
+        # One typed edge, never recursive: an equivalent directory or the
+        # paired event's healthy directory cannot replace the approved input.
+        directory = _version_header(lake, manifest["share_directory_version"])
+        if (directory["schema"] != "cn-daily-v1" or directory["data_kind"] != manifest["data_kind"]
+                or {"share_approval_id", "share_directory_version"} & directory.keys()):
+            raise ValueError("Invalid report directory")
+        _verify_payload(lake, directory)
     return manifest
 
 
@@ -318,10 +340,7 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
 def version_report(data_root: Path, version_id: str) -> dict:
     lake = market_lake(data_root)
     manifest = read_version_manifest(data_root, version_id)
-    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
-        _verify(lake, "daily_sources", source)
-    for part in manifest["partitions"]:
-        _verify_part(lake, part)
+    _verify_payload(lake, manifest)
     return _report(manifest, version_id)
 
 

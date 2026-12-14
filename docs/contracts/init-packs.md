@@ -140,6 +140,9 @@ prajna-data diagnose --workspace "$ws" --event-version "$e" \
   checks as direct files. For example, relabeling a reserved fixture or
   fixture grant as replay does not qualify it. Old versions remain
   individually readable; readability does not qualify a new binding.
+  Reading, diagnosing or pairing a locally published report rechecks its
+  own approved directory manifest, sources, partitions and clocks. A
+  matching calendar and identities on another version cannot replace it.
 * To pair a verified, compatible reference on read, add
   `--reported-version <version_id>` to the event `--offline` command.
   Pairing neither authenticates independent provenance nor fills missing

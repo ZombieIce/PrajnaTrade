@@ -563,3 +563,40 @@ def test_interrupted_share_publication_stays_pending_until_final_marker(tmp_path
         data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--event-version", result["event_version"],
                     "--offline", code=2)
     data_report(tmp_path, capsys, *execute, code=2)
+
+
+@pytest.mark.parametrize("damage", ["manifest", "source", "partition"])
+def test_bound_report_requires_own_directory_even_with_equivalent_event_dimensions(tmp_path, capsys, damage):
+    original = _pin_events(tmp_path, capsys)
+    legacy = _reported(tmp_path, capsys)
+    daily = json.loads((EXAMPLES / "directory-synthetic.json").read_text())
+    daily["daily"][0]["turnover"] = "0.011"
+    other = _version(tmp_path, capsys, daily)
+    assert other != original["directory_version"]
+    report = tmp_path / "local-report"
+    report.write_text(json.dumps(_reported_packet()))
+    opts = _report_options(other, report)
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    record = data_report(tmp_path, capsys, *opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    bound = record["version_id"]
+    check = ("init-packs", "--pack", "universe", "--offline", "--event-version", original["event_version"])
+    inspect = ("diagnose", "--version", bound, "--symbols", "600083", "--fields", "total_shares")
+    assert data_report(tmp_path, capsys, *check, "--reported-version", bound)["event_version"] == original["event_version"]
+    assert data_report(tmp_path, capsys, *inspect)["version_id"] == bound
+    lake = tmp_path / "PrajnaData" / "market_data"
+    manifest = lake / "daily_versions" / other[:2] / other
+    info = json.loads(manifest.read_text())
+    if damage == "manifest":
+        manifest.unlink()
+    elif damage == "source":
+        source = info["package_sha256"]
+        (lake / "daily_sources" / source[:2] / source).write_bytes(b"corrupt")
+    else:
+        part = next(p["sha256"] for p in info["partitions"] if p["table"] == "daily" and p["date"] == "2024-04-29")
+        (lake / "daily_parquet" / part[:2] / part).unlink()
+    data_report(tmp_path, capsys, "version", "--version", bound, code=2)
+    data_report(tmp_path, capsys, *inspect, code=2)
+    data_report(tmp_path, capsys, *check, "--reported-version", bound, code=2)
+    assert data_report(tmp_path, capsys, *check) == original
+    assert data_report(tmp_path, capsys, *check, "--reported-version", legacy)["reported_reference"]["version_id"] == legacy
+    assert data_report(tmp_path, capsys, "version", "--version", legacy)["status"] == "recorded"
