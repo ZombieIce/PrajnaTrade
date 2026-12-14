@@ -1,0 +1,186 @@
+"""Offline #327 public selector probe: a real two-parent, synthetic PR checkout."""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CI = ROOT / "scripts/ci.py"
+
+
+def git(path, *args):
+    return subprocess.check_output(
+        ["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=Test",
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=path, text=True,
+    ).strip()
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "integration")
+    (tmp_path / "tests").mkdir()
+    for source in (ROOT / "tests").glob("test_*.py"):
+        (tmp_path / "tests" / source.name).touch()
+    for name in ("README.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
+                 "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
+                 "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
+                 "uv.lock", ".github/workflows/tests.yml", "scripts/ci.py", "tests/conftest.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("base")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "checkout", "-qb", "feature")
+
+    def merge(*changes):
+        for name in changes:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("updated")
+            git(tmp_path, "add", ".")
+            git(tmp_path, "commit", "-qm", "change")
+        head = git(tmp_path, "rev-parse", "HEAD")
+        git(tmp_path, "checkout", "-q", "integration")
+        git(tmp_path, "merge", "-q", "--no-ff", "feature", "-m", "merge")
+        return dict(CI_FORCE_FULL="false", GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="codex/issue-218-v2",
+                    CI_BASE=base, CI_HEAD=head, GITHUB_SHA=git(tmp_path, "rev-parse", "HEAD"))
+
+    return merge
+
+
+def plan(path, env):
+    result = subprocess.check_output(
+        [sys.executable, str(CI), "plan"], cwd=path, env={**os.environ, **env},
+    )
+    return json.loads(result)
+
+
+def test_all_commits_and_consumers_in_shadow_plan(tmp_path, candidate):
+    env = candidate("README.md", "tests/test_v2_factor_trend.py")
+    decision = plan(tmp_path, env)
+    assert decision["tested"] == env["GITHUB_SHA"] != decision["head"]
+    assert decision["base"] == env["CI_BASE"]
+    assert decision["eligible"] and decision["execute"] == "full"
+    assert set(decision["changes"]) == {"README.md", "tests/test_v2_factor_trend.py"}
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py",
+            "tests/test_v2_data_contracts.py"} <= set(decision["selected"])
+    assert "tests/test_discovery_workspace.py" in decision["selected"]
+    assert "tests/test_backtest.py" in decision["omitted"]
+
+
+def test_wrong_identity_317_and_push_do_not_select(tmp_path, candidate):
+    env = candidate("README.md")
+    for key, value in (("CI_BASE", env["CI_HEAD"]), ("GITHUB_SHA", env["CI_HEAD"]),
+                       ("CI_HEAD", ""), ("GITHUB_BASE_REF", "main"), ("GITHUB_EVENT_NAME", "push"),
+                       ("CI_FORCE_FULL", "true")):
+        decision = plan(tmp_path, {**env, key: value})
+        assert not decision["eligible"] and decision["selected"] == ["all"]
+
+
+@pytest.mark.parametrize("name", [
+    "src/prajna_core/contracts/data.py", "src/prajna_core/adapters/decision_runtime.py",
+    "src/prajna_core/workspace/storage.py", "uv.lock", ".github/workflows/tests.yml",
+    "scripts/ci.py", "tests/conftest.py", "src/prajna_core/universe/analysis.py", "new\nfile.py", "tests/test_new.py",
+])
+def test_unmapped_or_added_changes_dominate_low_risk(tmp_path, candidate, name):
+    decision = plan(tmp_path, candidate(name, "README.md"))
+    assert not decision["eligible"] and decision["changes"][name] == "full"
+
+
+def test_rename_and_missing_dependency_escalate(tmp_path, candidate):
+    (tmp_path / "README.md").rename(tmp_path / "README.zh-CN.md")
+    decision = plan(tmp_path, candidate("tests/test_v2_indicators.py"))
+    assert not decision["eligible"]
+    assert set(decision["changes"]) == {
+        "README.md", "README.zh-CN.md", "tests/test_v2_indicators.py",
+    }
+
+
+def test_missing_mapping_or_git_failure_never_runs_a_subset(tmp_path, candidate):
+    git(tmp_path, "rm", "tests/test_v2_factor_registry.py")
+    git(tmp_path, "commit", "-qm", "move dependency")
+    # Start a new complete candidate with the dependency absent from its baseline.
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("tests/test_v2_factor_trend.py")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    assert plan(tmp_path, env)["reason"] == "missing test mapping"
+    assert not plan(tmp_path, {**env, "PATH": ""})["eligible"]
+
+
+def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
+    for body, expected in [
+        ("import pytest; pytest.skip('not available')", "no passing tests"),
+        ("assert 1 == 0", "test_example"),
+    ]:
+        (tmp_path / "test_synthetic.py").write_text(f"def test_example():\n    {body}\n")
+        result = subprocess.run(
+            [sys.executable, str(CI), "fast"], cwd=tmp_path,
+            env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+                 "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0
+        assert expected in result.stderr
+
+
+def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tmp_path):
+    example = tmp_path / "test_import_boundaries.py"
+    for body, success in [
+        ("import pytest\n@pytest.fixture\ndef cleanup():\n    yield\n    assert False\n"
+         "def test_ok(cleanup): pass", False),
+        ("def test_ok(): pass", True),
+    ]:
+        example.write_text(body)
+        result = subprocess.run(
+            [sys.executable, str(CI), "fast"], cwd=tmp_path,
+            env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+                 "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == success
+        if success:
+            assert "passed_ids_sha256" in result.stdout
+
+
+def test_protected_checks_and_no_event_path_filter():
+    import yaml
+
+    names = {}
+    for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        triggers = workflow[True]  # YAML 1.1 "on"
+        assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
+        group = workflow["concurrency"]["group"]
+        assert all(key in group for key in (
+            "github.workflow", "github.event.pull_request.number", "github.run_attempt",
+            "github.run_id", "317", "ci:full",
+        ))
+        assert workflow["permissions"] == {"contents": "read"}
+        for job in workflow["jobs"].values():
+            assert "if" not in job
+            names[job["name"]] = job["runs-on"]
+    assert names == {
+        "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "macos-latest",
+        "fast suite with ML4T research dependencies": "ubuntu-latest",
+        "Python imports (${{ matrix.install }})": "ubuntu-latest", "ruff": "ubuntu-latest",
+    }
+
+
+def test_low_risk_leaves_select_both_consumers(tmp_path, candidate):
+    decision = plan(tmp_path, candidate(
+        "src/prajna_core/data/indicators.py", "src/prajna_core/factor/trend.py",
+    ))
+    assert decision["eligible"]
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_market_versions.py",
+            "tests/test_v2_universe_plan.py"} <= set(decision["selected"])
+
+
+def test_mode_change_is_not_a_documentation_edit(tmp_path, candidate):
+    (tmp_path / "README.md").chmod(0o755)
+    assert not plan(tmp_path, candidate("README.md"))["eligible"]

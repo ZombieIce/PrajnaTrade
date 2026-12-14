@@ -1141,3 +1141,8 @@ faults after two partial openings must leave exactly one A5 retry and pending
 intent; recovery must match the uninterrupted ledger digest. Also check stale
 Builds, missing common coverage, historical cutoffs, provider retries and
 the unchanged research cycle. No real market or forward evidence is produced.
+
+## #218 integration workflow
+
+See [CI selection, replay and release gates](ci.md) for the #327 rollout state,
+local preflight, the six stable checks and the evidence required at merge time.
