@@ -135,8 +135,11 @@ Its execution forwards neither child stream: test names can occur in timings,
 warnings, tracebacks and test output before validation. Independent collection
 stdout is consumed privately with an 8 MiB in-flight byte limit and a 120-second
 deadline in a dedicated POSIX process group. Overflow or timeout stops only that
-group and reaps its leader before returning a failure. Collection must be
-newline-terminated UTF-8 and its single reported count must match the list. Unreadable or missing evidence stays red. Public process
+group and reaps its leader before returning a failure. EOF alone is not
+evidence of completion: the leader must be observed exited but not yet reaped,
+with no additional member in its owned process group. An unverifiable group
+or remaining member blocks the receipt. Collection must be newline-terminated
+UTF-8 and its single reported count must match the list. Unreadable or missing evidence stays red. Public process
 telemetry contains the phase, ordered argv digest (only the generated JUnit
 path is normalized; the interpreter stays bound), coarse elapsed time and
 exit code. A failed case is reported without copying its name, parameters,

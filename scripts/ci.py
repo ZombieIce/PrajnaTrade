@@ -1,6 +1,7 @@
 """PrajnaTrade impact plan. No path, ref, or command is taken from PR text."""
 
 import argparse
+import ctypes
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -269,10 +270,88 @@ def stop_collection(process):
                 raise SystemExit(error)
 
 
+def darwin_waitid():
+    # CPython on macOS does not expose waitid(). Use Apple's public
+    # siginfo_t ABI (sys/signal.h) so WNOWAIT leaves our child PID reserved.
+    class Siginfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int) for name in ("signo", "error", "code", "pid")] + [
+            ("uid", ctypes.c_uint), ("status", ctypes.c_int), ("addr", ctypes.c_void_p),
+            ("value", ctypes.c_void_p), ("band", ctypes.c_long), ("reserved", ctypes.c_ulong * 7),
+        ]
+
+    libc_waitid = ctypes.CDLL(None, use_errno=True).waitid
+    libc_waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Siginfo), ctypes.c_int)
+    libc_waitid.restype = ctypes.c_int
+
+    def observe(pid, options):
+        info = Siginfo()
+        if libc_waitid(os.P_PID, pid, ctypes.byref(info), options) != 0:
+            raise OSError(ctypes.get_errno(), "unavailable Darwin waitid")
+        return info.pid
+
+    return observe
+
+
+def wait_for_unreaped_leader(pid, remaining):
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    mac_observe = darwin_waitid() if sys.platform == "darwin" else None
+    while True:
+        remaining()
+        if mac_observe is not None:
+            observed = mac_observe(pid, flags)
+        else:
+            info = os.waitid(os.P_PID, pid, flags)
+            observed = info.si_pid if info else 0
+        if observed == pid:
+            return
+        if observed != 0:
+            raise ChildProcessError("unexpected mapped pytest collection leader")
+        time.sleep(min(0.02, remaining()))
+
+
+def verify_collection_group(pid, remaining):
+    # The exited leader is still unreaped, so this PGID cannot be reassigned.
+    # Query only its group; never expose or operate on returned foreign PIDs.
+    error = "could not verify mapped pytest collection group; no coverage receipt"
+    survivor = "mapped pytest collection left a process in its group; no coverage receipt"
+    if sys.platform == "darwin":
+        group = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpgrppids
+        group.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        group.restype = ctypes.c_int
+        pids = (ctypes.c_int * 2)()  # At most two IDs needed to reject any extra.
+        remaining()
+        count = group(pid, pids, ctypes.sizeof(pids))
+        if count > 1:
+            raise SystemExit(survivor)
+        if count != 1 or pids[0] != pid:
+            raise SystemExit(error)
+        return
+
+    def pgrep(option):
+        # procps includes the unreaped leader. Limit output to a count or
+        # one known member, not a table or arbitrary process text.
+        try:
+            result = subprocess.run(["/usr/bin/pgrep", option, "-g", str(pid), ".*"],
+                                    check=False, env={"LC_ALL": "C"}, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=min(2, remaining()))
+        except subprocess.TimeoutExpired:
+            raise SystemExit(error) from None
+        value = result.stdout.strip()
+        if result.returncode or not re.fullmatch(rb"[0-9]{1,10}", value):
+            raise SystemExit(error)
+        return int(value)
+
+    count = pgrep("-c")
+    if count > 1:
+        raise SystemExit(survivor)
+    if count != 1 or pgrep("-n") != pid:
+        raise SystemExit(error)
+
+
 def collect_stdout(argv, env):
     # A default SIGCHLD handler keeps the unreaped leader's PID from being
     # reused before cleanup. Never fall back to signaling our own group.
-    if os.name != "posix" or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+    if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
     deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
     payload = bytearray()
@@ -298,24 +377,25 @@ def collect_stdout(argv, env):
                 if len(payload) + len(block) > MAX_COLLECT_BYTES:
                     raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
                 payload.extend(block)
-        while True:
-            # A short wait with SIGINT masked makes reaping and publishing
-            # returncode atomic with respect to Python's KeyboardInterrupt.
-            interval = min(0.05, remaining())
-            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-            try:
-                try:
-                    return process.wait(timeout=interval), payload
-                except subprocess.TimeoutExpired:
-                    pass
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        wait_for_unreaped_leader(process.pid, remaining)
+        verify_collection_group(process.pid, remaining)
+    except ChildProcessError:
+        # Lost wait ownership; do not signal a PID that may have been reaped.
+        raise SystemExit("lost mapped pytest collection ownership; no coverage receipt") from None
     except BaseException:
-        if process.returncode is None:
-            stop_collection(process)
+        stop_collection(process)
         raise
     finally:
         process.stdout.close()
+    # The exited child's group has been checked. No cleanup signals are
+    # possible past this point, including even an interrupted final reap.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        return process.wait(timeout=COLLECTION_REAP_SECONDS), payload
+    except subprocess.TimeoutExpired:
+        raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def pytest_probe(argv, env, *, phase, report=None):
@@ -335,7 +415,7 @@ def pytest_probe(argv, env, *, phase, report=None):
         else:
             code = subprocess.run(argv, env=env, check=False,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-    except OSError:
+    except (AttributeError, OSError):
         raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
     except KeyboardInterrupt:
         print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)

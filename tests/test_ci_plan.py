@@ -677,3 +677,39 @@ late.touch()
         if sibling.poll() is None:
             sibling.terminate()
             sibling.wait(timeout=3)
+
+
+def test_collection_rejects_redirected_descendant_after_leader_exits(tmp_path, capsys):
+    import runpy
+    import threading
+
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    ready = tmp_path / "descendant-ready"
+    late = tmp_path / "descendant-late"
+    leader = tmp_path / "leader"
+    producer = """
+import os, subprocess, sys, time
+from pathlib import Path
+leader, ready, late = [Path(value) for value in sys.argv[1:]]
+leader.write_text(str(os.getpid()))
+body = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(2); Path(sys.argv[2]).touch()"
+subprocess.Popen([sys.executable, "-c", body, str(ready), str(late)],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not ready.exists():
+    time.sleep(.01)
+print("synthetic complete collection")
+"""
+    try:
+        with pytest.raises(SystemExit, match="mapped pytest collection left a process in its group"):
+            probe([sys.executable, "-c", producer, str(leader), str(ready), str(late)],
+                  os.environ.copy(), phase="collect")
+    finally:
+        # Let the entire harmless sentinel window elapse. Do not signal the
+        # already-reaped PID from the test, even when exercising a regression.
+        threading.Event().wait(2.1)
+    assert ready.is_file() and not late.exists()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(leader.read_text()), os.WNOHANG)
+    public = capsys.readouterr()
+    assert "synthetic complete collection" not in public.out + public.err
+    assert "passed_ids_sha256" not in public.out
