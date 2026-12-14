@@ -691,8 +691,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         elif args.command == "actions-daily":
             from prajna_core.data.daily_actions import explain_actions
             from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.workspace.roots import contains_root
 
             validate_market_roots(roots)
+            protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+            if any(contains_root(root, args.file) for root in protected):
+                raise ValueError("Supply action evidence outside managed assets")
             if args.assess_use and args.assess_use not in (args.purpose, "decision"):
                 raise ValueError("Use assessment cannot widen the requested action purpose")
             report = explain_actions(roots.data, args.build, args.file, args.sha256, args.basis, args.purpose,

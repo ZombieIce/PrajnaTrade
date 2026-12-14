@@ -9,17 +9,23 @@ from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest, read_daily_build
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.field_catalog import ACTION_BASES, PURPOSES
-from prajna_core.data.market_versions import read_field_version, read_market_version
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_versions import (
+    read_field_version,
+    read_market_version,
+    require_independent_action,
+)
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
+from prajna_core.workspace.roots import contains_root
 
 
-def _evidence(path, expected):
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Expected a local action evidence file")
-    with path.open("rb") as stream:
-        raw = stream.read(ACTION_LIMIT + 1)
-    if len(raw) > ACTION_LIMIT or sha256(raw).hexdigest() != sha256_text(expected, "action digest"):
-        raise ValueError("Invalid action size or digest")
+def _evidence(root, path, expected):
+    if contains_root(root, path):
+        raise ValueError("Supply action evidence outside managed data")
+    raw = read_local_packet(path, "action", limit=ACTION_LIMIT)
+    if sha256(raw).hexdigest() != sha256_text(expected, "action digest"):
+        raise ValueError("Invalid action digest")
+    require_independent_action(root, expected)
     return decode_action_packet(raw)
 
 
@@ -97,7 +103,7 @@ def explain_actions(root, build, path, expected, basis, purpose, *, separate_cas
         raise ValueError("A separate cash leg would double count adjusted income")
     if purpose == "decision" and basis == "retrospective":
         raise ValueError("Retrospective decision input")
-    packet, received = _evidence(path, expected)
+    packet, received = _evidence(root, path, expected)
     day = session(packet.get("date"), "ex date")
     symbol = text(packet.get("symbol"), "symbol")
     manifest = read_build_manifest(root, build)

@@ -147,7 +147,9 @@ pinned digest, source, archive grant, kind and daily directory version.
 Check the preview before authorizing. Reopen `--action-version` offline
 and diagnose it for review. An empty response is not an absence of events;
 a declared implementation does not confirm settlement, issuer authenticity
-or decision eligibility. Use the separate audit below for price checks.
+or decision eligibility. Do not feed managed responses to the audit below:
+even an external copy with the same digest in this data root remains
+review-only once the action input approval is prepared.
 
 For a **single ex-date audit**, run `prajna-data actions-daily --workspace
 <outer> --build <raw-build> --file <terms.json> --sha256 <digest> --basis

@@ -426,6 +426,11 @@ prajna-data diagnose --workspace "$ws" --action-version "$a" --purpose review
   inspect `storage space` for `pending_action_plans` and resume only the
   exact approved input. Restore missing evidence from backup. Corrected
   evidence requires new approval. Invalid evidence or wrong pins exit 2.
+* Before confirming, note that the prepared approval restricts the exact
+  packet to typed review in this data root. The [legacy action audit](daily-actions.md#inputs-and-clocks)
+  cannot independently authorize managed paths, links or matching bytes
+  from an external file, even after a failed commit or loss of the original.
+  Use a different, independently substantiated input for that audit.
 * No new dependency. Offline synthetic checks:
   `scripts/test.sh tests/test_v2_action_publication.py tests/test_v2_daily_actions.py -q`.
   No real local, live or human evidence claimed.

@@ -290,26 +290,35 @@ def _pack_receipts(data_root, *, strict):
 
 
 def require_independent_filing(data_root, source_id):
-    """A legacy file has no independent grant for a pending or published filing in this lake."""
+    """Exclude typed filing evidence from legacy independent-file evaluation."""
+    _require_independent_original(data_root, source_id, family="filing")
+
+
+def require_independent_action(data_root, source_id):
+    """Exclude typed action evidence from legacy independent-file evaluation."""
+    _require_independent_original(data_root, source_id, family="action")
+
+
+def _require_independent_original(data_root, source_id, *, family):
     lake = market_lake(data_root)
     if _object(lake, _key("universe_sources", source_id)).exists():
-        raise ValueError("Managed filing evidence; use --filing-version for review only")
-    # An absent original does not erase an approval. Reuse the existing
-    # immutable journal rather than maintaining a second, fallible index.
+        raise ValueError(f"Managed {family} evidence; use --{family}-version for review only")
+    # Losing the original does not erase the family-specific approval. The
+    # same strict journal iterator also detects corruption across families.
     for receipt in _pack_receipts(data_root, strict=True):
         if not isinstance(receipt, dict) or not isinstance(receipt.get("scope"), str):
             raise ValueError("Invalid pack receipt; inspect storage")
-        if receipt.get("scope") == "filing_input_approval_v1":
+        if receipt["scope"] == f"{family}_input_approval_v1":
             plan = receipt.get("plan")
             if not isinstance(plan, dict) or digest(plan) != receipt.get("plan_id"):
-                raise ValueError("Invalid filing approval; inspect storage")
+                raise ValueError(f"Invalid {family} approval; inspect storage")
             key = plan.get("sha256")
-        elif receipt.get("scope") == "filing_publication_v1":
-            key = receipt.get("filing_sha256")
+        elif receipt["scope"] == f"{family}_publication_v1":
+            key = receipt.get(f"{family}_sha256")
         else:
             continue
-        if sha256_text(key, "filing digest") == source_id:
-            raise ValueError("Managed filing evidence; restore the exact version for review")
+        if sha256_text(key, f"{family} digest") == source_id:
+            raise ValueError(f"Managed {family} evidence; restore the exact version for review")
 
 
 def _receipt_binding(data_root, request_id):

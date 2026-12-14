@@ -175,3 +175,100 @@ def test_interruption_preserves_an_unpublished_action_approval_not_a_version(tmp
     pub = data_report(tmp_path, capsys, *command)
     assert _read(tmp_path, capsys, pub["action_version"]) == pub
     assert not data_report(tmp_path, capsys, "storage", "space")["pending_action_plans"]
+
+
+def _build(root, capsys, directory):
+    return data_report(
+        root, capsys, "build-daily", "--version", directory, "--symbols", "000066", "--fields",
+        "close", "previous_close", "--start", "2026-11-25", "--end", "2026-11-26",
+        "--as-of", "2026-11-28T16:00:00+08:00",
+    )["build_id"]
+
+
+def test_managed_terms_cannot_bypass_review_scope_at_any_commit_stage(tmp_path, capsys, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+
+    directory = _directory(tmp_path, capsys)
+    build = _build(tmp_path, capsys, directory)
+    opts = _options(tmp_path, directory, _terms())
+    preview = data_report(tmp_path, capsys, *opts, "--preview")
+    original, key = tmp_path / "terms", opts[-1]
+    lake = tmp_path / "PrajnaData" / "market_data"
+    managed = lake / "universe_sources" / key[:2] / key
+    external = tmp_path / "copy"
+    external.write_bytes(original.read_bytes())
+
+    def audit(path, *, code=2, assess=False, data_root=None):
+        extra = ["--assess-use", "decision"] if assess else []
+        if data_root is not None:
+            extra.extend(["--data-root", data_root])
+        report = data_report(tmp_path, capsys, "actions-daily", "--build", build, "--file", path,
+                             "--sha256", sha256(path.read_bytes()).hexdigest(), "--basis", "total_return",
+                             "--purpose", "decision", *extra, code=code)
+        if code:
+            assert report["status"] == "error" and not {"return", "decision_input", "assessments"} & report.keys()
+        else:
+            assert report["decision_input"] and report["return"] == "0"
+
+    # A preview and a rejected approval cannot reserve evidence.
+    command = (*opts, "--execute", "--confirm-private-archive", preview["plan_id"])
+    data_report(tmp_path, capsys, *command[:-1], "0" * 64, code=2)
+    audit(original, code=0)
+    archive = legacy_v1.archive_raw
+
+    def interrupt(lake, raw, path):
+        if path.startswith("pack_receipts/") and json.loads(raw)["scope"] == "action_publication_v1":
+            raise OSError("interruption immediately before commit")
+        return archive(lake, raw, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_v1, "archive_raw", interrupt)
+        data_report(tmp_path, capsys, *command, code=2)
+    assert managed.read_bytes() == original.read_bytes()
+    assert data_report(tmp_path, capsys, "storage", "space")["pending_action_plans"] == [preview["plan_id"]]
+    alias = tmp_path / "alias"
+    alias.symlink_to(managed.parent, target_is_directory=True)
+    link = tmp_path / "linked"
+    for prepared in (True, False):
+        audit(managed)
+        audit(alias / key)
+        link.hardlink_to(managed)
+        audit(link)
+        link.unlink()
+        audit(external, assess=True)
+        managed.unlink()
+        audit(original)
+        managed.write_bytes(original.read_bytes())
+        published = data_report(tmp_path, capsys, *command)
+        if prepared:
+            assert not data_report(tmp_path, capsys, "storage", "space")["pending_action_plans"]
+    assert _read(tmp_path, capsys, published["action_version"]) == published
+    assert not published["decision_ready"]
+    other = tmp_path / "different"
+    other.write_text(json.dumps(dict(_terms(), source="different-fixture")))
+    audit(other, code=0)
+    copy = tmp_path / "migrated"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    audit(external, data_root=copy)
+    # The final receipt remains a witness even with both original and approval gone.
+    approval = published["approval_id"]
+    (lake / "pack_receipts" / approval[:2] / approval).unlink()
+    managed.unlink()
+    _read(tmp_path, capsys, published["action_version"], code=2)
+    audit(external)
+
+
+def test_pending_without_original_and_corrupt_receipts_cannot_clear_the_action_boundary(tmp_path, capsys):
+    directory = _directory(tmp_path, capsys)
+    build = _build(tmp_path, capsys, directory)
+    opts = _options(tmp_path, directory, _terms())
+    pub = _publish(tmp_path, capsys, opts)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    key = pub["action_sha256"]
+    (lake / "universe_sources" / key[:2] / key).unlink()
+    for identity in (pub["action_version"], pub["approval_id"]):
+        path = lake / "pack_receipts" / identity[:2] / identity
+        path.write_bytes(b"{}")
+    failed = data_report(tmp_path, capsys, "actions-daily", "--build", build, "--basis", "raw",
+                         "--purpose", "decision", "--file", tmp_path / "terms", "--sha256", key, code=2)
+    assert failed["status"] == "error" and "decision_input" not in failed
