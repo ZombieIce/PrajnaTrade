@@ -5,7 +5,7 @@ from hashlib import sha256
 from prajna_core.contracts.schema import digest, session, sha256_text, text
 from prajna_core.data.action_evidence import ACTION_LIMIT, decode_action_packet
 from prajna_core.data.daily_package import check_publication_origin
-from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.local_evidence import read_local_packet, require_external_original
 from prajna_core.data.market_versions import (
     archive_original,
     membership_source,
@@ -115,6 +115,7 @@ def publish_action(roots, args, emit):
     protected = (roots.data, roots.environment, roots.strategies, roots.state_path.parent, roots.root / "PrajnaUniverse")
     if any(contains_root(root, path) for root in protected):
         raise ValueError("Supply action evidence outside managed assets")
+    require_external_original(path)
     raw = read_local_packet(path, "action", limit=ACTION_LIMIT)
     if sha256(raw).hexdigest() != sha256_text(args.sha256, "action"):
         raise ValueError("Invalid action digest")

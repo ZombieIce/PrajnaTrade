@@ -49,14 +49,16 @@ non-raw basis also fails. No second cash entry is allowed.
   ex/conversion `date`, and a single source. The operator must verify the
   issuer terms, original source, coverage, units and revision before use;
   hashes identify evidence, not its authenticity.
-* Use only a direct, unlinked external file outside managed assets. Once a
-  [Full action response](init-packs.md#full-component-one-action-response)
-  is prepared or published in this data root, its exact bytes **cannot**
+* Use only a direct, unlinked external file outside managed assets.
+  Paths inside a `market_data/universe_sources` archive are not external
+  inputs, including archives in another workspace or a migrated data root.
+  Once a [Full action response](init-packs.md#full-component-one-action-response)
+  is prepared or published in the selected data root, its exact bytes **cannot**
   be used in this audit, even from a copy or the original external path.
   The legacy digest proves no separate use grant. A previous file audit
   of those bytes therefore cannot be rerun here. Preview alone does not
   change this boundary. Distinct, independently verified external inputs
-  retain the legacy audit; no cross-root or semantic tracing is implied.
+  retain the legacy audit; files are not traced by digest across roots or after transformation.
   A missing original does not remove its receipt. The check scans this
   root’s immutable pack receipts once if needed (linear in receipt bytes,
   ≤32 MiB per receipt). An unreadable or invalid inventory blocks the

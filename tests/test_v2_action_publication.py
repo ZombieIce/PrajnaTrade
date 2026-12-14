@@ -337,3 +337,47 @@ def test_action_and_filing_share_a_journal_not_an_independent_grant(tmp_path, ca
         data_report(tmp_path, capsys, "diagnose", f"--{required}-version", wrong, "--purpose", "review", code=2)
     assert data_report(tmp_path, capsys, "diagnose", "--filing-version", published_filing["filing_version"],
                        "--purpose", "review")["publication"] == published_filing
+
+
+def test_other_managed_archive_is_not_an_external_action_input(tmp_path, capsys):
+    producer, consumer = tmp_path / "producer", tmp_path / "consumer"
+    producer.mkdir()
+    consumer.mkdir()
+    original = _publish(producer, capsys, _options(producer, _directory(producer, capsys), _terms()))
+    key = original["action_sha256"]
+    other = tmp_path / "custom-data-root"
+    data_report(producer, capsys, "storage", "migrate", "--to", other)
+    archives = [(root / "market_data" / "universe_sources" / key[:2] / key)
+                for root in (producer / "PrajnaData", other)]
+    assert all(path.is_file() and sha256(path.read_bytes()).hexdigest() == key for path in archives)
+    assert _read(producer, capsys, original["action_version"], "--data-root", other) == original
+
+    directory = _directory(consumer, capsys)
+    audit = ("actions-daily", "--build", _build(consumer, capsys, directory), "--basis", "total_return",
+             "--purpose", "decision", "--sha256", key, "--file")
+    external = _options(consumer, directory, _terms())
+    external_path = consumer / "terms"
+    assert data_report(consumer, capsys, *audit, external_path)["decision_input"]
+    plan = data_report(consumer, capsys, *external, "--preview")
+    confirm = ("--execute", "--confirm-private-archive", plan["plan_id"])
+    before = data_report(consumer, capsys, "storage", "space")["snapshot_sha256"]
+    for managed in archives:
+        managed_input = (*external[:4], managed, *external[5:])
+        for flags in (("--preview",), confirm):
+            denied = data_report(consumer, capsys, *managed_input, *flags, code=2)
+            assert "managed originals archive" in denied["error"]
+        refused = data_report(consumer, capsys, *audit, managed, code=2)
+        assert "managed originals archive" in refused["error"] and "decision_input" not in refused
+    alias = consumer / "alias"
+    alias.symlink_to(archives[-1].parent, target_is_directory=True)
+    alias_input = (*external[:4], alias / key, *external[5:])
+    data_report(consumer, capsys, *alias_input, "--preview", code=2)
+    data_report(consumer, capsys, *audit, alias / key, code=2)
+    assert data_report(consumer, capsys, "storage", "space")["snapshot_sha256"] == before
+
+    # An independent unlinked path remains usable until a same-root typed
+    # receipt binds its bytes. The other roots are not scanned by digest.
+    result = data_report(consumer, capsys, *external, *confirm)
+    assert _read(consumer, capsys, result["action_version"]) == result
+    denied = data_report(consumer, capsys, *audit, external_path, code=2)
+    assert "Managed action evidence" in denied["error"]

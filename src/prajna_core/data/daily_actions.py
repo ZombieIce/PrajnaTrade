@@ -9,7 +9,7 @@ from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest, read_daily_build
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.field_catalog import ACTION_BASES, PURPOSES
-from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.local_evidence import read_local_packet, require_external_original
 from prajna_core.data.market_versions import (
     read_field_version,
     read_market_version,
@@ -22,6 +22,7 @@ from prajna_core.workspace.roots import contains_root
 def _evidence(root, path, expected):
     if contains_root(root, path):
         raise ValueError("Supply action evidence outside managed data")
+    require_external_original(path)
     raw = read_local_packet(path, "action", limit=ACTION_LIMIT)
     if sha256(raw).hexdigest() != sha256_text(expected, "action digest"):
         raise ValueError("Invalid action digest")

@@ -383,6 +383,9 @@ happened. A reported `reported-per-share-v1` snapshot or dividend page cannot
 replace it. Confirm current research, archival and reuse rights for the
 response and daily identity version before use. Pin independently checked
 bytes from a direct unlinked local file (≤1 MiB) outside managed roots.
+A path under `market_data/universe_sources` is not an independent input,
+even in another workspace or a migrated data root. Reopen that archive's
+typed version instead. No cross-root search for detached copies is made.
 Use the [invented example](../../examples/actions-synthetic.json):
 
 ```bash
