@@ -44,8 +44,9 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         raise ValueError("Use --source, --license-reference and --expect-data-kind only with --file")
     elif version_id is None or expected_sha256 is not None:
         raise ValueError("Provide --file with --sha256 or one --version")
+    # A short-lived CLI can hang in Arrow pool shutdown after printing its report.
     manifest, rows = read_market_version(
-        data_root, version_id, symbols=symbols,
+        data_root, version_id, symbols=symbols, use_threads=False,
         columns={"calendar": None, "securities": None, "daily": ["date", "symbol", "volume"],
                  "status": ["date", "symbol", "suspended"]},
     )
