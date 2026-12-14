@@ -767,7 +767,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     args.daily_collection, args.standard_version, args.share_event_versions, args.share_report_versions,
                 ))
                 initialize = compose_references if compose else initialize_packs
-                if any(v is not None for v in (args.standard_windows, args.history_version, args.resume_history)):
+                selection = args.stock_reference is not None or args.selected_standard_version is not None
+                if selection:
+                    from prajna_core.data.standard_selection import initialize_selection
+
+                    initialize = initialize_selection
+                elif args.etf_symbols is not None or args.etf_price_versions is not None:
+                    raise ValueError("ETF price options require a Selected Standard inventory")
+                elif any(v is not None for v in (args.standard_windows, args.history_version, args.resume_history)):
                     from prajna_core.data.standard_history import initialize_history
 
                     initialize = initialize_history
