@@ -185,9 +185,9 @@ def _checked(issue, check, *args):
         raise AcquisitionRejected(issue) from None
 
 
-def _inspect(plan, raw, collected, *, successful_requests=None):
+def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None):
     try:
-        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests)
+        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
     except AcquisitionRejected:
         raise
     except ValueError:
@@ -200,8 +200,19 @@ def _inspect(plan, raw, collected, *, successful_requests=None):
         raise
 
 
-def acquire_daily(roots, args):
+def acquire_daily(roots, args, *, board_range=None):
     """A producer for exactly one daily shard, not Standard/Full completeness."""
+    return _acquire_daily(roots, args, write_receipt=True, board_range=board_range)
+
+
+def read_acquired_daily(roots, args, *, board_range=None):
+    """Recheck one exact archived handoff without fetching or writing a receipt."""
+    if args.mode != "offline":
+        raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+    return _acquire_daily(roots, args, write_receipt=False, board_range=board_range)
+
+
+def _acquire_daily(roots, args, *, write_receipt, board_range):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, _permission, report, args)
@@ -239,7 +250,7 @@ def acquire_daily(roots, args):
             raw, successful_requests, compatible_directory_depths = transfer
         collected = datetime.now(legacy_v1.CN_TZ).isoformat()
     candidate, coverage, directory_depth = _inspect(
-        plan, raw, collected, successful_requests=successful_requests
+        plan, raw, collected, successful_requests=successful_requests, board_range=board_range
     )
     # Given the verified total, a stock directory depth fixes the exact
     # calendar/directory/all-A schedule. ETF has only one planned schedule.
@@ -301,6 +312,8 @@ def acquire_daily(roots, args):
         version_id=version["version_id"],
         **binding,
     )
+    if not write_receipt:
+        return report
     # Transient worker observations are display-only, including on a
     # licensed publication. They are neither evidence nor a stored receipt.
     receipt = {k: v for k, v in report.items() if k != "source_progress"}
