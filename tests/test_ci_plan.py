@@ -1,0 +1,497 @@
+"""Offline #327 public selector probe: a real two-parent, synthetic PR checkout."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CI = ROOT / "scripts/ci.py"
+
+
+def git(path, *args):
+    return subprocess.check_output(
+        ["git", "-c", "user.email=ci@example.invalid", "-c", "user.name=Test",
+         "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=path, text=True,
+    ).strip()
+
+
+@pytest.fixture
+def candidate(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "integration")
+    (tmp_path / "tests").mkdir()
+    for source in (ROOT / "tests").glob("test_*.py"):
+        (tmp_path / "tests" / source.name).touch()
+    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
+                 "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
+                 "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
+                 "uv.lock", ".github/workflows/tests.yml", "scripts/ci.py", "tests/conftest.py"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("base")
+    shutil.copy2(CI, tmp_path / "scripts/ci.py")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "checkout", "-qb", "feature")
+
+    def merge(*changes):
+        for name in changes:
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("updated")
+            git(tmp_path, "add", ".")
+            git(tmp_path, "commit", "-qm", "change")
+        head = git(tmp_path, "rev-parse", "HEAD")
+        git(tmp_path, "checkout", "-q", "integration")
+        git(tmp_path, "merge", "-q", "--no-ff", "feature", "-m", "merge")
+        return dict(CI_FORCE_FULL="false", GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="codex/issue-218-v2",
+                    CI_BASE=base, CI_HEAD=head, GITHUB_SHA=git(tmp_path, "rev-parse", "HEAD"))
+
+    return merge
+
+
+def plan(path, env):
+    result = subprocess.check_output(
+        [sys.executable, str(CI), "plan"], cwd=path, env={**os.environ, **env},
+    )
+    return json.loads(result)
+
+
+def exact_fixture_env(**settings):
+    """Model a clean job; intentional synthetic overrides go in settings."""
+    refused = {"PYTHONPATH", "PYTHONHOME", "PYTEST_ADDOPTS", "PYTEST_PLUGINS"}
+    return {**{key: value for key, value in os.environ.items() if key not in refused}, **settings}
+
+
+def test_all_commits_and_consumers_in_shadow_plan(tmp_path, candidate):
+    env = candidate("README.md", "tests/test_v2_factor_trend.py")
+    decision = plan(tmp_path, env)
+    assert decision["tested"] == env["GITHUB_SHA"] != decision["head"]
+    assert decision["base"] == env["CI_BASE"]
+    assert decision["eligible"] and decision["execute"] == "full"
+    assert set(decision["changes"]) == {"README.md", "tests/test_v2_factor_trend.py"}
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py",
+            "tests/test_v2_data_contracts.py"} <= set(decision["selected"])
+    assert "tests/test_discovery_workspace.py" in decision["selected"]
+    assert "tests/test_backtest.py" in decision["omitted"]
+
+
+def test_wrong_identity_317_and_push_do_not_select(tmp_path, candidate):
+    env = candidate("README.md")
+    for key, value in (("CI_BASE", env["CI_HEAD"]), ("GITHUB_SHA", env["CI_HEAD"]),
+                       ("CI_HEAD", ""), ("GITHUB_BASE_REF", "main"), ("GITHUB_EVENT_NAME", "push"),
+                       ("CI_FORCE_FULL", "true")):
+        decision = plan(tmp_path, {**env, key: value})
+        assert not decision["eligible"] and decision["selected"] == ["all"]
+
+
+@pytest.mark.parametrize("name", [
+    "src/prajna_core/contracts/data.py", "src/prajna_core/adapters/decision_runtime.py",
+    "src/prajna_core/workspace/storage.py", "uv.lock", ".github/workflows/tests.yml",
+    "scripts/ci.py", "tests/conftest.py", "src/prajna_core/universe/analysis.py", "new\nfile.py", "tests/test_new.py",
+])
+def test_unmapped_or_added_changes_dominate_low_risk(tmp_path, candidate, name):
+    decision = plan(tmp_path, candidate(name, "README.md"))
+    assert not decision["eligible"] and decision["changes"][name] == "full"
+
+
+def test_rename_and_missing_dependency_escalate(tmp_path, candidate):
+    (tmp_path / "README.md").rename(tmp_path / "README.zh-CN.md")
+    decision = plan(tmp_path, candidate("tests/test_v2_indicators.py"))
+    assert not decision["eligible"]
+    assert set(decision["changes"]) == {
+        "README.md", "README.zh-CN.md", "tests/test_v2_indicators.py",
+    }
+
+
+def test_missing_mapping_or_git_failure_never_runs_a_subset(tmp_path, candidate):
+    git(tmp_path, "rm", "tests/test_v2_factor_registry.py")
+    git(tmp_path, "commit", "-qm", "move dependency")
+    # Start a new complete candidate with the dependency absent from its baseline.
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("tests/test_v2_factor_trend.py")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    assert plan(tmp_path, env)["reason"] == "missing test mapping"
+    assert not plan(tmp_path, {**env, "PATH": ""})["eligible"]
+
+
+def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
+    for body, expected in [
+        ("import pytest; pytest.skip('not available')", "no passing tests"),
+        ("assert 1 == 0", "test_example"),
+    ]:
+        (tmp_path / "test_synthetic.py").write_text(f"def test_example():\n    {body}\n")
+        result = subprocess.run(
+            [sys.executable, str(CI), "fast"], cwd=tmp_path,
+            env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+                 "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0
+        assert expected in result.stderr
+
+
+def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tmp_path):
+    example = tmp_path / "test_import_boundaries.py"
+    for body, success in [
+        ("import pytest\n@pytest.fixture\ndef cleanup():\n    yield\n    assert False\n"
+         "def test_ok(cleanup): pass", False),
+        ("def test_ok(): pass", True),
+    ]:
+        example.write_text(body)
+        result = subprocess.run(
+            [sys.executable, str(CI), "fast"], cwd=tmp_path,
+            env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+                 "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == success
+        if success:
+            assert "passed_ids_sha256" in result.stdout
+
+
+def test_protected_checks_and_no_event_path_filter():
+    import yaml
+
+    # Byte equality against the accepted integration belongs to external
+    # release review. This test also runs in isolated instrumentation pilots
+    # with the same public check and event contracts.
+    assert sorted(f.name for f in (ROOT / ".github/workflows").glob("*.yml")) == [
+        "ml4t-research.yml", "package-imports.yml", "tests.yml",
+    ]
+    names = {}
+    for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        triggers = workflow[True]  # YAML 1.1 "on"
+        assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
+        if filename == "tests.yml":
+            assert workflow["concurrency"] == {
+                "group": "tests-${{ github.workflow }}-${{ github.ref }}",
+                "cancel-in-progress": True,
+            }
+        else:
+            assert "concurrency" not in workflow
+        assert workflow["permissions"] == {"contents": "read"}
+        for job in workflow["jobs"].values():
+            assert "if" not in job
+            names[job["name"]] = job["runs-on"]
+    assert names == {
+        "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "macos-latest",
+        "fast suite with ML4T research dependencies": "ubuntu-latest",
+        "Python imports (${{ matrix.install }})": "ubuntu-latest", "ruff": "ubuntu-latest",
+    }
+
+
+def test_off_dag_ml4t_probe_uses_stock_pip_environment_and_junit(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
+        (tmp_path / f"{module}.py").write_text(
+            "import os\n"
+            "def test_stock_shell():\n"
+            "    assert os.environ['PYTHONPATH'] == 'src'\n"
+            "    assert os.environ['PYTHONDONTWRITEBYTECODE'] == '1'\n"
+        )
+    result = subprocess.run(
+        [sys.executable, str(CI), "ml4t"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTHON": str(tmp_path / "wrong-python"), "PYTEST_WORKERS": "0"},
+        check=True, capture_output=True, text=True,
+    )
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["passed"] == 2 and not receipt["skipped"]
+
+
+@pytest.fixture
+def receipt_checkout(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "fixture")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(CI, scripts / "ci.py")
+    testfile = tmp_path / "test_import_boundaries.py"
+    testfile.write_text("def test_expected(): pass\n")
+    (tmp_path / "README.md").write_text("tracked input\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic exact source")
+    return testfile
+
+
+def exact_probe(path, lane, script=None):
+    env = exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA=git(path, "rev-parse", "HEAD"),
+                            PYTEST_XDIST_AUTO_NUM_WORKERS="1")
+    return subprocess.run(
+        [sys.executable, "-I", str(script or path / "scripts/ci.py"), lane],
+        cwd=path, env=env, capture_output=True, text=True,
+    )
+
+
+@pytest.mark.parametrize("change", ("clean", "body", "staged", "hidden", "foreign-tool"))
+def test_exact_receipt_is_bound_to_checked_out_inputs(tmp_path, receipt_checkout, change):
+    if change in ("body", "staged"):
+        # Same collected ID; even Git's assume-unchanged bit must not hide it.
+        if change == "body":
+            git(tmp_path, "update-index", "--assume-unchanged", receipt_checkout.name)
+        receipt_checkout.write_text("def test_expected(): assert False\n")
+        if change == "staged":
+            git(tmp_path, "add", receipt_checkout.name)
+    if change == "hidden":
+        (tmp_path / ".git/info/exclude").write_text("test_hidden.py\n")
+        (tmp_path / "test_hidden.py").write_text("def test_hidden(): pass\n")
+    result = exact_probe(tmp_path, "lint", CI if change == "foreign-tool" else None)
+    if change == "clean":
+        assert result.returncode == 0
+        assert json.loads(result.stdout)["source_verified"] is True
+    else:
+        assert result.returncode != 0
+        assert "no exact CI evidence" in result.stderr and not result.stdout
+
+
+def test_successful_pytest_cannot_emit_complete_receipt_after_input_changes(tmp_path, receipt_checkout):
+    receipt_checkout.write_text(
+        "from pathlib import Path\n"
+        "def test_expected(): Path('README.md').write_text('changed during test')\n"
+    )
+    git(tmp_path, "add", receipt_checkout.name)
+    git(tmp_path, "commit", "-qm", "synthetic test mutates exact input")
+    result = exact_probe(tmp_path, "fast")
+    assert result.returncode != 0 and "no exact CI evidence" in result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_low_risk_leaves_select_both_consumers(tmp_path, candidate):
+    decision = plan(tmp_path, candidate(
+        "src/prajna_core/data/indicators.py", "src/prajna_core/factor/trend.py",
+    ))
+    assert decision["eligible"]
+    assert {"tests/test_v2_factor_trend.py", "tests/test_v2_market_versions.py",
+            "tests/test_v2_universe_plan.py"} <= set(decision["selected"])
+
+
+def test_mode_change_is_not_a_documentation_edit(tmp_path, candidate):
+    (tmp_path / "README.md").chmod(0o755)
+    assert not plan(tmp_path, candidate("README.md"))["eligible"]
+
+
+def test_shadow_refuses_empty_consumers_even_when_a_boundary_passed(tmp_path, candidate):
+    (tmp_path / "tests/conftest.py").write_text("")
+    (tmp_path / "tests/test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "only boundary has tests")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    assert plan(tmp_path, env)["eligible"]
+    result = subprocess.run(
+        [sys.executable, str(tmp_path / "scripts/ci.py"), "fast"], cwd=tmp_path,
+        env=exact_fixture_env(**env, PYTEST_XDIST_AUTO_NUM_WORKERS="1"),
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "test_v2_define_cli" in result.stderr
+
+
+@pytest.mark.parametrize(("action", "ok"), [
+    ("all", True), ("skip", False), ("clip", False), ("fake_optional", False),
+])
+def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path, candidate, action, ok):
+    (tmp_path / "tests/conftest.py").write_text("")
+    for path in (tmp_path / "tests").glob("test_*.py"):
+        text = "def test_planned(): pass\n"
+        if path.name in {"test_ml4t_research_extra.py", "test_ml4t_decision_runtime_extra.py"}:
+            text = "import pytest\npytest.importorskip('ml4t.backtest')\n" + text
+            if action == "fake_optional":
+                text = "import pytest\npytest.skip('other', allow_module_level=True)\n"
+        if path.name == "test_v2_define_cli.py":
+            body = "import pytest; pytest.skip('consumer')" if action == "skip" else "pass"
+            text += f"def test_clipped(): {body}\n"
+        path.write_text(text)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic consumers")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    if action == "clip":
+        env["PYTEST_ADDOPTS"] = '-k "not clipped"'
+    result = subprocess.run(
+        [sys.executable, str(tmp_path / "scripts/ci.py"), "fast"], cwd=tmp_path,
+        env=exact_fixture_env(**env, PYTEST_XDIST_AUTO_NUM_WORKERS="1"),
+        capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == ok, result.stderr
+    if ok:
+        assert "mapped_ids_sha256" in result.stdout
+    elif action == "clip":
+        assert "overridden test inputs" in result.stderr and "passed_ids_sha256" not in result.stdout
+    else:
+        assert "mapped" in result.stderr
+
+
+def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, candidate):
+    decision = plan(tmp_path, candidate(".github/skills/prajna-data/SKILL.md"))
+    assert decision["eligible"] and decision["execute"] == "full"
+    assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
+            "tests/test_v2_sourced_packs.py", "tests/test_v2_standard_selection.py",
+            "tests/test_v2_standard_handoff.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])
+
+
+@pytest.mark.parametrize("lane", ["fast", "ml4t"])
+@pytest.mark.parametrize("subset", [False, True])
+def test_factor_skip_is_specific_to_linux_case_lane_and_reason(monkeypatch, lane, subset):
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    verify = runpy.run_path(str(CI))["verify_mapped_cases"]
+    module = "tests.test_v2_python_factor"
+    name = "test_wrong_dependency_closure_and_changed_payload_cannot_start_worker"
+    reason = "macOS restricted Discovery required"
+    case = ET.Element("testcase", classname=module, name=name)
+    skipped = ET.SubElement(case, "skipped", type="pytest.skip", message=reason)
+    scope = ({module}, [f"{module}::{name}"], set())
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(SystemExit, match="entirely skipped"):
+        verify(lane, scope, [case], subset=subset)
+    passed = ET.Element("testcase", classname=module, name="test_other_coverage")
+    scope[1].append(f"{module}::test_other_coverage")
+    verify(lane, scope, [passed, case], subset=subset)
+    for cases in ([passed], [passed, case, case]):
+        with pytest.raises(SystemExit, match="missing, extra or duplicated"):
+            verify(lane, scope, cases, subset=subset)
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify("mac", scope, [case], subset=subset)
+    skipped.set("type", "pytest.xfail")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    skipped.set("type", "pytest.skip")
+    skipped.set("message", "other")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    skipped.set("message", reason)
+    case.set("name", "test_other")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    case.set("name", name)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+
+
+def test_full_run_records_redacted_skip_types_and_reasons_without_a_mapping(tmp_path):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_container_executor.py").write_text(
+        "import pytest\n"
+        "def test_real_container_strategy_runs_discovery_and_records_boundary(): "
+        "pytest.skip('docker CLI is not installed')\n"
+        "def test_container_cannot_read_a_host_sentinel_or_open_a_network_socket(): "
+        "pytest.skip('docker CLI is not installed /private/secret')\n"
+        "def test_trusted_side_rejects_invalid_container_weights(): pytest.xfail('private-message')\n"
+    )
+    (tests / "test_ml4t_research_extra.py").write_text(
+        "import pytest\npytest.skip('/private/collection', allow_module_level=True)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["passed"] == 1
+    assert "private-message" not in result.stdout and "/private/" not in result.stdout
+    assert dict(zip(receipt["skipped"], receipt["skip_details"], strict=True)) == {
+        "tests.test_container_executor::test_real_container_strategy_runs_discovery_and_records_boundary":
+            ["pytest.skip", "docker_cli"],
+        "tests.test_container_executor::test_container_cannot_read_a_host_sentinel_or_open_a_network_socket":
+            ["pytest.skip", "unknown"],
+        "tests.test_container_executor::test_trusted_side_rejects_invalid_container_weights":
+            ["pytest.xfail", "unknown"],
+        "::tests.test_ml4t_research_extra": ["untyped", "unknown"],
+    }
+
+
+@pytest.mark.parametrize("ids", [[str(n) for n in range(33)], ["/private/case"]])
+def test_full_receipt_refuses_oversized_or_path_bearing_skip_ids(tmp_path, ids):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    (tmp_path / "test_optional.py").write_text(
+        f"import pytest\n@pytest.mark.parametrize('arg', {ids!r})\n"
+        "def test_case(arg): pytest.skip('private-message')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
+    assert "/private/case" not in result.stdout and "private-message" not in result.stdout
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_redacted_types_do_not_turn_unknowns_into_exemptions():
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    project = runpy.run_path(str(CI))["skip_detail"]
+    case = ET.Element("skipped", type="/private/type", message="macOS restricted Discovery required")
+    assert project(case) == ("unknown", "unknown")
+    case.set("type", "pytest.skip")
+    case.set("message", "runner image 'private-workstation' is not built")
+    assert project(case) == ("pytest.skip", "unknown")
+    case.set("message", "runner image 'prajnatrade-issue27-runner:local' is not built")
+    assert project(case) == ("pytest.skip", "docker_image")
+    missing = ET.Element("skipped", message="collection skipped")
+    missing.text = """('/private/path', 14, "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'")"""
+    assert project(missing) == ("untyped", "missing_ml4t")
+    missing.text += " unexpected suffix"
+    assert project(missing) == ("untyped", "unknown")
+
+
+def test_public_legacy_skip_reason_cannot_publish_a_private_parameter_id(tmp_path):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_legacy_etf_artifacts_cli.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('arg', ['CANARY_SENSITIVE_7'])\n"
+        "def test_historical_etf_artifacts_continue_on_current_cli(arg): "
+        "pytest.skip('Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
+    assert "CANARY_" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_identity_sets_are_strict_before_any_coverage_summary():
+    import runpy
+
+    verify = runpy.run_path(str(CI))["verify_case_ids"]
+    good = "tests.test_import_boundaries::test_boundary"
+    legacy = ("tests.test_legacy_etf_artifacts_cli::test_historical_etf_artifacts_continue_on_current_cli"
+              "[strict-close-discovery-replay]")
+    optional = "::tests.test_ml4t_research_extra"
+    verify("fast", [good], [legacy, optional])
+    for passing, skipped in (
+        ([good, good], []), ([good, "tests.test_case::"], []), ([good, "::test_case"], []),
+        ([good, "::"], []), ([good], ["::"]), ([good], [legacy, legacy]), ([good, legacy], [legacy]),
+        ([good], ["::tests.test_ml4t_other_extra"]), ([good], [legacy + "x"]),
+        ([good], [legacy.replace("legacy_etf_artifacts_cli", "other")]),
+    ):
+        with pytest.raises(SystemExit, match="unsafe"):
+            verify("fast", passing, skipped)
+    with pytest.raises(SystemExit, match="unsafe"):
+        verify("ml4t", [good], [optional])
