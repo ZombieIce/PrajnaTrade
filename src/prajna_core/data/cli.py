@@ -356,7 +356,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("capital", "Reconstruct market cap from known share events and unadjusted closes"),
                        ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
-                       ("minimal-etf", "Initialize selected ETFs from one package or inspect one version offline"),
+                       ("minimal-etf", "Acquire selected ETFs by date, import one package or inspect a pinned version"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
@@ -535,8 +535,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.add_argument("--version", required=True, action=root_option, help="Exact Market Data Version ID")
             continue
         if name == "minimal-etf":
-            command.add_argument("--symbol", action="append", required=True, help="ETF code; repeat for each fund")
-            source = command.add_mutually_exclusive_group(required=True)
+            from prajna_core.data.acquisition import add_options
+
+            source = add_options(command, root_option, selected_etfs_only=True)
             source.add_argument("--file", type=Path, action=_SingleSourceOption,
                                 help="Licensed daily package containing exactly these ETFs")
             source.add_argument("--version", action=_SingleSourceOption, help="Exact Market Data Version ID")
@@ -607,6 +608,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
+    acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command not in {"calendar", "diagnose", "financials"}:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
@@ -713,10 +715,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 if any(contains_root(root, args.file) for root in protected):
                     raise ValueError("Supply a daily package outside managed assets")
 
-            if args.command == "acquire-daily":
-                from prajna_core.data.acquisition import acquire_daily
+            if acquisition:
+                from prajna_core.data.acquisition import acquire_daily, acquire_selected_etfs
 
-                report = acquire_daily(roots, args)
+                acquire = acquire_selected_etfs if args.command == "minimal-etf" else acquire_daily
+                report = acquire(roots, args)
             elif args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates
 
@@ -750,7 +753,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 
-                report = minimal_etf(roots.data, args.symbol, args.file, args.sha256, args.version,
+                if any(v is not None for v in (args.start, args.end, args.synthetic_sdk, args.synthetic_sha256,
+                                                args.archive_reference, args.confirm_private_archive)):
+                    raise ValueError("Do not combine acquisition options with --file or --version")
+                report = minimal_etf(roots.data, args.symbols, args.file, args.sha256, args.version,
                                      source=args.source, license_reference=args.license_reference,
                                      expected_data_kind=args.expect_data_kind)
             elif args.command == "import-daily":
@@ -884,7 +890,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        if args.command == "acquire-daily":
+        if acquisition:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN

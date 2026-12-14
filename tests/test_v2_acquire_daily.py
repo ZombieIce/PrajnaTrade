@@ -2592,3 +2592,46 @@ def test_timeout_cleanup_count_must_fit_a_path_even_without_final_sdk_count(
     assert report["attempts"] == 1
     assert report["source_progress"] == [{"attempt": 1, "outcome": "timeout", **observation}]
     assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("response", ["observed", "rate_limit", "wrong_units", "extra_identity"])
+def test_minimal_by_code_only_uses_selected_etf_worker_and_fails_closed(
+    tmp_path, capsys, monkeypatch, response
+):
+    """Invented worker replies only. No user file, grant, live call or market evidence."""
+    import subprocess
+
+    plans = []
+
+    def controlled(argv, *, input, **kwargs):
+        plans.append(json.loads(input)["plan"])
+        tables = _invented()
+        if response == "wrong_units":
+            tables["bars"][FUNDS[0]]["rows"][0][7] = "1"  # lots masquerading as units
+        if response == "extra_identity":
+            tables["directory"]["sh.600000"] = tables["directory"][FUNDS[0]]
+        output = (
+            b'{"error":"rate_limit","requests":1}\n'
+            if response == "rate_limit"
+            else _worker_output(input, json.dumps(tables).encode(), requests=7)
+        )
+        return subprocess.CompletedProcess(argv, 0, output, stderr=b"private worker detail")
+
+    _controlled_worker(monkeypatch, controlled)
+    result = data_report(
+        tmp_path, capsys, "minimal-etf", "--symbol", "511260", "--symbol", "518880",
+        "--symbol", "513300", *WINDOW, "--execute",
+        code=3 if response in ("observed", "rate_limit") else 2,
+    )
+    assert len(plans) == 1 and plans[0]["codes"] == FUNDS
+    assert plans[0]["upstream"] == "exact_etfs" and plans[0]["fixture_sha256"] is None
+    if response == "observed":
+        assert result["requests"] == 7 and result["reason"] == "archive_permission_required"
+        assert result["securities"]["511260"]["first_quote"] == DATES[0]
+    elif response == "rate_limit":
+        assert result["status"] == "paused" and result["reason"] == response
+        assert "securities" not in result and "coverage" not in result
+    else:
+        assert result == {"stage": "minimal-etf", "status": "error", "error": "normalization_rejected"}
+    assert "private worker detail" not in json.dumps(result)
+    assert not (tmp_path / "PrajnaData").exists()

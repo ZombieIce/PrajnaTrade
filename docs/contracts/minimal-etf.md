@@ -1,5 +1,84 @@
 # Minimal ETF initialization (#225)
 
+## Start with ETF codes and dates
+
+Use the installed operator CLI from a trusted platform environment. No
+strategy, supplier file, checksum, catalog or main-board download is needed.
+Install the [optional source extra and read its limits](acquire-daily.md)
+before an authorized network request. A dry run from an empty workspace:
+
+```bash
+ws=$(mktemp -d)
+ws=$(cd "$ws" && pwd -P)
+funds() {
+    prajna-data minimal-etf --workspace "$ws" \
+        --symbol 511260 --symbol 513300 --symbol 518880 \
+        --start 2024-04-29 --end 2024-04-30 "$@"
+}
+funds --preview
+```
+
+This pins the same plan as `acquire-daily --asset etf --profile minimal`
+for those symbols and dates. Both dates are required and inclusive,
+through yesterday in Shanghai. Select 1–16 distinct supported ETFs and
+at most 366 calendar days. These three ETFs cost an estimated seven
+data queries per attempt (calendar plus identity and history per ETF),
+not a market directory. Preview makes zero requests. `--check-isolation`
+only probes local worker isolation on native macOS.
+
+- **Access:** Check the plan, source terms, limits and authorization
+  including [the ETF transport retry policy](acquire-daily.md). Only
+  then replace `--preview` with `--execute`. No archive by default.
+  A validated transfer without retention rights exits 3 with
+  `partial / archive_permission_required`. Only the operator sees
+  per-code first/last dates, missing, zero-volume and suspended dates
+  plus units and the acquisition summary. No raw rows, source response
+  hashes, receipts or version. No verified transfer means no per-code
+  coverage. Report a source pause or partial result; do not loop.
+- **Publication:** Only with independently verified rights to archive
+  the SDK results, normalized data and receipts, also pass
+  `--archive-reference <nonsecret-license-id> --confirm-private-archive <plan_id>`.
+  The ID is from that exact preview, not a license. No daily rows
+  leaves a partial report, not a publication. On success, the operator
+  reads the newly pinned version (or a verified exact reuse) to produce
+  `securities` below. `receipt_id` identifies the unmodified acquisition
+  receipt, not this additional display. `recorded` can include gaps.
+- **Offline:** Repeat the same request and valid archive pins with
+  `--offline` instead of `--execute`. An exact hit verifies the original
+  acquisition with zero requests; a miss stays partial, damage is
+  rejected. For a subset, use the separate `--version` read below.
+  Do not mix acquisition and local file/version options. Source rejections
+  use [bounded error codes](acquire-daily.md) with stage `minimal-etf`.
+
+### Offline synthetic acquisition and handoff
+
+From the checkout, use the function above and the existing
+[invented SDK response](../../examples/sdk-daily-synthetic.json). The
+test digest and grant below are **synthetic only**. Do not substitute
+them for real permissions. No provider is contacted.
+
+```bash
+fixture=08b77a51cf1f23cab5a49cb39b33160a00664087b523837e7c1c7b9fe0954e16
+sample() { funds --synthetic-sha256 "$fixture" "$@"; }
+plan=$(sample --preview | python -c 'import json,sys; print(json.load(sys.stdin)["plan_id"])')
+approved_sample() {
+    sample --archive-reference fixture-v1 --confirm-private-archive "$plan" "$@"
+}
+approved_sample --execute --synthetic-sdk examples/sdk-daily-synthetic.json
+version=$(approved_sample --offline | python -c 'import json,sys; print(json.load(sys.stdin)["version_id"])')
+prajna-data diagnose --workspace "$ws" --version "$version" \
+    --symbols 511260 --fields etf_close --purpose decision
+```
+
+Expect six synthetic bars and a single version for all three funds,
+not historical decision-time evidence. The tests also remove quotes,
+inject a suspension and a reported zero, and reject incompatible units,
+foreign identities and damaged evidence. The implementation reuses
+#319 acquisition and #224 publication and reads, adding the missing
+per-fund coverage handoff, not a new adapter, cache or dependency.
+
+## Offline local import
+
 Use the operator CLI without a strategy or network. Start with an **invented
 sample** from the checkout. The dates, prices and statuses below are not
 historical claims about the named ETFs.
@@ -67,8 +146,6 @@ with one lot without conversion fails. No tolerance, rescaling or gap fill.
 On error check the reason, correct the package and verify its new digest.
 `recorded` does not certify market data, PIT availability or Validation.
 
-No new dependency. The operator join adds per-ETF coverage absent from
-version counts; it uses the existing calendar cutoff and verified version
-reader, not another provider or store. Run
-`scripts/test.sh tests/test_v2_minimal_etf.py -q` for offline synthetic
-checks. Real local, online and human acceptance are separate.
+With the current checkout installed, run
+`scripts/test.sh tests/test_v2_minimal_etf.py tests/test_v2_acquire_daily.py -k minimal -q`
+for focused offline synthetic checks. Real local, online and human acceptance are separate.

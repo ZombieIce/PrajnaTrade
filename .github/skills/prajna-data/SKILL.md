@@ -105,8 +105,21 @@ changes from time-gated values. Never replace the original, pass revised
 rows to a worker, or rerun Validation or Shadow implicitly. See the
 [synthetic correction](../../../docs/contracts/daily-revisions.md).
 
-For **Minimal ETF** initialization use `prajna-data minimal-etf --workspace
-<outer> --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
+For **Minimal ETF** initialization from an empty workspace, run
+`prajna-data minimal-etf --workspace <outer> --symbol 511260 --symbol 513300
+--symbol 518880 --start 2024-04-29 --end 2024-04-30 --preview` with the
+requested codes and dates. No main-board query or operator-supplied file.
+Show plan, scope and estimate. Check access rights, rate limits and
+[retry policy](../../../docs/contracts/acquire-daily.md) before replacing
+`--preview` with `--execute`. With no archival grant, report only transient
+coverage or blockers; never claim publication. Only with independently
+verified private retention rights add `--archive-reference <license-id>
+--confirm-private-archive <plan_id>`. Use the same pins and scope with
+`--offline` for exact reuse. Do not invent permissions or retry pauses.
+Pass a recorded version to `diagnose --version`; keep the report private.
+
+Alternatively use `prajna-data minimal-etf --workspace <outer>
+--symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must
 contain exactly that selection. Apply the same real/replay source, license
 and kind pins as manual daily import. For offline reuse replace the file, pins and hash

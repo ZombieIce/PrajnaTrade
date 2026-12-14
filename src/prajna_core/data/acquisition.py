@@ -24,17 +24,27 @@ from prajna_core.data.market_versions import (
     import_pack,
     source_assurance,
 )
+from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
 from prajna_core.workspace.roots import contains_root
 
 
-def add_options(command, once):
+def add_options(command, once, *, selected_etfs_only=False):
     command.allow_abbrev = False
     for name in ("--start", "--end"):
-        command.add_argument(name, action=once, required=True, help="Inclusive Shanghai date")
-    command.add_argument("--asset", action=once, choices=("stock", "etf"), required=True)
-    command.add_argument(
-        "--profile", action=once, choices=("minimal", "standard", "full"), required=True
-    )
+        command.add_argument(name, action=once, required=not selected_etfs_only,
+                             help="Inclusive Shanghai date (required for acquisition)")
+    if selected_etfs_only:
+        command.set_defaults(asset="etf", profile="minimal", market=None)
+        command.add_argument("--symbol", action="append", dest="symbols", metavar="SYMBOL", required=True,
+                             help="ETF code; repeat for each fund")
+    else:
+        command.add_argument("--asset", action=once, choices=("stock", "etf"), required=True)
+        command.add_argument(
+            "--profile", action=once, choices=("minimal", "standard", "full"), required=True
+        )
+        scope = command.add_mutually_exclusive_group(required=True)
+        scope.add_argument("--symbols", nargs="+", action=once)
+        scope.add_argument("--market", choices=("cn_main_board",), action=once)
     command.add_argument(
         "--synthetic-sdk", type=Path, action=once, help="Invented local result sets only"
     )
@@ -47,12 +57,28 @@ def add_options(command, once):
         action=once,
         help="Plan ID covering SDK and normalized archives",
     )
-    scope = command.add_mutually_exclusive_group(required=True)
-    scope.add_argument("--symbols", nargs="+", action=once)
-    scope.add_argument("--market", choices=("cn_main_board",), action=once)
     mode = command.add_mutually_exclusive_group(required=True)
-    for action in ("preview", "execute", "offline", "check-isolation"):
-        mode.add_argument("--" + action, dest="mode", action="store_const", const=action)
+    for action, description in (
+        ("preview", "Estimate scope without requesting data"),
+        ("execute", "Collect the selected scope; no retention without an archive grant"),
+        ("offline", "Verify and reuse only an exact authorized acquisition"),
+        ("check-isolation", "Probe the source sandbox on loopback, without a provider request"),
+    ):
+        mode.add_argument("--" + action, dest="mode", action="store_const", const=action, help=description)
+    return mode
+
+
+def acquire_selected_etfs(roots, args):
+    """Run the same source plan, then consume only its exact verified publication."""
+    if any(v is not None for v in (args.source, args.license_reference, args.expect_data_kind, args.sha256)):
+        raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+    report = acquire_daily(roots, args, include_etf_gaps=True)
+    if args.mode == "check-isolation":
+        return report
+    if report["status"] == "recorded":
+        pinned = minimal_etf(roots.data, args.symbols, None, None, report["version_id"])
+        return {**report, **pinned}
+    return {**report, "scope": "minimal_etf"}
 
 
 def _code(symbol):
@@ -200,7 +226,7 @@ def _inspect(plan, raw, collected, *, successful_requests=None):
         raise
 
 
-def acquire_daily(roots, args):
+def acquire_daily(roots, args, *, include_etf_gaps=False):
     """A producer for exactly one daily shard, not Standard/Full completeness."""
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
@@ -250,10 +276,11 @@ def acquire_daily(roots, args):
             "attempt": report["attempts"], "outcome": "transferred", "last_observation": None,
         }
     report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
-    if not license_info:
-        return {**report, "status": "partial", "reason": "archive_permission_required"}
-    if not candidate["daily"]:
-        return {**report, "status": "partial", "reason": "no_publishable_daily_rows"}
+    if not license_info or not candidate["daily"]:
+        if include_etf_gaps and plan["asset"] == "etf":
+            report.update(securities=transient_etf_gaps(candidate), units=plan["units"])
+        reason = "archive_permission_required" if not license_info else "no_publishable_daily_rows"
+        return {**report, "status": "partial", "reason": reason}
     candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
     check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
     normalized = canonical_json(candidate).encode("ascii")
