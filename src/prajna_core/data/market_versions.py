@@ -205,6 +205,14 @@ def _version_header(lake: Path, version_id: str) -> dict:
     return manifest
 
 
+def read_daily_version_header(data_root: Path, version_id: str) -> dict:
+    """Read only daily metadata for authorization; never read a bound payload."""
+    manifest = _version_header(market_lake(data_root), version_id)
+    if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
 def _verify_payload(lake, manifest):
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _verify(lake, "daily_sources", source)

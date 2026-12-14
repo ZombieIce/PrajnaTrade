@@ -1,6 +1,7 @@
 """No-catalog Standard planning, governed acquisition and exact offline replay."""
 
 from argparse import Namespace
+from datetime import UTC, datetime
 
 from prajna_core.contracts.acquisition import AcquisitionRejected
 from prajna_core.contracts.acquisition_budget import SharedAcquisitionBudget
@@ -11,6 +12,7 @@ from prajna_core.data.acquisition import (
     plan_archive_permission,
     read_minimal_etf_handoff,
 )
+from prajna_core.data.daily_package import check_publication_origin
 from prajna_core.data.market_versions import (
     ConcurrentMarketAcquisition,
     MarketObjectIntegrityError,
@@ -65,9 +67,14 @@ def _native_args(args):
 def _permission(report, grant):
     if grant is None:
         return None
-    return plan_archive_permission(
+    permission = plan_archive_permission(
         report, Namespace(archive_reference=grant, confirm_private_archive=report["plan_id"], mode="execute")
     )
+    check_publication_origin({
+        "source": report["plan"]["source"], "license": permission, "data_kind": report["data_kind"],
+        "collected_at": datetime.now(UTC).isoformat(),
+    }, report["data_kind"])
+    return permission
 
 
 def _plan(roots, args):
@@ -154,11 +161,12 @@ def _etf_report(result):
 def _offline(roots, key, identity, component, symbols):
     if identity is None:
         return _blocked("exact_reference_required")
+    expected = {"expected_plan_id": component["plan_id"], "expected_retention": component["archive"]}
     try:
         if key == "daily":
-            result = read_daily_range(roots, identity, allow_partial=True)
+            result = read_daily_range(roots, identity, allow_partial=True, **expected)
         else:
-            result = read_minimal_etf_handoff(roots, identity)
+            result = read_minimal_etf_handoff(roots, identity, **expected)
         if result["plan_id"] != component["plan_id"] or result["retention"] != component["archive"]:
             raise ValueError("Wrong source plan or grant")
         if key == "daily":

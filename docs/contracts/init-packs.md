@@ -368,7 +368,9 @@ agreement prohibit this publication path.
   verify legal rights or expiry. Only use an independently verified,
   current permission for every published input. Offline verification
   reopens the exact stock collection/ETF acquisition with the original
-  scope, source clock, package grant and bytes. Missing, damaged,
+  scope, source clock, package grant and bytes. Check typed metadata
+  and the requested grant and scope before reading any market payload
+  for that package. Missing, damaged,
   lookalike or differently authorized references stay partial. Nothing
   contacts a provider, changes historical objects, looks up a newer
   version, or attributes a healthy sibling's evidence to an invalid input.

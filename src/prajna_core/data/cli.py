@@ -958,7 +958,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        if acquisition or (args.command == "init-packs" and args.source):
+        sourced_run = args.command == "init-packs" and (args.source or (
+            args.standard_source and args.standard_transport and args.execute
+        ))
+        if acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN

@@ -23,7 +23,7 @@ from prajna_core.data.market_versions import (
     archive_pack_receipt,
     archived_pack,
     import_pack,
-    read_version_manifest,
+    read_daily_version_header,
     source_assurance,
 )
 from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
@@ -250,9 +250,9 @@ def read_acquired_daily(roots, args, *, board_range=None):
     return _acquire_daily(roots, args, write_receipt=False, board_range=board_range)
 
 
-def read_minimal_etf_handoff(roots, version):
+def read_minimal_etf_handoff(roots, version, *, expected_plan_id=None, expected_retention=None):
     """Replay an exact Minimal acquisition, not a local or lookalike price version."""
-    manifest = read_version_manifest(roots.data, version)
+    manifest = read_daily_version_header(roots.data, version)
     try:
         handoff = manifest["acquisition"]
         plan = handoff["plan"]
@@ -260,6 +260,9 @@ def read_minimal_etf_handoff(roots, version):
                 or plan["asset"] != "etf" or plan["profile"] != "minimal"
                 or plan["upstream"] != "exact_etfs" or plan["market"] is not None):
             raise ValueError("Expected an approved Minimal ETF acquisition")
+        if ((expected_plan_id is not None and handoff["plan_id"] != expected_plan_id)
+                or (expected_retention is not None and manifest["license"] != expected_retention)):
+            raise ValueError("Minimal ETF acquisition is outside the requested source plan or grant")
         args = Namespace(
             asset="etf", profile="minimal", market=None, mode="offline", synthetic_sdk=None,
             symbols=[code.split(".", 1)[1] for code in plan["codes"]],

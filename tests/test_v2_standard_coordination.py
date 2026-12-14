@@ -87,6 +87,35 @@ def test_opted_in_does_not_run_an_unlicensed_stock_sibling(tmp_path, capsys, mon
     assert result["requests"] == 3 and not lake_files(tmp_path / "PrajnaData")
 
 
+@pytest.mark.parametrize("phase", ["preview", "execute"])
+def test_opted_in_quarantine_is_refused_before_the_other_leg_can_run(tmp_path, capsys, monkeypatch, phase):
+    from prajna_core.data import acquisition, standard_plan
+
+    monkeypatch.setattr(acquisition, "collect_sdk", _deny)
+    monkeypatch.setattr(standard_plan, "SharedAcquisitionBudget", _deny)
+    args = (*_real_args("--stock-archive-reference", "declared-stock-test",
+                        "--etf-archive-reference", "QuArAnTiNeD"), *_TRANSPORT)
+    flags = ("--preview",) if phase == "preview" else ("--execute", "--confirm-private-archive", "1" * 64)
+    assert data_report(tmp_path, capsys, *args, *flags, code=2)["status"] == "error"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_opted_in_unexpected_worker_error_does_not_emit_private_path(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import acquisition
+
+    canary = "/private/synthetic-canary/never-include"
+
+    def denied(*_args, **_kwargs):
+        raise PermissionError(canary)
+
+    monkeypatch.setattr(acquisition, "collect_sdk", denied)
+    args = (*_real_args("--stock-archive-reference", "declared-stock-test"), *_TRANSPORT)
+    plan = data_report(tmp_path, capsys, *args, "--preview")
+    result = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"], code=2)
+    assert result["status"] == "error" and result["error"] == "unknown"
+    assert canary not in str(result)
+
+
 @pytest.mark.parametrize("scenario", ["logout_stop", "wire_overrun"])
 def test_opted_in_actual_dispatch_stops_both_native_producers_on_inherited_test_wire(
         tmp_path, capsys, monkeypatch, scenario):
