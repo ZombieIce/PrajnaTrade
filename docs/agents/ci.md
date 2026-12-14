@@ -102,6 +102,17 @@ logs. Only reuse identical complete successful evidence for the same tested SHA,
 baseline, workflows, environment and coverage. Missing metadata is not a match.
 The API's PR head alone is insufficient.
 
+All three pytest lanes emit `skip_details`, one [type, reason category] pair
+per `skipped` ID in the same order, including unmapped full runs. Never log
+the raw JUnit skip message, text, arbitrary type or path in the receipt.
+At most 32 unique path-free skip IDs (200 safe characters each); oversize or
+ambiguous ID sets fail rather than truncate. Compare **by ID**, not execution
+order. Collection skips have no pytest type (`untyped`). These observations
+do not authorize any additional skip. An `unknown`, missing or differing detail
+blocks pilot equivalence and release evidence reuse even if pytest succeeded.
+Past ID-only receipts have **no** observed reason or type; never backfill them
+from the current code or a later run.
+
 On failure, record the first failing job, step/test and affected paths in the
 #317 index and review ticket. Stop affected merges immediately; if impact is
 unclear, stop all merges relying on that baseline. Prioritize a reviewed repair

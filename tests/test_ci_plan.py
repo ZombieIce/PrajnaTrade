@@ -285,3 +285,69 @@ def test_factor_skip_is_specific_to_linux_case_lane_and_reason(monkeypatch, lane
     monkeypatch.setattr(sys, "platform", "darwin")
     with pytest.raises(SystemExit, match="unexpected mapped skip"):
         verify(lane, scope, [case], subset=subset)
+
+
+def test_full_run_records_redacted_skip_types_and_reasons_without_a_mapping(tmp_path):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    (tmp_path / "test_optional.py").write_text(
+        "import pytest\n"
+        "def test_case(): pytest.skip('macOS restricted Discovery required')\n"
+        "def test_private(): pytest.skip('macOS restricted Discovery required /private/secret')\n"
+        "def test_unexpected_failure(): pytest.xfail('private-message')\n"
+    )
+    (tmp_path / "test_collection.py").write_text(
+        "import pytest\npytest.skip('/private/collection', allow_module_level=True)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    assert receipt["passed"] == 1
+    assert "private-message" not in result.stdout and "/private/" not in result.stdout
+    assert dict(zip(receipt["skipped"], receipt["skip_details"], strict=True)) == {
+        "test_optional::test_case": ["pytest.skip", "macos_discovery"],
+        "test_optional::test_private": ["pytest.skip", "unknown"],
+        "test_optional::test_unexpected_failure": ["pytest.xfail", "unknown"],
+        "::test_collection": ["untyped", "unknown"],
+    }
+
+
+@pytest.mark.parametrize("ids", [[str(n) for n in range(33)], ["/private/case"]])
+def test_full_receipt_refuses_oversized_or_path_bearing_skip_ids(tmp_path, ids):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    (tmp_path / "test_optional.py").write_text(
+        f"import pytest\n@pytest.mark.parametrize('arg', {ids!r})\n"
+        "def test_case(arg): pytest.skip('private-message')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
+    assert "/private/case" not in result.stdout and "private-message" not in result.stdout
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_redacted_types_do_not_turn_unknowns_into_exemptions():
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    project = runpy.run_path(str(CI))["skip_detail"]
+    case = ET.Element("skipped", type="/private/type", message="macOS restricted Discovery required")
+    assert project(case) == ("unknown", "unknown")
+    case.set("type", "pytest.skip")
+    case.set("message", "runner image 'private-workstation' is not built")
+    assert project(case) == ("pytest.skip", "unknown")
+    case.set("message", "runner image 'prajnatrade-issue27-runner:local' is not built")
+    assert project(case) == ("pytest.skip", "docker_image")
+    missing = ET.Element("skipped", message="collection skipped")
+    missing.text = """('/private/path', 14, "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'")"""
+    assert project(missing) == ("untyped", "missing_ml4t")
+    missing.text += " unexpected suffix"
+    assert project(missing) == ("untyped", "unknown")

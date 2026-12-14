@@ -147,6 +147,28 @@ LINUX_SKIPS = {
 }
 
 
+MISSING_ML4T = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
+SKIP_REASONS = {
+    "macOS restricted Discovery required": "macos_discovery",
+    "macOS bootstrap failure simulation": "macos_bootstrap",
+    "Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.": "legacy_source",
+    "runner image 'prajnatrade-issue27-runner:local' is not built": "docker_image",
+    "docker CLI is not installed": "docker_cli",
+    "Docker/Colima daemon is unavailable": "docker_daemon",
+}
+
+
+def skip_detail(skip):
+    """Telemetry only. Never copy runner paths, free text or arbitrary types."""
+    kind = skip.get("type")
+    if kind == "pytest.skip":
+        return kind, SKIP_REASONS.get(skip.get("message"), "unknown")
+    if kind is None and skip.get("message") == "collection skipped":
+        missing = (skip.text or "").endswith(f', "{MISSING_ML4T}")')
+        return "untyped", "missing_ml4t" if missing else "unknown"
+    return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
+
+
 def expected_cases(lane, marker, selected):
     """Collect separately, so the execution cannot certify its own omissions."""
     names = {Path(path).stem.removeprefix("test_") for path in selected}
@@ -188,9 +210,8 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
             continue  # A shadow full run also executes the unselected files.
         skip = case.find("skipped")
         if skip is not None:
-            missing_extra = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
             if (name in optional and skip.get("message") == "collection skipped"
-                    and (skip.text or "").endswith(f', "{missing_extra}")')):
+                    and (skip.text or "").endswith(f', "{MISSING_ML4T}")')):
                 exempt.append(name)
                 continue
             if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
@@ -231,20 +252,29 @@ def run_tests(lane, decision):
         cases = ET.parse(report).findall(".//testcase")
     passing = []
     skipped = []
+    details = []
     for case in cases:
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
             print("First reported failure:", json.dumps(name), file=sys.stderr)
             raise SystemExit(code or 1)
-        (passing if case.find("skipped") is None else skipped).append(name)
+        skip = case.find("skipped")
+        if skip is None:
+            passing.append(name)
+        else:
+            skipped.append(name)
+            details.append(skip_detail(skip))
     if code:
         raise SystemExit(code)
+    if (len(skipped) > 32 or len(set(skipped)) != len(skipped)
+            or any(not re.fullmatch(r"[a-zA-Z0-9_.:\[\]-]{1,200}", name) for name in skipped)):
+        raise SystemExit("unsafe skip evidence")
     if audit:
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     if not passing:
         raise SystemExit("no passing tests")
     print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
-                          skipped=skipped)), flush=True)
+                          skipped=skipped, skip_details=details)), flush=True)
     # A green job must exercise its distinguishing boundary, even on small PRs.
     required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
                 "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
