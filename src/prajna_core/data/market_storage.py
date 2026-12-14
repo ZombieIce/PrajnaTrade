@@ -162,6 +162,13 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 accepted.add(require("pack_receipts", receipt["approval_id"]))
             if receipt.get("scope") == "membership_publication_v1":
                 require("universe_sources", receipt["snapshot_id"])
+            if receipt.get("scope") == "standard_input_handoff_v1":
+                plan = receipt["plan"]
+                require("pack_receipts", plan["selected_standard"])
+                for shard in plan["stock_shards"]:
+                    require("pack_receipts", shard["event_version"])
+                    ids.update((shard["version_id"], shard["report_version"]))
+                ids.update(item["version_id"] for item in plan["etf_prices"])
             if receipt.get("scope") == "selected_standard_references_v1":
                 plan = receipt["plan"]
                 require("pack_receipts", plan["stock"]["version"])

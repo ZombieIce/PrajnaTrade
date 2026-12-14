@@ -768,7 +768,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 ))
                 initialize = compose_references if compose else initialize_packs
                 selection = args.stock_reference is not None or args.selected_standard_version is not None
-                if selection:
+                if args.publish_standard is not None or args.standard_handoff_version is not None:
+                    from prajna_core.data.standard_handoff import initialize_standard_handoff
+
+                    initialize = initialize_standard_handoff
+                elif selection:
                     from prajna_core.data.standard_selection import initialize_selection
 
                     initialize = initialize_selection

@@ -338,7 +338,7 @@ def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, can
     assert decision["eligible"] and decision["execute"] == "full"
     assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
             "tests/test_v2_sourced_packs.py", "tests/test_v2_standard_selection.py",
-            "tests/test_workspace_setup.py"} <= set(decision["selected"])
+            "tests/test_v2_standard_handoff.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])
 
 
 @pytest.mark.parametrize("lane", ["fast", "ml4t"])

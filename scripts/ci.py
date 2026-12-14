@@ -30,6 +30,7 @@ GROUPS = {
     "sources": """
         v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
         v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs v2_standard_selection
+        v2_standard_handoff
         v2_action_publication v2_filing_publication v2_membership_publication v2_nav_publication
         v2_universe v2_universe_plan v2_factor_market
     """,
