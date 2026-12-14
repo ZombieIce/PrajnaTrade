@@ -6,6 +6,7 @@ the native worker's collection, deadline/packing or progress logic.
 """
 
 import json
+import os
 import socket
 import sys
 import time
@@ -69,8 +70,8 @@ def main():
             return self.rpc("query_trade_dates", **filters)
 
         def query_stock_basic(self, **filters):
-            if "code" not in filters:
-                filters.update(code="", code_name="")
+            filters.setdefault("code", "")
+            filters.setdefault("code_name", "")
             return self.rpc("query_stock_basic", **filters)
 
         def query_daily_history_k_AStock(self, **filters):
@@ -83,7 +84,8 @@ def main():
     worker._open_public = connect
     worker._restrict = lambda *_: None  # Native OS isolation is not claimed by this fixture.
     worker._provider = FixtureSDK
-    worker._main(sys.stdout.buffer, worker._Progress(sys.stderr.buffer))
+    with os.fdopen(os.dup(sys.stderr.fileno()), "wb", buffering=0) as progress:
+        worker._main(sys.stdout.buffer, worker._Progress(progress))
 
 
 if __name__ == "__main__":

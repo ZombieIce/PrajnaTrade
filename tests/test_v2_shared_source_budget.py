@@ -427,3 +427,20 @@ def test_installed_inherited_loopback_package_write_fault_is_not_a_shared_source
     fund.mode = "offline"
     assert read_acquired_daily(roots, fund)["version_id"] == result["version_id"]
     assert lake_files(roots.data) == healthy and budget.reserved_queries == 22
+
+
+def test_wrong_exact_archive_plan_consumes_no_budget_or_connection(monkeypatch, tmp_path):
+    from prajna_core.contracts.acquisition import AcquisitionRejected
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    transport = FixtureLoopback(monkeypatch, [])
+    roots = resolve_workspace(tmp_path)
+    stock = scoped_options(roots, "stock")
+    fund = scoped_options(roots, "etf")
+    stock.confirm_private_archive = fund.confirm_private_archive
+    budget = SharedAcquisitionBudget(31, 15)
+    with pytest.raises(AcquisitionRejected, match="permission_rejected"):
+        acquire_daily(roots, stock, shared_budget=budget)
+    assert budget.reserved_queries == 0 and budget.stop_reason is None
+    assert transport.finish() == [] and not lake_files(roots.data)
