@@ -438,6 +438,52 @@ prajna-data diagnose --workspace "$ws" --action-version "$a" --purpose review
   `scripts/test.sh tests/test_v2_action_publication.py tests/test_v2_daily_actions.py -q`.
   No real local, live or human evidence claimed.
 
+## Full component: bound reported ETF unit NAV
+
+Use an **already authorized, committed** Minimal ETF source version and a
+separately authorized `cn-fields-v1/reported-nav-v1` input. A Minimal ETF
+zero-retention output, an arbitrary local price import, and the legacy NAV
+catalog version cannot substitute for the acquired version.
+
+```bash
+nav() {
+  prajna-data init-packs --workspace "$ws" --pack nav --local-etf-nav "$file" \
+    --directory-version "$price_version" --input-source "$source" \
+    --expect-data-kind "$kind" --archive-reference "$grant" --sha256 "$sha" "$@"
+}
+nav --preview
+nav --execute --confirm-private-archive "$plan_id"
+# Capture nav_version even though incomplete evidence returns exit 3.
+prajna-data init-packs --workspace "$ws" --pack nav --nav-version "$nav_version" --offline
+prajna-data diagnose --workspace "$ws" --nav-version "$nav_version" --fields etf_nav --purpose review
+```
+
+The NAV input must contain **one ETF**, at most 366 explicit natural dates,
+and match the pinned price version's identity, dates and corresponding
+exchange calendar. Include closed dates explicitly. Match acquisition and
+NAV data kinds; the sources and private rights are independently scoped.
+Source names and digests are not proof of entitlement: verify rights
+before archiving either input. Reported unit NAV is a positive decimal
+string in CNY/unit, with a declared availability timestamp no earlier
+than its observation session. Such a timestamp does not prove when the
+market actually received it.
+
+Review shows first/last reported observations and distinguishes missing
+NAV from missing price bars. One can exist without the other. Prices,
+trading/valuation signals and eligibility are not filled, revised,
+or inferred from NAV. ETF shares, size, tracking-index, conversion and
+dividend history remain unverified and unsupported. The output stays
+partial even if there are no gaps within the small selected interval.
+A prepared plan or a broken source, approval, acquisition or version
+cannot be reopened as a committed reference; see storage then restore
+exact evidence or approve a separately verified packet. No provider
+requests. The independent `--catalog` interface is unchanged.
+
+Offline synthetic regression:
+`scripts/test.sh tests/test_v2_nav_publication.py tests/test_v2_minimal_etf.py -q`.
+No actual provider, licensing proof, long-history, complete Full or
+manual acceptance claim.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

@@ -119,7 +119,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         }
     comparisons, acquisitions, claims = {}, {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
-    prepared, accepted, filing_plans, action_plans = {}, set(), {}, {}
+    prepared, accepted, filing_plans, action_plans, nav_plans = {}, set(), {}, {}, {}
 
     def bind(request_id, version_id):
         sha256_text(request_id, "acquisition request")
@@ -148,6 +148,13 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 require("universe_sources", receipt["action_sha256"])
                 accepted.add(require("pack_receipts", receipt["approval_id"]))
                 ids.add(receipt["directory_version"])
+            if receipt.get("scope") == "nav_input_approval_v1":
+                nav_plans[key.name] = receipt["plan_id"]
+                ids.add(receipt["plan"]["price_version"])
+            if receipt.get("scope") == "nav_publication_v1":
+                require("universe_sources", receipt["nav_sha256"])
+                ids.add(receipt["price"]["version_id"])
+                accepted.add(require("pack_receipts", receipt["approval_id"]))
             if receipt.get("scope") == "filing_input_approval_v1":
                 filing_plans[key.name] = receipt["plan_id"]
             if receipt.get("scope") == "filing_publication_v1":
@@ -209,6 +216,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
     return {
         "cycle_inputs": cycles, "comparison_inputs": comparisons, "acquisition_inputs": acquisitions,
         "pending_action_plans": sorted(action_plans[k] for k in action_plans.keys() - accepted),
+        "pending_nav_plans": sorted(nav_plans[k] for k in nav_plans.keys() - accepted),
         "pending_filing_plans": sorted(filing_plans[k] for k in filing_plans.keys() - accepted),
         "pending_share_plans": sorted(prepared[k] for k in prepared.keys() - accepted),
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
