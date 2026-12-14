@@ -1,0 +1,259 @@
+"""PrajnaTrade impact plan. No path, ref, or command is taken from PR text."""
+
+import argparse
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# Rollout requires a separate reviewed, full-CI policy change. No env override.
+ENABLE_L1 = False
+INTEGRATION = "codex/issue-218-v2"
+
+# Closed map of leaves. Shared writers, engine, capabilities, installation,
+# contracts, policy, fixtures and everything unknown intentionally default full.
+GROUPS = {
+    "always": """
+        ci_plan import_boundaries discovery_workspace v2_data_contracts
+        v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
+        ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
+    """,
+    "acquisition": "v2_minimal_etf v2_acquire_daily",
+    "sources": """
+        v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
+        v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs
+        v2_universe v2_universe_plan v2_factor_market
+    """,
+    "universe": "v2_universe v2_universe_plan v2_membership v2_capital v2_factor_alignment",
+    "factors": """
+        v2_factor_alignment v2_factor_expression v2_factor_labels v2_factor_market
+        v2_factor_operator_coverage v2_factor_registry v2_factor_returns v2_factor_trend
+        v2_python_factor v2_decision_runtime
+    """,
+    "strategy": "v2_define_cli v2_strategy_registry v2_decision_runtime v2_discovery_scan",
+    "validation": """
+        v2_formal_validation v2_observed_validation v2_governance
+        v2_shadow_account v2_shadow_update v2_replay_worker
+    """,
+    "skills": "workspace_setup v2_define_cli v2_knowledge",
+    "docs": "v2_define_cli",
+}
+
+LEAVES = {
+    "README.md": "docs",
+    "README.zh-CN.md": "docs",
+    "src/prajna_core/data/indicators.py": "sources",
+    "tests/test_v2_indicators.py": "sources",
+    "tests/test_v2_universe.py": "universe",
+    "src/prajna_core/factor/trend.py": "factors",
+    "tests/test_v2_factor_trend.py": "factors",
+    "tests/test_v2_define_cli.py": "strategy",
+    "tests/test_v2_governance.py": "validation",
+}
+for skill, scope in {
+    "define": "strategy", "discovery": "strategy", "factor": "factors",
+    "universe": "universe", "data": "sources acquisition", "retro": "skills",
+    "validation": "validation", "shadow": "validation",
+}.items():
+    LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], encoding="utf-8")
+
+
+def plan():
+    base = os.getenv("CI_BASE", "")
+    head = os.getenv("CI_HEAD", "")
+    tested = os.getenv("GITHUB_SHA", "")
+    result = dict(base=base, head=head, tested=tested, eligible=False, execute="full",
+                  selected=["all"], omitted=[], changes={})
+    if os.getenv("CI_FORCE_FULL") == "true":
+        return dict(result, reason="reviewer requested full")
+    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != INTEGRATION:
+        return dict(result, reason="not an integration feature PR")
+    try:
+        if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
+            return dict(result, reason="missing candidate identity")
+        if git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
+            return dict(result, reason="checkout is not the exact merge pair")
+        git("merge-base", "--is-ancestor", base, head)
+        if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
+            return dict(result, reason="candidate differs from tested tree")
+        raw = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                  "--ignore-submodules=none", base, tested, "--")
+        parts = raw.split("\0")
+        if not raw or parts.pop() or len(parts) % 2:
+            return dict(result, reason="empty or incomplete diff")
+        changes = {}
+        for status, name in zip(parts[::2], parts[1::2], strict=True):
+            regular = status.startswith(":100644 100644 ") and status.endswith(" M")
+            changes[name] = LEAVES.get(name, "full") if regular else "full"
+        result["changes"] = changes
+        if "full" in changes.values():
+            return dict(result, reason="structural, high-risk or unknown change")
+        groups = {"always", *" ".join(changes.values()).split()}
+        selected = {f"tests/test_{name}.py" for group in groups for name in GROUPS[group].split()}
+        tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
+        inventory = {p for p in tests if Path(p).match("test_*.py")}
+        if not selected or not selected <= inventory:
+            return dict(result, reason="missing test mapping")
+        return dict(result, eligible=True, execute="selected" if ENABLE_L1 else "full",
+                    reason="mapped leaf" if ENABLE_L1 else "shadow only",
+                    selected=sorted(selected), omitted=sorted(inventory - selected))
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
+        return dict(result, reason="incomplete baseline, graph, mapping or diff")
+
+
+def digest(values):
+    return hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()
+
+
+def evidence(lane):
+    tested = os.getenv("GITHUB_SHA")
+    if tested and git("rev-parse", "HEAD").strip() != tested:
+        raise SystemExit("wrong checkout; no CI evidence")
+    packages = [f"{d.name}=={d.version}" for d in importlib.metadata.distributions()]
+    return dict(
+        lane=lane, run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+        workflow=os.getenv("GITHUB_WORKFLOW_SHA"), workflow_ref=os.getenv("GITHUB_WORKFLOW_REF"),
+        workflow_files=digest([hashlib.sha256(path.read_bytes()).hexdigest()
+                               for path in Path(".github/workflows").glob("*.yml")]),
+        os=os.getenv("RUNNER_OS"),
+        arch=os.getenv("RUNNER_ARCH"), image=os.getenv("ImageVersion"),
+        python=sys.version, packages_sha256=digest(packages),
+    )
+
+
+# A mixed module has obligations on BOTH lane families. Changes in marker
+# ownership require explicit review, not inference from a potentially empty run.
+MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
+MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_discovery_scan",
+         "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
+         "v2_strategy_registry", "workspace_setup"}
+EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
+
+
+def expected_cases(lane, marker, selected):
+    """Collect separately, so the execution cannot certify its own omissions."""
+    names = {Path(path).stem.removeprefix("test_") for path in selected}
+    required = names & (MAC_ONLY | MIXED) if lane == "mac" else names - MAC_ONLY
+    optional = set()
+    if lane != "ml4t" and importlib.util.find_spec("ml4t") is None:
+        optional = names & EXTRAS
+        required -= optional
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    if lane == "ml4t":
+        env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
+    out = subprocess.check_output(
+        [sys.executable, "-m", "pytest", "--collect-only", "--color=no", "-q", "-m",
+         marker, *selected], env=env, text=True,
+    )
+    modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
+    ids = []
+    for line in out.splitlines():
+        path, _, test = line.partition("::")
+        if path in modules and test:
+            ids.append(f"{modules[path]}::{test}")
+    collected = {name.partition("::")[0] for name in ids}
+    missing = {f"tests.test_{name}" for name in required} - collected
+    if missing or not ids or len(ids) != len(set(ids)):
+        raise SystemExit(f"empty, missing or duplicate mapped tests: {sorted(missing)}")
+    return set(modules.values()), ids, {f"::tests.test_{name}" for name in optional}
+
+
+def verify_mapped_cases(lane, scope, cases, *, subset):
+    modules, expected, optional = scope
+    actual = []
+    exempt = []
+    for case in cases:
+        module = case.get("classname", "")
+        name = module + "::" + case.get("name", "")
+        if not subset and (module or case.get("name")) not in modules:
+            continue  # A shadow full run also executes the unselected files.
+        skip = case.find("skipped")
+        if skip is not None:
+            missing_extra = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
+            if (name in optional and skip.get("message") == "collection skipped"
+                    and (skip.text or "").endswith(f', "{missing_extra}")')):
+                exempt.append(name)
+                continue
+            if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
+                    and name == "tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package"
+                    and skip.get("message") == "macOS bootstrap failure simulation"):
+                raise SystemExit(f"unexpected mapped skip: {name}")
+        actual.append(name)
+    if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
+        mismatch = set(expected + list(optional)) ^ set(actual + exempt)
+        raise SystemExit(f"missing, extra or duplicated mapped case evidence: {sorted(mismatch)[:5]}")
+    print(json.dumps(dict(mapped_ids_sha256=digest(expected), mapped=len(expected),
+                          optional_collection_skips=exempt)), flush=True)
+
+
+def run_tests(lane, decision):
+    paths = decision["selected"] if decision["execute"] == "selected" else []
+    marker = "isolation" if lane == "mac" else "not isolation"
+    audit = paths or (decision["selected"] if decision.get("eligible") else [])
+    if audit:
+        scope = expected_cases(lane, marker, audit)
+    if lane == "ml4t":
+        command = ["scripts/test.sh", "fast"]
+    else:
+        command = [sys.executable, "-m", "pytest", "-m", marker, "-n", "auto",
+                   "--dist", "worksteal", "-q", "--durations=25"]
+        if lane == "mac":
+            command.append("--maxprocesses=4")
+    with tempfile.TemporaryDirectory() as directory:
+        report = Path(directory) / "report.xml"
+        code = subprocess.call([*command, f"--junitxml={report}", *paths])
+        if not report.is_file():
+            raise SystemExit(code or "missing pytest report")
+        cases = ET.parse(report).findall(".//testcase")
+    passing = []
+    skipped = []
+    for case in cases:
+        name = case.get("classname", "") + "::" + case.get("name", "")
+        if case.find("failure") is not None or case.find("error") is not None:
+            print("First reported failure:", json.dumps(name), file=sys.stderr)
+            raise SystemExit(code or 1)
+        (passing if case.find("skipped") is None else skipped).append(name)
+    if code:
+        raise SystemExit(code)
+    if audit:
+        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
+    if not passing:
+        raise SystemExit("no passing tests")
+    print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
+                          skipped=skipped)), flush=True)
+    # A green job must exercise its distinguishing boundary, even on small PRs.
+    required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
+                "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
+    modules = {name.split("::")[0].split(".")[-1] for name in passing}
+    if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
+                                      for name in skipped):
+        raise SystemExit("missing or skipped required lane probes")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("lane", choices=["plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    lane = parser.parse_args().lane
+    decision = plan()
+    if lane == "plan":
+        print(json.dumps(decision, sort_keys=True))
+        return
+    print(json.dumps({**decision, **evidence(lane)}, sort_keys=True), flush=True)
+    if lane in ("fast", "mac", "ml4t"):
+        run_tests(lane, decision)
+
+
+if __name__ == "__main__":
+    main()

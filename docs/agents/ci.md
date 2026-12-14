@@ -1,0 +1,163 @@
+# #218 CI scheduling and review
+
+**Rollout: shadow only.** A mapped plan is **not** a successful run.
+`scripts/ci.py` reports what L1 would select but still executes **all** tests.
+No branch rules, release authority or business dependencies change. See the
+[observed baseline and pilot matrix](ci-baseline.md). The 1 / 2–5 / 10–20 minute
+L0/L1/L2 goals are observations to measure, never timeout or test-count budgets.
+
+## L0: before pushing
+
+Use a clean feature worktree based on current `origin/codex/issue-218-v2`.
+Install Python 3.12 and `.[test]`. Run the relevant public entry/consumer tests
+first, then Ruff and diff checks. For the selector itself:
+
+```sh
+python -m pytest -q tests/test_ci_plan.py tests/test_import_boundaries.py -n 2
+ruff check .
+git diff --check origin/codex/issue-218-v2
+```
+
+Group related fixes into one push. Run the independent feature review and
+unblocked work in parallel with CI. A new head invalidates prior review.
+If the target moves, reconcile the actual merge result, rerun affected checks,
+and refresh the review when behavior or evidence changes. Do not push straight
+to integration or main.
+
+## L1: integration feature PRs only
+
+Three workflows retain all six job names and no trigger path filters:
+
+* `pytest (fast, ubuntu)` (base), `pytest (isolation, macos)` (real OS boundary),
+  `fast suite with ML4T research dependencies` (optional stack).
+* `Python imports (editable)`, `Python imports (wheel)` always use fresh venvs,
+  install and import outside the checkout with `-I`; cache pip downloads only.
+* `ruff` always checks the repository.
+
+Inspect the JSON before each job's checks. To reproduce the **plan** from the
+exact checked-out GitHub merge in an isolated worktree with full history:
+
+```sh
+GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=codex/issue-218-v2 \
+CI_BASE="$BASE_SHA" CI_HEAD="$PR_HEAD_SHA" GITHUB_SHA="$TESTED_MERGE_SHA" \
+python -I scripts/ci.py plan
+```
+
+It verifies both ordered parents, that base is an ancestor of head, and that
+the tested tree matches the candidate. The entire base→tested diff is read with
+NUL delimiters; renames become delete+add. Only regular edits on the closed
+`LEAVES` list can qualify. `changes` explains each file; `selected` is the union
+of its owners, consumers and always-on probes; `omitted` lists other test files
+(no matching impact group). The marker still separates macOS from Linux.
+Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
+
+* Source indicator diagnostics include historical versions, fields, universe
+  and factor consumers. Universe and factor checks include downstream plans,
+  registry/operator tests, ML4T and decision contracts. Skill changes add setup
+  and relevant strategy, validation, shadow or data coverage.
+* Contracts, version writers, engine, permissions (including universe analysis),
+  isolation, dependency manifests, CI, test helpers, structural changes and
+  unmapped edits force full. So do stale ancestry, incomplete Git access,
+  empty diffs and missing mapped tests. A checkout SHA mismatch is a hard error.
+  Treat semantic risk in a mapped leaf as full too: set `ci:full` **before**
+  opening or synchronizing the PR, if available. Labels alone don't trigger runs;
+  require fresh evidence with `execute=full`. Without it, do not merge.
+* Require a nonempty report, successful process exit (including teardown),
+  real Discovery isolation, base boundary checks and both ML4T extra modules on
+  their respective lanes. Distinguish explicitly listed platform/optional skips
+  from passed IDs. For every eligible plan (also during shadow full), independently
+  collect the mapped files with the lane marker and no `PYTEST_ADDOPTS`. Require
+  each assigned module to collect tests on the right lane(s), then reconcile
+  exact IDs against JUnit, including counts and duplicates. Check
+  `mapped_ids_sha256`, pass digest and skips separately: a skip is never a pass.
+  Only the two known ML4T extra collection skips for a missing optional stack
+  on base/macOS and the macOS bootstrap simulation on Linux are exempt. Missing,
+  skipped or clipped mapped coverage outside those exceptions blocks the PR.
+* Independent feature review, public entry validation, these six successes and
+  any further actual required checks must hold for the candidate and current
+  baseline. Failure, cancellation, skip, neutral or absent evidence is not green.
+
+## L2 and L3
+
+`pull_request` on #317 runs every integrated update in full, including Draft.
+No duplicate integration push trigger. Keep main push and other PRs full.
+Concurrency keys isolate workflows and PRs; only first-attempt ordinary PRs
+share a key with superseding commits. #317, ci:full, main and reruns have run/attempt
+keys. Freeze integration while reviewing a stage. For an exact full replay,
+use `gh run rerun RUN_ID` for **each** of its three original full runs (not
+`--failed`). A replay of a selected run is not a full run. If a run expired or
+the SHA is unavailable, obtain fresh full runs and review the new candidate;
+never substitute today's branch tip for a historical result.
+
+Record PR/base/head, **actual merge SHA** (`tested`), workflow ref/SHA and file
+digest, run IDs/attempts, runner image/OS/arch, Python and package fingerprint,
+selection and per-lane passed-ID digests/skips. Compare against checkout and job
+logs. Only reuse identical complete successful evidence for the same tested SHA,
+baseline, workflows, environment and coverage. Missing metadata is not a match.
+The API's PR head alone is insufficient.
+
+On failure, record the first failing job, step/test and affected paths in the
+#317 index and review ticket. Stop affected merges immediately; if impact is
+unclear, stop all merges relying on that baseline. Prioritize a reviewed repair
+PR; independent development can continue. Resume only after full regression of
+the repaired candidate. No stage unlock until cross-module acceptance and two
+independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
+#297 and #316 as human decisions. #317 remains Draft through #316.
+
+## Activation and rollback
+
+1. Keep shadow full during comparison. For low/high/unknown PRs compare selected
+   tests and omissions against the actual full results. Record failures, recovery,
+   stale cancellation, frozen replay and timings per the baseline matrix.
+2. Only after acceptance, full CI, independent review and integration of #327,
+   use a separate reviewed policy PR to change `ENABLE_L1` and update the
+   shadow assertion in `test_ci_plan.py`. This change itself forces full. Verify
+   the next #317 full run and first eligible feature run. Record measured costs
+   in #327; no estimated times as successes.
+3. Suspected omission or cancellation error: freeze affected merges, require fresh
+   full evidence, restore shadow via a separate full-CI PR (or revert the CI PR
+   if the wrapper is suspect), verify all six checks and #317. Any change to
+   repository protections needs separate user confirmation.
+
+### Hosted acceptance drill (required before activation; not yet observed)
+
+Coordinate with the project owner/scheduler before creating any disposable
+branches, jobs or PRs. Use dedicated, never-merge PRs targeting the same frozen
+integration baseline, **not** ordinary business PRs. Do not alter protections,
+push to integration, change #317 or consume data/Validation. If a safe drill
+is unavailable, leave shadow enabled and mark the evidence outstanding.
+
+1. Capture base B and #317's current run IDs and attempts. Start an independent
+   low-risk sibling PR S (README change); record its job IDs. Open disposable
+   PR D with a mapped leaf change H1. As soon as jobs start, push H2 to D with
+   a second leaf. Record created/start/completed times, attempts, concurrency
+   keys and final conclusions by workflow/PR for H1, H2, S and #317. Require
+   evidence of same-PR supersession and **no** cross-cancellation. If there
+   was no overlap or no observed cancellation, the drill is inconclusive.
+2. For **each** of the six lanes capture the checkout log and recorded tested
+   SHA M. Resolve the Git object (e.g. `gh api repos/ZombieIce/PrajnaTrade/git/commits/$M`)
+   and verify ordered parents [B, H], not just the API head or a later merge
+   ref. Compare the selected IDs against the same run's shadow full results,
+   including omitted files and skips. If the baseline moved, stop the
+   comparison and start a fresh candidate. Do not count stale results.
+3. GitHub [concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+   does not guarantee ordering. If H2 instead disappears or gets canceled,
+   **block**, even if H1 succeeds. Recover only with completed full evidence
+   on the exact H2 event/checkout, all workflows and the original B. A
+   [rerun](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+   uses the original SHA/ref: it cannot refresh a changed baseline or upgrade
+   a selected run. If exact recovery is impossible, discard the result and
+   submit a fresh full candidate through the normal gates.
+4. On D collect separate complete runs for a high-risk contract comment and
+   an unknown inert file, each relative to B. Both must select full. In a
+   dedicated negative revision add one hermetic failing test, confirm nonzero
+   job/workflow and first-error reporting, then repair via a new revision.
+   Require a complete six-check recovery before interpreting results. Do not
+   inject failures into #317 or claim this proves real L2 recovery there.
+5. Report run links, SHA/parent checks, q/i/r/t and summed raw runner minutes
+   using the [baseline](ci-baseline.md) definitions. Distinguish full shadow
+   timing from actual selected-lane pilot timing. To measure the latter before
+   activation, run a separately approved non-gating comparison on the exact
+   same throwaway candidate with the full gate intact. Record missed tests,
+   costs and unmatched conditions. Keep unmeasured rows open. Close disposable
+   PRs without merging after evidence capture, coordinated with the scheduler.
