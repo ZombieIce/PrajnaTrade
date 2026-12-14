@@ -402,12 +402,20 @@ def acquired_version(data_root: Path, request_id: str) -> dict | None:
     version_id = next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
     if version_id is None:
         return None
-    if not _object(market_lake(data_root), _key("daily_versions", version_id)).exists():
+    lake = market_lake(data_root)
+    if not _object(lake, _key("daily_versions", version_id)).exists():
         raise AcquisitionRejected(AcquisitionIssue.PUBLICATION_INCOMPLETE)
-    version = version_report(data_root, version_id)
-    if version.get("acquisition", {}).get("request_id") != request_id:
+    manifest = read_daily_version_header(data_root, version_id)
+    handoff = manifest.get("acquisition")
+    if not isinstance(handoff, dict) or handoff.get("request_id") != request_id:
         raise ValueError("Acquisition binding points to a different request")
-    return version
+    plan, license_info = handoff.get("plan"), manifest.get("license")
+    if (not isinstance(plan, dict) or not isinstance(license_info, dict)
+            or digest(plan) != handoff.get("plan_id")
+            or digest({"plan": plan, "license": license_info}) != request_id):
+        raise ValueError("Acquisition binding does not match its plan and grant")
+    _verify_payload(lake, manifest)
+    return _report(manifest, version_id)
 
 
 def _report(manifest: dict, version_id: str) -> dict:
