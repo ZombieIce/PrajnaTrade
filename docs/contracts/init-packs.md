@@ -314,6 +314,91 @@ prajna-data init-packs --workspace "$ws" --selected-standard-version "$s" --offl
   Offline fixture coverage:
   `scripts/test.sh tests/test_v2_standard_selection.py -q`.
 
+## Publish verified Standard input references
+
+A Selected Standard inventory is intentionally partial. Publish a separate
+Standard handoff only for the explicitly selected span and ETFs, when the
+native version evidence meets the checks below. This is a stable **input
+reference** for the Build and incremental consumers, not a Build, a query
+grant, Validation eligibility, a source authenticity statement or a decision
+time. It copies no market rows. The historical and research guarantees of
+each underlying version remain unchanged.
+
+A fresh authorized operator flow uses `init-packs --source
+baostock-public-daily --market cn_main_board --pack daily` and `minimal-etf`
+to preview real source requests, acquire and privately archive each scope
+only after separate permission and exact confirmation. Use the original
+`init-packs --local-share-events` and independent `--local-share-report`
+ingress for each stock shard (each requires its own source, digest and
+grant). Create the stock and Selected Standard references above. These are
+product-owned plans and receipts, not a hand-written catalog. If retention
+is not allowed, a zero-retention request remains a diagnostic and creates
+no usable input version. No real source grant or historical package is
+bundled. A source pause or invalid shard is not evidence for that part;
+resume only the same authorized scope and reuse verified committed versions.
+
+```bash
+handoff() {
+  prajna-data init-packs --workspace "$ws" --publish-standard "$s" \
+    --expect-data-kind "$expected_kind" "$@"
+}
+handoff --preview
+# Review provenance, required fields and gaps. Only a qualifying plan has plan_id.
+handoff --execute --confirm-private-archive "$p"
+# h = standard_handoff_version. Explicit kind must match on every read.
+prajna-data init-packs --workspace "$ws" --standard-handoff-version "$h" \
+  --expect-data-kind "$expected_kind" --offline
+```
+
+* Both Mainboard and each price version must account for every date in the
+  specified span, and their exchange calendars must agree. Market clock
+  evidence is the pinned source receipt, not a manufactured past cutoff.
+  Check eligible identities by listing and declared delisting intervals,
+  with the verified cross-shard directory fingerprint. This does not
+  establish when a delisting announcement was known. An explicit whole-day
+  suspension may supply status without an OHLC bar. Unexpected absent
+  quotes or flags, or missing observed stock OHLCV, amount, previous close
+  or turnover (ETF has no turnover), block. Zero is not missing. There is
+  no interpolation, supply switching or silent reuse of a different version.
+  Check each ETF separately: no in-scope sessions or no settled observed
+  quotes for even one selected ETF blocks publication, even if another
+  fund has full observations. Whole-window status-only halt evidence stays
+  status-only, never a quote supplied by a peer.
+* Per stock shard independently verify original total-share events effective
+  no later than each eligible security's first in-scope session, and
+  separate reported total-share reference observations for the eligible
+  identities in the pinned calendar. A declared unit or later-only event
+  is insufficient. Identical declared event and report sources (including
+  case variations) block publication. Separate declarations do not prove
+  independent providers or entitlement; shared declared grants remain
+  disclosed. This checks that the two input types are present and correctly
+  bound; it does not construct historical share counts, validate
+  actual issuer publication time or warrant revision completeness. The
+  reference does not substitute for events or become a market-cap input.
+* An incomplete input returns `partial` (exit 3), with reasons and **no**
+  approval plan or new handoff receipt. The Selected Standard inventory
+  remains usable for review, not authority. Wrong evidence kind, broken
+  hashes, invalid inputs and incorrect exact approval exit 2. Restore
+  original evidence or obtain independently approved replacements and
+  publish a new version. Exit 0 with `recorded` means only this verified
+  reference handoff was published. Its first/last structurally verified
+  sessions and each version's observed dates and field clocks are distinct
+  from a reliable historical/decision start.
+* `standard_handoff.read_standard_handoff(roots, id,
+  expected_data_kind=...)` re-verifies every dependency without writing
+  or requesting data. The `standard_input_handoff_v1` plan fixes exact
+  scope, data kind, directory and calendar fingerprints, ordered stock
+  collections and shards, original events and separate reported references,
+  and exact ETF price versions. #226 must still independently constrain the
+  authorized field/symbol/date projection, and #229 must independently
+  validate refresh and repair scope; they do not read the approval as a
+  research grant. For underlying #223 diagnostics use `diagnose --version`
+  for each price or reported field version and `diagnose --event-version
+  ... --purpose review` for original events. A synthetic handoff is only
+  a fixture rehearsal; expecting real inputs rejects the same version.
+  This path has no automatic alternate source; the catalog-mode behavior
+  below remains separate and does not certify a lawful equivalent source.
+
 ## Full components: whole index and industry snapshots
 
 Publish a selected **reference**, not a new roster, from an existing

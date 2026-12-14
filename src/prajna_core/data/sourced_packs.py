@@ -40,6 +40,8 @@ def add_options(command, once):
     origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
     origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
     origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
+    origin.add_argument("--publish-standard", action=once, help="Verify a Selected Standard for bounded publication")
+    origin.add_argument("--standard-handoff-version", action=once, help="Read a verified Standard handoff offline")
     origin.add_argument("--stock-reference", action=once, help="Review an approved stock reference with ETF prices")
     origin.add_argument("--selected-standard-version", action=once, help="Recheck the exact selected reference set")
     command.add_argument("--etf-symbols", nargs="+", action=once, help="ETF codes for a Selected Standard inventory")

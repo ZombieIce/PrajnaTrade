@@ -203,6 +203,16 @@ clock/rights distinctions. This is a partial reference set, not automatic
 Standard collection, a Build, a proof of historical/PIT coverage or a
 research grant.
 
+To [publish a verified Standard input handoff](../../../docs/contracts/init-packs.md#publish-verified-standard-input-references),
+preview `init-packs --publish-standard <selected_standard_version>
+--expect-data-kind <real|synthetic>`. Confirm only a qualifying exact plan.
+A partial result has no handoff ID: explain the missing evidence, do not
+substitute or acquire new data by default. Recheck the version with
+`--standard-handoff-version <id> --expect-data-kind <kind> --offline`.
+This preserves exact licensed versions for downstream use; it is not
+Build/Discovery/Validation authorization, PIT coverage or real-data proof
+when executed on a fixture.
+
 For [whole index and industry inventories](../../../docs/contracts/init-packs.md#full-components-whole-index-and-industry-snapshots),
 verify current rights for the full source. Use `init-packs --pack index`
 or `--pack industry` with `--membership-snapshot`, source, license and kind.
