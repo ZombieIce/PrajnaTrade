@@ -3,6 +3,7 @@
 from argparse import Namespace
 
 from prajna_core.contracts.acquisition import AcquisitionRejected
+from prajna_core.contracts.acquisition_budget import SharedAcquisitionBudget
 from prajna_core.contracts.schema import digest
 from prajna_core.data.acquisition import (
     acquire_daily,
@@ -17,7 +18,11 @@ from prajna_core.data.market_versions import (
     MarketObjectPathError,
 )
 from prajna_core.data.minimal_etf import minimal_etf
-from prajna_core.data.sourced_packs import initialize_packs, read_daily_range
+from prajna_core.data.sourced_packs import (
+    initialize_packs,
+    initialize_sourced_daily,
+    read_daily_range,
+)
 
 _SCOPE = "standard_acquisition_plan_v1"
 _FIXTURE = "synthetic-baostock-sdk"
@@ -103,17 +108,19 @@ def _plan(roots, args):
     return report, stocks, etfs
 
 
-def _blocked(reason):
-    return {"status": "partial", "reason": reason, "first_observation": None, "available_through": None}
+def _blocked(reason, *, requests=0):
+    return {"status": "partial", "reason": reason, "first_observation": None, "available_through": None,
+            "requests": requests}
 
 
 def _stock_report(result, identity=None):
     info = {k: result[k] for k in (
         "status", "reason", "first_observation", "available_through", "missing_sessions", "observation_coverage"
     ) if k in result}
+    info["requests"] = result.get("requests", 0)
     # A stop after an earlier valid shard does not erase that immutable evidence.
     info["shards"] = [
-        {**{k: item[k] for k in ("status", "reason", "version_id") if k in item},
+        {**{k: item[k] for k in ("status", "reason", "version_id", "requests", "attempts") if k in item},
          **{k: item["coverage"][k] for k in ("first_observation", "available_through")
             if k in item.get("coverage", {})}}
         for item in result.get("packs", {}).get("daily", [])
@@ -124,7 +131,8 @@ def _stock_report(result, identity=None):
 
 
 def _etf_report(result):
-    info = {k: result[k] for k in ("status", "reason", "version_id", "securities") if k in result}
+    info = {k: result[k] for k in ("status", "reason", "version_id", "securities", "attempts") if k in result}
+    info["requests"] = result.get("requests", 0)
     fields = ("first_observation", "available_through", "missing_sessions", "field_cutoffs")
     return {**info, **{k: result["coverage"][k] for k in fields if k in result.get("coverage", {})}}
 
@@ -146,22 +154,51 @@ def _offline(roots, key, identity, component, symbols):
         return _blocked("exact_reference_not_verified")
 
 
-def _fixture_package(roots, key, native, emit):
+def _fixture_package(roots, key, native, emit, budget):
+    before = budget.reserved_queries
+
+    def rejected(reason):
+        # A failure at the local boundary cannot turn a started transport's
+        # undisclosed observation count into zero.
+        return _blocked(reason, requests=0 if budget.reserved_queries == before else None)
+
     try:
         if key == "daily":
-            return _stock_report(initialize_packs(roots, native, emit))
-        return _etf_report(acquire_selected_etfs(roots, native))
+            return _stock_report(initialize_sourced_daily(roots, native, emit, shared_budget=budget))
+        return _etf_report(acquire_selected_etfs(roots, native, shared_budget=budget))
     except AcquisitionRejected as error:
-        return _blocked(error.issue.value)
+        return rejected(error.issue.value)
     except ConcurrentMarketAcquisition:
-        return {**_blocked("package_acquisition_conflict"),
+        return {**rejected("package_acquisition_conflict"),
                 "recovery": "verify_committed_acquisition_with_exact_pins"}
     except (MarketObjectIOError, MarketObjectPathError, MarketObjectIntegrityError) as error:
         # Report only the known object-store boundary; never reveal local paths
         # or treat a prepared candidate as committed. An eligible sibling can continue.
         reason = ("package_archive_integrity_conflict" if isinstance(error, MarketObjectIntegrityError)
                   else "package_archive_unavailable")
-        return {**_blocked(reason), "recovery": "inspect_or_restore_exact_archive_evidence"}
+        return {**rejected(reason), "recovery": "inspect_or_restore_exact_archive_evidence"}
+
+
+def _execution_mode(args, report):
+    if args.preview:
+        return "preview"
+    if args.offline:
+        return "offline_exact"
+    plan = report["plan"]
+    if (
+        plan["source"] == _FIXTURE and report["data_kind"] == "synthetic"
+        and all(item["source"] == _FIXTURE for item in plan["components"].values())
+    ):
+        return "fixture_only"
+    return "external_disabled"
+
+
+def _execution_report(mode, budget):
+    return {
+        "mode": mode,
+        "data_queries_reserved": budget.reserved_queries if budget is not None else 0,
+        "shared_stop": budget.stop_reason if budget is not None else None,
+    }
 
 
 def initialize_standard_plan(roots, args, emit):
@@ -178,23 +215,28 @@ def initialize_standard_plan(roots, args, emit):
     report, stocks, etfs = _plan(roots, args)
     if args.confirm_private_archive != (None if args.preview else report["plan_id"]):
         raise ValueError("Confirm the exact Standard source plan and each declared grant")
+    mode = _execution_mode(args, report)
     if args.preview:
-        return report
+        return {**report, "execution": _execution_report(mode, None)}
     components = report["plan"]["components"]
     if not any(component["archive"] is not None for component in components.values()):
         raise ValueError("Supply at least one independently checked package grant")
     context = {key: report[key] for key in ("scope", "data_kind", "plan_id")}
     emit({**context, "event": "estimate", **report["estimate"]})
+    budget = None
+    if mode == "fixture_only":
+        limits = report["plan"]["limits"]
+        budget = SharedAcquisitionBudget(limits["max_data_queries"], limits["max_seconds"])
     packages = {}
     inputs = ((args.stock_collection, stocks), (args.etf_price_version, etfs))
     for key, (identity, native) in zip(("daily", "etf"), inputs, strict=True):
         component = components[key]
         if component["archive"] is None:
             result = _blocked("archive_permission_required")
-        elif args.offline:
+        elif mode == "offline_exact":
             result = _offline(roots, key, identity, component, args.etf_symbols)
-        elif report["data_kind"] == "synthetic":
-            result = _fixture_package(roots, key, native, emit)
+        elif budget is not None:
+            result = _fixture_package(roots, key, native, emit, budget)
         else:
             result = _blocked(_REAL_UNAVAILABLE)
         packages[key] = result
@@ -204,5 +246,7 @@ def initialize_standard_plan(roots, args, emit):
         share_events=_blocked("independent_share_event_evidence_required"),
         share_report=_blocked("separate_reported_share_reference_required"),
     )
-    return {**report, "status": "partial", "packages": packages,
+    counts = [item["requests"] for item in packages.values()]
+    return {**report, "status": "partial", "packages": packages, "requests": None if None in counts else sum(counts),
+            "execution": _execution_report(mode, budget),
             "recovery": "Verify exact available packages or restore original evidence; no automatic source change"}

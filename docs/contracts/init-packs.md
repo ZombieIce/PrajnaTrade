@@ -344,11 +344,12 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   Mainboard shards), prices and units, actual source scope (the full source
   directory and all-A responses on the stock side versus exact ETF codes),
   in-scope ETF selection, each independent grant, and native worst-case
-  estimates. These estimates are **not** a shared live limit or actual
-  requests. `--query-budget` (1–256, default 64 SDK data queries) and
-  `--source-time-budget` (1–180, default 180 seconds) declare intended fixed
-  limits for a future real path; real execution is blocked until those
-  limits can be enforced inside the existing collectors. No implicit broad
+  estimates. These estimates are **not** observed requests.
+  `--query-budget` (1–256, default 64 SDK data queries) and
+  `--source-time-budget` (1–180, default 180 seconds) bind the exact plan.
+  Only the allowlisted synthetic file execution creates a shared operator
+  budget for the existing producers. Real coordinated execution remains
+  disabled before that budget or a worker is started. No implicit broad
   collection from the 2010 or listing-date historical goals.
 * A grant from one package cannot authorize the other, and a report cannot
   verify legal rights or expiry. Only use an independently verified,
@@ -375,8 +376,19 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   only that package. Verify the committed version explicitly with the
   original exact inputs; the tool does not adopt or retry it. These are invented
   data only; no live execution, evidence upgrade, network retry or
-  fallback. Real source pause accounting remains with the existing
-  standalone commands, not this planner.
+  fallback. File normalization and exact cache reuse do not incur source
+  queries or reservations, even if the native estimate is larger than
+  the selected source budget. A source timeout or stop observed in
+  the bounded transport cannot grant another query; the offline test
+  driver verifies this over local inherited streams, not a real source.
+* `execution.mode` is `preview`, `fixture_only`, `offline_exact` or
+  `external_disabled`. `execution.data_queries_reserved` is a
+  worst-case reserved allowance, not actual queries. The package and
+  aggregate `requests` report observed SDK data-query starts; an unknown
+  count stays null, not zero, and session login/logout are excluded. The
+  selected mode and transient execution accounting do not change the
+  existing confirmed plan ID. No option or license identifier activates
+  a real coordinated source.
 * Inspect each package's observed first and last dates, progress emitted
   on stderr, exact output versions and explicit reasons. If an approved
   package has no evidence, leave it partial. The absence of independent
