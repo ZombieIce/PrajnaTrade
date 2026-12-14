@@ -70,9 +70,15 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
   each assigned module to collect tests on the right lane(s), then reconcile
   exact IDs against JUnit, including counts and duplicates. Check
   `mapped_ids_sha256`, pass digest and skips separately: a skip is never a pass.
-  Only the two known ML4T extra collection skips for a missing optional stack
-  on base/macOS and the macOS bootstrap simulation on Linux are exempt. Missing,
-  skipped or clipped mapped coverage outside those exceptions blocks the PR.
+  Allow the two known ML4T extra collection skips only for a missing optional
+  stack on base/macOS. On Linux fast and ML4T, only two native macOS cases can
+  report `pytest.skip`: the registry bootstrap simulation and the Python factor
+  dependency-closure/payload guard. Require each exact ID and reason, not a
+  reason prefix, xfail or missing report. Each assigned module still needs a
+  passing case on its lane. Both are non-isolation tests: the
+  hosted macOS isolation lane does **not** cover them. Check them separately
+  on native macOS via `python -m pytest -m 'not isolation' tests/test_v2_python_factor.py tests/test_v2_strategy_registry.py`.
+  Missing, skipped or clipped mapped coverage outside those exceptions blocks the PR.
 * Independent feature review, public entry validation, these six successes and
   any further actual required checks must hold for the candidate and current
   baseline. Failure, cancellation, skip, neutral or absent evidence is not green.

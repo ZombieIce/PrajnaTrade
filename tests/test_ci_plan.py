@@ -243,3 +243,45 @@ def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, can
     assert decision["eligible"] and decision["execute"] == "full"
     assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
             "tests/test_v2_sourced_packs.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])
+
+
+@pytest.mark.parametrize("lane", ["fast", "ml4t"])
+@pytest.mark.parametrize("subset", [False, True])
+def test_factor_skip_is_specific_to_linux_case_lane_and_reason(monkeypatch, lane, subset):
+    import runpy
+    import xml.etree.ElementTree as ET
+
+    verify = runpy.run_path(str(CI))["verify_mapped_cases"]
+    module = "tests.test_v2_python_factor"
+    name = "test_wrong_dependency_closure_and_changed_payload_cannot_start_worker"
+    reason = "macOS restricted Discovery required"
+    case = ET.Element("testcase", classname=module, name=name)
+    skipped = ET.SubElement(case, "skipped", type="pytest.skip", message=reason)
+    scope = ({module}, [f"{module}::{name}"], set())
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(SystemExit, match="entirely skipped"):
+        verify(lane, scope, [case], subset=subset)
+    passed = ET.Element("testcase", classname=module, name="test_other_coverage")
+    scope[1].append(f"{module}::test_other_coverage")
+    verify(lane, scope, [passed, case], subset=subset)
+    for cases in ([passed], [passed, case, case]):
+        with pytest.raises(SystemExit, match="missing, extra or duplicated"):
+            verify(lane, scope, cases, subset=subset)
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify("mac", scope, [case], subset=subset)
+    skipped.set("type", "pytest.xfail")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    skipped.set("type", "pytest.skip")
+    skipped.set("message", "other")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    skipped.set("message", reason)
+    case.set("name", "test_other")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)
+    case.set("name", name)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(SystemExit, match="unexpected mapped skip"):
+        verify(lane, scope, [case], subset=subset)

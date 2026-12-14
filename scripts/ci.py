@@ -139,6 +139,12 @@ MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_d
          "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
          "v2_strategy_registry", "workspace_setup"}
 EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
+LINUX_SKIPS = {
+    ("tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package",
+     "macOS bootstrap failure simulation"),
+    ("tests.test_v2_python_factor::test_wrong_dependency_closure_and_changed_payload_cannot_start_worker",
+     "macOS restricted Discovery required"),
+}
 
 
 def expected_cases(lane, marker, selected):
@@ -174,6 +180,7 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
     modules, expected, optional = scope
     actual = []
     exempt = []
+    passed_modules = set()
     for case in cases:
         module = case.get("classname", "")
         name = module + "::" + case.get("name", "")
@@ -187,13 +194,18 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
                 exempt.append(name)
                 continue
             if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
-                    and name == "tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package"
-                    and skip.get("message") == "macOS bootstrap failure simulation"):
+                    and skip.get("type") == "pytest.skip"
+                    and (name, skip.get("message")) in LINUX_SKIPS):
                 raise SystemExit(f"unexpected mapped skip: {name}")
+        else:
+            passed_modules.add(module)
         actual.append(name)
     if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
         mismatch = set(expected + list(optional)) ^ set(actual + exempt)
         raise SystemExit(f"missing, extra or duplicated mapped case evidence: {sorted(mismatch)[:5]}")
+    untested = {name.partition("::")[0] for name in expected} - passed_modules
+    if untested:
+        raise SystemExit(f"entirely skipped mapped modules: {sorted(untested)}")
     print(json.dumps(dict(mapped_ids_sha256=digest(expected), mapped=len(expected),
                           optional_collection_skips=exempt)), flush=True)
 
