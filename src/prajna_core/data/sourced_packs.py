@@ -1,0 +1,231 @@
+"""Plan a selected Mainboard daily range over exact, isolated acquisition shards."""
+
+from argparse import Namespace
+from datetime import date, timedelta
+from pathlib import Path
+
+from prajna_core.adapters.baostock_daily import BoardRange
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+from prajna_core.contracts.data import DateRange
+from prajna_core.contracts.schema import digest
+from prajna_core.data.acquisition import acquire_daily, read_acquired_daily
+from prajna_core.data.init_packs import initialize
+from prajna_core.data.market_versions import (
+    archive_pack_receipt,
+    read_market_version,
+    read_pack_receipt,
+)
+
+_SHARD_DAYS = 5
+_MAX_SHARDS = 8
+_SYNTHETIC = "synthetic-baostock-sdk"
+
+
+def add_options(command, once):
+    origin = command.add_mutually_exclusive_group(required=True)
+    origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
+    origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    command.add_argument("--market", choices=("cn_main_board",), action=once)
+    for name in ("start", "end", "archive-reference", "confirm-private-archive"):
+        command.add_argument("--" + name, action=once)
+    command.add_argument("--synthetic-sha256", nargs="+", action=once)
+    command.add_argument("--synthetic-sdk", type=Path, nargs="+", action=once)
+    mode = command.add_mutually_exclusive_group()
+    for name in ("preview", "execute", "offline"):
+        mode.add_argument("--" + name, action="store_true")
+
+
+def _slices(args):
+    try:
+        interval = DateRange(args.start, args.end)
+        first = date.fromisoformat(interval.start)
+        last = date.fromisoformat(interval.end)
+    except (TypeError, ValueError):
+        raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED) from None
+    count = (last - first).days // _SHARD_DAYS + 1
+    fixtures = args.source == _SYNTHETIC
+    if (
+        count > _MAX_SHARDS
+        or args.pack != ["daily"]
+        or not args.market
+        or args.collector_port is not None
+        or args.timeout is not None
+        or not (args.preview or args.execute or args.offline)
+        or len(args.synthetic_sha256 or ()) != (count if fixtures else 0)
+        or len(args.synthetic_sdk or ()) != (count if fixtures and args.execute else 0)
+    ):
+        raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+    for i in range(count):
+        start = first + timedelta(days=i * _SHARD_DAYS)
+        end = start + timedelta(days=min((last - start).days, _SHARD_DAYS - 1))
+        yield Namespace(
+            asset="stock", market=args.market, symbols=None, profile="standard",
+            start=start.isoformat(), end=end.isoformat(),
+            mode="preview", synthetic_sdk=None,
+            synthetic_sha256=args.synthetic_sha256[i] if fixtures else None,
+            archive_reference=None, confirm_private_archive=None,
+        )
+
+
+def _preview(roots, args, slices):
+    previews = [acquire_daily(roots, shard) for shard in slices]
+    estimates = [item["estimate"] for item in previews]
+    plan = {
+        "scope": "main_board_daily_range_v1", "source": args.source, "market": args.market,
+        "interval": {"start": args.start, "end": args.end},
+        "shards": [
+            {"interval": item["plan"]["interval"], "plan_id": item["plan_id"]}
+            for item in previews
+        ],
+        "fixture_sha256s": args.synthetic_sha256,
+        **{key: previews[0]["plan"][key] for key in (
+            "upstream", "columns", "endpoint", "adapter", "units", "price_basis", "timezone",
+            "policy", "clock", "archive_scope", "frequency",
+        )},
+    }
+    return {
+        "scope": plan["scope"], "data_kind": previews[0]["data_kind"],
+        "plan": plan, "plan_id": digest(plan), "requested": ["daily"], "profile": "selected",
+        "status": "planned", "requests": 0, "retention": "none",
+        "formal_validation_eligible": False, "decision_ready": False,
+        "estimate": {
+            "concurrency": 1, "shards": len(slices),
+            "max_attempts": sum(e["attempt_limit"] for e in estimates),
+            "max_pages": sum(e["attempt_limit"] * e["max_pages_per_attempt"] for e in estimates),
+            "source_budget_seconds": sum(e["command_budget_seconds"] for e in estimates),
+            "capture_bytes_limit": sum(e["capture_bytes_limit"] for e in estimates),
+        },
+    }
+
+
+def initialize_packs(roots, args, emit):
+    if args.catalog is not None:
+        if any((args.market, args.start is not None, args.end is not None, args.synthetic_sdk,
+                args.synthetic_sha256, args.execute, args.offline,
+                args.archive_reference is not None, args.confirm_private_archive is not None)):
+            raise ValueError("Do not mix catalog and sourced initialization")
+        return initialize(roots.data, args, emit)
+    slices = list(_slices(args))
+    report = _preview(roots, args, slices)
+    if args.preview and args.archive_reference is None and args.confirm_private_archive is None:
+        return report
+    if args.preview or not args.archive_reference or args.confirm_private_archive != report["plan_id"]:
+        raise AcquisitionRejected(AcquisitionIssue.PERMISSION_REJECTED)
+
+    context = {"scope": report["scope"], "data_kind": report["data_kind"]}
+    emit({**context, "event": "estimate", **report["estimate"]})
+    results = []
+    board = BoardRange(report["plan"]["interval"])
+    report.update(status="partial", packs={"daily": results})
+    for i, shard in enumerate(slices):
+        shard.mode = "execute" if args.execute else "offline"
+        shard.archive_reference = args.archive_reference
+        shard.confirm_private_archive = report["plan"]["shards"][i]["plan_id"]
+        if args.synthetic_sdk:
+            shard.synthetic_sdk = args.synthetic_sdk[i]
+        item = acquire_daily(roots, shard, board_range=board)
+        results.append(item)
+        requests = report["requests"], item["requests"]
+        report["requests"] = None if None in requests else sum(requests)
+        emit({
+            **context, "event": "pack", "pack": "daily", "processed": i + 1,
+            "total": len(slices), "status": item["status"], "plan_id": item["plan_id"],
+            "available_through": item.get("coverage", {}).get("available_through"),
+        })
+        if item["status"] != "recorded":
+            return {**report, "status": item["status"], "reason": item["reason"]}
+        report["retention"] = item["retention"]
+    receipt = _range_receipt(roots.data, report, board)
+    if receipt is None:
+        return report
+    return {**report, "collection_id": archive_pack_receipt(roots.data, receipt)}
+
+
+def _inspect_range(data_root, results):
+    halts = 0
+    for item in results:
+        missing = item["coverage"]["missing_sessions"]
+        if not missing:
+            continue
+        columns = {"securities": None, "calendar": None, "daily": ["date", "symbol"],
+                   "status": ["date", "symbol", "suspended"]}
+        _, rows = read_market_version(data_root, item["version_id"], columns=columns)
+        members = {r["symbol"]: r for r in rows["securities"]}
+        expected = {
+            (c["date"], symbol) for c in rows["calendar"] for symbol, r in members.items()
+            if r["exchange"] in c["open_exchanges"] and r["listing"] <= c["date"]
+            and (not r["delisting"] or r["delisting"] > c["date"])
+        }
+        absent = expected - {(r["date"], r["symbol"]) for r in rows["daily"]}
+        suspended = {(r["date"], r["symbol"]) for r in rows["status"] if r["suspended"] is True}
+        # The adapter also strips flat placeholders with explicitly zero
+        # volume. A missing-volume counter alone cannot classify these keys.
+        if len(absent) != missing or absent != suspended or missing != item["coverage"]["suspended_rows"]:
+            return {"reason": "missing_daily_observations"}
+        halts += missing
+    if halts:
+        return {"status_only_halts": halts, "reason": "status_only_halts", "observation_coverage": "partial"}
+    return {"status": "completed", "observation_coverage": "reported_directory"}
+
+
+def _range_receipt(data_root, report, board):
+    report.update(board.evidence())
+    if "reason" in report:
+        return None
+    results = report["packs"]["daily"]
+    report.update(
+        first_observation=results[0]["coverage"]["first_observation"],
+        available_through=results[-1]["coverage"]["available_through"],
+        missing_sessions=sum(item["coverage"]["missing_sessions"] for item in results),
+        **_inspect_range(data_root, results),
+    )
+    if "observation_coverage" not in report:
+        return None
+    # Publication identity must not depend on per-invocation retries, worker
+    # telemetry, or whether a version was just loaded from the archive.
+    pins = [
+        {key: item[key] for key in ("plan_id", "request_id", "version_id")}
+        for item in results
+    ]
+    receipt = {key: value for key, value in report.items()
+               if key not in {"packs", "requests", "estimate"}}
+    receipt.update(packs={"daily": pins})
+    return receipt
+
+
+def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
+    """Trusted, read-only consumer seam. Never choose latest or accept partial by default."""
+    stored = read_pack_receipt(roots.data, collection_id)
+    try:
+        plan = stored["plan"]
+        if plan["source"] not in (_SYNTHETIC, "baostock-public-daily") or plan["market"] != "cn_main_board":
+            raise ValueError("Not a Mainboard daily collection")
+        args = Namespace(
+            source=plan["source"], market=plan["market"], pack=["daily"],
+            start=plan["interval"]["start"], end=plan["interval"]["end"],
+            synthetic_sha256=plan["fixture_sha256s"], synthetic_sdk=None,
+            collector_port=None, timeout=None, preview=False, offline=True, execute=False,
+        )
+        slices = list(_slices(args))
+        report = _preview(roots, args, slices)
+        if report["plan_id"] != stored["plan_id"] or digest(plan) != report["plan_id"]:
+            raise ValueError("Incorrect range plan")
+        results = []
+        board = BoardRange(plan["interval"])
+        for shard, pin in zip(slices, plan["shards"], strict=True):
+            shard.mode = "offline"
+            shard.archive_reference = stored["retention"]["reference"]
+            shard.confirm_private_archive = pin["plan_id"]
+            item = read_acquired_daily(roots, shard, board_range=board)
+            if item["status"] != "recorded":
+                raise ValueError("Missing licensed range evidence")
+            results.append(item)
+        report.update(status="partial", packs={"daily": results}, retention=results[0]["retention"])
+        expected = _range_receipt(roots.data, report, board)
+        if expected is None or digest(expected) != collection_id:
+            raise ValueError("Mismatch with verified range")
+        if expected["status"] != "completed" and allow_partial is not True:
+            raise ValueError("Partial observations require explicit opt-in")
+        return expected
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid range evidence") from exc

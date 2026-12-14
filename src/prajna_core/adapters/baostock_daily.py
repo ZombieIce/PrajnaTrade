@@ -6,7 +6,7 @@ from decimal import Decimal, localcontext
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
-from prajna_core.contracts.schema import session
+from prajna_core.contracts.schema import digest, session
 from prajna_core.data.calendar_preview import check_calendar, unique_sample_keys
 from prajna_core.data.daily_package import (
     DailyValidationError,
@@ -130,20 +130,19 @@ def _bar(candidate, row, *, empty_halts=None):
     )
 
 
-def _without_halt_prices(candidate, rows, empty_halts):
+def _halt_references(calendar_days, last, candidate, rows, empty_halts):
     # Confirm continuity without filling a missing row or enlarging the
     # query. A flat halt is a source placeholder, never a reported trade.
     opened = {
         exchange: {
             day: index
             for index, day in enumerate(
-                day for day, markets in sorted(candidate["calendar"].items()) if exchange in markets
+                day for day, markets in sorted(calendar_days.items()) if exchange in markets
             )
         }
         for exchange in ("SSE", "SZSE")
     }
     quoted = {(row["date"], row["symbol"]): row for row in rows["daily"]}
-    last = {}
     placeholders = set()
     unknown = 0
     for state in rows["status"]:
@@ -171,6 +170,11 @@ def _without_halt_prices(candidate, rows, empty_halts):
         # A genuinely reported, zero-volume open session establishes
         # continuity without becoming a new actual-trade reference.
         last[symbol] = index, price
+    return placeholders, unknown
+
+
+def _without_halt_prices(candidate, rows, empty_halts):
+    placeholders, unknown = _halt_references(candidate["calendar"], {}, candidate, rows, empty_halts)
     candidate["daily"] = [
         row for row in candidate["daily"] if (row["date"], row["symbol"]) not in placeholders
     ]
@@ -199,7 +203,51 @@ def _check_successful_requests(plan, tables, calendar, requests):
     return directory_calls
 
 
-def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None):
+class BoardRange:
+    """Compare original captures while available. Never alter single-shard coverage or identities."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self._calendar = {}
+        self._last = {}
+        self._directory = None
+        self._unknown = 0
+        self._conflict = None
+
+    def observe(self, directory, candidate, rows, empty_halts):
+        if self._conflict:
+            return
+        # A record can be invisible to this slice yet active elsewhere in
+        # the request. Re-project the full raw response, not local members.
+        try:
+            identity = digest(_board_directory(directory, self.interval))
+        except AcquisitionRejected:
+            self._conflict = "directory_conflict"
+            return
+        if self._directory is not None and identity != self._directory:
+            self._conflict = "directory_conflict"
+            return
+        self._directory = identity
+        self._calendar.update(candidate["calendar"])
+        try:
+            _, unknown = _halt_references(self._calendar, self._last, candidate, rows, empty_halts)
+        except DailyValidationError as error:
+            self._conflict = error.issue.value
+            return
+        self._unknown += unknown
+
+    def evidence(self):
+        if self._conflict:
+            return {"reason": self._conflict}
+        if not self._directory:
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+        return {
+            "range_directory_sha256": self._directory,
+            "range_unverified_halt_reference_rows": self._unknown,
+        }
+
+
+def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     require_columns(tables, {"calendar", "directory", "bars"}, "capture")
     calendar = _calendar(tables["calendar"], plan["interval"])
@@ -226,6 +274,8 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
             if successful_requests is not None else None
         )
         rows = transient_daily_rows(candidate)
+        if board_range is not None:
+            board_range.observe(tables["directory"], candidate, rows, empty_halts)
         halt_prices, unverified_halts = _without_halt_prices(candidate, rows, empty_halts)
     except DailyValidationError as error:
         if plan["asset"] == "stock":
@@ -279,10 +329,10 @@ def _main_code(code):
     return True
 
 
-def _board(plan, tables, candidate, empty_halts):
-    start, end = plan["interval"]["start"], plan["interval"]["end"]
-    identities = candidate["securities"]
-    for row in _board_rows(tables["directory"], "directory", AcquisitionIssue.DIRECTORY_SCHEMA_INVALID):
+def _board_directory(directory, interval):
+    start, end = interval["start"], interval["end"]
+    identities = {}
+    for row in _board_rows(directory, "directory", AcquisitionIssue.DIRECTORY_SCHEMA_INVALID):
         code = row["code"]
         # Index identifiers such as sh.000001 are not stocks.
         if row["type"] != "1" or not _board_check(AcquisitionIssue.DIRECTORY_CODE_INVALID, _main_code, code):
@@ -297,6 +347,12 @@ def _board(plan, tables, candidate, empty_halts):
         if code[3:] in identities:
             raise AcquisitionRejected(AcquisitionIssue.IDENTITY_AMBIGUOUS)
         identities[code[3:]] = item
+    return identities
+
+
+def _board(plan, tables, candidate, empty_halts):
+    identities = _board_directory(tables["directory"], plan["interval"])
+    candidate["securities"] = identities
     days = {day for day, opened in candidate["calendar"].items() if opened}
     _board_check(AcquisitionIssue.DAILY_SCHEMA_INVALID, require_columns, tables["bars"], days, "daily stock responses")
     upstream = 0

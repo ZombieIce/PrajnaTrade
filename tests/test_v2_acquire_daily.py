@@ -2594,6 +2594,28 @@ def test_timeout_cleanup_count_must_fit_a_path_even_without_final_sdk_count(
     assert "coverage" not in report and not (tmp_path / "PrajnaData").exists()
 
 
+def test_init_packs_stops_entire_range_on_first_source_limit(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    seen = []
+
+    def fail(command, *, input, **kwargs):
+        seen.append(json.loads(input)["plan"]["interval"])
+        return subprocess.CompletedProcess(command, 0, b'{"error":"rate_limit","requests":2}\n')
+
+    _controlled_worker(monkeypatch, fail)
+    args = ("init-packs", "--market", "cn_main_board", "--pack", "daily",
+            "--source", "baostock-public-daily", "--start", "2024-04-29", "--end", "2024-05-08")
+    preview = data_report(tmp_path, capsys, *args, "--preview")
+    assert preview["plan"]["upstream"] == "all_security_directory_and_daily_all_a"
+    assert "stock" in preview["plan"]["columns"]
+    report = data_report(tmp_path, capsys, *args, "--execute", "--archive-reference", "controlled-test",
+                         "--confirm-private-archive", preview["plan_id"], code=3)
+    assert seen == [{"start": "2024-04-29", "end": "2024-05-03"}]
+    assert report["status"] == "paused" and report["reason"] == "rate_limit"
+    assert "collection_id" not in report and not (tmp_path / "PrajnaData").exists()
+
+
 @pytest.mark.parametrize("response", ["observed", "rate_limit", "wrong_units", "extra_identity"])
 def test_minimal_by_code_only_uses_selected_etf_worker_and_fails_closed(
     tmp_path, capsys, monkeypatch, response

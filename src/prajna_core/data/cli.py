@@ -379,7 +379,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
         protected_options = {"acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
-                             "revision-impact", "recalculate-daily", "storage", "update-packs", "update-jobs",
+                             "revision-impact", "recalculate-daily", "storage", "init-packs", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
@@ -448,8 +448,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.init_packs import FULL
 
             command.allow_abbrev = False
-            command.add_argument("--catalog", type=Path, required=True, action=_SingleSourceOption,
-                                 help="Trusted local snapshot catalog")
+            if name == "init-packs":
+                from prajna_core.data.sourced_packs import add_options
+
+                add_options(command, _SingleSourceOption)
+            else:
+                command.add_argument("--catalog", type=Path, required=True, action=_SingleSourceOption,
+                                     help="Trusted local snapshot catalog")
             command.add_argument("--collector-port", type=int, action=_SingleSourceOption,
                                  help="Opt in to an independent collector on 127.0.0.1")
             command.add_argument("--timeout", type=float, action=_SingleSourceOption,
@@ -468,7 +473,6 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 command.add_argument("--enqueue", action="store_true", help="Submit only; dispatch with update-jobs wake")
                 command.set_defaults(preview=False, profile=None)
                 continue
-            command.add_argument("--preview", action="store_true", help="Estimate from catalog only; no writes")
             selection = command.add_mutually_exclusive_group()
             selection.add_argument("--profile", choices=("standard", "full"), action=_SingleSourceOption,
                                    help="Default: standard")
@@ -725,9 +729,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 report = manage_updates(roots.data, args)
             elif args.command == "init-packs":
-                from prajna_core.data.init_packs import initialize
+                from prajna_core.data.sourced_packs import initialize_packs
 
-                report = initialize(roots.data, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+                report = initialize_packs(roots, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
             elif args.command == "project-daily":
                 from prajna_core.data.daily_cycles import read_daily_projection
 
@@ -892,7 +896,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        if acquisition:
+        if acquisition or (args.command == "init-packs" and args.source):
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN
