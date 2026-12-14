@@ -85,6 +85,8 @@ work still needs its own prerequisites, scope and authorization.
 
 ## #218 delivery gates
 
+Use the [review and acceptance record](review-acceptance.md) for each capability.
+
 - One independently testable behavior per PR. Combine related tickets
   only when all prerequisites hold; split for rollback, concurrency or
   review risk. Start an isolated branch and `.worktrees/<unique>` from the
