@@ -65,7 +65,14 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 * Require a nonempty report, successful process exit (including teardown),
   real Discovery isolation, base boundary checks and both ML4T extra modules on
   their respective lanes. Distinguish explicitly listed platform/optional skips
-  from passed IDs. Unexpected omissions require full investigation before merge.
+  from passed IDs. For every eligible plan (also during shadow full), independently
+  collect the mapped files with the lane marker and no `PYTEST_ADDOPTS`. Require
+  each assigned module to collect tests on the right lane(s), then reconcile
+  exact IDs against JUnit, including counts and duplicates. Check
+  `mapped_ids_sha256`, pass digest and skips separately: a skip is never a pass.
+  Only the two known ML4T extra collection skips for a missing optional stack
+  on base/macOS and the macOS bootstrap simulation on Linux are exempt. Missing,
+  skipped or clipped mapped coverage outside those exceptions blocks the PR.
 * Independent feature review, public entry validation, these six successes and
   any further actual required checks must hold for the candidate and current
   baseline. Failure, cancellation, skip, neutral or absent evidence is not green.
@@ -111,3 +118,46 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
    full evidence, restore shadow via a separate full-CI PR (or revert the CI PR
    if the wrapper is suspect), verify all six checks and #317. Any change to
    repository protections needs separate user confirmation.
+
+### Hosted acceptance drill (required before activation; not yet observed)
+
+Coordinate with the project owner/scheduler before creating any disposable
+branches, jobs or PRs. Use dedicated, never-merge PRs targeting the same frozen
+integration baseline, **not** ordinary business PRs. Do not alter protections,
+push to integration, change #317 or consume data/Validation. If a safe drill
+is unavailable, leave shadow enabled and mark the evidence outstanding.
+
+1. Capture base B and #317's current run IDs and attempts. Start an independent
+   low-risk sibling PR S (README change); record its job IDs. Open disposable
+   PR D with a mapped leaf change H1. As soon as jobs start, push H2 to D with
+   a second leaf. Record created/start/completed times, attempts, concurrency
+   keys and final conclusions by workflow/PR for H1, H2, S and #317. Require
+   evidence of same-PR supersession and **no** cross-cancellation. If there
+   was no overlap or no observed cancellation, the drill is inconclusive.
+2. For **each** of the six lanes capture the checkout log and recorded tested
+   SHA M. Resolve the Git object (e.g. `gh api repos/ZombieIce/PrajnaTrade/git/commits/$M`)
+   and verify ordered parents [B, H], not just the API head or a later merge
+   ref. Compare the selected IDs against the same run's shadow full results,
+   including omitted files and skips. If the baseline moved, stop the
+   comparison and start a fresh candidate. Do not count stale results.
+3. GitHub [concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+   does not guarantee ordering. If H2 instead disappears or gets canceled,
+   **block**, even if H1 succeeds. Recover only with completed full evidence
+   on the exact H2 event/checkout, all workflows and the original B. A
+   [rerun](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+   uses the original SHA/ref: it cannot refresh a changed baseline or upgrade
+   a selected run. If exact recovery is impossible, discard the result and
+   submit a fresh full candidate through the normal gates.
+4. On D collect separate complete runs for a high-risk contract comment and
+   an unknown inert file, each relative to B. Both must select full. In a
+   dedicated negative revision add one hermetic failing test, confirm nonzero
+   job/workflow and first-error reporting, then repair via a new revision.
+   Require a complete six-check recovery before interpreting results. Do not
+   inject failures into #317 or claim this proves real L2 recovery there.
+5. Report run links, SHA/parent checks, q/i/r/t and summed raw runner minutes
+   using the [baseline](ci-baseline.md) definitions. Distinguish full shadow
+   timing from actual selected-lane pilot timing. To measure the latter before
+   activation, run a separately approved non-gating comparison on the exact
+   same throwaway candidate with the full gate intact. Record missed tests,
+   costs and unmatched conditions. Keep unmeasured rows open. Close disposable
+   PRs without merging after evidence capture, coordinated with the scheduler.

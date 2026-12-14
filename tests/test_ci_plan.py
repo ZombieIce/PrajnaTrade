@@ -184,3 +184,55 @@ def test_low_risk_leaves_select_both_consumers(tmp_path, candidate):
 def test_mode_change_is_not_a_documentation_edit(tmp_path, candidate):
     (tmp_path / "README.md").chmod(0o755)
     assert not plan(tmp_path, candidate("README.md"))["eligible"]
+
+
+def test_shadow_refuses_empty_consumers_even_when_a_boundary_passed(tmp_path, candidate):
+    (tmp_path / "tests/conftest.py").write_text("")
+    (tmp_path / "tests/test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "only boundary has tests")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    assert plan(tmp_path, env)["eligible"]
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, **env, "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert "test_v2_define_cli" in result.stderr
+
+
+@pytest.mark.parametrize(("action", "ok"), [
+    ("all", True), ("skip", False), ("clip", False), ("fake_optional", False),
+])
+def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path, candidate, action, ok):
+    (tmp_path / "tests/conftest.py").write_text("")
+    for path in (tmp_path / "tests").glob("test_*.py"):
+        text = "def test_planned(): pass\n"
+        if path.name in {"test_ml4t_research_extra.py", "test_ml4t_decision_runtime_extra.py"}:
+            text = "import pytest\npytest.importorskip('ml4t.backtest')\n" + text
+            if action == "fake_optional":
+                text = "import pytest\npytest.skip('other', allow_module_level=True)\n"
+        if path.name == "test_v2_define_cli.py":
+            body = "import pytest; pytest.skip('consumer')" if action == "skip" else "pass"
+            text += f"def test_clipped(): {body}\n"
+        path.write_text(text)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic consumers")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    if action == "clip":
+        env["PYTEST_ADDOPTS"] = '-k "not clipped"'
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, **env, "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert (result.returncode == 0) == ok, result.stderr
+    if ok:
+        assert "mapped_ids_sha256" in result.stdout
+    else:
+        assert "mapped" in result.stderr

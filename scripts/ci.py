@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -130,9 +131,78 @@ def evidence(lane):
     )
 
 
+# A mixed module has obligations on BOTH lane families. Changes in marker
+# ownership require explicit review, not inference from a potentially empty run.
+MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
+MIXED = {"discovery_workspace", "v2_decision_runtime", "v2_discovery_scan",
+         "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
+         "v2_strategy_registry", "workspace_setup"}
+EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
+
+
+def expected_cases(lane, marker, selected):
+    """Collect separately, so the execution cannot certify its own omissions."""
+    names = {Path(path).stem.removeprefix("test_") for path in selected}
+    required = names & (MAC_ONLY | MIXED) if lane == "mac" else names - MAC_ONLY
+    optional = set()
+    if lane != "ml4t" and importlib.util.find_spec("ml4t") is None:
+        optional = names & EXTRAS
+        required -= optional
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    if lane == "ml4t":
+        env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
+    out = subprocess.check_output(
+        [sys.executable, "-m", "pytest", "--collect-only", "--color=no", "-q", "-m",
+         marker, *selected], env=env, text=True,
+    )
+    modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
+    ids = []
+    for line in out.splitlines():
+        path, _, test = line.partition("::")
+        if path in modules and test:
+            ids.append(f"{modules[path]}::{test}")
+    collected = {name.partition("::")[0] for name in ids}
+    missing = {f"tests.test_{name}" for name in required} - collected
+    if missing or not ids or len(ids) != len(set(ids)):
+        raise SystemExit(f"empty, missing or duplicate mapped tests: {sorted(missing)}")
+    return set(modules.values()), ids, {f"::tests.test_{name}" for name in optional}
+
+
+def verify_mapped_cases(lane, scope, cases, *, subset):
+    modules, expected, optional = scope
+    actual = []
+    exempt = []
+    for case in cases:
+        module = case.get("classname", "")
+        name = module + "::" + case.get("name", "")
+        if not subset and (module or case.get("name")) not in modules:
+            continue  # A shadow full run also executes the unselected files.
+        skip = case.find("skipped")
+        if skip is not None:
+            missing_extra = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
+            if (name in optional and skip.get("message") == "collection skipped"
+                    and (skip.text or "").endswith(f', "{missing_extra}")')):
+                exempt.append(name)
+                continue
+            if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
+                    and name == "tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package"
+                    and skip.get("message") == "macOS bootstrap failure simulation"):
+                raise SystemExit(f"unexpected mapped skip: {name}")
+        actual.append(name)
+    if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
+        mismatch = set(expected + list(optional)) ^ set(actual + exempt)
+        raise SystemExit(f"missing, extra or duplicated mapped case evidence: {sorted(mismatch)[:5]}")
+    print(json.dumps(dict(mapped_ids_sha256=digest(expected), mapped=len(expected),
+                          optional_collection_skips=exempt)), flush=True)
+
+
 def run_tests(lane, decision):
     paths = decision["selected"] if decision["execute"] == "selected" else []
     marker = "isolation" if lane == "mac" else "not isolation"
+    audit = paths or (decision["selected"] if decision.get("eligible") else [])
+    if audit:
+        scope = expected_cases(lane, marker, audit)
     if lane == "ml4t":
         command = ["scripts/test.sh", "fast"]
     else:
@@ -156,6 +226,8 @@ def run_tests(lane, decision):
         (passing if case.find("skipped") is None else skipped).append(name)
     if code:
         raise SystemExit(code)
+    if audit:
+        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     if not passing:
         raise SystemExit("no passing tests")
     print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
@@ -163,8 +235,6 @@ def run_tests(lane, decision):
     # A green job must exercise its distinguishing boundary, even on small PRs.
     required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
                 "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
-    if paths and lane != "mac":
-        required.update(Path(path).stem for path in decision["changes"] if path.startswith("tests/"))
     modules = {name.split("::")[0].split(".")[-1] for name in passing}
     if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
                                       for name in skipped):
