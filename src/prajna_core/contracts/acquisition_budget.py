@@ -1,14 +1,16 @@
 """An in-memory budget for one serial source run; no network or receipt policy."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from math import isfinite
+from threading import Lock
 from time import monotonic
 
 
 class SharedAcquisitionBudget:
     """Charge a whole attempt's maximum before starting it; never refund a reservation."""
 
-    __slots__ = ("_clock", "_deadline", "_limit", "_reserved", "_stop")
+    __slots__ = ("_clock", "_deadline", "_limit", "_reserved", "_stop", "_active")
 
     def __init__(self, max_data_queries: int, seconds: int, *, clock: Callable[[], float] = monotonic):
         if (type(max_data_queries) is not int or not 1 <= max_data_queries <= 256
@@ -19,6 +21,7 @@ class SharedAcquisitionBudget:
         self._limit = max_data_queries
         self._reserved = 0
         self._stop = None
+        self._active = Lock()
 
     def _now(self):
         value = self._clock()
@@ -68,3 +71,13 @@ class SharedAcquisitionBudget:
         if reason is None:
             self._reserved += required
         return reason
+
+    @contextmanager
+    def source_slot(self):
+        """Refuse overlapping use of this budget without blocking or charging it."""
+        acquired = self._active.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                self._active.release()

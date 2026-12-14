@@ -330,8 +330,18 @@ def _attempt(request, query_limit):
 
 def collect_sdk(roots, report, *, probe=False, shared_budget=None):
     """Return verified bytes; an optional trusted caller can share one serial source budget."""
-    if probe and shared_budget is not None:
+    if shared_budget is None:
+        return _collect_sdk(roots, report, probe=probe, shared_budget=None)
+    if probe:
         raise ValueError("An isolation probe is not a shared source attempt")
+    with shared_budget.source_slot() as acquired:
+        if not acquired:
+            report.update(status="partial", reason="shared_source_busy", attempts=0, source_progress=[])
+            return None
+        return _collect_sdk(roots, report, probe=False, shared_budget=shared_budget)
+
+
+def _collect_sdk(roots, report, *, probe, shared_budget):
     deadline = (
         time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
         if not probe and report["plan"]["asset"] == "stock"

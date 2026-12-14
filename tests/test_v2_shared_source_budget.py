@@ -614,3 +614,24 @@ def test_installed_stock_range_and_minimal_etf_use_one_shared_budget_without_pub
         assert daily[1]["requests"] == 5 and prices["requests"] == prices["attempts"] == 0
         assert market["requests"] == 9 and budget.reserved_queries == 44
         assert roles[1][-2:] == ["query_daily_history_k_AStock", "logout"]
+
+
+def test_busy_same_budget_refuses_overlap_without_charging_or_stealing_source_slot(monkeypatch, tmp_path):
+    roots = resolve_workspace(tmp_path)
+    budget = SharedAcquisitionBudget(40, 30)
+    rival = report("etf", 3)
+    launches = []
+
+    def attempt(request, query_limit):
+        launches.append(request["plan"]["asset"])
+        if request["plan"]["asset"] == "stock":
+            assert run(roots, rival, budget) is None
+            assert rival["requests"] == rival["attempts"] == 0
+            assert rival["reason"] == "shared_source_busy"
+            assert budget.remaining_queries == 18
+        return None, (b"fixture", 1, None), 1, {}, False
+
+    monkeypatch.setattr(collector, "_attempt", attempt)
+    assert run(roots, report("stock", 22), budget) is not None
+    assert run(roots, report("etf", 3), budget) is not None
+    assert launches == ["stock", "etf"] and budget.reserved_queries == 25

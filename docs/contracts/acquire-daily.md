@@ -247,7 +247,8 @@ The Mainboard range and Minimal ETF producers accept one operator-side,
 process-local budget for a serial run. Each native attempt reserves its
 worst-case **data query** count upfront from the same 1–256-query envelope.
 Reservations are never refunded, including on uncertain delivery, and retries
-use the remaining time and allowances. Before every SDK data call or directory
+use the remaining time and allowances. Overlapping in-process use of the same
+budget is refused before reservation or worker start, not queued. Before every SDK data call or directory
 continuation the worker checks the query limit and its absolute monotonic
 deadline, including after pacing. The earlier of the 1–180-second shared
 deadline and native time bounds caps the attempt. Each authorized SDK call
