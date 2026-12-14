@@ -11,6 +11,7 @@ from prajna_core.data.acquisition import (
     read_minimal_etf_handoff,
 )
 from prajna_core.data.market_versions import (
+    ConcurrentMarketAcquisition,
     MarketObjectIntegrityError,
     MarketObjectIOError,
     MarketObjectPathError,
@@ -152,6 +153,9 @@ def _fixture_package(roots, key, native, emit):
         return _etf_report(acquire_selected_etfs(roots, native))
     except AcquisitionRejected as error:
         return _blocked(error.issue.value)
+    except ConcurrentMarketAcquisition:
+        return {**_blocked("package_acquisition_conflict"),
+                "recovery": "verify_committed_acquisition_with_exact_pins"}
     except (MarketObjectIOError, MarketObjectPathError, MarketObjectIntegrityError) as error:
         # Report only the known object-store boundary; never reveal local paths
         # or treat a prepared candidate as committed. An eligible sibling can continue.

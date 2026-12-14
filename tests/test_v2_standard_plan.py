@@ -329,3 +329,77 @@ def test_unwitnessed_legacy_value_error_is_not_relabelled_as_object_integrity(tm
     with pytest.raises(ValueError, match="Raw evidence hash mismatch") as seen:
         market_versions.archive_pack_receipt(tmp_path / "PrajnaData", {"status": "synthetic-test"})
     assert type(seen.value) is ValueError
+
+
+def standalone_package(which, paths):
+    raw = paths[0 if which == "daily" else 1]
+    fingerprint = sha256(raw.read_bytes()).hexdigest()
+    if which == "daily":
+        options = ("init-packs", "--source", "synthetic-baostock-sdk", "--market", "cn_main_board", "--pack", "daily")
+    else:
+        options = ("minimal-etf", "--symbol", "511260", "--symbol", "513300", "--symbol", "518880")
+    return (*options, *RANGE, "--synthetic-sha256", fingerprint), raw
+
+
+@pytest.mark.parametrize("contended", ["daily", "etf"])
+def test_concurrent_native_winner_is_not_adopted_and_sibling_can_complete(
+    tmp_path, capsys, captures, monkeypatch, contended,
+):
+    from datetime import datetime, timedelta
+
+    from prajna_core.data import acquisition
+
+    args, paths = captures
+    native, file = standalone_package(contended, paths)
+    native_plan = data_report(tmp_path, capsys, *native, "--preview")
+    outer_plan = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
+    bound = ("--confirm-private-archive", outer_plan["plan_id"])
+    execute = (*args, *FIXTURE_GRANTS, *bound, "--execute", "--synthetic-sdk", *paths)
+    original = acquisition.import_pack
+    published = {}
+    overlap = False
+
+    class FreshClock(datetime):
+        turns = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.turns += 1
+            return datetime(2024, 5, 10, 18, tzinfo=tz) + timedelta(seconds=cls.turns)
+
+    def interleave(*positional, **options):
+        nonlocal overlap
+        if options["name"] == contended and not overlap:
+            assert not published
+            # The aggregate has checked cache and normalized. A different approved
+            # native publication commits now, before it acquires the write lock.
+            overlap = True
+            published.update(data_report(
+                tmp_path, capsys, *native, "--execute", "--synthetic-sdk", file,
+                "--archive-reference", "fixture-v1", "--confirm-private-archive", native_plan["plan_id"]
+            ))
+        return original(*positional, **options)
+
+    monkeypatch.setattr(acquisition, "datetime", FreshClock)
+    monkeypatch.setattr(acquisition, "import_pack", interleave)
+    result = data_report(tmp_path, capsys, *execute, code=3)
+    assert overlap and published["requests"] == result["requests"] == 0
+    failed = result["packages"][contended]
+    assert failed["reason"] == "package_acquisition_conflict"
+    assert failed["recovery"] == "verify_committed_acquisition_with_exact_pins"
+    assert not {"collection_id", "version_id"} & failed.keys() and not result["standard_handoff_issued"]
+    assert "Concurrent acquisition published" not in str(result)
+    sibling = "daily" if contended == "etf" else "etf"
+    records = {**result["packages"], contended: published}
+    stock_id, fund_id = records["daily"]["collection_id"], records["etf"]["version_id"]
+    assert records[sibling]["status"] in {"completed", "recorded"}
+
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for stored in paths:
+        stored.unlink()
+    verified = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *bound,
+                           "--stock-collection", stock_id, "--etf-price-version", fund_id, "--offline", code=3)
+    assert verified["packages"]["daily"]["collection_id"] == stock_id
+    assert verified["packages"]["etf"]["version_id"] == fund_id
+    assert verified["requests"] == 0
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before

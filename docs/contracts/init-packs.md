@@ -370,7 +370,10 @@ prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
   `package_archive_integrity_conflict`. Neither reveals local paths or
   fabricates a version. Inspect the object boundary and restore exact
   evidence if needed. The tool never rewrites corrupt originals, and
-  an uncompleted durable witness stays pending. These are invented
+  an uncompleted durable witness stays pending. If another writer has
+  committed the same acquisition, `package_acquisition_conflict` affects
+  only that package. Verify the committed version explicitly with the
+  original exact inputs; the tool does not adopt or retry it. These are invented
   data only; no live execution, evidence upgrade, network retry or
   fallback. Real source pause accounting remains with the existing
   standalone commands, not this planner.

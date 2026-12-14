@@ -65,6 +65,10 @@ class MarketObjectPathError(ValueError):
     """An individual market object's location failed the existing storage guards."""
 
 
+class ConcurrentMarketAcquisition(ValueError):
+    """The exact acquisition request was committed by a different writer."""
+
+
 class MarketObjectIntegrityError(ValueError):
     """The existing content-addressed object's bytes disagree with the write."""
 
@@ -573,7 +577,9 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
             request_id = handoff["request_id"]
             if existing := acquired_version(data_root, request_id):
                 if existing["version_id"] != version_id:
-                    raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
+                    raise ConcurrentMarketAcquisition(
+                        "Concurrent acquisition published; rerun to verify the existing handoff"
+                    )
                 return existing
             # Pin this one version before writing any payload. A crash after
             # this point cannot be mistaken for a never-seen request.
