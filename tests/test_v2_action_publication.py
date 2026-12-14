@@ -272,3 +272,68 @@ def test_pending_without_original_and_corrupt_receipts_cannot_clear_the_action_b
     failed = data_report(tmp_path, capsys, "actions-daily", "--build", build, "--basis", "raw",
                          "--purpose", "decision", "--file", tmp_path / "terms", "--sha256", key, code=2)
     assert failed["status"] == "error" and "decision_input" not in failed
+
+
+def test_action_and_filing_share_a_journal_not_an_independent_grant(tmp_path, capsys, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+
+    day_version = _directory(tmp_path, capsys)
+    build = _build(tmp_path, capsys, day_version)
+    action = _options(tmp_path, day_version, _terms())
+    filing = EXAMPLES / "indicators-filings-synthetic.json"
+    meta = json.loads(filing.read_bytes())
+    financial = ("init-packs", "--pack", "financial", "--local-filings", filing,
+                 "--input-source", meta["source"], "--archive-reference", meta["license"]["reference"],
+                 "--expect-data-kind", meta["data_kind"], "--sha256", sha256(filing.read_bytes()).hexdigest())
+    state = ("storage", "space")
+    requests = {}
+    for family, args in (("action", action), ("filing", financial)):
+        plan = data_report(tmp_path, capsys, *args, "--preview")
+        requests[family] = (*args, "--execute", "--confirm-private-archive", plan["plan_id"])
+    archive = legacy_v1.archive_raw
+    interrupted = {"action_publication_v1", "filing_publication_v1"}
+
+    def interrupt(lake, raw, path):
+        if path.startswith("pack_receipts/") and json.loads(raw).get("scope") in interrupted:
+            raise OSError("Synthetic interruption before final publication")
+        return archive(lake, raw, path)
+
+    def pending(*families):
+        report = data_report(tmp_path, capsys, *state)
+        for family in requests:
+            assert report[f"pending_{family}_plans"] == ([requests[family][-1]] if family in families else [])
+
+    terms = tmp_path / "terms"
+    daily = _directory(tmp_path, capsys, "directory-synthetic.json")
+    events = EXAMPLES / "capital-synthetic.json"
+    legacy_action = ("actions-daily", "--build", build, "--file", terms, "--sha256", action[-1],
+                     "--basis", "total_return", "--purpose", "decision")
+    legacy_filing = ("indicators", "--version", daily, "--file", events,
+                     "--sha256", sha256(events.read_bytes()).hexdigest(), "--date", "2024-04-29",
+                     "--as-of", "2024-04-29T16:00:00+08:00", "--filings", filing,
+                     "--filings-sha256", financial[-1], "--period", "2023-12-31")
+    assert data_report(tmp_path, capsys, *legacy_action)["decision_input"]
+    assert data_report(tmp_path, capsys, *legacy_filing)["symbols"]["600083"]["indicators"]["pe_annual"]["value"] == "-20"
+    raw_root = tmp_path / "PrajnaData" / "market_data" / "universe_sources"
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_v1, "archive_raw", interrupt)
+        for args in requests.values():
+            data_report(tmp_path, capsys, *args, code=2)
+        pending("action", "filing")
+        for key in (action[-1], financial[-1]):
+            (raw_root / key[:2] / key).unlink()
+        # A shared reader must recognize the distinct pending scopes even
+        # without either stored original. Detached exact inputs cannot bypass.
+        data_report(tmp_path, capsys, *legacy_action, code=2)
+        data_report(tmp_path, capsys, *legacy_filing, code=2)
+    published_action = data_report(tmp_path, capsys, *requests["action"])
+    pending("filing")
+    assert not published_action["decision_ready"] and not published_action["implementation_verified"]
+    assert not published_action["payment_verified"]
+    assert _read(tmp_path, capsys, published_action["action_version"]) == published_action
+    published_filing = data_report(tmp_path, capsys, *requests["filing"])
+    pending()
+    for required, wrong in (("action", published_filing["filing_version"]), ("filing", published_action["action_version"])):
+        data_report(tmp_path, capsys, "diagnose", f"--{required}-version", wrong, "--purpose", "review", code=2)
+    assert data_report(tmp_path, capsys, "diagnose", "--filing-version", published_filing["filing_version"],
+                       "--purpose", "review")["publication"] == published_filing
