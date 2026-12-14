@@ -34,6 +34,21 @@ done
   the input audit trail. Omit all filing options to inspect caps alone.
   Try `--delay-sessions 1` to defer the filing by one more exchange session.
 
+## Independent filing input
+
+`--filings` is for an independently authorized external packet only. It
+cannot reuse an archived original as a decision source. In this data
+root, an exact digest matching an original, a prepared filing approval
+or a published filing receipt is restricted to typed review. This also
+blocks an earlier external file with those bytes, even after loss of
+the original; a preview alone does not. Distinct independent files retain
+the existing formulas. No cross-root or modified-copy tracking is implied.
+
+The fallback check streams this root’s pack receipts (linear in receipt
+bytes, ≤32 MiB each). Corrupt or unreadable inventory blocks the check.
+Inspect storage, resume pending plans or restore exact evidence, then
+review with `diagnose --filing-version <id> --purpose review`.
+
 ## Trace a value
 
 Start at `symbols[code].indicators[name]`. Read `value`, `status`, `reason`,

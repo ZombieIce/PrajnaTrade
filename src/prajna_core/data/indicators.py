@@ -7,6 +7,8 @@ from prajna_core.data.capital import market_cap, read_local_evidence
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.data.financials import select_filings
+from prajna_core.data.local_evidence import require_external_original
+from prajna_core.data.market_versions import require_independent_filing
 
 _CAPS = {
     "total_market_cap": "total_shares",
@@ -35,14 +37,16 @@ _RATIOS = {
 }
 
 
-def _filings(args, report):
+def _filings(args, report, data_root):
     if args.filings is None:
         if any(v is not None for v in (args.period, args.filings_sha256, args.delay_sessions)):
             raise ValueError("Expected --filings with filing options")
         return None, None
     if not args.period or not args.filings_sha256:
         raise ValueError("Expected --period and --filings-sha256")
+    require_external_original(args.filings)
     raw = read_local_evidence(args.filings, args.filings_sha256, "filing")
+    require_independent_filing(data_root, args.filings_sha256)
     selection = Namespace(sha256=args.filings_sha256, as_of=report["as_of"], period=args.period,
                           company="consolidated", flow="ytd", purpose="decision",
                           fields=None, symbols=None, delay_sessions=args.delay_sessions or 0)
@@ -106,11 +110,11 @@ def _ratio(stock, definition, filings):
     return {**item, "status": "READY", "value": value, "reason": None}
 
 
-def explain_indicators(report, identities, calendar, args):
+def explain_indicators(report, identities, calendar, args, *, data_root):
     names = args.fields or [*_CAPS, *_RATIOS]
     if len(set(names)) != len(names) or set(names) - _CAPS.keys() - _RATIOS.keys():
         raise ValueError("Expected distinct public indicator names")
-    filings, meta = _filings(args, report)
+    filings, meta = _filings(args, report, data_root)
     conflicts = set()
     if filings:
         for row in calendar:

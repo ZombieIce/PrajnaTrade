@@ -119,7 +119,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         }
     comparisons, acquisitions, claims = {}, {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
-    prepared, accepted = {}, set()
+    prepared, accepted, filing_plans = {}, set(), {}
 
     def bind(request_id, version_id):
         sha256_text(request_id, "acquisition request")
@@ -141,6 +141,11 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            if receipt.get("scope") == "filing_input_approval_v1":
+                filing_plans[key.name] = receipt["plan_id"]
+            if receipt.get("scope") == "filing_publication_v1":
+                require("universe_sources", receipt["filing_sha256"])
+                accepted.add(require("pack_receipts", receipt["approval_id"]))
             if receipt.get("scope") == "membership_publication_v1":
                 require("universe_sources", receipt["snapshot_id"])
             if receipt.get("scope") == "standard_window_history_v1":
@@ -196,6 +201,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         raise ValueError("Missing acquisition binding; restore the exact evidence")
     return {
         "cycle_inputs": cycles, "comparison_inputs": comparisons, "acquisition_inputs": acquisitions,
+        "pending_filing_plans": sorted(filing_plans[k] for k in filing_plans.keys() - accepted),
         "pending_share_plans": sorted(prepared[k] for k in prepared.keys() - accepted),
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
         "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",

@@ -36,6 +36,16 @@ for every non-synthetic file. As with share-event packets, use a direct
 regular file (no links) of at most 32 MiB. Keep real data outside Git. The digest pins
 bytes, not truth, authorization or filing completeness.
 
+Supply an independently authorized external sample. Do **not** use a
+[Full filing inventory](init-packs.md#full-component-original-ordinary-filings)
+as a decision input. Direct archive paths under `market_data/universe_sources`
+(including custom roots), symlinks and hard links are rejected for every
+purpose. Review a committed inventory with `diagnose --filing-version <id>
+--purpose review`. The standalone sample command has no workspace. It cannot
+link detached copies to receipts or verify their independent authority;
+copying or renaming a file never confers permission. The workspace-bound
+[indicator command](indicators.md) also checks the selected data root.
+
 - `pack: financial`, `convention: ordinary-filings-v1`. One row per symbol,
   calendar quarter end (`period`) and company scope (`consolidated` by
   default or `parent`). No implicit search for an older period. Report types
@@ -87,8 +97,16 @@ Reuse existing snapshot checks, field units, clock helpers and standard
 library. No new dependency. A separate report selector is necessary because
 the old `consolidated-ytd-v1` observations lack report and revision identity.
 Their diagnostic eligibility is unchanged. The general revision feed remains
-reserved. Do not submit this sample to `init-packs` or upgrade a stored
-snapshot in place.
+reserved. Do not submit `ordinary-filings-v1` through generic
+`init-packs --catalog` or upgrade a stored `consolidated-ytd-v1` snapshot
+in place. For a separately authorized archive use only the dedicated
+[`init-packs --pack financial --local-filings` path](init-packs.md#full-component-original-ordinary-filings)
+with an independently pinned digest and exact plan confirmation. The
+example exercises a controlled **synthetic** JSON model with versioned
+originals, not a supplier feed or issuer PDF. That path archives the exact
+input packet; it does not authenticate its document references, establish
+archive rights or prove public availability. A current-only sample with
+an unknown original remains review-only via `financials`, not publishable.
 
 ## C: independent small-sample check
 

@@ -9,6 +9,13 @@ from prajna_core.workspace.storage import open_existing_directory
 _LIMIT = 32 * 1024 * 1024
 
 
+def require_external_original(path: Path) -> None:
+    """Reject direct archive inputs even for operators without a workspace or using a custom root."""
+    for parent in path.resolve().parents:
+        if parent.name.casefold() == "universe_sources" and parent.parent.name.casefold() == "market_data":
+            raise ValueError("Supply independent evidence outside the managed originals archive")
+
+
 def read_local_packet(path: Path, label: str) -> bytes:
     """Bound the read before parsing. The caller must still verify the digest and kind."""
     path = path.absolute()
