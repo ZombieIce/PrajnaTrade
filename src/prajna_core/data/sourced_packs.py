@@ -4,6 +4,7 @@ from argparse import Namespace
 from datetime import date, timedelta
 from pathlib import Path
 
+from prajna_core.adapters.baostock_daily import BoardRange
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import digest
@@ -114,6 +115,7 @@ def initialize_packs(roots, args, emit):
     context = {"scope": report["scope"], "data_kind": report["data_kind"]}
     emit({**context, "event": "estimate", **report["estimate"]})
     results = []
+    board = BoardRange(report["plan"]["interval"])
     report.update(status="partial", packs={"daily": results})
     for i, shard in enumerate(slices):
         shard.mode = "execute" if args.execute else "offline"
@@ -121,7 +123,7 @@ def initialize_packs(roots, args, emit):
         shard.confirm_private_archive = report["plan"]["shards"][i]["plan_id"]
         if args.synthetic_sdk:
             shard.synthetic_sdk = args.synthetic_sdk[i]
-        item = acquire_daily(roots, shard)
+        item = acquire_daily(roots, shard, board_range=board)
         results.append(item)
         requests = report["requests"], item["requests"]
         report["requests"] = None if None in requests else sum(requests)
@@ -133,44 +135,22 @@ def initialize_packs(roots, args, emit):
         if item["status"] != "recorded":
             return {**report, "status": item["status"], "reason": item["reason"]}
         report["retention"] = item["retention"]
-    receipt = _range_receipt(roots.data, report)
+    receipt = _range_receipt(roots.data, report, board)
     if receipt is None:
         return report
     return {**report, "collection_id": archive_pack_receipt(roots.data, receipt)}
 
 
-def _directory_matches(directories):
-    # A source re-reads its directory for every slice. A listed stock absent
-    # from an entire response is invisible to that response's gap count.
-    known = {}
-    for _, members in directories:
-        for symbol, row in members.items():
-            if known.setdefault(symbol, row) != row:
-                return False
-    for interval, members in directories:
-        expected = {
-            symbol for symbol, row in known.items()
-            if row["listing"] <= interval["end"]
-            and (not row["delisting"] or row["delisting"] > interval["start"])
-        }
-        if members.keys() != expected:
-            return False
-    return True
-
-
 def _inspect_range(data_root, results):
-    directories = []
     halts = 0
     for item in results:
         missing = item["coverage"]["missing_sessions"]
-        columns = {"securities": None}
-        if missing:
-            columns.update(calendar=None, daily=["date", "symbol"], status=["date", "symbol", "suspended"])
-        manifest, rows = read_market_version(data_root, item["version_id"], columns=columns)
-        members = {r["symbol"]: r for r in rows["securities"]}
-        directories.append((manifest["acquisition"]["plan"]["interval"], members))
         if not missing:
             continue
+        columns = {"securities": None, "calendar": None, "daily": ["date", "symbol"],
+                   "status": ["date", "symbol", "suspended"]}
+        _, rows = read_market_version(data_root, item["version_id"], columns=columns)
+        members = {r["symbol"]: r for r in rows["securities"]}
         expected = {
             (c["date"], symbol) for c in rows["calendar"] for symbol, r in members.items()
             if r["exchange"] in c["open_exchanges"] and r["listing"] <= c["date"]
@@ -183,14 +163,15 @@ def _inspect_range(data_root, results):
         if len(absent) != missing or absent != suspended or missing != item["coverage"]["suspended_rows"]:
             return {"reason": "missing_daily_observations"}
         halts += missing
-    if not _directory_matches(directories):
-        return {"reason": "directory_conflict"}
     if halts:
         return {"status_only_halts": halts, "reason": "status_only_halts", "observation_coverage": "partial"}
     return {"status": "completed", "observation_coverage": "reported_directory"}
 
 
-def _range_receipt(data_root, report):
+def _range_receipt(data_root, report, board):
+    report.update(board.evidence())
+    if "reason" in report:
+        return None
     results = report["packs"]["daily"]
     report.update(
         first_observation=results[0]["coverage"]["first_observation"],
@@ -230,16 +211,17 @@ def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False):
         if report["plan_id"] != stored["plan_id"] or digest(plan) != report["plan_id"]:
             raise ValueError("Incorrect range plan")
         results = []
+        board = BoardRange(plan["interval"])
         for shard, pin in zip(slices, plan["shards"], strict=True):
             shard.mode = "offline"
             shard.archive_reference = stored["retention"]["reference"]
             shard.confirm_private_archive = pin["plan_id"]
-            item = read_acquired_daily(roots, shard)
+            item = read_acquired_daily(roots, shard, board_range=board)
             if item["status"] != "recorded":
                 raise ValueError("Missing licensed range evidence")
             results.append(item)
         report.update(status="partial", packs={"daily": results}, retention=results[0]["retention"])
-        expected = _range_receipt(roots.data, report)
+        expected = _range_receipt(roots.data, report, board)
         if expected is None or digest(expected) != collection_id:
             raise ValueError("Mismatch with verified range")
         if expected["status"] != "completed" and allow_partial is not True:

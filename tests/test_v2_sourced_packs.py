@@ -263,3 +263,65 @@ def test_directory_lifetimes_not_static_membership_and_short_tail(tmp_path, caps
     short = data_report(tmp_path, capsys, "init-packs", *BOARD, "--source", "baostock-public-daily",
                         "--start", "2024-04-29", "--end", "2024-05-06", "--preview")
     assert short["plan"]["shards"][-1]["interval"] == {"start": "2024-05-04", "end": "2024-05-06"}
+
+
+@pytest.mark.parametrize("change", ["missing_listing", "missing_delisting", "divergent_listing", "divergent_delisting"])
+def test_each_full_capture_must_agree_over_whole_range(tmp_path, capsys, change):
+    packets = _may()
+    if "listing" in change and "delisting" not in change:
+        # A listing known only to the first shard would be filtered out of
+        # that shard's normalized securities and missing from the second.
+        packets[0]["directory"]["rows"].append(["sz.000005", "New", "2024-05-06", "", "1", "1"])
+        if change == "divergent_listing":
+            packets[1]["directory"]["rows"].append(["sz.000005", "New", "2024-05-09", "", "1", "1"])
+    else:
+        packets[1]["directory"]["rows"].append(
+            ["sz.000005", "Old", "2018-01-02", "2024-04-30", "1", "0"]
+        )
+        if change == "divergent_delisting":
+            packets[0]["directory"]["rows"].append(
+                ["sz.000005", "Old", "2018-01-02", "2024-04-29", "1", "0"]
+            )
+    args, auth, files = _prepare(tmp_path, capsys, packets)
+    for command in (("--execute", "--synthetic-sdk", *files), ("--offline",)):
+        result = data_report(tmp_path, capsys, "init-packs", *args, *auth, *command, code=3)
+        assert result["reason"] == "directory_conflict" and "collection_id" not in result
+
+
+@pytest.mark.parametrize("zero", [False, True])
+@pytest.mark.parametrize("volume", ["", "0"])
+def test_halt_reference_crosses_closed_dates_and_nontrading_bars(tmp_path, capsys, zero, volume):
+    packets = _may()
+    if zero:
+        # A genuine zero-volume observation does not replace the last trade.
+        packets[0]["bars"]["2024-04-30"]["rows"][0][2:12] = ["10"] * 4 + ["9", "0", "0", "3", "", "1"]
+    halt = packets[1]["bars"]["2024-05-06"]["rows"][0]
+    halt[2:12] = ["10"] * 4 + ["9", volume, "0", "3", "", "0"]
+    args, auth, files = _prepare(tmp_path, capsys, packets)
+    for command in (("--execute", "--synthetic-sdk", *files), ("--offline",)):
+        result = data_report(tmp_path, capsys, "init-packs", *args, *auth, *command, code=3)
+        assert result["reason"] == "suspension_conflict" and "collection_id" not in result
+
+
+def test_unreported_open_date_breaks_continuity_but_not_a_valid_range(tmp_path, capsys):
+    packets = _may()
+    packets[0]["bars"]["2024-04-30"]["rows"].pop(0)
+    packets[1]["bars"]["2024-05-06"]["rows"][0][2:12] = ["10"] * 4 + ["9", "", "", "3", "", "0"]
+    result = _partial(tmp_path, capsys, packets)
+    assert result["reason"] == "missing_daily_observations"
+    assert "collection_id" not in result
+
+
+def test_verified_range_keeps_shard_and_cross_boundary_counts_separate(tmp_path, capsys):
+    from prajna_core.data.sourced_packs import read_daily_range
+    from prajna_core.workspace.roots import resolve_workspace
+
+    packets = _may()
+    packets[1]["bars"]["2024-05-06"]["rows"][0][2:12] = ["9"] * 4 + ["9", "", "", "3", "", "0"]
+    report = _partial(tmp_path, capsys, packets)
+    assert report["packs"]["daily"][1]["coverage"]["unverified_halt_reference_rows"] == 1
+    assert report["range_unverified_halt_reference_rows"] == 0
+    assert_hex(report["range_directory_sha256"])
+    verified = read_daily_range(resolve_workspace(tmp_path), report["collection_id"], allow_partial=True)
+    assert verified["range_directory_sha256"] == report["range_directory_sha256"]
+    assert verified["range_unverified_halt_reference_rows"] == 0

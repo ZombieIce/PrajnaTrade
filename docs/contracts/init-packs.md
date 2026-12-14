@@ -53,6 +53,15 @@ For a zero-retention check use **acquire-daily**, not this publishing path.
   missing observations blocks the range (exit 3, no set). A verified
   status-only suspension (unknown or zero volume) remains **partial** (exit 3):
   its version set is for explicit inspection only, not complete bars.
+  Compare each original all-security capture over the **entire requested
+  interval**. The common Mainboard identity digest is
+  `range_directory_sha256`; inconsistent lifecycle facts block the set even
+  when a record was filtered out of an individual shard. Check suspension
+  placeholders against actual trades across consecutive open sessions. Closed
+  dates do not break continuity, an open session with missing evidence does,
+  and a reported zero-volume session cannot establish a new trade price.
+  `range_unverified_halt_reference_rows` counts unresolved references across
+  the range without changing per-shard results.
 * Trusted consumers call `prajna_core.data.sourced_packs.read_daily_range(roots,
   collection_id)` with authorized workspace roots and the pinned ID. It
   replays all bindings, bytes, clocks, coverage and directory checks read-only;
