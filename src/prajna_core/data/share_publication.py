@@ -3,16 +3,16 @@
 from hashlib import sha256
 
 from prajna_core.contracts.schema import digest, sha256_text
-from prajna_core.data.daily_package import check_local_origin
+from prajna_core.data.daily_package import check_local_origin, check_source_license, package_instant
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
-    archive_membership,
-    archive_pack_receipt,
+    archive_share_events,
     import_pack,
     membership_source,
     read_field_version,
     read_market_version,
     read_pack_receipt,
+    share_approval,
     version_report,
 )
 from prajna_core.data.pack_snapshot import inspect_pack
@@ -27,14 +27,14 @@ def _directory(root, plan):
     version = plan["directory_version"]
     version_report(root, version)
     manifest, rows = read_market_version(root, version, columns={"securities": None, "calendar": None})
-    if manifest["data_kind"] != plan["data_kind"]:
-        raise ValueError("Inconsistent input and directory data kind")
+    _origin(manifest, plan["data_kind"])
     members = {r["symbol"]: r for r in rows["securities"] if r["security_type"] == "stock" and r["board"] == "main"}
     return members, {r["date"]: r["open_exchanges"] for r in rows["calendar"]}
 
 
-def _reference(meta, rows, kind, members, calendar):
-    if (meta["data_kind"] != kind or meta["pack"] != "universe"
+def _reference(meta, rows, kind, members, calendar, *, plan=None):
+    _origin(meta, kind, plan)
+    if (meta["pack"] != "universe"
             or meta["convention"] != "reported-total-v1" or meta["price_basis"] != "reported_snapshot"):
         raise ValueError("Expected a separately reported universe reference")
     for row in rows["securities"]:
@@ -50,22 +50,33 @@ def _reference(meta, rows, kind, members, calendar):
     }
 
 
-def _origin(meta, plan):
-    check_local_origin(meta, plan["source"], plan["license_reference"], plan["data_kind"])
-    if plan["data_kind"] != "synthetic" and meta["source"].casefold() in {
-        "prajna-invented-events", "synthetic-universe",
+def _origin(meta, kind, plan=None):
+    # Old catalog versions remain readable on their own. Binding one here
+    # checks its own declaration, not the unrelated event supplier's pins.
+    check_source_license(meta)
+    package_instant(meta["collected_at"], "collected_at")
+    source, grant = meta["source"], meta["license"]["reference"]
+    if "quarantined" in (source.casefold(), grant.casefold()):
+        raise ValueError("Quarantined share input")
+    check_local_origin(meta, plan["source"] if plan else source,
+                       plan["license_reference"] if plan else grant, kind)
+    if kind != "synthetic" and source.casefold() in {
+        "prajna-invented-events", "prajna-invented-filings", "fixture-board", "synthetic",
+        "synthetic-capital", "synthetic-universe", "synthetic-financial", "synthetic-index",
+        "synthetic-industry", "synthetic-actions", "synthetic-nav", "invented-index-and-industry",
     }:
         raise ValueError("Synthetic example cannot provide real share evidence")
 
 
 def _original(raw, plan, members):
     packet, groups = decode_share_events(raw, plan["data_kind"], members)
-    _origin(packet, plan)
+    _origin(packet, plan["data_kind"], plan)
     if not groups:
         raise ValueError("No versioned share events")
     # An optional reference never changes event identity or fills absent events.
     return {
         "scope": _EVENTS, "status": "recorded", "plan_id": digest(plan), "data_kind": plan["data_kind"],
+        "approval_id": digest(share_approval(plan)),
         "schema": packet["schema"], "source": packet["source"], "source_assurance": "declaration_only",
         "license": packet["license"], "units": packet["units"], "collected_at": packet["collected_at"],
         "event_sha256": plan["sha256"], "directory_version": plan["directory_version"],
@@ -88,6 +99,8 @@ def read_share_publication(root, event_version, *, reported_version=None):
             "source": stored["source"], "license_reference": stored["license"]["reference"],
             "data_kind": stored["data_kind"],
         }
+        if read_pack_receipt(root, stored["approval_id"]) != share_approval(plan):
+            raise ValueError("Mismatched event authorization")
         members, calendar = _directory(root, plan)
         raw = membership_source(root, plan["sha256"])
         evidence, packet = _original(raw, plan, members)
@@ -143,20 +156,20 @@ def initialize_events(roots, args, emit):
             meta, rows, summary, fingerprint = inspect_pack(raw, "universe", args.input_source, args.expect_data_kind)
         except (KeyError, TypeError, RecursionError, OverflowError, UnicodeError) as exc:
             raise ValueError("Invalid share report") from exc
-        _origin(meta, plan)
-        reference = _reference(meta, rows, args.expect_data_kind, members, calendar)
+        reference = _reference(meta, rows, args.expect_data_kind, members, calendar, plan=plan)
         preview.update(counts=meta["counts"], **summary)
     if args.preview:
         return preview
     emit({"event": "estimate", **preview})
     if scope == _EVENTS:
-        archive_membership(roots.data, raw)
-        result = {**evidence, "event_version": archive_pack_receipt(roots.data, evidence)}
+        event_version = archive_share_events(roots.data, raw, evidence, share_approval(plan))
+        result = {**evidence, "event_version": event_version}
     else:
         stored = import_pack(roots.data, raw, name="universe", source=args.input_source,
-                             data_kind=args.expect_data_kind, scope_sha256=fingerprint, expected_sha256=args.sha256)
+                             data_kind=args.expect_data_kind, scope_sha256=fingerprint, expected_sha256=args.sha256,
+                             share_plan=plan)
         evidence = {**context, **reference, **summary, "status": "recorded", "directory_version": args.directory_version,
                     "version_id": stored["version_id"], "package_sha256": args.sha256}
-        result = {**evidence, "receipt_id": archive_pack_receipt(roots.data, evidence)}
+        result = {**evidence, "approval_id": stored["share_approval_id"], "receipt_id": stored["share_approval_id"]}
     emit({"event": "pack", **context, "status": "recorded"})
     return result

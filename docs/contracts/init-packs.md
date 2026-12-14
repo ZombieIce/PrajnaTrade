@@ -121,10 +121,25 @@ prajna-data diagnose --workspace "$ws" --event-version "$e" \
   Use [cn-fields-v1](#reported-field-wire-format), universe /
   reported-total-v1. The producer checks identities and calendar against
   the pinned version, then publishes via the existing field importer.
-  `receipt_id` records this handoff. Use `version --version <version_id>`
+  Use `version --version <version_id>`
   and `diagnose --version <version_id>` on the **reported** version. This
   is not a chain of announcements. Do not relabel the example's unrelated
   dates or identities to fit another directory.
+* An approved execution writes its `approval_id` (also `receipt_id` for
+  reports) **before** the payload under the market writer lock. This receipt
+  is only a prepared input plan, **not** proof of publication. The event
+  receipt (`event_version`) or field manifest (`version_id`) binds the
+  approval and is the single final atomic commit. Reopening verifies the
+  approval too. A failure before approval leaves no new payload. After an
+  interruption check `storage space` for `pending_share_plans`: repair the
+  storage issue and retry the identical approved plan while still licensed.
+  Do not delete shared objects or use prepared plans as accepted versions.
+  Restore missing or damaged committed dependencies from the exact backup.
+* At publication and replay, directory and optional report versions must
+  independently meet the same source, private archive, clock and kind
+  checks as direct files. For example, relabeling a reserved fixture or
+  fixture grant as replay does not qualify it. Old versions remain
+  individually readable; readability does not qualify a new binding.
 * To pair a verified, compatible reference on read, add
   `--reported-version <version_id>` to the event `--offline` command.
   Pairing neither authenticates independent provenance nor fills missing

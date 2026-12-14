@@ -151,6 +151,14 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
     if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
             or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
         raise ValueError("Expected a daily market data version")
+    if "share_approval_id" in manifest:
+        approval = read_pack_receipt(data_root, manifest["share_approval_id"])
+        if approval != share_approval({
+            "scope": "share_report_publication_v1", "directory_version": manifest["share_directory_version"],
+            "sha256": manifest["package_sha256"], "source": manifest["source"],
+            "license_reference": manifest["license"]["reference"], "data_kind": manifest["data_kind"],
+        }):
+            raise ValueError("Mismatched report authorization")
     return manifest
 
 
@@ -371,8 +379,35 @@ def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
+def share_approval(plan):
+    """Write-ahead evidence only. A prepared input is never a published version."""
+    return {"scope": "share_input_approval_v1", "status": "prepared", "plan_id": digest(plan),
+            "data_kind": plan["data_kind"], "directory_version": plan["directory_version"], "plan": plan}
+
+
+def _prepare_share(lake, approval):
+    _archive(lake, _key("pack_receipts", digest(approval)), canonical_json(approval).encode("ascii"))
+
+
+def archive_share_events(data_root, raw, evidence, approval):
+    """Only the final event receipt commits; an interrupted plan may be resumed without deletion."""
+    lake = market_lake(data_root)
+    identity = digest(evidence)
+    commit = _key("pack_receipts", identity)
+    with legacy_v1.writer_lock(lake):
+        if _object(lake, commit).exists():
+            _verify(lake, "pack_receipts", identity)
+            _verify(lake, "pack_receipts", evidence["approval_id"])
+            _verify(lake, "universe_sources", evidence["event_sha256"])
+        else:
+            _prepare_share(lake, approval)
+            archive_membership_locked(lake, raw)
+            _archive(lake, commit, canonical_json(evidence).encode("ascii"))
+    return identity
+
+
 def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
-                acquisition=None, capture=None) -> dict:
+                acquisition=None, capture=None, share_plan=None) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -389,10 +424,16 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
             raise PackRejected("Capture integrity mismatch")
         manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
-    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture), **summary}
+    approval = None
+    if share_plan is not None:
+        if name != "universe" or acquisition is not None:
+            raise ValueError("Expected a local universe report")
+        approval = share_approval(share_plan)
+        manifest.update(share_approval_id=digest(approval), share_directory_version=share_plan["directory_version"])
+    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture, approval=approval), **summary}
 
 
-def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
+def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=None):
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
@@ -418,6 +459,8 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
         if _object(lake, commit).exists():
             version_report(data_root, version_id)
         else:
+            if approval is not None:
+                _prepare_share(lake, approval)
             if capture is not None:
                 _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
             _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)

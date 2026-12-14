@@ -140,7 +140,9 @@ with either `--local-share-events` (versioned original notices/filings) or
 source, data kind, license and existing directory version; follow the
 [private preview and publication steps](../../../docs/contracts/init-packs.md#local-share-evidence).
 No data grant follows from a hash. Keep event version and reported version
-distinct. Use `diagnose --event-version <id> --symbols <codes> --fields
+distinct. A prepared approval is not a version. Check `storage space` for
+`pending_share_plans` after interruption; retry only the same authorized
+input, never delete shared evidence. Use `diagnose --event-version <id> --symbols <codes> --fields
 total_shares --purpose review` to inspect original presence only. Do not
 infer PIT availability, coverage or a usable total market cap from this.
 

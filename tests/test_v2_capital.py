@@ -455,3 +455,111 @@ def test_report_permission_and_scope_checked_before_publication(tmp_path, capsys
     before = set(store.rglob("*"))
     data_report(tmp_path, capsys, *_report_options(version, path), "--preview", code=2)
     assert set(store.rglob("*")) == before
+
+
+def _replay(packet, source):
+    # Deliberately relabel invented inputs to test policy; not provider evidence.
+    return dict(packet, data_kind="replay", source=source, license=dict(packet["license"], reference="archive-id"))
+
+
+def _catalog_version(root, capsys, name, packet):
+    from prajna_core.contracts.schema import digest
+
+    raw = json.dumps(packet).encode()
+    (root / "packet").write_bytes(raw)
+    scope = {k: packet[k] for k in ("schema", "data_kind", "calendar", "securities", "units")}
+    source = {"source": packet["source"], "file": "packet", "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+    plan = {"schema": "pack-plan-v1", "data_kind": packet["data_kind"],
+            "packs": {name: [{"scope_sha256": digest(scope), "sources": [source]}]}}
+    path = root / "plan"
+    path.write_text(json.dumps(plan))
+    report = data_report(root, capsys, "init-packs", "--pack", name, "--catalog", path)
+    version = report["packs"][name][0]["version_id"]
+    assert data_report(root, capsys, "version", "--version", version)["status"] == "recorded"
+    return version
+
+
+@pytest.mark.parametrize("pack", ["daily", "universe"])
+@pytest.mark.parametrize("invalid", ["reserved", "fixture_license", "placeholder", "future", "quarantined", None])
+def test_previous_versions_do_not_bypass_share_origin_checks(tmp_path, capsys, pack, invalid):
+    daily = _replay(json.loads((EXAMPLES / "directory-synthetic.json").read_text()), "archive-directory")
+    report = _replay(_reported_packet(), "archive-report")
+    suspect = daily if pack == "daily" else report
+    if invalid == "reserved":
+        suspect["source"] = "Prajna-Invented-Intervals" if pack == "daily" else "Synthetic-Universe"
+    elif invalid == "fixture_license":
+        suspect["license"]["reference"] = "Fixture-v1"
+    elif invalid == "placeholder":
+        suspect["license"]["reference"] = "unverified"
+    elif invalid == "future":
+        suspect["collected_at"] = "9998-01-01T12:00:00+08:00"
+    elif invalid == "quarantined":
+        suspect["source"] = "quarantined"
+    version = _catalog_version(tmp_path, capsys, "daily", daily)
+    path = tmp_path / "notices"
+    path.write_text(json.dumps(_replay(json.loads(SAMPLE.read_text()), "archive-notices")))
+    opts = [*_event_options(version, path)[:-6], "--input-source", "archive-notices",
+            "--archive-reference", "archive-id", "--expect-data-kind", "replay"]
+    if invalid and pack == "daily":
+        data_report(tmp_path, capsys, *opts, "--preview", code=2)
+        return
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    event = data_report(tmp_path, capsys, *opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    stored = _catalog_version(tmp_path, capsys, "universe", report)
+    args = ("init-packs", "--pack", "universe", "--event-version", event["event_version"], "--offline")
+    result = data_report(tmp_path, capsys, *args, "--reported-version", stored, code=2 if invalid else 0)
+    if not invalid:
+        assert result["reported_reference"]["decision_input"] is False
+    assert data_report(tmp_path, capsys, *args) == event
+
+
+@pytest.mark.parametrize("kind", ["report", "event"])
+def test_unwritable_receipts_cannot_publish_a_new_share_version(tmp_path, capsys, kind):
+    version = _version(tmp_path, capsys)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    path = tmp_path / "packet"
+    path.write_text(json.dumps(_reported_packet()))
+    opts = _report_options(version, path) if kind == "report" else _event_options(version, SAMPLE)
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    execute = [*opts, "--execute", "--confirm-private-archive", plan["plan_id"]]
+    blocker = lake / "pack_receipts"
+    blocker.write_text("occupied")
+    before = set(lake.rglob("*"))
+    data_report(tmp_path, capsys, *execute, code=2)
+    assert set(lake.rglob("*")) == before
+    blocker.unlink()
+    result = data_report(tmp_path, capsys, *execute)
+    assert result["status"] == "recorded" and data_report(tmp_path, capsys, *execute) == result
+
+
+@pytest.mark.parametrize("kind", ["report", "event"])
+def test_interrupted_share_publication_stays_pending_until_final_marker(tmp_path, capsys, kind):
+    version = _version(tmp_path, capsys)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    path = tmp_path / "packet"
+    path.write_text(json.dumps(_reported_packet()))
+    opts = _report_options(version, path) if kind == "report" else _event_options(version, SAMPLE)
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    execute = [*opts, "--execute", "--confirm-private-archive", plan["plan_id"]]
+    # Interrupt a payload write, after recording the operator's exact authorization.
+    group = "daily_sources" if kind == "report" else "universe_sources"
+    shard = lake / group / plan["plan"]["sha256"][:2]
+    shard.parent.mkdir(exist_ok=True)
+    shard.write_text("occupied")
+    data_report(tmp_path, capsys, *execute, code=2)
+    shard.unlink()
+    stats = data_report(tmp_path, capsys, "storage", "space")
+    assert stats["pending_share_plans"] == [plan["plan_id"]]
+    assert set(stats["version_inputs"]) == {version}
+    assert data_report(tmp_path, capsys, "version", "--version", version)["status"] == "recorded"
+    result = data_report(tmp_path, capsys, *execute)
+    assert data_report(tmp_path, capsys, "storage", "space")["pending_share_plans"] == []
+    approval = result["approval_id"]
+    receipt = lake / "pack_receipts" / approval[:2] / approval
+    receipt.write_bytes(b"damaged")
+    if kind == "report":
+        data_report(tmp_path, capsys, "version", "--version", result["version_id"], code=2)
+    else:
+        data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--event-version", result["event_version"],
+                    "--offline", code=2)
+    data_report(tmp_path, capsys, *execute, code=2)
