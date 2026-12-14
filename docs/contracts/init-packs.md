@@ -262,6 +262,58 @@ history_set --resume-history "$h" --standard-windows "$b" --preview
   `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No real local
   archive, live source or manual acceptance claim.
 
+## Review selected Standard stock and ETF inputs
+
+Use approved versions in one private data root, without a strategy or input
+catalog. The Mainboard input is the exact `standard_version` above or
+`history_version` from the approved windows. ETF prices must be the exact
+published versions of
+[Minimal ETF acquisition](minimal-etf.md), not a local file import, NAV,
+zero-retention report or lookalike version. First verify current rights to
+keep and use **each** input. This command cannot authenticate or extend
+them, choose new sources, or acquire missing data.
+
+```bash
+selection() {
+  prajna-data init-packs --workspace "$ws" --profile standard \
+    --stock-reference "$stock_reference" --etf-symbols 511260 513300 518880 \
+    --etf-price-versions "$licensed_price" "$@"
+}
+selection --preview
+# Inspect exact references, source, rights, dates and gaps; p = plan_id.
+selection --execute --confirm-private-archive "$p"
+# s = selected_standard_version; this is a partial inventory (exit 3).
+prajna-data init-packs --workspace "$ws" --selected-standard-version "$s" --offline
+```
+
+* Select 1–16 distinct ETF codes. Supply 0–8 approved price versions; one
+  version can cover several selected codes, but any extra code or second
+  version for the same code is rejected. All inputs must have the same
+  data kind. Each price interval must lie within the Mainboard inventory
+  span; the price scope never expands or fills that inventory. Verify
+  longer histories separately. The outer approval only pins references.
+* The report keeps Mainboard unknown windows, absent sessions and share
+  gaps distinct from selected ETFs without a version and uncovered ETF
+  natural dates. Within a price version the existing per-fund report
+  distinguishes actual settled quotes, missing sessions, suspension and
+  zero volume. Outside that price interval no no-trade or holiday claim
+  is made. Component clocks, grant and observed cutoffs remain separate.
+  There is no verification of a common cross-asset calendar, historical
+  coverage, reliable start or first availability at a decision clock.
+* Preview makes no provider request or write. Execution checks the same
+  exact plan and writes one immutable reference receipt, no duplicate
+  histories. Offline review checks every original and authorization
+  dependency, then recomputes the expected version; there is no fallback
+  to a newer or similar version. Restore exact missing evidence from backup.
+  Use `version --version` and `diagnose --version` for individual market
+  inputs; use the matching typed diagnostics for the share publications.
+* Publication and offline replay always report `partial` (exit 3); there
+  is no Build, research grant, Discovery, decisions or Validation authority.
+  The trusted internal reader requires explicit partial opt-in. This is
+  a selected reference set, **not** automatic source or Full initialization.
+  Offline fixture coverage:
+  `scripts/test.sh tests/test_v2_standard_selection.py -q`.
+
 ## Full components: whole index and industry snapshots
 
 Publish a selected **reference**, not a new roster, from an existing
