@@ -1,4 +1,4 @@
-name: package imports
+name: 327-econ-eepppa / package imports
 
 on:
   push:
@@ -27,6 +27,7 @@ permissions:
 jobs:
   package-imports:
     name: Python imports (${{ matrix.install }})
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -36,9 +37,28 @@ jobs:
       run:
         working-directory: ..
     steps:
+      - name: Admit only this draft opening and first attempt
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          e = os.environ
+          with open(e["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pr = event["pull_request"]
+          ok = (event["action"] == "opened" and e["GITHUB_RUN_ATTEMPT"] == "1"
+                and e["GITHUB_EVENT_NAME"] == "pull_request"
+                and e["GITHUB_REPOSITORY"] == "ZombieIce/PrajnaTrade"
+                and pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == e["GITHUB_REPOSITORY"]
+                and e["GITHUB_BASE_REF"] == pr["base"]["ref"] == "pilot/327-econ-eepppa"
+                and e["GITHUB_HEAD_REF"] == pr["head"]["ref"] == "pilot/327-econ-eepppa-readme"
+                and pr["draft"] is True and pr["number"] != 317)
+          if not ok:
+              sys.exit("Disallowed pilot event; no checkout.")
+          PY
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.base_ref == 'codex/issue-218-v2' && '0' || '1' }}
+          fetch-depth: ${{ github.base_ref == 'pilot/327-econ-eepppa' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -59,7 +79,7 @@ jobs:
           "$python" -m pip install "$wheels/"*.whl
       - name: Record candidate identity
         working-directory: ${{ github.workspace }}
-        run: .venv/bin/python -I scripts/ci.py "${{ matrix.install }}"
+        run: .venv/bin/python -I scripts/rehearse327.py "${{ matrix.install }}" full
       - name: Import both packages and the V1 bridge outside the checkout
         run: >-
           "$GITHUB_WORKSPACE/.venv/bin/python" -I -c

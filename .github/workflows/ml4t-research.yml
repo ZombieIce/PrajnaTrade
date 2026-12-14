@@ -1,4 +1,4 @@
-name: ML4T research extra
+name: 327-econ-eepppa / ML4T research extra
 
 on:
   push:
@@ -27,11 +27,31 @@ permissions:
 jobs:
   ml4t-fast:
     name: fast suite with ML4T research dependencies
+    timeout-minutes: 40
     runs-on: ubuntu-latest
     steps:
+      - name: Admit only this draft opening and first attempt
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          e = os.environ
+          with open(e["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pr = event["pull_request"]
+          ok = (event["action"] == "opened" and e["GITHUB_RUN_ATTEMPT"] == "1"
+                and e["GITHUB_EVENT_NAME"] == "pull_request"
+                and e["GITHUB_REPOSITORY"] == "ZombieIce/PrajnaTrade"
+                and pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == e["GITHUB_REPOSITORY"]
+                and e["GITHUB_BASE_REF"] == pr["base"]["ref"] == "pilot/327-econ-eepppa"
+                and e["GITHUB_HEAD_REF"] == pr["head"]["ref"] == "pilot/327-econ-eepppa-readme"
+                and pr["draft"] is True and pr["number"] != 317)
+          if not ok:
+              sys.exit("Disallowed pilot event; no checkout.")
+          PY
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.base_ref == 'codex/issue-218-v2' && '0' || '1' }}
+          fetch-depth: ${{ github.base_ref == 'pilot/327-econ-eepppa' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -41,4 +61,11 @@ jobs:
       - name: Install optional research stack
         run: python -m pip install -e ".[test,ml4t]"
       - name: Run fast suite with the optional stack
-        run: python -I scripts/ci.py ml4t
+        id: reference
+        timeout-minutes: 35
+        run: python -I scripts/rehearse327.py ml4t full
+      - name: Non-gating pilot only - compare warm subset against this full run
+        timeout-minutes: 5
+        env:
+          PILOT_REFERENCE: ${{ steps.reference.outputs.reference }}
+        run: python -I scripts/rehearse327.py ml4t warm
