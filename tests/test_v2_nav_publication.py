@@ -213,3 +213,64 @@ def test_final_nav_declared_clock_cannot_predate_shanghai_close(tmp_path, capsys
         assert result["latest_declared_availability"] == expected and result["declared_clocks_only"]
         assert not result["decision_ready"]
     assert data_report(tmp_path, capsys, "storage", "space") == before
+
+
+def test_nav_filing_and_action_reopen_independently_in_one_lake(tmp_path, capsys, nav, price, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+
+    bars = EXAMPLES / "actions-bars-synthetic.json"
+    directory = data_report(tmp_path, capsys, "import-daily", "--file", bars,
+                            "--sha256", sha256(bars.read_bytes()).hexdigest())["version_id"]
+    typed = {}
+    for pack, option, file, extra in (
+        ("financial", "local-filings", "financials-synthetic.json", ()),
+        ("actions", "local-actions", "actions-synthetic.json", ("--directory-version", directory)),
+    ):
+        path = EXAMPLES / file
+        packet = json.loads(path.read_bytes())
+        flags = ("init-packs", "--pack", pack, f"--{option}", path, "--input-source", packet["source"],
+                 "--expect-data-kind", packet["data_kind"], "--archive-reference", packet["license"]["reference"],
+                 "--sha256", sha256(path.read_bytes()).hexdigest(), *extra)
+        preview = data_report(tmp_path, capsys, *flags, "--preview")
+        version = data_report(tmp_path, capsys, *flags, "--execute", "--confirm-private-archive", preview["plan_id"])
+        family = "filing" if pack == "financial" else "action"
+        assert not version["decision_ready"] and version["source_assurance"] == "declaration_only"
+        typed[family] = (version, ("init-packs", "--pack", pack, f"--{family}-version",
+                                   version[f"{family}_version"], "--offline"))
+    nav_args = _pins(tmp_path, nav, price["version_id"])
+    preview = data_report(tmp_path, capsys, *nav_args, "--preview")
+    execute = (*nav_args, "--execute", "--confirm-private-archive", preview["plan_id"])
+    archive = legacy_v1.archive_raw
+
+    def interrupt(lake, raw, path):
+        if path.startswith("pack_receipts/") and json.loads(raw).get("scope") == "nav_publication_v1":
+            raise OSError("Synthetic NAV interruption before final receipt")
+        return archive(lake, raw, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_v1, "archive_raw", interrupt)
+        data_report(tmp_path, capsys, *execute, code=2)
+    pending = data_report(tmp_path, capsys, "storage", "space")
+    assert pending["pending_nav_plans"] == [preview["plan_id"]]
+    assert pending["pending_action_plans"] == pending["pending_filing_plans"] == []
+    for result, read in typed.values():
+        assert data_report(tmp_path, capsys, *read) == result
+    approved = data_report(tmp_path, capsys, *execute, code=3)
+    assert not approved["decision_ready"] and not approved["profile_complete"]
+    version = approved["nav_version"]
+    nav_read = ("init-packs", "--pack", "nav", "--nav-version", version, "--offline")
+    assert data_report(tmp_path, capsys, *nav_read, code=3) == approved
+    for family, (result, _) in typed.items():
+        data_report(tmp_path, capsys, "diagnose", f"--{family}-version", version, "--purpose", "review", code=2)
+        data_report(tmp_path, capsys, "diagnose", "--nav-version", result[f"{family}_version"],
+                    "--purpose", "review", code=2)
+    copy = tmp_path / "migration"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    key = approved["nav_sha256"]
+    (tmp_path / "PrajnaData" / "market_data" / "universe_sources" / key[:2] / key).unlink()
+    data_report(tmp_path, capsys, *nav_read, code=2)
+    data_report(tmp_path, capsys, "storage", "space", code=2)
+    assert data_report(tmp_path, capsys, *nav_read, "--data-root", copy, code=3) == approved
+    for result, read in typed.values():
+        assert data_report(tmp_path, capsys, *read) == result
+        assert data_report(tmp_path, capsys, *read, "--data-root", copy) == result
