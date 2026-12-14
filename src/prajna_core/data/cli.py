@@ -395,6 +395,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.allow_abbrev = False
             evidence = command.add_mutually_exclusive_group()
             evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--event-version", action=root_option, help="Pinned original share events, review only")
             evidence.add_argument("--version", action=root_option, help="Pinned Market Data Version (requires --symbols)")
             command.add_argument("--fields", nargs="+", action=root_option, help="Specific field names")
             command.add_argument("--package", choices=tuple(PACKAGES), action=root_option)
@@ -616,13 +617,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
             selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
-            if args.version is not None:
+            if args.version is not None or args.event_version is not None:
                 from prajna_core.data.market_storage import validate_market_roots
-                from prajna_core.data.published_fields import diagnose_published
+                from prajna_core.data.published_fields import diagnose_events, diagnose_published
 
                 roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
                 validate_market_roots(roots)
-                report = diagnose_published(roots.data, args.version, *selection)
+                if args.event_version is not None:
+                    report = diagnose_events(roots.data, args.event_version, *selection)
+                else:
+                    report = diagnose_published(roots.data, args.version, *selection)
             else:
                 from prajna_core.data.field_diagnostics import diagnose_fields
 

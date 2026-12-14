@@ -26,8 +26,9 @@ def add_options(command, once):
     origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
     origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
     origin.add_argument("--local-share-events", type=Path, action=once)
+    origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)
-    for name in ("directory-version", "reported-version", "sha256", "event-source"):
+    for name in ("directory-version", "reported-version", "sha256", "input-source"):
         command.add_argument("--" + name, action=once)
     command.add_argument("--expect-data-kind", choices=("synthetic", "replay", "real"), action=once)
     command.add_argument("--market", choices=("cn_main_board",), action=once)
@@ -104,12 +105,12 @@ def _preview(roots, args, slices):
 
 
 def initialize_packs(roots, args, emit):
-    if args.local_share_events is not None or args.event_version is not None:
+    if any(v is not None for v in (args.local_share_events, args.local_share_report, args.event_version)):
         from prajna_core.data.share_publication import initialize_events
 
         return initialize_events(roots, args, emit)
     if any(v is not None for v in (
-        args.directory_version, args.reported_version, args.sha256, args.event_source, args.expect_data_kind,
+        args.directory_version, args.reported_version, args.sha256, args.input_source, args.expect_data_kind,
     )):
         raise ValueError("Unexpected share-event parameters")
     if args.catalog is not None:

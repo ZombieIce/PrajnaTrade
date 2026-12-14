@@ -76,6 +76,72 @@ For a zero-retention check use **acquire-daily**, not this publishing path.
   on execution and confirms with `fixture-v1`. A changed order is a new
   plan. Neither the synthetic path nor a real-source preview is live evidence.
 
+## Local share evidence
+
+Two independent, operator-only **local** inputs. Neither needs a handwritten
+catalog, a provider connection, a Build or a strategy. Use independently
+pinned, owner-approved source bytes, **not** an arbitrary file blessed by
+hashing it. Confirm license scope outside the tool for original and normalized
+evidence, source, dates, rights period and immutable private storage. Preview
+validates an existing local file without publishing; do not execute if the
+rights are absent or uncertain. No provider or issuer is authenticated.
+The following exercise uses invented evidence only:
+
+```bash
+ws="$(mktemp -d)"
+ws="$(cd "$ws" && pwd -P)"
+prajna-data import-daily --workspace "$ws" --file examples/directory-synthetic.json \
+  --sha256 90a6592c22f805be9bced93868e95403dbe7820b28fb5365e9a1f06c9ac9e1fe
+# Set v to the resulting version_id.
+events() {
+  prajna-data init-packs --workspace "$ws" --pack universe \
+    --local-share-events examples/capital-synthetic.json --directory-version "$v" \
+    --sha256 b1acc959afabcd0375c2cdeaaf0d95dea3857750988ae869d4fd50785069f633 \
+    --expect-data-kind synthetic --input-source prajna-invented-events \
+    --archive-reference fixture-v1 "$@"
+}
+events --preview
+# Set p to the checked plan_id.
+events --execute --confirm-private-archive "$p"
+# Set e to event_version.
+prajna-data init-packs --workspace "$ws" --pack universe --event-version "$e" --offline
+prajna-data diagnose --workspace "$ws" --event-version "$e" \
+  --symbols 600083 --fields total_shares --purpose review
+```
+
+* `cn-share-events-v1` keeps exact [local packet bytes](capital.md#input-and-clocks),
+  distinct document references, listing identity, units, absolute counts,
+  publication, economic effect, receipt and ordered corrections. A packet
+  reference is not proof of an original issuer document. Retrospective-only
+  data cannot mint an event version. First and last **effective** dates and
+  identities without a versioned total-share record are inventory, not a
+  reliable daily start or complete coverage. No PIT or forward claim.
+* For the alternative, substitute `--local-share-report <file>` with its
+  own SHA-256, license, source, kind and confirmation for the same directory.
+  Use [cn-fields-v1](#reported-field-wire-format), universe /
+  reported-total-v1. The producer checks identities and calendar against
+  the pinned version, then publishes via the existing field importer.
+  `receipt_id` records this handoff. Use `version --version <version_id>`
+  and `diagnose --version <version_id>` on the **reported** version. This
+  is not a chain of announcements. Do not relabel the example's unrelated
+  dates or identities to fit another directory.
+* To pair a verified, compatible reference on read, add
+  `--reported-version <version_id>` to the event `--offline` command.
+  Pairing neither authenticates independent provenance nor fills missing
+  event values. A damaged or unrelated reference fails; omit it to inspect
+  the original alone. `share_publication.read_share_publication` rechecks
+  original bytes, permissions metadata, directory and revision structure
+  before returning private evidence to an authorized operator. Reconfirm
+  current rights before reuse. Never expose originals to Discovery.
+* Both local inputs are regular, unlinked files outside managed roots,
+  at most 32 MiB. Wrong scope, digest, units, type, license or confirmation
+  stops publication. Correct the input, preview again and retain previous
+  version IDs. No new dependencies: reuse local packet guards, checked
+  identity and version readers, original-event validation, immutable
+  universe archives and reported-field storage. `scripts/test.sh
+  tests/test_v2_capital.py -q` includes both standalone inputs, diagnostic
+  restrictions, corruption and migration. No real local or network claim.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

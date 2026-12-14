@@ -140,6 +140,10 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            if receipt.get("scope") in {"share_event_publication_v1", "share_report_publication_v1"}:
+                if receipt["scope"] == "share_event_publication_v1":
+                    require("universe_sources", receipt["event_sha256"])
+                ids.add(receipt["directory_version"])
             if receipt.get("scope") == "daily_revision_comparison":
                 ids.add(receipt["original_version"])
                 cycle = cycles.get(receipt["cycle_id"])

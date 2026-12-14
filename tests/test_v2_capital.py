@@ -75,7 +75,7 @@ def test_late_annual_report_and_later_corrections_cannot_rewrite_the_signal(tmp_
             assert stock["raw_close"] is stock["total_market_cap"] is None
 
 
-def _reported(tmp_path, capsys):
+def _reported_packet():
     daily = json.loads((EXAMPLES / "directory-synthetic.json").read_text())
     package = json.loads((EXAMPLES / "init-packs/universe.json").read_text())
     package.update(calendar=daily["calendar"], collected_at=daily["collected_at"])
@@ -93,7 +93,11 @@ def _reported(tmp_path, capsys):
             ("600083", "circulating_a_shares", 9000), ("000004", "total_market_cap", "52000"),
         ]
     ]
-    return _publish_reported(tmp_path, capsys, package)
+    return package
+
+
+def _reported(tmp_path, capsys):
+    return _publish_reported(tmp_path, capsys, _reported_packet())
 
 
 def _publish_reported(tmp_path, capsys, package):
@@ -258,13 +262,11 @@ def test_raw_close_exact_through_full_catalog_precision(tmp_path, capsys):
     assert report["symbols"]["600083"]["total_market_cap"] == "1138687895533160744.889361032684"
 
 
-def _event_options(version, path, reported=None):
+def _event_options(version, path):
     options = ["init-packs", "--pack", "universe", "--local-share-events", path,
                "--directory-version", version, "--sha256", sha256(path.read_bytes()).hexdigest(),
-               "--event-source", "prajna-invented-events", "--archive-reference", "fixture-v1",
+               "--input-source", "prajna-invented-events", "--archive-reference", "fixture-v1",
                "--expect-data-kind", "synthetic"]
-    if reported:
-        options += ["--reported-version", reported]
     return options
 
 
@@ -272,18 +274,15 @@ def test_publish_events_separately_from_optional_report_and_reopen_without_input
     version, reported = _version(tmp_path, capsys), _reported(tmp_path, capsys)
     path = tmp_path / "events"
     path.write_bytes(SAMPLE.read_bytes())
-    options = _event_options(version, path, reported)
+    options = _event_options(version, path)
     preview = data_report(tmp_path, capsys, *options, "--preview")
     assert preview["status"] == "planned" and preview["requests"] == 0
     assert preview["plan"]["directory_version"] == version
-    assert preview["plan"]["reported_version"] == reported
     assert preview["plan"]["source"] == "prajna-invented-events"
     assert "event_version" not in preview and "10001" not in json.dumps(preview)
     approval = ["--execute", "--confirm-private-archive", preview["plan_id"]]
     result = data_report(tmp_path, capsys, *options, *approval)
     assert result["status"] == "recorded" and result["data_kind"] == "synthetic"
-    assert result["reported_reference"]["version_id"] == reported
-    assert result["reported_reference"]["decision_input"] is False
     assert result["original_events"] == 5 and result["revisions"] == 0
     assert result["event_coverage_verified"] is False and result["decision_ready"] is False
     assert result["event_version"] not in {reported, version}
@@ -294,6 +293,7 @@ def test_publish_events_separately_from_optional_report_and_reopen_without_input
     assert "reported_reference" not in again and again["event_version"] == result["event_version"]
     paired = data_report(tmp_path, capsys, "init-packs", "--pack", "universe",
                          "--event-version", result["event_version"], "--offline", "--reported-version", reported)
+    assert paired.pop("reported_reference")["version_id"] == reported
     assert paired == result
 
 
@@ -318,7 +318,7 @@ def test_event_publication_rejects_unverified_input_without_archiving(tmp_path, 
     if case == "bad_digest":
         options[options.index("--sha256") + 1] = "0" * 64
     elif case == "wrong_origin":
-        options[options.index("--event-source") + 1] = "different"
+        options[options.index("--input-source") + 1] = "different"
     elif case == "wrong_kind":
         options[options.index("--expect-data-kind") + 1] = "real"
     store = tmp_path / "PrajnaData"
@@ -361,3 +361,97 @@ def test_original_correction_and_reference_digest_independent(tmp_path, capsys):
     source = created["event_sha256"]
     (root / "market_data" / "universe_sources" / source[:2] / source).write_bytes(b"corrupt")
     data_report(tmp_path, capsys, *verify, code=2)
+
+
+def _pin_events(root, capsys):
+    options = _event_options(_version(root, capsys), SAMPLE)
+    plan = data_report(root, capsys, *options, "--preview")
+    return data_report(root, capsys, *options, "--execute", "--confirm-private-archive", plan["plan_id"])
+
+
+def test_versioned_event_diagnostics_never_project_a_pit_series(tmp_path, capsys):
+    pinned = _pin_events(tmp_path, capsys)
+    args = ("diagnose", "--event-version", pinned["event_version"], "--fields", "total_shares",
+            "free_float_shares", "--symbols", "600083", "--start", "2024-04-29", "--end", "2024-04-30")
+    report = data_report(tmp_path, capsys, *args, "--purpose", "review")
+    assert report["publication"]["schema"] == "cn-share-events-v1"
+    assert report["quality_scope"] == "original_event_evidence_only"
+    assert report["data_kind"] == "synthetic" and not report["decision_ready"]
+    fields = report["symbols"]["600083"]
+    original, following = fields["total_shares"]["by_date"].values()
+    assert original["quality"] == "PASS" and original["available_at"] == pinned["collected_at"]
+    assert following["availability"] == "UNAVAILABLE" and fields["free_float_shares"]["availability"] == "RESERVED"
+    assert "10001" not in json.dumps(report) and "new-listing" not in json.dumps(report)
+    decision = data_report(tmp_path, capsys, *args)
+    item = decision["symbols"]["600083"]["total_shares"]
+    assert item["quality"] == "BLOCKED" and item["reason"] == "original_event_only"
+    assert item["available_through"] is None
+    data_report(tmp_path, capsys, "diagnose", "--event-version", pinned["directory_version"],
+                "--fields", "total_shares", "--symbols", "600083", code=2)
+
+
+def test_share_version_storage_graph_keeps_original_and_directory(tmp_path, capsys):
+    pinned = _pin_events(tmp_path, capsys)
+    report = data_report(tmp_path, capsys, "storage", "space")
+    assert report["receipt_versions"][pinned["event_version"]] == [pinned["directory_version"]]
+    target = tmp_path / "copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", target)
+    copy = data_report(tmp_path, capsys, "init-packs", "--data-root", target, "--pack", "universe",
+                       "--event-version", pinned["event_version"], "--offline")
+    assert copy == pinned
+    sha = pinned["event_sha256"]
+    (target / "market_data" / "universe_sources" / sha[:2] / sha).unlink()
+    data_report(tmp_path, capsys, "storage", "space", "--data-root", target, code=2)
+
+
+def _report_options(version, path):
+    return ["init-packs", "--pack", "universe", "--local-share-report", path,
+            "--directory-version", version, "--sha256", sha256(path.read_bytes()).hexdigest(),
+            "--input-source", "synthetic-universe", "--archive-reference", "fixture-v1",
+            "--expect-data-kind", "synthetic"]
+
+
+def test_local_report_needs_no_catalog_and_only_generates_a_reported_version(tmp_path, capsys):
+    original = _pin_events(tmp_path, capsys)
+    path = tmp_path / "local-report"
+    path.write_text(json.dumps(_reported_packet()))
+    args = _report_options(original["directory_version"], path)
+    plan = data_report(tmp_path, capsys, *args, "--preview")
+    assert plan["scope"] == "share_report_publication_v1" and plan["requests"] == 0
+    data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", original["plan_id"], code=2)
+    report = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"])
+    assert report["basis"] == "reported_snapshot" and "event_version" not in report
+    assert not report["decision_input"] and report["source_assurance"] == "declaration_only"
+    paired = data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--offline",
+                         "--event-version", original["event_version"], "--reported-version", report["version_id"])
+    assert paired["reported_reference"]["decision_input"] is False
+    assert paired["event_version"] == original["event_version"]
+    stats = data_report(tmp_path, capsys, "diagnose", "--version", report["version_id"],
+                       "--fields", "total_shares", "--symbols", "600083", "--purpose", "decision")
+    assert stats["symbols"]["600083"]["total_shares"]["reason"] == "reported_snapshot_only"
+    data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--offline",
+                "--event-version", report["version_id"], code=2)
+
+
+@pytest.mark.parametrize("change", ["wrong_symbol", "wrong_source", "wrong_license", "future", "units", "basis"])
+def test_report_permission_and_scope_checked_before_publication(tmp_path, capsys, change):
+    version = _version(tmp_path, capsys)
+    report = _reported_packet()
+    if change == "wrong_symbol":
+        report["securities"]["600083"]["listing"] = "2022-11-15"
+    elif change == "wrong_source":
+        report["source"] = "different-vendor"
+    elif change == "wrong_license":
+        report["license"]["reference"] = "other-grant"
+    elif change == "future":
+        report["observations"][0]["available_at"] = "2026-04-30T09:00:00+08:00"
+    elif change == "units":
+        report["units"]["total_shares"] = "lots"
+    else:
+        report["price_basis"] = "reconstructed"
+    path = tmp_path / "report"
+    path.write_text(json.dumps(report))
+    store = tmp_path / "PrajnaData"
+    before = set(store.rglob("*"))
+    data_report(tmp_path, capsys, *_report_options(version, path), "--preview", code=2)
+    assert set(store.rglob("*")) == before

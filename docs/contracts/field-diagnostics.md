@@ -132,6 +132,20 @@ Reuse the checked daily/field readers, daily column selection and catalog
 checks. Existing version receipts alone lack date-by-use quality and recovery;
 the projection adds neither storage nor a second publication pipeline.
 
+## Original share-event diagnostic
+
+For a [licensed share-event pin](init-packs.md#local-share-evidence) use
+`diagnose --event-version <id> --symbols <codes> --fields total_shares
+--purpose review`. This is **not** a daily time series. Only a version-1
+record on its literal effective open session is inspected. Later revisions,
+off-calendar dates and retrospective estimates are not mapped to sessions.
+No forward-fill, no public-clock or as-of selection. Missing session means
+no such original on that date, not no shares. Diagnostics conservatively
+use evidence collection time, not inferred historical availability. The
+scope `original_event_evidence_only` never grants eligibility; non-review
+purposes cannot pass. Free-float reservations remain. Inspect the original
+packet and revision lineage separately for historical reconstruction.
+
 ## Local synthetic evidence format
 
 Use the small synthetic JSON above. Follow the [calendar
