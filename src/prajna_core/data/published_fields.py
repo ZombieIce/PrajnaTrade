@@ -103,8 +103,10 @@ def diagnose_events(root, version, names, package, symbols, purpose, start, end)
     pin, packet = read_share_publication(root, version)
     interval = None if start is None and end is None else DateRange(start, end)
     report = catalog(names, package or "universe")
-    _, rows = read_market_version(root, pin["directory_version"], symbols=symbols,
-                                  columns={"calendar": None, "securities": None})
+    _, rows = read_market_version(
+        root, pin["directory_version"], symbols=symbols, columns={"calendar": None, "securities": None},
+        use_threads=False,
+    )
     selected = report["fields"].keys() & pin["units"].keys()
     securities = {
         r["symbol"]: {

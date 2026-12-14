@@ -651,3 +651,35 @@ def test_generic_update_cannot_strip_a_bound_report_approval(tmp_path, capsys):
                 "--fields", "total_shares", code=2)
     for version in (second["version_id"], legacy, legacy_update["version_id"]):
         assert data_report(tmp_path, capsys, *pair, version)["reported_reference"]["version_id"] == version
+
+
+def test_short_lived_share_commands_do_not_start_parallel_parquet_reads(tmp_path, capsys, monkeypatch):
+    """Arrow 26 on macOS may stall at process exit even after writing valid CLI JSON."""
+    import pyarrow.parquet as pq
+
+    original = pq.ParquetFile.read
+    modes = []
+
+    def observed_read(reader, *args, **kwargs):
+        modes.append(kwargs.get("use_threads", True))
+        return original(reader, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", observed_read)
+    event = _pin_events(tmp_path, capsys)
+    path = tmp_path / "report"
+    path.write_text(json.dumps(_reported_packet()))
+    opts = _report_options(event["directory_version"], path)
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    publication = data_report(tmp_path, capsys, *opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    bound = publication["version_id"]
+    pair = data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--offline",
+                       "--event-version", event["event_version"], "--reported-version", bound)
+    assert pair["reported_reference"]["version_id"] == bound
+    for flag, pin in (("--event-version", event["event_version"]), ("--version", bound)):
+        info = data_report(tmp_path, capsys, "diagnose", flag, pin, "--fields", "total_shares",
+                           "--symbols", "600083", "--purpose", "review")
+        assert info["data_kind"] == "synthetic"
+    legacy = _reported(tmp_path, capsys)
+    data_report(tmp_path, capsys, "init-packs", "--pack", "universe", "--offline",
+                "--event-version", event["event_version"], "--reported-version", legacy)
+    assert modes and not any(modes)

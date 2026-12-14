@@ -322,13 +322,16 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
         _verify(lake, "daily_sources", source)
     rows = {name: [] for name in manifest["counts"]}
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
+    # Pairing and queued preflight need only dimensions. Keep these and
+    # bound report reads off the process-wide Arrow pool on macOS.
+    parallel = not dimensions_only and day is None and wanted is None and "share_approval_id" not in manifest
     for part in manifest["partitions"]:
         if interval and part["date"] and not interval.start <= part["date"] <= interval.end:
             continue
         if part["date"] and (dimensions_only or (day is not None and part["date"] != day)):
             continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
-        table = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=day is None and wanted is None)
+        table = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=parallel)
         if wanted is not None and part["table"] != "calendar":
             table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
         rows[part["table"]].extend(table.to_pylist())

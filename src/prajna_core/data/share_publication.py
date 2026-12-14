@@ -26,7 +26,10 @@ _REPORT = "share_report_publication_v1"
 def _directory(root, plan):
     version = plan["directory_version"]
     version_report(root, version)
-    manifest, rows = read_market_version(root, version, columns={"securities": None, "calendar": None})
+    # Like historical_directory, avoid Arrow 26 pool shutdown hangs on macOS.
+    manifest, rows = read_market_version(
+        root, version, columns={"securities": None, "calendar": None}, use_threads=False,
+    )
     _origin(manifest, plan["data_kind"])
     members = {r["symbol"]: r for r in rows["securities"] if r["security_type"] == "stock" and r["board"] == "main"}
     return members, {r["date"]: r["open_exchanges"] for r in rows["calendar"]}
