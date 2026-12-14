@@ -26,6 +26,8 @@ def add_options(command, once):
     origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
     origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
     origin.add_argument("--standard-source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    command.add_argument("--standard-transport", choices=("isolated-baostock",), action=once,
+                         help="Select the isolated shared transport in a new Standard source plan")
     for name in ("stock-archive-reference", "etf-archive-reference", "stock-collection", "etf-price-version"):
         command.add_argument("--" + name, action=once)
     for name in ("query-budget", "source-time-budget"):

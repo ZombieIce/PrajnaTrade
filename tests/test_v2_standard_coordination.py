@@ -19,6 +19,99 @@ def _bounds(requests=22, seconds=12):
     return "--query-budget", str(requests), "--source-time-budget", str(seconds)
 
 
+_TRANSPORT = ("--standard-transport", "isolated-baostock")
+
+
+def _real_args(*grants):
+    return (
+        "init-packs", "--standard-source", "baostock-public-daily", *RANGE,
+        "--etf-symbols", "511260", *grants, *_bounds(requests=26),
+    )
+
+
+def test_opted_in_transport_has_its_own_plan_and_preview_never_allocates_budget(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import acquisition, standard_plan
+
+    monkeypatch.setattr(acquisition, "collect_sdk", _deny)
+    monkeypatch.setattr(standard_plan, "SharedAcquisitionBudget", _deny)
+    args = _real_args("--stock-archive-reference", "declared-stock-test")
+    historical = data_report(tmp_path, capsys, *args, "--preview")
+    preview = data_report(tmp_path, capsys, *args, *_TRANSPORT, "--preview")
+    assert preview["real_coordinated_execution_supported"]
+    assert preview["plan"]["transport"] == "isolated-baostock"
+    assert preview["plan_id"] != historical["plan_id"]
+    assert preview["execution"] == historical["execution"]
+    for flags in ((*args, *_TRANSPORT, "--confirm-private-archive", historical["plan_id"]),
+                  (*args, "--confirm-private-archive", preview["plan_id"])):
+        assert data_report(tmp_path, capsys, *flags, "--execute", code=2)["status"] == "error"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_opted_in_exact_offline_never_starts_the_transport(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import acquisition, standard_plan
+
+    monkeypatch.setattr(acquisition, "collect_sdk", _deny)
+    monkeypatch.setattr(standard_plan, "SharedAcquisitionBudget", _deny)
+    args = (*_real_args("--stock-archive-reference", "declared-stock-test"), *_TRANSPORT)
+    plan = data_report(tmp_path, capsys, *args, "--preview")
+    result = data_report(tmp_path, capsys, *args, "--offline", "--confirm-private-archive", plan["plan_id"], code=3)
+    assert result["execution"]["mode"] == "offline_exact"
+    assert result["requests"] == result["execution"]["data_queries_reserved"] == 0
+    assert result["packages"]["daily"]["reason"] == "exact_reference_required"
+    assert result["packages"]["etf"]["reason"] == "archive_permission_required"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_opted_in_network_plan_does_not_accept_synthetic_inputs(tmp_path, capsys, captures, monkeypatch):
+    from prajna_core.data import acquisition
+
+    monkeypatch.setattr(acquisition, "collect_sdk", _deny)
+    args, _ = captures
+    assert data_report(tmp_path, capsys, *args, *_TRANSPORT, "--preview", code=2)["status"] == "error"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_opted_in_does_not_run_an_unlicensed_stock_sibling(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import acquisition
+
+    monkeypatch.setattr(acquisition, "import_pack", _deny)
+    wire = FixtureLoopback(monkeypatch, ["logout_stop"])
+    args = (*_real_args("--etf-archive-reference", "declared-etf-test"), *_TRANSPORT)
+    plan = data_report(tmp_path, capsys, *args, "--preview")
+    result = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"], code=3)
+    (roles,) = wire.finish()
+    assert "query_daily_history_k_AStock" not in roles
+    assert roles == ["clock", "login", "query_trade_dates", "query_stock_basic", "query_history_k_data_plus", "logout"]
+    assert result["packages"]["daily"]["reason"] == "archive_permission_required"
+    assert result["packages"]["etf"]["reason"] == "source_policy_stop"
+    assert result["requests"] == 3 and not lake_files(tmp_path / "PrajnaData")
+
+
+@pytest.mark.parametrize("scenario", ["logout_stop", "wire_overrun"])
+def test_opted_in_actual_dispatch_stops_both_native_producers_on_inherited_test_wire(
+        tmp_path, capsys, monkeypatch, scenario):
+    from prajna_core.data import acquisition
+
+    # No synthetic response in this test may publish as real. The test child
+    # uses only an inherited socketpair and always fails before publication.
+    monkeypatch.setattr(acquisition, "import_pack", _deny)
+    wire = FixtureLoopback(monkeypatch, [scenario])
+    args = (*_real_args("--stock-archive-reference", "declared-stock-test",
+                        "--etf-archive-reference", "declared-etf-test"), *_TRANSPORT)
+    plan = data_report(tmp_path, capsys, *args, "--preview")
+    result = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"], code=3)
+    assert len(wire.finish()) == 1
+    reason = "source_policy_stop" if scenario == "logout_stop" else "source_query_bound"
+    assert result["execution"] == {
+        "mode": "governed_transport", "data_queries_reserved": 19, "shared_stop": reason,
+    }
+    assert all(result["packages"][pack]["reason"] == reason for pack in ("daily", "etf"))
+    assert result["packages"]["etf"]["requests"] == result["packages"]["etf"]["attempts"] == 0
+    assert result["requests"] == (4 if scenario == "logout_stop" else 1)
+    assert not result["standard_handoff_issued"]
+    assert not lake_files(tmp_path / "PrajnaData")
+
+
 def _start(root, capsys, captures, *grants, bounds=()):
     args, paths = captures
     preview = data_report(root, capsys, *args, *grants, *bounds, "--preview")
@@ -86,7 +179,7 @@ def test_standard_file_fixture_producers_share_one_budget_and_cache_stays_offlin
 
 
 @pytest.mark.parametrize("grant", ["declared-real-test", "expired-2020-test", "fixture-v0"])
-def test_real_standard_has_no_allowlist_token_for_any_real_reference(tmp_path, capsys, monkeypatch, grant):
+def test_real_standard_without_opt_in_never_starts_for_any_real_reference(tmp_path, capsys, monkeypatch, grant):
     from prajna_core.data import acquisition, standard_plan
 
     monkeypatch.setattr(acquisition, "collect_sdk", _deny)
