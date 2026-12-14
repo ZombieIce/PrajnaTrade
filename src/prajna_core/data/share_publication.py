@@ -15,7 +15,7 @@ from prajna_core.data.market_versions import (
     share_approval,
     version_report,
 )
-from prajna_core.data.pack_snapshot import inspect_pack
+from prajna_core.data.pack_snapshot import inspect_pack, snapshot_summary
 from prajna_core.data.share_events import decode_share_events
 from prajna_core.workspace.roots import contains_root
 
@@ -176,3 +176,20 @@ def initialize_events(roots, args, emit):
         result = {**evidence, "approval_id": stored["share_approval_id"], "receipt_id": stored["share_approval_id"]}
     emit({"event": "pack", **context, "status": "recorded"})
     return result
+
+
+def read_bound_report(root, version):
+    """Reference metadata only. A legacy catalog snapshot has no directory-bound approval."""
+    if "share_directory_version" not in version_report(root, version):
+        raise ValueError("Supply an independently approved --local-share-report version")
+    meta, rows = read_field_version(root, version)
+    directory = meta["share_directory_version"]
+    members, calendar = _directory(root, {"directory_version": directory, "data_kind": meta["data_kind"]})
+    reference = _reference(meta, rows, meta["data_kind"], members, calendar)
+    totals = {row["symbol"] for row in rows["observations"] if row["field"] == "total_shares"}
+    return {
+        **reference, "directory_version": directory, "approval_id": meta["share_approval_id"],
+        "version_id": version, "data_kind": meta["data_kind"], **snapshot_summary(meta, rows),
+        "missing_fields": sorted({"total_shares", "total_market_cap", "circulating_a_shares"} - meta["units"].keys()),
+        "missing_total_share_identities": len(members.keys() - totals),
+    }
