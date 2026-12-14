@@ -1,4 +1,4 @@
-name: tests
+name: 327-hu-lrjszdqk historical R7 only / tests
 
 on:
   push:
@@ -27,11 +27,36 @@ permissions:
 jobs:
   test-fast:
     name: pytest (fast, ubuntu)
+    timeout-minutes: 35
     runs-on: ubuntu-latest
     steps:
+      - name: Admit only this draft opening and first attempt
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          e = os.environ
+          with open(e["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pr = event["pull_request"]
+          ok = (event["action"] == "opened" and e["GITHUB_RUN_ATTEMPT"] == "1"
+                and e["GITHUB_EVENT_NAME"] == "pull_request"
+                and e["GITHUB_REPOSITORY"] == "ZombieIce/PrajnaTrade"
+                and pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == e["GITHUB_REPOSITORY"]
+                and e["GITHUB_BASE_REF"] == pr["base"]["ref"] == "pilot/327-hu-lrjszdqk"
+                and e["GITHUB_HEAD_REF"] == pr["head"]["ref"] in ("pilot/327-hu-lrjszdqk-high","pilot/327-hu-lrjszdqk-unknown")
+                and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == 1463832247
+                and pr["base"]["repo"]["private"] is False
+                and pr["user"]["login"] == e["GITHUB_ACTOR"] == "ZombieIce"
+                and not pr["labels"] and e["CI_FORCE_FULL"] == "false"
+                and pr.get("auto_merge") is None
+                and pr["draft"] is True and pr["number"] != 317)
+          if not ok:
+              sys.exit("Disallowed pilot event; no checkout.")
+          PY
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.base_ref == 'codex/issue-218-v2' && '0' || '1' }}
+          fetch-depth: ${{ github.base_ref == 'pilot/327-hu-lrjszdqk' && '0' || '1' }}
           persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -42,15 +67,40 @@ jobs:
       - name: Install package and test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run fast test suite
-        run: python -I scripts/ci.py fast
+        run: python -I scripts/rehearse327.py fast
 
   test-isolation:
     name: pytest (isolation, macos)
+    timeout-minutes: 35
     runs-on: macos-latest
     steps:
+      - name: Admit only this draft opening and first attempt
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          e = os.environ
+          with open(e["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pr = event["pull_request"]
+          ok = (event["action"] == "opened" and e["GITHUB_RUN_ATTEMPT"] == "1"
+                and e["GITHUB_EVENT_NAME"] == "pull_request"
+                and e["GITHUB_REPOSITORY"] == "ZombieIce/PrajnaTrade"
+                and pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == e["GITHUB_REPOSITORY"]
+                and e["GITHUB_BASE_REF"] == pr["base"]["ref"] == "pilot/327-hu-lrjszdqk"
+                and e["GITHUB_HEAD_REF"] == pr["head"]["ref"] in ("pilot/327-hu-lrjszdqk-high","pilot/327-hu-lrjszdqk-unknown")
+                and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == 1463832247
+                and pr["base"]["repo"]["private"] is False
+                and pr["user"]["login"] == e["GITHUB_ACTOR"] == "ZombieIce"
+                and not pr["labels"] and e["CI_FORCE_FULL"] == "false"
+                and pr.get("auto_merge") is None
+                and pr["draft"] is True and pr["number"] != 317)
+          if not ok:
+              sys.exit("Disallowed pilot event; no checkout.")
+          PY
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.base_ref == 'codex/issue-218-v2' && '0' || '1' }}
+          fetch-depth: ${{ github.base_ref == 'pilot/327-hu-lrjszdqk' && '0' || '1' }}
           persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -61,15 +111,40 @@ jobs:
       - name: Install package and test dependencies
         run: python -m pip install -e ".[test]"
       - name: Run isolation test suite
-        run: python -I scripts/ci.py mac
+        run: python -I scripts/rehearse327.py mac
 
   lint:
     name: ruff
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
+      - name: Admit only this draft opening and first attempt
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          e = os.environ
+          with open(e["GITHUB_EVENT_PATH"]) as f:
+              event = json.load(f)
+          pr = event["pull_request"]
+          ok = (event["action"] == "opened" and e["GITHUB_RUN_ATTEMPT"] == "1"
+                and e["GITHUB_EVENT_NAME"] == "pull_request"
+                and e["GITHUB_REPOSITORY"] == "ZombieIce/PrajnaTrade"
+                and pr["base"]["repo"]["full_name"] == pr["head"]["repo"]["full_name"] == e["GITHUB_REPOSITORY"]
+                and e["GITHUB_BASE_REF"] == pr["base"]["ref"] == "pilot/327-hu-lrjszdqk"
+                and e["GITHUB_HEAD_REF"] == pr["head"]["ref"] in ("pilot/327-hu-lrjszdqk-high","pilot/327-hu-lrjszdqk-unknown")
+                and pr["head"]["repo"]["id"] == pr["base"]["repo"]["id"] == 1463832247
+                and pr["base"]["repo"]["private"] is False
+                and pr["user"]["login"] == e["GITHUB_ACTOR"] == "ZombieIce"
+                and not pr["labels"] and e["CI_FORCE_FULL"] == "false"
+                and pr.get("auto_merge") is None
+                and pr["draft"] is True and pr["number"] != 317)
+          if not ok:
+              sys.exit("Disallowed pilot event; no checkout.")
+          PY
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.base_ref == 'codex/issue-218-v2' && '0' || '1' }}
+          fetch-depth: ${{ github.base_ref == 'pilot/327-hu-lrjszdqk' && '0' || '1' }}
           persist-credentials: false
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -78,6 +153,6 @@ jobs:
       - name: Install ruff
         run: python -m pip install ruff
       - name: Record candidate identity
-        run: python -I scripts/ci.py lint
+        run: python -I scripts/rehearse327.py lint
       - name: Run ruff
         run: ruff check .
