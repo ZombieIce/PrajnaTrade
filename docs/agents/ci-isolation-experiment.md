@@ -57,7 +57,11 @@ actual GitHub job/attempt/conclusion/checkout/image/artifact and runner timeline
 edited receipt JSON or an install-profile string cannot authorize that verdict.
 
 Use `collect --history /external/previous.json --history-sha256 DIGEST` to
-freeze previously observed per-ID weights. The plan discloses its weight hash
+freeze previously observed per-ID weights. Use a prior structural local
+summary or a typed, bounded `local-calibration` input. The latter supplies
+cost estimates only, and does not attest to its upstream runner. Legacy or
+self-declared hosted histories are refused even with a matching file digest.
+The plan discloses its weight hash
 and number of current IDs with a known weight. Unknown or changed IDs start at
 the known-weight median (or one second with no history); ties use the exact ID
 token, never selection order. Freeze the same history before opening the
@@ -90,7 +94,11 @@ experiment; do not fit weights anew to each filmed round.
 - Report initial queue, Python setup and dependency install separately, actual
   pytest and aggregation, and total raw runner minutes. Compare each arm from
   its actual eligibility, not from the original PR event if the arm waited for
-  an earlier arm. Also report observed timing noise and runner overlap.
+  an earlier arm. Separately compute common production event→macOS aggregate
+  and event→last required check on any platform. If ML4T or another job
+  becomes critical after a faster Mac, report it; do not add unrelated work
+  to this experiment. Record each raw job duration and separate rounded
+  usage/billing minutes (rounded per job), timing noise, and runner overlap.
 - Phase timing identifies candidates, not the cause of slowness. Inspect
   repeated fixtures and subprocess invocations in the slow test bodies and
   compare runner-level contention across rounds; describe any unmeasured cause

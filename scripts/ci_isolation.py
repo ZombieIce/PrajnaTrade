@@ -18,7 +18,7 @@ if not __package__:
 
 from scripts import ci  # noqa: E402
 
-SCHEMA = 1
+SCHEMA = 2
 MAX_BYTES = 16 * 1024 * 1024
 COLLECT = ("-m", "isolation", "--collect-only", "-q")
 RUN = ("-m", "isolation", "-n", "auto", "--maxprocesses=4", "--dist", "worksteal", "-q", "--durations=25")
@@ -28,6 +28,20 @@ COLLECTION_SKIP_FILES = {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_d
 HOSTED_INSTALL = "pip-no-cache-v1"
 HOSTED_CLAIM = "hosted-macos-unverified"
 LOCAL_ENGINE = "local-engine"
+COMMIT = re.compile("[0-9a-f]{40}")
+NUMBER = re.compile("[1-9][0-9]{0,19}")
+MAC_RUNNER_JOBS = {f"{stage}_{arm}" for stage in ("first", "second") for arm in ("full", "zero", "one")}
+ID_KEYS = {
+    "scope", "tested", "tree", "platform", "machine", "kernel_sha256", "cpu_count",
+    "mac_build", "install_profile", "python", "python_build_sha256", "packages", "workflow_files",
+    "workflow", "runner_os", "runner_arch", "image", "image_os", "command", "instrumentation",
+}
+ORIGIN_KEYS = {"run", "attempt", "job", "round"}
+PLAN_KEYS = {"schema", "identity", "inventory", "collection_skips", "shards", "history_sha256", "known_weights"}
+RECEIPT_KEYS = {"schema", "identity", "origin", "arm", "plan_sha256", "execution_us", "report"}
+REPORT_KEYS = {"exit", "errors", "inventory", "collection_skips", "worker_collections", "phases"}
+SUMMARY_KEYS = {"schema", "scope", "identity", "hosted_verified", "origin", "matched", "ids_sha256",
+                "weights_us", "execution_us", "workers", "collection_skips", "slowest"}
 NATIVE_SENTINEL = hashlib.sha256(
     b"tests/test_discovery_workspace.py::test_discovery_identity_permission_matrix_and_symlink_escape",
 ).hexdigest()
@@ -43,6 +57,50 @@ MAX_PHASE_US = 60 * 60 * 1_000_000
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def exact_keys(payload, keys, error):
+    require(isinstance(payload, dict) and set(payload) == keys, error)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def validate_identity(context):
+    exact_keys(context, ID_KEYS, "unexpected identity fields")
+    require(context["scope"] in {LOCAL_ENGINE, "local-macos", HOSTED_CLAIM}, "unverified scope claim")
+    require(all(matches(COMMIT, context[key]) for key in ("tested", "tree"))
+            and all(matches(HEX, context[key]) for key in (
+                "kernel_sha256", "python_build_sha256", "packages", "workflow_files", "instrumentation"))
+            and context["platform"] in {"linux", "darwin", "win32"}
+            and context["machine"] in {"arm64", "aarch64", "x86_64", "AMD64", "i386", "armv7l"}
+            and type(context["cpu_count"]) is int and 1 <= context["cpu_count"] <= 4096
+            and matches(r"[0-9]{1,2}\.[0-9]{1,2}\.[0-9]{1,3}", context["python"])
+            and context["command"] == list(RUN), "noncanonical environment identity")
+    mac = context["platform"] == "darwin"
+    require((mac and matches(r"[0-9]{2}[A-Z][0-9]{1,6}[a-z]?", context["mac_build"]))
+            or (not mac and context["mac_build"] is None), "invalid macOS build identity")
+    require(context["scope"] != "local-macos" or mac, "macOS label has no native environment")
+    if context["scope"] == HOSTED_CLAIM:
+        require(mac and context["runner_os"] == "macOS" and context["runner_arch"] in {"ARM64", "X64"}
+                and matches(r"[0-9]{8}\.[0-9]{1,6}\.[0-9]{1,6}", context["image"])
+                and matches(r"macos-?[0-9]{1,2}", context["image_os"])
+                and matches(COMMIT, context["workflow"])
+                and context["install_profile"] == HOSTED_INSTALL, "unrecognized claimed runner identity")
+    else:
+        require(all(context[key] is None for key in
+                    ("runner_os", "runner_arch", "image", "image_os", "workflow", "install_profile")),
+                "unexpected remote identity in a local report")
+
+
+def validate_origin(scope, payload):
+    exact_keys(payload, ORIGIN_KEYS, "unexpected artifact origin fields")
+    if scope == HOSTED_CLAIM:
+        require(all(matches(NUMBER, payload[key]) for key in ("run", "attempt", "round"))
+                and payload["job"] in MAC_RUNNER_JOBS, "unrecognized exact origin")
+    else:
+        require(all(value is None for value in payload.values()), "nonlocal origin in local report")
 
 
 def encoded(payload):
@@ -89,24 +147,28 @@ def identity(engine_fixture):
                 "missing comparable cold install profile")
     exact = ci.evidence("mac")
     ci.verify_checkout(tested)
-    return {
+    context = {
         "scope": (HOSTED_CLAIM if hosted else
                   LOCAL_ENGINE if engine_fixture or sys.platform != "darwin" else "local-macos"),
         "tested": tested, "tree": ci.git("rev-parse", "HEAD^{tree}").strip(),
         "platform": sys.platform, "machine": platform.machine(),
-        "os_release": platform.release(), "cpu_count": os.cpu_count(),
+        "kernel_sha256": hashlib.sha256(platform.release().encode()).hexdigest(),
+        "cpu_count": os.cpu_count(),
         "mac_build": subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
         if sys.platform == "darwin" else None,
-        "install_profile": os.getenv("CI_ISOLATION_INSTALL_PROFILE"),
-        "python": exact["python"], "packages": exact["packages_sha256"],
-        "workflow_files": exact["workflow_files"], "workflow": exact["workflow"],
-        "runner_os": exact["os"], "runner_arch": exact["arch"],
-        "image": exact["image"], "image_os": os.getenv("ImageOS"),
+        "install_profile": os.getenv("CI_ISOLATION_INSTALL_PROFILE") if hosted else None,
+        "python": platform.python_version(), "python_build_sha256": hashlib.sha256(exact["python"].encode()).hexdigest(),
+        "packages": exact["packages_sha256"], "workflow_files": exact["workflow_files"],
+        "workflow": exact["workflow"] if hosted else None,
+        "runner_os": exact["os"] if hosted else None, "runner_arch": exact["arch"] if hosted else None,
+        "image": exact["image"] if hosted else None, "image_os": os.getenv("ImageOS") if hosted else None,
         "command": list(RUN),
         "instrumentation": ci.digest([hashlib.sha256(path.read_bytes()).hexdigest() for path in (
             root / "scripts/ci.py", root / "scripts/ci_isolation.py", root / "scripts/ci_isolation_probe.py",
         )]),
     }
+    validate_identity(context)
+    return context
 
 
 def validate_collection(report):
@@ -156,9 +218,23 @@ def history_weights(history, expected_sha256):
     if history is None:
         return {}
     record = read(history, expected_sha256=expected_sha256)
+    scope = record.get("scope")
+    if scope == "local-calibration":
+        # A local, bounded set of timing hints, not proof of any hosted run.
+        exact_keys(record, {"schema", "scope", "weights_us", "matched"}, "unexpected calibration fields")
+    elif scope in {"local-macos", LOCAL_ENGINE}:
+        exact_keys(record, SUMMARY_KEYS, "unexpected local history fields")
+        validate_identity(record["identity"])
+        require(record["identity"]["scope"] == scope and record["hosted_verified"] is False,
+                "history is not a structural local summary")
+        exact_keys(record["origin"], set(ARMS), "unexpected history origins")
+        for artifact in record["origin"].values():
+            validate_origin(scope, artifact)
+        require(record["ids_sha256"] == ci.digest(list(record["weights_us"])), "history ID fingerprint differs")
+    else:
+        raise ValueError("unapproved history provenance")
     weights = record["weights_us"]
-    require(record["schema"] == SCHEMA and record["scope"] in {"local-macos", "hosted-macos"}
-            and len(weights) == record["matched"] > 0 and all(
+    require(record["schema"] == SCHEMA and len(weights) == record["matched"] > 0 and all(
                 HEX.fullmatch(ident) and type(us) is int and 0 <= us <= 3 * MAX_PHASE_US
                 for ident, us in weights.items()
             ), "invalid attributed history weights")
@@ -195,6 +271,8 @@ def require_sentinel(context, inventory):
 
 
 def validate_plan(manifest):
+    exact_keys(manifest, PLAN_KEYS, "unexpected plan fields")
+    validate_identity(manifest["identity"])
     require(manifest["schema"] == SCHEMA, "unknown experiment schema")
     inventory = manifest["inventory"]
     validate_inventory(inventory)
@@ -229,7 +307,11 @@ def phase_signature(ident, records):
 
 def validate_run(manifest, receipt, arm):
     expected = validate_plan(manifest)[arm]
+    exact_keys(receipt, RECEIPT_KEYS, "unexpected receipt fields")
+    validate_identity(receipt["identity"])
+    validate_origin(receipt["identity"]["scope"], receipt["origin"])
     report = receipt["report"]
+    exact_keys(report, REPORT_KEYS, "unexpected pytest observer fields")
     require(receipt["schema"] == SCHEMA and receipt["arm"] == arm
             and receipt["identity"] == manifest["identity"]
             and receipt["plan_sha256"] == hashlib.sha256(encoded(manifest).encode()).hexdigest(),
@@ -248,11 +330,15 @@ def validate_run(manifest, receipt, arm):
     return outcomes
 
 
-def origin():
-    return {name: os.getenv(key) for name, key in {
+def origin(scope):
+    if scope != HOSTED_CLAIM:
+        return dict.fromkeys(ORIGIN_KEYS)
+    result = {name: os.getenv(key) for name, key in {
         "run": "GITHUB_RUN_ID", "attempt": "GITHUB_RUN_ATTEMPT", "job": "GITHUB_JOB",
         "round": "CI_ISOLATION_ROUND",
     }.items()}
+    validate_origin(scope, result)
+    return result
 
 
 def run(plan, arm, output, engine_fixture):
@@ -265,7 +351,7 @@ def run(plan, arm, output, engine_fixture):
     report, elapsed_us = probe(RUN, assignment=None if arm == "full" else expected)
     ci.verify_checkout(context["tested"], after=True)
     receipt = {
-        "schema": SCHEMA, "identity": context, "origin": origin(), "arm": arm,
+        "schema": SCHEMA, "identity": context, "origin": origin(context["scope"]), "arm": arm,
         "plan_sha256": hashlib.sha256(encoded(manifest).encode()).hexdigest(),
         "execution_us": elapsed_us, "report": report,
     }

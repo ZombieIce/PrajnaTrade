@@ -90,6 +90,9 @@ def test_real_pytest_phases_and_shard_partition(suite):
     bad = suite.parent / "wrong.json"
     bad.write_text(json.dumps(wrong))
     mutations = {
+        "unknown-origin": lambda case: case["origin"].update(external="redacted-input-canary"),
+        "unknown-identity": lambda case: case["identity"].update(secret="redacted-input-canary"),
+        "raw-run-field": lambda case: case["origin"].update(run="redacted-input-canary"),
         "missing-collection": lambda case: case["report"]["worker_collections"].pop(),
         "extra-phase": lambda case: next(iter(case["report"]["phases"].values())).append(
             ["teardown", "passed", 1, None],
@@ -110,7 +113,8 @@ def test_real_pytest_phases_and_shard_partition(suite):
         malformed.append(artifact)
     for last in (receipts[1], bad, suite.parent / "absent.json", *malformed):
         failure = suite.parent / "not-green.json"
-        invoke(suite, "compare", plan, *receipts[:2], last, failure, expected=1)
+        result = invoke(suite, "compare", plan, *receipts[:2], last, failure, expected=1)
+        assert "redacted-input-canary" not in result.stdout + result.stderr
         assert not failure.exists()
 
 
@@ -121,7 +125,7 @@ def test_history_is_content_pinned_and_deterministic_for_new_cases(suite):
     by_name = {name.split("::")[1]: ident for ident, name in inventory.items()}
     history = suite.parent / "past.json"
     history.write_text(json.dumps({
-        "schema": 1, "scope": "local-macos",
+        "schema": 2, "scope": "local-calibration",
         "weights_us": {by_name["test_a"]: 100, by_name["test_b"]: 1, by_name["test_c"]: 1},
         "matched": 3,
     }))
@@ -135,6 +139,14 @@ def test_history_is_content_pinned_and_deterministic_for_new_cases(suite):
     assert [len(bucket) for bucket in result["shards"]] == [1, 3]
     assert result["shards"][0] == [by_name["test_a"]]
     assert result["history_sha256"] == digest
+    stale = json.loads(history.read_text())
+    stale.update(schema=1, scope="hosted-macos")
+    history.write_text(json.dumps(stale))
+    stale_hash = hashlib.sha256(history.read_bytes()).hexdigest()
+    legacy = suite.parent / "stale-output.json"
+    rejected = invoke(suite, "collect", legacy, "--history", history, "--history-sha256", stale_hash, expected=1)
+    assert "unapproved history provenance" in rejected.stderr
+    assert not legacy.exists()
 
 
 def test_setup_skip_and_teardown_failure_are_not_normalized_into_a_pass(suite):
