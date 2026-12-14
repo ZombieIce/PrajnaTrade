@@ -289,13 +289,17 @@ def test_factor_skip_is_specific_to_linux_case_lane_and_reason(monkeypatch, lane
 
 def test_full_run_records_redacted_skip_types_and_reasons_without_a_mapping(tmp_path):
     (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
-    (tmp_path / "test_optional.py").write_text(
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_container_executor.py").write_text(
         "import pytest\n"
-        "def test_case(): pytest.skip('macOS restricted Discovery required')\n"
-        "def test_private(): pytest.skip('macOS restricted Discovery required /private/secret')\n"
-        "def test_unexpected_failure(): pytest.xfail('private-message')\n"
+        "def test_real_container_strategy_runs_discovery_and_records_boundary(): "
+        "pytest.skip('docker CLI is not installed')\n"
+        "def test_container_cannot_read_a_host_sentinel_or_open_a_network_socket(): "
+        "pytest.skip('docker CLI is not installed /private/secret')\n"
+        "def test_trusted_side_rejects_invalid_container_weights(): pytest.xfail('private-message')\n"
     )
-    (tmp_path / "test_collection.py").write_text(
+    (tests / "test_ml4t_research_extra.py").write_text(
         "import pytest\npytest.skip('/private/collection', allow_module_level=True)\n"
     )
     result = subprocess.run(
@@ -309,10 +313,13 @@ def test_full_run_records_redacted_skip_types_and_reasons_without_a_mapping(tmp_
     assert receipt["passed"] == 1
     assert "private-message" not in result.stdout and "/private/" not in result.stdout
     assert dict(zip(receipt["skipped"], receipt["skip_details"], strict=True)) == {
-        "test_optional::test_case": ["pytest.skip", "macos_discovery"],
-        "test_optional::test_private": ["pytest.skip", "unknown"],
-        "test_optional::test_unexpected_failure": ["pytest.xfail", "unknown"],
-        "::test_collection": ["untyped", "unknown"],
+        "tests.test_container_executor::test_real_container_strategy_runs_discovery_and_records_boundary":
+            ["pytest.skip", "docker_cli"],
+        "tests.test_container_executor::test_container_cannot_read_a_host_sentinel_or_open_a_network_socket":
+            ["pytest.skip", "unknown"],
+        "tests.test_container_executor::test_trusted_side_rejects_invalid_container_weights":
+            ["pytest.xfail", "unknown"],
+        "::tests.test_ml4t_research_extra": ["untyped", "unknown"],
     }
 
 
@@ -351,3 +358,44 @@ def test_redacted_types_do_not_turn_unknowns_into_exemptions():
     assert project(missing) == ("untyped", "missing_ml4t")
     missing.text += " unexpected suffix"
     assert project(missing) == ("untyped", "unknown")
+
+
+def test_public_legacy_skip_reason_cannot_publish_a_private_parameter_id(tmp_path):
+    (tmp_path / "test_import_boundaries.py").write_text("def test_boundary(): pass\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_legacy_etf_artifacts_cli.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('arg', ['CANARY_SENSITIVE_7'])\n"
+        "def test_historical_etf_artifacts_continue_on_current_cli(arg): "
+        "pytest.skip('Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path,
+        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
+             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
+    assert "CANARY_" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_identity_sets_are_strict_before_any_coverage_summary():
+    import runpy
+
+    verify = runpy.run_path(str(CI))["verify_case_ids"]
+    good = "tests.test_import_boundaries::test_boundary"
+    legacy = ("tests.test_legacy_etf_artifacts_cli::test_historical_etf_artifacts_continue_on_current_cli"
+              "[strict-close-discovery-replay]")
+    optional = "::tests.test_ml4t_research_extra"
+    verify("fast", [good], [legacy, optional])
+    for passing, skipped in (
+        ([good, good], []), ([good, "tests.test_case::"], []), ([good, "::test_case"], []),
+        ([good, "::"], []), ([good], ["::"]), ([good], [legacy, legacy]), ([good, legacy], [legacy]),
+        ([good], ["::tests.test_ml4t_other_extra"]), ([good], [legacy + "x"]),
+        ([good], [legacy.replace("legacy_etf_artifacts_cli", "other")]),
+    ):
+        with pytest.raises(SystemExit, match="unsafe"):
+            verify("fast", passing, skipped)
+    with pytest.raises(SystemExit, match="unsafe"):
+        verify("ml4t", [good], [optional])

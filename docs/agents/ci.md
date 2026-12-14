@@ -105,9 +105,13 @@ The API's PR head alone is insufficient.
 All three pytest lanes emit `skip_details`, one [type, reason category] pair
 per `skipped` ID in the same order, including unmapped full runs. Never log
 the raw JUnit skip message, text, arbitrary type or path in the receipt.
-At most 32 unique path-free skip IDs (200 safe characters each); oversize or
-ambiguous ID sets fail rather than truncate. Compare **by ID**, not execution
-order. Collection skips have no pytest type (`untyped`). These observations
+Only the exact public IDs in the lane inventory may appear as skipped:
+the two missing-ML4T collection entries on base/macOS, and on Linux the
+two native-only cases, four explicit container tests and four fixed legacy
+ETF parameter combinations. No arbitrary parameters, other collection IDs,
+empty, duplicate or overlapping passed/skipped IDs. Reject unsafe evidence
+without printing the offending skip ID in the receipt. Compare **by ID**, not
+execution order. Collection skips have no pytest type (`untyped`). These observations
 do not authorize any additional skip. An `unknown`, missing or differing detail
 blocks pilot equivalence and release evidence reuse even if pytest succeeded.
 Past ID-only receipts have **no** observed reason or type; never backfill them

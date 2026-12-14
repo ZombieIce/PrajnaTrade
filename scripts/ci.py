@@ -231,6 +231,33 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
                           optional_collection_skips=exempt)), flush=True)
 
 
+# Only audited public fixtures may expose a skipped ID in a receipt. This is
+# independent of the observed reason and does not authorize a mapped skip.
+PUBLIC_SKIPS = {name for name, _ in LINUX_SKIPS} | {
+    "tests.test_container_executor::test_schema_v2_protected_and_shadow_stages_run_frozen_python_in_the_container",
+    "tests.test_container_executor::test_real_container_strategy_runs_discovery_and_records_boundary",
+    "tests.test_container_executor::test_container_cannot_read_a_host_sentinel_or_open_a_network_socket",
+    "tests.test_container_executor::test_trusted_side_rejects_invalid_container_weights",
+} | {
+    "tests.test_legacy_etf_artifacts_cli::test_historical_etf_artifacts_continue_on_current_cli"
+    f"[{policy}-{stage}]"
+    for policy in ("carry-forward", "strict-close")
+    for stage in ("discovery-replay", "formal-and-shadow")
+}
+
+
+def verify_case_ids(lane, passing, skipped):
+    allowed = set(PUBLIC_SKIPS) if lane in {"fast", "ml4t"} else set()
+    if lane in {"fast", "mac"}:
+        allowed.update(f"::tests.test_{name}" for name in EXTRAS)
+    if len(skipped) != len(set(skipped)) or not set(skipped) <= allowed:
+        raise SystemExit("unsafe skip evidence for mapped or full run")
+    if (len(passing) != len(set(passing)) or not set(passing).isdisjoint(skipped)
+            or any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*::test_\w+(?:\[.*\])?", name)
+                   for name in passing)):
+        raise SystemExit("unsafe passed test identities")
+
+
 def run_tests(lane, decision):
     paths = decision["selected"] if decision["execute"] == "selected" else []
     marker = "isolation" if lane == "mac" else "not isolation"
@@ -266,13 +293,11 @@ def run_tests(lane, decision):
             details.append(skip_detail(skip))
     if code:
         raise SystemExit(code)
-    if (len(skipped) > 32 or len(set(skipped)) != len(skipped)
-            or any(not re.fullmatch(r"[a-zA-Z0-9_.:\[\]-]{1,200}", name) for name in skipped)):
-        raise SystemExit("unsafe skip evidence")
-    if audit:
-        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     if not passing:
         raise SystemExit("no passing tests")
+    verify_case_ids(lane, passing, skipped)
+    if audit:
+        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
                           skipped=skipped, skip_details=details)), flush=True)
     # A green job must exercise its distinguishing boundary, even on small PRs.
