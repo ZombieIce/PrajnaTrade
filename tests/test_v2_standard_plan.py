@@ -181,3 +181,75 @@ def test_fixture_rejection_keeps_other_package_and_replays_only_corrected_input(
     assert recovered["packages"]["daily"]["collection_id"]
     assert recovered["packages"]["etf"]["version_id"] == first
     assert recovered["requests"] == 0 and not recovered["standard_handoff_issued"]
+
+
+@pytest.mark.parametrize("blocked_package", ["daily", "etf"])
+def test_package_archive_path_failure_does_not_skip_or_drop_healthy_sibling(
+    tmp_path, capsys, captures, blocked_package,
+):
+    args, paths = captures
+    plan = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
+    auth = ("--confirm-private-archive", plan["plan_id"])
+    assert not (tmp_path / "PrajnaData").exists()
+    parents = ["PrajnaData", "market_data", "daily_sources"]
+    directory = tmp_path
+    for component in parents:
+        directory /= component
+        directory.mkdir(mode=0o700)
+    hashes = [sha256(file.read_bytes()).hexdigest() for file in paths]
+    assert hashes[0][:2] != hashes[1][:2]
+    blocked_hash = hashes[0] if blocked_package == "daily" else hashes[1]
+    conflict = directory / blocked_hash[:2]
+    conflict.write_text("not a directory and never reusable")
+    result = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute",
+                         "--synthetic-sdk", *paths, code=3)
+    blocked = result["packages"][blocked_package]
+    assert blocked["reason"] == "package_archive_unavailable" and not result["standard_handoff_issued"]
+    assert blocked["recovery"] == "inspect_or_restore_exact_archive_evidence"
+    assert not {"collection_id", "version_id"} & blocked.keys()
+    assert "Path conflict" not in str(result) and str(conflict) not in str(result)
+    assert conflict.read_text() == "not a directory and never reusable"
+    other = "etf" if blocked_package == "daily" else "daily"
+    field = "version_id" if other == "etf" else "collection_id"
+    pinned = result["packages"][other][field]
+    switch = "--etf-price-version" if other == "etf" else "--stock-collection"
+    replay = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--offline", switch, pinned, code=3)
+    assert replay["packages"][other][field] == pinned
+    assert replay["packages"][blocked_package]["reason"] == "exact_reference_required"
+
+
+def test_package_archive_write_fault_is_bounded_but_programmer_assertion_is_not(tmp_path, capsys, captures, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+
+    args, paths = captures
+    plan = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
+    auth = ("--confirm-private-archive", plan["plan_id"])
+    raw_hash = sha256(paths[0].read_bytes()).hexdigest()
+    write = legacy_v1.archive_raw
+
+    def blocked(lake, raw, key):
+        if key.startswith("daily_sources/") and key.endswith(raw_hash):
+            raise PermissionError("do not expose this private writable directory")
+        return write(lake, raw, key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(legacy_v1, "archive_raw", blocked)
+        result = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute",
+                             "--synthetic-sdk", *paths, code=3)
+    assert result["packages"]["daily"]["reason"] == "package_archive_unavailable"
+    assert result["packages"]["etf"]["status"] == "recorded"
+    assert "private writable directory" not in str(result)
+    # A prepared-but-broken publication stays bound. Normal recovery must not start a replacement transfer.
+    again = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute", "--synthetic-sdk", *paths, code=3)
+    assert again["packages"]["daily"]["reason"] == "publication_incomplete"
+    assert again["packages"]["etf"]["version_id"] == result["packages"]["etf"]["version_id"]
+
+    other = tmp_path / "assertion-case"
+    other.mkdir()
+
+    def programmer_error(*_args):
+        raise AssertionError("do not hide programmer failure")
+
+    monkeypatch.setattr(legacy_v1, "archive_raw", programmer_error)
+    with pytest.raises(AssertionError, match="do not hide programmer failure"):
+        data_report(other, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute", "--synthetic-sdk", *paths)

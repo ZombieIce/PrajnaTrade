@@ -61,16 +61,37 @@ def _key(group: str, fingerprint: str) -> str:
     return f"{group}/{fingerprint[:2]}/{fingerprint}"
 
 
+class MarketObjectPathError(ValueError):
+    """An individual market object's location failed the existing storage guards."""
+
+
+class MarketObjectIOError(OSError):
+    """I/O failed while locating or writing an individual market object."""
+
+    def __init__(self, error: OSError):
+        super().__init__(*error.args)
+        self.filename = error.filename
+        self.filename2 = error.filename2
+
+
 def _object(lake: Path, key: str) -> Path:
     path = lake / key
-    safe_directory(path.parent)
-    validate_market_file(path, missing_ok=True)
+    try:
+        safe_directory(path.parent)
+        validate_market_file(path, missing_ok=True)
+    except ValueError as error:
+        raise MarketObjectPathError(str(error)) from error
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
     return path
 
 
 def _archive(lake: Path, key: str, raw: bytes) -> None:
     _object(lake, key)
-    legacy_v1.archive_raw(lake, raw, key)
+    try:
+        legacy_v1.archive_raw(lake, raw, key)
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
 
 
 def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
