@@ -183,10 +183,27 @@ def test_fixture_rejection_keeps_other_package_and_replays_only_corrected_input(
     assert recovered["requests"] == 0 and not recovered["standard_handoff_issued"]
 
 
-@pytest.mark.parametrize("blocked_package", ["daily", "etf"])
+@pytest.mark.parametrize(("blocked_package", "microsecond", "shared_prefix"), [
+    pytest.param("daily", 0, False, id="daily"),
+    pytest.param("etf", 0, False, id="etf"),
+    pytest.param("daily", 497, True, id="daily-shared-prefix"),
+    pytest.param("etf", 132, True, id="etf-shared-prefix"),
+])
 def test_package_archive_path_failure_does_not_skip_or_drop_healthy_sibling(
-    tmp_path, capsys, captures, blocked_package,
+    tmp_path, capsys, captures, monkeypatch, blocked_package, microsecond, shared_prefix,
 ):
+    from datetime import datetime
+
+    from prajna_core.data import acquisition
+
+    # Collection time contributes to the normalized object's hash. These fixture
+    # instants put it inside or outside the other package's raw capture shard.
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2025, 1, 15, 18, microsecond=microsecond, tzinfo=tz)
+
+    monkeypatch.setattr(acquisition, "datetime", FixedClock)
     args, paths = captures
     plan = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
     auth = ("--confirm-private-archive", plan["plan_id"])
@@ -199,23 +216,33 @@ def test_package_archive_path_failure_does_not_skip_or_drop_healthy_sibling(
     hashes = [sha256(file.read_bytes()).hexdigest() for file in paths]
     assert hashes[0][:2] != hashes[1][:2]
     blocked_hash = hashes[0] if blocked_package == "daily" else hashes[1]
-    conflict = directory / blocked_hash[:2]
-    conflict.write_text("not a directory and never reusable")
+    # Refuse only this capture: an invalid object, not an invalid shared shard.
+    conflict = directory / blocked_hash[:2] / blocked_hash
+    conflict.parent.mkdir(mode=0o700)
+    conflict.mkdir(mode=0o700)
+    witness = conflict / "witness"
+    witness.write_text("not a file and never reusable")
     result = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute",
                          "--synthetic-sdk", *paths, code=3)
     blocked = result["packages"][blocked_package]
     assert blocked["reason"] == "package_archive_unavailable" and not result["standard_handoff_issued"]
     assert blocked["recovery"] == "inspect_or_restore_exact_archive_evidence"
     assert not {"collection_id", "version_id"} & blocked.keys()
-    assert "Path conflict" not in str(result) and str(conflict) not in str(result)
-    assert conflict.read_text() == "not a directory and never reusable"
+    assert "Path conflict" not in str(result) and "Expected a private" not in str(result)
+    assert str(directory) not in str(result) and blocked_hash not in str(result)
+    assert witness.read_text() == "not a file and never reusable"
     other = "etf" if blocked_package == "daily" else "daily"
     field = "version_id" if other == "etf" else "collection_id"
     pinned = result["packages"][other][field]
+    version = pinned if other == "etf" else result["packages"]["daily"]["shards"][0]["version_id"]
+    normalized = data_report(tmp_path, capsys, "version", "--version", version)["package_sha256"]
+    assert (normalized[:2] == blocked_hash[:2]) is shared_prefix
+    assert sha256((directory / normalized[:2] / normalized).read_bytes()).hexdigest() == normalized
     switch = "--etf-price-version" if other == "etf" else "--stock-collection"
     replay = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--offline", switch, pinned, code=3)
     assert replay["packages"][other][field] == pinned
     assert replay["packages"][blocked_package]["reason"] == "exact_reference_required"
+    assert result["requests"] == replay["requests"] == 0
 
 
 def test_package_archive_write_fault_is_bounded_but_programmer_assertion_is_not(tmp_path, capsys, captures, monkeypatch):
