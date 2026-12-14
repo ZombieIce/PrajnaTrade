@@ -197,3 +197,17 @@ is unavailable, leave shadow enabled and mark the evidence outstanding.
    same throwaway candidate with the full gate intact. Record missed tests,
    costs and unmatched conditions. Keep unmeasured rows open. Close disposable
    PRs without merging after evidence capture, coordinated with the scheduler.
+
+**Fixed-candidate proof.** A bare `pull_request` workflow listens to opening,
+synchronizing and reopening by default, not to a later label change. For a
+real `ci:full` experiment, capture the label in the *launch event*, verify
+`execute=full` with the actual tree, and observe that the exact fixed run
+survives supersession of ordinary candidates. A UI label added afterward or a
+rerun alone cannot pin it. See the [GitHub event rules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).
+Even with `cancel-in-progress: false`, the default single pending slot can
+replace a queued run sharing its group. Verify a distinct protected queue
+namespace and sibling survival, not just the absence of running cancellation.
+See the [GitHub concurrency rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+A disposable surrogate can check the scheduler mechanics only. It does not
+prove real label admission or six complete fixed checks; these remain separate
+from shadow-tool delivery.

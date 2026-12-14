@@ -193,6 +193,16 @@ Recheck with `--history-version <id> --offline`. Distinguish uncovered dates
 from verified closures and status-only halts. This is partial, not a fetch,
 a Build, a reliable history or a new research grant.
 
+To [review selected Mainboard and ETF versions together](../../../docs/contracts/init-packs.md#review-selected-standard-stock-and-etf-inputs),
+use `init-packs --profile standard --stock-reference <id> --etf-symbols <codes>`
+and optional `--etf-price-versions <ids>`. Verify each grant independently,
+preview and confirm the exact set, then reopen with
+`--selected-standard-version <id> --offline`. Use only approved Minimal ETF
+source versions within the stock span. Preserve stock and ETF gaps and
+clock/rights distinctions. This is a partial reference set, not automatic
+Standard collection, a Build, a proof of historical/PIT coverage or a
+research grant.
+
 For [whole index and industry inventories](../../../docs/contracts/init-packs.md#full-components-whole-index-and-industry-snapshots),
 verify current rights for the full source. Use `init-packs --pack index`
 or `--pack industry` with `--membership-snapshot`, source, license and kind.
