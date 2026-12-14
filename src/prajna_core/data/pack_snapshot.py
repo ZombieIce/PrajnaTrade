@@ -113,12 +113,12 @@ def _decode_fields(raw, name):
     }, rows
 
 
-def _summary(meta, rows):
+def snapshot_summary(meta, rows, *, allow_empty=False):
     _, bound = settlement_bound(meta["collected_at"])
     sessions = [row for row in rows["calendar"] if row["date"] <= bound and row["open_exchanges"]]
     records = rows.get("daily", rows.get("observations"))
     days = [row["date"] for row in records if row["date"] <= bound]
-    if not days:
+    if not days and not allow_empty:
         raise ValueError("No settled observations")
     cutoffs = {}
     missing = None
@@ -144,10 +144,10 @@ def _summary(meta, rows):
                 default=None,
             )
     return {
-        "latest_settled": sessions[-1]["date"],
-        "available_through": max(days),
+        "latest_settled": sessions[-1]["date"] if sessions else None,
+        "available_through": max(days, default=None),
         "field_cutoffs": cutoffs,
-        "first_observation": min(days),
+        "first_observation": min(days, default=None),
         "missing_sessions": missing,
     }
 
@@ -166,4 +166,4 @@ def decode_pack(raw, name, source, kind, scope_sha256):
     expected_kind = "etf" if name in ("etf", "nav") else "stock"
     if any(s["security_type"] != expected_kind for s in rows["securities"]):
         raise ValueError("Wrong asset type")
-    return meta, rows, _summary(meta, rows)
+    return meta, rows, snapshot_summary(meta, rows)

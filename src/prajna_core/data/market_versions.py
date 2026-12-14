@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import stat
 from hashlib import file_digest, sha256
 from itertools import groupby
@@ -12,6 +13,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import check_local_origin, decode_daily
@@ -193,6 +195,86 @@ def read_market_version(
 SOURCE_ASSURANCE = "declaration_only"
 
 
+def source_assurance(manifest):
+    if "acquisition" not in manifest:
+        return SOURCE_ASSURANCE
+    return "synthetic_capture" if manifest["data_kind"] == "synthetic" else "isolated_public_sdk"
+
+
+ACQUISITION_BINDINGS = frozenset({"daily_acquisitions", "daily_acquisition_commits"})
+
+
+def acquisition_link(data_root: Path, group: str, request_id: str) -> str | None:
+    """Read one link or durable witness, never list unrelated versions."""
+    if group not in ACQUISITION_BINDINGS:
+        raise ValueError("Unexpected acquisition binding group")
+    sha256_text(request_id, "request_id")
+    if not (data_root / "market_data").exists():
+        return None
+    path = _object(market_lake(data_root), _key(group, request_id))
+    if not path.exists():
+        return None
+    raw = read_local_packet(path, "acquisition binding")
+    if len(raw) != 64:
+        raise ValueError("Malformed acquisition binding; restore the exact evidence")
+    return sha256_text(raw.decode("ascii"), "acquisition version ID")
+
+
+def is_acquisition_receipt(receipt):
+    return (isinstance(receipt, dict) and receipt.get("scope") == "daily_acquisition"
+            and receipt.get("status") == "recorded")
+
+
+def _receipt_binding(data_root, request_id):
+    """Recovery for old publications whose only surviving binding is a receipt."""
+    if not (data_root / "market_data").exists():
+        return None
+    receipts = market_lake(data_root) / "pack_receipts"
+    safe_directory(receipts)
+    if not receipts.exists():
+        return None
+    matches = set()
+    for shard in receipts.iterdir():
+        if not re.fullmatch("[0-9a-f]{2}", shard.name):
+            continue
+        safe_directory(shard)
+        for path in shard.iterdir():
+            if not re.fullmatch(shard.name + "[0-9a-f]{62}", path.name):
+                continue
+            try:
+                validate_market_file(path)
+                raw = read_local_packet(path, "pack receipt")
+                if sha256(raw).hexdigest() != path.name:
+                    continue
+                receipt = json.loads(raw)
+            except (OSError, ValueError, RecursionError):
+                # Not trusted positive evidence. Backup/restore separately
+                # verifies the entire lake, including unrelated receipts.
+                continue
+            if is_acquisition_receipt(receipt) and receipt.get("request_id") == request_id:
+                matches.add(sha256_text(receipt.get("version_id"), "receipt version ID"))
+    if len(matches) > 1:
+        raise ValueError("Conflicting acquisition receipts; inspect the original evidence")
+    return next(iter(matches), None)
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Verify the exact published handoff, not the latest or a new fetch."""
+    version_ids = {item for group in ACQUISITION_BINDINGS
+                   if (item := acquisition_link(data_root, group, request_id)) is not None}
+    if len(version_ids) > 1:
+        raise ValueError("Conflicting acquisition bindings; restore the exact evidence")
+    version_id = next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+    if version_id is None:
+        return None
+    if not _object(market_lake(data_root), _key("daily_versions", version_id)).exists():
+        raise AcquisitionRejected(AcquisitionIssue.PUBLICATION_INCOMPLETE)
+    version = version_report(data_root, version_id)
+    if version.get("acquisition", {}).get("request_id") != request_id:
+        raise ValueError("Acquisition binding points to a different request")
+    return version
+
+
 def _report(manifest: dict, version_id: str) -> dict:
     return {**{k: v for k, v in manifest.items() if k != "partitions"},
             "version_id": version_id, "status": "recorded", "formal_validation_eligible": False}
@@ -289,7 +371,8 @@ def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
-def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256) -> dict:
+def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
+                acquisition=None, capture=None) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -301,10 +384,15 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
     except ValueError as error:
         raise PackRejected(str(error)[:160]) from error
     lake = market_lake(data_root, create=True)
-    return {**_publish(data_root, lake, raw, manifest, rows), **summary}
+    if acquisition is not None:
+        capture_id = sha256(capture).hexdigest()
+        if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
+            raise PackRejected("Capture integrity mismatch")
+        manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
+    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture), **summary}
 
 
-def _publish(data_root, lake, raw, manifest, rows):
+def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
@@ -316,12 +404,30 @@ def _publish(data_root, lake, raw, manifest, rows):
     version_id = digest(manifest)
     commit = _key("daily_versions", version_id)
     with legacy_v1.writer_lock(lake):
+        request_id = None
+        if capture is not None:
+            handoff = manifest["acquisition"]
+            request_id = handoff["request_id"]
+            if existing := acquired_version(data_root, request_id):
+                if existing["version_id"] != version_id:
+                    raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
+                return existing
+            # Pin this one version before writing any payload. A crash after
+            # this point cannot be mistaken for a never-seen request.
+            _archive(lake, _key("daily_acquisition_commits", request_id), version_id.encode("ascii"))
         if _object(lake, commit).exists():
-            return version_report(data_root, version_id)
-        _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
-        for fingerprint, blob in blobs.items():
-            _archive(lake, _key("daily_parquet", fingerprint), blob)
-        _archive(lake, commit, canonical_json(manifest).encode("ascii"))
+            version_report(data_root, version_id)
+        else:
+            if capture is not None:
+                _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
+            _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
+            for fingerprint, blob in blobs.items():
+                _archive(lake, _key("daily_parquet", fingerprint), blob)
+            _archive(lake, commit, canonical_json(manifest).encode("ascii"))
+        if request_id:
+            # Optional fast link only after the durable version. The earlier
+            # witness still blocks any refetch if this link goes missing.
+            _archive(lake, _key("daily_acquisitions", request_id), version_id.encode("ascii"))
     return _report(manifest, version_id)
 
 
@@ -416,6 +522,7 @@ def publish_range(data_root, base, patch, calendar, start, end, checked_through,
         "partitions": parts,
         "counts": counts,
     }
+    manifest.pop("acquisition", None)
     version_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
         _archive(lake, _key("daily_parquet", fingerprint), blob)

@@ -12,6 +12,9 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.market_versions import (
+    ACQUISITION_BINDINGS,
+    acquisition_link,
+    is_acquisition_receipt,
     market_lake,
     read_pack_receipt,
     read_version_manifest,
@@ -27,7 +30,7 @@ from prajna_core.workspace.upgrade import safe_directory
 _OBJECTS = frozenset({
     "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
     "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
-})
+}) | ACQUISITION_BINDINGS
 
 
 def _verify_directory(path: Path) -> None:
@@ -67,6 +70,9 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
                 if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
                     temporary[key] = fingerprint
                 elif path.name == fingerprint and shard.name == fingerprint[:2]:
+                    files[key] = fingerprint
+                elif (group.name in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", path.name)
+                      and shard.name == path.name[:2]):
                     files[key] = fingerprint
                 else:
                     raise ValueError("Hash mismatch in daily market storage")
@@ -111,14 +117,26 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),
         }
-    comparisons = {}
+    comparisons, acquisitions, claims = {}, {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
+
+    def bind(request_id, version_id):
+        sha256_text(request_id, "acquisition request")
+        target = require("daily_versions", version_id)
+        if acquisitions.setdefault(request_id, target) != target:
+            raise ValueError("Conflicting acquisition bindings")
+
     for key in files:
+        group = key.parts[0]
+        if group in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", key.name):
+            bind(key.name, acquisition_link(root, group, key.name))
         if key.name != files[key]:  # Not a content-addressed publication.
             continue
         if key.parts[0] == "pack_receipts":
             receipt = read_pack_receipt(root, key.name)
             kinds.add(receipt["data_kind"])
+            if is_acquisition_receipt(receipt):
+                bind(receipt["request_id"], receipt["version_id"])
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
@@ -138,6 +156,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         elif key.parts[0] == "daily_versions":
             version = read_version_manifest(root, key.name)
             kinds.add(version["data_kind"])
+            if "acquisition" in version:
+                claims[key.name] = sha256_text(version["acquisition"]["request_id"], "acquisition request")
             versions[key.name] = {
                 "source": require("daily_sources", version["package_sha256"]),
                 "sources": [require("daily_sources", item) for item in
@@ -146,8 +166,12 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 "field_clocks": [require("daily_clocks", p["clock_id"])
                                  for p in version["partitions"] if "clock_id" in p],
             }
+    if any(claims.get(version) != request for request, version in acquisitions.items()):
+        raise ValueError("Invalid acquisition binding")
+    if any(acquisitions.get(request) != version for version, request in claims.items()):
+        raise ValueError("Missing acquisition binding; restore the exact evidence")
     return {
-        "cycle_inputs": cycles, "comparison_inputs": comparisons,
+        "cycle_inputs": cycles, "comparison_inputs": comparisons, "acquisition_inputs": acquisitions,
         "receipt_versions": receipts, "build_versions": builds, "version_inputs": versions, "data_kinds": sorted(kinds),
         "data_kind": next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "unverified",
     }

@@ -6,6 +6,8 @@ For independent declarations and pinned study requests without execution, see
 [the factor registry](factor-registry.md). See also the
 [synthetic operator and family inventory](factor-market.md).
 
+For isolated one-shard collection, see [bounded source acquisition](acquire-daily.md).
+
 For the dated #218 operator path, see [F9 evidence by actual use](use-evidence.md)
 for the distinction between availability, affected decisions and verified coverage.
 

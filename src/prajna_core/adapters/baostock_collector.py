@@ -1,0 +1,392 @@
+"""Bounded, private-pipe, operator-side transfer. No SDK imports here."""
+
+import json
+import re
+import socket
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import time
+from datetime import date, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+from prajna_core.contracts.schema import canonical_json
+
+ETF_ATTEMPT_SECONDS = 35
+MAIN_BOARD_COMMAND_SECONDS = 180
+_RETRY_DELAY_SECONDS = 1
+
+_FAILURES = {
+    "non_public_resolution",
+    "rate_limit",
+    "source_policy_stop",
+    "disconnected",
+    "socket_timeout",
+    "source_rejected",
+    "isolation_unavailable",
+    "invalid_page",
+    "response_echo_mismatch",
+    "columns_changed",
+    "invalid_calendar",
+    "no_open_session",
+    "worker_failure",
+    "sdk_pin_required",
+    "response_too_large",
+}
+
+
+_PROGRESS_RE = re.compile(
+    rb"prajna-acquire-progress-v1 "
+    rb"(resolve_connect|login|calendar|security_directory|all_a_date_slice|selected_etf_daily|terminal)"
+    rb" (0|[1-9][0-9]?) (0|[1-9][0-9]?)"
+)
+_MAX_PROGRESS_BYTES = 4096
+_PAGE_ISSUES = frozenset(
+    {
+        "page_identity_unverifiable",
+        "page_identity_mismatch",
+        "page_index_unverifiable",
+        "page_index_mismatch",
+        "page_not_advanced",
+        "page_capacity_unverifiable",
+        "page_capacity_mismatch",
+        "page_rows_unverifiable",
+        "page_row_count_exceeds_capacity",
+        "page_continuation_unavailable",
+        "page_limit_reached",
+        "page_advance_inconsistent",
+    }
+)
+
+
+def _call_paths(plan):
+    """Bounded possible data-call schedules; telemetry never chooses a query."""
+    calendar = [("calendar", 1)]
+    start, end = (date.fromisoformat(plan["interval"][edge]) for edge in ("start", "end"))
+    # The worker never accepts a weekend as open. Weekdays only bound the
+    # possible sessions; this does not assert a holiday calendar.
+    possible_sessions = sum(
+        (start + timedelta(days=offset)).weekday() < 5 for offset in range((end - start).days + 1)
+    )
+    if not possible_sessions:
+        return [calendar]
+    if plan["asset"] == "etf":
+        return [
+            calendar + [("security_directory", 1), ("selected_etf_daily", 1)] * len(plan["codes"])
+        ]
+    daily = [("all_a_date_slice", 1)] * possible_sessions
+    return [
+        calendar + [("security_directory", page) for page in range(1, last + 1)] + daily
+        for last in range(1, 17)
+    ]
+
+
+def _progress_summary(stderr, plan, query_limit, final_count=None):
+    """Summarize progress, attribution and compatible directory depth privately."""
+    unavailable = {"last_observation": None}
+    rejected = unavailable, False, frozenset()
+    if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
+        return rejected
+    if final_count is not None and final_count > query_limit:
+        return rejected
+    paths = _call_paths(plan)
+    # Early stop is possible at any prefix, but the final SDK count must
+    # be representable on at least one path compatible with the markers.
+    if final_count is not None:
+        paths = [path for path in paths if len(path) >= final_count]
+        if not paths:
+            return rejected
+    summary = unavailable.copy()
+    startup = []
+    observed = []
+    # A timeout may interrupt the final line while the pipe is draining.
+    for line in stderr.split(b"\n")[:-1]:
+        match = _PROGRESS_RE.fullmatch(line)
+        if match is None:
+            continue
+        name, page, started = match.groups()
+        role, page, started = name.decode("ascii"), int(page), int(started)
+        if (
+            started > query_limit
+            or (final_count is not None and started > final_count)
+            or "terminal_observation" in summary
+        ):
+            return rejected
+        entry = {"role": role, "page": page, "queries_started": started}
+        if role == "terminal":
+            if (
+                page != 0
+                or (observed and started < observed[-1])
+                or (final_count is not None and started != final_count)
+                or not any(len(path) >= started for path in paths)
+            ):
+                return rejected
+            summary["terminal_observation"] = entry
+            continue
+        if role in {"resolve_connect", "login"}:
+            if (
+                page != 0
+                or started != 0
+                or observed
+                or role in startup
+                or (role == "resolve_connect" and startup)
+            ):
+                return rejected
+            startup.append(role)
+        else:
+            if started < 1 or (observed and started <= observed[-1]):
+                return rejected
+            paths = [
+                path for path in paths if started <= len(path) and path[started - 1] == (role, page)
+            ]
+            if not paths:
+                return rejected
+            observed.append(started)
+        summary["last_observation"] = entry
+
+    # Fragments may describe a plausible working stage, never a specific
+    # failure. Even a terminal marker is not a completed worker result.
+    proven = (
+        final_count is not None
+        and final_count > 0
+        and startup == ["resolve_connect", "login"]
+        and observed == list(range(1, final_count + 1))
+        and "terminal_observation" in summary
+    )
+    directory_depths = frozenset(
+        sum(role == "security_directory" for role, _ in path) for path in paths
+    )
+    return summary, proven, directory_depths
+
+
+def _page_issue_matches(issue, last, asset):
+    if not isinstance(issue, str) or issue not in _PAGE_ISSUES:
+        return False
+    paged = asset == "stock" and last["role"] == "security_directory"
+    if issue in {"page_not_advanced", "page_advance_inconsistent"}:
+        return paged and last["page"] >= 2
+    if issue == "page_limit_reached":
+        return paged and last["page"] == 16
+    if issue == "page_continuation_unavailable":
+        return not paged
+    return True
+
+
+def _profile(libraries):
+    # Only the installed runtime, OS libraries and the preconnected stream.
+    # No market store, strategy paths, child execution or filesystem writes.
+    rules = [
+        "(version 1)",
+        "(deny default)",
+        "(deny network*)",
+        "(allow system-info)",
+        "(allow sysctl-read)",
+        '(allow file-read* (literal "/dev/urandom") (literal "/dev/random"))',
+    ]
+    for path in sorted(libraries):
+        rules.append(f"(allow file-read* (subpath {json.dumps(str(path))}))")
+    for parent in sorted({p for path in libraries for p in path.parents}):
+        rules.append(f"(allow file-read-metadata (literal {json.dumps(str(parent))}))")
+    return "".join(rules)
+
+
+def _launch(request, pass_fds=()):
+    worker = Path(__file__).with_name("baostock_worker.py").resolve(strict=True)
+    argv = [sys.executable, "-I", "-S", "-B", str(worker)]
+    payload = canonical_json(request).encode("ascii")
+    options = {
+        "cwd": "/",
+        "close_fds": True,
+        "pass_fds": pass_fds,
+        "env": {"TZ": "UTC", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+    }
+    deadline = request.get("deadline")
+    if deadline is None:
+        return subprocess.run(
+            argv, input=payload, capture_output=True,
+            timeout=ETF_ATTEMPT_SECONDS, check=False, **options,
+        )
+
+    # subprocess.run's relative timeout starts *after* process creation.
+    # Count startup and every retry against the original monotonic deadline.
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS)
+    with subprocess.Popen(
+        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
+    ) as process:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS)
+            output, progress = process.communicate(input=payload, timeout=remaining)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(argv, MAIN_BOARD_COMMAND_SECONDS, stderr=progress)
+        return subprocess.CompletedProcess(argv, process.returncode, output, progress)
+
+
+def _probe(request):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with socket.create_connection(listener.getsockname(), timeout=2) as stream:
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(2)
+                peer.sendall(b"?")
+                result = _launch({**request, "probe": stream.fileno()}, (stream.fileno(),))
+                if (
+                    result.returncode
+                    or result.stdout not in {b"pinned_stream", b"not_installed"}
+                    or peer.recv(1) != b"!"
+                    or result.stderr != b"prajna-acquire-progress-v1 terminal 0 0\n"
+                ):
+                    raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE)
+    return {
+        "sdk_probe": result.stdout.decode("ascii"),
+        "progress_channel": "verified",
+        "scope": "source_isolation",
+        "data_kind": "synthetic",
+        "status": "completed",
+        "requests": 0,
+        "isolation": {
+            "already_connected_stream": "verified",
+            "read_private": "denied",
+            "connect": "denied",
+            "listen": "denied",
+        },
+    }
+
+
+def _attempt(request, query_limit):
+    plan = request["plan"]
+    try:
+        result = _launch(request)
+    except subprocess.TimeoutExpired as exc:
+        progress, _, _ = _progress_summary(exc.stderr, plan, query_limit)
+        return "timeout", None, None, progress, False
+    header, separator, raw = result.stdout.partition(b"\n")
+    if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_INCOMPLETE)
+    try:
+        response = json.loads(header)
+    except ValueError:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_ENVELOPE_INVALID) from None
+    if not isinstance(response, dict):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_ENVELOPE_INVALID)
+    count = response.get("requests")
+    if type(count) is not int or not 0 <= count <= 33:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
+    error = response.get("error")
+    if isinstance(error, str) and error in _FAILURES and not raw:
+        issue = response.get("page_issue")
+        if error == "invalid_page" and proven:
+            last = progress["last_observation"]
+            if _page_issue_matches(issue, last, plan["asset"]):
+                progress["page_issue"] = issue
+                progress["failure_site"] = {k: last[k] for k in ("role", "page")}
+        broken_stream = (
+            error == "disconnected"
+            and count <= query_limit
+            and response.get("transport_disconnected") is True
+            and response.keys() == {"error", "requests", "transport_disconnected"}
+            # A normal dict silently collapses conflicting JSON fields.
+            and len(json.loads(header, object_pairs_hook=list)) == len(response)
+        )
+        return error, None, count, progress, broken_stream
+    if not raw or type(response.get("size")) is not int or response != {
+        "size": len(raw),
+        "sha256": sha256(raw).hexdigest(),
+        "plan_id": request["plan_id"],
+        "requests": count,
+    }:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    pairs = json.loads(header, object_pairs_hook=list)
+    if sum(key == "requests" for key, _ in pairs) != 1:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if len(pairs) != len(response):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    return None, (raw, count, directory_depths), count, progress, False
+
+
+def collect_sdk(roots, report, *, probe=False):
+    """Return the verified bytes and private attempt metadata, or a probe verdict."""
+    deadline = (
+        time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
+        if not probe and report["plan"]["asset"] == "stock"
+        else None
+    )
+    libraries = {Path("/System/Library"), Path("/usr/lib")}
+    libraries.update(
+        Path(sysconfig.get_path(k)).resolve()
+        for k in ("stdlib", "platstdlib", "purelib", "platlib")
+    )
+    for private in (
+        roots.data,
+        roots.strategies,
+        roots.state_path.parent,
+        roots.root / "PrajnaUniverse",
+    ):
+        if any(
+            private.resolve().is_relative_to(p) or p.is_relative_to(private.resolve())
+            for p in libraries
+        ):
+            raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE)
+    with tempfile.TemporaryDirectory(prefix="daily-source-") as directory:
+        canary = Path(directory) / "protected"
+        canary.write_text("isolation probe")
+        request = {
+            "site": str(Path(sysconfig.get_path("purelib")).resolve()),
+            "profile": _profile(libraries),
+            "canary": str(canary),
+            "plan": report["plan"],
+            "plan_id": report["plan_id"],
+        }
+        if probe:
+            try:
+                return _probe(request)
+            except (subprocess.TimeoutExpired, OSError):
+                raise AcquisitionRejected(AcquisitionIssue.ISOLATION_UNAVAILABLE) from None
+        if deadline is not None:
+            request["deadline"] = deadline
+        report["source_progress"] = []
+        report["attempts"] = 0
+        error = "timeout"
+        for attempt in (1, 2):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            report["attempts"] = attempt
+            error, transfer, count, progress, broken_stream = _attempt(
+                request, report["estimate"]["max_pages_per_attempt"]
+            )
+            report["source_progress"].append(
+                {
+                    "attempt": attempt,
+                    "outcome": error or "transferred",
+                    **progress,
+                }
+            )
+            previous = report["requests"]
+            report["requests"] = (
+                previous + count if previous is not None and count is not None else None
+            )
+            if not error:
+                return transfer
+            retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
+            if attempt == 2 or not retry:
+                break
+            if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
+                break
+            time.sleep(_RETRY_DELAY_SECONDS)
+        report.update(
+            status="paused" if error in {"rate_limit", "source_policy_stop"} else "partial",
+            reason=error,
+        )
+        return None

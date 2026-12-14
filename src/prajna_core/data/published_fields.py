@@ -8,11 +8,11 @@ from prajna_core.data.daily_package import check_source_license
 from prajna_core.data.field_catalog import catalog
 from prajna_core.data.field_diagnostics import assess_fields
 from prajna_core.data.market_versions import (
-    SOURCE_ASSURANCE,
     field_clock,
     read_field_version,
     read_market_version,
     read_version_manifest,
+    source_assurance,
 )
 
 
@@ -64,7 +64,7 @@ def diagnose_published(root: Path, version: str, names, package, symbols, purpos
         "schema", "package_sha256", "source", "license", "price_basis", "collected_at",
         "units", "pack", "convention", "source_sha256s", "parent_version",
     ) if key in manifest}
-    publication["source_assurance"] = SOURCE_ASSURANCE
+    publication["source_assurance"] = source_assurance(manifest)
     report.update(status="completed", version_id=version, publication=publication, quality_scope="field_evidence_only")
     securities = {item["symbol"]: {**item, "fields": {}} for item in rows["securities"]}
     for item in securities.values():

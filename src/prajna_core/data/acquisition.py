@@ -1,0 +1,307 @@
+"""Operator-only, bounded single-source plans. Never a Discovery or strategy route."""
+
+import re
+from datetime import date, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.adapters.baostock_collector import (
+    ETF_ATTEMPT_SECONDS,
+    MAIN_BOARD_COMMAND_SECONDS,
+    collect_sdk,
+)
+from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
+from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+from prajna_core.contracts.data import DateRange
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data.daily_package import check_local_origin, daily_units
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_versions import (
+    acquired_version,
+    archive_pack_receipt,
+    archived_pack,
+    import_pack,
+    source_assurance,
+)
+from prajna_core.workspace.roots import contains_root
+
+
+def add_options(command, once):
+    command.allow_abbrev = False
+    for name in ("--start", "--end"):
+        command.add_argument(name, action=once, required=True, help="Inclusive Shanghai date")
+    command.add_argument("--asset", action=once, choices=("stock", "etf"), required=True)
+    command.add_argument(
+        "--profile", action=once, choices=("minimal", "standard", "full"), required=True
+    )
+    command.add_argument(
+        "--synthetic-sdk", type=Path, action=once, help="Invented local result sets only"
+    )
+    command.add_argument("--synthetic-sha256", action=once, help="Synthetic-only fixture digest")
+    command.add_argument(
+        "--archive-reference", action=once, help="Verified non-secret data license ID"
+    )
+    command.add_argument(
+        "--confirm-private-archive",
+        action=once,
+        help="Plan ID covering SDK and normalized archives",
+    )
+    scope = command.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--symbols", nargs="+", action=once)
+    scope.add_argument("--market", choices=("cn_main_board",), action=once)
+    mode = command.add_mutually_exclusive_group(required=True)
+    for action in ("preview", "execute", "offline", "check-isolation"):
+        mode.add_argument("--" + action, dest="mode", action="store_const", const=action)
+
+
+def _code(symbol):
+    if not symbol.isascii():
+        raise ValueError("Expected ASCII ETF codes")
+    exchange = "SSE" if symbol.startswith("5") else "SZSE"
+    code = legacy_v1.stock_code(exchange, symbol, etf=True)
+    return code[:2] + "." + code[2:]
+
+
+def _plan(args):
+    interval = DateRange(args.start, args.end)
+    end = date.fromisoformat(interval.end)
+    width = (end - date.fromisoformat(interval.start)).days + 1
+    if end >= datetime.now(legacy_v1.CN_TZ).date():
+        raise ValueError("Select history through yesterday, not an unsettled or future day")
+    funds = args.asset == "etf"
+    if funds:
+        if (
+            not args.symbols
+            or not 1 <= len(set(args.symbols)) == len(args.symbols) <= 16
+            or width > 366
+        ):
+            raise ValueError("Select 1-16 distinct ETFs and at most 366 calendar dates")
+    elif not args.market or args.profile == "minimal" or width > 5:
+        raise ValueError("Select cn_main_board, standard/full, at most five calendar dates")
+    codes = sorted(map(_code, args.symbols or ()))
+    fixture = args.synthetic_sha256
+    if fixture is not None:
+        sha256_text(fixture, "synthetic capture")
+    if args.synthetic_sdk is not None and (not fixture or args.mode != "execute"):
+        raise ValueError("--synthetic-sdk requires --execute and --synthetic-sha256")
+    plan = {
+        "source": "synthetic-baostock-sdk" if fixture else "baostock-public-daily",
+        "data_kind": "synthetic" if fixture else "real",
+        "fixture_sha256": fixture,
+        "archive_scope": "private_research_and_archive",
+        "policy": "sdk-result-and-daily-private-v1",
+        "clock": "actual_receipt_only",
+        "frequency": "1d",
+        "columns": {k: COLUMNS[k] for k in ("calendar", "directory", args.asset)},
+        "endpoint": "local_invented" if fixture else "public-api.baostock.com:10030",
+        "adapter": "baostock-sdk-0.9.4-v1",
+        "asset": args.asset,
+        "profile": args.profile,
+        "market": args.market,
+        "codes": codes,
+        "interval": interval.to_json(),
+        "upstream": "exact_etfs" if funds else "all_security_directory_and_daily_all_a",
+        "units": daily_units({args.asset}),
+        "price_basis": "unadjusted",
+        "scope": "daily_shard_only",
+        "timezone": "Asia/Shanghai",
+    }
+    return {
+        "scope": "daily_acquisition",
+        "data_kind": plan["data_kind"],
+        "status": "planned",
+        "plan": plan,
+        "plan_id": digest(plan),
+        "retention": "none",
+        "requests": 0,
+        "estimate": {
+            "queries": 1 + 2 * len(codes) if funds else 2 + width,
+            "max_pages_per_attempt": 1 + 2 * len(codes) if funds else 17 + width,
+            "capture_bytes_limit": 32 * 1024 * 1024,
+            "attempt_limit": 2,
+            **(
+                {"seconds_per_attempt": ETF_ATTEMPT_SECONDS}
+                if funds
+                else {"command_budget_seconds": MAIN_BOARD_COMMAND_SECONDS}
+            ),
+        },
+        "formal_validation_eligible": False,
+    }
+
+
+def _fixture(roots, args, plan):
+    if args.synthetic_sdk is None:
+        raise ValueError("Missing synthetic fixture")
+    protected = (
+        roots.data,
+        roots.strategies,
+        roots.environment,
+        roots.state_path.parent,
+        roots.root / "PrajnaUniverse",
+    )
+    if any(contains_root(root, args.synthetic_sdk) for root in protected):
+        raise ValueError("Keep synthetic input outside managed assets")
+    raw = read_local_packet(args.synthetic_sdk, "synthetic SDK capture")
+    if sha256(raw).hexdigest() != plan["fixture_sha256"]:
+        raise ValueError("Synthetic digest mismatch")
+    return raw
+
+
+def _permission(report, args):
+    reference = args.archive_reference
+    if reference is None and args.confirm_private_archive is None:
+        return None
+    if (
+        args.mode == "preview"
+        or args.confirm_private_archive != report["plan_id"]
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", reference or "")
+    ):
+        raise ValueError("Confirm the exact plan ID and its independent license reference")
+    if (report["data_kind"] == "synthetic") != (reference.casefold() == "fixture-v1"):
+        raise ValueError("Synthetic and real archive rights are separate")
+    plan = report["plan"]
+    license_info = {"reference": reference, "scope": plan["archive_scope"]}
+    check_local_origin(
+        {
+            "source": plan["source"],
+            "license": license_info,
+            "data_kind": plan["data_kind"],
+            "collected_at": datetime.now(legacy_v1.CN_TZ).isoformat(),
+        },
+        plan["source"],
+        reference,
+        plan["data_kind"],
+    )
+    return license_info
+
+
+def _checked(issue, check, *args):
+    try:
+        return check(*args)
+    except AcquisitionRejected:
+        raise
+    except ValueError:
+        raise AcquisitionRejected(issue) from None
+
+
+def _inspect(plan, raw, collected, *, successful_requests=None):
+    try:
+        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests)
+    except AcquisitionRejected:
+        raise
+    except ValueError:
+        raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
+    except Exception as error:
+        if plan["asset"] == "stock":
+            raise AcquisitionRejected(AcquisitionIssue.UNKNOWN) from None
+        if isinstance(error, (KeyError, TypeError, RecursionError, OverflowError)):
+            raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
+        raise
+
+
+def acquire_daily(roots, args):
+    """A producer for exactly one daily shard, not Standard/Full completeness."""
+    report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
+    plan = report["plan"]
+    license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, _permission, report, args)
+    if args.mode == "preview":
+        return report
+    if args.mode == "check-isolation":
+        if license_info or plan["fixture_sha256"]:
+            raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+        return collect_sdk(roots, report, probe=True)
+    request_id = digest({"plan": plan, "license": license_info})
+    successful_requests = None
+    compatible_directory_depths = None
+    cached = None
+    if license_info:
+        cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
+    if cached:
+        collected = cached["collected_at"]
+        raw = _checked(
+            AcquisitionIssue.ARCHIVE_REJECTED, archived_pack, roots.data,
+            cached["acquisition"]["capture_sha256"],
+        )
+        if not raw or (
+            plan["fixture_sha256"] and sha256(raw).hexdigest() != plan["fixture_sha256"]
+        ):
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    elif args.mode == "offline":
+        return {**report, "status": "partial", "reason": "no_authorized_exact_handoff"}
+    else:
+        if plan["fixture_sha256"]:
+            raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
+        else:
+            transfer = collect_sdk(roots, report)
+            if transfer is None:
+                return report
+            raw, successful_requests, compatible_directory_depths = transfer
+        collected = datetime.now(legacy_v1.CN_TZ).isoformat()
+    candidate, coverage, directory_depth = _inspect(
+        plan, raw, collected, successful_requests=successful_requests
+    )
+    # Given the verified total, a stock directory depth fixes the exact
+    # calendar/directory/all-A schedule. ETF has only one planned schedule.
+    # The sanitizer's depths already account for every accepted marker, not
+    # just the last one. Display evidence never gates a valid transfer.
+    if compatible_directory_depths is not None and directory_depth not in compatible_directory_depths:
+        report["source_progress"][-1] = {
+            "attempt": report["attempts"], "outcome": "transferred", "last_observation": None,
+        }
+    report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
+    if not license_info:
+        return {**report, "status": "partial", "reason": "archive_permission_required"}
+    if not candidate["daily"]:
+        return {**report, "status": "partial", "reason": "no_publishable_daily_rows"}
+    candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
+    check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
+    normalized = canonical_json(candidate).encode("ascii")
+    fingerprint = sha256(normalized).hexdigest()
+    binding = {
+        "plan": plan,
+        "request_id": request_id,
+        "plan_id": report["plan_id"],
+        "capture_bytes": len(raw),
+        "capture_sha256": sha256(raw).hexdigest(),
+        "coverage": coverage,
+        "normalized_bytes": len(normalized),
+    }
+    if cached:
+        if (
+            binding != cached["acquisition"]
+            or fingerprint != cached["package_sha256"]
+            or cached["license"] != license_info
+            or cached["source"] != plan["source"]
+            or cached["data_kind"] != plan["data_kind"]
+        ):
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+        version = cached
+    else:
+        scope = {
+            key: candidate[key]
+            for key in ("schema", "units", "data_kind", "calendar", "securities")
+        }
+        version = import_pack(
+            roots.data,
+            normalized,
+            name="etf" if plan["codes"] else "daily",
+            source=plan["source"],
+            data_kind=plan["data_kind"],
+            scope_sha256=digest(scope),
+            expected_sha256=fingerprint,
+            acquisition=binding,
+            capture=raw,
+        )
+    report.update(
+        status="recorded",
+        retention=license_info,
+        source_assurance=source_assurance(version),
+        package_sha256=fingerprint,
+        version_id=version["version_id"],
+        **binding,
+    )
+    # Transient worker observations are display-only, including on a
+    # licensed publication. They are neither evidence nor a stored receipt.
+    receipt = {k: v for k, v in report.items() if k != "source_progress"}
+    return {**report, "receipt_id": archive_pack_receipt(roots.data, receipt)}
