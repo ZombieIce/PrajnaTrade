@@ -212,6 +212,13 @@ pass a managed original or copy to `financials` or `indicators`. Use
 independently authorized external inputs. The standalone sample command
 cannot trace detached copies; indicators checks exact bytes in this data root.
 
+For [reported unit ETF NAV](../../../docs/contracts/init-packs.md#full-component-bound-reported-etf-unit-nav),
+use the dedicated `--pack nav --local-etf-nav` reference with an exact
+archived Minimal ETF price version and independent input rights. Review
+`--nav-version` only; keep unit NAV, missing price bars, declared
+availability and unsupported ETF histories distinct. No substitution
+for prices or authority to obtain or retain more data.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.
