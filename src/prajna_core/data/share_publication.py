@@ -3,7 +3,7 @@
 from hashlib import sha256
 
 from prajna_core.contracts.schema import digest, sha256_text
-from prajna_core.data.daily_package import check_local_origin, check_source_license, package_instant
+from prajna_core.data.daily_package import check_publication_origin
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     archive_share_events,
@@ -30,13 +30,13 @@ def _directory(root, plan):
     manifest, rows = read_market_version(
         root, version, columns={"securities": None, "calendar": None}, use_threads=False,
     )
-    _origin(manifest, plan["data_kind"])
+    check_publication_origin(manifest, plan["data_kind"])
     members = {r["symbol"]: r for r in rows["securities"] if r["security_type"] == "stock" and r["board"] == "main"}
     return members, {r["date"]: r["open_exchanges"] for r in rows["calendar"]}
 
 
 def _reference(meta, rows, kind, members, calendar, *, plan=None):
-    _origin(meta, kind, plan)
+    check_publication_origin(meta, kind, plan)
     if (meta["pack"] != "universe"
             or meta["convention"] != "reported-total-v1" or meta["price_basis"] != "reported_snapshot"):
         raise ValueError("Expected a separately reported universe reference")
@@ -53,27 +53,9 @@ def _reference(meta, rows, kind, members, calendar, *, plan=None):
     }
 
 
-def _origin(meta, kind, plan=None):
-    # Old catalog versions remain readable on their own. Binding one here
-    # checks its own declaration, not the unrelated event supplier's pins.
-    check_source_license(meta)
-    package_instant(meta["collected_at"], "collected_at")
-    source, grant = meta["source"], meta["license"]["reference"]
-    if "quarantined" in (source.casefold(), grant.casefold()):
-        raise ValueError("Quarantined share input")
-    check_local_origin(meta, plan["source"] if plan else source,
-                       plan["license_reference"] if plan else grant, kind)
-    if kind != "synthetic" and source.casefold() in {
-        "prajna-invented-events", "prajna-invented-filings", "fixture-board", "synthetic",
-        "synthetic-capital", "synthetic-universe", "synthetic-financial", "synthetic-index",
-        "synthetic-industry", "synthetic-actions", "synthetic-nav", "invented-index-and-industry",
-    }:
-        raise ValueError("Synthetic example cannot provide real share evidence")
-
-
 def _original(raw, plan, members):
     packet, groups = decode_share_events(raw, plan["data_kind"], members)
-    _origin(packet, plan["data_kind"], plan)
+    check_publication_origin(packet, plan["data_kind"], plan)
     if not groups:
         raise ValueError("No versioned share events")
     # An optional reference never changes event identity or fills absent events.

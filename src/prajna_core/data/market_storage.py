@@ -141,6 +141,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             ids = {item["version_id"] for pack in receipt.get("packs", {}).values()
                    for item in pack if "version_id" in item}
             ids.update(receipt[field] for field in ("base", "patch_version", "version_id") if field in receipt)
+            if receipt.get("scope") == "membership_publication_v1":
+                require("universe_sources", receipt["snapshot_id"])
             if receipt.get("scope") == "standard_window_history_v1":
                 for window in receipt["plan"]["windows"]:
                     require("pack_receipts", window["standard_version"])

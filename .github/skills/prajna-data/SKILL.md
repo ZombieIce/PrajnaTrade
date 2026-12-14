@@ -181,6 +181,14 @@ Recheck with `--history-version <id> --offline`. Distinguish uncovered dates
 from verified closures and status-only halts. This is partial, not a fetch,
 a Build, a reliable history or a new research grant.
 
+For [whole index and industry inventories](../../../docs/contracts/init-packs.md#full-components-whole-index-and-industry-snapshots),
+verify current rights for the full source. Use `init-packs --pack index`
+or `--pack industry` with `--membership-snapshot`, source, license and kind.
+Preview and confirm each pack independently. Read its `--membership-version`
+offline and diagnose the corresponding field for **review only**. Distinguish
+query, reported update, economic effect and public disclosure. Do not infer
+full historical membership or a decision cutoff from the number of names.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.

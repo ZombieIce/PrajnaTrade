@@ -684,3 +684,54 @@ def test_history_rejects_unapproved_nested_or_out_of_scope_replays(tmp_path, cap
     ):
         data_report(tmp_path, capsys, "init-packs", *flags, code=2)
     assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+def test_membership_receipts_coexist_with_approved_standard_windows(tmp_path, capsys):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    a, b = (_approved_window(tmp_path, capsys, [t]) for t in _may())
+    history = _publish_bundle(tmp_path, capsys, "--standard-windows", a, b)
+    read_history = ("init-packs", "--history-version", history["history_version"], "--offline")
+
+    fixture = repo_root() / "examples/membership-synthetic.json"
+    raw = fixture.read_bytes()
+    source_id = sha256(raw).hexdigest()
+    imported = data_report(tmp_path, capsys, "import-membership", "--file", fixture, "--sha256", source_id)
+    assert imported["snapshot_id"] == source_id
+    options = ("init-packs", "--pack", "index", "--membership-snapshot", source_id, "--input-source",
+               imported["source"], "--archive-reference", imported["license"]["reference"],
+               "--expect-data-kind", imported["data_kind"])
+    plan = data_report(tmp_path, capsys, *options, "--preview")
+    receipt = data_report(tmp_path, capsys, *options, "--execute", "--confirm-private-archive", plan["plan_id"])
+    version = receipt["membership_version"]
+    read_index = ("init-packs", "--pack", "index", "--membership-version", version, "--offline")
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    for flags in (
+        (*options, "--resume-history", history["history_version"], "--preview"),
+        (*options, "--share-report-versions", a, "--preview"),
+        ("init-packs", "--standard-windows", a, version, "--preview"),
+        ("init-packs", "--standard-version", version, "--offline"),
+    ):
+        data_report(tmp_path, capsys, *flags, code=2)
+    assert data_report(tmp_path, capsys, *read_history, code=3) == history
+    assert data_report(tmp_path, capsys, *read_index) == receipt
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+    copy = tmp_path / "copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    # Losing the shared roster original must not affect an unrelated Standard
+    # window, but must be reported by storage maintenance as a dangling pin.
+    lake = tmp_path / "PrajnaData" / "market_data"
+    roster = lake / "universe_sources" / source_id[:2] / source_id
+    roster.unlink()
+    data_report(tmp_path, capsys, *read_index, code=2)
+    assert data_report(tmp_path, capsys, *read_history, code=3) == history
+    data_report(tmp_path, capsys, "storage", "space", code=2)
+    roster.write_bytes(raw)
+    # The reverse failure is independent as well; migration preserves both.
+    (lake / "pack_receipts" / a[:2] / a).unlink()
+    data_report(tmp_path, capsys, *read_history, code=2)
+    assert data_report(tmp_path, capsys, *read_index) == receipt
+    assert data_report(tmp_path, capsys, *read_history, "--data-root", copy, code=3) == history
+    assert data_report(tmp_path, capsys, *read_index, "--data-root", copy) == receipt
