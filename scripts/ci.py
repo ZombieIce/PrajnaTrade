@@ -11,12 +11,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 
 # Rollout requires a separate reviewed, full-CI policy change. No env override.
 ENABLE_L1 = False
 INTEGRATION = "codex/issue-218-v2"
+MAX_COLLECT_BYTES = 8 * 1024 * 1024
 
 # Closed map of leaves. Shared writers, engine, capabilities, installation,
 # contracts, policy, fixtures and everything unknown intentionally default full.
@@ -222,6 +225,41 @@ def skip_detail(skip):
     return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
 
 
+def pytest_probe(argv, env, *, phase, report=None):
+    # The child transcript is not evidence. It can contain item names,
+    # parameter values, arbitrary warnings/tracebacks, and duration rows.
+    # Only collect stdout privately because it carries the expected IDs.
+    ordered = [("--junitxml=<temporary>" if report is not None and arg == f"--junitxml={report}" else arg)
+               for arg in argv]
+    command = json.dumps({"argv": ordered, "python": sys.executable}, separators=(",", ":"))
+    print(json.dumps({"pytest_phase": phase, "argv_sha256": hashlib.sha256(command.encode()).hexdigest()}),
+          flush=True)
+    started = time.monotonic()
+    collected = None
+    try:
+        output = tempfile.TemporaryFile() if phase == "collect" else nullcontext(subprocess.DEVNULL)
+        with output as sink:
+            code = subprocess.run(argv, env=env, check=False, stdout=sink, stderr=subprocess.DEVNULL).returncode
+            if phase == "collect" and code == 0:
+                sink.seek(0)
+                collected = sink.read(MAX_COLLECT_BYTES + 1)
+    except OSError:
+        raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
+    except KeyboardInterrupt:
+        print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)
+        raise SystemExit(130) from None
+    print(json.dumps({"pytest_phase": phase, "pytest_exit": code,
+                      "elapsed_ms": round((time.monotonic() - started) * 1000)}), flush=True)
+    if collected is not None:
+        if len(collected) > MAX_COLLECT_BYTES or not collected.endswith(b"\n"):
+            raise SystemExit("incomplete or oversized mapped pytest collection; no coverage receipt")
+        try:
+            return code, collected.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SystemExit("unreadable mapped pytest collection; no coverage receipt") from None
+    return code, ""
+
+
 def expected_cases(lane, marker, selected):
     """Collect separately, so the execution cannot certify its own omissions."""
     names = {Path(path).stem.removeprefix("test_") for path in selected}
@@ -234,16 +272,22 @@ def expected_cases(lane, marker, selected):
     env.pop("PYTEST_ADDOPTS", None)
     if lane == "ml4t":
         env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
-    out = subprocess.check_output(
-        [sys.executable, "-m", "pytest", "--collect-only", "--color=no", "-q", "-m",
-         marker, *selected], env=env, text=True,
-    )
+    code, expected_output = pytest_probe([sys.executable, "-m", "pytest", "--collect-only", "--color=no",
+                                          "-q", "-m", marker, *selected], env, phase="collect")
+    if code:
+        raise SystemExit("mapped pytest collection failed; no coverage receipt")
     modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
     ids = []
-    for line in out.splitlines():
+    for line in expected_output.splitlines():
         path, _, test = line.partition("::")
         if path in modules and test:
             ids.append(f"{modules[path]}::{test}")
+    counts = re.findall(
+        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s\r?$",
+        expected_output, flags=re.MULTILINE,
+    )
+    if len(counts) != 1 or counts[0] != str(len(ids)):
+        raise SystemExit("incomplete or inconsistent mapped pytest collection; no coverage receipt")
     collected = {name.partition("::")[0] for name in ids}
     missing = {f"tests.test_{name}" for name in required} - collected
     if missing or not ids or len(ids) != len(set(ids)):
@@ -270,13 +314,14 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
             if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
                     and skip.get("type") == "pytest.skip"
                     and (name, skip.get("message")) in LINUX_SKIPS):
-                raise SystemExit(f"unexpected mapped skip: {name}")
+                raise SystemExit("unexpected mapped skip")
         else:
             passed_modules.add(module)
         actual.append(name)
     if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
-        mismatch = set(expected + list(optional)) ^ set(actual + exempt)
-        raise SystemExit(f"missing, extra or duplicated mapped case evidence: {sorted(mismatch)[:5]}")
+        raise SystemExit("missing, extra or duplicated mapped case evidence "
+                         f"(expected {len(expected)} items and {len(optional)} collection skips; "
+                         f"observed {len(actual)} items and {len(exempt)} collection skips)")
     untested = {name.partition("::")[0] for name in expected} - passed_modules
     if untested:
         raise SystemExit(f"entirely skipped mapped modules: {sorted(untested)}")
@@ -334,17 +379,22 @@ def run_tests(lane, decision):
         env["PYTHON"] = sys.executable
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "report.xml"
-        code = subprocess.call([*command, f"--junitxml={report}", *paths], env=env)
+        code, _ = pytest_probe([*command, f"--junitxml={report}", *paths], env, phase="run", report=report)
         if not report.is_file():
-            raise SystemExit(code or "missing pytest report")
-        cases = ET.parse(report).findall(".//testcase")
+            print("missing pytest report; no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1)
+        try:
+            cases = ET.parse(report).findall(".//testcase")
+        except (OSError, ET.ParseError, LookupError, ValueError):
+            print("unreadable pytest report; no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1) from None
     passing = []
     skipped = []
     details = []
     for case in cases:
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
-            print("First reported failure:", json.dumps(name), file=sys.stderr)
+            print("pytest reported a case failure or error; no coverage receipt", file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")
         if skip is None:

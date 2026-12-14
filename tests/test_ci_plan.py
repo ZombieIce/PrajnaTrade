@@ -124,9 +124,9 @@ def test_missing_mapping_or_git_failure_never_runs_a_subset(tmp_path, candidate)
 def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
     for body, expected in [
         ("import pytest; pytest.skip('not available')", "no passing tests"),
-        ("assert 1 == 0", "test_example"),
+        ("assert 1 == 0", "pytest reported a case failure"),
     ]:
-        (tmp_path / "test_synthetic.py").write_text(f"def test_example():\n    {body}\n")
+        (tmp_path / "test_synthetic.py").write_text(f"def test_PRIVATE_FAILURE():\n    {body}\n")
         result = subprocess.run(
             [sys.executable, str(CI), "fast"], cwd=tmp_path,
             env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
@@ -134,6 +134,7 @@ def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
             capture_output=True, text=True,
         )
         assert result.returncode != 0
+        assert "PRIVATE_FAILURE" not in result.stdout + result.stderr
         assert expected in result.stderr
 
 
@@ -467,8 +468,8 @@ def test_public_legacy_skip_reason_cannot_publish_a_private_parameter_id(tmp_pat
     )
     result = subprocess.run(
         [sys.executable, str(CI), "fast"], cwd=tmp_path,
-        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
-             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="",
+                              PYTEST_XDIST_AUTO_NUM_WORKERS="1", PYTEST_ADDOPTS="--durations-min=0"),
         capture_output=True, text=True,
     )
     assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
@@ -495,3 +496,120 @@ def test_identity_sets_are_strict_before_any_coverage_summary():
             verify("fast", passing, skipped)
     with pytest.raises(SystemExit, match="unsafe"):
         verify("ml4t", [good], [optional])
+
+
+def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
+        (tmp_path / f"{module}.py").write_text(
+            "import os, warnings\n"
+            "def test_kept_in_stock_shell():\n"
+            "    os.write(1, b'PRIVATE_CHILD_STDOUT\\n')\n"
+            "    os.write(2, b'PRIVATE_CHILD_STDERR\\n')\n"
+            "    warnings.warn('PRIVATE_CHILD_WARNING', stacklevel=1)\n"
+            "    assert os.environ['PYTHONPATH'] == 'src'\n"
+        )
+    launches = []
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, str(CI), "ml4t"], cwd=tmp_path, check=True, capture_output=True, text=True,
+            env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0",
+                                  PYTEST_ADDOPTS="-s -W default --durations-min=0"),
+        )
+        assert "PRIVATE_CHILD_" not in result.stdout + result.stderr
+        header, command, completion, receipt = map(json.loads, result.stdout.splitlines())
+        assert header["lane"] == "ml4t" and header["execute"] == "full"
+        assert command["pytest_phase"] == "run" and len(command["argv_sha256"]) == 64
+        assert completion["pytest_phase"] == "run" and completion["pytest_exit"] == 0
+        assert type(completion["elapsed_ms"]) is int and completion["elapsed_ms"] >= 0
+        assert receipt["passed"] == 2 and "passed_ids_sha256" in receipt
+        launches.append(command["argv_sha256"])
+    assert launches[0] == launches[1]
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("startup", "mapped pytest collection failed"),
+    ("truncated", "incomplete or oversized mapped pytest collection"),
+    ("oversized", "incomplete or oversized mapped pytest collection"),
+    ("inconsistent", "incomplete or inconsistent mapped pytest collection"),
+    ("encoding", "unreadable mapped pytest collection"),
+])
+def test_mapped_collection_failure_exposes_only_its_status(tmp_path, candidate, scenario, expected):
+    if scenario == "startup":
+        conftest = (
+            "import pytest\n"
+            "def pytest_configure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        raise pytest.UsageError('PRIVATE_COLLECTION_DIAGNOSTIC')\n"
+        )
+    else:
+        trailer = {
+            "truncated": "b'PRIVATE_COLLECTION_DIAGNOSTIC'",
+            "oversized": "b'X' * (8 * 1024 * 1024 + 1) + b'\\n'",
+            "inconsistent": "b'2 tests collected in 0.01s\\n'",
+            "encoding": "b'PRIVATE_COLLECTION_DIAGNOSTIC\\xff\\n'",
+        }
+        conftest = (
+            "import os, sys\n"
+            "def pytest_unconfigure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        sys.stdout.flush()\n"
+            f"        os.write(1, {trailer[scenario]})\n"
+        )
+    (tmp_path / "tests/conftest.py").write_text(conftest)
+    (tmp_path / "tests/test_v2_define_cli.py").write_text("def test_known_consumer(): pass\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic collection failure")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    result = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "scripts/ci.py"), "fast"],
+        cwd=tmp_path, env=exact_fixture_env(**env), capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    assert "PRIVATE_COLLECTION_DIAGNOSTIC" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+    telemetry = [json.loads(line) for line in result.stdout.splitlines()]
+    assert telemetry[0]["source_verified"] is True
+    assert telemetry[-1]["pytest_phase"] == "collect"
+    assert (telemetry[-1]["pytest_exit"] != 0) == (scenario == "startup")
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("launch", "could not launch or read pytest run"),
+    ("missing", "missing pytest report"),
+    ("encoding", "unreadable pytest report"),
+    ("signal", "missing pytest report"),
+])
+def test_shadow_probe_aborts_safely_without_a_readable_report(tmp_path, scenario, expected):
+    # Deliberately use an unverified synthetic shell; the real stock shell is
+    # exercised by the success test. No malformed report can act as approval.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    if scenario != "launch":
+        shell = scripts / "test.sh"
+        script = "#!/bin/sh\nprintf 'PRIVATE_SHELL_STDOUT\\n'\nprintf 'PRIVATE_SHELL_STDERR\\n' >&2\n"
+        if scenario == "encoding":
+            script += """
+for argument in "$@"; do
+  case "$argument" in
+    --junitxml=*) printf '%s' '<?xml version="1.0" encoding="PRIVATE-XML-ENCODING"?><testsuite/>' > "${argument#*=}";;
+  esac
+done
+"""
+        elif scenario == "signal":
+            script += "kill -TERM $$\n"
+        shell.write_text(script)
+        shell.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "ml4t"], cwd=tmp_path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0"),
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    text = result.stdout + result.stderr
+    assert "PRIVATE_" not in text and "PRIVATE-" not in text and "Traceback" not in text
+    assert "passed_ids_sha256" not in result.stdout
+    if scenario == "signal":
+        assert json.loads(result.stdout.splitlines()[-1])["pytest_exit"] < 0

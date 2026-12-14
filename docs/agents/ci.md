@@ -130,6 +130,18 @@ blocks pilot equivalence and release evidence reuse even if pytest succeeded.
 Past ID-only receipts have **no** observed reason or type; never backfill them
 from the current code or a later run.
 
+The shadow verifier separates these public receipts from the pytest transcript.
+Its execution forwards neither child stream: test names can occur in timings,
+warnings, tracebacks and test output before validation. Independent collection
+stdout is kept private and read only for bounded, newline-terminated UTF-8
+inventory parsing; its single reported collection count must match the list. Unreadable or missing evidence stays red. Public process
+telemetry contains the phase, ordered argv digest (only the generated JUnit
+path is normalized; the interpreter stays bound), coarse elapsed time and
+exit code. A failed case is reported without copying its name, parameters,
+traceback or free text. Use the normal stock workflow logs or an authorized
+direct stock replay if detailed debugging is appropriate. Neither the direct
+command nor its output is changed.
+
 On failure, record the first failing job, step/test and affected paths in the
 #317 index and review ticket. Stop affected merges immediately; if impact is
 unclear, stop all merges relying on that baseline. Prioritize a reviewed repair
