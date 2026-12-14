@@ -240,6 +240,8 @@ class FixtureLoopback:
         monkeypatch.setattr(subprocess, "Popen", self.start)
 
     def reply(self, request, scenario):
+        from datetime import date, timedelta
+
         from prajna_core.adapters.baostock_daily import COLUMNS
 
         method = request["role"]
@@ -249,7 +251,12 @@ class FixtureLoopback:
         if method == "logout":
             return {"error_code": "10001011" if scenario == "logout_stop" else "0"}
         if method == "query_trade_dates":
-            columns, rows = COLUMNS["calendar"], [[day, "1"] for day in days]
+            left, right = [date.fromisoformat(request[key]) for key in ("start_date", "end_date")]
+            # Fixture-only calendar: two known sessions, three closed May weekdays,
+            # a weekend, then three more open sessions.
+            sessions = (*days, "2024-05-06", "2024-05-07", "2024-05-08")
+            interval = [(left + timedelta(days=i)).isoformat() for i in range((right - left).days + 1)]
+            columns, rows = COLUMNS["calendar"], [[day, str(int(day in sessions))] for day in interval]
         elif method == "query_stock_basic":
             code = request["code"]
             columns = COLUMNS["directory"]
@@ -349,7 +356,7 @@ def lake_files(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-@pytest.mark.parametrize("scenario", ["timeout", "logout_stop"])
+@pytest.mark.parametrize("scenario", ["timeout", "logout_stop", "wire_overrun"])
 def test_installed_inherited_loopback_stops_shared_source_without_publishing(monkeypatch, tmp_path, scenario):
     import time
 
@@ -372,13 +379,18 @@ def test_installed_inherited_loopback_stops_shared_source_without_publishing(mon
         assert stock["source_progress"][-1]["last_observation"]["role"] == "calendar"
         assert "terminal_observation" not in stock["source_progress"][-1]
         assert roles == [["clock", "login", "query_trade_dates"]]
-    else:
+    elif scenario == "logout_stop":
         assert stock["status"] == sibling["status"] == "paused"
         assert stock["reason"] == sibling["reason"] == "source_policy_stop"
         assert stock["requests"] == 4
         assert stock["source_progress"][-1]["terminal_observation"]["queries_started"] == 4
         assert roles == [["clock", "login", "query_trade_dates", "query_stock_basic",
                           "query_daily_history_k_AStock", "query_daily_history_k_AStock", "logout"]]
+    else:
+        assert stock["status"] == sibling["status"] == "partial"
+        assert stock["reason"] == sibling["reason"] == "source_query_bound"
+        assert stock["requests"] == 1
+        assert roles == [["clock", "login", "query_trade_dates", "logout"]]
     assert not {"version_id", "coverage", "receipt_id", "capture_sha256"} & stock.keys()
     assert stock["attempts"] == 1 and sibling["attempts"] == 0 and sibling["requests"] == 0
     assert budget.reserved_queries == 19 and budget.remaining_queries == 12
@@ -391,6 +403,7 @@ def test_installed_inherited_loopback_stops_shared_source_without_publishing(mon
 def test_installed_inherited_loopback_package_write_fault_is_not_a_shared_source_stop(monkeypatch, tmp_path):
     from prajna_core.adapters import legacy_v1
     from prajna_core.data.acquisition import acquire_daily, read_acquired_daily
+    from prajna_core.data.market_versions import MarketObjectIOError
 
     fixture_source(monkeypatch)
     transport = FixtureLoopback(monkeypatch, ["success", "success"])
@@ -406,8 +419,9 @@ def test_installed_inherited_loopback_package_write_fault_is_not_a_shared_source
 
     with monkeypatch.context() as archive_fault:
         archive_fault.setattr(legacy_v1, "archive_raw", unavailable)
-        with pytest.raises(OSError, match="test package archive gate"):
+        with pytest.raises(MarketObjectIOError) as exc:
             acquire_daily(roots, stocks, shared_budget=budget)
+        assert str(exc.value.__cause__) == "test package archive gate"
     assert budget.stop_reason is None and budget.reserved_queries == 19
     held = lake_files(roots.data)
     assert any("daily_acquisition_commits/" in key for key in held)
@@ -444,3 +458,159 @@ def test_wrong_exact_archive_plan_consumes_no_budget_or_connection(monkeypatch, 
         acquire_daily(roots, stock, shared_budget=budget)
     assert budget.reserved_queries == 0 and budget.stop_reason is None
     assert transport.finish() == [] and not lake_files(roots.data)
+
+
+@pytest.mark.parametrize("response", [
+    b'{"error":"disconnected","requests":4}\n',
+    b'{"error":"disconnected","requests":4,"requests":1}\n',
+    b'{"error":"disconnected","requests":true}\n',
+    b'{"error":"source_policy_stop","error":"disconnected","requests":1}\n',
+])
+def test_governed_worker_cannot_overclaim_its_reservation_or_start_the_sibling(
+        monkeypatch, tmp_path, response):
+    import subprocess
+
+    launches = []
+
+    def forged(request):
+        launches.append(request["data_query_limit"])
+        return subprocess.CompletedProcess([], 0, response, b"")
+
+    monkeypatch.setattr(collector, "_launch", forged)
+    budget = SharedAcquisitionBudget(8, 15)
+    roots = resolve_workspace(tmp_path)
+    first, sibling = report("etf", 3), report("stock", 4)
+    assert run(roots, first, budget) is None and run(roots, sibling, budget) is None
+    assert first["requests"] is None and sibling["requests"] == 0
+    assert first["reason"] == sibling["reason"] == "source_budget_protocol_invalid"
+    assert launches == [3] and budget.reserved_queries == 3
+    assert not lake_files(roots.data)
+
+
+def test_governed_valid_shape_success_over_budget_cannot_return_raw(monkeypatch):
+    import subprocess
+    from hashlib import sha256
+    from json import dumps
+
+    from prajna_core.contracts.acquisition import AcquisitionRejected
+
+    raw = b'{"fixture":"looks good"}'
+    request = {"plan": {}, "data_query_limit": 3, "plan_id": "a" * 64}
+    frame = dumps({"requests": 4, "size": len(raw), "sha256": sha256(raw).hexdigest(), "plan_id": request["plan_id"]})
+    monkeypatch.setattr(collector, "_launch",
+                        lambda _request: subprocess.CompletedProcess([], 0, frame.encode() + b"\n" + raw, b""))
+    with pytest.raises(AcquisitionRejected, match="worker_count_invalid"):
+        collector._attempt(request, 3)
+
+
+def test_governed_send_rejects_unarmed_and_extra_sdk_send(monkeypatch):
+    from prajna_core.adapters import baostock_worker as worker
+
+    monkeypatch.setattr(worker.time, "monotonic", Clock())
+    wire = []
+    transport = SingleStream(SimpleNamespace(settimeout=lambda _: None, sendall=wire.append),
+                             deadline=110, governed=True)
+    with pytest.raises(worker._Blocked, match="source_query_bound"):
+        transport.send(b"unexpected")
+    transport.authorize_send()
+    assert transport.send(b"approved") == 8
+    with pytest.raises(worker._Blocked, match="source_query_bound"):
+        transport.send(b"repeat")
+    transport.authorize_send()
+    transport.send(b"approved_control_exchange")
+    assert wire == [b"approved", b"approved_control_exchange"] and transport.exchanges == 2
+
+
+def test_guarded_execution_requires_exact_package_grant_before_source(monkeypatch, tmp_path):
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    transport = FixtureLoopback(monkeypatch, [])
+    roots = resolve_workspace(tmp_path)
+    stock = scoped_options(roots, "stock")
+    stock.archive_reference = stock.confirm_private_archive = None
+    budget = SharedAcquisitionBudget(31, 15)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    assert result["status"] == "partial" and result["reason"] == "archive_permission_required"
+    assert result["requests"] == 0 and budget.reserved_queries == 0
+    assert transport.finish() == [] and not lake_files(roots.data)
+
+
+@pytest.mark.parametrize("case,max_queries,scenarios", [
+    ("all", 47, ("success", "success", "success")),
+    ("pack_does_not_fit", 25, ("success", "success")),
+    ("later_provider_stop", 47, ("success", "logout_stop")),
+])
+def test_installed_stock_range_and_minimal_etf_use_one_shared_budget_without_public_enablement(
+        monkeypatch, tmp_path, capsys, case, max_queries, scenarios):
+    from cli_helpers import data_report
+
+    from prajna_core.data import acquisition, sourced_packs
+
+    fixture_source(monkeypatch)
+    transport = FixtureLoopback(monkeypatch, scenarios)
+    roots = resolve_workspace(tmp_path)
+    budget = SharedAcquisitionBudget(max_queries, 20)
+    stock_native = sourced_packs.initialize_sourced_daily
+    etf_native = acquisition.acquire_selected_etfs
+
+    # Supply the trusted budget at the two existing producer seams only in
+    # this harness. No CLI flag can install it or run coordinated real Standard.
+    monkeypatch.setattr(sourced_packs, "initialize_sourced_daily",
+                        lambda roots, args, emit: stock_native(roots, args, emit, shared_budget=budget))
+    monkeypatch.setattr(acquisition, "acquire_selected_etfs",
+                        lambda roots, args: etf_native(roots, args, shared_budget=budget))
+    stock = ("--source", "baostock-public-daily", "--market", "cn_main_board", "--pack", "daily",
+             "--start", "2024-04-29", "--end", "2024-05-08")
+    etf = ("--symbol", "511260", "--no-retry", "--start", "2024-04-29", "--end", "2024-04-30")
+
+    def options(command, args):
+        preview = data_report(tmp_path, capsys, command, *args, "--preview")
+        assert preview["status"] == "planned" and preview["requests"] == 0
+        assert preview["data_kind"] == "synthetic"
+        return (*args, "--archive-reference", "fixture-v1", "--confirm-private-archive", preview["plan_id"])
+
+    stocks, fund = options("init-packs", stock), options("minimal-etf", etf)
+    assert not transport.transcripts and budget.reserved_queries == 0 and not lake_files(roots.data)
+
+    market = data_report(tmp_path, capsys, "init-packs", *stocks, "--execute", code=0 if case == "all" else 3)
+    prices = data_report(tmp_path, capsys, "minimal-etf", *fund, "--execute",
+                         code=3 if case == "later_provider_stop" else 0)
+    assert {market["data_kind"], prices["data_kind"]} == {"synthetic"}
+    daily = market["packs"]["daily"]
+    assert daily[0]["status"] == "recorded" and daily[0]["requests"] == 4
+    assert all(frame[0]["deadline"] == budget.deadline for frame in transport.transcripts)
+    roles = transport.finish()
+    assert roles[0] == ["clock", "login", "query_trade_dates", "query_stock_basic",
+                        "query_daily_history_k_AStock", "query_daily_history_k_AStock", "logout"]
+    if case == "all":
+        assert market["status"] == "completed" and market["requests"] == 9 and budget.reserved_queries == 47
+        assert [shard["requests"] for shard in daily] == [4, 5]
+        assert [row["date"] for row in transport.transcripts[1] if row["role"] == "query_daily_history_k_AStock"
+                ] == ["2024-05-06", "2024-05-07", "2024-05-08"]
+        assert prices["requests"] == 3 and prices["attempts"] == 1 and budget.stop_reason is None
+        assert all(item["source_assurance"] == "synthetic_capture" for item in [*daily, prices])
+        before = lake_files(roots.data)
+        repeated = data_report(tmp_path, capsys, "init-packs", *stocks, "--execute")
+        repeated_etf = data_report(tmp_path, capsys, "minimal-etf", *fund, "--execute")
+        assert repeated["requests"] == repeated_etf["requests"] == 0
+        assert repeated["collection_id"] == market["collection_id"]
+        assert repeated_etf["version_id"] == prices["version_id"]
+        replayed_range = sourced_packs.read_daily_range(roots, market["collection_id"])
+        assert replayed_range["plan_id"] == market["plan_id"] and "requests" not in replayed_range
+        assert acquisition.read_minimal_etf_handoff(roots, prices["version_id"])["requests"] == 0
+        assert budget.reserved_queries == 47 and lake_files(roots.data) == before
+    elif case == "pack_does_not_fit":
+        assert market["status"] == "partial" and market["reason"] == "shared_query_budget_exhausted"
+        assert daily[1]["attempts"] == daily[1]["requests"] == 0
+        assert prices["requests"] == 3 and prices["attempts"] == 1 and budget.reserved_queries == 25
+        assert "collection_id" not in market and budget.stop_reason is None
+        assert roles[1] == ["clock", "login", "query_trade_dates", "query_stock_basic",
+                            "query_history_k_data_plus", "logout"]
+    else:
+        assert market["status"] == prices["status"] == "paused"
+        assert market["reason"] == prices["reason"] == "source_policy_stop"
+        assert "collection_id" not in market and "version_id" not in daily[1] and "version_id" not in prices
+        assert daily[1]["requests"] == 5 and prices["requests"] == prices["attempts"] == 0
+        assert market["requests"] == 9 and budget.reserved_queries == 44
+        assert roles[1][-2:] == ["query_daily_history_k_AStock", "logout"]

@@ -161,6 +161,11 @@ def initialize_packs(roots, args, emit):
                 args.archive_reference is not None, args.confirm_private_archive is not None)):
             raise ValueError("Do not mix catalog and sourced initialization")
         return initialize(roots.data, args, emit)
+    return initialize_sourced_daily(roots, args, emit)
+
+
+def initialize_sourced_daily(roots, args, emit, *, shared_budget=None):
+    """Run one ordered Mainboard plan, with the same trusted budget for every shard."""
     slices = list(_slices(args))
     report = _preview(roots, args, slices)
     if args.preview and args.archive_reference is None and args.confirm_private_archive is None:
@@ -179,7 +184,7 @@ def initialize_packs(roots, args, emit):
         shard.confirm_private_archive = report["plan"]["shards"][i]["plan_id"]
         if args.synthetic_sdk:
             shard.synthetic_sdk = args.synthetic_sdk[i]
-        item = acquire_daily(roots, shard, board_range=board)
+        item = acquire_daily(roots, shard, board_range=board, shared_budget=shared_budget)
         results.append(item)
         requests = report["requests"], item["requests"]
         report["requests"] = None if None in requests else sum(requests)

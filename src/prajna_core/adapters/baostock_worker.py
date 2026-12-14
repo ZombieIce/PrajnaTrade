@@ -131,13 +131,19 @@ def _probe(request, lib):
 class SingleStream:
     """The SDK transport never creates or reconnects a socket, even on EOF."""
 
-    def __init__(self, stream, deadline=None, *, io_limit=30):
+    def __init__(self, stream, deadline=None, *, io_limit=30, governed=False):
         self.stream = stream
         self.deadline = deadline
         self.io_limit = io_limit
         self.remaining = 32 * 1024 * 1024
         self.exchanges = 0
         self.failure = None
+        self._governed = governed
+        self._send_permitted = False
+
+    def authorize_send(self):
+        """Allow at most one wire exchange for the next SDK operation."""
+        self._send_permitted = True
 
     def _socket_call(self, operation, argument):
         # A coordinated ETF attempt keeps its native socket limit.
@@ -153,6 +159,9 @@ class SingleStream:
             raise
 
     def send(self, data):
+        if self._governed and not self._send_permitted:
+            raise _Blocked("source_query_bound")
+        self._send_permitted = False
         # One SDK send_msg exchange. A previous exchange's or logout's
         # result must never be used as evidence for a different call.
         self.exchanges += 1
@@ -352,7 +361,8 @@ def capture_result_set(
     return {"error_code": "0", "fields": result.fields, "rows": rows}, None
 
 
-def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=None, permit=None, **kwargs):
+def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=None, permit=None,
+           authorize_send=None, **kwargs):
     def begin(page):
         if permit is not None:
             deadline, queries = permit
@@ -364,6 +374,8 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
             _io_timeout(deadline)
         counter["requests"] += 1
         progress.emit(role, page, counter["requests"])
+        if authorize_send is not None:
+            authorize_send()
 
     def advance(result):
         result.cur_row_num = len(result.data)
@@ -390,7 +402,7 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
 
 
 def _collect(bs, plan, counter, progress, transport, *, permit=None):
-    query = _query if permit is None else partial(_query, permit=permit)
+    query = _query if permit is None else partial(_query, permit=permit, authorize_send=transport.authorize_send)
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
     calendar = query(
@@ -488,9 +500,12 @@ def _main(transfer, progress):
         progress.emit("resolve_connect", 0, 0)
         with _open_public(deadline) as stream:
             _restrict(request, lib)
-            transport = SingleStream(stream, deadline, io_limit=5 if plan["asset"] == "etf" else 30)
+            transport = SingleStream(stream, deadline, io_limit=5 if plan["asset"] == "etf" else 30,
+                                     governed=permit is not None)
             bs = _provider(request, transport)
             progress.emit("login", 0, 0)
+            if permit is not None:
+                transport.authorize_send()
             if reason := _status_reason(bs.login()):
                 raise _Blocked(reason, broken_stream=transport.failure == "disconnected")
             stop = False
@@ -506,6 +521,8 @@ def _main(transfer, progress):
             finally:
                 progress.emit("terminal", 0, header["requests"])
                 if not stop:
+                    if permit is not None:
+                        transport.authorize_send()
                     logout = bs.logout()
                     # Ordinary logout may itself signal a policy stop. It
                     # outranks both an earlier failure and a completed capture.

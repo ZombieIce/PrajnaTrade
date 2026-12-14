@@ -241,6 +241,31 @@ Run `scripts/test.sh tests/test_v2_acquire_daily.py -q` on native macOS.
   Retry the same narrow task after resolving the cause. On corruption
   restore exact evidence. An incomplete attempt does not replace a version.
 
+### Shared transport limits (internal, not a real Standard entry point)
+
+The Mainboard range and Minimal ETF producers accept one operator-side,
+process-local budget for a serial run. Each native attempt reserves its
+worst-case **data query** count upfront from the same 1–256-query envelope.
+Reservations are never refunded, including on uncertain delivery, and retries
+use the remaining time and allowances. Before every SDK data call or directory
+continuation the worker checks the query limit and its absolute monotonic
+deadline, including after pacing. The earlier of the 1–180-second shared
+deadline and native time bounds caps the attempt. Each authorized SDK call
+permits only one wire exchange; login and orderly logout are separate control
+exchanges, not data queries. Local verification may finish after a source
+deadline; it cannot give a later source attempt more time.
+
+Only an exact package grant is eligible for shared transport. Preview, approved
+cache reuse and offline verification need no reservation. A timeout with no
+verified worker envelope remains an unknown observation count, not zero. An
+invalid or over-budget envelope is discarded and stops the shared source;
+observed rate/policy stops or timeouts also prevent every subsequent source
+attempt. A package-local archive conflict does not stop an independently
+eligible sibling. These limits add no source permission, decision readiness
+or new retry mode. Standalone CLI behavior is unchanged, and
+`init-packs --standard-source baostock-public-daily --execute` **still cannot
+start coordinated real transport**.
+
 
 ### Exit 2 diagnostics
 

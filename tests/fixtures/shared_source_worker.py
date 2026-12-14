@@ -44,6 +44,8 @@ def main():
 
         def rpc(self, role, **filters):
             sender(self.stream, {"role": role, **filters})
+            if scenario == "wire_overrun" and role == "query_trade_dates":
+                sender(self.stream, {"role": "unexpected_extra_query"})
             if scenario == "timeout" and role == "query_trade_dates":
                 # Observe a query start over the inherited socket, but deliberately
                 # never provide a final response before the real parent deadline.

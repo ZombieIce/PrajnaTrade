@@ -72,11 +72,11 @@ def add_options(command, once, *, selected_etfs_only=False):
     return mode
 
 
-def acquire_selected_etfs(roots, args):
+def acquire_selected_etfs(roots, args, *, shared_budget=None):
     """Run the same source plan, then consume only its exact verified publication."""
     if any(v is not None for v in (args.source, args.license_reference, args.expect_data_kind, args.sha256)):
         raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
-    report = acquire_daily(roots, args)
+    report = acquire_daily(roots, args, shared_budget=shared_budget)
     if args.mode == "check-isolation":
         return report
     if report["status"] == "recorded":
@@ -282,9 +282,11 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
     if args.mode == "preview":
         return report
     if args.mode == "check-isolation":
-        if license_info or plan["fixture_sha256"]:
+        if license_info or plan["fixture_sha256"] or shared_budget is not None:
             raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
         return collect_sdk(roots, report, probe=True)
+    if shared_budget is not None and args.mode == "execute" and not license_info:
+        return {**report, "status": "partial", "reason": "archive_permission_required"}
     request_id = digest({"plan": plan, "license": license_info})
     successful_requests = None
     compatible_directory_depths = None
@@ -379,7 +381,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         version_id=version["version_id"],
         **binding,
     )
-    if not write_receipt:
+    if not write_receipt or (shared_budget is not None and cached):
         return report
     # Transient worker observations are display-only, including on a
     # licensed publication. They are neither evidence nor a stored receipt.

@@ -18,6 +18,11 @@ from prajna_core.contracts.schema import canonical_json
 ETF_ATTEMPT_SECONDS = 35
 MAIN_BOARD_COMMAND_SECONDS = 180
 _RETRY_DELAY_SECONDS = 1
+_SHARED_PROTOCOL_INVALID = "source_budget_protocol_invalid"
+_SHARED_INVALID_ENVELOPE = {
+    AcquisitionIssue.WORKER_INCOMPLETE, AcquisitionIssue.WORKER_ENVELOPE_INVALID,
+    AcquisitionIssue.WORKER_COUNT_INVALID, AcquisitionIssue.WORKER_TRANSFER_REJECTED,
+}
 
 _FAILURES = {
     "non_public_resolution",
@@ -283,6 +288,12 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if "data_query_limit" in request:
+        pairs = json.loads(header, object_pairs_hook=list)
+        if count > query_limit or sum(key == "requests" for key, _ in pairs) != 1:
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+        if len(pairs) != len(response):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
     error = response.get("error")
     governed_stop = "data_query_limit" in request and error in ("source_query_bound", "timeout")
@@ -384,6 +395,13 @@ def collect_sdk(roots, report, *, probe=False, shared_budget=None):
                 if shared_budget is not None:
                     shared_budget.stop("cancelled")
                 raise
+            except AcquisitionRejected as exc:
+                if shared_budget is None or exc.issue not in _SHARED_INVALID_ENVELOPE:
+                    raise
+                # Do not use or refund an unverified count, even on an error reply.
+                error, transfer, count, progress, broken_stream = (
+                    _SHARED_PROTOCOL_INVALID, None, None, {"last_observation": None}, False,
+                )
             report["source_progress"].append(
                 {
                     "attempt": attempt,
@@ -397,7 +415,10 @@ def collect_sdk(roots, report, *, probe=False, shared_budget=None):
             )
             if not error:
                 return transfer
-            if shared_budget is not None and error in {"rate_limit", "source_policy_stop", "timeout", "socket_timeout"}:
+            if shared_budget is not None and error in {
+                "rate_limit", "source_policy_stop", "timeout", "socket_timeout",
+                "source_query_bound", _SHARED_PROTOCOL_INVALID,
+            }:
                 shared_budget.stop(error)
                 break
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream

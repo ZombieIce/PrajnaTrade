@@ -43,7 +43,10 @@ class SharedAcquisitionBudget:
         return self._stop
 
     def stop(self, reason: str):
-        if reason not in {"rate_limit", "source_policy_stop", "timeout", "socket_timeout", "cancelled"}:
+        if reason not in {
+            "rate_limit", "source_policy_stop", "timeout", "socket_timeout", "cancelled",
+            "source_query_bound", "source_budget_protocol_invalid",
+        }:
             raise ValueError("Unexpected shared source stop")
         if self._stop is None:
             self._stop = reason
