@@ -162,6 +162,12 @@ def initialize_events(roots, args, emit):
 
 def read_bound_report(root, version):
     """Reference metadata only. A legacy catalog snapshot has no directory-bound approval."""
+    result, _ = read_bound_report_evidence(root, version)
+    return result
+
+
+def read_bound_report_evidence(root, version):
+    """Verify the same exact bound reference and retain its actual reported rows."""
     if "share_directory_version" not in version_report(root, version):
         raise ValueError("Supply an independently approved --local-share-report version")
     meta, rows = read_field_version(root, version)
@@ -174,4 +180,4 @@ def read_bound_report(root, version):
         "version_id": version, "data_kind": meta["data_kind"], **snapshot_summary(meta, rows),
         "missing_fields": sorted({"total_shares", "total_market_cap", "circulating_a_shares"} - meta["units"].keys()),
         "missing_total_share_identities": len(members.keys() - totals),
-    }
+    }, rows["observations"]
