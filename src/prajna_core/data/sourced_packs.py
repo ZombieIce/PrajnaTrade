@@ -28,6 +28,8 @@ def add_options(command, once):
     origin.add_argument("--local-share-events", type=Path, action=once)
     origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)
+    origin.add_argument("--membership-snapshot", action=once, help="Pin a whole-roster or industry snapshot by SHA-256")
+    origin.add_argument("--membership-version", action=once, help="Recheck a typed membership publication")
     origin.add_argument("--daily-collection", action=once, help="Compose verified Mainboard references only")
     origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
     origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
@@ -112,6 +114,10 @@ def _preview(roots, args, slices):
 
 
 def initialize_packs(roots, args, emit):
+    if args.membership_snapshot is not None or args.membership_version is not None:
+        from prajna_core.data.membership_publication import publish_membership
+
+        return publish_membership(roots.data, args, emit)
     if any(v is not None for v in (args.local_share_events, args.local_share_report, args.event_version)):
         from prajna_core.data.share_publication import initialize_events
 

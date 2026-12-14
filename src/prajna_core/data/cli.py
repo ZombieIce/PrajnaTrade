@@ -395,6 +395,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.allow_abbrev = False
             evidence = command.add_mutually_exclusive_group()
             evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--membership-version", action=root_option, help="Whole snapshot review only")
             evidence.add_argument("--event-version", action=root_option, help="Pinned original share events, review only")
             evidence.add_argument("--version", action=root_option, help="Pinned Market Data Version (requires --symbols)")
             command.add_argument("--fields", nargs="+", action=root_option, help="Specific field names")
@@ -619,13 +620,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
             selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
-            if args.version is not None or args.event_version is not None:
+            if any(v is not None for v in (args.version, args.event_version, args.membership_version)):
                 from prajna_core.data.market_storage import validate_market_roots
                 from prajna_core.data.published_fields import diagnose_events, diagnose_published
 
                 roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
                 validate_market_roots(roots)
-                if args.event_version is not None:
+                if args.membership_version is not None:
+                    from prajna_core.data.membership_publication import diagnose_membership
+
+                    report = diagnose_membership(roots.data, args.membership_version, *selection)
+                elif args.event_version is not None:
                     report = diagnose_events(roots.data, args.event_version, *selection)
                 else:
                     report = diagnose_published(roots.data, args.version, *selection)

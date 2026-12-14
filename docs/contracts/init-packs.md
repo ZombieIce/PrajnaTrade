@@ -262,6 +262,59 @@ history_set --resume-history "$h" --standard-windows "$b" --preview
   `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No real local
   archive, live source or manual acceptance claim.
 
+## Full components: whole index and industry snapshots
+
+Publish a selected **reference**, not a new roster, from an existing
+[whole-snapshot import](membership.md). Before import or reuse check
+current source entitlement for the entire original (including other series
+in a mixed file), private research, archival and intended reuse. Stop if
+unclear. The digest and recorded license are declarations, not proof.
+Example with the [invented input](../../examples/membership-synthetic.json):
+
+```bash
+prajna-data import-membership --workspace "$ws" \
+  --file examples/membership-synthetic.json \
+  --sha256 19ef2077b297bbf003c34ff95fc68f880f5dcc453b42a2277b281397dc469b95
+# h = snapshot_id
+rosters() {
+  prajna-data init-packs --workspace "$ws" --pack index \
+    --membership-snapshot "$h" --expect-data-kind synthetic \
+    --input-source invented-index-and-industry --archive-reference fixture-v1 "$@"
+}
+rosters --preview
+# Review the selected family, scope and gaps; p = plan_id
+rosters --execute --confirm-private-archive "$p"
+# m = membership_version
+prajna-data init-packs --workspace "$ws" --pack index --membership-version "$m" --offline
+prajna-data diagnose --workspace "$ws" --membership-version "$m" \
+  --fields index_members --purpose review
+```
+
+* Repeat separately with `--pack industry`, a new approval, and `--fields
+  industry`. The same bytes can support both; neither version authorizes the
+  other. A plan covers only that family, source, kind, license and snapshot.
+  Missing family, wrong pins or damaged evidence fail (exit 2). Restore
+  exact evidence or import and approve a new snapshot. Existing catalog
+  field versions remain distinct and cannot substitute for whole snapshots.
+* Publication (exit 0, `recorded`) adds a single immutable receipt; no new
+  raw bytes or network requests. Inspect stderr for estimate and result.
+  Offline reads revalidate source bytes, declarations and dates. Trusted
+  operators use `membership_publication.read_membership_publication(root,
+  membership_version, pack="index")` with the **data root**, not a Build.
+  Only that pack's rows are returned. Never expose raw snapshots to research.
+* Review reports first/last **query** and **reported update** dates separately,
+  unknown effective dates, unknown/date-only availability, absent series
+  and short rosters or missing taxonomy versions. The example includes an
+  SZ50 observation with both clocks unknown. Even 50 names do not prove a
+  complete index. No inferred publication time, weights or reliable start.
+  This is inventory only: no per-stock diagnosis without verified directory
+  and calendar, no as-of selection, decision, complete Full profile or
+  Formal authority.
+* Reuses the native snapshot validator, content-addressed store and source
+  checks. No new dependencies. Offline synthetic tests:
+  `scripts/test.sh tests/test_v2_membership_publication.py tests/test_v2_membership.py -q`.
+  Real local authorization, live sources and human acceptance remain separate.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From
