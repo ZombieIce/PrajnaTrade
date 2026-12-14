@@ -1,0 +1,90 @@
+"""Fixture-only SDK result protocol over one inherited local socketpair.
+
+Runs from an installed wheel in the test harness. It never resolves, opens
+or connects any network socket, imports the real BaoStock SDK, or replaces
+the native worker's collection, deadline/packing or progress logic.
+"""
+
+import json
+import socket
+import sys
+import time
+from types import SimpleNamespace
+
+from prajna_core.adapters import baostock_worker as worker
+
+
+def main():
+    fd, scenario = int(sys.argv[1]), sys.argv[2]
+    kernel_socket = socket.socket(fileno=fd)
+    real_read = kernel_socket.recv
+
+    def denied(*_args, **_kwargs):
+        raise AssertionError("test worker must not create, resolve or connect a socket")
+
+    socket.socket = denied
+    socket.create_connection = denied
+    socket.getaddrinfo = denied
+    socket.gethostbyname = denied
+
+    def sender(stream, value):
+        stream.send(json.dumps(value, sort_keys=True).encode("ascii") + b"\n")
+
+    def connect(deadline):
+        # This is fixture telemetry only; native progress travels on stderr.
+        kernel_socket.sendall(json.dumps({"role": "clock", "deadline": deadline,
+                                          "worker_monotonic": time.monotonic()}).encode("ascii") + b"\n")
+        return kernel_socket
+
+    class FixtureSDK:
+        def __init__(self, request, stream):
+            self.stream = stream
+            self.deadline = request["deadline"]
+
+        def rpc(self, role, **filters):
+            sender(self.stream, {"role": role, **filters})
+            if scenario == "timeout" and role == "query_trade_dates":
+                # Observe a query start over the inherited socket, but deliberately
+                # never provide a final response before the real parent deadline.
+                time.sleep(max(.01, self.deadline - time.monotonic() + 2))
+                real_read(1)
+                raise AssertionError("native parent failed to stop the worker")
+            line = bytearray()
+            while not line.endswith(b"\n"):
+                piece = self.stream.recv(1)
+                if not piece:
+                    raise AssertionError("fixture driver closed early")
+                line.extend(piece)
+            reply = json.loads(line)
+            return SimpleNamespace(**{"method": role, "user_id": "anonymous", "error_msg": "",
+                                   "cur_page_num": "1", **filters, **reply})
+
+        def login(self):
+            return self.rpc("login")
+
+        def logout(self):
+            return self.rpc("logout")
+
+        def query_trade_dates(self, **filters):
+            return self.rpc("query_trade_dates", **filters)
+
+        def query_stock_basic(self, **filters):
+            if "code" not in filters:
+                filters.update(code="", code_name="")
+            return self.rpc("query_stock_basic", **filters)
+
+        def query_daily_history_k_AStock(self, **filters):
+            return self.rpc("query_daily_history_k_AStock", **filters)
+
+        def query_history_k_data_plus(self, **filters):
+            return self.rpc("query_history_k_data_plus", **filters)
+
+    worker._bootstrap = lambda: None
+    worker._open_public = connect
+    worker._restrict = lambda *_: None  # Native OS isolation is not claimed by this fixture.
+    worker._provider = FixtureSDK
+    worker._main(sys.stdout.buffer, worker._Progress(sys.stderr.buffer))
+
+
+if __name__ == "__main__":
+    main()

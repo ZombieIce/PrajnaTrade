@@ -285,7 +285,8 @@ def _attempt(request, query_limit):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
     error = response.get("error")
-    if isinstance(error, str) and error in _FAILURES and not raw:
+    governed_stop = "data_query_limit" in request and error in ("source_query_bound", "timeout")
+    if isinstance(error, str) and (error in _FAILURES or governed_stop) and not raw:
         issue = response.get("page_issue")
         if error == "invalid_page" and proven:
             last = progress["last_observation"]
@@ -316,8 +317,10 @@ def _attempt(request, query_limit):
     return None, (raw, count, directory_depths), count, progress, False
 
 
-def collect_sdk(roots, report, *, probe=False):
-    """Return the verified bytes and private attempt metadata, or a probe verdict."""
+def collect_sdk(roots, report, *, probe=False, shared_budget=None):
+    """Return verified bytes; an optional trusted caller can share one serial source budget."""
+    if probe and shared_budget is not None:
+        raise ValueError("An isolation probe is not a shared source attempt")
     deadline = (
         time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
         if not probe and report["plan"]["asset"] == "stock"
@@ -359,13 +362,28 @@ def collect_sdk(roots, report, *, probe=False):
         report["source_progress"] = []
         report["attempts"] = 0
         error = "timeout"
+        query_limit = report["estimate"]["max_pages_per_attempt"]
         for attempt in (1, 2):
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                if shared_budget is not None:
+                    shared_budget.stop("timeout")
                 break
+            if shared_budget is not None:
+                if refusal := shared_budget.reserve(query_limit):
+                    # An unaffordable next attempt cannot erase the observed previous failure.
+                    if not report["attempts"]:
+                        error = refusal
+                    break
+                native_limit = deadline if deadline is not None else now + ETF_ATTEMPT_SECONDS
+                request.update(deadline=min(native_limit, shared_budget.deadline), data_query_limit=query_limit)
             report["attempts"] = attempt
-            error, transfer, count, progress, broken_stream = _attempt(
-                request, report["estimate"]["max_pages_per_attempt"]
-            )
+            try:
+                error, transfer, count, progress, broken_stream = _attempt(request, query_limit)
+            except KeyboardInterrupt:
+                if shared_budget is not None:
+                    shared_budget.stop("cancelled")
+                raise
             report["source_progress"].append(
                 {
                     "attempt": attempt,
@@ -379,10 +397,15 @@ def collect_sdk(roots, report, *, probe=False):
             )
             if not error:
                 return transfer
+            if shared_budget is not None and error in {"rate_limit", "source_policy_stop", "timeout", "socket_timeout"}:
+                shared_budget.stop(error)
+                break
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
             if attempt >= report["estimate"]["attempt_limit"] or not retry:
                 break
             if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
+                break
+            if shared_budget is not None and shared_budget.available(query_limit, delay=_RETRY_DELAY_SECONDS):
                 break
             time.sleep(_RETRY_DELAY_SECONDS)
         report.update(

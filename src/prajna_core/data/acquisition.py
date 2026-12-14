@@ -238,9 +238,9 @@ def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None
         raise
 
 
-def acquire_daily(roots, args, *, board_range=None):
-    """A producer for exactly one daily shard, not Standard/Full completeness."""
-    return _acquire_daily(roots, args, write_receipt=True, board_range=board_range)
+def acquire_daily(roots, args, *, board_range=None, shared_budget=None):
+    """A producer for exactly one daily shard; only trusted callers share a source budget."""
+    return _acquire_daily(roots, args, write_receipt=True, board_range=board_range, shared_budget=shared_budget)
 
 
 def read_acquired_daily(roots, args, *, board_range=None):
@@ -275,7 +275,7 @@ def read_minimal_etf_handoff(roots, version):
         raise ValueError("Expected an approved Minimal ETF acquisition") from exc
 
 
-def _acquire_daily(roots, args, *, write_receipt, board_range):
+def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, plan_archive_permission, report, args)
@@ -307,7 +307,10 @@ def _acquire_daily(roots, args, *, write_receipt, board_range):
         if plan["fixture_sha256"]:
             raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
         else:
-            transfer = collect_sdk(roots, report)
+            if shared_budget is None:
+                transfer = collect_sdk(roots, report)
+            else:
+                transfer = collect_sdk(roots, report, shared_budget=shared_budget)
             if transfer is None:
                 return report
             raw, successful_requests, compatible_directory_depths = transfer

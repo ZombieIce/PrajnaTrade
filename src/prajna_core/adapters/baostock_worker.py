@@ -9,6 +9,7 @@ import socket
 import sys
 import time
 from datetime import date, timedelta
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -130,18 +131,18 @@ def _probe(request, lib):
 class SingleStream:
     """The SDK transport never creates or reconnects a socket, even on EOF."""
 
-    def __init__(self, stream, deadline=None):
+    def __init__(self, stream, deadline=None, *, io_limit=30):
         self.stream = stream
         self.deadline = deadline
+        self.io_limit = io_limit
         self.remaining = 32 * 1024 * 1024
         self.exchanges = 0
         self.failure = None
 
     def _socket_call(self, operation, argument):
-        # Only the main-board collection has a shared deadline. Connection
-        # setup, selected funds and the isolation probe keep their own caps.
+        # A coordinated ETF attempt keeps its native socket limit.
         if self.deadline is not None:
-            self.stream.settimeout(_io_timeout(self.deadline, limit=30))
+            self.stream.settimeout(_io_timeout(self.deadline, limit=self.io_limit))
         try:
             return operation(argument)
         except TimeoutError:
@@ -351,9 +352,16 @@ def capture_result_set(
     return {"error_code": "0", "fields": result.fields, "rows": rows}, None
 
 
-def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=None, **kwargs):
+def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=None, permit=None, **kwargs):
     def begin(page):
+        if permit is not None:
+            deadline, queries = permit
+            if counter["requests"] >= queries:
+                raise _Blocked("source_query_bound")
+            _io_timeout(deadline)
         time.sleep(0.2)
+        if permit is not None:
+            _io_timeout(deadline)
         counter["requests"] += 1
         progress.emit(role, page, counter["requests"])
 
@@ -381,10 +389,11 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
     return capture
 
 
-def _collect(bs, plan, counter, progress, transport):
+def _collect(bs, plan, counter, progress, transport, *, permit=None):
+    query = _query if permit is None else partial(_query, permit=permit)
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
-    calendar = _query(
+    calendar = query(
         counter,
         progress,
         "calendar",
@@ -411,7 +420,7 @@ def _collect(bs, plan, counter, progress, transport):
     directory, bars = {}, {}
     if plan["asset"] == "etf":
         for code in plan["codes"]:
-            directory[code] = _query(
+            directory[code] = query(
                 counter,
                 progress,
                 "security_directory",
@@ -419,7 +428,7 @@ def _collect(bs, plan, counter, progress, transport):
                 columns["directory"],
                 code=code,
             )
-            bars[code] = _query(
+            bars[code] = query(
                 counter,
                 progress,
                 "selected_etf_daily",
@@ -433,7 +442,7 @@ def _collect(bs, plan, counter, progress, transport):
                 adjustflag="3",
             )
     else:
-        directory = _query(
+        directory = query(
             counter,
             progress,
             "security_directory",
@@ -442,7 +451,7 @@ def _collect(bs, plan, counter, progress, transport):
             paged_stream=transport,
         )
         for day in days:
-            bars[day] = _query(
+            bars[day] = query(
                 counter,
                 progress,
                 "all_a_date_slice",
@@ -468,17 +477,28 @@ def _main(transfer, progress):
             progress.emit("terminal", 0, 0)
             transfer.write(response)
             return
+        deadline = request.get("deadline")
+        plan = request["plan"]
+        permit = None
+        if "data_query_limit" in request:
+            limit = request["data_query_limit"]
+            if type(limit) is not int or not 1 <= limit <= 33 or deadline is None:
+                raise _Blocked("source_query_bound")
+            permit = (deadline, limit)
         progress.emit("resolve_connect", 0, 0)
-        with _open_public(request.get("deadline")) as stream:
+        with _open_public(deadline) as stream:
             _restrict(request, lib)
-            transport = SingleStream(stream, request.get("deadline"))
+            transport = SingleStream(stream, deadline, io_limit=5 if plan["asset"] == "etf" else 30)
             bs = _provider(request, transport)
             progress.emit("login", 0, 0)
             if reason := _status_reason(bs.login()):
                 raise _Blocked(reason, broken_stream=transport.failure == "disconnected")
             stop = False
             try:
-                capture = _collect(bs, request["plan"], header, progress, transport)
+                if permit is None:
+                    capture = _collect(bs, plan, header, progress, transport)
+                else:
+                    capture = _collect(bs, plan, header, progress, transport, permit=permit)
             except _Blocked as error:
                 stop = str(error) in _POLICY_STOPS
                 error.broken_stream = transport.failure == "disconnected"
