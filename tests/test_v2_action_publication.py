@@ -1,0 +1,177 @@
+"""A source declaration is not verification that an issuer implemented or paid anything."""
+
+import json
+from hashlib import sha256
+
+import pytest
+from cli_helpers import assert_hex, data_report, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+EXAMPLES = repo_root() / "examples"
+COMMAND = ("init-packs", "--pack", "actions")
+
+
+def _terms():
+    return json.loads((EXAMPLES / "actions-synthetic.json").read_bytes())
+
+
+def _directory(root, capsys, name="actions-bars-synthetic.json"):
+    path = EXAMPLES / name
+    return data_report(root, capsys, "import-daily", "--file", path,
+                       "--sha256", sha256(path.read_bytes()).hexdigest())["version_id"]
+
+
+def _options(root, directory, terms):
+    path = root / "terms"
+    path.write_text(json.dumps(terms))
+    return (*COMMAND, "--local-actions", path, "--input-source", terms["source"],
+            "--archive-reference", terms["license"]["reference"], "--expect-data-kind", terms["data_kind"],
+            "--directory-version", directory, "--sha256", sha256(path.read_bytes()).hexdigest())
+
+
+def _publish(root, capsys, opts, code=0):
+    preview = data_report(root, capsys, *opts, "--preview")
+    assert preview["status"] == "planned" and preview["requests"] == 0
+    assert "action_version" not in preview and "approval_id" not in preview
+    return data_report(root, capsys, *opts, "--execute", "--confirm-private-archive", preview["plan_id"], code=code)
+
+
+def _read(root, capsys, pin, *opts, code=0):
+    return data_report(root, capsys, *COMMAND, "--action-version", pin, "--offline", *opts, code=code)
+
+
+def test_implemented_is_a_declared_status_only_and_returns_the_exact_input_for_trusted_review(tmp_path, capsys):
+    directory = _directory(tmp_path, capsys)
+    opts = _options(tmp_path, directory, _terms())
+    pub = _publish(tmp_path, capsys, opts)
+    assert pub["status"] == "recorded" and pub["requests"] == 0
+    assert pub["notice_counts"] == {"approved": 0, "proposal": 1, "implemented": 1, "cancelled": 0}
+    assert pub["data_kind"] == "synthetic" and pub["source_assurance"] == "declaration_only"
+    assert pub["directory_version"] == directory and pub["date_only_disclosures"] == 2
+    assert not pub["decision_ready"] and not pub["formal_validation_eligible"] and not pub["profile_complete"]
+    assert not pub["implementation_verified"] and not pub["payment_verified"] and not pub["history_verified"]
+    assert "cash" not in pub and "terms-v2" not in str(pub) and "return" not in pub
+    assert _publish(tmp_path, capsys, opts) == pub
+    raw = (tmp_path / "terms").read_bytes()
+    (tmp_path / "terms").unlink()
+    version = pub["action_version"]
+    assert_hex(version)
+    assert _read(tmp_path, capsys, version) == pub
+    from prajna_core.data.action_publication import read_action_publication
+
+    assert read_action_publication(tmp_path / "PrajnaData", version) == (pub, raw)
+    copy = tmp_path / "copy"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", copy)
+    assert _read(tmp_path, capsys, version, "--data-root", copy) == pub
+
+
+@pytest.mark.parametrize("state", ["proposal", "approved", "cancelled", "empty", "failed", "implemented"])
+def test_selected_fund_only_observes_non_records_never_proves_absence(tmp_path, capsys, state):
+    directory = _directory(tmp_path, capsys, "daily-synthetic.json")
+    terms = _terms()
+    response = state if state in ("empty", "failed") else "records"
+    notices = [] if response != "records" else [dict(terms["notices"][0], status=state, conversion="0.50")]
+    terms.update(unit="CNY/unit", symbol="513300", response=response, notices=notices)
+    code = 0 if state == "implemented" else 3
+    pub = _publish(tmp_path, capsys, _options(tmp_path, directory, terms), code=code)
+    assert pub["response"] == response and not pub["implementation_verified"] and not pub["payment_verified"]
+    assert pub["status"] == ("partial" if code else "recorded")
+    assert pub["notice_counts"]["implemented"] == int(not code)
+    pin = pub["action_version"]
+    assert _read(tmp_path, capsys, pin, code=code) == pub
+    if code:
+        from prajna_core.data.action_publication import read_action_publication
+
+        with pytest.raises(ValueError):
+            read_action_publication(tmp_path / "PrajnaData", pin)
+        assert pub["reason"] == ("source_" + response if not notices else "no_implemented_terms")
+    args = ("diagnose", "--action-version", pin)
+    report = data_report(tmp_path, capsys, *args, "--purpose", "review")
+    assert report["publication"] == pub and report["quality_scope"] == "action_evidence_only"
+    assert not report["decision_ready"]
+    data_report(tmp_path, capsys, *args, "--purpose", "decision", code=2)
+
+
+@pytest.mark.parametrize("change", [
+    {"symbol": "600519"}, {"unit": "CNY/unit"}, {"source": "quarantined"},
+    {"source": "eastmoney-dividend"}, {"data_kind": "replay"},
+    {"date": "2026-11-27"}, {"date": "not-a-date"}, {"response": "empty"},
+    {"available_at": "2026-11-26T12:00:00+08:00"}, {"response": "success"},
+])
+def test_wrong_session_identity_permission_or_proof_cannot_publish(tmp_path, capsys, change):
+    directory = _directory(tmp_path, capsys)
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    opts = _options(tmp_path, directory, {**_terms(), **change})
+    data_report(tmp_path, capsys, *opts, "--preview", code=2)
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+def test_reported_snapshot_contradictory_notice_and_bad_terms_are_not_evidence(tmp_path, capsys):
+    directory = _directory(tmp_path, capsys)
+    terms = _terms()
+    reported = json.loads((EXAMPLES / "init-packs/actions.json").read_bytes())
+    data_report(tmp_path, capsys, *_options(tmp_path, directory, reported), "--preview", code=2)
+    proposal, notice = terms["notices"]
+    for change in (
+        {"published": "2026-11-27"}, {"id": notice["id"]}, {"status": "implemented"},
+        {"status": "cancelled"}, {"cash": 1.0}, {"conversion": "2"}, {"status": "paid"},
+    ):
+        opts = _options(tmp_path, directory, dict(terms, notices=[{**proposal, **change}, notice]))
+        data_report(tmp_path, capsys, *opts, "--preview", code=2)
+    opts = _options(tmp_path, directory, terms)
+    path = tmp_path / "terms"
+    path.write_bytes(path.read_bytes() + b" " * (1024 * 1024))
+    data_report(tmp_path, capsys, *opts[:-1], sha256(path.read_bytes()).hexdigest(), "--preview", code=2)
+
+
+def test_exact_directory_and_packet_cannot_exchange_approval_or_restore_missing_evidence(tmp_path, capsys):
+    one = _directory(tmp_path, capsys)
+    two = _directory(tmp_path, capsys, "daily-synthetic.json")
+    opts = _options(tmp_path, one, _terms())
+    pub = _publish(tmp_path, capsys, opts)
+    version = pub["action_version"]
+    alternate = _options(tmp_path, two, _terms())
+    approval = ("--execute", "--confirm-private-archive", pub["plan_id"])
+    data_report(tmp_path, capsys, *alternate, *approval, code=2)
+    independent = _publish(tmp_path, capsys, alternate)
+    assert independent["action_version"] != version
+    changed = _terms()
+    changed["notices"][1]["cash"] = "0.60"
+    other = _options(tmp_path, one, changed)
+    data_report(tmp_path, capsys, *other, *approval, code=2)
+    data_report(tmp_path, capsys, *opts, *approval, code=2)
+    _options(tmp_path, one, _terms())
+    _read(tmp_path, capsys, pub["approval_id"], code=2)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    for group, key in (("daily_versions", one), ("pack_receipts", pub["approval_id"]),
+                       ("universe_sources", pub["action_sha256"])):
+        f = lake / group / key[:2] / key
+        raw = f.read_bytes()
+        f.unlink()
+        _read(tmp_path, capsys, version, code=2)
+        data_report(tmp_path, capsys, "diagnose", "--action-version", version, "--purpose", "review", code=2)
+        data_report(tmp_path, capsys, "storage", "space", code=2)
+        data_report(tmp_path, capsys, *opts, *approval, code=2)
+        assert not f.exists()
+        if group != "universe_sources":
+            assert _read(tmp_path, capsys, independent["action_version"]) == independent
+        f.write_bytes(raw)
+        assert _read(tmp_path, capsys, version) == pub
+
+
+def test_interruption_preserves_an_unpublished_action_approval_not_a_version(tmp_path, capsys):
+    opts = _options(tmp_path, _directory(tmp_path, capsys), _terms())
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    obstacle = tmp_path / "PrajnaData" / "market_data" / "universe_sources" / opts[-1][:2]
+    obstacle.parent.mkdir(exist_ok=True)
+    obstacle.write_text("occupied")
+    command = (*opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    data_report(tmp_path, capsys, *command, code=2)
+    obstacle.unlink()
+    before = data_report(tmp_path, capsys, "storage", "space")
+    assert before["pending_action_plans"] == [plan["plan_id"]] and not before["pending_share_plans"]
+    assert len(before["receipt_versions"]) == 1
+    _read(tmp_path, capsys, next(iter(before["receipt_versions"])), code=2)
+    pub = data_report(tmp_path, capsys, *command)
+    assert _read(tmp_path, capsys, pub["action_version"]) == pub
+    assert not data_report(tmp_path, capsys, "storage", "space")["pending_action_plans"]

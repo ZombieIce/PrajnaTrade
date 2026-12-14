@@ -395,6 +395,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             command.allow_abbrev = False
             evidence = command.add_mutually_exclusive_group()
             evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--action-version", action=root_option, help="Single action response review only")
             evidence.add_argument("--filing-version", action=root_option, help="Original filing history review only")
             evidence.add_argument("--membership-version", action=root_option, help="Whole snapshot review only")
             evidence.add_argument("--event-version", action=root_option, help="Pinned original share events, review only")
@@ -621,13 +622,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
             selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
-            if any(v is not None for v in (args.version, args.event_version, args.membership_version, args.filing_version)):
+            if any(v is not None for v in (
+                args.version, args.event_version, args.membership_version, args.filing_version, args.action_version,
+            )):
                 from prajna_core.data.market_storage import validate_market_roots
                 from prajna_core.data.published_fields import diagnose_events, diagnose_published
 
                 roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
                 validate_market_roots(roots)
-                if args.filing_version is not None:
+                if args.action_version is not None:
+                    from prajna_core.data.action_publication import diagnose_action
+
+                    report = diagnose_action(roots.data, args.action_version, *selection)
+                elif args.filing_version is not None:
                     from prajna_core.data.filing_publication import diagnose_filings
 
                     report = diagnose_filings(roots.data, args.filing_version, *selection)

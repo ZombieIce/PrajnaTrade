@@ -141,6 +141,14 @@ calendar limits, first/last quotes, settled coverage, missing rows, reported
 zero volume and explicit suspensions separately. Never stitch sources or
 infer tradeability. See the [three-ETF synthetic walkthrough](../../../docs/contracts/minimal-etf.md).
 
+To [archive one declared action response](../../../docs/contracts/init-packs.md#full-component-one-action-response),
+use `init-packs --pack actions --local-actions` with an independently
+pinned digest, source, archive grant, kind and daily directory version.
+Check the preview before authorizing. Reopen `--action-version` offline
+and diagnose it for review. An empty response is not an absence of events;
+a declared implementation does not confirm settlement, issuer authenticity
+or decision eligibility. Use the separate audit below for price checks.
+
 For a **single ex-date audit**, run `prajna-data actions-daily --workspace
 <outer> --build <raw-build> --file <terms.json> --sha256 <digest> --basis
 total_return --purpose decision` as operator. Verify the notice, license and
