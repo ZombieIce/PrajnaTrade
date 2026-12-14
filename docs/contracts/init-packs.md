@@ -51,7 +51,7 @@ For a zero-retention check use **acquire-daily**, not this publishing path.
   Closed dates in a shard keep calendar evidence without bars. A shard
   entirely without publishable bars, a directory conflict, or unaccounted
   missing observations blocks the range (exit 3, no set). A verified
-  status-only suspension with unknown volume remains **partial** (exit 3):
+  status-only suspension (unknown or zero volume) remains **partial** (exit 3):
   its version set is for explicit inspection only, not complete bars.
 * Trusted consumers call `prajna_core.data.sourced_packs.read_daily_range(roots,
   collection_id)` with authorized workspace roots and the pinned ID. It

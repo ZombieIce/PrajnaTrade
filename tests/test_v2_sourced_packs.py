@@ -138,12 +138,13 @@ def test_never_fabricate_a_complete_range(tmp_path, capsys, change):
         assert report["reason"] == "directory_conflict"
 
 
-def test_status_only_halt_pins_only_a_partial_reference_set(tmp_path, capsys):
+@pytest.mark.parametrize(("volume", "amount"), [("", ""), ("0", "0")])
+def test_status_only_halt_pins_only_a_partial_reference_set(tmp_path, capsys, volume, amount):
     from prajna_core.data.market_versions import read_pack_receipt
 
     packets = _may()
     halt = packets[0]["bars"]["2024-04-30"]["rows"][0]
-    halt[2:12] = ["9"] * 4 + ["8", "", "", "3", "", "0"]
+    halt[2:12] = ["9"] * 4 + ["8", volume, amount, "3", "", "0"]
     report = _partial(tmp_path, capsys, packets)
     assert report["missing_sessions"] == 1 and report["status"] == "partial"
     assert report["reason"] == "status_only_halts"

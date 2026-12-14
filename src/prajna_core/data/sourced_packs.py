@@ -178,8 +178,9 @@ def _inspect_range(data_root, results):
         }
         absent = expected - {(r["date"], r["symbol"]) for r in rows["daily"]}
         suspended = {(r["date"], r["symbol"]) for r in rows["status"] if r["suspended"] is True}
-        if (len(absent) != missing or not absent <= suspended
-                or missing != item["coverage"].get("missing_volume_halt_rows")):
+        # The adapter also strips flat placeholders with explicitly zero
+        # volume. A missing-volume counter alone cannot classify these keys.
+        if len(absent) != missing or absent != suspended or missing != item["coverage"]["suspended_rows"]:
             return {"reason": "missing_daily_observations"}
         halts += missing
     if not _directory_matches(directories):
