@@ -144,13 +144,43 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
-def read_version_manifest(data_root: Path, version_id: str) -> dict:
-    """Verify the manifest alone; the caller must still check referenced bytes."""
-    lake = market_lake(data_root)
+def _version_header(lake: Path, version_id: str) -> dict:
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
             or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
         raise ValueError("Expected a daily market data version")
+    return manifest
+
+
+def _verify_payload(lake, manifest):
+    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        _verify(lake, "daily_sources", source)
+    for part in manifest["partitions"]:
+        _verify_part(lake, part)
+
+
+def read_version_manifest(data_root: Path, version_id: str) -> dict:
+    """Verify the manifest and any bound share input; callers check the selected payload."""
+    lake = market_lake(data_root)
+    manifest = _version_header(lake, version_id)
+    if "share_approval_id" in manifest or "share_directory_version" in manifest:
+        if (manifest["schema"] != "cn-fields-v1" or manifest.get("pack") != "universe"
+                or not {"share_approval_id", "share_directory_version"} <= manifest.keys()):
+            raise ValueError("Invalid report binding")
+        approval = read_pack_receipt(data_root, manifest["share_approval_id"])
+        if approval != share_approval({
+            "scope": "share_report_publication_v1", "directory_version": manifest["share_directory_version"],
+            "sha256": manifest["package_sha256"], "source": manifest["source"],
+            "license_reference": manifest["license"]["reference"], "data_kind": manifest["data_kind"],
+        }):
+            raise ValueError("Mismatched report authorization")
+        # One typed edge, never recursive: an equivalent directory or the
+        # paired event's healthy directory cannot replace the approved input.
+        directory = _version_header(lake, manifest["share_directory_version"])
+        if (directory["schema"] != "cn-daily-v1" or directory["data_kind"] != manifest["data_kind"]
+                or {"share_approval_id", "share_directory_version"} & directory.keys()):
+            raise ValueError("Invalid report directory")
+        _verify_payload(lake, directory)
     return manifest
 
 
@@ -292,13 +322,16 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
         _verify(lake, "daily_sources", source)
     rows = {name: [] for name in manifest["counts"]}
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
+    # Pairing and queued preflight need only dimensions. Keep these and
+    # bound report reads off the process-wide Arrow pool on macOS.
+    parallel = not dimensions_only and day is None and wanted is None and "share_approval_id" not in manifest
     for part in manifest["partitions"]:
         if interval and part["date"] and not interval.start <= part["date"] <= interval.end:
             continue
         if part["date"] and (dimensions_only or (day is not None and part["date"] != day)):
             continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
-        table = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=day is None and wanted is None)
+        table = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=parallel)
         if wanted is not None and part["table"] != "calendar":
             table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
         rows[part["table"]].extend(table.to_pylist())
@@ -310,10 +343,7 @@ def read_field_version(data_root: Path, version_id: str, *, dimensions_only=Fals
 def version_report(data_root: Path, version_id: str) -> dict:
     lake = market_lake(data_root)
     manifest = read_version_manifest(data_root, version_id)
-    for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
-        _verify(lake, "daily_sources", source)
-    for part in manifest["partitions"]:
-        _verify_part(lake, part)
+    _verify_payload(lake, manifest)
     return _report(manifest, version_id)
 
 
@@ -371,8 +401,35 @@ def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
+def share_approval(plan):
+    """Write-ahead evidence only. A prepared input is never a published version."""
+    return {"scope": "share_input_approval_v1", "status": "prepared", "plan_id": digest(plan),
+            "data_kind": plan["data_kind"], "directory_version": plan["directory_version"], "plan": plan}
+
+
+def _prepare_share(lake, approval):
+    _archive(lake, _key("pack_receipts", digest(approval)), canonical_json(approval).encode("ascii"))
+
+
+def archive_share_events(data_root, raw, evidence, approval):
+    """Only the final event receipt commits; an interrupted plan may be resumed without deletion."""
+    lake = market_lake(data_root)
+    identity = digest(evidence)
+    commit = _key("pack_receipts", identity)
+    with legacy_v1.writer_lock(lake):
+        if _object(lake, commit).exists():
+            _verify(lake, "pack_receipts", identity)
+            _verify(lake, "pack_receipts", evidence["approval_id"])
+            _verify(lake, "universe_sources", evidence["event_sha256"])
+        else:
+            _prepare_share(lake, approval)
+            archive_membership_locked(lake, raw)
+            _archive(lake, commit, canonical_json(evidence).encode("ascii"))
+    return identity
+
+
 def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
-                acquisition=None, capture=None) -> dict:
+                acquisition=None, capture=None, share_plan=None) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -389,10 +446,16 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
             raise PackRejected("Capture integrity mismatch")
         manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
-    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture), **summary}
+    approval = None
+    if share_plan is not None:
+        if name != "universe" or acquisition is not None:
+            raise ValueError("Expected a local universe report")
+        approval = share_approval(share_plan)
+        manifest.update(share_approval_id=digest(approval), share_directory_version=share_plan["directory_version"])
+    return {**_publish(data_root, lake, raw, manifest, rows, capture=capture, approval=approval), **summary}
 
 
-def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
+def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=None):
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
@@ -418,6 +481,8 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None):
         if _object(lake, commit).exists():
             version_report(data_root, version_id)
         else:
+            if approval is not None:
+                _prepare_share(lake, approval)
             if capture is not None:
                 _archive(lake, _key("daily_sources", handoff["capture_sha256"]), capture)
             _archive(lake, _key("daily_sources", manifest["package_sha256"]), raw)
@@ -482,8 +547,19 @@ def _revised_clocks(lake, prior, edits, patch):
     return {"scope": "daily_field_clocks", "data_kind": patch["data_kind"], "symbols": clocks}
 
 
+def require_range_input(manifest):
+    """A catalog range cannot carry independent approvals for inherited report partitions."""
+    if "share_approval_id" in manifest or "share_directory_version" in manifest:
+        raise ValueError(
+            "Cannot update a directory-bound share report by range; publish a newly authorized full report "
+            "with init-packs --pack universe --local-share-report"
+        )
+
+
 def publish_range(data_root, base, patch, calendar, start, end, checked_through, event_days, edits):
     """Replace a checked range atomically. Clock deltas never duplicate market values."""
+    require_range_input(base)
+    require_range_input(patch)
     lake = market_lake(data_root)
     previous = {(p["table"], p["date"]): p for p in base["partitions"]}
     clocks = {}

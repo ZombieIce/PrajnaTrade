@@ -12,6 +12,7 @@ from prajna_core.data.market_versions import (
     publish_range,
     read_field_version,
     read_market_version,
+    require_range_input,
     verify_dated_partitions,
 )
 
@@ -152,6 +153,7 @@ def update_pack(root, args, *, checkpoint=None):
         else {"dimensions_only": True}
     )
     base, before = reader(root, args.base, **dimensions)
+    require_range_input(base)  # Recheck queued jobs submitted by an earlier operator.
     verify_dated_partitions(root, base)
     previous, prior_bound = settlement_bound(base["collected_at"])
     old = _calendar(before)
