@@ -322,7 +322,10 @@ reported `consolidated-ytd-v1` snapshot. Verify current source permission
 for private research, reuse **and storage of the complete original** before
 import. Use a separately pinned SHA-256 and a regular, unlinked local file
 outside managed assets (≤32 MiB). No provider requests or paid credentials.
-The [example](../../examples/financials-synthetic.json) is invented:
+The [example](../../examples/financials-synthetic.json) is a controlled
+synthetic model. “Original” here means the supplied JSON packet and its
+declared version-1 records, not the supplier feed or a verified issuer PDF.
+Use only this dedicated digest-bound path, not generic `--catalog`:
 
 ```bash
 filings() {

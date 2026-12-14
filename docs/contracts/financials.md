@@ -87,8 +87,16 @@ Reuse existing snapshot checks, field units, clock helpers and standard
 library. No new dependency. A separate report selector is necessary because
 the old `consolidated-ytd-v1` observations lack report and revision identity.
 Their diagnostic eligibility is unchanged. The general revision feed remains
-reserved. Do not submit this sample to `init-packs` or upgrade a stored
-snapshot in place.
+reserved. Do not submit `ordinary-filings-v1` through generic
+`init-packs --catalog` or upgrade a stored `consolidated-ytd-v1` snapshot
+in place. For a separately authorized archive use only the dedicated
+[`init-packs --pack financial --local-filings` path](init-packs.md#full-component-original-ordinary-filings)
+with an independently pinned digest and exact plan confirmation. The
+example exercises a controlled **synthetic** JSON model with versioned
+originals, not a supplier feed or issuer PDF. That path archives the exact
+input packet; it does not authenticate its document references, establish
+archive rights or prove public availability. A current-only sample with
+an unknown original remains review-only via `financials`, not publishable.
 
 ## C: independent small-sample check
 
