@@ -179,3 +179,93 @@ def test_interrupted_original_write_exposes_only_a_pending_plan(tmp_path, capsys
     result = data_report(tmp_path, capsys, *command)
     assert _read(tmp_path, capsys, result["filing_version"]) == result
     assert not data_report(tmp_path, capsys, "storage", "space")["pending_filing_plans"]
+
+
+def test_managed_originals_cannot_be_used_as_standalone_samples_even_after_migration(tmp_path, capsys):
+    from prajna_core.data.cli import main
+
+    opts = _opts(tmp_path, _amended())
+    pub = _publish(tmp_path, capsys, opts)
+    root = tmp_path / "PrajnaData"
+    other = tmp_path / "separate-root"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", other)
+    digest = pub["filing_sha256"]
+    version = pub["filing_version"]
+
+    def sample(path, purpose="decision", code=2):
+        result = main(["financials", "--sample", str(path), "--period", "2023-12-31",
+                       "--as-of", "2024-05-07T16:00:00+08:00", "--purpose", purpose])
+        report = json.loads(capsys.readouterr().out)
+        assert result == code, report
+        if code:
+            assert report["status"] == "error" and "symbols" not in report and "amendment" not in str(report)
+        else:
+            assert report["symbols"]["600083"]["decision_input"] and report["symbols"]["600083"]["version"] == 2
+
+    for location in (root, other):
+        f = location / "market_data" / "universe_sources" / digest[:2] / digest
+        for purpose in ("decision", "forward", "review"):
+            sample(f, purpose)
+        alias = tmp_path / "alias"
+        alias.symlink_to(f.parent, target_is_directory=True)
+        sample(alias / digest)
+        alias.unlink()
+        alias.hardlink_to(f)
+        sample(alias)
+        alias.unlink()
+        assert _read(tmp_path, capsys, version, "--data-root", location) == pub
+        approval = pub["approval_id"]
+        (location / "market_data" / "pack_receipts" / approval[:2] / approval).unlink()
+        _read(tmp_path, capsys, version, "--data-root", location, code=2)
+        sample(f)
+    # The workspace-free sample command cannot authenticate or link detached bytes.
+    sample(tmp_path / "input", code=0)
+
+
+def test_indicator_uses_external_filings_not_pending_or_archived_review_bytes(tmp_path, capsys):
+    examples = SAMPLE.parent
+    file = examples / "directory-synthetic.json"
+    version = data_report(tmp_path, capsys, "import-daily", "--file", file,
+                          "--sha256", sha256(file.read_bytes()).hexdigest())["version_id"]
+    events = examples / "capital-synthetic.json"
+    packet = json.loads((examples / "indicators-filings-synthetic.json").read_bytes())
+    opts = _opts(tmp_path, packet)
+    path, digest = tmp_path / "input", opts[-1]
+
+    def inspect(path, code=2):
+        report = data_report(tmp_path, capsys, "indicators", "--version", version, "--file", events,
+                             "--sha256", sha256(events.read_bytes()).hexdigest(), "--date", "2024-04-29",
+                             "--as-of", "2024-04-29T16:00:00+08:00", "--filings", path,
+                             "--filings-sha256", sha256(path.read_bytes()).hexdigest(), "--period", "2023-12-31",
+                             code=code)
+        if code:
+            assert report["status"] == "error" and "symbols" not in report
+        else:
+            assert report["symbols"]["600083"]["indicators"]["pe_annual"]["value"] == "-20"
+
+    plan = data_report(tmp_path, capsys, *opts, "--preview")
+    inspect(path, code=0)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    obstacle = lake / "universe_sources" / digest[:2]
+    obstacle.parent.mkdir(exist_ok=True)
+    obstacle.write_text("occupied")
+    command = (*opts, "--execute", "--confirm-private-archive", plan["plan_id"])
+    data_report(tmp_path, capsys, *command, code=2)
+    obstacle.unlink()
+    assert data_report(tmp_path, capsys, "storage", "space")["pending_filing_plans"] == [plan["plan_id"]]
+    inspect(path)
+    pub = data_report(tmp_path, capsys, *command)
+    assert _read(tmp_path, capsys, pub["filing_version"]) == pub
+    inspect(path)
+    inspect(obstacle / digest)
+    independent = tmp_path / "other"
+    independent.write_text(json.dumps(dict(packet, source="another-fixture")))
+    inspect(independent, code=0)
+    approval = pub["approval_id"]
+    (lake / "pack_receipts" / approval[:2] / approval).unlink()
+    (obstacle / digest).unlink()
+    inspect(path)
+    inspect(independent, code=0)
+    published = pub["filing_version"]
+    (lake / "pack_receipts" / published[:2] / published).write_bytes(b"{}")
+    inspect(path)

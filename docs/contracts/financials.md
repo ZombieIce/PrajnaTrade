@@ -36,6 +36,16 @@ for every non-synthetic file. As with share-event packets, use a direct
 regular file (no links) of at most 32 MiB. Keep real data outside Git. The digest pins
 bytes, not truth, authorization or filing completeness.
 
+Supply an independently authorized external sample. Do **not** use a
+[Full filing inventory](init-packs.md#full-component-original-ordinary-filings)
+as a decision input. Direct archive paths under `market_data/universe_sources`
+(including custom roots), symlinks and hard links are rejected for every
+purpose. Review a committed inventory with `diagnose --filing-version <id>
+--purpose review`. The standalone sample command has no workspace. It cannot
+link detached copies to receipts or verify their independent authority;
+copying or renaming a file never confers permission. The workspace-bound
+[indicator command](indicators.md) also checks the selected data root.
+
 - `pack: financial`, `convention: ordinary-filings-v1`. One row per symbol,
   calendar quarter end (`period`) and company scope (`consolidated` by
   default or `parent`). No implicit search for an older period. Report types

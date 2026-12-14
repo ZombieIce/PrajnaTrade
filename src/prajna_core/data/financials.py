@@ -7,7 +7,7 @@ from prajna_core.contracts.schema import session
 from prajna_core.data.daily_package import package_instant, snapshot_header
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.data.filing_evidence import STATEMENTS, filing_type, validate_filings
-from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.local_evidence import read_local_packet, require_external_original
 from prajna_core.market.pit import available_by, session_cutoff
 
 
@@ -96,6 +96,7 @@ def _query(row, sessions, cutoff, args):
 
 
 def query_financials(args):
+    require_external_original(args.sample)
     report, _ = select_filings(read_local_packet(args.sample, "filing"), args)
     return report
 

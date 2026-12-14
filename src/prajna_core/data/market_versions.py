@@ -255,34 +255,69 @@ def is_acquisition_receipt(receipt):
             and receipt.get("status") == "recorded")
 
 
-def _receipt_binding(data_root, request_id):
-    """Recovery for old publications whose only surviving binding is a receipt."""
+def _pack_receipts(data_root, *, strict):
+    """Stream immutable receipt objects. Only acquisition recovery can ignore corrupt evidence."""
     if not (data_root / "market_data").exists():
-        return None
+        return
     receipts = market_lake(data_root) / "pack_receipts"
     safe_directory(receipts)
     if not receipts.exists():
-        return None
-    matches = set()
+        return
     for shard in receipts.iterdir():
         if not re.fullmatch("[0-9a-f]{2}", shard.name):
+            if strict:
+                raise ValueError("Unexpected receipt shard; inspect storage")
             continue
         safe_directory(shard)
         for path in shard.iterdir():
             if not re.fullmatch(shard.name + "[0-9a-f]{62}", path.name):
+                if strict and not re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                    raise ValueError("Unexpected pack receipt; inspect storage")
                 continue
             try:
                 validate_market_file(path)
                 raw = read_local_packet(path, "pack receipt")
                 if sha256(raw).hexdigest() != path.name:
-                    continue
+                    raise ValueError("Pack receipt digest mismatch")
                 receipt = json.loads(raw)
+                if strict and canonical_json(receipt).encode("ascii") != raw:
+                    raise ValueError("Noncanonical pack receipt")
             except (OSError, ValueError, RecursionError):
-                # Not trusted positive evidence. Backup/restore separately
-                # verifies the entire lake, including unrelated receipts.
+                if strict:
+                    raise ValueError("Cannot verify receipt inventory; inspect storage") from None
                 continue
-            if is_acquisition_receipt(receipt) and receipt.get("request_id") == request_id:
-                matches.add(sha256_text(receipt.get("version_id"), "receipt version ID"))
+            yield receipt
+
+
+def require_independent_filing(data_root, source_id):
+    """A legacy file has no independent grant for a pending or published filing in this lake."""
+    lake = market_lake(data_root)
+    if _object(lake, _key("universe_sources", source_id)).exists():
+        raise ValueError("Managed filing evidence; use --filing-version for review only")
+    # An absent original does not erase an approval. Reuse the existing
+    # immutable journal rather than maintaining a second, fallible index.
+    for receipt in _pack_receipts(data_root, strict=True):
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("scope"), str):
+            raise ValueError("Invalid pack receipt; inspect storage")
+        if receipt.get("scope") == "filing_input_approval_v1":
+            plan = receipt.get("plan")
+            if not isinstance(plan, dict) or digest(plan) != receipt.get("plan_id"):
+                raise ValueError("Invalid filing approval; inspect storage")
+            key = plan.get("sha256")
+        elif receipt.get("scope") == "filing_publication_v1":
+            key = receipt.get("filing_sha256")
+        else:
+            continue
+        if sha256_text(key, "filing digest") == source_id:
+            raise ValueError("Managed filing evidence; restore the exact version for review")
+
+
+def _receipt_binding(data_root, request_id):
+    """Recovery for old publications whose only surviving binding is a receipt."""
+    matches = set()
+    for receipt in _pack_receipts(data_root, strict=False):
+        if is_acquisition_receipt(receipt) and receipt.get("request_id") == request_id:
+            matches.add(sha256_text(receipt.get("version_id"), "receipt version ID"))
     if len(matches) > 1:
         raise ValueError("Conflicting acquisition receipts; inspect the original evidence")
     return next(iter(matches), None)

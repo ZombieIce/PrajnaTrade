@@ -5,7 +5,7 @@ from hashlib import sha256
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import check_publication_origin, snapshot_header
 from prajna_core.data.filing_evidence import STATEMENTS, validate_filings
-from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.local_evidence import read_local_packet, require_external_original
 from prajna_core.data.market_versions import archive_original, membership_source, read_pack_receipt
 from prajna_core.workspace.roots import contains_root
 
@@ -103,6 +103,7 @@ def publish_filings(roots, args, emit):
     protected = (roots.data, roots.environment, roots.strategies, roots.state_path.parent, roots.root / "PrajnaUniverse")
     if any(contains_root(root, path) for root in protected):
         raise ValueError("Supply filing evidence outside managed assets")
+    require_external_original(path)
     raw = read_local_packet(path, "filing")
     if sha256(raw).hexdigest() != sha256_text(args.sha256, "filing"):
         raise ValueError("Invalid filing digest")

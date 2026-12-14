@@ -676,7 +676,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 if args.filings and any(contains_root(root, args.filings) for root in (*protected, roots.data)):
                     raise ValueError("Supply filings outside managed assets")
-                report = explain_indicators(report, identities, calendar, args)
+                report = explain_indicators(report, identities, calendar, args, data_root=roots.data)
                 if args.assess_use:
                     from prajna_core.data.use_evidence import assess_indicators
 

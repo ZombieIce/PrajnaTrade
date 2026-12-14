@@ -366,6 +366,11 @@ prajna-data diagnose --workspace "$ws" --filing-version "$f" --purpose review
   input. For damaged committed dependencies restore the exact backup. Input
   or approval mismatch exits 2. For new evidence preview and approve a new
   version. Never modify a previous version or use generic range updates.
+* Managed originals cannot be used as [standalone samples](financials.md).
+  Preparing the approval also prevents using identical external bytes in
+  [indicators](indicators.md#independent-filing-input) in this data root.
+  The standalone workspace-free command cannot identify detached copies.
+  Copies alone never establish an independent source or grant.
 * Offline synthetic checks: `scripts/test.sh tests/test_v2_filing_publication.py
   tests/test_v2_financials.py -q`. No new dependencies, real local evidence,
   network acceptance or human experience.
