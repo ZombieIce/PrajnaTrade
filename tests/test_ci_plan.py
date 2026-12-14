@@ -26,7 +26,7 @@ def candidate(tmp_path):
     (tmp_path / "tests").mkdir()
     for source in (ROOT / "tests").glob("test_*.py"):
         (tmp_path / "tests" / source.name).touch()
-    for name in ("README.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
+    for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
                  "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
                  "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
                  "uv.lock", ".github/workflows/tests.yml", "scripts/ci.py", "tests/conftest.py"):
@@ -236,3 +236,10 @@ def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path
         assert "mapped_ids_sha256" in result.stdout
     else:
         assert "mapped" in result.stderr
+
+
+def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, candidate):
+    decision = plan(tmp_path, candidate(".github/skills/prajna-data/SKILL.md"))
+    assert decision["eligible"] and decision["execute"] == "full"
+    assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
+            "tests/test_v2_sourced_packs.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])

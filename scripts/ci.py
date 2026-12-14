@@ -25,6 +25,7 @@ GROUPS = {
         v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
         ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
     """,
+    "acquisition": "v2_minimal_etf v2_acquire_daily",
     "sources": """
         v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
         v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs
@@ -58,7 +59,7 @@ LEAVES = {
 }
 for skill, scope in {
     "define": "strategy", "discovery": "strategy", "factor": "factors",
-    "universe": "universe", "data": "sources", "retro": "skills",
+    "universe": "universe", "data": "sources acquisition", "retro": "skills",
     "validation": "validation", "shadow": "validation",
 }.items():
     LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
@@ -134,7 +135,7 @@ def evidence(lane):
 # A mixed module has obligations on BOTH lane families. Changes in marker
 # ownership require explicit review, not inference from a potentially empty run.
 MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
-MIXED = {"discovery_workspace", "v2_decision_runtime", "v2_discovery_scan",
+MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_discovery_scan",
          "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
          "v2_strategy_registry", "workspace_setup"}
 EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
