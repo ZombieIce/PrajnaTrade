@@ -164,6 +164,16 @@ by `update-packs`. Use `diagnose --event-version <id> --symbols <codes> --fields
 total_shares --purpose review` to inspect original presence only. Do not
 infer PIT availability, coverage or a usable total market cap from this.
 
+To **inspect a partial Standard inventory**, preview `init-packs --profile
+standard --daily-collection <id>` with optional `--share-event-versions`
+and `--share-report-versions`. Only approved versions bound to those exact
+daily shards qualify. Check current rights for every input and approve the
+[entire selection](../../../docs/contracts/init-packs.md#standard-mainboard-reference-inventory)
+before publication. Recheck with `--standard-version <id> --offline`.
+Exit 3 remains partial, including when all share references are present.
+Report missing inputs and cutoffs. Never claim complete Standard coverage,
+PIT eligibility, or authorization to collect further data.
+
 For **historical total market cap**, use `prajna-data capital --workspace
 <outer> --version <directory-version> --file <events.json> --sha256
 <digest> --date <session> --as-of <same-session-offset-timestamp>`.
