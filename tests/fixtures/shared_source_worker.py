@@ -35,7 +35,7 @@ def main():
     def sender(stream, value):
         stream.send(json.dumps(value, sort_keys=True).encode("ascii") + b"\n")
 
-    def connect(deadline):
+    def connect(deadline, *, governed=False):
         # This is fixture telemetry only; native progress travels on stderr.
         kernel_socket.sendall(json.dumps({"role": "clock", "deadline": deadline,
                                           "worker_monotonic": time.monotonic()}).encode("ascii") + b"\n")
@@ -48,8 +48,24 @@ def main():
 
         def rpc(self, role, **filters):
             sender(self.stream, {"role": role, **filters})
+            def disconnected():
+                return SimpleNamespace(error_code="10002004", error_msg="")
+
             if scenario == "wire_overrun" and role == "query_trade_dates":
-                sender(self.stream, {"role": "unexpected_extra_query"})
+                try:
+                    sender(self.stream, {"role": "unexpected_extra_query"})
+                except Exception:
+                    return disconnected()  # The real SDK catches exceptions inside its wire helper.
+            if (scenario, role) in {
+                ("swallowed_query_timeout", "query_trade_dates"), ("swallowed_logout_timeout", "logout"),
+            }:
+                def interrupted(_size):
+                    raise TimeoutError("fixture socket receive timed out")
+
+                try:
+                    self.stream._socket_call(interrupted, 1)
+                except TimeoutError:
+                    return disconnected()
             if scenario == "timeout" and role == "query_trade_dates":
                 # Observe a query start over the inherited socket, but deliberately
                 # never provide a final response before the real parent deadline.

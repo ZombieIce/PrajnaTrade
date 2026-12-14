@@ -29,7 +29,7 @@ def report(asset, max_queries, attempts=2):
 
 
 def run(roots, plan, budget):
-    return collector.collect_sdk(roots, plan, shared_budget=budget)
+    return collector.collect_sdk(roots, plan, shared_budget=budget, verify_capture=lambda *_: None)
 
 
 def test_first_native_cap_reserved_before_launch_and_second_pack_only_uses_remainder(monkeypatch, tmp_path):
@@ -283,7 +283,12 @@ class FixtureLoopback:
                     request = json.loads(line)
                     transcript.append(request)
                     method = request["role"]
-                    if method == "clock" or (method == "query_trade_dates" and scenario == "timeout"):
+                    if method == "clock" or (
+                        method == "query_trade_dates"
+                        and scenario in {"timeout", "wire_overrun", "swallowed_query_timeout"}
+                    ) or (
+                        method == "logout" and scenario == "swallowed_logout_timeout"
+                    ):
                         continue
                     response = json.dumps(self.reply(request, scenario)).encode("ascii")
                     sock.sendall(response + b"\n")
@@ -356,7 +361,9 @@ def lake_files(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-@pytest.mark.parametrize("scenario", ["timeout", "logout_stop", "wire_overrun"])
+@pytest.mark.parametrize("scenario", [
+    "timeout", "logout_stop", "wire_overrun", "swallowed_query_timeout", "swallowed_logout_timeout",
+])
 def test_installed_inherited_loopback_stops_shared_source_without_publishing(monkeypatch, tmp_path, scenario):
     import time
 
@@ -386,11 +393,20 @@ def test_installed_inherited_loopback_stops_shared_source_without_publishing(mon
         assert stock["source_progress"][-1]["terminal_observation"]["queries_started"] == 4
         assert roles == [["clock", "login", "query_trade_dates", "query_stock_basic",
                           "query_daily_history_k_AStock", "query_daily_history_k_AStock", "logout"]]
-    else:
+    elif scenario == "wire_overrun":
         assert stock["status"] == sibling["status"] == "partial"
         assert stock["reason"] == sibling["reason"] == "source_query_bound"
         assert stock["requests"] == 1
-        assert roles == [["clock", "login", "query_trade_dates", "logout"]]
+        assert roles == [["clock", "login", "query_trade_dates"]]
+    else:
+        assert stock["status"] == sibling["status"] == "partial"
+        assert stock["reason"] == sibling["reason"] == "socket_timeout"
+        if scenario == "swallowed_query_timeout":
+            assert stock["requests"] == 1 and roles == [["clock", "login", "query_trade_dates"]]
+        else:
+            assert stock["requests"] == 4
+            assert roles == [["clock", "login", "query_trade_dates", "query_stock_basic",
+                              "query_daily_history_k_AStock", "query_daily_history_k_AStock", "logout"]]
     assert not {"version_id", "coverage", "receipt_id", "capture_sha256"} & stock.keys()
     assert stock["attempts"] == 1 and sibling["attempts"] == 0 and sibling["requests"] == 0
     assert budget.reserved_queries == 19 and budget.remaining_queries == 12
@@ -635,3 +651,217 @@ def test_busy_same_budget_refuses_overlap_without_charging_or_stealing_source_sl
     assert run(roots, report("stock", 22), budget) is not None
     assert run(roots, report("etf", 3), budget) is not None
     assert launches == ["stock", "etf"] and budget.reserved_queries == 25
+
+
+def calendar_progress(count=1):
+    steps = [
+        ("resolve_connect", 0, 0), ("login", 0, 0), ("calendar", 1, 1),
+        ("security_directory", 1, 2), ("all_a_date_slice", 1, 3), ("all_a_date_slice", 1, 4),
+    ][:count + 2]
+    steps.append(("terminal", 0, count))
+    return b"".join(f"prajna-acquire-progress-v1 {role} {page} {number}\n".encode()
+                    for role, page, number in steps)
+
+
+@pytest.mark.parametrize("header,count", [
+    ({"error": "invalid_calendar", "requests": 1, "unexpected": True}, 1),
+    ({"error": "invalid_calendar", "requests": 1, "page_issue": "page_capacity_mismatch"}, 1),
+    ({"error": "disconnected", "requests": 1, "transport_disconnected": 1}, 1),
+    ({"error": "invalid_page", "requests": 1, "page_issue": "page_not_advanced"}, 1),
+    ({"error": "invalid_page", "requests": 1}, 1),
+    ({"error": "invalid_calendar", "requests": 0}, 0),
+    ({"error": "invalid_calendar", "requests": 2}, 2),
+    ({"error": "invalid_calendar", "requests": 1}, 2),
+    ({"error": "sdk_pin_required", "requests": 1}, 1),
+    ({"error": "source_policy_stop"}, 0),
+    ({"error": "unexpected_block", "requests": 1}, 1),
+])
+def test_malformed_governed_error_is_not_a_package_local_failure(monkeypatch, tmp_path, header, count):
+    import json
+    import subprocess
+
+    from prajna_core.data.acquisition import acquire_daily
+
+    launches = []
+    fixture_source(monkeypatch)
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+
+    def launch(request):
+        launches.append(request["plan"]["asset"])
+        return subprocess.CompletedProcess([], 0, json.dumps(header).encode() + b"\n", calendar_progress(count))
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    budget = SharedAcquisitionBudget(31, 12)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    sibling = acquire_daily(roots, fund, shared_budget=budget)
+    assert result["reason"] == sibling["reason"] == "source_budget_protocol_invalid"
+    assert result["requests"] is None and sibling["attempts"] == sibling["requests"] == 0
+    assert launches == ["stock"] and budget.reserved_queries == 19 and not lake_files(roots.data)
+
+
+@pytest.mark.parametrize("frame,count,reason", [
+    (b'{"error":"invalid_calendar","requests":1}\n', 1, "invalid_calendar"),
+    (b'{"error":"invalid_page","requests":2,"page_issue":"page_capacity_mismatch"}\n', 2, "invalid_page"),
+])
+def test_verified_governed_package_failure_leaves_budgets_for_healthy_sibling(monkeypatch, tmp_path,
+                                                                            frame, count, reason):
+    import subprocess
+
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+    calls = []
+    local_worker = collector._launch
+    transport = FixtureLoopback(monkeypatch, ["success"])
+
+    def launch(request):
+        calls.append(request["plan"]["asset"])
+        if calls == ["stock"]:
+            return subprocess.CompletedProcess([], 0, frame, calendar_progress(count))
+        return local_worker(request)
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    budget = SharedAcquisitionBudget(31, 12)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    sibling = acquire_daily(roots, fund, shared_budget=budget)
+    assert result["reason"] == reason and result["requests"] == count
+    if reason == "invalid_page":
+        assert result["source_progress"][-1]["page_issue"] == "page_capacity_mismatch"
+        assert result["source_progress"][-1]["failure_site"] == {"role": "security_directory", "page": 1}
+    assert sibling["status"] == "recorded" and sibling["requests"] == 3
+    assert calls == ["stock", "etf"] and budget.stop_reason is None and len(transport.finish()) == 1
+
+
+def test_semantic_capture_count_is_finalized_inside_shared_source_slot(monkeypatch, tmp_path):
+    import json
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from prajna_core.data import acquisition
+
+    fixture_source(monkeypatch)
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+    # A correct body with 4 data query starts, forged in-range header and
+    # individually plausible count=1 progress. Only native semantic validation
+    # can detect the disagreement.
+    attempts = []
+    entered_verification, release_verification = Event(), Event()
+    native_launch = collector._launch
+    transport = FixtureLoopback(monkeypatch, ["success"])
+
+    def launch(request):
+        attempts.append(request["plan"]["asset"])
+        previous = native_launch(request)
+        encoded, raw = previous.stdout.split(b"\n", 1)
+        header = json.loads(encoded)
+        assert header["requests"] == 4 and raw
+        header["requests"] = 1
+        return subprocess.CompletedProcess([], 0, json.dumps(header).encode() + b"\n" + raw, calendar_progress())
+
+    inspect = acquisition._inspect
+
+    def try_overlap(plan, evidence, collected, **kwargs):
+        assert plan["asset"] == "stock"
+        entered_verification.set()
+        assert release_verification.wait(4), "sibling test did not release the pending verification"
+        return inspect(plan, evidence, collected, **kwargs)
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    monkeypatch.setattr(acquisition, "_inspect", try_overlap)
+    budget = SharedAcquisitionBudget(31, 12)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(acquisition.acquire_daily, roots, stock, shared_budget=budget)
+        try:
+            assert entered_verification.wait(5), "validated native body did not reach exact count verification"
+            during = acquisition.acquire_daily(roots, fund, shared_budget=budget)
+            assert during["reason"] == "shared_source_busy"
+            assert during["attempts"] == during["requests"] == 0
+        finally:
+            release_verification.set()
+        result = first.result(timeout=5)
+    sibling = acquisition.acquire_daily(roots, fund, shared_budget=budget)
+    assert result["reason"] == sibling["reason"] == "source_budget_protocol_invalid"
+    assert result["requests"] is None and sibling["attempts"] == sibling["requests"] == 0
+    assert "version_id" not in result and not lake_files(roots.data)
+    assert attempts == ["stock"] and budget.reserved_queries == 19
+    assert len(transport.finish()) == 1
+
+
+def test_shared_lease_refuses_missing_semantic_checker_before_starting_worker(monkeypatch, tmp_path):
+    roots = resolve_workspace(tmp_path)
+    budget = SharedAcquisitionBudget(22, 12)
+    transport = FixtureLoopback(monkeypatch, [])
+    with pytest.raises(ValueError, match="requires semantic capture verification"):
+        collector.collect_sdk(roots, report("stock", 19), shared_budget=budget)
+    assert budget.reserved_queries == 0 and transport.finish() == []
+
+
+@pytest.mark.parametrize("fault,shared,reason", [
+    (TimeoutError, True, "socket_timeout"),
+    (TimeoutError, False, "disconnected"),
+    (ConnectionRefusedError, True, "disconnected"),
+])
+def test_physical_connect_timeout_stops_only_the_governed_source(monkeypatch, tmp_path, fault, shared, reason):
+    import io
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    from prajna_core.adapters import baostock_worker as worker
+    from prajna_core.data.acquisition import acquire_daily
+
+    fixture_source(monkeypatch)
+    roots = resolve_workspace(tmp_path)
+    stock, fund = scoped_options(roots, "stock"), scoped_options(roots, "etf")
+    budget = SharedAcquisitionBudget(31, 15) if shared else None
+    native_launch = collector._launch
+    transport = FixtureLoopback(monkeypatch, ["success"] if fault is ConnectionRefusedError else [])
+    launches, connects = [], []
+
+    def connect(endpoint, timeout):
+        assert 0 < timeout <= 5 and endpoint[1] == 10030
+        connects.append(endpoint)
+        raise fault("simulated offline connect failure")
+
+    def deny(*_a, **_k):
+        raise AssertionError("No SDK or socket may be accessed after synthetic connect failure")
+
+    def launch(request):
+        launches.append(request["plan"]["asset"])
+        if request["plan"]["asset"] != "stock":
+            return native_launch(request)
+        output, progress = io.BytesIO(), io.BytesIO()
+        with monkeypatch.context() as fixture:
+            fixture.setattr(worker, "_bootstrap", lambda: None)
+            fixture.setattr(worker, "_provider", deny)
+            fixture.setattr(socket, "socket", deny)
+            fixture.setattr(socket, "gethostbyname", lambda _hostname: "8.8.4.4")
+            fixture.setattr(socket, "create_connection", connect)
+            fixture.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+            worker._main(output, worker._Progress(progress))
+        assert json.loads(output.getvalue()) == {"error": reason, "requests": 0}
+        return subprocess.CompletedProcess([], 0, output.getvalue(), progress.getvalue())
+
+    monkeypatch.setattr(collector, "_launch", launch)
+    result = acquire_daily(roots, stock, shared_budget=budget)
+    assert result["reason"] == reason and result["requests"] == 0 and result["attempts"] == 1
+    assert result["source_progress"][-1]["last_observation"]["role"] == "resolve_connect"
+    assert not lake_files(roots.data)
+    assert connects and len(connects) == 1
+    if shared:
+        sibling = acquire_daily(roots, fund, shared_budget=budget)
+        if fault is TimeoutError:
+            assert sibling["reason"] == budget.stop_reason == "socket_timeout"
+            assert sibling["attempts"] == sibling["requests"] == 0 and budget.reserved_queries == 19
+            assert launches == ["stock"] and transport.finish() == []
+            return
+        assert budget.stop_reason is None and sibling["status"] == "recorded" and sibling["requests"] == 3
+        assert launches == ["stock", "etf"] and len(transport.finish()) == 1
+    else:
+        assert launches == ["stock"] and transport.finish() == []

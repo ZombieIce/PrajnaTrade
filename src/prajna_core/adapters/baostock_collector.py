@@ -23,6 +23,8 @@ _SHARED_INVALID_ENVELOPE = {
     AcquisitionIssue.WORKER_INCOMPLETE, AcquisitionIssue.WORKER_ENVELOPE_INVALID,
     AcquisitionIssue.WORKER_COUNT_INVALID, AcquisitionIssue.WORKER_TRANSFER_REJECTED,
 }
+_BEFORE_DATA_FAILURES = {"non_public_resolution", "isolation_unavailable", "sdk_pin_required"}
+_AFTER_DATA_FAILURES = {"invalid_page", "response_echo_mismatch", "columns_changed", "invalid_calendar", "no_open_session"}
 
 _FAILURES = {
     "non_public_resolution",
@@ -269,6 +271,23 @@ def _probe(request):
     }
 
 
+def _governed_error(response, plan, progress):
+    error, count = response["error"], response["requests"]
+    extra = response.keys() - {"error", "requests"}
+    if error == "invalid_page":
+        site = progress["last_observation"]
+        if extra != {"page_issue"} or not site or not _page_issue_matches(response["page_issue"], site, plan["asset"]):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    elif extra and (
+        extra != {"transport_disconnected"} or error != "disconnected" or response["transport_disconnected"] is not True
+    ):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    if (count == 0 and error in _AFTER_DATA_FAILURES) or (count != 0 and error in _BEFORE_DATA_FAILURES):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if error in {"invalid_calendar", "no_open_session"} and count != 1:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+
+
 def _attempt(request, query_limit):
     plan = request["plan"]
     try:
@@ -288,16 +307,21 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
-    if "data_query_limit" in request:
+    governed = "data_query_limit" in request
+    if governed:
         pairs = json.loads(header, object_pairs_hook=list)
         if count > query_limit or sum(key == "requests" for key, _ in pairs) != 1:
             raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
         if len(pairs) != len(response):
             raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
+    if governed and (not directory_depths or (count > 0 and not proven)):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     error = response.get("error")
-    governed_stop = "data_query_limit" in request and error in ("source_query_bound", "timeout")
+    governed_stop = governed and error in ("source_query_bound", "timeout")
     if isinstance(error, str) and (error in _FAILURES or governed_stop) and not raw:
+        if governed:
+            _governed_error(response, plan, progress)
         issue = response.get("page_issue")
         if error == "invalid_page" and proven:
             last = progress["last_observation"]
@@ -313,6 +337,8 @@ def _attempt(request, query_limit):
             and len(json.loads(header, object_pairs_hook=list)) == len(response)
         )
         return error, None, count, progress, broken_stream
+    if governed and count == 0:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     if not raw or type(response.get("size")) is not int or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
@@ -328,17 +354,35 @@ def _attempt(request, query_limit):
     return None, (raw, count, directory_depths), count, progress, False
 
 
-def collect_sdk(roots, report, *, probe=False, shared_budget=None):
+def collect_sdk(roots, report, *, probe=False, shared_budget=None, verify_capture=None):
     """Return verified bytes; an optional trusted caller can share one serial source budget."""
     if shared_budget is None:
+        if verify_capture is not None:
+            raise ValueError("Capture verification inside a source lease requires a shared budget")
         return _collect_sdk(roots, report, probe=probe, shared_budget=None)
     if probe:
         raise ValueError("An isolation probe is not a shared source attempt")
+    if verify_capture is None:
+        raise ValueError("A shared source lease requires semantic capture verification")
     with shared_budget.source_slot() as acquired:
         if not acquired:
             report.update(status="partial", reason="shared_source_busy", attempts=0, source_progress=[])
             return None
-        return _collect_sdk(roots, report, probe=False, shared_budget=shared_budget)
+        transfer = _collect_sdk(roots, report, probe=False, shared_budget=shared_budget)
+        if transfer is not None:
+            try:
+                verify_capture(transfer[0], transfer[1])
+            except AcquisitionRejected as error:
+                if error.issue != AcquisitionIssue.WORKER_COUNT_INVALID:
+                    raise
+                # Freeze the source stop before releasing the active slot.
+                shared_budget.stop(_SHARED_PROTOCOL_INVALID)
+                report.update(status="partial", reason=_SHARED_PROTOCOL_INVALID, requests=None)
+                report["source_progress"][-1] = {
+                    "attempt": report["attempts"], "outcome": _SHARED_PROTOCOL_INVALID, "last_observation": None,
+                }
+                return None
+        return transfer
 
 
 def _collect_sdk(roots, report, *, probe, shared_budget):

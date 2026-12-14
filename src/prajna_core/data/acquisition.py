@@ -291,6 +291,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
     successful_requests = None
     compatible_directory_depths = None
     cached = None
+    inspected = None
+    collected = None
     if license_info:
         cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
     if cached:
@@ -312,14 +314,20 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             if shared_budget is None:
                 transfer = collect_sdk(roots, report)
             else:
-                transfer = collect_sdk(roots, report, shared_budget=shared_budget)
+                def verify_capture(raw, requests):
+                    nonlocal inspected, collected
+                    collected = datetime.now(legacy_v1.CN_TZ).isoformat()
+                    inspected = _inspect(plan, raw, collected, successful_requests=requests, board_range=board_range)
+
+                transfer = collect_sdk(roots, report, shared_budget=shared_budget, verify_capture=verify_capture)
             if transfer is None:
                 return report
             raw, successful_requests, compatible_directory_depths = transfer
-        collected = datetime.now(legacy_v1.CN_TZ).isoformat()
-    candidate, coverage, directory_depth = _inspect(
-        plan, raw, collected, successful_requests=successful_requests, board_range=board_range
-    )
+        if collected is None:
+            collected = datetime.now(legacy_v1.CN_TZ).isoformat()
+    if inspected is None:
+        inspected = _inspect(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
+    candidate, coverage, directory_depth = inspected
     # Given the verified total, a stock directory depth fixes the exact
     # calendar/directory/all-A schedule. ETF has only one planned schedule.
     # The sanitizer's depths already account for every accepted marker, not

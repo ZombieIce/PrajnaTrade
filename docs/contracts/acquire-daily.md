@@ -248,9 +248,9 @@ process-local budget for a serial run. Each native attempt reserves its
 worst-case **data query** count upfront from the same 1–256-query envelope.
 Reservations are never refunded, including on uncertain delivery, and retries
 use the remaining time and allowances. Overlapping in-process use of the same
-budget is refused before reservation or worker start, not queued. Before every SDK data call or directory
-continuation the worker checks the query limit and its absolute monotonic
-deadline, including after pacing. The earlier of the 1–180-second shared
+budget is refused before reservation or worker start, not queued. Before each
+SDK data call or directory continuation the worker checks the query limit and
+its absolute monotonic deadline, including after pacing. The earlier of the 1–180-second shared
 deadline and native time bounds caps the attempt. Each authorized SDK call
 permits only one wire exchange; login and orderly logout are separate control
 exchanges, not data queries. Local verification may finish after a source
@@ -260,8 +260,14 @@ Only an exact package grant is eligible for shared transport. Preview, approved
 cache reuse and offline verification need no reservation. A timeout with no
 verified worker envelope remains an unknown observation count, not zero. An
 invalid or over-budget envelope is discarded and stops the shared source;
-observed rate/policy stops or timeouts also prevent every subsequent source
-attempt. A package-local archive conflict does not stop an independently
+its permitted fields and reported count must match private worker progress.
+The package's original capture must also verify that count before the shared
+transport slot is released. Neither an SDK wrapper swallowing a transport
+timeout nor a successful capture followed by an uncertain logout timeout
+can allow another source attempt. An observed physical connect timeout
+stops the shared source before any data query, while an ordinary connection
+refusal keeps its native failure classification. A reported rate/policy stop still pauses
+the source. An exact local archive conflict does not stop an independently
 eligible sibling. These limits add no source permission, decision readiness
 or new retry mode. Standalone CLI behavior is unchanged, and
 `init-packs --standard-source baostock-public-daily --execute` **still cannot
