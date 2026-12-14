@@ -25,6 +25,11 @@ def add_options(command, once):
     origin = command.add_mutually_exclusive_group(required=True)
     origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
     origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    origin.add_argument("--standard-source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    for name in ("stock-archive-reference", "etf-archive-reference", "stock-collection", "etf-price-version"):
+        command.add_argument("--" + name, action=once)
+    for name in ("query-budget", "source-time-budget"):
+        command.add_argument("--" + name, type=int, action=once)
     origin.add_argument("--local-share-events", type=Path, action=once)
     origin.add_argument("--local-share-report", type=Path, action=once)
     origin.add_argument("--event-version", action=once)

@@ -203,6 +203,15 @@ clock/rights distinctions. This is a partial reference set, not automatic
 Standard collection, a Build, a proof of historical/PIT coverage or a
 research grant.
 
+To [prepare a no-catalog Standard source plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
+preview `init-packs --standard-source baostock-public-daily --start ...
+--end ... --etf-symbols ...`. Separate verified stock and ETF grants change
+the confirmation. Reopen only the exact original collection/version with
+`--offline`, not a newer version. Real coordinated execution is unavailable;
+the integrated execution route is for synthetic controls only. Use the
+existing standalone rules for any separately authorized access. This planner
+never substitutes missing share evidence or publishes a Standard handoff.
+
 To [publish a verified Standard input handoff](../../../docs/contracts/init-packs.md#publish-verified-standard-input-references),
 preview `init-packs --publish-standard <selected_standard_version>
 --expect-data-kind <real|synthetic>`. Confirm only a qualifying exact plan.

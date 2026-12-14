@@ -768,7 +768,16 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 ))
                 initialize = compose_references if compose else initialize_packs
                 selection = args.stock_reference is not None or args.selected_standard_version is not None
-                if args.publish_standard is not None or args.standard_handoff_version is not None:
+                if args.standard_source is not None:
+                    from prajna_core.data.standard_plan import initialize_standard_plan
+
+                    initialize = initialize_standard_plan
+                elif any(getattr(args, key) is not None for key in (
+                    "stock_archive_reference", "etf_archive_reference", "stock_collection", "etf_price_version",
+                    "query_budget", "source_time_budget",
+                )):
+                    raise ValueError("Standard source options require --standard-source")
+                elif args.publish_standard is not None or args.standard_handoff_version is not None:
                     from prajna_core.data.standard_handoff import initialize_standard_handoff
 
                     initialize = initialize_standard_handoff

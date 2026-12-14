@@ -185,7 +185,8 @@ def _fixture(roots, args, plan):
     return raw
 
 
-def _permission(report, args):
+def plan_archive_permission(report, args):
+    """Validate the exact native plan's independently checked grant before acquisition."""
     reference = args.archive_reference
     if reference is None and args.confirm_private_archive is None:
         return None
@@ -203,12 +204,12 @@ def _permission(report, args):
         {
             "source": plan["source"],
             "license": license_info,
-            "data_kind": plan["data_kind"],
+            "data_kind": report["data_kind"],
             "collected_at": datetime.now(legacy_v1.CN_TZ).isoformat(),
         },
         plan["source"],
         reference,
-        plan["data_kind"],
+        report["data_kind"],
     )
     return license_info
 
@@ -277,7 +278,7 @@ def read_minimal_etf_handoff(roots, version):
 def _acquire_daily(roots, args, *, write_receipt, board_range):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
-    license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, _permission, report, args)
+    license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, plan_archive_permission, report, args)
     if args.mode == "preview":
         return report
     if args.mode == "check-isolation":

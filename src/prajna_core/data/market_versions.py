@@ -61,16 +61,69 @@ def _key(group: str, fingerprint: str) -> str:
     return f"{group}/{fingerprint[:2]}/{fingerprint}"
 
 
+class MarketObjectPathError(ValueError):
+    """An individual market object's location failed the existing storage guards."""
+
+
+class ConcurrentMarketAcquisition(ValueError):
+    """The exact acquisition request was committed by a different writer."""
+
+
+class MarketObjectIntegrityError(ValueError):
+    """The existing content-addressed object's bytes disagree with the write."""
+
+
+class MarketObjectIOError(OSError):
+    """I/O failed while locating or writing an individual market object."""
+
+    def __init__(self, error: OSError):
+        super().__init__(*error.args)
+        self.filename = error.filename
+        self.filename2 = error.filename2
+
+
 def _object(lake: Path, key: str) -> Path:
     path = lake / key
-    safe_directory(path.parent)
-    validate_market_file(path, missing_ok=True)
+    try:
+        safe_directory(path.parent)
+        validate_market_file(path, missing_ok=True)
+    except ValueError as error:
+        raise MarketObjectPathError(str(error)) from error
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
     return path
+
+
+def _archive_disagrees(lake: Path, key: str, raw: bytes) -> bool:
+    # Corroborate the known legacy conflict with the actual protected object.
+    # Read only the expected size plus one byte, and never replace the old bytes.
+    path = _object(lake, key)
+    expected = memoryview(raw)
+    width = 1024 * 1024
+    try:
+        with path.open("rb") as file:
+            for offset in range(0, len(expected), width):
+                chunk = expected[offset:offset + width]
+                if file.read(len(chunk)) != chunk:
+                    return True
+            return bool(file.read(1))
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
 
 
 def _archive(lake: Path, key: str, raw: bytes) -> None:
     _object(lake, key)
-    legacy_v1.archive_raw(lake, raw, key)
+    try:
+        legacy_v1.archive_raw(lake, raw, key)
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
+    except ValueError as error:
+        if (type(error) is ValueError and str(error) == f"Raw evidence hash mismatch at {key}."
+                and _archive_disagrees(lake, key, raw)):
+            raise MarketObjectIntegrityError(str(error)) from error
+        raise
 
 
 def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
@@ -524,7 +577,9 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
             request_id = handoff["request_id"]
             if existing := acquired_version(data_root, request_id):
                 if existing["version_id"] != version_id:
-                    raise ValueError("Concurrent acquisition published; rerun to verify the existing handoff")
+                    raise ConcurrentMarketAcquisition(
+                        "Concurrent acquisition published; rerun to verify the existing handoff"
+                    )
                 return existing
             # Pin this one version before writing any payload. A crash after
             # this point cannot be mistaken for a never-seen request.

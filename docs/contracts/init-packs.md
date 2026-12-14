@@ -314,6 +314,78 @@ prajna-data init-packs --workspace "$ws" --selected-standard-version "$s" --offl
   Offline fixture coverage:
   `scripts/test.sh tests/test_v2_standard_selection.py -q`.
 
+## Prepare a governed Standard source plan
+
+Use a market span and ETF codes, not an internal input catalog. This plans
+the exact existing Mainboard daily slices and Minimal ETF request. It
+does not give market access or discover a replacement provider. This
+front door is **preview, exact offline verification and synthetic
+execution only**. Coordinated real execution is not implemented: even a
+valid real plan and both grants produce a partial result with
+`real_shared_budget_execution_unavailable` and zero provider requests.
+The standalone acquisition commands retain their existing behavior.
+
+```bash
+prepare() {
+  prajna-data init-packs --workspace "$ws" --standard-source baostock-public-daily \
+    --start 2024-04-29 --end 2024-05-08 --etf-symbols 511260 513300 518880 "$@"
+}
+prepare --preview
+# Adding either grant changes the plan. First check that each grant really
+# covers that source's original and normalized data and the dates/products.
+prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" --preview
+# If there are already exact approved standalone publications, replay either
+# or both, pinning the second preview's plan ID (p), collection and/or ETF version.
+prepare --stock-archive-reference "$sg" --etf-archive-reference "$eg" \
+  --confirm-private-archive "$p" --stock-collection "$c" --etf-price-version "$e" --offline
+```
+
+* The real preview shows bounded common date span (up to eight five-day
+  Mainboard shards), prices and units, actual source scope (the full source
+  directory and all-A responses on the stock side versus exact ETF codes),
+  in-scope ETF selection, each independent grant, and native worst-case
+  estimates. These estimates are **not** a shared live limit or actual
+  requests. `--query-budget` (1–256, default 64 SDK data queries) and
+  `--source-time-budget` (1–180, default 180 seconds) declare intended fixed
+  limits for a future real path; real execution is blocked until those
+  limits can be enforced inside the existing collectors. No implicit broad
+  collection from the 2010 or listing-date historical goals.
+* A grant from one package cannot authorize the other, and a report cannot
+  verify legal rights or expiry. Only use an independently verified,
+  current permission for every published input. Offline verification
+  reopens the exact stock collection/ETF acquisition with the original
+  scope, source clock, package grant and bytes. Missing, damaged,
+  lookalike or differently authorized references stay partial. Nothing
+  contacts a provider, changes historical objects, looks up a newer
+  version, or attributes a healthy sibling's evidence to an invalid input.
+* For offline engineering, use `--standard-source synthetic-baostock-sdk`,
+  passthrough `--synthetic-sha256 <ordered stock digests> <ETF digest>`, and
+  separately select `fixture-v1` for each permitted package. Synthetic
+  execution requires `--synthetic-sdk <ordered stock files> <ETF file>`
+  and exact confirmation. Missing grant does not even read that package's
+  original. Fix malformed input and retry the same authorized plan; the
+  native exact cache preserves a verified sibling. A package-specific
+  object-store path or I/O refusal reports `package_archive_unavailable`;
+  confirmed immutable byte disagreement reports
+  `package_archive_integrity_conflict`. Neither reveals local paths or
+  fabricates a version. Inspect the object boundary and restore exact
+  evidence if needed. The tool never rewrites corrupt originals, and
+  an uncompleted durable witness stays pending. If another writer has
+  committed the same acquisition, `package_acquisition_conflict` affects
+  only that package. Verify the committed version explicitly with the
+  original exact inputs; the tool does not adopt or retry it. These are invented
+  data only; no live execution, evidence upgrade, network retry or
+  fallback. Real source pause accounting remains with the existing
+  standalone commands, not this planner.
+* Inspect each package's observed first and last dates, progress emitted
+  on stderr, exact output versions and explicit reasons. If an approved
+  package has no evidence, leave it partial. The absence of independent
+  capital-event and report inputs has its own blocked reasons. Use the
+  existing typed commands separately to ingest and combine them; this
+  planner never signs a Standard handoff, grants a Build or decides an
+  as-of cutoff. For individual #223 field review use the pinned version.
+  Unavailable alternate sources are not used to override any missing right.
+
 ## Publish verified Standard input references
 
 A Selected Standard inventory is intentionally partial. Publish a separate
