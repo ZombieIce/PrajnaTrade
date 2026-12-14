@@ -339,3 +339,94 @@ def test_minimal_empty_etfs_with_permission_remain_unpublished(tmp_path, capsys)
         assert security["missing_dates"] == ["2024-04-29", "2024-04-30"]
         assert not security["zero_volume_dates"]
     assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_minimal_no_retry_preview_lowers_only_execution_budget(tmp_path, capsys):
+    options = ["minimal-etf", *_symbols(), *WINDOW, "--preview"]
+    normal = data_report(tmp_path, capsys, *options)
+    once = data_report(tmp_path, capsys, *options, "--no-retry")
+    assert normal["estimate"]["attempt_limit"] == 2
+    assert once["estimate"] == {**normal["estimate"], "attempt_limit": 1}
+    assert once["estimate"]["queries"] == 7 and once["estimate"]["seconds_per_attempt"] == 35
+    assert once["plan"] == normal["plan"] and once["plan_id"] == normal["plan_id"]
+    assert once["requests"] == 0 and once["retention"] == "none"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "disconnected", "eof"])
+@pytest.mark.parametrize("once", [False, True])
+def test_minimal_no_retry_caps_worker_starts_and_skips_backoff(tmp_path, capsys, monkeypatch, failure, once):
+    import subprocess
+    import time
+
+    starts, sleeps = [], []
+
+    def failed(argv, *, input, timeout, **kwargs):
+        starts.append((json.loads(input)["plan"]["codes"], timeout))
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        header = {"error": "disconnected", "requests": 1}
+        if failure == "eof":
+            header["transport_disconnected"] = True
+        return subprocess.CompletedProcess(argv, 0, json.dumps(header).encode() + b"\n", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    policy = ["--no-retry"] if once else []
+    result = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), *WINDOW, "--execute", *policy, code=3)
+    attempts = 1 if once else 2
+    assert starts == [(["sh.511260", "sh.513300", "sh.518880"], 35)] * attempts
+    assert sleeps == ([] if once else [1])
+    assert result["attempts"] == result["estimate"]["attempt_limit"] == attempts
+    reason = "timeout" if failure == "timeout" else "disconnected"
+    assert result["reason"] == reason and result["status"] == "partial"
+    assert result["requests"] == (None if failure == "timeout" else attempts)
+    assert [item["outcome"] for item in result["source_progress"]] == [reason] * attempts
+    assert not {"securities", "coverage", "version_id", "receipt_id"} & result.keys()
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("options", [
+    ("--version", "a" * 64), ("--file", str(SAMPLE), "--sha256", "a" * 64),
+    (*WINDOW, "--offline"), (*WINDOW, "--check-isolation"),
+    (*WINDOW, "--preview", "--synthetic-sha256", "a" * 64),
+    (*WINDOW, "--execute", "--synthetic-sha256", "a" * 64, "--synthetic-sdk", str(SAMPLE)),
+])
+def test_no_retry_rejects_non_source_modes_before_io(tmp_path, capsys, monkeypatch, options):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected worker"))
+    result = data_report(tmp_path, capsys, "minimal-etf", *_symbols(), "--no-retry", *options, code=2)
+    if options[0] in ("--version", "--file"):
+        assert "Do not combine" in result["error"]
+    else:
+        assert result["error"] == "plan_rejected"
+    assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_no_retry_does_not_change_generic_mainboard_acquisition(tmp_path, capsys):
+    from prajna_core.data.cli import main
+
+    board = ["acquire-daily", "--asset", "stock", "--market", "cn_main_board", "--profile", "standard",
+             *WINDOW, "--preview"]
+    report = data_report(tmp_path, capsys, *board)
+    assert report["estimate"]["attempt_limit"] == 2 and report["estimate"]["command_budget_seconds"] == 180
+    with pytest.raises(SystemExit) as error:
+        main([*board, "--workspace", str(tmp_path), "--no-retry"])
+    assert error.value.code == 2 and "--no-retry" in capsys.readouterr().err
+
+
+def test_no_retry_does_not_authorize_retention_or_weaken_scope_binding(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("unexpected worker"))
+    request = ["minimal-etf", *_symbols(), *WINDOW, "--no-retry"]
+    plan = data_report(tmp_path, capsys, *request, "--preview")
+    for invalid in (
+        ["--confirm-private-archive", plan["plan_id"]],
+        ["--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"]],
+        ["--archive-reference", "unverified", "--confirm-private-archive", "a" * 64],
+    ):
+        result = data_report(tmp_path, capsys, *request, "--execute", *invalid, code=2)
+        assert result["error"] == "permission_rejected"
+    assert not (tmp_path / "PrajnaData").exists()

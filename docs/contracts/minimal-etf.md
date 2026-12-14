@@ -26,6 +26,18 @@ data queries per attempt (calendar plus identity and history per ETF),
 not a market directory. Preview makes zero requests. `--check-isolation`
 only probes local worker isolation on native macOS.
 
+**When only one source attempt is authorized**, run
+`funds --preview --no-retry`. Confirm `estimate.attempt_limit: 1`, then
+only if authorized run `funds --execute --no-retry`. Include the flag on
+both commands; preview does not persist execution settings. This permits
+one serial session (35 s worker timeout) and **no second worker or
+backoff** after a disconnect or timeout. An exact cache hit needs no
+worker. This is not a one-query limit. It neither changes the data
+plan ID or archive binding nor provides permission. Without the flag the
+default remains up to two attempts. This option is only for source
+previews and executions, not offline reuse, file/version reads,
+isolation checks, synthetic inputs or the generic `acquire-daily` command.
+
 - **Access:** Check the plan, source terms, limits and authorization
   including [the ETF transport retry policy](acquire-daily.md). Only
   then replace `--preview` with `--execute`. No archive by default.

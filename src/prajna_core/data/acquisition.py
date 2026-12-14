@@ -34,7 +34,9 @@ def add_options(command, once, *, selected_etfs_only=False):
         command.add_argument(name, action=once, required=not selected_etfs_only,
                              help="Inclusive Shanghai date (required for acquisition)")
     if selected_etfs_only:
-        command.set_defaults(asset="etf", profile="minimal", market=None)
+        command.set_defaults(asset="etf", profile="minimal", market=None, include_etf_gaps=True)
+        command.add_argument("--no-retry", action="store_true",
+                             help="At most one source attempt (live --preview or --execute only)")
         command.add_argument("--symbol", action="append", dest="symbols", metavar="SYMBOL", required=True,
                              help="ETF code; repeat for each fund")
     else:
@@ -72,7 +74,7 @@ def acquire_selected_etfs(roots, args):
     """Run the same source plan, then consume only its exact verified publication."""
     if any(v is not None for v in (args.source, args.license_reference, args.expect_data_kind, args.sha256)):
         raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
-    report = acquire_daily(roots, args, include_etf_gaps=True)
+    report = acquire_daily(roots, args)
     if args.mode == "check-isolation":
         return report
     if report["status"] == "recorded":
@@ -107,6 +109,12 @@ def _plan(args):
         raise ValueError("Select cn_main_board, standard/full, at most five calendar dates")
     codes = sorted(map(_code, args.symbols or ()))
     fixture = args.synthetic_sha256
+    no_retry = getattr(args, "no_retry", False)
+    if no_retry and (
+        not funds or args.profile != "minimal" or fixture is not None
+        or args.mode not in ("preview", "execute")
+    ):
+        raise ValueError("--no-retry is only valid on a live Minimal ETF preview or execution")
     if fixture is not None:
         sha256_text(fixture, "synthetic capture")
     if args.synthetic_sdk is not None and (not fixture or args.mode != "execute"):
@@ -145,7 +153,8 @@ def _plan(args):
             "queries": 1 + 2 * len(codes) if funds else 2 + width,
             "max_pages_per_attempt": 1 + 2 * len(codes) if funds else 17 + width,
             "capture_bytes_limit": 32 * 1024 * 1024,
-            "attempt_limit": 2,
+            # Execution budget, not data scope or archival authority.
+            "attempt_limit": 1 if no_retry else 2,
             **(
                 {"seconds_per_attempt": ETF_ATTEMPT_SECONDS}
                 if funds
@@ -226,7 +235,7 @@ def _inspect(plan, raw, collected, *, successful_requests=None):
         raise
 
 
-def acquire_daily(roots, args, *, include_etf_gaps=False):
+def acquire_daily(roots, args):
     """A producer for exactly one daily shard, not Standard/Full completeness."""
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
@@ -277,7 +286,7 @@ def acquire_daily(roots, args, *, include_etf_gaps=False):
         }
     report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
     if not license_info or not candidate["daily"]:
-        if include_etf_gaps and plan["asset"] == "etf":
+        if getattr(args, "include_etf_gaps", False) and plan["asset"] == "etf":
             report.update(securities=transient_etf_gaps(candidate), units=plan["units"])
         reason = "archive_permission_required" if not license_info else "no_publishable_daily_rows"
         return {**report, "status": "partial", "reason": reason}

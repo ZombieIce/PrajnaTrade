@@ -2620,12 +2620,13 @@ def test_minimal_by_code_only_uses_selected_etf_worker_and_fails_closed(
     _controlled_worker(monkeypatch, controlled)
     result = data_report(
         tmp_path, capsys, "minimal-etf", "--symbol", "511260", "--symbol", "518880",
-        "--symbol", "513300", *WINDOW, "--execute",
+        "--symbol", "513300", *WINDOW, "--execute", "--no-retry",
         code=3 if response in ("observed", "rate_limit") else 2,
     )
     assert len(plans) == 1 and plans[0]["codes"] == FUNDS
     assert plans[0]["upstream"] == "exact_etfs" and plans[0]["fixture_sha256"] is None
     if response == "observed":
+        assert result["attempts"] == result["estimate"]["attempt_limit"] == 1
         assert result["requests"] == 7 and result["reason"] == "archive_permission_required"
         assert result["securities"]["511260"]["first_quote"] == DATES[0]
     elif response == "rate_limit":

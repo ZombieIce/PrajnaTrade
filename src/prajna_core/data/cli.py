@@ -753,8 +753,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             elif args.command == "minimal-etf":
                 from prajna_core.data.minimal_etf import minimal_etf
 
-                if any(v is not None for v in (args.start, args.end, args.synthetic_sdk, args.synthetic_sha256,
-                                                args.archive_reference, args.confirm_private_archive)):
+                if args.no_retry or any(v is not None for v in (
+                    args.start, args.end, args.synthetic_sdk, args.synthetic_sha256,
+                    args.archive_reference, args.confirm_private_archive,
+                )):
                     raise ValueError("Do not combine acquisition options with --file or --version")
                 report = minimal_etf(roots.data, args.symbols, args.file, args.sha256, args.version,
                                      source=args.source, license_reference=args.license_reference,

@@ -111,7 +111,10 @@ For **Minimal ETF** initialization from an empty workspace, run
 requested codes and dates. No main-board query or operator-supplied file.
 Show plan, scope and estimate. Check access rights, rate limits and
 [retry policy](../../../docs/contracts/acquire-daily.md) before replacing
-`--preview` with `--execute`. With no archival grant, report only transient
+`--preview` with `--execute`. If only one source attempt is permitted,
+add `--no-retry` to **both** live preview and execution, verify
+`estimate.attempt_limit: 1`, and do not relaunch on failure. Omit the
+flag for local reads and fixtures. With no archival grant, report only transient
 coverage or blockers; never claim publication. Only with independently
 verified private retention rights add `--archive-reference <license-id>
 --confirm-private-archive <plan_id>`. Use the same pins and scope with
