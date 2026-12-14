@@ -31,7 +31,11 @@ by one of the execution arms. Each xdist worker's collection and actual
 setup/call/teardown events are reconciled against that independent collection;
 the two actual ID multisets must be a disjoint exhaustive partition of the
 single arm, with the same normalized phase outcomes and skip classifications.
-Setup skip/error has no call; teardown is still required. A failed process,
+Setup skip/error has no call; teardown is still required. Every arm must run at
+least one passing call; full and the designated shard must completely pass the
+existing native Discovery permission-matrix sentinel. The macOS runtime item
+skip allowlist starts empty, independently of optional collection skips.
+A failed process,
 worker loss, malformed/duplicate ID or phase, unknown skip, timeout, cancellation,
 missing shard or changed runtime cannot produce a successful aggregate. The two
 existing optional ML4T **collection** skips are recorded separately and exactly,
@@ -44,8 +48,13 @@ appear in the JSON evidence. All collected and observed IDs are exact SHA-256
 tokens; the display label never includes parameter text. Timing is not a
 coverage assertion. Exact process identity, collected/observed fingerprint,
 phase durations in integer microseconds, and top 20 by sum of baseline phase
-durations are reproducible from redacted inputs. `local-macos` and
-`local-engine` are never `hosted-macos` receipts.
+durations are reproducible from redacted inputs. `--engine-fixture` is local
+synthetic-only and cannot certify a native run. `local-macos`, `local-engine`
+and even `hosted-macos-unverified` are structural reports, not hosted verdicts.
+The CLI never attests to external runner identity and deliberately rejects
+`--require-hosted`. Acceptance needs a separate trusted provenance check against
+actual GitHub job/attempt/conclusion/checkout/image/artifact and runner timeline;
+edited receipt JSON or an install-profile string cannot authorize that verdict.
 
 Use `collect --history /external/previous.json --history-sha256 DIGEST` to
 freeze previously observed per-ID weights. The plan discloses its weight hash

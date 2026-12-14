@@ -26,6 +26,14 @@ HEX = re.compile("[0-9a-f]{64}")
 PUBLIC_ITEM = re.compile(r"tests/(?:[a-z_0-9]+/)*test_[a-z_0-9]+\.py(?:::[A-Za-z_][A-Za-z_0-9]*)+")
 COLLECTION_SKIP_FILES = {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_decision_runtime_extra.py"}
 HOSTED_INSTALL = "pip-no-cache-v1"
+HOSTED_CLAIM = "hosted-macos-unverified"
+LOCAL_ENGINE = "local-engine"
+NATIVE_SENTINEL = hashlib.sha256(
+    b"tests/test_discovery_workspace.py::test_discovery_identity_permission_matrix_and_symlink_escape",
+).hexdigest()
+# #329's native lane permits collection optional skips, not ordinary item
+# skips. Any future addition requires an exact public item + phase + reason.
+NATIVE_RUNTIME_SKIPS: frozenset[tuple[str, str, str]] = frozenset()
 PHASES = ("setup", "call", "teardown")
 OUTCOMES = {"passed", "failed", "skipped"}
 ARMS = ("full", "0", "1")
@@ -62,7 +70,7 @@ def read(path, *, expected_sha256=None):
     return json.loads(raw, object_pairs_hook=unique_map)
 
 
-def identity():
+def identity(engine_fixture):
     root = Path.cwd().resolve()
     require(Path(__file__).resolve() == root / "scripts/ci_isolation.py", "unexpected test root")
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH",
@@ -70,6 +78,7 @@ def identity():
         require(not os.getenv(name), "overridden pytest inputs")
     tested = ci.git("rev-parse", "HEAD").strip()
     hosted = os.getenv("GITHUB_ACTIONS") == "true"
+    require(not (hosted and engine_fixture), "fixture cannot stand in for hosted macOS")
     if hosted:
         require(sys.platform == "darwin" and tested == os.getenv("GITHUB_SHA")
                 and all(os.getenv(key) for key in ("RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion",
@@ -81,7 +90,8 @@ def identity():
     exact = ci.evidence("mac")
     ci.verify_checkout(tested)
     return {
-        "scope": "hosted-macos" if hosted else ("local-macos" if sys.platform == "darwin" else "local-engine"),
+        "scope": (HOSTED_CLAIM if hosted else
+                  LOCAL_ENGINE if engine_fixture or sys.platform != "darwin" else "local-macos"),
         "tested": tested, "tree": ci.git("rev-parse", "HEAD^{tree}").strip(),
         "platform": sys.platform, "machine": platform.machine(),
         "os_release": platform.release(), "cpu_count": os.cpu_count(),
@@ -155,11 +165,12 @@ def history_weights(history, expected_sha256):
     return {ident: max(1, us) for ident, us in weights.items()}
 
 
-def collect(output, history, history_sha256):
-    context = identity()
+def collect(output, history, history_sha256, engine_fixture):
+    context = identity(engine_fixture)
     weights = history_weights(history, history_sha256)
     report, _ = probe(COLLECT)
     inventory = validate_collection(report)
+    require_sentinel(context, inventory)
     ci.verify_checkout(context["tested"], after=True)
     write(output, {
         "schema": SCHEMA, "identity": context, "inventory": inventory,
@@ -175,10 +186,19 @@ def validate_inventory(inventory):
     ), "empty or invalid collected test IDs")
 
 
+def require_sentinel(context, inventory):
+    scope = context["scope"]
+    require(scope in {LOCAL_ENGINE, "local-macos", HOSTED_CLAIM}, "unverified scope claim")
+    if scope != LOCAL_ENGINE:
+        require(context["platform"] == "darwin" and NATIVE_SENTINEL in inventory,
+                "missing native isolation sentinel")
+
+
 def validate_plan(manifest):
     require(manifest["schema"] == SCHEMA, "unknown experiment schema")
     inventory = manifest["inventory"]
     validate_inventory(inventory)
+    require_sentinel(manifest["identity"], inventory)
     require(set(manifest["collection_skips"]) <= COLLECTION_SKIP_FILES
             and set(manifest["collection_skips"].values()) <= {"missing_ml4t"}, "invalid collection skip evidence")
     buckets = manifest["shards"]
@@ -189,7 +209,7 @@ def validate_plan(manifest):
     return {"full": sorted(inventory), "0": buckets[0], "1": buckets[1]}
 
 
-def phase_signature(records, *, healthy):
+def phase_signature(ident, records):
     require(isinstance(records, list) and len(records) in (2, 3), "missing or repeated pytest phase")
     path = PHASES if records[0][1] == "passed" else ("setup", "teardown")
     require(tuple(row[0] for row in records) == path, "missing or out-of-order pytest phase")
@@ -197,13 +217,12 @@ def phase_signature(records, *, healthy):
         phase, outcome, duration, detail = row
         require(outcome in OUTCOMES and type(duration) is int and 0 <= duration <= MAX_PHASE_US,
                 "invalid pytest phase observation")
-        if healthy:
-            require(outcome != "failed", "failing pytest phase")
-            if outcome == "skipped":
-                require(isinstance(detail, list) and len(detail) == 2 and detail[0] == "pytest.skip"
-                        and detail[1] in ci.SKIP_REASONS.values(), "unknown or disallowed test skip")
-            else:
-                require(detail is None, "unexpected xfail/xpass or inconsistent passing evidence")
+        require(outcome != "failed", "failing pytest phase")
+        if outcome == "skipped":
+            require(isinstance(detail, list) and len(detail) == 2 and detail[0] == "pytest.skip"
+                    and (ident, phase, detail[1]) in NATIVE_RUNTIME_SKIPS, "unapproved runtime item/phase skip")
+        else:
+            require(detail is None, "unexpected xfail/xpass or inconsistent passing evidence")
         require(phase in PHASES, "unknown pytest phase")
     return [[phase, outcome, detail] for phase, outcome, _, detail in records]
 
@@ -221,7 +240,12 @@ def validate_run(manifest, receipt, arm):
     require(isinstance(workers, list) and 1 <= len(workers) <= 4
             and all(Counter(ids) == Counter(expected) for ids in workers), "missing or mismatched worker collection")
     require(Counter(list(report["phases"])) == Counter(expected), "missing, duplicate or extra executed test")
-    return {ident: phase_signature(records, healthy=True) for ident, records in report["phases"].items()}
+    outcomes = {ident: phase_signature(ident, records) for ident, records in report["phases"].items()}
+    require(any(["call", "passed", None] in phases for phases in outcomes.values()), "no passing test call")
+    if NATIVE_SENTINEL in expected:
+        require(outcomes[NATIVE_SENTINEL] == [[phase, "passed", None] for phase in PHASES],
+                "native isolation sentinel did not fully pass")
+    return outcomes
 
 
 def origin():
@@ -231,8 +255,8 @@ def origin():
     }.items()}
 
 
-def run(plan, arm, output):
-    context = identity()
+def run(plan, arm, output, engine_fixture):
+    context = identity(engine_fixture)
     manifest = read(plan)
     expected = validate_plan(manifest)[arm]
     require(manifest["identity"] == context, "different source or runtime from independent collection")
@@ -251,11 +275,12 @@ def run(plan, arm, output):
     validate_run(manifest, receipt, arm)
 
 
-def compare(plan, receipts, output, expected_origin):
+def compare(plan, receipts, output, expected_origin, *, require_hosted):
+    require(not require_hosted, "external GitHub job, artifact and runner witness required for hosted certification")
     manifest = read(plan)
     full, first, second = (read(path) for path in receipts)
     by_arm = [validate_run(manifest, item, arm) for item, arm in zip((full, first, second), ARMS, strict=True)]
-    if manifest["identity"]["scope"] == "hosted-macos":
+    if manifest["identity"]["scope"] == HOSTED_CLAIM:
         origins = [tuple(item["origin"][name] for name in ("run", "attempt", "round"))
                    for item in (full, first, second)]
         jobs = [item["origin"]["job"] for item in (full, first, second)]
@@ -274,6 +299,7 @@ def compare(plan, receipts, output, expected_origin):
                 for item in (full, first, second)), "invalid pytest process timing")
     write(output, {
         "schema": SCHEMA, "scope": manifest["identity"]["scope"], "identity": manifest["identity"],
+        "hosted_verified": False,
         "origin": {item["arm"]: item["origin"] for item in (full, first, second)},
         "matched": len(weights), "ids_sha256": ci.digest(list(weights)), "weights_us": weights,
         "execution_us": {item["arm"]: item["execution_us"] for item in (full, first, second)},
@@ -286,6 +312,7 @@ def compare(plan, receipts, output, expected_origin):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine-fixture", action="store_true", help="synthetic structural checks only")
     commands = parser.add_subparsers(dest="command", required=True)
     collect_args = commands.add_parser("collect")
     collect_args.add_argument("output", type=Path)
@@ -302,15 +329,18 @@ def main():
     compare_args.add_argument("--expected-run")
     compare_args.add_argument("--expected-attempt")
     compare_args.add_argument("--expected-round")
+    compare_args.add_argument("--require-hosted", action="store_true",
+                              help="always fail until verified external hosted provenance is supported")
     args = parser.parse_args()
     try:
         if args.command == "collect":
-            collect(args.output, args.history, args.history_sha256)
+            collect(args.output, args.history, args.history_sha256, args.engine_fixture)
         elif args.command == "run":
-            run(args.plan, args.arm, args.output)
+            run(args.plan, args.arm, args.output, args.engine_fixture)
         else:
             compare(args.plan, args.receipts, args.output,
-                    (args.expected_run, args.expected_attempt, args.expected_round))
+                    (args.expected_run, args.expected_attempt, args.expected_round),
+                    require_hosted=args.require_hosted)
     except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"isolation evidence rejected: {error if type(error) is ValueError else type(error).__name__}") from None
 

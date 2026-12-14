@@ -40,13 +40,16 @@ def suite(tmp_path):
     return root
 
 
-def invoke(root, *args, expected=0):
+def invoke(root, *args, expected=0, fixture=True):
     env = {name: value for name, value in os.environ.items() if not name.startswith((
         "CI_", "GITHUB_", "PYTEST_", "PYTHONPATH", "PYTHONHOME", "RUNNER_",
     ))}
     env.update(PYTHONDONTWRITEBYTECODE="1")
+    command = [sys.executable, "-I", "scripts/ci_isolation.py"]
+    if fixture:
+        command.append("--engine-fixture")
     result = subprocess.run(
-        [sys.executable, "-I", "scripts/ci_isolation.py", *map(str, args)],
+        [*command, *map(str, args)],
         cwd=root, env=env, capture_output=True, text=True, timeout=45,
     )
     assert (result.returncode == 0) == (expected == 0), result.stdout + result.stderr
@@ -168,3 +171,50 @@ def test_setup_skip_and_teardown_failure_are_not_normalized_into_a_pass(suite):
     result = suite.parent / "phase-result.json"
     invoke(suite, "compare", plan, full, full, full, result, expected=1)
     assert not result.exists()
+
+
+def test_structural_fixture_never_certifies_hosted_or_missing_native_sentinel(suite):
+    plan = suite.parent / "forged-plan.json"
+    invoke(suite, "collect", plan)
+    observed = json.loads(plan.read_text())
+    observed["identity"]["scope"] = "hosted-macos"
+    observed["identity"]["platform"] = "darwin"
+    forged = suite.parent / "forged-hosted.json"
+    forged.write_text(json.dumps(observed))
+    output = suite.parent / "forged-verdict.json"
+    invoke(suite, "compare", forged, forged, forged, forged, output,
+           "--expected-run", 1, "--expected-attempt", 1, "--expected-round", 1,
+           "--require-hosted", expected=1)
+    assert not output.exists()
+    if sys.platform == "darwin":
+        result = invoke(suite, "collect", output, expected=1, fixture=False)
+        assert "missing native isolation sentinel" in result.stderr
+        assert not output.exists()
+
+
+def test_all_arms_with_matching_unapproved_skips_still_fail(suite):
+    fixture = suite / "tests" / "test_native.py"
+    fixture.write_text(
+        "import pytest\npytestmark = pytest.mark.isolation\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def approval_is_not_inferred_from_text():\n"
+        "    pytest.skip('macOS bootstrap failure simulation')\n"
+        "def test_a(): assert True\n"
+        "def test_b(): assert True\n"
+    )
+    subprocess.run(["git", "add", str(fixture)], cwd=suite, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-qm", "synthetic all-skipped lane"],
+        cwd=suite, check=True,
+    )
+    plan = suite.parent / "all-skip-plan.json"
+    invoke(suite, "collect", plan)
+    receipts = [suite.parent / f"all-skip-{arm}.json" for arm in ("full", "0", "1")]
+    for arm, receipt in zip(("full", "0", "1"), receipts, strict=True):
+        result = invoke(suite, "run", plan, arm, receipt, expected=1)
+        assert "unapproved runtime item/phase skip" in result.stderr
+        assert json.loads(receipt.read_text())["report"]["exit"] == 0
+    output = suite.parent / "all-skip-verdict.json"
+    invoke(suite, "compare", plan, *receipts, output, expected=1)
+    assert not output.exists()
