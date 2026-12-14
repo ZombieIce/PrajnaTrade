@@ -163,6 +163,53 @@ prajna-data diagnose --workspace "$ws" --event-version "$e" \
   tests/test_v2_capital.py -q` includes both standalone inputs, diagnostic
   restrictions, corruption and migration. No real local or network claim.
 
+## Standard Mainboard reference inventory
+
+Reuse a privately licensed daily `collection_id` and **independently approved**
+local share publications. No new source, data copy, catalog or automatic
+selection of the latest version. First verify current rights for **every**
+input. This operation makes no provider requests. Run as an operator:
+
+```bash
+inventory() {
+  prajna-data init-packs --workspace "$ws" --profile standard \
+    --daily-collection "$collection_id" \
+    --share-event-versions "$event_a" "$event_b" \
+    --share-report-versions "$report_b" "$@"
+}
+inventory --preview
+# Inspect both ordered shards, data kind, sources, grants, gaps and plan_id.
+inventory --execute --confirm-private-archive "$inventory_plan_id"
+# Publication is partial (exit 3). Retain standard_version for review.
+prajna-data init-packs --workspace "$ws" --standard-version "$standard_version" --offline
+```
+
+* The example has events for both shards and a reference report only for
+  the second. Omit either list if absent. Each ID must pin the exact daily
+  directory version of its shard, not a similar directory or an unbound
+  catalog report. One version per type per shard, reordered into daily order.
+  Duplicate, incompatible or damaged references fail (exit 2). The **outer**
+  approval applies to that full set only and confers no new data rights.
+* Only a content-addressed reference receipt is published. Check the
+  estimate and result on stderr, and JSON `plan.shards` for individual
+  gaps, declared licenses, event dates and reported field cutoffs. Counts
+  describe inventory, not effective, published or available shares at a
+  decision time. Daily first/last observations and status-only halts do not
+  establish historical coverage. Reported totals do not fill missing events.
+* Both publication and offline replay return **partial** (exit 3) even
+  with every share input present. No ETF component, automatic long-history
+  acquisition, reliable start, issuer verification, PIT, Build, Discovery or
+  Formal authority. This inventory is not the complete Standard profile.
+  Recheck all underlying versions and approvals with `--offline` or the
+  trusted `standard_references.read_standard_references(roots, standard_version,
+  allow_partial=True)` reader. It rejects implicit use, never repairs files
+  and never selects a new version. Restore exact missing evidence from backup.
+  For a new input, publish that input independently and approve a new set.
+* Reuses the daily range reader, share publication checks and immutable
+  pack receipt store; no new dependencies. Offline synthetic positive and
+  negative checks: `scripts/test.sh tests/test_v2_sourced_packs.py -q`. No
+  claim of live acquisition, licensed real local coverage or human acceptance.
+
 ## Existing trusted catalog
 
 Use an operator shell with the platform installed, outside Discovery. From

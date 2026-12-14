@@ -180,9 +180,9 @@ def initialize_events(roots, args, emit):
 
 def read_bound_report(root, version):
     """Reference metadata only. A legacy catalog snapshot has no directory-bound approval."""
-    meta, rows = read_field_version(root, version)
-    if "share_directory_version" not in meta:
+    if "share_directory_version" not in version_report(root, version):
         raise ValueError("Supply an independently approved --local-share-report version")
+    meta, rows = read_field_version(root, version)
     directory = meta["share_directory_version"]
     members, calendar = _directory(root, {"directory_version": directory, "data_kind": meta["data_kind"]})
     reference = _reference(meta, rows, meta["data_kind"], members, calendar)

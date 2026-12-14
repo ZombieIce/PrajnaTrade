@@ -57,7 +57,8 @@ def _compose(roots, collection, events, reports):
         "license": daily["retention"], "observation_coverage": daily["observation_coverage"],
         "first_observation": daily["first_observation"], "available_through": daily["available_through"],
         "missing_sessions": daily["missing_sessions"], "status_only_halts": daily.get("status_only_halts", 0),
-        "approval_scope": "references_only", "shards": list(shards.values()),
+        "range_unverified_halt_reference_rows": daily["range_unverified_halt_reference_rows"],
+        "approval_scope": "references_only", "share_counts": "inventory_only", "shards": list(shards.values()),
     }
     return {
         "scope": _SCOPE, "profile": "standard", "status": "partial", "data_kind": daily["data_kind"],

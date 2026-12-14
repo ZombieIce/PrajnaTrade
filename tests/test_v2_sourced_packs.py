@@ -397,7 +397,8 @@ def test_standard_composes_pinned_shards_without_publishing_new_market_data(tmp_
     assert second["report"]["missing_fields"] == ["circulating_a_shares", "total_market_cap"]
     assert second["report"]["missing_total_share_identities"] == 1
     assert second["events"]["missing_total_share_identities"] == 1
-    assert "15000" not in str(out) and "new-listing" not in str(out)
+    assert out["plan"]["share_counts"] == "inventory_only"
+    assert "'value':" not in str(out) and "new-listing" not in str(out)
     version = out["standard_version"]
     assert_hex(version)
     assert {p for p in set(root.rglob("*")) - before if p.is_file()} == {root / "pack_receipts" / version[:2] / version}
@@ -484,3 +485,51 @@ def test_standard_preserves_halts_and_absent_sources_and_never_promotes_partial_
     stored["plan"]["shards"].reverse()
     reordered = archive_pack_receipt(store, stored)
     _read_bundle(tmp_path, capsys, reordered, code=2)
+
+
+def test_standard_rejects_the_same_report_bytes_without_the_bound_approval(tmp_path, capsys):
+    import json
+    from hashlib import sha256
+
+    from prajna_core.contracts.schema import digest
+
+    key, versions = _board_versions(tmp_path, capsys)
+    bound = _share_input(tmp_path, capsys, versions[0], 0, report=True)
+    raw = (tmp_path / "local").read_bytes()
+    packet = json.loads(raw)
+    scope = {k: packet[k] for k in ("schema", "data_kind", "calendar", "securities", "units")}
+    source = {"source": packet["source"], "file": "local", "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+    catalog = tmp_path / "catalog"
+    catalog.write_text(json.dumps({
+        "schema": "pack-plan-v1", "data_kind": "synthetic",
+        "packs": {"universe": [{"scope_sha256": digest(scope), "sources": [source]}]},
+    }))
+    old = data_report(tmp_path, capsys, "init-packs", "--catalog", catalog, "--pack", "universe")
+    legacy = old["packs"]["universe"][0]["version_id"]
+    assert legacy != bound
+    opts = ("init-packs", "--daily-collection", key, "--preview", "--share-report-versions")
+    assert data_report(tmp_path, capsys, *opts, bound)["status"] == "planned"
+    data_report(tmp_path, capsys, *opts, legacy, code=2)
+    assert data_report(tmp_path, capsys, "version", "--version", legacy)["status"] == "recorded"
+
+
+def test_standard_partial_read_keeps_short_projections_serial(tmp_path, capsys, monkeypatch):
+    import pyarrow.parquet as pq
+
+    tables = _may()
+    tables[1]["bars"]["2024-05-07"]["rows"][0][2:12] = ["9"] * 4 + ["8", "", "", "3", "", "0"]
+    key, versions = _board_versions(tmp_path, capsys, tables, partial=True)
+    report = _share_input(tmp_path, capsys, versions[0], 0, report=True)
+    event = _share_input(tmp_path, capsys, versions[1], 1)
+    original = pq.ParquetFile.read
+    modes = []
+
+    def observed_read(reader, *args, **kwargs):
+        modes.append(kwargs.get("use_threads", True))
+        return original(reader, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", observed_read)
+    out = _publish_bundle(tmp_path, capsys, "--daily-collection", key, "--share-report-versions", report,
+                          "--share-event-versions", event)
+    assert _read_bundle(tmp_path, capsys, out["standard_version"]) == out
+    assert modes and not any(modes)
