@@ -12,8 +12,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if not __package__:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts import ci  # noqa: E402
 
@@ -22,6 +23,9 @@ MAX_BYTES = 16 * 1024 * 1024
 COLLECT = ("-m", "isolation", "--collect-only", "-q")
 RUN = ("-m", "isolation", "-n", "auto", "--maxprocesses=4", "--dist", "worksteal", "-q", "--durations=25")
 HEX = re.compile("[0-9a-f]{64}")
+PUBLIC_ITEM = re.compile(r"tests/(?:[a-z_0-9]+/)*test_[a-z_0-9]+\.py(?:::[A-Za-z_][A-Za-z_0-9]*)+")
+COLLECTION_SKIP_FILES = {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_decision_runtime_extra.py"}
+HOSTED_INSTALL = "pip-no-cache-v1"
 PHASES = ("setup", "call", "teardown")
 OUTCOMES = {"passed", "failed", "skipped"}
 ARMS = ("full", "0", "1")
@@ -49,10 +53,12 @@ def unique_map(items):
     return found
 
 
-def read(path):
+def read(path, *, expected_sha256=None):
     with path.open("rb") as handle:
         raw = handle.read(MAX_BYTES + 1)
     require(len(raw) <= MAX_BYTES, "oversized evidence")
+    if expected_sha256 is not None:
+        require(hashlib.sha256(raw).hexdigest() == expected_sha256, "history digest differs")
     return json.loads(raw, object_pairs_hook=unique_map)
 
 
@@ -70,6 +76,8 @@ def identity():
                                                   "GITHUB_WORKFLOW_SHA", "GITHUB_RUN_ID",
                                                   "GITHUB_RUN_ATTEMPT", "GITHUB_JOB")),
                 "incomplete hosted macOS identity")
+        require(os.getenv("CI_ISOLATION_INSTALL_PROFILE") == HOSTED_INSTALL,
+                "missing comparable cold install profile")
     exact = ci.evidence("mac")
     ci.verify_checkout(tested)
     return {
@@ -77,6 +85,9 @@ def identity():
         "tested": tested, "tree": ci.git("rev-parse", "HEAD^{tree}").strip(),
         "platform": sys.platform, "machine": platform.machine(),
         "os_release": platform.release(), "cpu_count": os.cpu_count(),
+        "mac_build": subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
+        if sys.platform == "darwin" else None,
+        "install_profile": os.getenv("CI_ISOLATION_INSTALL_PROFILE"),
         "python": exact["python"], "packages": exact["packages_sha256"],
         "workflow_files": exact["workflow_files"], "workflow": exact["workflow"],
         "runner_os": exact["os"], "runner_arch": exact["arch"],
@@ -91,12 +102,11 @@ def identity():
 def validate_collection(report):
     skips = report["collection_skips"]
     require(report["exit"] == 0 and report["errors"] == 0, "pytest collection or worker error")
-    require(set(skips) <= {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_decision_runtime_extra.py"}
+    require(set(skips) <= COLLECTION_SKIP_FILES
             and set(skips.values()) <= {"missing_ml4t"}, "unknown collection skip")
     require(type(report["inventory"]) is list, "invalid collected inventory")
     inventory = unique_map(report["inventory"])
-    require(len(inventory) >= 2 and all(HEX.fullmatch(ident) for ident in inventory),
-            "empty or invalid collected test IDs")
+    validate_inventory(inventory)
     return inventory
 
 
@@ -131,22 +141,48 @@ def split(inventory, durations):
     return [sorted(bucket) for bucket in bins]
 
 
-def collect(output):
+def history_weights(history, expected_sha256):
+    require(bool(history) == bool(expected_sha256), "history needs its pinned SHA256")
+    if history is None:
+        return {}
+    record = read(history, expected_sha256=expected_sha256)
+    weights = record["weights_us"]
+    require(record["schema"] == SCHEMA and record["scope"] in {"local-macos", "hosted-macos"}
+            and len(weights) == record["matched"] > 0 and all(
+                HEX.fullmatch(ident) and type(us) is int and 0 <= us <= 3 * MAX_PHASE_US
+                for ident, us in weights.items()
+            ), "invalid attributed history weights")
+    return {ident: max(1, us) for ident, us in weights.items()}
+
+
+def collect(output, history, history_sha256):
     context = identity()
+    weights = history_weights(history, history_sha256)
     report, _ = probe(COLLECT)
     inventory = validate_collection(report)
     ci.verify_checkout(context["tested"], after=True)
     write(output, {
         "schema": SCHEMA, "identity": context, "inventory": inventory,
-        "collection_skips": report["collection_skips"], "shards": split(inventory, {}),
+        "collection_skips": report["collection_skips"], "shards": split(inventory, weights),
+        "history_sha256": history_sha256, "known_weights": len(set(inventory) & set(weights)),
     })
+
+
+def validate_inventory(inventory):
+    require(isinstance(inventory, dict) and len(inventory) >= 2 and all(
+        HEX.fullmatch(ident) and (label == "redacted" or PUBLIC_ITEM.fullmatch(label))
+        for ident, label in inventory.items()
+    ), "empty or invalid collected test IDs")
 
 
 def validate_plan(manifest):
     require(manifest["schema"] == SCHEMA, "unknown experiment schema")
     inventory = manifest["inventory"]
+    validate_inventory(inventory)
+    require(set(manifest["collection_skips"]) <= COLLECTION_SKIP_FILES
+            and set(manifest["collection_skips"].values()) <= {"missing_ml4t"}, "invalid collection skip evidence")
     buckets = manifest["shards"]
-    require(isinstance(inventory, dict) and isinstance(buckets, list)
+    require(isinstance(buckets, list)
             and len(buckets) == 2 and all(isinstance(bucket, list) and bucket for bucket in buckets)
             and Counter([*buckets[0], *buckets[1]]) == Counter(list(inventory)),
             "shard plan is not a disjoint exhaustive inventory")
@@ -191,6 +227,7 @@ def validate_run(manifest, receipt, arm):
 def origin():
     return {name: os.getenv(key) for name, key in {
         "run": "GITHUB_RUN_ID", "attempt": "GITHUB_RUN_ATTEMPT", "job": "GITHUB_JOB",
+        "round": "CI_ISOLATION_ROUND",
     }.items()}
 
 
@@ -214,15 +251,18 @@ def run(plan, arm, output):
     validate_run(manifest, receipt, arm)
 
 
-def compare(plan, receipts, output):
+def compare(plan, receipts, output, expected_origin):
     manifest = read(plan)
     full, first, second = (read(path) for path in receipts)
     by_arm = [validate_run(manifest, item, arm) for item, arm in zip((full, first, second), ARMS, strict=True)]
     if manifest["identity"]["scope"] == "hosted-macos":
-        origins = [(item["origin"]["run"], item["origin"]["attempt"]) for item in (full, first, second)]
-        require(all(all(pair) for pair in origins) and len(set(origins)) == 1
-                and len({item["origin"]["job"] for item in (full, first, second)}) == 3,
-                "hosted reports must come from distinct jobs of one run and attempt")
+        origins = [tuple(item["origin"][name] for name in ("run", "attempt", "round"))
+                   for item in (full, first, second)]
+        jobs = [item["origin"]["job"] for item in (full, first, second)]
+        require(all(all(part is not None and part.isdecimal() for part in row) for row in origins)
+                and all(row == expected_origin for row in origins)
+                and all(isinstance(job, str) and job for job in jobs) and len(set(jobs)) == 3,
+                "hosted reports must match three jobs from the expected run/attempt/round")
     counts = {len(item["report"]["worker_collections"]) for item in (full, first, second)}
     require(len(counts) == 1, "parallel worker counts differ")
     require(set(by_arm[1]).isdisjoint(by_arm[2]) and by_arm[0] == {**by_arm[1], **by_arm[2]},
@@ -230,8 +270,11 @@ def compare(plan, receipts, output):
     weights = {ident: sum(row[2] for row in records)
                for ident, records in full["report"]["phases"].items()}
     slowest = sorted(weights, key=lambda ident: (-weights[ident], ident))[:20]
+    require(all(type(item["execution_us"]) is int and 0 < item["execution_us"] <= MAX_PHASE_US
+                for item in (full, first, second)), "invalid pytest process timing")
     write(output, {
         "schema": SCHEMA, "scope": manifest["identity"]["scope"], "identity": manifest["identity"],
+        "origin": {item["arm"]: item["origin"] for item in (full, first, second)},
         "matched": len(weights), "ids_sha256": ci.digest(list(weights)), "weights_us": weights,
         "execution_us": {item["arm"]: item["execution_us"] for item in (full, first, second)},
         "workers": counts.pop(), "collection_skips": manifest["collection_skips"],
@@ -246,6 +289,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     collect_args = commands.add_parser("collect")
     collect_args.add_argument("output", type=Path)
+    collect_args.add_argument("--history", type=Path)
+    collect_args.add_argument("--history-sha256")
     run_args = commands.add_parser("run")
     run_args.add_argument("plan", type=Path)
     run_args.add_argument("arm", choices=ARMS)
@@ -254,15 +299,19 @@ def main():
     compare_args.add_argument("plan", type=Path)
     compare_args.add_argument("receipts", type=Path, nargs=3)
     compare_args.add_argument("output", type=Path)
+    compare_args.add_argument("--expected-run")
+    compare_args.add_argument("--expected-attempt")
+    compare_args.add_argument("--expected-round")
     args = parser.parse_args()
     try:
         if args.command == "collect":
-            collect(args.output)
+            collect(args.output, args.history, args.history_sha256)
         elif args.command == "run":
             run(args.plan, args.arm, args.output)
         else:
-            compare(args.plan, args.receipts, args.output)
-    except (ValueError, TypeError, KeyError, OSError, subprocess.CalledProcessError) as error:
+            compare(args.plan, args.receipts, args.output,
+                    (args.expected_run, args.expected_attempt, args.expected_round))
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"isolation evidence rejected: {error if type(error) is ValueError else type(error).__name__}") from None
 
 

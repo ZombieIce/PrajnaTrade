@@ -1,4 +1,5 @@
 """Synthetic engineering controls; not native macOS acceptance."""
+import hashlib
 import json
 import os
 import shutil
@@ -85,7 +86,85 @@ def test_real_pytest_phases_and_shard_partition(suite):
     wrong["identity"]["python"] = "different interpreter"
     bad = suite.parent / "wrong.json"
     bad.write_text(json.dumps(wrong))
-    for last in (receipts[1], bad, suite.parent / "absent.json"):
+    mutations = {
+        "missing-collection": lambda case: case["report"]["worker_collections"].pop(),
+        "extra-phase": lambda case: next(iter(case["report"]["phases"].values())).append(
+            ["teardown", "passed", 1, None],
+        ),
+        "missing-execution": lambda case: case["report"]["phases"].pop(next(iter(case["report"]["phases"]))),
+        "nonpassing-job": lambda case: case["report"].update(exit=124),
+        "quiet-errors": lambda case: case["report"].update(errors=1),
+        "wrong-skip": lambda case: case["report"]["collection_skips"].update(
+            {"tests/test_ml4t_research_extra.py": "unknown"},
+        ),
+    }
+    malformed = []
+    for name, alter in mutations.items():
+        altered = json.loads(receipts[2].read_text())
+        alter(altered)
+        artifact = suite.parent / f"{name}.json"
+        artifact.write_text(json.dumps(altered))
+        malformed.append(artifact)
+    for last in (receipts[1], bad, suite.parent / "absent.json", *malformed):
         failure = suite.parent / "not-green.json"
         invoke(suite, "compare", plan, *receipts[:2], last, failure, expected=1)
         assert not failure.exists()
+
+
+def test_history_is_content_pinned_and_deterministic_for_new_cases(suite):
+    plan = suite.parent / "case-plan.json"
+    invoke(suite, "collect", plan)
+    inventory = json.loads(plan.read_text())["inventory"]
+    by_name = {name.split("::")[1]: ident for ident, name in inventory.items()}
+    history = suite.parent / "past.json"
+    history.write_text(json.dumps({
+        "schema": 1, "scope": "local-macos",
+        "weights_us": {by_name["test_a"]: 100, by_name["test_b"]: 1, by_name["test_c"]: 1},
+        "matched": 3,
+    }))
+    before = suite.parent / "bad-plan.json"
+    invoke(suite, "collect", before, "--history", history, "--history-sha256", "a" * 64, expected=1)
+    assert not before.exists()
+    digest = hashlib.sha256(history.read_bytes()).hexdigest()
+    output = suite.parent / "weighted.json"
+    invoke(suite, "collect", output, "--history", history, "--history-sha256", digest)
+    result = json.loads(output.read_text())
+    assert [len(bucket) for bucket in result["shards"]] == [1, 3]
+    assert result["shards"][0] == [by_name["test_a"]]
+    assert result["history_sha256"] == digest
+
+
+def test_setup_skip_and_teardown_failure_are_not_normalized_into_a_pass(suite):
+    fixture = suite / "tests" / "test_native.py"
+    with fixture.open("a") as stream:
+        stream.write(
+            "@pytest.fixture\n"
+            "def setup_skip():\n    pytest.skip('macOS bootstrap failure simulation')\n"
+            "def test_e(setup_skip):\n    assert False\n"
+            "@pytest.fixture\n"
+            "def teardown_error():\n    yield\n    raise RuntimeError('phase-failure-canary')\n"
+            "def test_f(teardown_error):\n    assert True\n"
+        )
+    subprocess.run(["git", "add", str(fixture)], cwd=suite, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-qm", "synthetic phase controls"],
+        cwd=suite, check=True,
+    )
+    plan = suite.parent / "phase-plan.json"
+    full = suite.parent / "phase-full.json"
+    invoke(suite, "collect", plan)
+    invoke(suite, "run", plan, "full", full, expected=1)
+    assert "phase-failure-canary" not in full.read_text()
+    ledger = json.loads(full.read_text())["report"]
+    inventory = json.loads(plan.read_text())["inventory"]
+    by_name = {name.split("::")[1]: ident for ident, name in inventory.items()}
+    skipped = ledger["phases"][by_name["test_e"]]
+    assert [row[:2] for row in skipped] == [["setup", "skipped"], ["teardown", "passed"]]
+    assert skipped[0][3] == ["pytest.skip", "macos_bootstrap"]
+    failed = ledger["phases"][by_name["test_f"]]
+    assert [row[:2] for row in failed] == [["setup", "passed"], ["call", "passed"], ["teardown", "failed"]]
+    assert ledger["exit"] != 0
+    result = suite.parent / "phase-result.json"
+    invoke(suite, "compare", plan, full, full, full, result, expected=1)
+    assert not result.exists()

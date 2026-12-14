@@ -2,15 +2,12 @@
 import hashlib
 import json
 import os
-import re
 from collections import defaultdict
 from pathlib import Path
 
 import pytest
 from scripts.ci import MISSING_ML4T, SKIP_REASONS
-
-PHASES = ("setup", "call", "teardown")
-PUBLIC_ITEM = re.compile(r"tests/(?:[a-z_0-9]+/)*test_[a-z_0-9]+\.py(?:::[A-Za-z_]\w*)+")
+from scripts.ci_isolation import COLLECTION_SKIP_FILES, PUBLIC_ITEM
 
 
 def item_identity(nodeid):
@@ -72,7 +69,7 @@ class Observer:
             reason = detail[-1] if isinstance(detail, tuple) else ""
             label = "missing_ml4t" if reason == MISSING_ML4T else "unknown"
             ident = report.nodeid
-            if ident not in {"tests/test_ml4t_research_extra.py", "tests/test_ml4t_decision_runtime_extra.py"}:
+            if ident not in COLLECTION_SKIP_FILES:
                 self.errors += 1
             elif ident in self.collect_skips:
                 if self.collect_skips[ident] != label:
