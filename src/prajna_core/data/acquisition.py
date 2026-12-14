@@ -72,11 +72,11 @@ def add_options(command, once, *, selected_etfs_only=False):
     return mode
 
 
-def acquire_selected_etfs(roots, args):
+def acquire_selected_etfs(roots, args, *, shared_budget=None):
     """Run the same source plan, then consume only its exact verified publication."""
     if any(v is not None for v in (args.source, args.license_reference, args.expect_data_kind, args.sha256)):
         raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
-    report = acquire_daily(roots, args)
+    report = acquire_daily(roots, args, shared_budget=shared_budget)
     if args.mode == "check-isolation":
         return report
     if report["status"] == "recorded":
@@ -238,9 +238,9 @@ def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None
         raise
 
 
-def acquire_daily(roots, args, *, board_range=None):
-    """A producer for exactly one daily shard, not Standard/Full completeness."""
-    return _acquire_daily(roots, args, write_receipt=True, board_range=board_range)
+def acquire_daily(roots, args, *, board_range=None, shared_budget=None):
+    """A producer for exactly one daily shard; only trusted callers share a source budget."""
+    return _acquire_daily(roots, args, write_receipt=True, board_range=board_range, shared_budget=shared_budget)
 
 
 def read_acquired_daily(roots, args, *, board_range=None):
@@ -275,20 +275,24 @@ def read_minimal_etf_handoff(roots, version):
         raise ValueError("Expected an approved Minimal ETF acquisition") from exc
 
 
-def _acquire_daily(roots, args, *, write_receipt, board_range):
+def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, plan_archive_permission, report, args)
     if args.mode == "preview":
         return report
     if args.mode == "check-isolation":
-        if license_info or plan["fixture_sha256"]:
+        if license_info or plan["fixture_sha256"] or shared_budget is not None:
             raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
         return collect_sdk(roots, report, probe=True)
+    if shared_budget is not None and args.mode == "execute" and not license_info:
+        return {**report, "status": "partial", "reason": "archive_permission_required"}
     request_id = digest({"plan": plan, "license": license_info})
     successful_requests = None
     compatible_directory_depths = None
     cached = None
+    inspected = None
+    collected = None
     if license_info:
         cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id)
     if cached:
@@ -307,14 +311,23 @@ def _acquire_daily(roots, args, *, write_receipt, board_range):
         if plan["fixture_sha256"]:
             raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
         else:
-            transfer = collect_sdk(roots, report)
+            if shared_budget is None:
+                transfer = collect_sdk(roots, report)
+            else:
+                def verify_capture(raw, requests):
+                    nonlocal inspected, collected
+                    collected = datetime.now(legacy_v1.CN_TZ).isoformat()
+                    inspected = _inspect(plan, raw, collected, successful_requests=requests, board_range=board_range)
+
+                transfer = collect_sdk(roots, report, shared_budget=shared_budget, verify_capture=verify_capture)
             if transfer is None:
                 return report
             raw, successful_requests, compatible_directory_depths = transfer
-        collected = datetime.now(legacy_v1.CN_TZ).isoformat()
-    candidate, coverage, directory_depth = _inspect(
-        plan, raw, collected, successful_requests=successful_requests, board_range=board_range
-    )
+        if collected is None:
+            collected = datetime.now(legacy_v1.CN_TZ).isoformat()
+    if inspected is None:
+        inspected = _inspect(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
+    candidate, coverage, directory_depth = inspected
     # Given the verified total, a stock directory depth fixes the exact
     # calendar/directory/all-A schedule. ETF has only one planned schedule.
     # The sanitizer's depths already account for every accepted marker, not
@@ -376,7 +389,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range):
         version_id=version["version_id"],
         **binding,
     )
-    if not write_receipt:
+    if not write_receipt or (shared_budget is not None and cached):
         return report
     # Transient worker observations are display-only, including on a
     # licensed publication. They are neither evidence nor a stored receipt.

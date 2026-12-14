@@ -18,6 +18,30 @@ from prajna_core.contracts.schema import canonical_json
 ETF_ATTEMPT_SECONDS = 35
 MAIN_BOARD_COMMAND_SECONDS = 180
 _RETRY_DELAY_SECONDS = 1
+_SHARED_PROTOCOL_INVALID = "source_budget_protocol_invalid"
+_SHARED_INVALID_ENVELOPE = {
+    AcquisitionIssue.WORKER_INCOMPLETE, AcquisitionIssue.WORKER_ENVELOPE_INVALID,
+    AcquisitionIssue.WORKER_COUNT_INVALID, AcquisitionIssue.WORKER_TRANSFER_REJECTED,
+}
+_BEFORE_DATA_FAILURES = {"non_public_resolution", "isolation_unavailable", "sdk_pin_required"}
+_ZERO_COUNT_PHASES = {
+    "isolation_unavailable": {None, "resolve_connect"},  # Bootstrap or sandbox setup.
+    "non_public_resolution": {"resolve_connect"},
+    "sdk_pin_required": {"resolve_connect"},  # SDK pin is checked before login.
+    "disconnected": {"resolve_connect", "login"},
+    "source_rejected": {"resolve_connect", "login"},
+    "socket_timeout": {"resolve_connect", "login"},
+    "timeout": {"resolve_connect", "login"},
+    "source_query_bound": {"login"},
+    "rate_limit": {"login"},
+    "source_policy_stop": {"login"},
+    "response_too_large": {"login"},
+    "worker_failure": {None, "resolve_connect", "login"},
+}
+_ZERO_COUNT_TERMINAL_ERRORS = {
+    "timeout", "socket_timeout", "source_query_bound", "rate_limit", "source_policy_stop",
+    "response_too_large", "worker_failure",
+}
 
 _FAILURES = {
     "non_public_resolution",
@@ -84,11 +108,13 @@ def _call_paths(plan):
     ]
 
 
-def _progress_summary(stderr, plan, query_limit, final_count=None):
+def _progress_summary(stderr, plan, query_limit, final_count=None, *, governed=False):
     """Summarize progress, attribution and compatible directory depth privately."""
     unavailable = {"last_observation": None}
     rejected = unavailable, False, frozenset()
     if not isinstance(stderr, bytes) or len(stderr) > _MAX_PROGRESS_BYTES:
+        return rejected
+    if governed and stderr and not stderr.endswith(b"\n"):
         return rejected
     if final_count is not None and final_count > query_limit:
         return rejected
@@ -106,6 +132,8 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
     for line in stderr.split(b"\n")[:-1]:
         match = _PROGRESS_RE.fullmatch(line)
         if match is None:
+            if governed:
+                return rejected
             continue
         name, page, started = match.groups()
         role, page, started = name.decode("ascii"), int(page), int(started)
@@ -122,6 +150,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or (observed and started < observed[-1])
                 or (final_count is not None and started != final_count)
                 or not any(len(path) >= started for path in paths)
+                or (governed and startup != ["resolve_connect", "login"])
             ):
                 return rejected
             summary["terminal_observation"] = entry
@@ -133,6 +162,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None):
                 or observed
                 or role in startup
                 or (role == "resolve_connect" and startup)
+                or (governed and role == "login" and startup != ["resolve_connect"])
             ):
                 return rejected
             startup.append(role)
@@ -264,6 +294,33 @@ def _probe(request):
     }
 
 
+def _governed_error(response, plan, progress):
+    error, count = response["error"], response["requests"]
+    extra = response.keys() - {"error", "requests"}
+    if error == "invalid_page":
+        site = progress["last_observation"]
+        if extra != {"page_issue"} or not site or not _page_issue_matches(response["page_issue"], site, plan["asset"]):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    elif extra and (
+        extra != {"transport_disconnected"} or error != "disconnected" or response["transport_disconnected"] is not True
+    ):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    if count == 0:
+        marker = progress["last_observation"]
+        phase = marker["role"] if marker is not None else None
+        ended_collection = "terminal_observation" in progress
+        if (
+            phase not in _ZERO_COUNT_PHASES.get(error, ())
+            or (ended_collection and error not in _ZERO_COUNT_TERMINAL_ERRORS)
+            or (extra == {"transport_disconnected"} and phase != "login")
+        ):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    elif error in _BEFORE_DATA_FAILURES:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if error in {"invalid_calendar", "no_open_session"} and count != 1:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+
+
 def _attempt(request, query_limit):
     plan = request["plan"]
     try:
@@ -283,9 +340,23 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
-    progress, proven, directory_depths = _progress_summary(result.stderr, plan, query_limit, count)
+    governed = "data_query_limit" in request
+    if governed:
+        pairs = json.loads(header, object_pairs_hook=list)
+        if count > query_limit or sum(key == "requests" for key, _ in pairs) != 1:
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+        if len(pairs) != len(response):
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
+    progress, proven, directory_depths = _progress_summary(
+        result.stderr, plan, query_limit, count, governed=governed,
+    )
+    if governed and (not directory_depths or (count > 0 and not proven)):
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     error = response.get("error")
-    if isinstance(error, str) and error in _FAILURES and not raw:
+    governed_stop = governed and error in ("source_query_bound", "timeout")
+    if isinstance(error, str) and (error in _FAILURES or governed_stop) and not raw:
+        if governed:
+            _governed_error(response, plan, progress)
         issue = response.get("page_issue")
         if error == "invalid_page" and proven:
             last = progress["last_observation"]
@@ -301,6 +372,8 @@ def _attempt(request, query_limit):
             and len(json.loads(header, object_pairs_hook=list)) == len(response)
         )
         return error, None, count, progress, broken_stream
+    if governed and count == 0:
+        raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     if not raw or type(response.get("size")) is not int or response != {
         "size": len(raw),
         "sha256": sha256(raw).hexdigest(),
@@ -316,8 +389,38 @@ def _attempt(request, query_limit):
     return None, (raw, count, directory_depths), count, progress, False
 
 
-def collect_sdk(roots, report, *, probe=False):
-    """Return the verified bytes and private attempt metadata, or a probe verdict."""
+def collect_sdk(roots, report, *, probe=False, shared_budget=None, verify_capture=None):
+    """Return verified bytes; an optional trusted caller can share one serial source budget."""
+    if shared_budget is None:
+        if verify_capture is not None:
+            raise ValueError("Capture verification inside a source lease requires a shared budget")
+        return _collect_sdk(roots, report, probe=probe, shared_budget=None)
+    if probe:
+        raise ValueError("An isolation probe is not a shared source attempt")
+    if verify_capture is None:
+        raise ValueError("A shared source lease requires semantic capture verification")
+    with shared_budget.source_slot() as acquired:
+        if not acquired:
+            report.update(status="partial", reason="shared_source_busy", attempts=0, source_progress=[])
+            return None
+        transfer = _collect_sdk(roots, report, probe=False, shared_budget=shared_budget)
+        if transfer is not None:
+            try:
+                verify_capture(transfer[0], transfer[1])
+            except AcquisitionRejected as error:
+                if error.issue != AcquisitionIssue.WORKER_COUNT_INVALID:
+                    raise
+                # Freeze the source stop before releasing the active slot.
+                shared_budget.stop(_SHARED_PROTOCOL_INVALID)
+                report.update(status="partial", reason=_SHARED_PROTOCOL_INVALID, requests=None)
+                report["source_progress"][-1] = {
+                    "attempt": report["attempts"], "outcome": _SHARED_PROTOCOL_INVALID, "last_observation": None,
+                }
+                return None
+        return transfer
+
+
+def _collect_sdk(roots, report, *, probe, shared_budget):
     deadline = (
         time.monotonic() + MAIN_BOARD_COMMAND_SECONDS
         if not probe and report["plan"]["asset"] == "stock"
@@ -359,13 +462,35 @@ def collect_sdk(roots, report, *, probe=False):
         report["source_progress"] = []
         report["attempts"] = 0
         error = "timeout"
+        query_limit = report["estimate"]["max_pages_per_attempt"]
         for attempt in (1, 2):
-            if deadline is not None and time.monotonic() >= deadline:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                if shared_budget is not None:
+                    shared_budget.stop("timeout")
                 break
+            if shared_budget is not None:
+                if refusal := shared_budget.reserve(query_limit):
+                    # An unaffordable next attempt cannot erase the observed previous failure.
+                    if not report["attempts"]:
+                        error = refusal
+                    break
+                native_limit = deadline if deadline is not None else now + ETF_ATTEMPT_SECONDS
+                request.update(deadline=min(native_limit, shared_budget.deadline), data_query_limit=query_limit)
             report["attempts"] = attempt
-            error, transfer, count, progress, broken_stream = _attempt(
-                request, report["estimate"]["max_pages_per_attempt"]
-            )
+            try:
+                error, transfer, count, progress, broken_stream = _attempt(request, query_limit)
+            except KeyboardInterrupt:
+                if shared_budget is not None:
+                    shared_budget.stop("cancelled")
+                raise
+            except AcquisitionRejected as exc:
+                if shared_budget is None or exc.issue not in _SHARED_INVALID_ENVELOPE:
+                    raise
+                # Do not use or refund an unverified count, even on an error reply.
+                error, transfer, count, progress, broken_stream = (
+                    _SHARED_PROTOCOL_INVALID, None, None, {"last_observation": None}, False,
+                )
             report["source_progress"].append(
                 {
                     "attempt": attempt,
@@ -379,10 +504,18 @@ def collect_sdk(roots, report, *, probe=False):
             )
             if not error:
                 return transfer
+            if shared_budget is not None and error in {
+                "rate_limit", "source_policy_stop", "timeout", "socket_timeout",
+                "source_query_bound", _SHARED_PROTOCOL_INVALID,
+            }:
+                shared_budget.stop(error)
+                break
             retry = error in {"disconnected", "timeout"} if deadline is None else broken_stream
             if attempt >= report["estimate"]["attempt_limit"] or not retry:
                 break
             if deadline is not None and deadline - time.monotonic() <= _RETRY_DELAY_SECONDS:
+                break
+            if shared_budget is not None and shared_budget.available(query_limit, delay=_RETRY_DELAY_SECONDS):
                 break
             time.sleep(_RETRY_DELAY_SECONDS)
         report.update(
