@@ -305,8 +305,8 @@ class FixtureLoopback:
         thread.start()
         try:
             options = {**kwargs, "pass_fds": (*kwargs.get("pass_fds", ()), child.fileno())}
-            return self.popen([sys.executable, "-I", "-B", self.worker_file, str(child.fileno()),
-                               self.scenarios[index]], **options)
+            return self.popen([sys.executable, "-I", "-S", "-B", self.worker_file, str(child.fileno()),
+                               self.scenarios[index], argv[-1]], **options)
         finally:
             child.close()
 

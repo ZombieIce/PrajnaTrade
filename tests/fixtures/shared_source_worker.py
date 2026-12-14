@@ -10,13 +10,17 @@ import os
 import socket
 import sys
 import time
+from importlib.util import module_from_spec, spec_from_file_location
 from types import SimpleNamespace
-
-from prajna_core.adapters import baostock_worker as worker
 
 
 def main():
     fd, scenario = int(sys.argv[1]), sys.argv[2]
+    # Pin the exact native worker used by the parent, whether the parent
+    # runs from an installed wheel, an editable install, or a source checkout.
+    spec = spec_from_file_location("shared_fixture_native_worker", sys.argv[3])
+    worker = module_from_spec(spec)
+    spec.loader.exec_module(worker)
     kernel_socket = socket.socket(fileno=fd)
     real_read = kernel_socket.recv
 
