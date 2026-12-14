@@ -96,6 +96,10 @@ def share(root, capsys, shard, kind, issue=None):
     else:
         packet = json.loads((EXAMPLES / "init-packs/universe.json").read_bytes())
         packet["calendar"] = {day: ["SSE", "SZSE"]}
+        if issue in ("same_share_source", "same_share_source_case"):
+            packet["source"] = json.loads((EXAMPLES / "capital-synthetic.json").read_bytes())["source"]
+            if issue.endswith("_case"):
+                packet["source"] = packet["source"].upper()
         packet["units"] = {"total_shares": "shares"}
         packet["securities"] = {
             symbol: {**item, "listing": LISTING, "board": "main", "security_type": "stock",
@@ -123,11 +127,24 @@ def etf_price(root, capsys, issue):
         [day, str(int(day in (dates if issue == "calendar" else OPEN)))] for day in DAYS
     ])
     row = packet["bars"][fund]["rows"][0]
-    packet["bars"] = {fund: {**packet["bars"][fund], "rows": [[day, *row[1:]] for day in dates]}}
-    packet["directory"] = {fund: packet["directory"][fund]}
+    funds = ("--symbol", fund[3:])
+    prices = {fund: {**packet["bars"][fund], "rows": [[day, *row[1:]] for day in dates]}}
+    if issue == "etf_one_halt":
+        prices[fund]["rows"][1] = [dates[1], fund, "", "", "", "", "", "0", "0", "3", "0"]
+    directory = {fund: packet["directory"][fund]}
+    if issue in ("late_listed_etf", "status_only_etf"):
+        second = "sh.513300"
+        funds += ("--symbol", second[3:])
+        directory[second] = packet["directory"][second]
+        prices[second] = packet["bars"][second]
+        if issue == "late_listed_etf":
+            directory[second]["rows"][0][2] = "2024-05-09"
+            prices[second]["rows"] = []
+        else:
+            prices[second]["rows"] = [[day, second, "", "", "", "", "", "0", "0", "3", "0"] for day in OPEN]
+    packet["bars"], packet["directory"] = prices, directory
     raw, checksum = file_input(root, "ETF", packet)
-    args = ("minimal-etf", "--symbol", fund[3:], "--start", DAYS[0], "--end", DAYS[-1],
-            "--synthetic-sha256", checksum)
+    args = ("minimal-etf", *funds, "--start", DAYS[0], "--end", DAYS[-1], "--synthetic-sha256", checksum)
     plan = data_report(root, capsys, *args, "--preview")
     result = data_report(root, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"],
                          *LICENSE, "--synthetic-sdk", raw)
@@ -145,8 +162,9 @@ def selected(root, capsys, issue=None):
                    "--share-event-versions", *events, *share_args), code=3)
     etf = etf_price(root, capsys, issue)
     prices = ("--etf-price-versions", etf) if issue != "no_etf" else ()
+    etfs = ("511260", "513300") if issue in ("late_listed_etf", "status_only_etf") else ("511260",)
     chosen = commit(root, capsys, ("init-packs", "--stock-reference", stock["standard_version"],
-                    "--etf-symbols", "511260", *prices), code=3)
+                    "--etf-symbols", *etfs, *prices), code=3)
     return chosen["selected_standard_version"], [d["version_id"] for d in shards], events, reports, etf
 
 
@@ -154,7 +172,7 @@ def handoff(reference, kind="synthetic"):
     return ("init-packs", "--publish-standard", reference, "--expect-data-kind", kind)
 
 
-@pytest.mark.parametrize("issue", [None, "known_halt"])
+@pytest.mark.parametrize("issue", [None, "known_halt", "etf_one_halt"])
 def test_governed_handoff_preserves_licensed_typed_versions_and_exact_halt_boundary(tmp_path, capsys, issue):
     reference, board_ids, events, reports, etf = selected(tmp_path, capsys, issue)
     args = handoff(reference)
@@ -174,6 +192,9 @@ def test_governed_handoff_preserves_licensed_typed_versions_and_exact_halt_bound
     assert [item["report_version"] for item in plan["stock_shards"]] == reports
     assert [item["version_id"] for item in plan["etf_prices"]] == [etf]
     assert sum(s["status_only_halts"] for s in plan["stock_shards"]) == int(issue == "known_halt")
+    fund = plan["etf_prices"][0]["etf_coverage"]["511260"]
+    assert fund == {"in_scope_sessions": len(OPEN), "settled_quotes": len(OPEN) - int(issue == "etf_one_halt"),
+                    "status_only_halts": int(issue == "etf_one_halt")}
     version = result["standard_handoff_version"]
     offline = ("init-packs", "--standard-handoff-version", version, "--expect-data-kind", "synthetic", "--offline")
     assert data_report(tmp_path, capsys, *offline) == result
@@ -233,6 +254,8 @@ def test_standard_clock_and_historical_delisting_stay_observational(tmp_path, ca
     assert late["event"]["source_assurance"] == "declaration_only"
     assert late["reported_reference"]["source_assurance"] == "declaration_only"
     assert not late["reported_reference"]["decision_input"] and not late["reported_reference"]["independence_verified"]
+    assert late["reported_reference"]["declared_sources_distinct"]
+    assert late["reported_reference"]["same_declared_grant"]
     assert result["plan"]["structural_coverage_start"] == OPEN[0] and result["reliable_start"] is None
     # #223 diagnostics are per underlying exact version, not a new decision capability.
     quote = data_report(tmp_path, capsys, "diagnose", "--version", board_ids[0], "--symbols", "600083",
@@ -242,3 +265,24 @@ def test_standard_clock_and_historical_delisting_stay_observational(tmp_path, ca
     data_report(tmp_path, capsys, "build-daily", "--version", result["standard_handoff_version"],
                 "--symbols", "000066", "--fields", "close", "--start", OPEN[0], "--end", OPEN[1],
                 "--as-of", "2024-04-30T18:00:00+08:00", code=2)
+
+
+@pytest.mark.parametrize("issue, reason", [
+    ("late_listed_etf", "etf_no_in_scope_sessions"),
+    ("status_only_etf", "etf_no_settled_quote"),
+    ("same_share_source", "same_declared_share_source"),
+    ("same_share_source_case", "same_declared_share_source"),
+])
+def test_strict_handoff_refuses_pooled_etf_evidence_and_same_declared_share_origin(tmp_path, capsys, issue, reason):
+    reference, *_ = selected(tmp_path, capsys, issue)
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    result = data_report(tmp_path, capsys, *handoff(reference), "--preview", code=3)
+    gap = next(gap for gap in result["gaps"] if gap["code"] == reason)
+    if issue in ("late_listed_etf", "status_only_etf"):
+        assert gap["symbol"] == "513300"
+        assert gap["status_only_halts"] == (len(OPEN) if issue == "status_only_etf" else 0)
+        assert gap["settled_quotes"] == 0
+    else:
+        assert gap["same_declared_grant"]
+    assert "standard_handoff_version" not in result
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before

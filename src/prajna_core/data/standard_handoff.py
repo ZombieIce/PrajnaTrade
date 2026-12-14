@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 
 from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_package import daily_units, package_instant
 from prajna_core.data.market_versions import (
     archive_pack_receipt,
@@ -65,9 +66,9 @@ def _audit_daily(root, version_id, kind, gaps):
         ]
         if days:
             active[member["symbol"]] = sorted(days)
-    missing = Counter()
+    missing, settled_quotes, status_only = Counter(), Counter(), Counter()
     observed, clocks, instants = set(), {}, {}
-    halts = 0
+    _, settled_through = settlement_bound(meta["collected_at"])
     for code, days in active.items():
         for day in days:
             row = actual.get((day, code))
@@ -79,11 +80,13 @@ def _audit_daily(root, version_id, kind, gaps):
                     _latest(status, flag, clocks, instants)
             if row is None:
                 if status.get("suspended") is True:
-                    halts += 1
+                    status_only[code] += 1
                 else:
                     missing["daily"] += 1
                 continue
-            observed.add(day)
+            if day <= settled_through:
+                observed.add(day)
+                settled_quotes[code] += 1
             for field in fields:
                 if row.get(field) is None:
                     missing[field] += 1
@@ -99,10 +102,24 @@ def _audit_daily(root, version_id, kind, gaps):
         "collected_at": meta["collected_at"], "units": meta["units"],
         "clock_basis": "actual_receipt_only", "last_evidence_at": {k: v.isoformat() for k, v in clocks.items()},
         "first_observation": min(observed, default=None), "last_observation": max(observed, default=None),
-        "status_only_halts": halts, "identities": len(rows["securities"]),
+        "status_only_halts": sum(status_only.values()), "identities": len(rows["securities"]),
         "active_identities": len(active),
         "dated_delisting_identities": sum(bool(member["delisting"]) for member in rows["securities"]),
     }
+    if kind == "etf":
+        funds = {}
+        for member in rows["securities"]:
+            symbol = member["symbol"]
+            counts = {
+                "in_scope_sessions": len(active.get(symbol, ())), "settled_quotes": settled_quotes[symbol],
+                "status_only_halts": status_only[symbol],
+            }
+            if not counts["in_scope_sessions"]:
+                gaps.append({"code": "etf_no_in_scope_sessions", "version_id": version_id, "symbol": symbol, **counts})
+            elif not counts["settled_quotes"]:
+                gaps.append({"code": "etf_no_settled_quote", "version_id": version_id, "symbol": symbol, **counts})
+            funds[symbol] = counts
+        evidence["etf_coverage"] = funds
     return evidence, calendar, active
 
 
@@ -140,6 +157,14 @@ def _shares(root: Path, shard, active, gaps):
         })
         if verified["directory_version"] != directory:
             raise ValueError("Wrong reported share-reference directory")
+        if event_info is not None:
+            distinct = event_info["source"].casefold() != verified["source"].casefold()
+            same_grant = event_info["license"] == verified["license"]
+            evidence["reported_reference"].update(declared_sources_distinct=distinct, same_declared_grant=same_grant)
+            if not distinct:
+                gaps.append({"code": "same_declared_share_source", "version_id": directory,
+                             "event_version": event_info["event_version"], "report_version": report_version,
+                             "same_declared_grant": same_grant})
         present = {
             row["symbol"] for row in observations if row["field"] == "total_shares"
             and row["date"] in active.get(row["symbol"], ()) and row["value"] > 0

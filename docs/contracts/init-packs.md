@@ -360,12 +360,19 @@ prajna-data init-packs --workspace "$ws" --standard-handoff-version "$h" \
   quotes or flags, or missing observed stock OHLCV, amount, previous close
   or turnover (ETF has no turnover), block. Zero is not missing. There is
   no interpolation, supply switching or silent reuse of a different version.
+  Check each ETF separately: no in-scope sessions or no settled observed
+  quotes for even one selected ETF blocks publication, even if another
+  fund has full observations. Whole-window status-only halt evidence stays
+  status-only, never a quote supplied by a peer.
 * Per stock shard independently verify original total-share events effective
   no later than each eligible security's first in-scope session, and
   separate reported total-share reference observations for the eligible
   identities in the pinned calendar. A declared unit or later-only event
-  is insufficient. This checks that the two input types are present and
-  correctly bound; it does not construct historical share counts, validate
+  is insufficient. Identical declared event and report sources (including
+  case variations) block publication. Separate declarations do not prove
+  independent providers or entitlement; shared declared grants remain
+  disclosed. This checks that the two input types are present and correctly
+  bound; it does not construct historical share counts, validate
   actual issuer publication time or warrant revision completeness. The
   reference does not substitute for events or become a market-cap input.
 * An incomplete input returns `partial` (exit 3), with reasons and **no**
