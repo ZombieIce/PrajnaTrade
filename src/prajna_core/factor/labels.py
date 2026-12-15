@@ -88,7 +88,7 @@ def _receipt(item):
     return normalized
 
 
-def _opening(value, day, bound):
+def opening_status(value, day, bound):
     ready = None
     if bound is not None:
         value = _receipt(value)
@@ -138,7 +138,7 @@ def _assets(request, days, bound):
     for asset, values in states.items():
         if not isinstance(values, list) or len(values) != len(days):
             raise ValueError("Expected one opening status per Discovery session")
-        openings[asset] = [_opening(v, day, bound) for v, day in zip(values, days, strict=True)]
+        openings[asset] = [opening_status(v, day, bound) for v, day in zip(values, days, strict=True)]
     return assets, openings
 
 

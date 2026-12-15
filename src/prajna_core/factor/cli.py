@@ -5,6 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.factor import fixed, fixed_fit
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -20,6 +21,9 @@ from prajna_core.factor.registry import (
 from prajna_core.factor.shapes import cross_section, shape_preview
 from prajna_core.workspace import resolve_workspace
 
+_FIXED = {"authorize-fixed": fixed.authorize, "evaluate-fixed": fixed.evaluate,
+          "register-open-fixture": fixed_fit.register, "authorize-fit": fixed_fit.authorize,
+          "fit-fixed": fixed_fit.evaluate}
 _SELECTION = ("resolve", "start", "expression", "prepare-python", "python")
 
 
@@ -46,6 +50,8 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command in _FIXED:
+        return _FIXED[args.command](roots, args)
     if args.command == "resume":
         return resume_study(roots, args.study, strategy_id=args.for_strategy)
     selection = {"strategy_id": args.for_strategy, "namespace": args.scope}
@@ -78,6 +84,26 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    for action in _FIXED:
+        parser_fixed = commands.add_parser(action, allow_abbrev=False)
+        parser_fixed.register("action", None, SingleSourceOption)
+        parser_fixed.add_argument("--workspace")
+        for name in ("for-strategy", "study", "name", "cycle"):
+            parser_fixed.add_argument("--" + name, required=True)
+        if action == "authorize-fixed":
+            parser_fixed.add_argument("--symbol", required=True)
+            parser_fixed.add_argument("--session", required=True)
+            parser_fixed.add_argument("--expires-at", required=True)
+            parser_fixed.add_argument("--environment-lock")
+        else:
+            parser_fixed.add_argument("--grant", required=True)
+        if action == "register-open-fixture":
+            parser_fixed.add_argument("--fixture", required=True, metavar="JSON")
+        if action == "authorize-fit":
+            parser_fixed.add_argument("--fixture-version", required=True)
+            parser_fixed.add_argument("--fit-session", required=True)
+            parser_fixed.add_argument("--horizons", required=True, metavar="JSON")
+            parser_fixed.add_argument("--benchmark")
     labels = commands.add_parser("labels", allow_abbrev=False)
     labels.register("action", None, SingleSourceOption)
     labels.add_argument("--workspace")

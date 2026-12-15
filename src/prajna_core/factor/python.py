@@ -87,3 +87,10 @@ def run_python(roots, resolved, environment_lock, sample):
         **_binding(resolved, environment.key), "window_digest": digest(window),
         "session": window["sessions"][-1], "history": history, "value": value,
     }
+
+
+def verify_python_binding(roots, resolved, environment_lock):
+    """Check the exact environment *before* granting a data read; runner rechecks on use."""
+    environment = ComputeEnvironment(roots.root, sha256_text(environment_lock, "environment lock"), "factor_compute")
+    _source(resolved, environment).verified_library()
+    return _binding(resolved, environment.key)["execution_id"]
