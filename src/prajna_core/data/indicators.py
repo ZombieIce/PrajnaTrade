@@ -145,3 +145,5 @@ def explain_indicators(report, identities, calendar, args, *, data_root):
     return {**report, "scope": "historical_indicators", "formula_version": "cn-indicators-v1",
             "definitions": definitions, "f9_assessed": False,
             "filings": {k: v for k, v in filings.items() if k != "symbols"} if filings else None}
+
+# Isolated #327 code selection fixture.
