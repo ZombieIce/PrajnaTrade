@@ -33,7 +33,10 @@ may run it (see below).
 
 4. `expression --factor NAME [--version SHA] [--parameters JSON]` plans
    [Expression v1](../../../docs/contracts/factor-expression.md). Report
-   the bound operators and inclusive history. For
+   the bound operators and inclusive history. For composite Asset expressions,
+   inspect `plan.upstream` and supply exactly `plan.inputs`. Upstream names
+   or aliases must be pinned by SHA; never substitute the latest version.
+   This is a synthetic preview, not authorized first calculation. For
    [returns, momentum and reversal](../../../docs/contracts/factor-returns.md)
    or [trend, breakout and downside risk](../../../docs/contracts/factor-trend.md)
    use `--scope builtin`, positive `days` and the correct stock or ETF field.

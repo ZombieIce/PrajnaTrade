@@ -84,7 +84,11 @@ Use `prajna-data read-build --workspace <outer> --build <build_id>` only
 for that list or a narrower selection. Report missing or corrupt evidence;
 never select a different version as a fallback. Do not send operator rows,
 IDs or paths to Discovery. A read list is not a research authorization or
-a quality verdict. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
+a quality verdict. For a **cross-shard ETF review**, use the exact
+`--etf-handoff-version` instead of `--version`. Recheck current full archive
+authority and repeat its scope, kind, reference, `--purpose review`, field
+grant and time ceiling on **both** commands. Do not backdate receipts or
+start a cycle. See the [offline walkthrough](../../../docs/contracts/daily-build.md).
 
 For **private daily market storage**, start with `prajna-data storage space
 --workspace <outer>`. Report protected and reclaimable bytes and affected
