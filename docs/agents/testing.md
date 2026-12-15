@@ -30,7 +30,7 @@ cross-cut/missing-session labels), and `tests/test_discovery_workspace.py`
 invariance, marked `isolation`). `tests/test_ml4t_research_extra.py` cleanly skips
 without optional dependencies and constructs a native ML4T DataFeed when
 `.[ml4t]` is installed. `.github/workflows/ml4t-research.yml` runs
-`scripts/test.sh fast` with `.[test,ml4t]`; the existing base and macOS isolation
+`scripts/ci.py ml4t` via the test shell with `.[test,ml4t]`; the existing base and macOS isolation
 jobs cover the no-extra and real-kernel boundaries respectively.
 
 For #220, `tests/test_workspace_setup.py` installs a synthetic offline wheel
@@ -74,7 +74,8 @@ PYTHONPATH=src python -m pytest -q tests/test_acceptance_cli.py
 [CI](../../.github/workflows/tests.yml) splits the suite across parallel jobs:
 `pytest (fast, ubuntu)` runs `-m "not isolation"` with `pytest-xdist` on Linux,
 `pytest (isolation, macos)` runs `-m isolation` with `pytest-xdist` on macOS,
-and `ruff` runs on Linux. Run the relevant CLI tests first for local iteration.
+and `ruff` runs on Linux. See the [impact selector and full fallback](ci.md)
+for integration feature PRs. Run the relevant CLI tests first for local iteration.
 If a provider test raises `PermissionError` while binding a loopback HTTP
 server, run that test on the host or use the full CI result for the same commit.
 

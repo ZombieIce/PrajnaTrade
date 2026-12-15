@@ -70,17 +70,19 @@ def exact_fixture_env(**settings):
     return {**{key: value for key, value in os.environ.items() if key not in refused}, **settings}
 
 
-def test_all_commits_and_consumers_in_shadow_plan(tmp_path, candidate):
+def test_all_commits_and_consumers_in_active_plan(tmp_path, candidate):
     env = candidate("README.md", "tests/test_v2_factor_trend.py")
     decision = plan(tmp_path, env)
     assert decision["tested"] == env["GITHUB_SHA"] != decision["head"]
     assert decision["base"] == env["CI_BASE"]
-    assert decision["eligible"] and decision["execute"] == "full"
+    assert decision["eligible"] and decision["execute"] == "selected"
     assert set(decision["changes"]) == {"README.md", "tests/test_v2_factor_trend.py"}
     assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py",
             "tests/test_v2_data_contracts.py"} <= set(decision["selected"])
     assert "tests/test_discovery_workspace.py" in decision["selected"]
     assert "tests/test_backtest.py" in decision["omitted"]
+    for flag in ("true", "unknown", ""):
+        assert plan(tmp_path, {**env, "CI_FORCE_FULL": flag})["execute"] == "full"
 
 
 def test_wrong_identity_317_and_push_do_not_select(tmp_path, candidate):
@@ -137,6 +139,11 @@ def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
         assert result.returncode != 0
         assert "PRIVATE_FAILURE" not in result.stdout + result.stderr
         assert expected in result.stderr
+        if "failure" in expected:
+            import hashlib
+
+            case = b"test_synthetic::test_PRIVATE_FAILURE"
+            assert f"first_failed_id_sha256={hashlib.sha256(case).hexdigest()}" in result.stderr
 
 
 def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tmp_path):
@@ -188,6 +195,21 @@ def test_protected_checks_and_no_event_path_filter():
             "cancel-in-progress": True,
         }
         assert workflow["permissions"] == {"contents": "read"}
+        for job_id, lane in (("test-fast", "fast"), ("test-isolation", "mac"), ("ml4t-fast", "ml4t")):
+            if job_id not in workflow["jobs"]:
+                continue
+            steps = workflow["jobs"][job_id]["steps"]
+            checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+            assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+            assert steps[-1]["run"] == f"python -I scripts/ci.py {lane}"
+            env = steps[-1]["env"]
+            assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
+            assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+            assert env["CI_FORCE_FULL"] == (
+                "${{ github.event_name != 'pull_request' || !github.event.pull_request.number || "
+                "!github.event.pull_request.labels || github.run_attempt != '1' || "
+                "contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
+            )
         for job in workflow["jobs"].values():
             assert "if" not in job
             names[job["name"]] = job["runs-on"]
@@ -345,10 +367,12 @@ def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path
 
 def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, candidate):
     decision = plan(tmp_path, candidate(".github/skills/prajna-data/SKILL.md"))
-    assert decision["eligible"] and decision["execute"] == "full"
+    assert decision["eligible"] and decision["execute"] == "selected"
     assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
             "tests/test_v2_sourced_packs.py", "tests/test_v2_standard_selection.py",
-            "tests/test_v2_standard_handoff.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])
+            "tests/test_v2_standard_handoff.py", "tests/test_v2_standard_plan.py",
+            "tests/test_v2_etf_handoff.py", "tests/test_v2_standard_coordination.py",
+            "tests/test_workspace_setup.py"} <= set(decision["selected"])
 
 
 @pytest.mark.parametrize("lane", ["fast", "ml4t"])
@@ -793,3 +817,20 @@ print("synthetic complete collection")
     public = capsys.readouterr()
     assert "synthetic complete collection" not in public.out + public.err
     assert "passed_ids_sha256" not in public.out
+
+
+@pytest.mark.parametrize("suffix,ok", [(" (0:01:02)", True), (" (0:01:02) extra", False)])
+def test_collection_count_with_elapsed_clock(monkeypatch, suffix, ok):
+    import runpy
+
+    # Model pytest's duration suffix without making CI sleep for a minute.
+    ci = runpy.run_path(str(CI))
+    output = f"tests/test_ci_plan.py::test_one\n1 test collected in 62.51s{suffix}\n"
+    monkeypatch.setitem(ci["expected_cases"].__globals__, "pytest_probe", lambda *a, **kw: (0, output))
+    if ok:
+        assert ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])[1] == [
+            "tests.test_ci_plan::test_one"
+        ]
+    else:
+        with pytest.raises(SystemExit, match="inconsistent"):
+            ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])
