@@ -18,8 +18,8 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-# Rollout requires a separate reviewed, full-CI policy change. No env override.
-ENABLE_L1 = False
+# Fail closed on unknown event state. Roll back here after a full-CI review.
+ENABLE_L1 = True
 INTEGRATION = "codex/issue-218-v2"
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
@@ -34,7 +34,7 @@ GROUPS = {
         v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
         ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
     """,
-    "acquisition": "v2_minimal_etf v2_acquire_daily",
+    "acquisition": "v2_minimal_etf v2_acquire_daily v2_etf_handoff v2_standard_plan v2_standard_coordination",
     "sources": """
         v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
         v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs v2_standard_selection
@@ -86,8 +86,8 @@ def plan():
     tested = os.getenv("GITHUB_SHA", "")
     result = dict(base=base, head=head, tested=tested, eligible=False, execute="full",
                   selected=["all"], omitted=[], changes={})
-    if os.getenv("CI_FORCE_FULL") == "true":
-        return dict(result, reason="reviewer requested full")
+    if os.getenv("CI_FORCE_FULL") != "false":
+        return dict(result, reason="full requested or ordinary PR not confirmed")
     if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != INTEGRATION:
         return dict(result, reason="not an integration feature PR")
     try:
@@ -456,7 +456,7 @@ def expected_cases(lane, marker, selected):
         if path in modules and test:
             ids.append(f"{modules[path]}::{test}")
     counts = re.findall(
-        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s\r?$",
+        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s(?: \(\d+:[0-5]\d:[0-5]\d\))?\r?$",
         expected_output, flags=re.MULTILINE,
     )
     if len(counts) != 1 or counts[0] != str(len(ids)):
@@ -615,7 +615,9 @@ def run_tests(lane, decision):
     for case in cases:
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
-            print("pytest reported a case failure or error; no coverage receipt", file=sys.stderr)
+            failed = hashlib.sha256(name.encode()).hexdigest()
+            print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
+                  "no coverage receipt", file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")
         if skip is None:
