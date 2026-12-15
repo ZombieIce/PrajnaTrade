@@ -163,5 +163,3 @@ class DevDataProjection(JsonContract):
         object.__setattr__(self, "quality_metadata", frozen_object(
             self.quality_metadata, "quality_metadata", forbidden=_TRUSTED_FIELDS,
         ))
-
-# Isolated full-suite fallback probe.
