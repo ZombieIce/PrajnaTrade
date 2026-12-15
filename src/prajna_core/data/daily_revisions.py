@@ -1,7 +1,8 @@
 """Operator-only lineage of settled corrections, independent of research authorization."""
 
 from collections import defaultdict
-from decimal import Decimal, localcontext
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
+from itertools import pairwise
 from pathlib import Path
 
 from prajna_core.adapters import legacy_v1
@@ -15,6 +16,7 @@ from prajna_core.data.market_versions import (
     market_lake,
     read_market_version,
     read_pack_receipt,
+    read_version_manifest,
     revision_partitions,
 )
 from prajna_core.data.research_cycles import read_cycle_index
@@ -24,8 +26,12 @@ from prajna_core.workspace.upgrade import safe_directory
 
 def _update(root, receipt):
     item = read_pack_receipt(root, receipt)
-    if item["scope"] != "pack_update" or item["status"] != "completed":
+    if item.get("scope") != "pack_update" or item.get("status") != "completed":
         raise ValueError("Expected a completed update-packs receipt")
+    if item["version_id"] != item["base"]:
+        version = read_version_manifest(root, item["version_id"])
+        if version.get("parent_version") != item["base"]:
+            raise ValueError("Invalid update lineage")
     return item
 
 
@@ -55,7 +61,8 @@ def _lineage(root, update):
     for key in _catalog(market_lake(root), "pack_receipts"):
         item = read_pack_receipt(root, key)
         if item.get("scope") == "pack_update" and item.get("status") == "completed":
-            parents[item["version_id"]].add(item["base"])
+            if item["version_id"] != item["base"]:
+                parents[item["version_id"]].add(item["base"])
         elif item.get("scope") == "daily_revision_comparison":
             results[key] = (
                 item["version_id"],
@@ -63,12 +70,19 @@ def _lineage(root, update):
                 {(r["symbol"], r["field"]) for r in item["comparison"]},
             )
     ancestors = set()
-    pending = {update["base"]}
-    while pending:
-        version = pending.pop()
+    version = update["base"]
+    while version:
+        parent = read_version_manifest(root, version).get("parent_version")
+        if version in ancestors or parents[version] != ({parent} if parent else set()):
+            raise ValueError("Restore the complete update lineage before tracing dependencies")
         ancestors.add(version)
-        pending.update(parents[version] - ancestors)
-    return ancestors, {k: (c, inputs) for k, (v, c, inputs) in results.items() if v in ancestors}
+        version = parent
+    comparisons = defaultdict(set)
+    for key, (version, cycle, inputs) in results.items():
+        if version in ancestors:
+            for symbol, field in inputs:
+                comparisons[cycle, symbol, field].add(key)
+    return ancestors, comparisons
 
 
 def _changed(table, before, after, kinds):
@@ -98,11 +112,11 @@ def _changed(table, before, after, kinds):
         yield row, changed or names
 
 
-def _matches(selection, row, names):
+def _matches(selection, row, field):
     return (
         selection["start"] <= row["date"] <= selection["end"]
         and row["symbol"] in selection["symbols"]
-        and not names.isdisjoint(selection["fields"])
+        and field in selection["fields"]
     )
 
 
@@ -125,28 +139,41 @@ def revision_impact(root: Path, receipt: str) -> dict:
         kinds = {item["symbol"]: item["security_type"] for item in rows["securities"]}
     with legacy_v1.writer_lock(lake):
         ancestors, results = _lineage(root, update)
-        builds = {}
+        builds, versions = {}, {}
         for key in _catalog(lake, "daily_builds"):
             manifest = read_build_manifest(root, key)
             if manifest["version_id"] in ancestors:
                 builds[key] = daily_selection(manifest)
+                versions[key] = manifest["version_id"]
         cycles = [r for r in _cycles(lake) if r["authorization"]["build_id"] in builds]
-    dependencies = {r["cycle_id"]: _impact_selection(r["authorization"]) for r in cycles}
-    changed_inputs = defaultdict(set)
-    partitions, affected, dates = [], set(), {r["cycle_id"]: set() for r in cycles}
+    selections = {r["cycle_id"]: _impact_selection(r["authorization"]) for r in cycles}
+    sessions = {r["cycle_id"]: set(r["warmup"] + r["development"] + r["validation"]) for r in cycles}
+    protected = {r["cycle_id"]: set(r["validation"]) for r in cycles}
+    partitions, dependencies = [], []
+    affected, comparisons, dates = set(), set(), defaultdict(set)
     for part, before, after in revision_partitions(root, update):
         partitions.append(part)
         for row, fields in _changed(part["table"], before, after, kinds):
-            affected.update(k for k, grant in builds.items() if _matches(grant, row, fields))
-            for cycle in cycles:
-                if _matches(dependencies[cycle["cycle_id"]], row, fields):
-                    dates[cycle["cycle_id"]].add(row["date"])
-                    if (
-                        (cycle["warmup"] or cycle["development"])[0]
-                        <= row["date"]
-                        <= cycle["development"][-1]
-                    ):
-                        changed_inputs[cycle["cycle_id"]].update((row["symbol"], f) for f in fields)
+            day, symbol = row["date"], row["symbol"]
+            for field in sorted(fields):
+                hits = sorted(k for k, grant in builds.items() if _matches(grant, row, field))
+                affected.update(hits)
+                grants, snapshots, prior = [], set(), set()
+                for cycle in cycles:
+                    key = cycle["cycle_id"]
+                    if day not in sessions[key] or not _matches(selections[key], row, field):
+                        continue
+                    dates[key].add(day)
+                    grants.append(key)
+                    if day not in protected[key]:
+                        snapshots.add(cycle["dev_snapshot_id"])
+                        prior.update(results.get((key, symbol, field), ()))
+                comparisons.update(prior)
+                dependencies.append({
+                    "table": part["table"], "date": day, "symbol": symbol, "field": field,
+                    "build_ids": hits, "cycle_ids": sorted(grants),
+                    "result_ids": sorted(snapshots), "comparison_ids": sorted(prior),
+                })
     impacts = []
     for record in cycles:
         hit = dates[record["cycle_id"]]
@@ -176,9 +203,10 @@ def revision_impact(root: Path, receipt: str) -> dict:
         "update_receipt": receipt,
         "base": update["base"],
         "version_id": update["version_id"],
-        "comparison_ids": sorted(
-            k for k, (c, inputs) in results.items() if inputs & changed_inputs[c]
-        ),
+        "schema": "daily-revision-impact-v2",
+        "dependencies": dependencies,
+        "build_versions": {key: versions[key] for key in sorted(affected)},
+        "comparison_ids": sorted(comparisons),
         "build_ids": sorted(affected),
         "cycles": impacts,
         "partitions": partitions,
@@ -193,8 +221,18 @@ def _totals(values):
         return {"count": len(valid), "total": str(sum(valid)) if valid else None}
 
 
+def _price_return(values, start, end):
+    if values.get(start) is None or values.get(end) is None:
+        return None  # Missing session evidence is not a zero return.
+    with localcontext() as context:
+        context.prec = 50
+        context.rounding = ROUND_HALF_EVEN
+        first, last = Decimal(values[start]), Decimal(values[end])
+        return str((last - first) / first)
+
+
 def _comparison(view, changes):
-    # Sufficient for comparing evidence, not a price or return calculation.
+    """Reprice only affected adjacent closes on the frozen Development axis."""
     grouped = defaultdict(list)
     for entry in changes:
         grouped[entry["symbol"], entry["field"]].append(entry)
@@ -204,6 +242,8 @@ def _comparison(view, changes):
             for key, value in row.items():
                 if (row["symbol"], key) in values:
                     values[row["symbol"], key][row["date"]] = value
+    windows = []
+    calendar = [*view["warmup"][-1:], *view["dev_calendar"]]
     result = []
     for (symbol, field), original in sorted(values.items()):
         pit = original.copy()
@@ -214,6 +254,17 @@ def _comparison(view, changes):
             review[day] = row["revised"]
             if row["applied_at_decision"]:
                 pit[day] = row["revised"]
+        if field in {"close", "etf_close"} and view["data_kind"] == "synthetic":
+            changed = {row["date"] for row in grouped[symbol, field]}
+            for start, end in pairwise(calendar):
+                if start not in changed and end not in changed:
+                    continue
+                windows.append({
+                    "symbol": symbol, "field": field, "start": start, "end": end,
+                    "original": _price_return(original, start, end),
+                    "point_in_time": _price_return(pit, start, end),
+                    "retrospective_only": _price_return(review, start, end),
+                })
         result.append(
             {
                 "symbol": symbol,
@@ -224,7 +275,18 @@ def _comparison(view, changes):
                 "retrospective_only": _totals(review.values()),
             }
         )
-    return result
+    if view["data_kind"] != "synthetic":
+        status = "unsupported_data_kind"
+    elif not windows:
+        status = "no_affected_window"
+    elif any(None in window.values() for window in windows):
+        status = "incomplete"
+    else:
+        status = "computed"
+    return result, {
+        "metric": "unadjusted_close_return_v1", "unit": "ratio",
+        "status": status, "windows": windows,
+    }
 
 
 def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dict:
@@ -254,13 +316,14 @@ def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dic
             for _, fields in _changed(part["table"], before, after, kinds)
         ):
             raise ValueError("Update does not affect this frozen Discovery grant")
-    changes = []
+    changes, partitions = [], []
     # Compare the authorized original directly to the named result, never latest.
     target = {**update, "base": original_version}
     for part, before, after in revision_partitions(
         root, target, dates=sessions, symbols=set(kinds)
     ):
         day = part["date"]
+        count = len(changes)
         decision = min(ceiling, observed_signal_cutoff(day, view["clock"]))
         for row, fields in _changed(part["table"], before, after, kinds):
             for field in sorted(fields.intersection(selection["fields"])):
@@ -269,17 +332,24 @@ def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dic
                 arrival = package_instant(collected, "collected_at") if collected else received
                 changes.append(
                     {
+                        "table": part["table"],
                         "date": day,
                         "symbol": row["symbol"],
                         "field": field,
                         "available_at": stamp,
+                        "collected_at": arrival.isoformat(),
+                        "decision_cutoff": decision.isoformat(),
                         "revised": row[field.removeprefix("etf_")],
                         "applied_at_decision": max(arrival, published) <= decision,
                     }
                 )
+        if len(changes) > count:
+            partitions.append(part)
     if not changes:
         raise ValueError("No affected Discovery inputs")
+    comparison, recalculation = _comparison(view, changes)
     report = {
+        "schema": "daily-revision-comparison-v2",
         "scope": "daily_revision_comparison",
         "data_kind": view["data_kind"],
         "status": "recorded",
@@ -292,7 +362,9 @@ def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dic
         "original_result_id": cycle["dev_snapshot_id"],
         "collected_at": received.isoformat(),
         "changes": changes,
-        "comparison": _comparison(view, changes),
+        "partitions": partitions,
+        "comparison": comparison,
+        "recalculation": recalculation,
         "formal_validation_eligible": False,
     }
     return {**report, "result_id": archive_pack_receipt(root, report)}
