@@ -104,3 +104,5 @@ def test_carried_mark_invalidates_only_windows_that_consume_it(factor, status):
             ["warmup", status, status, None, None] if name == "trend"
             else ["warmup", "warmup", status, status, None]
         )
+
+# Independent scope fixture.
