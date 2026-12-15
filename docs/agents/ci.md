@@ -163,8 +163,9 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
    experiments alone cannot sign it off.
 2. Only after the acceptance above and an independently reviewed cold L1
    comparison and rollback drill, consider a separate reviewed policy change
-   to connect the selector and change `ENABLE_L1`. The policy
-   change itself must run full. Verify the next #317 full run and first eligible
+   to modify concurrency or connect the selector and change `ENABLE_L1`.
+   Apply these prerequisites to both changes even when delivered by separate
+   PRs. Each policy change itself must run full. Verify the next #317 full run and first eligible
    feature run. Record measured costs in #327; no estimated times as successes.
 3. Suspected omission or cancellation error: freeze affected merges, require fresh
    full evidence, restore shadow via a separate full-CI PR (or revert the CI PR

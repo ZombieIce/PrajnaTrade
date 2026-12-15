@@ -167,8 +167,11 @@ def test_protected_checks_and_no_event_path_filter():
         "ml4t-research.yml", "package-imports.yml", "tests.yml",
     ]
     names = {}
+    workflows = set()
     for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
         workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        assert workflow["name"].casefold() not in workflows
+        workflows.add(workflow["name"].casefold())
         triggers = workflow[True]  # YAML 1.1 "on"
         assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
         # Protect both queued and running fixed candidates from supersession.
