@@ -176,7 +176,18 @@ def _upstream(root, lookup):
         return height
 
     visit(root)
-    return list(ordered.values())
+    return ordered
+
+
+def resolve_upstream(roots, resolution):
+    """Read-only exact closure, shared by study locking and the expression planner."""
+    def lookup(owner, symbol, pin):
+        try:
+            return resolve_factor(roots, symbol, strategy_id=owner, version=pin)
+        except (ValueError, OSError) as error:
+            raise ValueError(f"Upstream factor unavailable: {symbol} at {pin}") from error
+
+    return list(_upstream(resolution, lookup).values())
 
 
 def start_study(roots, name, *, hypothesis=None, strategy_id=None, namespace=None, version=None, parameters=None):
@@ -191,13 +202,7 @@ def start_study(roots, name, *, hypothesis=None, strategy_id=None, namespace=Non
         "evaluation": "Untested", "computed": False,
     }
 
-    def lookup(owner, symbol, pin):
-        try:
-            return resolve_factor(roots, symbol, strategy_id=owner, version=pin)
-        except (ValueError, OSError) as error:
-            raise ValueError(f"Upstream factor unavailable: {symbol} at {pin}") from error
-
-    nodes = _upstream(resolution, lookup)
+    nodes = resolve_upstream(roots, resolution)
     if nodes:
         body.update(schema="factor-study-v2", upstream=nodes)
     directory = study_archive(roots, create=True)
@@ -234,8 +239,12 @@ def _check_study(body, strategy_id):
             raise ValueError("Legacy studies cannot carry a resolved graph")
         return
 
-    # Use only the frozen bindings, never the live catalog or latest defaults.
-    nodes = body["upstream"]
+    checked_upstream(root, body["upstream"])
+
+
+def checked_upstream(root, nodes):
+    """Recover the declaring context for each edge without consulting live names."""
+    strategy_id = root["strategy_id"]
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= 256:
         raise ValueError("Invalid upstream graph")
     bindings = {}
@@ -246,8 +255,13 @@ def _check_study(body, strategy_id):
     def lookup(owner, symbol, pin):
         return bindings.get((owner, symbol, pin)) or bindings[None, symbol, pin]
 
-    if _upstream(root, lookup) != nodes:
+    try:
+        ordered = _upstream(root, lookup)
+    except KeyError as error:
+        raise ValueError("Missing upstream binding") from error
+    if list(ordered.values()) != nodes:
         raise ValueError("Inconsistent upstream graph")
+    return ordered
 
 
 def resume_study(roots, study_id, *, strategy_id=None):
