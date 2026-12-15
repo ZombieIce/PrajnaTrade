@@ -14,6 +14,8 @@ from prajna_core.data.acquisition import (
 )
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_package import check_publication_origin, decode_daily
+from prajna_core.data.etf_evidence_refs import PURPOSE as FIELD_EVIDENCE_PURPOSE
+from prajna_core.data.etf_evidence_refs import SCOPE as FIELD_HANDOFF_SCOPE
 from prajna_core.data.etf_evidence_refs import (
     FieldEvidencePermissionError,
     evidence_deadline,
@@ -25,7 +27,9 @@ from prajna_core.data.etf_evidence_refs import (
 )
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
+    ACQUISITION_BINDINGS,
     acquired_version_id,
+    acquisition_link,
     archive_pack_receipt,
     archived_pack,
     read_daily_version_header,
@@ -95,7 +99,7 @@ def _check_inventory(meta):
         raise ETFHandoffError("Inconsistent native ETF counts")
 
 
-def _preflight(roots, version, selection):
+def _preflight(roots, version, selection, *, direct_binding=False):
     meta = read_daily_version_header(roots.data, version)
     check_publication_origin(meta, selection["data_kind"])
     _check_inventory(meta)
@@ -118,8 +122,16 @@ def _preflight(roots, version, selection):
     if (digest(meta) != version or plan != native["plan"] or native["plan_id"] != bound["plan_id"]
             or meta["license"] != grant
             or any(meta[key] != plan[key] for key in ("source", "data_kind", "price_basis", "units", "frequency", "timezone"))
-            or digest({"plan": plan, "license": grant}) != bound["request_id"]
-            or acquired_version_id(roots.data, bound["request_id"]) != version):
+            or digest({"plan": plan, "license": grant}) != bound["request_id"]):
+        raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
+    if direct_binding:
+        # The narrow Build route must not fall back to scanning unrelated receipts.
+        linked = {r for group in ACQUISITION_BINDINGS
+                  if (r := acquisition_link(roots.data, group, bound["request_id"])) is not None}
+        binding_matches = linked == {version}
+    else:
+        binding_matches = acquired_version_id(roots.data, bound["request_id"]) == version
+    if not binding_matches:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     return _Pin(interval.start, interval.end, version, symbols, meta)
 
@@ -333,6 +345,42 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
         if digest({d: ["SSE", "SZSE"] if d in days else [] for d in dates}) != stored["calendar_sha256"]:
             raise ETFHandoffError("ETF update base calendar does not match the status index")
     return plan["versions"]
+
+
+def read_field_handoff_headers(roots, version, before_read):
+    """Authenticated operator metadata only. Never recompose an unsplit payload."""
+    before_read()
+    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    plan = stored["plan"]
+    selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind="synthetic",
+                          archive_reference="fixture-v1")
+    expected = evidence_plan(_plan(plan["versions"], selected), FIELD_EVIDENCE_PURPOSE, plan.get("field_references"))
+    if (stored["scope"] != FIELD_HANDOFF_SCOPE or stored["data_kind"] != "synthetic" or plan != expected
+            or stored["status"] != "recorded" or stored["gaps"] != []
+            or digest(plan) != stored["plan_id"] or stored["decision_ready"] is not False
+            or stored["formal_validation_eligible"] is not False
+            or stored["historical_coverage_verified"] is not False or stored["shadow_eligible"] is not False
+            or type(stored["requests"]) is not int or stored["requests"] != 0):
+        raise ETFHandoffError("A recorded synthetic ETF field handoff is required")
+    sha256_text(stored["calendar_sha256"], "calendar")
+    pins = []
+    for v in plan["versions"]:
+        before_read()
+        pins.append(_preflight(roots, v, plan, direct_binding=True))
+    pins.sort()
+    bare = {pin.version: pin.meta for pin in pins}
+    if _holes(plan, pins) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:
+        raise ETFHandoffError("Incomplete native ETF field handoff")
+    identities = {}
+    for pin, shard in zip(pins, stored["shards"], strict=True):
+        _check_shard_header(pin, shard, identities)
+    receipts = evidence_receipts(roots.data, plan, bare, before_read)
+    references = {ref["version_id"]: ref for ref in plan["field_references"]}
+    summaries = [evidence_summary(bare[key], references[key], receipts[key], receipts[key]["field_evidence"]["cells"])
+                 for key in bare]
+    if digest(summaries) != digest(stored["field_evidence"]):
+        raise ETFHandoffError("Frozen ETF evidence summaries do not match their references")
+    return stored, bare, receipts
 
 
 def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None,

@@ -17,6 +17,7 @@ from prajna_core.data.etf_evidence_refs import evidence_plan
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
+    ETF_RESEARCH_BUILD_SCHEMA,
     MarketObjectPathError,
     acquisition_link,
     is_acquisition_receipt,
@@ -244,8 +245,13 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             receipts[key.name] = sorted(require("daily_versions", item) for item in ids)
         elif key.parts[0] == "daily_builds":
             build = read_build_manifest(root, key.name)
-            group = "pack_receipts" if build["schema"] == ETF_BUILD_SCHEMA else "daily_versions"
+            group = "pack_receipts" if build["schema"] in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA) else "daily_versions"
             builds[key.name] = require(group, build["version_id"])
+            if build["schema"] == ETF_RESEARCH_BUILD_SCHEMA:
+                field = read_pack_receipt(root, build["version_id"])
+                if (field["scope"] != FIELD_HANDOFF_SCOPE or field["plan_id"] != build["evidence_plan_id"]
+                        or field["calendar_sha256"] != build["calendar_sha256"]):
+                    raise ValueError("Missing pinned ETF research Build evidence")
         elif key.parts[0] == "daily_versions":
             version = read_version_manifest(root, key.name)
             kinds.add(version["data_kind"])

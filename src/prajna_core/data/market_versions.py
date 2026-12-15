@@ -663,21 +663,24 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
     return _report(manifest, version_id)
 
 
-def archive_build(data_root: Path, manifest: dict) -> str:
+def archive_build(data_root: Path, manifest: dict, *, before_write=None) -> str:
     """Publish a private read list with the same atomicity and identity as version evidence."""
     lake = market_lake(data_root)
     build_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
+        if before_write is not None:
+            before_write()
         _archive(lake, _key("daily_builds", build_id), canonical_json(manifest).encode("ascii"))
     return build_id
 
 
 ETF_BUILD_SCHEMA = "cn-etf-handoff-build-v1"
+ETF_RESEARCH_BUILD_SCHEMA = "cn-etf-research-build-v1"
 
 
 def load_build(data_root: Path, build_id: str) -> dict:
     manifest = json.loads(_checked(market_lake(data_root), "daily_builds", build_id))
-    if (not isinstance(manifest, dict) or manifest.get("schema") not in ("cn-daily-build-v1", ETF_BUILD_SCHEMA)
+    if (not isinstance(manifest, dict) or manifest.get("schema") not in ("cn-daily-build-v1", ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA)
             or manifest.get("scope") != "daily_build"):
         raise ValueError("Expected a daily Build")
     return manifest
@@ -894,3 +897,18 @@ def read_discovery_open_pins(data_root: Path, pins: dict, symbols, before_read) 
             before_read()
             rows[day, column] = _partition_rows(lake, part, ["date", "symbol", "available_at", column], wanted)
     return rows
+
+
+def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read):
+    """Verify a single pinned native ETF partition without opening its source capture or sibling days."""
+    before_read()
+    header = read_daily_version_header(data_root, version_id)
+    if (header["data_kind"] != "synthetic" or header["acquisition"]["plan"]["asset"] != "etf"
+            or header["acquisition"]["plan"]["profile"] != "minimal" or table not in ("daily", "status")):
+        raise ValueError("Expected one native synthetic ETF daily partition")
+    parts = [part for part in header["partitions"] if part["table"] == table and part["date"] == day]
+    if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
+            or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):
+        raise ValueError("Missing fully authorized native ETF partition")
+    before_read()
+    return _partition_rows(market_lake(data_root), parts[0], columns)

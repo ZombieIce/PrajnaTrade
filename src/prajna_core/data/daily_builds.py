@@ -9,6 +9,7 @@ from prajna_core.data.acquisition import acquire_daily, plan_archive_permission
 from prajna_core.data.daily_package import check_publication_origin, daily_units, package_instant
 from prajna_core.data.market_versions import (
     ETF_BUILD_SCHEMA,
+    ETF_RESEARCH_BUILD_SCHEMA,
     acquired_version_id,
     archive_build,
     field_clock,
@@ -166,7 +167,7 @@ def project_daily_rows(rows, symbols, fields, interval, cutoff, signal_clock):
 
 def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, end=None, as_of=None) -> dict:
     """Normalize a grant against a checked Build before opening any market partitions."""
-    if manifest.get("schema") == ETF_BUILD_SCHEMA:
+    if manifest.get("schema") in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA):
         raise ValueError("ETF handoff Builds require current operator authority")
     allowed = manifest["universe"]["symbols"]
     bounds = manifest["interval"]
