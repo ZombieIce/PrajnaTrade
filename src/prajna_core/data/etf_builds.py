@@ -80,13 +80,19 @@ def _read_rows(root, receipt, selected):
     return project_daily_rows(rows, symbols, fields, interval, package_instant(selected["as_of"], "as_of"), None)
 
 
-def _check_shard(shard, meta, symbols):
+def _check_shard(shard, meta, symbols, received):
     bound = meta["acquisition"]
     keys = ("data_kind", "source", "license", "interval", "collected_at", "units", "price_basis", "package_sha256")
     if (any(shard[k] != meta[k] for k in keys) or shard["acquisition_plan_id"] != bound["plan_id"]
             or shard["source_assurance"] != source_assurance(meta) or shard["clock_basis"] != "actual_receipt_only"
             or sorted(shard["securities"]) != symbols or sorted(shard["etf_coverage"]) != symbols):
         raise ValueError("Inconsistent ETF shard provenance")
+    # Every original BaoStock ETF observation is stamped at collection.
+    # #355 allows no field-clock sidecars; its audit emits Shanghai ISO.
+    fields = {f.removeprefix("etf_") for f in daily_fields("etf", meta["units"])}
+    clocks = shard["last_evidence_at"]
+    if not isinstance(clocks, dict) or clocks != dict.fromkeys(fields, received.isoformat()):
+        raise ValueError("ETF evidence clocks must match the native receipt")
     # Validate the reported coverage independently of the selected subset.
     # The complete #355 replay still rederives the facts from the payload.
     coverage = bound["coverage"]
@@ -132,16 +138,20 @@ def _check_receipts(root, stored, grant, selected, args):
     sha256_text(stored["calendar_sha256"], "calendar")
     ceiling = package_instant(grant["as_of"], "grant-as-of")
     cutoff = package_instant(selected["as_of"], "as-of")
+    order = []
     for shard in stored["shards"]:
         meta = read_daily_version_header(root, shard["version_id"])
         symbols = sorted(code[3:] for code in meta["acquisition"]["plan"]["codes"])
-        _check_shard(shard, meta, symbols)
         interval = meta["interval"]
         received = package_instant(meta["collected_at"], "collected_at")
+        _check_shard(shard, meta, symbols, received)
+        order.append((interval["start"], interval["end"], shard["version_id"]))
         overlaps = (interval["start"] <= selected["end"] and selected["start"] <= interval["end"]
                     and set(selected["symbols"]).intersection(symbols))
         if received > ceiling or (overlaps and received > cutoff):
             raise ValueError("Inconsistent or late ETF evidence")
+    if order != sorted(set(order)):
+        raise ValueError("Expected ETF shards in native publication order")
 
 
 def operate_etf_build(roots, args, selection):

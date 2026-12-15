@@ -319,3 +319,53 @@ def test_entire_receipt_is_preflighted_before_any_payload(tmp_path, capsys, monk
             data_report(tmp_path, capsys, *ask, *grant, code=2)
             data_report(tmp_path, capsys, "read-build", "--build", forged, *grant, code=2)
     assert data_report(tmp_path, capsys, *ask, *authority(two_shards)) == accepted
+
+
+@pytest.mark.parametrize("fault", ["missing_map", "empty_map", "extra_field", "missing_field", "missing_tz", "wrong_tz",
+                                  "number", "backdated", "late", "shard_order"])
+def test_native_etf_clock_and_order_are_checked_before_any_payload(tmp_path, capsys, monkeypatch, two_shards, fault):
+    from copy import deepcopy
+    from datetime import UTC, datetime
+
+    from prajna_core.data.market_versions import archive_build, archive_pack_receipt, load_build
+
+    data = tmp_path / "PrajnaData"
+    # Pick only the first date. A malformed unselected shard still fails
+    # before either shard's payload, rather than after partial processing.
+    ask = ("build-daily", "--symbols", FUNDS[0], "--fields", "etf_close", "--start", FIRST,
+           "--end", FIRST, "--as-of", two_shards["shards"][0]["collected_at"])
+    good = data_report(tmp_path, capsys, *ask, *authority(two_shards))
+    original = load_build(data, good["build_id"])
+    altered = deepcopy(two_shards)
+    altered.pop("etf_handoff_version")
+    shard = altered["shards"][-1]
+    clocks = shard["last_evidence_at"]
+    if fault == "missing_map":
+        del shard["last_evidence_at"]
+    elif fault == "empty_map":
+        clocks.clear()
+    elif fault == "extra_field":
+        clocks["unverified"] = clocks["close"]
+    elif fault == "missing_field":
+        del clocks["suspended"]
+    elif fault in ("wrong_tz", "missing_tz"):
+        stamp = datetime.fromisoformat(clocks["close"])
+        clocks["close"] = (stamp.astimezone(UTC) if fault == "wrong_tz" else stamp.replace(tzinfo=None)).isoformat()
+    elif fault == "number":
+        clocks["close"] = 42
+    elif fault == "backdated":
+        clocks["close"] = "2024-04-30T15:31:00+08:00"
+    elif fault == "late":
+        clocks["close"] = "2099-01-01T12:00:00+08:00"
+    else:
+        altered["shards"].reverse()
+    pin = archive_pack_receipt(data, altered)
+    grant = authority({**altered, "etf_handoff_version": pin})
+    forged = archive_build(data, {**original, "version_id": pin})
+    with no_payload(monkeypatch):
+        data_report(tmp_path, capsys, *ask, *grant, code=2)
+        data_report(tmp_path, capsys, "read-build", "--build", forged, *grant, code=2)
+
+    unchanged = data_report(tmp_path, capsys, "read-build", "--build", good["build_id"], *authority(two_shards))
+    assert len(unchanged["rows"]["daily"]) == 1
+    assert unchanged["rows"]["daily"][0]["available_at"] == two_shards["shards"][0]["collected_at"]
