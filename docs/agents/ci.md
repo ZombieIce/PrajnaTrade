@@ -101,8 +101,11 @@ a group. Main pushes, #317, other targets, reruns, incomplete PR identity
 and PRs already labelled `ci:full` at launch get distinct workflow/run/attempt
 keys. This preserves queued fixed runs as well as running ones. Freeze the
 candidate during stage review. For an exact full replay,
-use `gh run rerun RUN_ID` for **each** of its three original full runs (not
-`--failed`). A rerun requests full; confirm all three pytest receipts actually say `full`. If a run expired or
+use `gh run rerun RUN_ID` for **each** of its three original runs (not
+`--failed`). Under the active policy, every new attempt requests full.
+Verify all six outcomes and three pytest `execute=full` receipts for the
+exact checkout. Older workflow revisions retain their old behavior.
+If a run expired or
 the SHA is unavailable, obtain fresh full runs and review the new candidate;
 never substitute today's branch tip for a historical result.
 
@@ -181,8 +184,11 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
    PRs. Each policy change itself must run full. Verify the next #317 full run and first eligible
    feature run. Record measured costs in #327; no estimated times as successes.
 3. Suspected omission or cancellation error: freeze affected merges, require fresh
-   full evidence and revert the activation commit in a reviewed full-CI PR.
-   Restore the original job commands, plan tests and selector flag together.
+   full evidence and revert the entire policy PR in a reviewed full-CI PR.
+   For a merge commit use `git revert -m 1 <policy-merge-sha>` on a new
+   feature branch. Restore all three concurrency blocks, job commands, plan
+   tests, docs and selector flag together. Reverting only the final selector
+   commit leaves the scheduling changes in place.
    Verify all six checks and #317. Any change to
    repository protections needs separate user confirmation.
 
@@ -219,8 +225,9 @@ baseline via a full-CI PR. Recheck both the PR and #317.
    **block**, even if H1 succeeds. Recover only with completed full evidence
    on the exact H2 event/checkout, all workflows and the original B. A
    [rerun](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
-   uses the original SHA/ref: it cannot refresh a changed baseline or upgrade
-   a selected run. If exact recovery is impossible, discard the result and
+   uses the original SHA/ref. It cannot refresh a changed baseline. Only
+   workflows with the active attempt guard request full automatically.
+   Verify the actual scope before counting a replay as full. If exact recovery is impossible, discard the result and
    submit a fresh full candidate through the normal gates.
 4. On D collect separate complete runs for a high-risk contract comment and
    an unknown inert file, each relative to B. Both must select full. In a
