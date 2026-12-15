@@ -40,13 +40,13 @@ from test_shadow_cli import (
 )
 from test_version_review_cli import (
     approve_version,
-    calendar_file,
     end_input,
     observation_input,
     review,
 )
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+FIRST_SESSION_OFFSET = -3
 
 
 # ---------------------------------------------------------------------------
@@ -70,16 +70,33 @@ def remove_tree(path: Path) -> None:
 
 
 def session_sessions() -> list[str]:
-    """Sessions around the approval day: warmup before enable and a long horizon."""
-    today = local_today()
-    return [(today + timedelta(days=offset)).isoformat() for offset in range(-3, 25)]
+    """Freeze one synthetic axis, leaving one day for approval across midnight."""
+    anchor = local_today() + timedelta(days=1)
+    return [
+        (anchor + timedelta(days=offset)).isoformat()
+        for offset in range(FIRST_SESSION_OFFSET, 25)
+    ]
 
 
 def session_at(sessions: list[str], offset: int) -> str:
-    today = local_today()
-    wanted = (today + timedelta(days=offset)).isoformat()
-    assert wanted in sessions, (wanted, sessions[:2], sessions[-2:])
-    return wanted
+    index = offset - FIRST_SESSION_OFFSET
+    assert 0 <= index < len(sessions), (offset, sessions[:2], sessions[-2:])
+    return sessions[index]
+
+
+def approval_calendar(path: Path, sessions: list[str], start_offset: int) -> Path:
+    return write_json(
+        path,
+        {
+            "schema_version": 1,
+            "data_kind": "synthetic",
+            "source": "synthetic operator trading calendar",
+            "sessions": [
+                session_at(sessions, offset)
+                for offset in range(start_offset, start_offset + 12)
+            ],
+        },
+    )
 
 
 def feed_for(
@@ -266,7 +283,7 @@ def tracking(tmp_path_factory: pytest.TempPathFactory) -> dict:
     )
     receipt1 = ok(validate_version(project, store, snapshots, round_id, v1["version_id"]))
     assert receipt1["outcome"] == "passed", receipt1
-    calendar1, _ = calendar_file(root, name="calendar-one.json", start_offset=1, count=12)
+    calendar1 = approval_calendar(root / "calendar-one.json", sessions, 1)
     approved1 = ok(
         approve_version(
             project,
@@ -306,7 +323,7 @@ def tracking(tmp_path_factory: pytest.TempPathFactory) -> dict:
     )
     receipt2 = ok(validate_version(project, store, snapshots, round_id, v2["version_id"]))
     assert receipt2["outcome"] == "passed", receipt2
-    calendar2, _ = calendar_file(root, name="calendar-two.json", start_offset=3, count=12)
+    calendar2 = approval_calendar(root / "calendar-two.json", sessions, 3)
     approved2 = ok(
         approve_version(
             project,
@@ -320,6 +337,12 @@ def tracking(tmp_path_factory: pytest.TempPathFactory) -> dict:
             ),
         )
     )
+
+    for approval, offset in ((approved1, 1), (approved2, 3)):
+        enabled = approval["tracking"]["enabled_signal_date"]
+        decided = datetime.fromisoformat(approval["decided_at"]).astimezone(SHANGHAI)
+        assert enabled == session_at(sessions, offset)
+        assert date.fromisoformat(enabled) > decided.date()
 
     # T3 never needs the sealed snapshot store again; deleting it here proves the
     # Evidence Loop reads only the project, release store and Shadow ledger.
@@ -954,6 +977,32 @@ def test_trusted_drawdown_requires_human_review_and_continue_keeps_tracking(
 def test_continue_pause_and_retire_outcomes_keep_the_old_facts(
     tracking: dict, tmp_path: Path
 ) -> None:
+    assert_continue_pause_and_retire_outcomes(tracking, tmp_path)
+
+
+@pytest.mark.parametrize("rollover", ["after_fixture", "after_first_update"])
+def test_evidence_decisions_use_the_same_sessions_after_shanghai_midnight(
+    tracking: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollover: str
+) -> None:
+    # Only move the test driver's wall clock. The CLI still executes normally
+    # on the approved synthetic calendar and writes its true receipt times.
+    tomorrow = local_today() + timedelta(days=1)
+    if rollover == "after_fixture":
+        monkeypatch.setitem(globals(), "local_today", lambda: tomorrow)
+    else:
+        original_update = shadow_update
+
+        def update_then_roll_over(*args, **kwargs):
+            result = original_update(*args, **kwargs)
+            monkeypatch.setitem(globals(), "local_today", lambda: tomorrow)
+            return result
+
+        monkeypatch.setitem(globals(), "shadow_update", update_then_roll_over)
+
+    assert_continue_pause_and_retire_outcomes(tracking, tmp_path)
+
+
+def assert_continue_pause_and_retire_outcomes(tracking: dict, tmp_path: Path) -> None:
     project, store, ledger = clone_environment(tmp_path / "clone", tracking)
     round_id = tracking["round_id"]
     sessions = tracking["sessions"]
