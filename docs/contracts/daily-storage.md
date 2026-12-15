@@ -39,6 +39,36 @@ never merged or replaced. A different expected digest on a fresh restore
 also fails. Neither failure changes the source. A clean import needs zero
 bytes of cleanup.
 
+## Composite ETF review lists
+
+Use the [offline ETF review exercise](daily-build.md#cross-shard-etf-review-355--226)
+instead of the stock example. In that workspace, run the same `storage`
+commands above. Compare `snapshot_sha256` and trace both copies:
+
+- `build_versions[build_id]` → the original `etf_handoff_version`, **not**
+  a single shard. `receipt_versions[etf_handoff_version]` → every pinned
+  daily version, including shards outside a particular read.
+- `version_inputs[version]` → both original and normalized source hashes
+  plus partition hashes. Existing lists remain protected even if a newer
+  handoff covers the same window. Do not repair a broken chain by replacing
+  a version or restoring only a subset.
+
+For a new workspace, independently verify private copying and reuse rights
+before transfer and recheck access before every read. Set `ws` to the fresh
+workspace, keep the previous Build and handoff IDs and use the exercise's
+`review_etfs` helper **only** for its synthetic grant:
+
+```bash
+# No current authority supplied: expect exit 2, no rows.
+prajna-data read-build --workspace "$ws" --data-root "$disk/restored" --build "$build_id"
+# Expect the same two 513300 observations as before the backup.
+review_etfs read-build --data-root "$disk/restored" --build "$build_id" --symbols 513300 --fields etf_close
+```
+
+Storage checks object hashes and metadata links, not rights or economic
+correctness. The operator read still verifies the complete authorized handoff.
+Neither a copy nor a review Build admits Discovery or Formal Validation.
+
 ## Boundaries and recovery
 
 - `space` checks every managed object, counts logical file bytes once
@@ -82,4 +112,4 @@ Reuses the platform's writer lock, private-root checks, manifest readers
 and digest plus Python's streaming copy and hashing. Single-object publication
 alone cannot verify a complete set of shared references after a move.
 No new dependency. Reproduce with
-`scripts/test.sh tests/test_v2_daily_storage.py tests/test_v2_daily_builds.py -q`.
+`scripts/test.sh tests/test_v2_daily_storage.py tests/test_v2_etf_storage.py tests/test_v2_daily_builds.py -q`.
