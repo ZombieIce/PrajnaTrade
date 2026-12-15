@@ -50,7 +50,7 @@ def _run(args):
         selection.update(version=args.version, parameters=None if args.parameters is None else _object(args.parameters))
         if args.command == "start":
             return start_study(roots, args.factor, hypothesis=args.hypothesis, **selection)
-        resolved = resolve_factor(roots, args.factor, **selection)
+        resolved = resolve_factor(roots, args.factor, inspect_only=args.command == "resolve", **selection)
         if args.command == "expression":
             return expression_preview(resolved, None if args.sample is None else _object(args.sample))
         if args.command == "prepare-python":
@@ -59,12 +59,12 @@ def _run(args):
             return run_python(roots, resolved, args.environment_lock, _object(args.sample))
         return resolved
     selection["namespace"] = args.scope or "workspace"
-    if args.command == "deprecate":
-        return change(roots, args.factor, deprecate=args.version, **selection)
+    if args.command in ("deprecate", "archive"):
+        return change(roots, args.factor, **{args.command: args.version}, **selection)
     if args.command == "alias":
         return change(roots, args.factor, alias=args.alias, **selection)
     return change(roots, args.factor, definition=_object(args.definition),
-                  previous=getattr(args, "previous", None), **selection)
+                  previous=getattr(args, "previous", None), draft=args.command == "draft", **selection)
 
 
 def main(argv=None):
@@ -86,7 +86,7 @@ def main(argv=None):
     align.add_argument("--operator")
     coverage = commands.add_parser("coverage", allow_abbrev=False)
     coverage.add_argument("--workspace")
-    for action in (*_SELECTION, "register", "upgrade", "alias", "deprecate", "versions", "resume"):
+    for action in (*_SELECTION, "draft", "register", "upgrade", "alias", "deprecate", "archive", "versions", "resume"):
         command = commands.add_parser(action, allow_abbrev=False)
         command.register("action", None, SingleSourceOption)
         command.add_argument("--workspace")
@@ -96,8 +96,8 @@ def main(argv=None):
             continue
         command.add_argument("--factor", required=True)
         command.add_argument("--scope", choices=("builtin", "workspace", "strategy"))
-        if action == "deprecate" or action in _SELECTION:
-            command.add_argument("--version", required=action == "deprecate")
+        if action in ("deprecate", "archive") or action in _SELECTION:
+            command.add_argument("--version", required=action not in _SELECTION)
         if action == "python":
             command.add_argument("--environment-lock", required=True)
         if action in ("expression", "python"):
@@ -108,7 +108,7 @@ def main(argv=None):
             command.add_argument("--parameters", metavar="JSON")
         elif action == "alias":
             command.add_argument("--alias", required=True)
-        elif action in ("register", "upgrade"):
+        elif action in ("draft", "register", "upgrade"):
             if action == "upgrade":
                 command.add_argument("--previous", required=True)
             command.add_argument("--definition", required=True, metavar="JSON")
