@@ -47,7 +47,10 @@ The Nov 29 correction replaces one Nov 25 daily partition. The operator
 sees the affected Build, pilot cycle, original projection ID and a change
 from 11.99 to 12.00. The two closes total **23.98** in the original
 projection and the time-gated replay; **23.99** is retrospective only.
-The last command still shows the original two closes of 11.99. Repeat
+The Nov 26 raw price return in `recalculation.windows` is zero both
+originally and at decision time; only retrospective replay changes to
+(11.99 − 12.00) / 12.00. The last command still shows the original
+two closes of 11.99. Repeat
 the recalculation: the result ID must match. Change `--name` to a wrong
 name: exit 2 without a result. The example digest is computed locally
 only for invented bytes; real transfers require independent provenance.
@@ -61,8 +64,21 @@ only for invented bytes; real transfers require independent provenance.
   100 examples in the update receipt. Sparse event partitions can include
   releases effective outside the interval; they do not yet feed daily
   Builds. No flag in this report grants access to Validation.
+- In `daily-revision-impact-v2`, join each `dependencies` entry on
+  (table, date) to `partitions` for the before/after Parquet hashes of
+  this update (`base` → `version_id`). An absent before hash is a
+  backfill. Each edge identifies one symbol and field, matching
+  `build_ids` (see `build_versions` for their own pins), `cycle_ids`,
+  Discovery projection `result_ids` and prior `comparison_ids`.
+  A prior comparison also includes checksums for its entire selected
+  symbol/field series, not just the specific return windows it computed.
+  This inventory can grow with new grants and comparisons; no implicit
+  recalculation or publication. Keep it private.
 - Match the base and its ancestors through completed update receipts,
-  not provider or strategy names. Match selections by symbol, field and
+  not provider or strategy names. Missing update links in the manifest
+  parent chain stop both tracing and recalculation, even for a Build
+  pinned to the update's immediate parent. An initial Version has no
+  parent update to resolve. Match selections by symbol, field and
   interval. A changed close does not retract unchanged volume; a release
   clock correction alone affects all fields of that row. Report impacted
   Build IDs, named cycles and affected warmup, Discovery and Validation
@@ -87,7 +103,26 @@ only for invented bytes; real transfers require independent provenance.
   collection remains the conservative bound. Later corrections stay in the operator's
   retrospective comparison, never in a historical decision. Reject
   unrelated, unchanged, partial or Validation-only updates.
-- Compare affected symbol/field values and exact totals with non-null
+- `daily-revision-comparison-v2` references the original Build, cycle,
+  projection and update receipt. Here `partitions` compares the frozen
+  `original_version` directly to `version_id`, not just the last update.
+  Only partitions containing changed granted cells are listed. Join
+  `changes` on table/date and inspect each cell’s `available_at`,
+  `collected_at`, `decision_cutoff` and `applied_at_decision`. Never
+  feed operator reports into a research worker.
+- For synthetic `close` / `etf_close` corrections, `recalculation` prices
+  each affected adjacent session pair once (changed numerator or
+  denominator). `unadjusted_close_return_v1` = (end close − start close)
+  / start close, ratio as a decimal string (50 significant digits,
+  half-even). Windows end in Development; only the final warmup day
+  can seed the first return. Compare `original`, `point_in_time` and
+  `retrospective_only` on the same frozen calendar. Missing prices give
+  null and `incomplete`, never a bridge across a gap. `computed` means
+  every reported pair is priced. No affected pair (including a grant
+  without close) gives `no_affected_window`; non-synthetic inputs give
+  `unsupported_data_kind` for this metric. Neither is a computed return.
+  This is not a total return, fill simulation or approval.
+- `comparison` retains the affected field totals with non-null
   counts. A flag total counts true values; an empty total is null. These
   are input checksums for comparing data, **not** prices, returns, a
   factor study, strategy replay, Validation or Shadow Live. The existing
@@ -105,6 +140,30 @@ Reuse the existing immutable Parquet partitions, update receipts, fixed
 grants, market writer lock, and standard-library Decimal. No new dependency.
 An update alone neither indexes downstream grants nor compares results;
 the ledger and Validation engines are not invoked by these commands.
-Test with `scripts/test.sh tests/test_v2_update_packs.py -q`. The synthetic
-receipt and ledger regression needs a macOS isolation-capable host;
-`-m 'not isolation'` excludes it.
+The operator needs exact, clock-separated Decimal inputs; the factor
+preview engine does not bind this receipt or grant. No alternate strategy
+runner or execution engine is involved.
+
+## Acceptance and remaining consumers
+
+Run `scripts/test.sh tests/test_v2_daily_revisions.py tests/test_v2_update_packs.py -q -m "not isolation"`.
+The ETF case uses a synthetic `init-packs --catalog --pack etf` version,
+a separate single-version Build with an explicit cycle (#227), then a
+completed catalog `update-packs` (#229). Changing the second of three
+Development closes from 1 to 2 changes only retrospective returns
+from 0, 0 to +1, −0.5. A simultaneous protected correction lists only
+its cycle, not a Discovery result. Negative cases cover absent ancestors,
+late backfills, narrow fields and immutable synthetic store sentinels.
+Opaque sentinels test non-mutation only. The existing isolated synthetic
+receipt/ledger regression remains separate and requires a permitted
+macOS isolation-capable run.
+
+- #229 `--etf-handoff` coverage has `revision_scan=not_supported`.
+  Its receipt is rejected, not upgraded to a completed correction.
+  Review-only Builds grant no research access. Real local and network
+  revision evidence remain pending authorized versioned corrections and
+  a separate eligible research grant; no human acceptance is implied.
+- #250, #257, #289 and #300 must verify consumption of the versioned
+  impact edges when their own downstream computations are available.
+  Do not infer factor DAG propagation, portfolio replay, Validation,
+  Shadow or user acceptance from this operator metric.
