@@ -4,7 +4,7 @@ import json
 from importlib.metadata import version
 
 import pytest
-from cli_helpers import assert_hex
+from cli_helpers import assert_hex, digest
 from test_v2_observed_discovery import MACOS
 
 
@@ -185,3 +185,53 @@ def test_wrong_dependency_closure_and_changed_payload_cannot_start_worker(tmp_pa
     module.chmod(0o400)
     damaged = factor("python", "--factor", "demo", "--version", prepared["version"], *args, code=2)
     assert "unavailable or incompatible" in damaged["error"]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_same_window_digest_replays_in_canonical_field_order(factor):
+    source = """
+def compute(window, params):
+    first, second = window["fields"].values()
+    return first[-1] / second[-1]
+"""
+    fields = {"open": [3, 4], "close": [4, 6]}
+    definition = declaration(factor, source, dependencies={"upstream": {}, "compute": {}},
+                             inputs={name: {"type": "number", "unit": "CNY/share"} for name in fields})
+    factor("register", "--factor", "ordered", "--definition", definition)
+    prepared = factor("prepare-python", "--factor", "ordered")
+
+    def run(columns):
+        body = {"scope": "synthetic", "sessions": ["2025-09-01", "2025-09-02"], "fields": columns}
+        return factor("python", "--factor", "ordered", "--version", prepared["version"],
+                      "--environment-lock", prepared["environment_lock"], "--sample", json.dumps(body))
+
+    first = run(fields)
+    replay = run(dict(reversed(fields.items())))
+    assert first["window_digest"] == replay["window_digest"]
+    assert first["execution_id"] == replay["execution_id"] == prepared["execution_id"]
+    assert first["value"] == replay["value"] == 1.5  # canonical close, open
+    assert first == replay
+    changed = run({**fields, "close": [4, 8]})
+    assert changed["window_digest"] != first["window_digest"]
+    assert changed["value"] == 2
+
+
+def test_multi_input_protocol_separates_legacy_runs_without_replacing_the_lock(factor):
+    source = 'def compute(window, params): return window["fields"]["close"][-1]'
+    field = {"type": "number", "unit": "CNY/share"}
+
+    def prepare(name, inputs):
+        body = declaration(factor, source, inputs=inputs, dependencies={"upstream": {}, "compute": {}})
+        factor("register", "--factor", name, "--definition", body)
+        return factor("prepare-python", "--factor", name)
+
+    def legacy_id(report):
+        return digest({"protocol": "python-factor-v1", "calculation_id": report["calculation_id"],
+                       "environment_lock": report["environment_lock"]})
+
+    single = prepare("single", {"close": field})
+    multiple = prepare("multiple", {"open": field, "close": field})
+    assert single["environment_lock"] == multiple["environment_lock"] and multiple["reused"]
+    assert single["protocol"] == "python-factor-v1" and single["execution_id"] == legacy_id(single)
+    assert multiple["protocol"] == "python-factor-v2" and multiple["execution_id"] != legacy_id(multiple)

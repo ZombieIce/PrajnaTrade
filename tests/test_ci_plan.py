@@ -26,7 +26,8 @@ def candidate(tmp_path):
     git(tmp_path, "init", "-q", "-b", "integration")
     (tmp_path / "tests").mkdir()
     for source in (ROOT / "tests").glob("test_*.py"):
-        (tmp_path / "tests" / source.name).touch()
+        if source.name != "test_v2_shared_pinned_sdk.py":  # Optional SDK has its own exact inventory.
+            (tmp_path / "tests" / source.name).touch()
     for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
                  "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
                  "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
@@ -69,17 +70,19 @@ def exact_fixture_env(**settings):
     return {**{key: value for key, value in os.environ.items() if key not in refused}, **settings}
 
 
-def test_all_commits_and_consumers_in_shadow_plan(tmp_path, candidate):
+def test_all_commits_and_consumers_in_active_plan(tmp_path, candidate):
     env = candidate("README.md", "tests/test_v2_factor_trend.py")
     decision = plan(tmp_path, env)
     assert decision["tested"] == env["GITHUB_SHA"] != decision["head"]
     assert decision["base"] == env["CI_BASE"]
-    assert decision["eligible"] and decision["execute"] == "full"
+    assert decision["eligible"] and decision["execute"] == "selected"
     assert set(decision["changes"]) == {"README.md", "tests/test_v2_factor_trend.py"}
     assert {"tests/test_v2_factor_trend.py", "tests/test_v2_factor_registry.py",
             "tests/test_v2_data_contracts.py"} <= set(decision["selected"])
     assert "tests/test_discovery_workspace.py" in decision["selected"]
     assert "tests/test_backtest.py" in decision["omitted"]
+    for flag in ("true", "unknown", ""):
+        assert plan(tmp_path, {**env, "CI_FORCE_FULL": flag})["execute"] == "full"
 
 
 def test_wrong_identity_317_and_push_do_not_select(tmp_path, candidate):
@@ -124,9 +127,9 @@ def test_missing_mapping_or_git_failure_never_runs_a_subset(tmp_path, candidate)
 def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
     for body, expected in [
         ("import pytest; pytest.skip('not available')", "no passing tests"),
-        ("assert 1 == 0", "test_example"),
+        ("assert 1 == 0", "pytest reported a case failure"),
     ]:
-        (tmp_path / "test_synthetic.py").write_text(f"def test_example():\n    {body}\n")
+        (tmp_path / "test_synthetic.py").write_text(f"def test_PRIVATE_FAILURE():\n    {body}\n")
         result = subprocess.run(
             [sys.executable, str(CI), "fast"], cwd=tmp_path,
             env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
@@ -134,7 +137,13 @@ def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
             capture_output=True, text=True,
         )
         assert result.returncode != 0
+        assert "PRIVATE_FAILURE" not in result.stdout + result.stderr
         assert expected in result.stderr
+        if "failure" in expected:
+            import hashlib
+
+            case = b"test_synthetic::test_PRIVATE_FAILURE"
+            assert f"first_failed_id_sha256={hashlib.sha256(case).hexdigest()}" in result.stderr
 
 
 def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tmp_path):
@@ -166,18 +175,41 @@ def test_protected_checks_and_no_event_path_filter():
         "ml4t-research.yml", "package-imports.yml", "tests.yml",
     ]
     names = {}
+    workflows = set()
     for filename in ("tests.yml", "ml4t-research.yml", "package-imports.yml"):
         workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        assert workflow["name"].casefold() not in workflows
+        workflows.add(workflow["name"].casefold())
         triggers = workflow[True]  # YAML 1.1 "on"
         assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
-        if filename == "tests.yml":
-            assert workflow["concurrency"] == {
-                "group": "tests-${{ github.workflow }}-${{ github.ref }}",
-                "cancel-in-progress": True,
-            }
-        else:
-            assert "concurrency" not in workflow
+        # Protect both queued and running fixed candidates from supersession.
+        assert workflow["concurrency"] == {
+            "group": (
+                "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
+                "github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' && "
+                "github.event.pull_request.number && github.event.pull_request.labels && "
+                "!contains(github.event.pull_request.labels.*.name, 'ci:full') && "
+                "format('pr-{0}', github.event.pull_request.number) || "
+                "format('run-{0}-{1}', github.run_id, github.run_attempt) }}"
+            ),
+            "cancel-in-progress": True,
+        }
         assert workflow["permissions"] == {"contents": "read"}
+        for job_id, lane in (("test-fast", "fast"), ("test-isolation", "mac"), ("ml4t-fast", "ml4t")):
+            if job_id not in workflow["jobs"]:
+                continue
+            steps = workflow["jobs"][job_id]["steps"]
+            checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+            assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+            assert steps[-1]["run"] == f"python -I scripts/ci.py {lane}"
+            env = steps[-1]["env"]
+            assert env["CI_BASE"] == "${{ github.event.pull_request.base.sha }}"
+            assert env["CI_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+            assert env["CI_FORCE_FULL"] == (
+                "${{ github.event_name != 'pull_request' || !github.event.pull_request.number || "
+                "!github.event.pull_request.labels || github.run_attempt != '1' || "
+                "contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
+            )
         for job in workflow["jobs"].values():
             assert "if" not in job
             names[job["name"]] = job["runs-on"]
@@ -335,10 +367,12 @@ def test_shadow_checks_every_mapped_consumer_and_only_the_expected_skip(tmp_path
 
 def test_data_skill_includes_minimal_etf_and_acquisition_consumers(tmp_path, candidate):
     decision = plan(tmp_path, candidate(".github/skills/prajna-data/SKILL.md"))
-    assert decision["eligible"] and decision["execute"] == "full"
+    assert decision["eligible"] and decision["execute"] == "selected"
     assert {"tests/test_v2_minimal_etf.py", "tests/test_v2_acquire_daily.py",
             "tests/test_v2_sourced_packs.py", "tests/test_v2_standard_selection.py",
-            "tests/test_v2_standard_handoff.py", "tests/test_workspace_setup.py"} <= set(decision["selected"])
+            "tests/test_v2_standard_handoff.py", "tests/test_v2_standard_plan.py",
+            "tests/test_v2_etf_handoff.py", "tests/test_v2_standard_coordination.py",
+            "tests/test_workspace_setup.py"} <= set(decision["selected"])
 
 
 @pytest.mark.parametrize("lane", ["fast", "ml4t"])
@@ -437,6 +471,77 @@ def test_full_receipt_refuses_oversized_or_path_bearing_skip_ids(tmp_path, ids):
     assert "passed_ids_sha256" not in result.stdout
 
 
+def test_fast_receipt_separates_optional_sdk_from_passing_cases():
+    import importlib.util
+
+    # Exercise the real public parameters, importorskip and xdist JUnit output.
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "fast"], cwd=ROOT,
+        env=exact_fixture_env(
+            GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_XDIST_AUTO_NUM_WORKERS="1",
+            PYTEST_ADDOPTS="tests/test_v2_shared_pinned_sdk.py "
+                           "tests/test_import_boundaries.py::test_repository_packages_respect_the_import_boundary",
+        ), text=True, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    if importlib.util.find_spec("baostock") is None:
+        assert receipt["passed"] == 1 and len(set(receipt["skipped"])) == 11
+        assert receipt["skip_details"] == [["pytest.skip", "missing_baostock"]] * 11
+    else:
+        assert receipt["passed"] == 12 and not receipt["skipped"]
+
+
+@pytest.mark.parametrize("lane", ["fast", "ml4t"])
+def test_optional_sdk_receipt_requires_all_exact_cases_and_actual_absence(lane, monkeypatch):
+    import importlib.metadata
+    import runpy
+
+    ci = runpy.run_path(str(CI))
+    verify = ci["verify_case_ids"]
+    ids = sorted(ci["SDK_CASES"])
+    missing = ("pytest.skip", "missing_baostock")
+    details = [missing] * len(ids)
+    passed = ["tests.test_import_boundaries::test_boundary"]
+    assert ci["sdk_expectation"]("mac", []) is None
+    assert ci["sdk_expectation"](lane, ["tests/test_import_boundaries.py"]) is None
+    verify(lane, passed, [])
+
+    def absent(_package):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", absent)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: None)
+    assert ci["sdk_expectation"](lane, []) == "missing"
+    verify(lane, passed, ids, sdk="missing", details=details)
+    for bad_ids, bad_details in (
+        ([], []), (ids[1:], details[1:]), (ids * 2, details * 2), (ids, []),
+        (ids, [("pytest.xfail", missing[1])] + details[1:]),
+        (ids, [("pytest.skip", "unknown")] + details[1:]),
+        (ids[1:] + [ids[0] + "PRIVATE_CASE"], details),
+    ):
+        with pytest.raises(SystemExit) as error:
+            verify(lane, passed, bad_ids, sdk="missing", details=bad_details)
+        assert "PRIVATE_CASE" not in str(error.value)
+    for sdk in (None, "installed"):
+        with pytest.raises(SystemExit):
+            verify(lane, passed, ids, sdk=sdk, details=details)
+    with pytest.raises(SystemExit):
+        verify(lane, passed + ids, [], sdk="missing")
+    with pytest.raises(SystemExit):
+        verify(lane, passed + ids[1:], [], sdk="installed")
+    verify(lane, passed + ids, [], sdk="installed")
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "0.9.4")
+    with pytest.raises(SystemExit):
+        ci["sdk_expectation"](lane, [])
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+    assert ci["sdk_expectation"](lane, []) == "installed"
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "other")
+    with pytest.raises(SystemExit):
+        ci["sdk_expectation"](lane, [])
+
+
 def test_redacted_types_do_not_turn_unknowns_into_exemptions():
     import runpy
     import xml.etree.ElementTree as ET
@@ -467,8 +572,8 @@ def test_public_legacy_skip_reason_cannot_publish_a_private_parameter_id(tmp_pat
     )
     result = subprocess.run(
         [sys.executable, str(CI), "fast"], cwd=tmp_path,
-        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
-             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="",
+                              PYTEST_XDIST_AUTO_NUM_WORKERS="1", PYTEST_ADDOPTS="--durations-min=0"),
         capture_output=True, text=True,
     )
     assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
@@ -495,3 +600,237 @@ def test_identity_sets_are_strict_before_any_coverage_summary():
             verify("fast", passing, skipped)
     with pytest.raises(SystemExit, match="unsafe"):
         verify("ml4t", [good], [optional])
+
+
+def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
+        (tmp_path / f"{module}.py").write_text(
+            "import os, warnings\n"
+            "def test_kept_in_stock_shell():\n"
+            "    os.write(1, b'PRIVATE_CHILD_STDOUT\\n')\n"
+            "    os.write(2, b'PRIVATE_CHILD_STDERR\\n')\n"
+            "    warnings.warn('PRIVATE_CHILD_WARNING', stacklevel=1)\n"
+            "    assert os.environ['PYTHONPATH'] == 'src'\n"
+        )
+    launches = []
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, str(CI), "ml4t"], cwd=tmp_path, check=True, capture_output=True, text=True,
+            env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0",
+                                  PYTEST_ADDOPTS="-s -W default --durations-min=0"),
+        )
+        assert "PRIVATE_CHILD_" not in result.stdout + result.stderr
+        header, command, completion, receipt = map(json.loads, result.stdout.splitlines())
+        assert header["lane"] == "ml4t" and header["execute"] == "full"
+        assert command["pytest_phase"] == "run" and len(command["argv_sha256"]) == 64
+        assert completion["pytest_phase"] == "run" and completion["pytest_exit"] == 0
+        assert type(completion["elapsed_ms"]) is int and completion["elapsed_ms"] >= 0
+        assert receipt["passed"] == 2 and "passed_ids_sha256" in receipt
+        launches.append(command["argv_sha256"])
+    assert launches[0] == launches[1]
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("startup", "mapped pytest collection failed"),
+    ("truncated", "incomplete mapped pytest collection"),
+    ("oversized", "mapped pytest collection exceeded its byte limit"),
+    ("inconsistent", "incomplete or inconsistent mapped pytest collection"),
+    ("encoding", "unreadable mapped pytest collection"),
+])
+def test_mapped_collection_failure_exposes_only_its_status(tmp_path, candidate, scenario, expected):
+    if scenario == "startup":
+        conftest = (
+            "import pytest\n"
+            "def pytest_configure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        raise pytest.UsageError('PRIVATE_COLLECTION_DIAGNOSTIC')\n"
+        )
+    else:
+        trailer = {
+            "truncated": "b'PRIVATE_COLLECTION_DIAGNOSTIC'",
+            "oversized": "b'X' * (8 * 1024 * 1024 + 1) + b'\\n'",
+            "inconsistent": "b'2 tests collected in 0.01s\\n'",
+            "encoding": "b'PRIVATE_COLLECTION_DIAGNOSTIC\\xff\\n'",
+        }
+        conftest = (
+            "import os, sys\n"
+            "def pytest_unconfigure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        sys.stdout.flush()\n"
+            f"        os.write(1, {trailer[scenario]})\n"
+        )
+    (tmp_path / "tests/conftest.py").write_text(conftest)
+    (tmp_path / "tests/test_v2_define_cli.py").write_text("def test_known_consumer(): pass\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic collection failure")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    result = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "scripts/ci.py"), "fast"],
+        cwd=tmp_path, env=exact_fixture_env(**env), capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    assert "PRIVATE_COLLECTION_DIAGNOSTIC" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+    telemetry = [json.loads(line) for line in result.stdout.splitlines()]
+    assert telemetry[0]["source_verified"] is True
+    assert telemetry[-1]["pytest_phase"] == "collect"
+    if scenario == "oversized":
+        assert "pytest_exit" not in telemetry[-1]
+    else:
+        assert (telemetry[-1]["pytest_exit"] != 0) == (scenario == "startup")
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("launch", "could not launch or read pytest run"),
+    ("missing", "missing pytest report"),
+    ("encoding", "unreadable pytest report"),
+    ("signal", "missing pytest report"),
+])
+def test_shadow_probe_aborts_safely_without_a_readable_report(tmp_path, scenario, expected):
+    # Deliberately use an unverified synthetic shell; the real stock shell is
+    # exercised by the success test. No malformed report can act as approval.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    if scenario != "launch":
+        shell = scripts / "test.sh"
+        script = "#!/bin/sh\nprintf 'PRIVATE_SHELL_STDOUT\\n'\nprintf 'PRIVATE_SHELL_STDERR\\n' >&2\n"
+        if scenario == "encoding":
+            script += """
+for argument in "$@"; do
+  case "$argument" in
+    --junitxml=*) printf '%s' '<?xml version="1.0" encoding="PRIVATE-XML-ENCODING"?><testsuite/>' > "${argument#*=}";;
+  esac
+done
+"""
+        elif scenario == "signal":
+            script += "kill -TERM $$\n"
+        shell.write_text(script)
+        shell.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "ml4t"], cwd=tmp_path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0"),
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    text = result.stdout + result.stderr
+    assert "PRIVATE_" not in text and "PRIVATE-" not in text and "Traceback" not in text
+    assert "passed_ids_sha256" not in result.stdout
+    if scenario == "signal":
+        assert json.loads(result.stdout.splitlines()[-1])["pytest_exit"] < 0
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("overflow", "mapped pytest collection exceeded its byte limit"),
+    ("timeout", "mapped pytest collection timed out"),
+    ("closed-pipe", "mapped pytest collection timed out"),
+])
+def test_private_collection_stops_and_reaps_owned_hanging_process(
+    tmp_path, monkeypatch, capsys, mode, expected,
+):
+    import runpy
+
+    # Test the same real child-process seam as the CLI against a small budget;
+    # the production CLI exposes no time or byte-limit override.
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    monkeypatch.setitem(probe.__globals__, "MAX_COLLECT_BYTES", 1024)
+    monkeypatch.setitem(probe.__globals__, "COLLECTION_TIMEOUT_SECONDS", 1.5)
+    ready = tmp_path / "ready"
+    late = tmp_path / "late"
+    program = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+ready, late = (Path(value) for value in sys.argv[1:3])
+if sys.argv[3] == "overflow":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    bridge = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def stop(*unused):
+        bridge.wait(timeout=2)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+ready.write_text(str(os.getpid()))
+if sys.argv[3] == "overflow":
+    os.write(1, b"PRIVATE_SYNTHETIC_PRODUCER " + b"X" * 32768)
+    os.write(2, b"PRIVATE_SYNTHETIC_PRODUCER")
+elif sys.argv[3] == "closed-pipe":
+    os.close(1)
+time.sleep(4)
+late.touch()
+"""
+    sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with pytest.raises(SystemExit, match=expected):
+            probe([sys.executable, "-c", program, str(ready), str(late), mode],
+                  os.environ.copy(), phase="collect")
+        assert sibling.poll() is None
+        assert ready.is_file() and not late.exists()
+        pid = int(ready.read_text())
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+        child_output = capsys.readouterr()
+        assert "PRIVATE_SYNTHETIC_PRODUCER" not in child_output.out + child_output.err
+        assert "passed_ids_sha256" not in child_output.out
+    finally:
+        if sibling.poll() is None:
+            sibling.terminate()
+            sibling.wait(timeout=3)
+
+
+def test_collection_rejects_redirected_descendant_after_leader_exits(tmp_path, capsys):
+    import runpy
+    import threading
+
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    ready = tmp_path / "descendant-ready"
+    late = tmp_path / "descendant-late"
+    leader = tmp_path / "leader"
+    producer = """
+import os, subprocess, sys, time
+from pathlib import Path
+leader, ready, late = [Path(value) for value in sys.argv[1:]]
+leader.write_text(str(os.getpid()))
+body = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(2); Path(sys.argv[2]).touch()"
+subprocess.Popen([sys.executable, "-c", body, str(ready), str(late)],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not ready.exists():
+    time.sleep(.01)
+print("synthetic complete collection")
+"""
+    try:
+        with pytest.raises(SystemExit, match="mapped pytest collection left a process in its group"):
+            probe([sys.executable, "-c", producer, str(leader), str(ready), str(late)],
+                  os.environ.copy(), phase="collect")
+    finally:
+        # Let the entire harmless sentinel window elapse. Do not signal the
+        # already-reaped PID from the test, even when exercising a regression.
+        threading.Event().wait(2.1)
+    assert ready.is_file() and not late.exists()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(leader.read_text()), os.WNOHANG)
+    public = capsys.readouterr()
+    assert "synthetic complete collection" not in public.out + public.err
+    assert "passed_ids_sha256" not in public.out
+
+
+@pytest.mark.parametrize("suffix,ok", [(" (0:01:02)", True), (" (0:01:02) extra", False)])
+def test_collection_count_with_elapsed_clock(monkeypatch, suffix, ok):
+    import runpy
+
+    # Model pytest's duration suffix without making CI sleep for a minute.
+    ci = runpy.run_path(str(CI))
+    output = f"tests/test_ci_plan.py::test_one\n1 test collected in 62.51s{suffix}\n"
+    monkeypatch.setitem(ci["expected_cases"].__globals__, "pytest_probe", lambda *a, **kw: (0, output))
+    if ok:
+        assert ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])[1] == [
+            "tests.test_ci_plan::test_one"
+        ]
+    else:
+        with pytest.raises(SystemExit, match="inconsistent"):
+            ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])

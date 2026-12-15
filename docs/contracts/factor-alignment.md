@@ -26,6 +26,21 @@ Pair (left minus right) is 7, Market (mean requiring every asset) is
 both IDs and per-entry units and reasons; a missing operand nulls that
 entry. These are worked projections, not estimates of performance.
 
+For a synthetic negative control, submit a publication in the **second**
+01:10 of Shanghai's repeated hour. It is 40 minutes later than the first
+01:30. This checks clock handling, not whether a market was open.
+
+```sh
+sample='{"scope":"synthetic","decisions":["1991-09-15T01:30:00+09:00"],
+"series":[{"asset":"Z","field":"etf_close","observations":[
+{"economic_at":"1991-09-14T15:00:00+09:00","available_at":"1991-09-15T01:10:00+08:00","raw":8}]}]}'
+prajna-factor align --sample "$sample" --mode asof --max-age-seconds 40200
+```
+
+Expect `no_visible_observation`, no source timestamps and no value.
+Change the decision to `1991-09-15T01:10:00+08:00`: the observation now
+returns 8 at the inclusive 40,200-second limit.
+
 ## Caller contract
 
 `prajna_core.factor.alignment.align_sample(sample, *, mode, max_age_seconds=None,
@@ -42,6 +57,9 @@ in its wire report and adds joint outputs when requested.
   the complete caller-supplied daily clock, even on all-missing dates.
   All timestamps require ISO seconds and an explicit offset or Z. Output
   preserves original offsets; date comparisons use Shanghai sessions.
+  Quote and adjustment visibility and elapsed age use actual instants,
+  including across offset changes. The age limit uses exact microseconds,
+  not the rounded `lag_seconds` display.
 - Give 1–64 distinct ordered asset IDs, each with one catalog field
   (open, close, etf_open or etf_close), up to 4096 raw observations and
   no duplicate Shanghai observation dates. Omit gaps; never supply

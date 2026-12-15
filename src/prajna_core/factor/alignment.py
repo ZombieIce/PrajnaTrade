@@ -1,7 +1,7 @@
 """Daily synthetic alignment. No implicit data access or research authorization."""
 
 from dataclasses import dataclass
-from datetime import time
+from datetime import datetime, time, timedelta, timezone
 
 from prajna_core.contracts.schema import JsonContract, number, text
 from prajna_core.data.daily_package import package_instant, require_columns
@@ -46,6 +46,13 @@ class Alignment(JsonContract):
     decision_input: bool = False
 
 
+def _instant(value, name: str) -> datetime:
+    # Keep the Shanghai session but freeze its offset. Same-ZoneInfo arithmetic
+    # otherwise compares wall times and ignores the repeated hour at fall-back.
+    local = package_instant(value, name)
+    return local.replace(tzinfo=timezone(local.utcoffset()))
+
+
 def _basis_times(item):
     derived = set(ACTION_BASES) - {"raw"}
     if not isinstance(item, dict) or item.keys() - derived != {"economic_at", "available_at", "raw"}:
@@ -55,15 +62,16 @@ def _basis_times(item):
         packet = item[name]
         require_columns(packet, {"effective_at", "available_at", "value"}, name)
         number(packet["value"], name)
-        ready[name] = max(package_instant(packet[k], k) for k in ("effective_at", "available_at"))
+        ready[name] = max(_instant(packet[k], k) for k in ("effective_at", "available_at"))
     return ready
 
 
 def _select(identity, record, cutoff, basis, bound):
     stamp, available, item, ready = record
-    age = (cutoff - stamp).total_seconds()
-    source = (*identity, item["economic_at"], item["available_at"], age)
-    if bound is not None and age > bound:
+    elapsed = cutoff - stamp
+    source = (*identity, item["economic_at"], item["available_at"], elapsed.total_seconds())
+    # The display float can round away subsecond excess on very long spans.
+    if bound is not None and elapsed // timedelta(microseconds=1) > bound * 1_000_000:
         return Cell(*source, basis, None, "stale")
     if basis == "auto":
         basis = "pit_adjusted" if "pit_adjusted" in ready and ready["pit_adjusted"] <= cutoff else "raw"
@@ -89,8 +97,8 @@ def _column(series, cutoffs, max_age_seconds, basis):
     by_day = {}
     for item in series["observations"]:
         ready = _basis_times(item)
-        stamp = package_instant(item["economic_at"], "economic_at")
-        available = package_instant(item["available_at"], "available_at")
+        stamp = _instant(item["economic_at"], "economic_at")
+        available = _instant(item["available_at"], "available_at")
         number(item["raw"], "raw")
         if stamp.time() < earliest or available < stamp:
             raise ValueError("Economic or publication time precedes the observation")
@@ -136,7 +144,7 @@ def align_sample(sample: dict, *, mode: str, max_age_seconds: int | None = None,
         raise ValueError("Expected 1..64 synthetic series")
     if not isinstance(decisions, list) or not 1 <= len(decisions) <= 4096 or len(decisions) * len(series) > 100_000:
         raise ValueError("Expected 1..4096 decisions and at most 100000 aligned cells")
-    cutoffs = [package_instant(d, "decision_at") for d in decisions]
+    cutoffs = [_instant(d, "decision_at") for d in decisions]
     if any(a.date() >= b.date() for a, b in zip(cutoffs, cutoffs[1:], strict=False)):
         raise ValueError("Require strictly increasing Shanghai decision days")
     columns = [_column(s, cutoffs, max_age_seconds, basis) for s in series]
