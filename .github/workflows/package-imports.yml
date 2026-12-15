@@ -9,7 +9,7 @@ on:
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
-    github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' &&
+    github.base_ref == 'codex/ci327-guard-base-1215' && github.run_attempt == '1' &&
     github.event.pull_request.number && github.event.pull_request.labels &&
     !contains(github.event.pull_request.labels.*.name, 'ci:full') &&
     format('pr-{0}', github.event.pull_request.number) ||

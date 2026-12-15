@@ -20,7 +20,7 @@ from pathlib import Path
 
 # Fail closed on unknown event state. Roll back here after a full-CI review.
 ENABLE_L1 = True
-INTEGRATION = "codex/issue-218-v2"
+INTEGRATION = "codex/ci327-guard-base-1215"
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
 COLLECTION_TERM_GRACE_SECONDS = 0.2

@@ -51,7 +51,7 @@ def candidate(tmp_path):
         head = git(tmp_path, "rev-parse", "HEAD")
         git(tmp_path, "checkout", "-q", "integration")
         git(tmp_path, "merge", "-q", "--no-ff", "feature", "-m", "merge")
-        return dict(CI_FORCE_FULL="false", GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="codex/issue-218-v2",
+        return dict(CI_FORCE_FULL="false", GITHUB_EVENT_NAME="pull_request", GITHUB_BASE_REF="codex/ci327-guard-base-1215",
                     CI_BASE=base, CI_HEAD=head, GITHUB_SHA=git(tmp_path, "rev-parse", "HEAD"))
 
     return merge
@@ -186,7 +186,7 @@ def test_protected_checks_and_no_event_path_filter():
         assert workflow["concurrency"] == {
             "group": (
                 "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
-                "github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' && "
+                "github.base_ref == 'codex/ci327-guard-base-1215' && github.run_attempt == '1' && "
                 "github.event.pull_request.number && github.event.pull_request.labels && "
                 "!contains(github.event.pull_request.labels.*.name, 'ci:full') && "
                 "format('pr-{0}', github.event.pull_request.number) || "
