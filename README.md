@@ -76,4 +76,4 @@ scripts/test.sh full   # full suite
 - **Coding Standards & Testing:** [CODING_STANDARDS.md](CODING_STANDARDS.md) · [docs/agents/testing.md](docs/agents/testing.md)
 - **Legacy V1 (Frozen):** [Legacy V1 CLI Reference](docs/legacy-v1-cli.md) · [Legacy V1 Architecture Map](docs/agents/architecture.md)
 
-<!-- Isolated launch-label preservation probe -->
+<!-- Isolated #327 cold control -->
