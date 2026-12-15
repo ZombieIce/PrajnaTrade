@@ -278,6 +278,38 @@ def read_minimal_etf_handoff(roots, version, *, expected_plan_id=None, expected_
         raise ValueError("Expected an approved Minimal ETF acquisition") from exc
 
 
+def _normalized_input(report, license_info, request_id, raw, candidate, coverage):
+    plan = report["plan"]
+    candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
+    check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
+    normalized = canonical_json(candidate).encode("ascii")
+    fingerprint = sha256(normalized).hexdigest()
+    binding = {
+        "plan": plan,
+        "request_id": request_id,
+        "plan_id": report["plan_id"],
+        "capture_bytes": len(raw),
+        "capture_sha256": sha256(raw).hexdigest(),
+        "coverage": coverage,
+        "normalized_bytes": len(normalized),
+    }
+    return normalized, fingerprint, binding
+
+
+def verify_minimal_capture(data_root, manifest):
+    """After scoped preflight, authenticate the package ID from the permitted SDK capture alone."""
+    bound = manifest["acquisition"]
+    raw = archived_pack(data_root, bound["capture_sha256"])
+    if not raw or len(raw) != bound["capture_bytes"]:
+        raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    candidate, coverage, _ = _inspect(bound["plan"], raw, manifest["collected_at"])
+    _, fingerprint, expected = _normalized_input(
+        bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
+    )
+    if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
+        raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+
+
 def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
@@ -345,19 +377,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             report.update(securities=transient_etf_gaps(candidate), units=plan["units"])
         reason = "archive_permission_required" if not license_info else "no_publishable_daily_rows"
         return {**report, "status": "partial", "reason": reason}
-    candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
-    check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
-    normalized = canonical_json(candidate).encode("ascii")
-    fingerprint = sha256(normalized).hexdigest()
-    binding = {
-        "plan": plan,
-        "request_id": request_id,
-        "plan_id": report["plan_id"],
-        "capture_bytes": len(raw),
-        "capture_sha256": sha256(raw).hexdigest(),
-        "coverage": coverage,
-        "normalized_bytes": len(normalized),
-    }
+    normalized, fingerprint, binding = _normalized_input(report, license_info, request_id, raw, candidate, coverage)
     if cached:
         if (
             binding != cached["acquisition"]

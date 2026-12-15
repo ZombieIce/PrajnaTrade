@@ -40,7 +40,7 @@ def _stock(roots, version):
     }
 
 
-def _etf_symbols(values):
+def selected_etf_symbols(values):
     if (not isinstance(values, (list, tuple)) or not 1 <= len(values) <= 16
             or any(not isinstance(x, str) or not x.isascii() for x in values)
             or len(set(values)) != len(values)):
@@ -83,7 +83,7 @@ def _etf_price(roots, version, residual, stock):
 
 
 def _compose(roots, stock_version, symbols, versions):
-    symbols = _etf_symbols(symbols)
+    symbols = selected_etf_symbols(symbols)
     if (not isinstance(versions, (list, tuple)) or len(versions) > 8
             or len({sha256_text(version, "ETF price version") for version in versions}) != len(versions)):
         raise ValueError("Select up to eight distinct published ETF price versions")
