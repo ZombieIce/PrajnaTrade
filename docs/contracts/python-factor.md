@@ -42,6 +42,25 @@ and interpreter. An alias or newer registration is not permission to run
 new code. Parameter overrides change the calculation and execution IDs,
 not the reusable library lock.
 
+## Replaying a multi-field sample
+
+Read the receipt's `protocol` together with the definition's input count.
+For multiple inputs, `python-factor-v2` sends `window["fields"]` in ascending
+field-name order, matching the key-sorted window digest. For example,
+`open: [3, 4]` and `close: [4, 6]` always iterate as `close`, then `open`,
+regardless of JSON key order. Prefer explicit field names in formulas.
+Reordering keys changes neither the result of a deterministic formula nor
+its receipt. Changing a value in the selected window changes `window_digest`,
+not the code and environment identity.
+
+Old multi-input `python-factor-v1` receipts record the original run only:
+their digest cannot recover caller key order. Do not relabel or reuse them
+as v2 results. To investigate an order-sensitive old run you need its exact
+ordered sample and original runner. For a new calculation, run
+`prepare-python --version "$pin"` with the same selection and parameters,
+then use the returned lock as above. The library lock can be reused, but v2
+gets a new `execution_id`. Single-input factors retain v1 and their existing IDs.
+
 ## What is pinned and what can run
 
 - Use the [registry](factor-registry.md) for scopes, aliases, versions and

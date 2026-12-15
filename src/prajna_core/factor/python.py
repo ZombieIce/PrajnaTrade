@@ -53,7 +53,9 @@ def _source(resolved, environment=None):
 
 
 def _binding(resolved, lock):
-    execution = {"protocol": "python-factor-v1", "calculation_id": resolved["calculation_id"],
+    # Multi-input v1 exposed caller key order, which the window digest never captured.
+    protocol = "python-factor-v2" if len(resolved["definition"]["inputs"]) > 1 else "python-factor-v1"
+    execution = {"protocol": protocol, "calculation_id": resolved["calculation_id"],
                  "environment_lock": lock}
     return {**execution, "execution_id": digest(execution), "version": resolved["version"],
             "parameters": resolved["parameters"], "output": resolved["definition"]["output"]}
@@ -72,7 +74,8 @@ def run_python(roots, resolved, environment_lock, sample):
     history = definition["history"]
     if len(sample["sessions"]) < history:
         raise ValueError(f"Insufficient history: need {history} sessions including today")
-    fields = {name: values[-history:] for name, values in sample["fields"].items()}
+    # Give Python the same canonical field order as the content-addressed window.
+    fields = {name: sample["fields"][name][-history:] for name in sorted(definition["inputs"])}
     for name, values in fields.items():
         if None in values:
             raise ValueError(f"Missing declared history input: {name}")
