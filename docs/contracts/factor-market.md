@@ -72,6 +72,54 @@ An unused right quote at t need not be present when L>0.
 * L=0: null, 0.25, −0.05, null. No right close on January 8.
   Negative lag, duplicate identities and wrong field order are blocked.
 
+## One ETF/Mainboard clock across all three families
+
+Use the [seven-session synthetic example](../../examples/factor-market-clock-synthetic.json)
+and the `preview` function above. The ETF is visible exactly at 15:31
+Shanghai (07:31 UTC). On January 8 the stock is one microsecond late.
+For the Asset calls below, copy the **visible raw** closes from `align`
+in session order, not the input observations. Keep the stock gap as
+`null`. Volumes are separate synthetic quantities assumed known at each
+cutoff, not timed fields verified by `align`.
+
+```sh
+clock=$(cat examples/factor-market-clock-synthetic.json)
+prajna-factor align --mode union --basis raw --sample "$clock"
+axis='{"scope":"synthetic","sessions":["2026-01-05","2026-01-06","2026-01-07","2026-01-08","2026-01-09","2026-01-12","2026-01-13"]'
+etf="$axis"',"fields":{"etf_close":[8,12,9,18,18,9,9]'
+stock="$axis"',"fields":{"close":[4,5,4,null,8,12,6]'
+preview etf_volatility '{"days":2}' "$etf"'}}'
+preview volatility '{"days":2}' "$stock"'}}'
+preview etf_price_volume '{"days":2}' "$etf"',"etf_volume":[99,3,1,0,0,2,2]}}'
+preview price_volume '{"days":2}' "$stock"',"volume":[99,1,3,0,0,3,1]}}'
+for lag in 0 1 2; do
+    preview etf_stock_spread '{"lag_days":'"$lag"'}' "$clock"
+done
+preview stock_etf_spread '{"lag_days":1}' "$clock"  # wrong order: blocked, exit 2
+```
+
+Check the ratios below. W = warmup, G = missing close or invisible
+observation, Z = zero denominator. All three are null with a reason.
+
+| January | 5 | 6 | 7 | 8 | 9 | 12 | 13 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ETF volatility | W | W | .375 | .625 | .5 | .25 | .25 |
+| Stock volatility | W | W | .225 | G | G | G | .5 |
+| ETF price_volume | W | W | .3125 | −.25 | Z | −.5 | −.25 |
+| Stock price_volume | W | W | −.0875 | G | G | G | .25 |
+| ETF − stock, L=0 | W | .25 | −.05 | G | G | −1 | .5 |
+| ETF − stock, L=1 | W | W | −.5 | 1.2 | G | G | −.5 |
+| ETF − stock, L=2 | W | W | W | .75 | .2 | G | G |
+
+The two stock returns ending January 7 are +1/4 and −1/5,
+so dispersion is .225 and weighting by 1 and 3 shares gives −.0875.
+Its late close invalidates two returns and three windows, even with
+zero weights. At L=1, January 12 looks back to Friday January 9, whose
+stock return still lacks January 8. Changing lag preserves `pair_id` but
+changes `calculation_id`. Reverse the series and use `stock_etf_spread`:
+the pair ID changes and January 13 at L=1 is a genuine zero
+(−.5 − (−.5)), not the negative of the original spread.
+
 ## Coverage inventory
 
 `prajna-factor coverage` reports **nine families**, not nine independent
