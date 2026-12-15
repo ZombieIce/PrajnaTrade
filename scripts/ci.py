@@ -1,22 +1,30 @@
 """PrajnaTrade impact plan. No path, ref, or command is taken from PR text."""
 
 import argparse
+import ctypes
 import hashlib
 import importlib.metadata
 import importlib.util
 import json
 import os
 import re
+import selectors
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 # Rollout requires a separate reviewed, full-CI policy change. No env override.
 ENABLE_L1 = False
 INTEGRATION = "codex/issue-218-v2"
+MAX_COLLECT_BYTES = 8 * 1024 * 1024
+COLLECTION_TIMEOUT_SECONDS = 120
+COLLECTION_TERM_GRACE_SECONDS = 0.2
+COLLECTION_REAP_SECONDS = 3
 
 # Closed map of leaves. Shared writers, engine, capabilities, installation,
 # contracts, policy, fixtures and everything unknown intentionally default full.
@@ -202,6 +210,7 @@ LINUX_SKIPS = {
 
 MISSING_ML4T = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
 SKIP_REASONS = {
+    "could not import 'baostock': No module named 'baostock'": "missing_baostock",
     "macOS restricted Discovery required": "macos_discovery",
     "macOS bootstrap failure simulation": "macos_bootstrap",
     "Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.": "legacy_source",
@@ -222,6 +231,208 @@ def skip_detail(skip):
     return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
 
 
+def stop_collection(process):
+    # This PID is the leader of our new session and has not been reaped.
+    # Keep it reserved until both group signals have been sent.
+    def signal_group(sig):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    try:
+        try:
+            signal_group(signal.SIGTERM)
+        except PermissionError:
+            pass  # Still attempt the hard stop and verify the outcome.
+        time.sleep(COLLECTION_TERM_GRACE_SECONDS)
+    finally:
+        kill_denied = False
+        try:
+            signal_group(signal.SIGKILL)
+        except PermissionError:
+            # Darwin can deny signaling a group containing only an unreaped
+            # exited leader. Treat the denial as benign only if it is gone.
+            kill_denied = True
+        finally:
+            try:
+                process.wait(timeout=COLLECTION_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise SystemExit("could not reap mapped pytest collection; no coverage receipt") from None
+        if kill_denied:
+            error = "could not verify mapped pytest collection stopped; no coverage receipt"
+            try:
+                os.killpg(process.pid, 0)  # Existence check only; never signal after reaping.
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise SystemExit(error) from None
+            else:
+                raise SystemExit(error)
+
+
+def darwin_waitid():
+    # CPython on macOS does not expose waitid(). Use Apple's public
+    # siginfo_t ABI (sys/signal.h) so WNOWAIT leaves our child PID reserved.
+    class Siginfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int) for name in ("signo", "error", "code", "pid")] + [
+            ("uid", ctypes.c_uint), ("status", ctypes.c_int), ("addr", ctypes.c_void_p),
+            ("value", ctypes.c_void_p), ("band", ctypes.c_long), ("reserved", ctypes.c_ulong * 7),
+        ]
+
+    libc_waitid = ctypes.CDLL(None, use_errno=True).waitid
+    libc_waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Siginfo), ctypes.c_int)
+    libc_waitid.restype = ctypes.c_int
+
+    def observe(pid, options):
+        info = Siginfo()
+        if libc_waitid(os.P_PID, pid, ctypes.byref(info), options) != 0:
+            raise OSError(ctypes.get_errno(), "unavailable Darwin waitid")
+        return info.pid
+
+    return observe
+
+
+def wait_for_unreaped_leader(pid, remaining):
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    mac_observe = darwin_waitid() if sys.platform == "darwin" else None
+    while True:
+        remaining()
+        if mac_observe is not None:
+            observed = mac_observe(pid, flags)
+        else:
+            info = os.waitid(os.P_PID, pid, flags)
+            observed = info.si_pid if info else 0
+        if observed == pid:
+            return
+        if observed != 0:
+            raise ChildProcessError("unexpected mapped pytest collection leader")
+        time.sleep(min(0.02, remaining()))
+
+
+def verify_collection_group(pid, remaining):
+    # The exited leader is still unreaped, so this PGID cannot be reassigned.
+    # Query only its group; never expose or operate on returned foreign PIDs.
+    error = "could not verify mapped pytest collection group; no coverage receipt"
+    survivor = "mapped pytest collection left a process in its group; no coverage receipt"
+    if sys.platform == "darwin":
+        group = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpgrppids
+        group.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        group.restype = ctypes.c_int
+        pids = (ctypes.c_int * 2)()  # At most two IDs needed to reject any extra.
+        remaining()
+        count = group(pid, pids, ctypes.sizeof(pids))
+        if count > 1:
+            raise SystemExit(survivor)
+        if count != 1 or pids[0] != pid:
+            raise SystemExit(error)
+        return
+
+    def pgrep(option):
+        # procps includes the unreaped leader. Limit output to a count or
+        # one known member, not a table or arbitrary process text.
+        try:
+            result = subprocess.run(["/usr/bin/pgrep", option, "-g", str(pid), ".*"],
+                                    check=False, env={"LC_ALL": "C"}, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=min(2, remaining()))
+        except subprocess.TimeoutExpired:
+            raise SystemExit(error) from None
+        value = result.stdout.strip()
+        if result.returncode or not re.fullmatch(rb"[0-9]{1,10}", value):
+            raise SystemExit(error)
+        return int(value)
+
+    count = pgrep("-c")
+    if count > 1:
+        raise SystemExit(survivor)
+    if count != 1 or pgrep("-n") != pid:
+        raise SystemExit(error)
+
+
+def collect_stdout(argv, env):
+    # A default SIGCHLD handler keeps the unreaped leader's PID from being
+    # reused before cleanup. Never fall back to signaling our own group.
+    if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
+    deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
+    payload = bytearray()
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+        return seconds
+
+    process = subprocess.Popen(argv, env=env, start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with selectors.DefaultSelector() as selector:
+            fd = process.stdout.fileno()
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                if not selector.select(remaining()):
+                    raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+                block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
+                if not block:
+                    break
+                if len(payload) + len(block) > MAX_COLLECT_BYTES:
+                    raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
+                payload.extend(block)
+        wait_for_unreaped_leader(process.pid, remaining)
+        verify_collection_group(process.pid, remaining)
+    except ChildProcessError:
+        # Lost wait ownership; do not signal a PID that may have been reaped.
+        raise SystemExit("lost mapped pytest collection ownership; no coverage receipt") from None
+    except BaseException:
+        stop_collection(process)
+        raise
+    finally:
+        process.stdout.close()
+    # The exited child's group has been checked. No cleanup signals are
+    # possible past this point, including even an interrupted final reap.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        return process.wait(timeout=COLLECTION_REAP_SECONDS), payload
+    except subprocess.TimeoutExpired:
+        raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def pytest_probe(argv, env, *, phase, report=None):
+    # The child transcript is not evidence. It can contain item names,
+    # parameter values, arbitrary warnings/tracebacks, and duration rows.
+    # Only collect stdout privately because it carries the expected IDs.
+    ordered = [("--junitxml=<temporary>" if report is not None and arg == f"--junitxml={report}" else arg)
+               for arg in argv]
+    command = json.dumps({"argv": ordered, "python": sys.executable}, separators=(",", ":"))
+    print(json.dumps({"pytest_phase": phase, "argv_sha256": hashlib.sha256(command.encode()).hexdigest()}),
+          flush=True)
+    started = time.monotonic()
+    collected = None
+    try:
+        if phase == "collect":
+            code, collected = collect_stdout(argv, env)
+        else:
+            code = subprocess.run(argv, env=env, check=False,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except (AttributeError, OSError):
+        raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
+    except KeyboardInterrupt:
+        print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)
+        raise SystemExit(130) from None
+    print(json.dumps({"pytest_phase": phase, "pytest_exit": code,
+                      "elapsed_ms": round((time.monotonic() - started) * 1000)}), flush=True)
+    if collected is not None and code == 0:
+        if not collected.endswith(b"\n"):
+            raise SystemExit("incomplete mapped pytest collection; no coverage receipt")
+        try:
+            return code, collected.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SystemExit("unreadable mapped pytest collection; no coverage receipt") from None
+    return code, ""
+
+
 def expected_cases(lane, marker, selected):
     """Collect separately, so the execution cannot certify its own omissions."""
     names = {Path(path).stem.removeprefix("test_") for path in selected}
@@ -234,16 +445,22 @@ def expected_cases(lane, marker, selected):
     env.pop("PYTEST_ADDOPTS", None)
     if lane == "ml4t":
         env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
-    out = subprocess.check_output(
-        [sys.executable, "-m", "pytest", "--collect-only", "--color=no", "-q", "-m",
-         marker, *selected], env=env, text=True,
-    )
+    code, expected_output = pytest_probe([sys.executable, "-m", "pytest", "--collect-only", "--color=no",
+                                          "-q", "-m", marker, *selected], env, phase="collect")
+    if code:
+        raise SystemExit("mapped pytest collection failed; no coverage receipt")
     modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
     ids = []
-    for line in out.splitlines():
+    for line in expected_output.splitlines():
         path, _, test = line.partition("::")
         if path in modules and test:
             ids.append(f"{modules[path]}::{test}")
+    counts = re.findall(
+        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s\r?$",
+        expected_output, flags=re.MULTILINE,
+    )
+    if len(counts) != 1 or counts[0] != str(len(ids)):
+        raise SystemExit("incomplete or inconsistent mapped pytest collection; no coverage receipt")
     collected = {name.partition("::")[0] for name in ids}
     missing = {f"tests.test_{name}" for name in required} - collected
     if missing or not ids or len(ids) != len(set(ids)):
@@ -270,13 +487,14 @@ def verify_mapped_cases(lane, scope, cases, *, subset):
             if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
                     and skip.get("type") == "pytest.skip"
                     and (name, skip.get("message")) in LINUX_SKIPS):
-                raise SystemExit(f"unexpected mapped skip: {name}")
+                raise SystemExit("unexpected mapped skip")
         else:
             passed_modules.add(module)
         actual.append(name)
     if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
-        mismatch = set(expected + list(optional)) ^ set(actual + exempt)
-        raise SystemExit(f"missing, extra or duplicated mapped case evidence: {sorted(mismatch)[:5]}")
+        raise SystemExit("missing, extra or duplicated mapped case evidence "
+                         f"(expected {len(expected)} items and {len(optional)} collection skips; "
+                         f"observed {len(actual)} items and {len(exempt)} collection skips)")
     untested = {name.partition("::")[0] for name in expected} - passed_modules
     if untested:
         raise SystemExit(f"entirely skipped mapped modules: {sorted(untested)}")
@@ -299,8 +517,55 @@ PUBLIC_SKIPS = {name for name, _ in LINUX_SKIPS} | {
 }
 
 
-def verify_case_ids(lane, passing, skipped):
+# Non-isolation cases use pytest.importorskip inside the test, not at collection.
+# A missing optional extra must account for every case but cannot pass any of them.
+SDK_MODULE = "tests.test_v2_shared_pinned_sdk"
+SDK_CASES = {
+    f"{SDK_MODULE}::test_pinned_sdk_actual_operations_use_governed_transport_without_network[{params}]"
+    for params in (
+        "login-socket_timeout-0-login",
+        "query_trade_dates-socket_timeout-1-query_trade_dates",
+        "query_stock_basic-socket_timeout-2-query_stock_basic",
+        "continuation-socket_timeout-3-query_stock_basic",
+        "query_daily_history_k_AStock-socket_timeout-3-query_daily_history_k_AStock",
+        "logout-socket_timeout-4-logout",
+        "deadline_at_receive-timeout-1-query_trade_dates",
+        "extra_send-source_query_bound-1-query_trade_dates",
+        "login_policy-source_policy_stop-0-login",
+        "logout_policy-source_policy_stop-4-logout",
+        "None-None-4-logout",
+    )
+}
+
+
+def sdk_expectation(lane, paths):
+    path = "tests/test_v2_shared_pinned_sdk.py"
+    in_scope = path in paths if paths else Path(path).is_file()
+    if lane not in {"fast", "ml4t"} or not in_scope:
+        return None
+    present = importlib.util.find_spec("baostock") is not None
+    try:
+        version = importlib.metadata.version("baostock")
+    except importlib.metadata.PackageNotFoundError:
+        if not present:
+            return "missing"
+    else:
+        if present and version == "0.9.4":
+            return "installed"
+    raise SystemExit("inconsistent or unpinned optional SDK installation")
+
+
+def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
     allowed = set(PUBLIC_SKIPS) if lane in {"fast", "ml4t"} else set()
+    sdk_passed = {name for name in passing if name.startswith(SDK_MODULE + "::")}
+    if sdk_passed != (SDK_CASES if sdk == "installed" else set()):
+        raise SystemExit("unexpected or incomplete SDK pass evidence")
+    if sdk == "missing" and lane in {"fast", "ml4t"}:
+        if (not SDK_CASES.issubset(skipped) or len(details) != len(skipped)
+                or any(detail != ("pytest.skip", "missing_baostock")
+                       for name, detail in zip(skipped, details, strict=True) if name in SDK_CASES)):
+            raise SystemExit("unexpected or incomplete SDK skip evidence")
+        allowed.update(SDK_CASES)
     if lane in {"fast", "mac"}:
         allowed.update(f"::tests.test_{name}" for name in EXTRAS)
     if len(skipped) != len(set(skipped)) or not set(skipped) <= allowed:
@@ -314,6 +579,7 @@ def verify_case_ids(lane, passing, skipped):
 def run_tests(lane, decision):
     paths = decision["selected"] if decision["execute"] == "selected" else []
     marker = "isolation" if lane == "mac" else "not isolation"
+    sdk = sdk_expectation(lane, paths)
     audit = paths or (decision["selected"] if decision.get("eligible") else [])
     if audit:
         scope = expected_cases(lane, marker, audit)
@@ -334,17 +600,22 @@ def run_tests(lane, decision):
         env["PYTHON"] = sys.executable
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "report.xml"
-        code = subprocess.call([*command, f"--junitxml={report}", *paths], env=env)
+        code, _ = pytest_probe([*command, f"--junitxml={report}", *paths], env, phase="run", report=report)
         if not report.is_file():
-            raise SystemExit(code or "missing pytest report")
-        cases = ET.parse(report).findall(".//testcase")
+            print("missing pytest report; no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1)
+        try:
+            cases = ET.parse(report).findall(".//testcase")
+        except (OSError, ET.ParseError, LookupError, ValueError):
+            print("unreadable pytest report; no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1) from None
     passing = []
     skipped = []
     details = []
     for case in cases:
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
-            print("First reported failure:", json.dumps(name), file=sys.stderr)
+            print("pytest reported a case failure or error; no coverage receipt", file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")
         if skip is None:
@@ -356,7 +627,7 @@ def run_tests(lane, decision):
         raise SystemExit(code)
     if not passing:
         raise SystemExit("no passing tests")
-    verify_case_ids(lane, passing, skipped)
+    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
     if audit:
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     # A green job must exercise its distinguishing boundary, even on small PRs.

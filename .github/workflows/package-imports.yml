@@ -5,6 +5,17 @@ on:
     branches: [main]
   pull_request:
 
+# Only supersede ordinary first attempts on the same integration feature PR.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
+    github.base_ref == 'codex/ci327-accept-1215' && github.run_attempt == '1' &&
+    github.event.pull_request.number && github.event.pull_request.labels &&
+    !contains(github.event.pull_request.labels.*.name, 'ci:full') &&
+    format('pr-{0}', github.event.pull_request.number) ||
+    format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

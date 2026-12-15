@@ -3,9 +3,9 @@
 **Rollout: shadow tooling only, not wired into production Actions.**
 `scripts/ci.py plan` reports what L1 would select, without executing a test.
 Its explicit test commands still run **all** tests allowed by the lane marker.
-The committed workflows and `scripts/test.sh` stay byte-identical to the
-existing full-CI integration baseline; the tool changes no active scheduling,
-checks, branch rules, release authority or business dependencies. See the
+The three workflows retain all full-suite job commands and `scripts/test.sh`.
+The scheduling candidate below changes only how superseded runs are grouped.
+It grants no change to required checks, protections or release authority. See the
 [observed baseline and pilot matrix](ci-baseline.md). The 1 / 2–5 / 10–20 minute
 L0/L1/L2 goals are observations to measure, never timeout or test-count budgets.
 
@@ -93,11 +93,17 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 
 `pull_request` on #317 runs every integrated update in full, including Draft.
 No duplicate integration push trigger. Keep main push and other PRs full.
-The original active concurrency policy remains unchanged. The staged proposal
-isolates workflows and PRs; only first-attempt ordinary feature PRs share a key
-with superseding commits. #317, ci:full, main and reruns would have run/attempt
-keys. A rehearsal is not a change to that policy. Freeze the candidate while
-reviewing a stage. For an exact full replay,
+Start the next eligible feature's baseline refresh, checks and independent
+review while #317 runs. Refresh one merge candidate at a time. Verify both
+the integration result and the feature against that baseline before merging.
+Do not treat a cancelled or stale run as successful.
+
+The scheduling candidate groups first attempts on feature PRs targeting
+`codex/issue-218-v2` by workflow and PR number. Different PRs never share
+a group. Main pushes, #317, other targets, reruns, incomplete PR identity
+and PRs already labelled `ci:full` at launch get distinct workflow/run/attempt
+keys. This preserves queued fixed runs as well as running ones. Freeze the
+candidate during stage review. For an exact full replay,
 use `gh run rerun RUN_ID` for **each** of its three original full runs (not
 `--failed`). A replay of a selected run is not a full run. If a run expired or
 the SHA is unavailable, obtain fresh full runs and review the new candidate;
@@ -121,7 +127,17 @@ the raw JUnit skip message, text, arbitrary type or path in the receipt.
 Only the exact public IDs in the lane inventory may appear as skipped:
 the two missing-ML4T collection entries on base/macOS, and on Linux the
 two native-only cases, four explicit container tests and four fixed legacy
-ETF parameter combinations. No arbitrary parameters, other collection IDs,
+ETF parameter combinations. The non-isolation fast and ML4T lanes also
+check the eleven fixed synthetic cases in `test_v2_shared_pinned_sdk.py`
+whenever the module is in scope. If both the BaoStock module and distribution
+are absent, every case must have an exact `pytest.skip` / `missing_baostock`
+record. With the pinned extra installed, all eleven must pass. A partial set,
+a mixed outcome or an inconsistent installation blocks the receipt. The
+macOS isolation lane has no SDK exemption. A missing-extra receipt gives no
+SDK coverage. Release evidence still requires a separate installed
+`.[test,source]` run of the module using its synthetic transport.
+
+No arbitrary parameters, other collection IDs,
 empty, duplicate or overlapping passed/skipped IDs. Reject unsafe evidence
 without printing the offending skip ID in the receipt. Compare **by ID**, not
 execution order. Collection skips have no pytest type (`untyped`). These observations
@@ -129,6 +145,23 @@ do not authorize any additional skip. An `unknown`, missing or differing detail
 blocks pilot equivalence and release evidence reuse even if pytest succeeded.
 Past ID-only receipts have **no** observed reason or type; never backfill them
 from the current code or a later run.
+
+The shadow verifier separates these public receipts from the pytest transcript.
+Its execution forwards neither child stream: test names can occur in timings,
+warnings, tracebacks and test output before validation. Independent collection
+stdout is consumed privately with an 8 MiB in-flight byte limit and a 120-second
+deadline in a dedicated POSIX process group. Overflow or timeout stops only that
+group and reaps its leader before returning a failure. EOF alone is not
+evidence of completion: the leader must be observed exited but not yet reaped,
+with no additional member in its owned process group. An unverifiable group
+or remaining member blocks the receipt. Collection must be newline-terminated
+UTF-8 and its single reported count must match the list. Unreadable or missing evidence stays red. Public process
+telemetry contains the phase, ordered argv digest (only the generated JUnit
+path is normalized; the interpreter stays bound), coarse elapsed time and
+exit code. A failed case is reported without copying its name, parameters,
+traceback or free text. Use the normal stock workflow logs or an authorized
+direct stock replay if detailed debugging is appropriate. Neither the direct
+command nor its output is changed.
 
 On failure, record the first failing job, step/test and affected paths in the
 #317 index and review ticket. Stop affected merges immediately; if impact is
@@ -147,7 +180,7 @@ independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
    experiments alone cannot sign it off.
 2. Only after the acceptance above and an independently reviewed cold L1
    comparison and rollback drill, consider a separate reviewed policy change
-   to connect workflows, modify concurrency and change `ENABLE_L1`. The policy
+   to connect the selector and change `ENABLE_L1`. The policy
    change itself must run full. Verify the next #317 full run and first eligible
    feature run. Record measured costs in #327; no estimated times as successes.
 3. Suspected omission or cancellation error: freeze affected merges, require fresh
@@ -162,6 +195,13 @@ branches, jobs or PRs. Use dedicated, never-merge PRs targeting a disposable
 overlay of a frozen reviewed baseline, **not** ordinary business PRs. Do not alter protections,
 push to integration, change #317 or consume data/Validation. If a safe drill
 is unavailable, leave shadow enabled and mark the evidence outstanding.
+
+For the isolated scheduling drill only, substitute the disposable base for
+the integration base in the concurrency predicate and its contract test.
+Verify that this is the only predicate difference. Keep live checks unchanged
+until independent review and acceptance. To roll back grouping, restore the
+three workflow concurrency blocks and their contract test from the prior
+baseline via a full-CI PR. Recheck both the PR and #317.
 
 1. Capture base B and #317's current run IDs and attempts. Start an independent
    low-risk sibling PR S (README change); record its job IDs. Open disposable
