@@ -13,6 +13,7 @@ from uuid import uuid4
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.acquisition_progress import AcquisitionCancelled, lease_active
 from prajna_core.data.calendar_preview import settlement_bound
+from prajna_core.data.etf_increment import ETF_JOB, etf_batch, etf_job_request, revalidate_etf_job
 from prajna_core.data.init_packs import update_selection
 from prajna_core.data.market_versions import market_lake, read_version_manifest, require_range_input
 from prajna_core.data.update_packs import update_pack
@@ -53,7 +54,10 @@ def _queue(root):
         raise RuntimeError(f"Update queue unavailable: {error}") from error
 
 
-def _request(root, args):
+def _request(roots, args):
+    if args.etf_handoff:
+        return etf_job_request(roots, args)
+    root = roots.data
     base = read_version_manifest(root, args.base)
     require_range_input(base)
     args.catalog = args.catalog.parent.resolve() / args.catalog.name
@@ -151,7 +155,8 @@ def _status(conn, lease, subscription, cancel=False):
             "trigger": row["trigger"],
             "scheduled_at": row["due"] or None,
             "as_of": plan["as_of"],
-            "catalog_sha256": plan["catalog_sha256"],
+            **({"job_until": plan["job_until"], "approval_id": plan["approval_id"]}
+               if plan["scope"] == ETF_JOB else {"catalog_sha256": plan["catalog_sha256"]}),
             "job_id": job,
             "state": "cancelled" if cancelled else state,
             "subscribers": count,
@@ -168,7 +173,7 @@ def _due(conn, job):
     ).fetchone()
 
 
-def _run(root, conn, job):
+def _run(roots, conn, job, run_etf):
     def checkpoint(*, publishing=False):
         # Serialize the last cancellation with the publication decision.
         with conn:
@@ -190,14 +195,18 @@ def _run(root, conn, job):
     try:
         if digest(plan) != claim["fingerprint"]:
             raise ValueError("Update request digest mismatch")
-        args = Namespace(**plan, profile=None)
-        args.catalog = Path(args.catalog)
-        result = update_pack(root, args, checkpoint=checkpoint)
+        if plan["scope"] == ETF_JOB:
+            result = run_etf(plan, checkpoint)
+        else:
+            args = Namespace(**plan, profile=None)
+            args.catalog = Path(args.catalog)
+            result = update_pack(roots.data, args, checkpoint=checkpoint)
     except AcquisitionCancelled:
         state = conn.execute("SELECT state FROM jobs WHERE job_id=?", (job,)).fetchone()[0]
         return {"job_id": job, "data_kind": plan["data_kind"], "state": state}
     except (ValueError, OSError, RuntimeError) as error:
-        result = {"status": "error", "error": str(error), "stage": "update-packs"}
+        message = "Invalid or expired ETF job evidence" if plan["scope"] == ETF_JOB else str(error)
+        result = {"status": "error", "error": message, "stage": "update-packs"}
     with conn:
         conn.execute(
             "UPDATE jobs SET state=?,report=? WHERE job_id=? AND report IS NULL AND state!='queued'",
@@ -207,7 +216,7 @@ def _run(root, conn, job):
     return {"job_id": job, "data_kind": plan["data_kind"], "state": state}
 
 
-def _dispatch(root, conn, lease, target=None, limit=8):
+def _dispatch(roots, conn, lease, target=None, limit=8):
     # One nonblocking process lease per data root. A killed worker releases it;
     # its unfinished job is eligible again. No SQLite transaction spans I/O.
     with lease.open("a+b") as stream:
@@ -228,7 +237,8 @@ def _dispatch(root, conn, lease, target=None, limit=8):
         """,
             (target, target, datetime.now(UTC).isoformat(), limit),
         ).fetchall()
-        results = [r for job in jobs if (r := _run(root, conn, job[0]))]
+        run_etf = etf_batch(roots)
+        results = [r for job in jobs if (r := _run(roots, conn, job[0], run_etf))]
     remaining = conn.execute(
         """
         SELECT count(*) FROM jobs WHERE report IS NULL AND EXISTS(
@@ -246,24 +256,24 @@ def _dispatch(root, conn, lease, target=None, limit=8):
     }
 
 
-def manage_updates(root, args):
-    with _queue(root) as (conn, lease):
+def manage_updates(roots, args):
+    with _queue(roots.data) as (conn, lease):
         if args.command == "update-packs":
             due = ""
             trigger = args.trigger or "on-demand"
             if args.schedule_at is not None:
                 due = settlement_bound(args.schedule_at)[0].astimezone(UTC).isoformat()
                 trigger = "scheduled"
-            job, subscription = _subscribe(conn, _request(root, args), trigger, due)
+            job, subscription = _subscribe(conn, _request(roots, args), trigger, due)
             if not args.enqueue and not due:
-                _dispatch(root, conn, lease, job)
+                _dispatch(roots, conn, lease, job)
             return _status(conn, lease, subscription)
         if args.operation == "wake":
             if args.subscription is not None:
                 raise ValueError("wake does not take --subscription")
             if args.limit is not None and not 1 <= args.limit <= 8:
                 raise ValueError("Wake limit must be 1 to 8")
-            return _dispatch(root, conn, lease, limit=args.limit or 8)
+            return _dispatch(roots, conn, lease, limit=args.limit or 8)
         if args.limit is not None:
             raise ValueError("--limit applies only to wake")
         if args.operation == "list":
@@ -304,7 +314,10 @@ def manage_updates(root, args):
             plan = json.loads(row["plan"])
             if digest(plan) != row["fingerprint"]:
                 raise ValueError("Update request digest mismatch")
-            require_range_input(read_version_manifest(root, plan["base"]))
+            if plan["scope"] == ETF_JOB:
+                revalidate_etf_job(roots, plan)
+            else:
+                require_range_input(read_version_manifest(roots.data, plan["base"]))
             _, sub = _subscribe(conn, plan, row["trigger"], row["due"])
             return _status(conn, lease, sub)
         return _status(conn, lease, args.subscription, cancel=args.operation == "cancel")

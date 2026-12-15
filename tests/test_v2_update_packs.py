@@ -915,3 +915,21 @@ def test_diagnose_uses_cell_receipt_clocks_without_backdating_or_retiming_neighb
     assert old["missing_dates"] == [SESSIONS[4]] and not old["rejected_dates"]
     review = _run(tmp_path, capsys, *args, update["version_id"], "--purpose", "review")
     assert review["symbols"]["000066"]["close"]["quality"] == "PASS"
+
+
+def test_partially_overlapping_rechecks_share_one_pinned_input_across_wakes(tmp_path, capsys):
+    base = _base(tmp_path, capsys, _snapshot(0, 9))
+    patch = _snapshot(1, 9)
+    args = ("update-packs", "--base", base, *_catalog(tmp_path, patch),
+            "--as-of", patch["collected_at"], "--enqueue", "--recheck")
+    first = _run(tmp_path, capsys, *args, SESSIONS[1], SESSIONS[5])
+    second = _run(tmp_path, capsys, *args, SESSIONS[4], SESSIONS[8])
+    assert first["job_id"] != second["job_id"]
+    assert _run(tmp_path, capsys, "update-jobs", "wake", "--limit", "1")["remaining"] == 1
+    (tmp_path / "data.json").unlink()  # A second transfer is impossible.
+    assert _run(tmp_path, capsys, "update-jobs", "wake")["processed"] == 1
+    status = ("update-jobs", "status", "--subscription")
+    a = _run(tmp_path, capsys, *status, first["subscription"])
+    b = _run(tmp_path, capsys, *status, second["subscription"])
+    assert not a["input_reused"] and b["input_reused"] and a["patch_version"] == b["patch_version"]
+    assert a["audit_sessions"] == SESSIONS[1:6] and b["audit_sessions"] == SESSIONS[4:9]

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from hashlib import file_digest, sha256
 from itertools import groupby
 from pathlib import Path
@@ -141,9 +142,13 @@ def _verify(lake: Path, group: str, fingerprint: str) -> None:
             raise ValueError(f"Hash mismatch in {group}")
 
 
-def _verify_part(lake, part):
+def _verify_part(lake, part, *, before_read=None):
+    if before_read is not None:
+        before_read()
     _verify(lake, "daily_parquet", part["sha256"])
     if "clock_id" in part:
+        if before_read is not None:
+            before_read()
         _verify(lake, "daily_clocks", part["clock_id"])
 
 
@@ -197,13 +202,17 @@ def _parquet(records: list[dict], data_kind: str) -> bytes:
     return buffer.getvalue().to_pybytes()
 
 
-def verify_native_partitions(data_root: Path, manifest: dict, rows: dict) -> None:
+def verify_native_partitions(
+    data_root: Path, manifest: dict, rows: dict, *, before_read: Callable[[], None] | None = None,
+) -> None:
     """Match each original partition to its native rows; Parquet byte encodings may vary."""
     lake = market_lake(data_root)
     for part, (name, day, batch) in zip(manifest["partitions"], _partitions(rows), strict=True):
         if (part["table"] != name or part["date"] != day
                 or type(part["count"]) is not int or part["count"] != len(batch)):
             raise ValueError("Invalid native partition index")
+        if before_read is not None:
+            before_read()
         raw = _checked(lake, "daily_parquet", part["sha256"])
         actual = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=False)
         expected = _native_table(batch, manifest["data_kind"])
@@ -267,13 +276,18 @@ def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
     with_clocks: bool = False, use_threads: bool = True,
+    before_read: Callable[[], None] | None = None,
 ) -> tuple[dict, dict]:
-    """Trusted readers only. No mutable latest pointer, arbitrary path, query or fallback."""
+    """Trusted reads; guard each new payload object when the operator supplies a checkpoint."""
     lake = market_lake(data_root)
-    manifest = read_version_manifest(data_root, version_id)
+    # The guarded daily path cannot follow implicit report-directory bindings.
+    header = read_version_manifest if before_read is None else read_daily_version_header
+    manifest = header(data_root, version_id)
     if manifest["schema"] != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
+        if before_read is not None:
+            before_read()
         _verify(lake, "daily_sources", source)
     wanted = pa.array(symbols, type=pa.string()) if symbols is not None else None
     rows = {name: [] for name in manifest["counts"]}
@@ -284,14 +298,18 @@ def read_market_version(
             continue
         selected = columns[part["table"]] if columns is not None else None
         if selected == []:
-            _verify_part(lake, part)
+            _verify_part(lake, part, before_read=before_read)
             continue
+        if before_read is not None:
+            before_read()
         raw = _checked(lake, "daily_parquet", part["sha256"])
         table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected, use_threads=use_threads)
         if wanted is not None and part["table"] != "calendar":
             table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
         batch = table.to_pylist()
         if "clock_id" in part:
+            if before_read is not None:
+                before_read()
             if with_clocks:
                 _attach_clocks(lake, part, batch)
             else:

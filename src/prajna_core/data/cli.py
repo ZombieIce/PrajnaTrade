@@ -772,14 +772,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 acquire = acquire_selected_etfs if args.command == "minimal-etf" else acquire_daily
                 report = acquire(roots, args)
-            elif args.command == "update-packs" and args.etf_handoff:
+            elif (args.command == "update-packs" and args.etf_handoff
+                  and (args.preview or args.etf_job_until is None)):
                 from prajna_core.data.etf_increment import update_etf
 
                 report = update_etf(roots, args)
             elif args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates
 
-                report = manage_updates(roots.data, args)
+                report = manage_updates(roots, args)
             elif args.command == "init-packs":
                 from prajna_core.data.sourced_packs import initialize_packs
                 from prajna_core.data.standard_references import compose_references
