@@ -50,3 +50,28 @@ Only the optional fixture status mask is new: an unannotated number alone
 cannot distinguish an unchanged price from a ledger mark. No cycle,
 data access, Python execution, Validation or decision qualification.
 Reproduce with `pytest -q tests/test_v2_factor_returns.py tests/test_v2_factor_expression.py tests/test_v2_factor_registry.py`.
+
+## Compare all six ETF windows on one clock
+
+From the repository root use the installed command in an empty workspace
+with no external root overrides. This [synthetic sample](../../examples/factor-etf-windows-synthetic.json)
+has a suspended mark on January 9 and a stale mark on January 19. Neither
+is a quote. This checks the expressions, not authorized first evaluation
+(#321), a market Build or a completed study.
+
+```sh
+ws=$(mktemp -d)
+sample=$(cat examples/factor-etf-windows-synthetic.json)
+for name in returns momentum reversal trend breakout downside_risk; do
+    prajna-factor expression --workspace "$ws" --scope builtin --factor "etf_$name" \
+        --parameters '{"days":2}' --sample "$sample"
+done
+```
+
+Count supplied sessions, not calendar days. On January 12 the two endpoints
+are 8 and 10: returns and momentum are +25%, reversal −25%, despite the
+intervening suspension. On January 13 the lagged endpoint is the suspended
+mark, so all three give null with reason `suspended`. On January 20 the
+observed pair 10 → 6 gives −40%, −40%, +40%; January 21 gives `stale`.
+Compare [the rolling windows](factor-trend.md#same-clock-different-recovery)
+before treating two-session indicators as interchangeable.
