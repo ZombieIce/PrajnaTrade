@@ -53,7 +53,7 @@ outcome and reason. Never extend a holding period to the next quote.
 
 ## Input and separation
 
-Use the fixture shape exactly. The caller supplies **only** a synthetic
+For the original untimed comparison (`synthetic-label-v1`), use the fixture shape exactly. The caller supplies **only** a synthetic
 Discovery calendar: 1–4096 increasing Shanghai weekday decisions at or
 after 15:00, including all-market quote gaps. `discovery_end` is the
 mandatory ISO date of its last decision. No wider calendar, out-of-range
@@ -62,7 +62,7 @@ of 1–64 assets needs corresponding ordered `opens` and `closes`
 [alignment series](factor-alignment.md), both stock or both ETF.
 Economic ticks are exactly 09:30 and 15:00 Shanghai respectively.
 Omit unavailable quotes, never supply a stale mark as a print. Raw
-prices must be positive for use. Each endpoint and adjustment must be
+prices must be positive for use. In v1 each endpoint and adjustment must be
 visible at its own session cutoff. No carry, forward fill or future
 correction. The product of sessions, assets, horizons, paths and metrics
 must not exceed 100,000.
@@ -83,7 +83,59 @@ sample schema. `definition_id` identifies the resolved label rules, not
 a data grant, cache identity or Validation receipt. Rows record the
 decision, actual endpoint sessions, economic times and raw prices.
 `mature_at` is the latest required visible clock in Shanghai time, null
-when missing. Never train on a result before maturity.
+when missing. In v1 the opening states have **no clock**; its price-only
+times cannot establish executable label maturity for fitting.
+
+## Timed synthetic comparison (#258 → #321)
+
+To test a particular fit, supply `fit_at` and replace **every** status
+with a timed observation. This selects `synthetic-label-timed-v2`.
+For example, run these two scans against the same fixture:
+
+```sh
+for fit in 15:31:00 15:31:01; do
+  request=$(python -c 'import json,sys
+r=json.load(open("examples/factor-labels-synthetic.json"))
+r.update(fit_at="2026-04-01T"+sys.argv[1]+"+08:00",horizons=[1,2])
+states=r["open_status"]["E"]
+for i,d in enumerate(r["decisions"]):
+    t=d[:10]+"T09:30:00+08:00"
+    states[i]=dict(value=states[i],economic_at=t,available_at=t)
+states[2]["received_at"]="2026-04-01T15:31:01+08:00"
+print(json.dumps(r))' "$fit")
+  prajna-factor labels --request "$request"
+done
+```
+
+The March 30 close is already observable. For the one-session proxy
+(10 → 15), the April 1 exit status is not: first expect
+`exit:status_not_visible`, null value and null maturity; then +0.5
+maturing at 15:31:01 Shanghai. The close comparison stays +0.5.
+The two-session proxy still needs the April 2 open. Remove April 2
+from the entire fixture (including its last decision and quotes, and
+move `discovery_end` back one day) and that proxy is clipped, not delayed.
+
+- The status economic time must match that session's 09:30 open.
+  Status, quote and total-return packets can also carry `received_at`;
+  include it when receipt matters. It cannot precede publication.
+  Use only exact endpoints visible by **both** the fit and the last
+  Discovery decision, inclusive. A later fit can see delayed reports
+  for the original tick, never a replacement tick or a report past
+  the frozen cutoff. This does not revise any historical decision.
+- Maturity is per metric. Include both applicable opening states,
+  actual endpoint availability and receipts. Only excess needs the
+  benchmark's matching endpoints and eligibility; only total return
+  needs both timed wealth packets (events must already be effective
+  at the matching tick); only risk adjustment needs historical closes
+  through T. No missing evidence is replaced by a different basis.
+- `bounded_labels` takes a separate frozen decision tuple and fit
+  instant for pure computation; it rejects a differing session axis,
+  even with a matching forged end, and any fit override in its packet.
+  The CLI uses the same fixture for both sides. Its `timing.authority`
+  is **synthetic_only**. No preview, input date or ID grants access.
+  #321 must independently verify the projection, versions, session
+  clock and usage rights before any read. This does not connect to
+  that worker, train a model or expose a new decision input.
 
 ## Return metrics
 

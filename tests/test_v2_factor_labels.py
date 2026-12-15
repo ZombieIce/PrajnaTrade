@@ -189,3 +189,193 @@ def test_label_preview_replays_offline_and_reports_visible_basis_without_an_exec
     assert b["returns"]["raw"]["reason"] == "exit:nonpositive_price"
     assert report["decision_input"] is False
     assert "orders" not in report and "fills" not in report
+
+
+@pytest.fixture
+def timed(sample):
+    sample.update(fit_at="2026-04-01T15:31:00+08:00", horizons=[1, 3])
+    sample["open_status"]["E"] = [
+        {"value": status, "economic_at": day[:10] + "T09:30:00+08:00",
+         "available_at": day[:10] + "T09:30:00+08:00"}
+        for day, status in zip(sample["decisions"], sample["open_status"]["E"], strict=True)
+    ]
+    return sample
+
+
+def test_timed_labels_require_both_open_states_but_not_for_statistical_controls(factor, timed):
+    report = labels(factor, timed)
+    feature_sample = {"scope": "synthetic", "decisions": timed["decisions"], "series": timed["closes"]}
+    aligned = factor("align", "--sample", json.dumps(feature_sample), "--mode", "union", "--purpose", "decision")
+    assert aligned["rows"][0]["cells"][0]["value"] == 8
+    first = rows(report, "next_open_open")[0]
+    assert (first["entry_raw"], first["exit_raw"]) == (10, 15)
+    assert first["returns"]["raw"] == {
+        "value": .5, "reason": None, "mature_at": "2026-04-01T09:30:00+08:00",
+    }
+    assert not rows(report, "next_open_open", 3)
+    for index, side in ((1, "entry"), (2, "exit")):
+        status = timed["open_status"]["E"][index]
+        original = status["available_at"]
+        status["available_at"] = "2026-04-01T07:31:01Z"
+        early = labels(factor, timed)
+        assert rows(early, "next_open_open")[0]["returns"]["raw"] == {
+            "value": None, "reason": side + ":status_not_visible", "mature_at": None,
+        }
+        assert rows(early, "close_close") == rows(report, "close_close")
+        later = labels(factor, timed, fit_at="2026-04-01T15:31:01+08:00")
+        assert rows(later, "next_open_open")[0]["returns"]["raw"] == {
+            "value": .5, "reason": None, "mature_at": "2026-04-01T15:31:01+08:00",
+        }
+        status["available_at"] = original
+
+
+def test_fit_can_observe_delayed_exact_print_without_rewriting_decision_inputs(factor, timed):
+    tick = timed["opens"][0]["observations"][1]
+    tick["available_at"] = "2026-04-01T15:31:01+08:00"
+    early = rows(labels(factor, timed), "next_open_open")
+    assert early[0]["exit_at"] is early[0]["exit_raw"] is early[1]["exit_raw"] is None
+    assert early[0]["returns"]["raw"]["reason"] == "exit:no_visible_observation"
+    assert early[1]["returns"]["raw"]["value"] is None
+    later = labels(factor, timed, fit_at=tick["available_at"])
+    assert rows(later, "next_open_open")[0]["returns"]["raw"] == {
+        "value": .5, "reason": None, "mature_at": tick["available_at"],
+    }
+    # The next session's price must not replace that print, even at a later fit.
+    final = labels(factor, timed, fit_at="2026-04-08T09:00:00Z")
+    assert rows(final, "next_open_open")[0]["exit_raw"] == 15
+    sample = {"scope": "synthetic", "decisions": timed["decisions"], "series": timed["opens"]}
+    aligned = factor("align", "--sample", json.dumps(sample), "--mode", "union", "--purpose", "decision")
+    assert [row["session"] for row in aligned["rows"]] == ["2026-03-31", "2026-04-02"]
+    tick["available_at"] = "2026-04-02T15:31:00.000001+08:00"
+    clipped = labels(factor, timed, fit_at="2026-04-08T09:00:00Z")
+    timed["opens"][0]["observations"].pop(1)
+    missing = labels(factor, timed, fit_at="2026-04-08T09:00:00Z")
+    assert rows(clipped, "next_open_open") == rows(missing, "next_open_open")
+    assert rows(missing, "next_open_open")[0]["returns"]["raw"]["reason"] == "exit:no_visible_observation"
+
+
+def test_late_dependency_delays_only_its_own_label_even_when_received_after_publication(factor, timed):
+    from copy import deepcopy
+
+    for side in ("opens", "closes"):
+        peer = deepcopy(timed[side][0])
+        peer["asset"] = "B"
+        timed[side].append(peer)
+    timed["open_status"]["B"] = deepcopy(timed["open_status"]["E"])
+    timed.update(benchmark="B", metrics=["raw", "total_return", "excess"],
+                 total_return_base="2026-03-01")
+    entry, end, _ = timed["opens"][0]["observations"]
+    for tick, value in ((entry, .25), (end, 1)):
+        tick["total_return"] = {"value": value, "effective_at": tick["economic_at"],
+                                "available_at": tick["available_at"]}
+    peer_exit = timed["opens"][1]["observations"][1]
+    peer_exit["raw"] = 11
+
+    def returns(**options):
+        return rows(labels(factor, timed, **options), "next_open_open")[0]["returns"]
+
+    expected = returns()
+    assert expected["raw"]["value"] == .5
+    assert expected["total_return"]["value"] == pytest.approx(.6)
+    assert expected["excess"]["value"] == pytest.approx(.4)
+    late = "2026-04-01T15:31:01+08:00"
+    for evidence, affected in (
+        (peer_exit, {"excess"}),
+        (timed["open_status"]["B"][2], {"excess"}),
+        (end["total_return"], {"total_return"}),
+        (entry, set(expected)),
+        (timed["open_status"]["E"][2], set(expected)),
+    ):
+        for clock in ("available_at", "received_at"):
+            original = evidence.copy()
+            evidence[clock] = late
+            early = returns()
+            later = returns(fit_at=late)
+            for key in affected:
+                assert early[key]["value"] is early[key]["mature_at"] is None
+                assert later[key] == {**expected[key], "mature_at": late}
+            for key in expected.keys() - affected:
+                assert early[key] == later[key] == expected[key]
+            evidence.clear()
+            evidence.update(original)
+    end["total_return"]["effective_at"] = "2026-04-01T09:30:01+08:00"
+    assert returns()["total_return"]["reason"] == "exit:missing_basis_evidence"
+
+
+def test_late_risk_history_never_backdates_adjusted_label(factor, timed):
+    timed.update(paths=["close_close"], metrics=["risk_adjusted", "raw"], risk_days=2,
+                 fit_at="2026-04-02T15:30:59+08:00")
+    tick = timed["closes"][0]["observations"][0]
+    tick["received_at"] = timed["decisions"][-1]
+    early = rows(labels(factor, timed), "close_close")[-1]["returns"]
+    assert early["risk_adjusted"]["reason"] == "missing_risk_history"
+    assert early["raw"]["value"] == .5
+    final = rows(labels(factor, timed, fit_at=tick["received_at"]), "close_close")[-1]["returns"]
+    assert final["raw"] == early["raw"]
+    assert final["risk_adjusted"] == {"value": 2, "reason": None, "mature_at": tick["received_at"]}
+
+
+def test_frozen_synthetic_clock_cannot_be_overridden_or_used_as_authority(factor, timed):
+    from prajna_core.factor.labels import bounded_labels
+
+    timed["fit_at"] = "2026-04-08T00:00:00Z"
+    last = timed["open_status"]["E"][-1]
+    last["available_at"] = "2026-04-02T15:31:01+08:00"
+    report = labels(factor, timed)
+    assert report["scope"] == report["data_kind"] == "synthetic"
+    assert report["decision_input"] is False and report["purpose"] == "label"
+    assert report["timing"] == {
+        "fit_at": timed["fit_at"], "discovery_cutoff": timed["decisions"][-1],
+        "authority": "synthetic_only",
+    }
+    assert rows(report, "next_open_open")[1]["returns"]["raw"]["reason"] == "exit:status_not_visible"
+    assert factor("align", "--sample", json.dumps(report), "--mode", "union", code=2)["status"] == "blocked"
+    assert factor("expression", "--scope", "builtin", "--factor", "returns",
+                  "--sample", json.dumps(report), code=2)["status"] == "blocked"
+    for spoof in ({"discovery_end": "2026-04-03"}, {"authority": "authorized"},
+                  {"discovery_cutoff": "2026-04-03T15:31:00+08:00"}, {"purpose": "decision"}):
+        assert labels(factor, timed, code=2, **spoof)["status"] == "blocked"
+
+    fit = timed.pop("fit_at")
+    frozen = tuple(timed["decisions"])
+    assert bounded_labels(timed, discovery_decisions=frozen, fit_at=fit) == report
+    # Swapping both calendar and end to a self-consistent forgery is still rejected.
+    for spoof in ({"fit_at": fit}, {"decisions": [*frozen[:-1], last["available_at"]]},
+                  {"decisions": [*frozen, "2026-04-03T15:31:00+08:00"], "discovery_end": "2026-04-03"}):
+        with pytest.raises(ValueError, match="frozen"):
+            bounded_labels({**timed, **spoof}, discovery_decisions=frozen, fit_at=fit)
+
+
+def test_timed_mode_never_accepts_untimed_or_misattributed_status(factor, timed):
+    for bad in ("tradable", {"value": "tradable"},
+                {**timed["open_status"]["E"][2], "received_at": "2026-04-01T01:29:59Z"},
+                timed["open_status"]["E"][1]):
+        states = timed["open_status"]["E"].copy()
+        states[2] = bad
+        assert labels(factor, timed, open_status={"E": states}, code=2)["status"] == "blocked"
+
+
+def test_later_fit_unlocks_only_exact_exits_inside_the_frozen_sessions(factor, timed):
+    timed.update(horizons=[1, 2])
+    initial = labels(factor, timed)
+    [two] = rows(initial, "next_open_open", 2)
+    assert rows(initial, "next_open_open")[0]["returns"]["raw"]["value"] == .5
+    assert two["returns"]["raw"]["value"] is None and two["exit_raw"] is None
+    final = labels(factor, timed, fit_at=timed["decisions"][-1])
+    [two] = rows(final, "next_open_open", 2)
+    assert two["returns"]["raw"]["value"] == pytest.approx(.2)
+    assert final["clipped"] == initial["clipped"]
+    # A later fit cannot spend a session on the far side of the Discovery cut.
+    timed["fit_at"] = "2026-04-03T18:00:00+08:00"
+    timed["discovery_end"] = "2026-04-01"
+    timed["decisions"].pop()
+    timed["open_status"]["E"].pop()
+    assert labels(factor, timed, code=2)["status"] == "blocked"
+    for side in ("opens", "closes"):
+        timed[side][0]["observations"].pop()
+    limited = labels(factor, timed)
+    assert not rows(limited, "next_open_open", 2)
+    assert rows(limited, "next_open_open")[0]["returns"]["raw"]["value"] == .5
+    # The old feature / close and the next quote do not fill a missing opening.
+    timed["opens"][0]["observations"].pop()
+    assert rows(labels(factor, timed), "next_open_open")[0]["returns"]["raw"]["value"] is None

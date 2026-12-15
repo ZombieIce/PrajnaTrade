@@ -84,7 +84,7 @@ def _select(identity, record, cutoff, basis, bound):
                 packet["effective_at"], packet["available_at"])
 
 
-def _column(series, cutoffs, max_age_seconds, basis):
+def _observations(series, basis):
     require_columns(series, {"asset", "field", "observations"}, "series")
     asset = text(series["asset"], "asset")
     field = text(series["field"], "field")
@@ -106,6 +106,29 @@ def _column(series, cutoffs, max_age_seconds, basis):
         if day in by_day:
             raise ValueError("Duplicate daily observation")
         by_day[day] = (stamp, available, item, ready)
+    return identity, by_day
+
+
+def label_cells(series, *, cutoff: datetime, basis: str) -> dict[str, Cell]:
+    """Exact synthetic endpoints known by a bounded fit, never a decision series."""
+    if basis not in ("raw", "total_return"):
+        raise ValueError("Expected raw or total return label basis")
+    identity, by_day = _observations(series, basis)
+    cells = {}
+    for day, record in by_day.items():
+        stamp, published, item, ready = record
+        if published > cutoff:
+            continue
+        # An event after the endpoint cannot change that endpoint's wealth.
+        if basis == "total_return" and basis in ready:
+            if _instant(item[basis]["effective_at"], "effective_at") > stamp:
+                del ready[basis]
+        cells[day.isoformat()] = _select(identity, record, cutoff, basis, None)
+    return cells
+
+
+def _column(series, cutoffs, max_age_seconds, basis):
+    identity, by_day = _observations(series, basis)
     # Sweep visibility events, retaining the latest *economic* observation.
     # A delayed earlier quote never displaces a more recent known price.
     events = iter(sorted(by_day.values(), key=lambda r: max(r[:2])))
