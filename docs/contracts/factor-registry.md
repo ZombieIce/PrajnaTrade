@@ -122,7 +122,11 @@ each edge in the declaring factor’s scope context: a shared definition cannot
 acquire private overrides from the caller. A higher-priority published name
 with a different pin blocks selection rather than silently switching scopes.
 Missing, draft-only and archived dependencies block new study creation.
-Traversal is bounded to 64 upstream levels and 256 distinct bindings.
+Traversal is bounded to 64 upstream edges on the longest path (including
+shared suffixes) and 256 distinct bindings. One binding is the declaring
+strategy context or shared context, requested symbol, and exact version.
+A private and a shared parent can therefore record the same built-in
+twice. This preserves both lookup contexts; these are not two evaluations.
 
 For example, continuing after the initial walkthrough, build a synthetic
 definition referring to the **first** momentum SHA via its alias. Deprecation

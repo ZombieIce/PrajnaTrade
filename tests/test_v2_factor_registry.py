@@ -315,3 +315,52 @@ def test_shared_definitions_cannot_capture_private_dependencies_even_with_a_stra
     assert pinned["upstream"][0]["strategy_id"] == "demo_template"
     factor("resume", "--study", pinned["study_id"], code=2)
     assert factor("resume", "--study", pinned["study_id"], *owner) == pinned
+
+
+def test_longest_upstream_path_counts_shared_suffix_on_start_and_replay(factor, tmp_path):
+    from prajna_core.contracts.schema import canonical_json, digest
+
+    leaf = factor("resolve", "--factor", "momentum")
+
+    def declare(name, *parents):
+        pins = {node["factor"]: node["version"] for node in parents}
+        definition = dict(leaf["definition"], source="synthetic", formula=" + ".join(pins), inputs={},
+                          dependencies={"compute": {"expression": "1"}, "upstream": pins})
+        return factor("register", "--factor", name, "--definition", json.dumps(definition))
+
+    chain = [leaf]
+    for level in range(1, 65):
+        chain.append(declare(f"z{level:02}", chain[-1]))
+    for shared in (False, True):
+        # z01 is visited first, then reached again at the end of the longer path.
+        shortcut = [chain[1]] if shared else []
+        legal = declare(f"ok{int(shared)}", *shortcut, chain[63])
+        study = factor("start", "--factor", legal["factor"])
+        assert len(study["upstream"]) == 64
+        assert factor("resume", "--study", study["study_id"]) == study
+        invalid = declare(f"bad{int(shared)}", *shortcut, chain[64])
+        record = dict(study, resolution=invalid, upstream=chain)
+        del record["study_id"]
+        key = digest(record)
+        (tmp_path / "PrajnaData" / "factor_studies" / key).write_text(canonical_json(record))
+        assert "depth" in factor("resume", "--study", key, code=2)["error"]
+        assert "depth" in factor("start", "--factor", invalid["factor"], code=2)["error"]
+
+
+def test_shared_and_private_parent_keep_distinct_bindings_to_the_same_builtin(factor, tmp_path):
+    import shutil
+
+    from cli_helpers import repo_root
+
+    shutil.copytree(repo_root() / "examples/strategies/demo_template", tmp_path / "PrajnaStrategies/demo_template")
+    owner = ("--for-strategy", "demo_template")
+    base = factor("resolve", "--factor", "momentum")
+    shared = dict(base["definition"], inputs={}, formula="momentum",
+                  dependencies={"compute": {"expression": "1"}, "upstream": {"momentum": base["version"]}})
+    link = factor("register", "--factor", "shared", "--definition", json.dumps(shared))
+    pins = {"shared": link["version"], "momentum": base["version"]}
+    private = dict(shared, formula="shared + momentum", dependencies={"compute": {"expression": "1"}, "upstream": pins})
+    factor("register", "--factor", "local", "--definition", json.dumps(private), "--scope", "strategy", *owner)
+    study = factor("start", "--factor", "local", *owner)
+    assert [v["version"] for v in study["upstream"]] == [base["version"], base["version"], link["version"]]
+    assert factor("resume", "--study", study["study_id"], *owner) == study

@@ -151,24 +151,29 @@ def resolve_factor(roots, name, *, namespace=None, strategy_id=None, version=Non
 
 def _upstream(root, lookup):
     """Parent-visible names and exact pins, once per binding, dependencies first."""
-    ordered, active = {}, set()
+    ordered, active, heights = {}, set(), {}
 
     def visit(parent):
         # A shared definition must never bind a strategy override.
         owner = parent["strategy_id"]
+        height = 0
         for symbol, pin in sorted(parent["definition"]["dependencies"]["upstream"].items()):
             key = owner, symbol, pin
-            if key in ordered:
-                continue
             if key in active:
                 raise ValueError("Cyclic upstream factor definitions")
-            if len(active) >= 64 or len(ordered) + len(active) >= 256:
-                raise ValueError("Upstream definition graph exceeds depth or size limit")
-            active.add(key)
-            node = lookup(owner, symbol, pin)
-            visit(node)
-            active.remove(key)
-            ordered[key] = node
+            # A previously visited suffix still contributes its full depth to this path.
+            if len(active) + 1 + heights.get(key, 0) > 64:
+                raise ValueError("Upstream definition graph exceeds depth limit")
+            if key not in ordered:
+                if len(ordered) + len(active) >= 256:
+                    raise ValueError("Upstream definition graph exceeds size limit")
+                active.add(key)
+                node = lookup(owner, symbol, pin)
+                heights[key] = visit(node)
+                active.remove(key)
+                ordered[key] = node
+            height = max(height, 1 + heights[key])
+        return height
 
     visit(root)
     return list(ordered.values())
