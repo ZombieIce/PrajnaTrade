@@ -1,0 +1,240 @@
+"""#226/#227: #355 supplies observations, not a same-session research grant."""
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, time
+from hashlib import sha256
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+from cli_helpers import offline_env, repo_root
+
+FUNDS = ("511260", "513300", "518880")
+FIRST, LAST = "2024-04-29", "2024-04-30"
+FIELDS = ("etf_close", "suspended")
+ARCHIVE = ("--archive-reference", "fixture-v1")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+# Applied only to the denial commands. Exit outside the product's exception
+# handling so a read or write attempt cannot be mistaken for a normal refusal.
+DENIED_ACCESS_AUDIT = """
+from pathlib import Path
+
+def audit_denial(event, args):
+    if event not in {"open", "os.mkdir", "os.remove", "os.rename", "os.rmdir"}:
+        return
+    lake = os.environ.get("PRAJNA_TEST_DENIAL_LAKE")
+    if not lake:
+        return
+    root = Path(lake)
+    paths = args[:2] if event == "os.rename" else args[:1]
+    for name in paths:
+        if not isinstance(name, (str, bytes)):
+            continue
+        path = Path(os.fsdecode(name)).absolute()
+        if not path.is_relative_to(root) or path == root:
+            continue
+        key = path.relative_to(root)
+        protected = {"daily_sources", "daily_parquet", "daily_clocks", "daily_projections"}
+        writes = event != "open" or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        allowed = os.environ.get("PRAJNA_TEST_ALLOWED_PARTITIONS", "").split(",")
+        selected = key.parts[0] == "daily_parquet" and path.name in allowed and not writes
+        if (key.parts[0] in protected and not selected) or (writes and key.parts != (".writer.lock",)):
+            sys.stderr.write("Denied request attempted market payload access or mutation\\n")
+            os._exit(87)
+
+sys.addaudithook(audit_denial)
+"""
+
+
+@pytest.fixture
+def operator(tmp_path):
+    ws = tmp_path.resolve()
+    entry = Path(sys.executable).with_name("prajna-data")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
+    env.update(offline_env(ws))
+    with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
+        script.write(DENIED_ACCESS_AUDIT)
+
+    def invoke(*options, code=0, shanghai_day=None, allowed=None):
+        lake = ws / "PrajnaData" / "market_data"
+        current = dict(env)
+        if code != 0 or allowed is not None:
+            current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
+        if allowed is not None:
+            current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
+        run = subprocess.run(
+            [entry, options[0], "--workspace", str(ws), *map(str, options[1:])],
+            cwd=ws, env=current, capture_output=True, text=True, timeout=60,
+        )
+        if shanghai_day is not None and datetime.now(SHANGHAI).date().isoformat() != shanghai_day:
+            # The child may correctly accept yesterday after midnight.
+            # Do not ignore an audit abort or other unexpected exit.
+            assert run.returncode in (0, 2), run.stdout or run.stderr
+            return None
+        assert run.returncode == code, run.stdout or run.stderr
+        if code == 87:  # Positive control: a permitted review opens protected bytes.
+            assert "attempted market payload access or mutation" in run.stderr
+            return None
+        report = json.loads(run.stdout)
+        if code == 2:
+            assert report["status"] == "error" and report["stage"] == options[0]
+            assert not {"rows", "build_id", "cycle_id", "dev_snapshot_id", "validation"} & report.keys()
+            assert str(ws) not in run.stdout
+        return report
+
+    return invoke
+
+
+def _window(start, end):
+    return ("--start", start, "--end", end)
+
+
+def _minimal_scope(start, end, fixture_sha256):
+    symbols = [value for symbol in FUNDS for value in ("--symbol", symbol)]
+    return (*_window(start, end), *symbols, "--synthetic-sha256", fixture_sha256)
+
+
+def _acquire_day(ws, operator, day):
+    capture = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+    for table in (capture["calendar"], *capture["bars"].values()):
+        table["rows"] = [row for row in table["rows"] if row[0] == day]
+    fixture = ws / "invented-sdk.json"
+    fixture.write_text(json.dumps(capture), encoding="ascii")
+    scope = _minimal_scope(day, day, sha256(fixture.read_bytes()).hexdigest())
+    preview = operator("minimal-etf", *scope, "--preview")
+    pins = (*scope, *ARCHIVE, "--confirm-private-archive", preview["plan_id"])
+    first = operator("minimal-etf", *pins, "--execute", "--synthetic-sdk", fixture)
+    fixture.unlink()
+    replay = operator("minimal-etf", *pins, "--offline")
+    assert first["status"] == replay["status"] == "recorded"
+    assert first["requests"] == replay["requests"] == 0 and replay["reused"]
+    assert first["version_id"] == replay["version_id"]
+    return first
+
+
+def _publish(operator, versions):
+    args = ("--publish-etf", *(row["version_id"] for row in versions),
+            *_window(FIRST, LAST), "--etf-symbols", *FUNDS, *ARCHIVE,
+            "--expect-data-kind", "synthetic")
+    preview = operator("init-packs", *args, "--preview")
+    receipt = operator("init-packs", *args, "--execute", "--confirm-private-archive", preview["plan_id"])
+    assert receipt["status"] == "recorded" and receipt["data_kind"] == "synthetic"
+    assert receipt["requests"] == 0 and receipt["gaps"] == []
+    assert not receipt["decision_ready"] and not receipt["formal_validation_eligible"]
+    assert [shard["version_id"] for shard in receipt["shards"]] == [row["version_id"] for row in versions]
+    return receipt
+
+
+def _snapshot(lake):
+    return {
+        path.relative_to(lake): sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        for path in lake.rglob("*")
+    }
+
+
+def _assert_same_day_preview_refused(operator, fixture_sha256):
+    for _ in range(2):
+        day = datetime.now(SHANGHAI).date().isoformat()
+        report = operator(
+            "minimal-etf", "--preview", *_minimal_scope(day, day, fixture_sha256),
+            code=2, shanghai_day=day,
+        )
+        if report is not None:
+            assert report["error"] == "plan_rejected"
+            return
+    pytest.fail("Could not verify the preview on a stable Shanghai date")
+
+
+def test_native_etf_receipt_never_becomes_same_session_research_authority(tmp_path, operator):
+    ws = tmp_path.resolve()
+    native = [_acquire_day(ws, operator, day) for day in (FIRST, LAST)]
+    receipt = _publish(operator, native)
+    handoff = receipt["etf_handoff_version"]
+    stamps = [datetime.fromisoformat(row["collected_at"]) for row in native]
+    for day, shard, original, stamp in zip((FIRST, LAST), receipt["shards"], native, stamps, strict=True):
+        assert shard["clock_basis"] == "actual_receipt_only"
+        assert shard["collected_at"] == original["collected_at"]
+        # No input clock is injected. Even the latest allowed same-date
+        # decision time is earlier than this original product receipt.
+        assert stamp > datetime.combine(datetime.fromisoformat(day).date(), time(23, 59), SHANGHAI)
+
+    cutoff = max(stamps).isoformat()
+    grant = ("--etf-handoff-version", handoff, "--expect-data-kind", "synthetic",
+             "--grant-start", FIRST, "--grant-end", LAST, "--grant-as-of", cutoff,
+             "--grant-symbols", *FUNDS, "--grant-fields", *FIELDS)
+    ask = ("build-daily", *_window(FIRST, LAST), "--symbols", *FUNDS, "--fields", *FIELDS)
+    review = operator(*ask, "--as-of", cutoff, *grant, *ARCHIVE, "--purpose", "review")
+    build = review["build_id"]
+    assert review["version_id"] == handoff and review["purpose"] == "review"
+    assert review["data_kind"] == "synthetic"
+    assert not review["decision_ready"] and not review["formal_validation_eligible"]
+    review_read = ("read-build", "--build", build, *grant, *ARCHIVE, "--purpose", "review")
+    rows = operator(*review_read)["rows"]["daily"]
+    assert {(row["date"], row["symbol"]) for row in rows} == {(day, symbol) for day in (FIRST, LAST) for symbol in FUNDS}
+    assert {row["available_at"] for row in rows} == {shard["collected_at"] for shard in receipt["shards"]}
+
+    lake = ws / "PrajnaData" / "market_data"
+    before = _snapshot(lake)
+    _assert_same_day_preview_refused(operator, native[0]["capture_sha256"])
+    assert _snapshot(lake) == before
+    rejects = (
+        (*ask, "--as-of", cutoff, *grant, *ARCHIVE, "--purpose", "decision"),
+        (*ask, "--as-of", f"{LAST}T15:31:00+08:00", *grant, *ARCHIVE, "--purpose", "review"),
+        ("read-build", "--build", build, *grant, "--archive-reference", "other-private-license",
+         "--purpose", "review"),
+        ("cycle-daily", "--name", "same-version", "--build", build),
+        ("project-daily", "--name", "same-version", "--cycle", handoff),
+        ("project-daily", "--name", "same-version", "--cycle", lake / "daily_builds" / build[:2] / build),
+    )
+    operator(*review_read, code=87)
+    assert _snapshot(lake) == before
+    for request in rejects:
+        operator(*request, code=2)
+        assert _snapshot(lake) == before
+
+    # Same ID with changed bytes must fail BEFORE reopening any market objects.
+    pinned = lake / "pack_receipts" / handoff[:2] / handoff
+    original = pinned.read_bytes()
+    try:
+        pinned.write_bytes(original + b"\n")
+        damaged = _snapshot(lake)
+        assert before != damaged
+        operator(*review_read, code=2)
+        assert _snapshot(lake) == damaged
+    finally:
+        pinned.write_bytes(original)
+    assert _snapshot(lake) == before and operator(*review_read)["rows"]["daily"] == rows
+
+
+def test_installed_research_grant_only_opens_selected_partition(tmp_path, capsys, operator):
+    from test_v2_etf_field_evidence import DAY, claim
+    from test_v2_etf_research_build import CUT, source
+    from test_v2_factor_fixed import record_workspace
+
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    record_workspace(tmp_path)
+    handoff = source(tmp_path, capsys, [claim()])
+    version = handoff["shards"][0]["version_id"]
+    header = read_daily_version_header(tmp_path / "PrajnaData", version)
+    wanted = {p["sha256"] for p in header["partitions"] if p["date"] == DAY and p["table"] == "daily"}
+    assert len(wanted) == 1
+    selection = ("--symbols", "511260", "--fields", "etf_close", "--start", DAY, "--end", DAY, "--as-of", CUT)
+    grant = operator(
+        "authorize-etf-research", "--etf-handoff-version", handoff["etf_handoff_version"],
+        "--research-purpose", "historical_discovery", "--expires-at", "2099-01-01T00:00:00+08:00",
+        *selection, allowed=set(),
+    )["grant_id"]
+    build = operator("build-daily", "--research-grant", grant, *selection)["build_id"]
+    read = ("read-build", "--build", build, "--research-grant", grant)
+    operator(*read, code=87)
+    result = operator(*read, allowed=wanted)
+    assert [(item["value"], item["field"], item["session"]) for item in result["observations"]] == [
+        ("9", "etf_close", DAY),
+    ]
+    operator("revoke-etf-research", "--research-grant", grant, allowed=set())
+    operator(*read, code=2)

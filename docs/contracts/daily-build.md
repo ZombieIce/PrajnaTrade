@@ -117,3 +117,68 @@ These pins require an intact acquisition binding, including the historical exact
 receipt fallback; a copied, unbound version is insufficient. Manually
 imported versions remain declarations only. Exercise both contracts with
 `scripts/test.sh tests/test_v2_etf_builds.py tests/test_v2_daily_builds.py -q`.
+
+## Native synthetic ETF research Build (#226)
+
+The existing ETF Review Build is unchanged. The new Build is an isolated
+operator rehearsal over one recorded [#355 synthetic field release](minimal-etf.md).
+It never promotes a Review handoff, takes a current snapshot as history, or
+reimports its prices. Use an owner-managed workspace with current recorded
+`prajna-setup` roots. These commands deliberately accept no real input:
+
+```bash
+prajna-data authorize-etf-research --workspace "$ws" \
+    --etf-handoff-version "$field_release" --research-purpose historical_discovery \
+    --symbols 511260 513300 518880 --fields etf_close suspended \
+    --start 2024-04-29 --end 2024-04-30 --as-of '2024-04-30T15:31:00+08:00' \
+    --expires-at "$expiry"
+prajna-data build-daily --workspace "$ws" --research-grant "$grant_id" \
+    --symbols 511260 513300 518880 --fields etf_close suspended \
+    --start 2024-04-29 --end 2024-04-30 --as-of '2024-04-30T15:31:00+08:00'
+prajna-data read-build --workspace "$ws" --build "$build_id" --research-grant "$grant_id"
+prajna-data revoke-etf-research --workspace "$ws" --research-grant "$grant_id"
+```
+
+The grant is recorded in private owner workspace state, separate from market
+versions, the Build archive and any caches. It binds the physical recorded
+workspace, exact field release, intended use, expiry, date/field/symbol scope
+and cutoff. Copying a grant, market store or Build to another workspace does
+not transfer authority. The owner can revoke its local grant without changing
+any data or history. Grant/current source rights checks run before opening a
+Build or protected payload and again at per-partition reads and publication.
+Market backups preserve the Build-to-release reference but not the grant.
+A different purpose, narrower grant or new field release requires an
+independent approval; the old receipt does not inherit it.
+
+`historical_discovery` evaluates each cell at the earlier of the selected
+ceiling and its original Shanghai 15:31, using the bound historical market
+record/upper bound and exact native value. Only this use can explicitly opt in
+to L3 with `--allow-l3`; those rows stay marked exploration-only, with the
+assumption and incomplete lineage noted. A distinct `system_replay` grant
+also requires the true receipt and a proven queryability bound by that cutoff.
+A late readback upper bound is insufficient proof of timely access, not a
+claim that an earlier query was impossible. The raw system clock is never
+rewritten. The evidence preserves both clocks. Missing, unknown, withdrawn
+and known-late cells return explicit gaps rather than substitute values. If
+none of the requested cells qualify, the entry returns `partial` and opens
+no market payload.
+
+The trusted operator path validates the immutable #355 publication,
+direct native binding, receipt IDs, source, hashed headers and field
+eligibility before following partition references. It opens only selected
+symbol/date/table groups with eligible cells, validates the pinned partition
+and exact cell value and receipt clock, and returns only selected values and
+evidence. It does not open the SDK capture, unsplit source package, sibling
+dates, calendar payload, or unrelated stocks/fields. The initial publisher
+still supplies source-level integrity; this read does not repeat that
+unbounded publication check. The Build itself is a reference document;
+no market values or projections are persisted.
+
+**#227 handoff, not implemented here:** a separate consumer may use the
+trusted authorization, eligible observation/clock metadata, immutable
+calendar identity and verified narrow reference path to design its own
+calendar, one-time split and least-authority Discovery projection. A Build ID
+or current operator output is not a cycle grant. Generic `cycle-daily`, factor
+workers, Formal Validation and Shadow cannot consume this Build. New
+per-purpose approvals and independent evidence are required before any
+future expansion.

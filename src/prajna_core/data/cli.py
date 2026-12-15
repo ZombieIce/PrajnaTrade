@@ -367,6 +367,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
+                       ("authorize-etf-research", "Issue a workspace-local synthetic ETF research grant"),
+                       ("revoke-etf-research", "Revoke a workspace-local synthetic ETF research grant"),
                        ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
         if discovery_only:
             if name not in {"discover", "runs", "progress", "cancel"}:
@@ -380,7 +382,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.set_defaults(command=name)
         protected_options = {"acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
                              "revision-impact", "recalculate-daily", "storage", "init-packs", "update-packs", "update-jobs",
-                             "actions-daily", "directory", "capital", "indicators"}
+                             "actions-daily", "directory", "capital", "indicators", "authorize-etf-research",
+                             "revoke-etf-research"}
         root_option = _SingleSourceOption if name in protected_options else "store"
         command.add_argument("--workspace", action=root_option,
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
@@ -512,6 +515,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 command.add_argument("--label-from", action=_SingleSourceOption, help="First Discovery session")
                 command.add_argument("--horizon", type=int, action=_SingleSourceOption, help="Forward sessions")
                 continue
+        if name in {"authorize-etf-research", "revoke-etf-research"}:
+            from prajna_core.data.etf_research_grants import PURPOSES as RESEARCH_PURPOSES
+
+            if name == "revoke-etf-research":
+                command.add_argument("--research-grant", action=_SingleSourceOption, required=True)
+            else:
+                for key in ("etf-handoff-version", "start", "end", "as-of", "expires-at"):
+                    command.add_argument("--" + key, action=_SingleSourceOption, required=True)
+                for key in ("symbols", "fields"):
+                    command.add_argument("--" + key, nargs="+", action=_SingleSourceOption, required=True)
+                command.add_argument("--research-purpose", choices=RESEARCH_PURPOSES, required=True)
+                command.add_argument("--allow-l3", action="store_true")
+            continue
         if name in {"build-daily", "read-build", "cycle-daily"}:
             create = name == "build-daily"
             command.allow_abbrev = False
@@ -522,6 +538,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 command.add_argument("--build", action=_SingleSourceOption, required=True)
             if name != "cycle-daily":
                 (origin if create else command).add_argument("--etf-handoff-version", action=_SingleSourceOption)
+                (origin if create else command).add_argument("--research-grant", action=_SingleSourceOption)
                 command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption)
                 command.add_argument("--expect-data-kind", choices=("real", "synthetic"), action=_SingleSourceOption)
                 for key in ("archive-reference", "grant-start", "grant-end", "grant-as-of"):
@@ -749,6 +766,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.calendar_preview import preview_calendar
 
             report = preview_calendar(args.sample, args.as_of)
+        elif args.command in {"authorize-etf-research", "revoke-etf-research"}:
+            from prajna_core.data.etf_research_builds import manage_research_grants
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            report = manage_research_grants(roots, args)
         elif args.command in {"acquire-daily", "import-daily", "version", "minimal-etf", "build-daily", "read-build",
                               "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
             from prajna_core.data.market_storage import validate_market_roots
@@ -832,10 +855,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
                                  as_of=args.as_of)
-                if args.command != "cycle-daily" and any(getattr(args, key) is not None for key in (
+                review = args.command != "cycle-daily" and any(getattr(args, key) is not None for key in (
                     "etf_handoff_version", "purpose", "expect_data_kind", "archive_reference", "grant_start",
                     "grant_end", "grant_as_of", "grant_symbols", "grant_fields",
-                )):
+                ))
+                if args.command != "cycle-daily" and args.research_grant is not None:
+                    from prajna_core.data.etf_research_builds import operate_research_build
+
+                    if review:
+                        raise ValueError("Research grants cannot be combined with Review authority options")
+                    report = operate_research_build(roots, args, selection)
+                elif review:
                     from prajna_core.data.etf_builds import operate_etf_build
 
                     report = operate_etf_build(roots, args, selection)
@@ -993,6 +1023,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             })
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+        if (args.command not in {"authorize-etf-research", "revoke-etf-research"}
+                and (args.command not in {"build-daily", "read-build"} or args.research_grant is None)):
+            raise
+        report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
     except (ValueError, OSError, RuntimeError) as error:
         sourced_run = args.command == "init-packs" and (args.source or (
             args.standard_source and args.standard_transport and args.execute
@@ -1007,6 +1042,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.etf_handoff import ETFHandoffError
 
             reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF update scope, clock or evidence"
+        elif (args.command in {"authorize-etf-research", "revoke-etf-research"}
+              or (args.command in {"build-daily", "read-build"} and args.research_grant is not None)):
+            from prajna_core.data.etf_research_grants import ResearchBuildError
+
+            reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"
         elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
             reason = "Invalid ETF Build scope, grant, cutoff or evidence"
         elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):

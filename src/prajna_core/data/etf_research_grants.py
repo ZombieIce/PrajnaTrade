@@ -1,0 +1,130 @@
+"""Owner-local authority; market receipts and Build/cache IDs are not grants."""
+
+import json
+from datetime import UTC, datetime
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.data import DateRange
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data.daily_builds import daily_fields, daily_selection
+from prajna_core.data.daily_package import package_instant
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.standard_selection import selected_etf_symbols
+from prajna_core.workspace.setup import owner_workspace_reference
+from prajna_core.workspace.storage import validate_private_directory
+from prajna_core.workspace.upgrade import safe_directory
+
+PURPOSES = ("historical_discovery", "system_replay")
+
+
+class ResearchBuildError(ValueError):
+    """Safe local diagnostic."""
+
+
+def _directory(roots, create=False):
+    base = roots.state_path.parent / "etf-research"
+    safe_directory(base)
+    validate_private_directory(base)
+    if create:
+        base.mkdir(mode=0o700, exist_ok=True)
+        validate_private_directory(base)
+    return base
+
+
+def _read(base, key):
+    path = base / sha256_text(key, "ETF research grant")
+    raw = read_local_packet(path, "ETF research grant", limit=16384)
+    record = json.loads(raw)
+    grant = record["grant"]
+    if (record.keys() != {"grant", "revoked"} or type(record["revoked"]) is not bool or digest(grant) != key
+            or grant.keys() != {"scope", "data_kind", "purpose", "allow_l3", "archive_reference", "version_id",
+                                "workspace_ref", "issued_at", "expires_at", "selection"}
+            or grant["scope"] != "etf_research_grant_v1" or grant["data_kind"] != "synthetic"
+            or grant["archive_reference"] != "fixture-v1" or grant["purpose"] not in PURPOSES
+            or type(grant["allow_l3"]) is not bool
+            or (grant["allow_l3"] and grant["purpose"] != "historical_discovery")):
+        raise ResearchBuildError("Invalid ETF research grant")
+    sha256_text(grant["version_id"], "ETF handoff")
+    sha256_text(grant["workspace_ref"], "workspace owner")
+    issued = package_instant(grant["issued_at"], "grant issuance")
+    if issued > datetime.now(UTC) or issued >= package_instant(grant["expires_at"], "grant expiry"):
+        raise ResearchBuildError("Invalid ETF research grant lifetime")
+    return record
+
+
+def _save(base, key, record):
+    legacy_v1.write_text_atomic(base / key, canonical_json(record), mode=0o600,
+                                reject_symlink=True, require_unlinked=True)
+
+
+def _owner(record, workspace):
+    if record["grant"]["workspace_ref"] != workspace:
+        raise ResearchBuildError("ETF research grant belongs to another workspace")
+
+
+def _workspace(roots):
+    return owner_workspace_reference(roots)
+
+
+def permitted(roots, key):
+    workspace = _workspace(roots)
+    record = _read(_directory(roots), key)
+    _owner(record, workspace)
+    grant = record["grant"]
+    if record["revoked"] or datetime.now(UTC) >= package_instant(grant["expires_at"], "grant expiry"):
+        raise ResearchBuildError("ETF research grant expired or revoked")
+    return grant
+
+
+def record_grant(roots, args, inspect):
+    workspace = _workspace(roots)
+    aim = args.research_purpose
+    expiry = package_instant(args.expires_at, "grant expiry")
+    now = datetime.now(UTC)
+    if expiry <= now or aim not in PURPOSES or (args.allow_l3 and aim != "historical_discovery"):
+        raise ResearchBuildError("Invalid ETF research purpose or expiry")
+    fields = sorted(daily_fields("etf", args.fields))
+    if len(fields) != len(args.fields):
+        raise ResearchBuildError("Expected distinct ETF observation fields")
+    ceiling = package_instant(args.as_of, "grant cutoff")
+    if ceiling > now:
+        raise ResearchBuildError("Grant cutoff cannot be a future timestamp")
+    requested = {
+        "universe": {"symbols": selected_etf_symbols(args.symbols)}, "fields": fields, "as_of": ceiling.isoformat(),
+        "interval": DateRange(args.start, args.end).to_json(),
+    }
+    version = sha256_text(args.etf_handoff_version, "ETF field handoff")
+
+    def checkpoint():
+        if _workspace(roots) != workspace or datetime.now(UTC) >= expiry:
+            raise ResearchBuildError("ETF research owner or expiry changed")
+
+    stored, _, _ = inspect(roots, version, checkpoint)
+    plan = stored["plan"]
+    selection = daily_selection({"universe": {"symbols": plan["etf_symbols"]}, "fields": fields,
+                                 "interval": plan["interval"], "as_of": ceiling.isoformat()},
+                                symbols=requested["universe"]["symbols"], **requested["interval"], fields=fields)
+    grant = {
+        "scope": "etf_research_grant_v1", "data_kind": "synthetic", "purpose": aim, "allow_l3": args.allow_l3,
+        "archive_reference": "fixture-v1", "version_id": version, "workspace_ref": workspace,
+        "issued_at": now.isoformat(), "expires_at": expiry.isoformat(), "selection": selection,
+    }
+    key = digest(grant)
+    base = _directory(roots, create=True)
+    with legacy_v1.writer_lock(base):
+        checkpoint()
+        # Unique issuance time keeps a new approval separate from a revoked grant.
+        if (base / key).exists():
+            raise ResearchBuildError("ETF research grant was already issued")
+        _save(base, key, {"grant": grant, "revoked": False})
+    return {**grant, "status": "recorded", "grant_id": key}
+
+
+def revoke(roots, key):
+    workspace = _workspace(roots)
+    base = _directory(roots)
+    with legacy_v1.writer_lock(base):
+        record = _read(base, key)
+        _owner(record, workspace)
+        _save(base, key, {**record, "revoked": True})
+    return {"status": "completed", "scope": "etf_research_grant_revocation", "grant_id": key}
