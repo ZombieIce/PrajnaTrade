@@ -452,3 +452,20 @@ def test_no_retry_does_not_authorize_retention_or_weaken_scope_binding(tmp_path,
         result = data_report(tmp_path, capsys, *request, "--execute", *invalid, code=2)
         assert result["error"] == "permission_rejected"
     assert not (tmp_path / "PrajnaData").exists()
+
+
+@pytest.mark.parametrize("mode", ["--offline", "--execute"])
+def test_quarantined_grant_stops_before_cache_lookup_or_collection(tmp_path, capsys, monkeypatch, mode):
+    from prajna_core.data import acquisition
+
+    def denied(*args, **kwargs):
+        pytest.fail("Quarantined grant reached market storage or collector")
+
+    monkeypatch.setattr(acquisition, "acquired_version", denied)
+    monkeypatch.setattr(acquisition, "collect_sdk", denied)
+    request = ["minimal-etf", *_symbols(), *WINDOW]
+    plan = data_report(tmp_path, capsys, *request, "--preview")
+    rejected = data_report(tmp_path, capsys, *request, mode, "--archive-reference", "QuArAnTiNeD",
+                           "--confirm-private-archive", plan["plan_id"], code=2)
+    assert rejected["error"] == "permission_rejected"
+    assert not (tmp_path / "PrajnaData").exists()

@@ -448,3 +448,23 @@ def test_operator_kind_expectation_is_separate_from_source_and_license(tmp_path,
                         "--source", "operator-fixture-source", "--license-reference", "operator-archive-case",
                         *expectation, code=2)
     assert "--expect-data-kind" in error["error"] and "version_id" not in error
+
+
+@pytest.mark.parametrize("field", ["source", "license"])
+def test_quarantined_daily_origin_never_publishes_or_replaces_valid_version(tmp_path, capsys, field):
+    from prajna_core.data.market_versions import archived_pack
+
+    good = data_report(tmp_path, capsys, "import-daily", *_args(tmp_path)[3:])
+    packet = json.loads(SAMPLE.read_text())
+    if field == "source":
+        packet["source"] = "QuArAnTiNeD"
+    else:
+        packet["license"]["reference"] = "QuArAnTiNeD"
+    path = tmp_path / "rejected.json"
+    path.write_text(json.dumps(packet))
+    args = _args(tmp_path, path)[3:]
+    bad = data_report(tmp_path, capsys, "import-daily", *args, "--source", packet["source"],
+                      "--license-reference", packet["license"]["reference"], "--expect-data-kind", "synthetic", code=2)
+    assert "quarantined" in bad["error"].casefold() and "version_id" not in bad
+    assert archived_pack(tmp_path / "PrajnaData", args[-1]) is None
+    assert data_report(tmp_path, capsys, "version", "--version", good["version_id"]) == good
