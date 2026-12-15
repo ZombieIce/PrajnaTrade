@@ -25,11 +25,54 @@ the first two outputs are null (`warmup`), the third is 6 / 3 − 1 = 1,
 and the fourth is 0 because the flag is set. A negative lag fails even
 inside an unused branch. Registration alone is not a syntax check.
 
+## Compose pinned factors (#249)
+
+On the same temporary workspace, bind the registered `demo` by exact
+version. Its two source fields become the complete input of the parent.
+This uses the existing operator grammar, typed registry and in-memory
+column evaluator, not a second engine or a persistent result cache.
+
+```sh
+pin=$(factor resolve --factor demo | python -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+combo=$(python -c 'import json,sys
+d = json.loads(sys.argv[1])
+d.update(formula="rolling_mean(demo, 2)", inputs={}, parameters={})
+d["dependencies"]["upstream"] = {"demo": sys.argv[2]}
+print(json.dumps(d))' "$spec" "$pin")
+factor register --factor smooth --definition "$combo"
+factor expression --factor smooth
+factor expression --factor smooth --sample "$sample"
+```
+
+Expect four required sessions and values `null, null, null, 0.5`:
+the source has `null, null, 1, 0`. A newer default does not replace the pin.
+A missing or unavailable version blocks the new preview, as do unused
+upstream bindings, mismatched declarations and illegal operations in any
+reachable definition, even in unselected branches. A self-reference to a
+different, older version is not a graph cycle. No implicit latest lookup.
+
+- Each symbol maps to a [registry name or alias and exact version](factor-registry.md).
+  Bind the defaults in each upstream declaration. Override parameters only
+  on the requested root. Use the declaring strategy's scope on each edge;
+  shared declarations cannot capture private substitutions.
+- Composite `plan.upstream` records each owner, symbol, version, calculation
+  ID and output node. `plan.inputs` is the exact union of declared fields,
+  by catalog name, with identical types and units wherever repeated.
+  Map the supplied columns by those names, not by order. The preview shares
+  structurally identical typed operations on the same sample and axis;
+  field names, bound values, windows and input nodes distinguish computations.
+  There is no reuse between calls or across data versions.
+- Only synthetic raw close-time Asset inputs on one axis are supported.
+  Formal first evaluation with an authorized cycle belongs to #321.
+  For frozen v2 study replay on the trusted host, use
+  `expression_preview(study["resolution"], sample, upstream=study["upstream"])`
+  after `resume_study`; do not synthesize missing pins for legacy studies.
+
 ## Wire contract
 
 - Select names, scope, explicit versions and parameters exactly as with
   [resolve](factor-registry.md). The result carries that full `resolution`.
-  For a pinned study use `expression_preview(study["resolution"], sample)`
+  For a standalone pinned study use `expression_preview(study["resolution"], sample)`
   from `prajna_core.factor.expression` on the trusted host after
   `resume_study`. Only use registry resolutions, not custom plan JSON.
 - `plan.nodes` is a topologically ordered array. Each unique operation has
@@ -55,8 +98,8 @@ inside an unused branch. Registration alone is not a syntax check.
   non-null quotes are assumed observed. The synthetic clock and flags are
   caller assertions; equal prices alone never prove a halt. This extension
   does not change the separate Python fixture contract.
-- Only standalone raw, close-time Asset declarations with
-  `missing_with_reason`, no upstream pins and `compute: {"expression":"1"}`
+- Only raw, close-time Asset declarations with
+  `missing_with_reason` and `compute: {"expression":"1"}`
   are accepted. Input fields must permit decision use in the catalog.
   There is no cross-section, membership lookup, protected data, or trading
   eligibility here. No study, cache or research record is changed.
@@ -66,10 +109,11 @@ previews, see [operator inventory](factor-market.md).
 
 ## Allowed grammar
 
-Names refer only to declared inputs or scalar parameters; parameters may
+Names refer only to fields, upstream bindings or scalar parameters; the latter two may
 not shadow catalog fields. Use finite numeric and Boolean literals. No
 attributes, indexing, arbitrary calls, keywords, lambdas, comments, dynamic
-offsets or forward references. Limit: 2,048 ASCII characters, 192 AST nodes,
+offsets or forward references. Limit: 2,048 ASCII characters and 192 AST nodes per declaration,
+64 upstream edges per path, 256 bindings, 512 unique plan nodes,
 and five million rolling input cells per preview.
 
 | Syntax | Contract |

@@ -9,7 +9,14 @@ from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
 from prajna_core.factor.python import prepare_python, run_python
-from prajna_core.factor.registry import change, resolve_factor, resume_study, start_study, versions
+from prajna_core.factor.registry import (
+    change,
+    resolve_factor,
+    resolve_upstream,
+    resume_study,
+    start_study,
+    versions,
+)
 from prajna_core.factor.shapes import cross_section, shape_preview
 from prajna_core.workspace import resolve_workspace
 
@@ -52,7 +59,8 @@ def _run(args):
             return start_study(roots, args.factor, hypothesis=args.hypothesis, **selection)
         resolved = resolve_factor(roots, args.factor, inspect_only=args.command == "resolve", **selection)
         if args.command == "expression":
-            return expression_preview(resolved, None if args.sample is None else _object(args.sample))
+            return expression_preview(resolved, None if args.sample is None else _object(args.sample),
+                                      upstream=resolve_upstream(roots, resolved))
         if args.command == "prepare-python":
             return prepare_python(roots, resolved)
         if args.command == "python":
