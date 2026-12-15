@@ -281,3 +281,168 @@ def test_sleep_during_audit_cannot_publish_after_deadline(tmp_path, capsys, monk
     assert job(tmp_path, capsys, "wake", code=3)["jobs"][0]["state"] == "error"
     assert "receipt_id" not in job(tmp_path, capsys, "status", queued, code=2)
     assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+
+
+@pytest.mark.parametrize("operation", ["preview", "wake"])
+@pytest.mark.parametrize(
+    "expiry_edge", ["header", "capture", "partition", "extension-capture", "calendar-source", "final-audit"],
+)
+def test_timed_etf_stops_at_next_protected_operation(
+    tmp_path, capsys, wall_clock, monkeypatch, operation, expiry_edge,
+):
+    from prajna_core.data import acquisition, etf_handoff, market_versions
+
+    old = baseline(tmp_path, capsys)
+    through = "2024-04-05"
+    extra = invented(tmp_path, capsys, "2024-04-03", through)
+    clock = data_report(tmp_path, capsys, "version", "--version", extra)["collected_at"]
+    args = (tmp_path, capsys, old, through, *UNTIL, "--add-versions", extra)
+    report = update(*args, "--preview", clock=clock)
+    if operation == "wake":
+        queued = update(*args, "--execute", "--confirm-private-archive", report["plan_id"], "--enqueue", clock=clock)
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    reads = []
+    expired = False
+    calendar_depth = 0
+    # The second composition must independently stop at its newly added pin.
+    data = tmp_path / "PrajnaData"
+    extra_capture = market_versions.read_daily_version_header(data, extra)["acquisition"]["capture_sha256"]
+
+    def expire():
+        nonlocal expired
+        expired = True
+        wall_clock.instant = wall_clock.instant.replace(hour=16)
+
+    def track(label, original):
+        def read(*values, **kwargs):
+            assert not expired, f"Protected {label} read after expiry"
+            reads.append(label)
+            result = original(*values, **kwargs)
+            if label == expiry_edge:
+                expire()
+            return result
+
+        return read
+
+    def capture(root, fingerprint):
+        label = "extension-capture" if fingerprint == extra_capture else "capture"
+        return track(label, original_capture)(root, fingerprint)
+
+    def wrap_header(original):
+        def header(*values, **kwargs):
+            result = original(*values, **kwargs)
+            # Admit the two exact pins for the maintenance plan, then expire
+            # just after the narrower base handoff does its own header check.
+            if header.calls == 2 and expiry_edge == "header":
+                expire()
+            header.calls += 1
+            return result
+
+        header.calls = 0
+        return header
+
+    count = 0
+    calendar = market_versions.read_market_version
+
+    def final_audit(*values, **kwargs):
+        nonlocal count, calendar_depth
+        is_calendar = kwargs.get("columns") == {"calendar": None}
+        calendar_depth += is_calendar
+        try:
+            result = calendar(*values, **kwargs)
+        finally:
+            calendar_depth -= is_calendar
+        if is_calendar:
+            count += 1
+            # Base and extension calendar projections are both verified now.
+            if count == 2 and expiry_edge == "final-audit":
+                expire()
+        return result
+
+    checked = market_versions._checked
+    verify = market_versions._verify
+    original_capture = acquisition.archived_pack
+
+    def source(lake, group, fingerprint):
+        if calendar_depth and group == "daily_sources":
+            return track("calendar-source", verify)(lake, group, fingerprint)
+        return verify(lake, group, fingerprint)
+
+    def partition(*values, **kwargs):
+        if values[1] == "daily_parquet":
+            return track("partition", checked)(*values, **kwargs)
+        return checked(*values, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(etf_handoff, "read_daily_version_header", wrap_header(etf_handoff.read_daily_version_header))
+        patch.setattr(acquisition, "archived_pack", capture)
+        patch.setattr(etf_handoff, "archived_pack", track("normalized", etf_handoff.archived_pack))
+        patch.setattr(market_versions, "_checked", partition)
+        patch.setattr(market_versions, "_verify", source)
+        patch.setattr(market_versions, "read_market_version", final_audit)
+        if operation == "preview":
+            result = update(*args, "--preview", clock=clock, code=2)
+            assert "plan_id" not in result
+        else:
+            assert job(tmp_path, capsys, "wake", code=3)["jobs"][0]["state"] == "error"
+            result = job(tmp_path, capsys, "status", queued, code=2)
+            assert "receipt_id" not in result and "etf_handoff_version" not in result
+    assert expired
+    if expiry_edge == "header":
+        assert reads == []
+    elif expiry_edge == "capture":
+        assert reads == ["capture"]
+    elif expiry_edge == "partition":
+        assert reads == ["capture", "normalized", "partition"]
+    elif expiry_edge in {"extension-capture", "calendar-source"}:
+        assert reads[-1] == expiry_edge
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+    assert replay(tmp_path, capsys, old["etf_handoff_version"], END) == old
+
+
+@pytest.mark.parametrize("cancel_after", ["capture", "partition"])
+def test_final_cancellation_stops_before_next_protected_read(tmp_path, capsys, monkeypatch, cancel_after):
+    from prajna_core.data import acquisition, etf_handoff, market_versions
+
+    old = baseline(tmp_path, capsys)
+    args = (tmp_path, capsys, old, END, *UNTIL)
+    preview = update(*args, "--preview")
+    queued = update(*args, "--execute", "--confirm-private-archive", preview["plan_id"], "--enqueue")
+    before = data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"]
+    read = acquisition.archived_pack
+    checked = market_versions._checked
+    cancelled = False
+
+    def cancel():
+        nonlocal cancelled
+        assert not cancelled
+        assert job(tmp_path, capsys, "cancel", queued)["state"] == "cancelled"
+        cancelled = True
+
+    def capture(*values, **kwargs):
+        result = read(*values, **kwargs)
+        cancel()
+        return result
+
+    def partition(lake, group, fingerprint):
+        if group == "daily_parquet":
+            assert not cancelled, "Cancelled job opened another partition"
+            result = checked(lake, group, fingerprint)
+            cancel()
+            return result
+        return checked(lake, group, fingerprint)
+
+    def deny(*values, **kwargs):
+        pytest.fail("Cancelled job opened another protected payload")
+
+    with monkeypatch.context() as patch:
+        if cancel_after == "capture":
+            patch.setattr(acquisition, "archived_pack", capture)
+            patch.setattr(etf_handoff, "archived_pack", deny)
+        else:
+            patch.setattr(market_versions, "_checked", partition)
+        assert job(tmp_path, capsys, "wake", code=3)["jobs"][0]["state"] == "cancelled"
+    assert cancelled
+    assert "etf_handoff_version" not in job(tmp_path, capsys, "status", queued)
+    assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == before
+    assert replay(tmp_path, capsys, old["etf_handoff_version"], END) == old

@@ -2,7 +2,6 @@
 
 from argparse import Namespace
 from datetime import UTC, datetime
-from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -86,43 +85,57 @@ def update_etf(roots, args):
         raise ValueError("Invalid ETF update evidence") from error
 
 
-def _calendar(root, version):
+def _calendar(root, version, before_read):
     from prajna_core.data.market_versions import read_market_version
 
-    _, rows = read_market_version(root, version, columns={"calendar": None}, use_threads=False)
+    _, rows = read_market_version(
+        root, version, columns={"calendar": None}, use_threads=False, before_read=before_read,
+    )
     return {c["date"]: c["open_exchanges"] for c in rows["calendar"]}
 
 
 def etf_batch(roots):
     # One wake, one physical data root, at most eight jobs of 64 immutable pins.
     # Share only the audit projection, never authorization, coverage or publication.
-    read = lru_cache(maxsize=8 * 64)(_calendar)
+    calendars = {}
 
     def run(job, checkpoint):
-        before = read.cache_info()
+        hits = loads = 0
+
+        def read(root, version, before_read):
+            nonlocal hits, loads
+            key = root, version
+            if key in calendars:
+                hits += 1
+                return calendars[key]
+            projection = _calendar(root, version, before_read)
+            loads += 1
+            if len(calendars) < 8 * 64:
+                calendars[key] = projection
+            return projection
+
         try:
             result = _update(roots, _job_args(job), checkpoint, read)
         except (KeyError, TypeError, AttributeError, RecursionError, OverflowError) as error:
             raise ValueError("Invalid ETF job evidence") from error
-        after = read.cache_info()
-        return {**result, "audit_shards_loaded": after.misses - before.misses,
-                "audit_shards_reused": after.hits - before.hits}
+        return {**result, "audit_shards_loaded": loads, "audit_shards_reused": hits}
 
     return run
 
 
-def _verified_sessions(root, shards, cutoff, calendar_reader, check):
+def _verified_sessions(root, shards, cutoff, calendar_reader, before_read):
     from prajna_core.data.calendar_preview import check_calendar
     from prajna_core.data.etf_handoff import ETF_OBSERVATION_FIELDS
 
     calendar = {}
     for shard in shards:
-        check()
         if tuple(sorted(shard["last_evidence_at"])) != ETF_OBSERVATION_FIELDS:
             raise ValueError("Unexpected maintenance fields")
         if any(package_instant(v, key) > cutoff for key, v in shard["last_evidence_at"].items()):
             raise ValueError("ETF field beyond requested evidence clock")
-        calendar.update(calendar_reader(root, shard["version_id"]))
+        if before_read is not None:
+            before_read()  # Also check before consuming a shared projection.
+        calendar.update(calendar_reader(root, shard["version_id"], before_read))
     check_calendar(calendar)
     return [d for d in sorted(calendar) if calendar[d]]
 
@@ -198,12 +211,13 @@ def _update(roots, args, checkpoint, calendar_reader):
     approval, plan, scope, versions, cutoff, bound, explicit = _prepare(roots, args)
 
     def check(*, publishing=False):
-        if checkpoint:
+        if checkpoint is not None:
             checkpoint(publishing=publishing)
+        if args.etf_job_until is not None:
             _deadline(args)
 
-    check()
-    base = read_etf_handoff(roots, args.base, **scope)
+    before_read = check if args.etf_job_until is not None else None
+    base = read_etf_handoff(roots, args.base, **scope, before_read=before_read)
     hit = args.through == args.end
     report = {"scope": plan["scope"], "plan": plan, "requests": 0, "query_bound": bound,
               "data_kind": base["data_kind"], "formal_validation_eligible": False, "decision_ready": False,
@@ -219,18 +233,18 @@ def _update(roots, args, checkpoint, calendar_reader):
                             market=None, synthetic_sha256=None, synthetic_sdk=None, input_source=None,
                             directory_version=None, reported_version=None, sha256=None, resume_history=None,
                             share_event_versions=None, share_report_versions=None, etf_price_versions=None)
-        check()
-        candidate = initialize_etf_handoff(roots, request, None)
+        candidate = initialize_etf_handoff(roots, request, None, before_read=before_read)
         if candidate["status"] == "partial":
             missing = [
                 {"version_id": shard["version_id"], "symbol": symbol, "dates": dates}
                 for shard in candidate["shards"] for symbol, coverage in shard["securities"].items()
                 if (dates := sorted(set(coverage["missing_dates"]) - set(coverage["suspended_dates"])))
             ]
+            check()
             return {**report, "status": "partial", "gaps": candidate["gaps"], "missing_quotes": missing,
                     "recovery": candidate["recovery"]}
 
-    sessions = _verified_sessions(roots.data, candidate["shards"], cutoff, calendar_reader, check)
+    sessions = _verified_sessions(roots.data, candidate["shards"], cutoff, calendar_reader, before_read)
     prior = [day for day in sessions if day <= args.end]
     if explicit:
         mode, audit = "recheck", [day for day in prior if explicit.start <= day <= explicit.end]
@@ -241,6 +255,7 @@ def _update(roots, args, checkpoint, calendar_reader):
     report.update(mode=mode, audit_sessions=audit, catch_up=sessions[len(prior):], previous_settled=prior[-1],
                   checked_through=audit[-1] if explicit else sessions[-1], plan_id=digest(plan))
     if args.preview:
+        check()
         return {**report, "scope": approval["scope"], "status": "planned", "plan": approval, "plan_id": digest(approval)}
     if not hit:
         request.preview, request.execute = False, True
@@ -248,7 +263,9 @@ def _update(roots, args, checkpoint, calendar_reader):
         check()
         # The publisher emits after its final complete revalidation, before accepting
         # publication. Once admitted the immutable commit must finish, even across sleep.
-        candidate = initialize_etf_handoff(roots, request, lambda event: check(publishing=True))
+        candidate = initialize_etf_handoff(
+            roots, request, lambda event: check(publishing=True), before_read=before_read,
+        )
     else:
         check(publishing=True)
     report.update(status="completed", etf_handoff_version=candidate["etf_handoff_version"])

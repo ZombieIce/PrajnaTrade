@@ -283,9 +283,12 @@ prajna-data update-jobs wake --workspace "$ws"
 - The timed digest (`approval_id` on status) binds the exact maintenance
   inputs and normalized deadline, not the subscriber or trigger. Every
   admission, resume and dispatch rechecks the pinned native headers,
-  grant and identity. The worker checks time before payloads, between
-  audit shards and when admitting publication. Once admitted, the
-  immutable commit finishes. After expiry use a new preview and approval,
+  grant and identity. Timed preview checks expiry before each new
+  protected payload and before returning a plan. A worker checks time
+  and cancellation before opening the next capture, normalized object
+  or Parquet partition, before consuming a shared audit projection,
+  and when admitting publication. It does not interrupt an object read
+  already in progress. Once admitted, the immutable commit finishes. After expiry use a new preview and approval,
   never retry with a stale digest. Only `state=completed` supplies a
   successful maintenance receipt and consumable `etf_handoff_version`;
   check it and the old pin separately via `init-packs --offline`.
