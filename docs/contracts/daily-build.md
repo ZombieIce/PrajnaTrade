@@ -64,3 +64,54 @@ immutable archive and pinned PyArrow column selection. No new dependency.
 The prior strategy-bound materialized snapshot cannot represent a fixed
 read list independent of strategy or cycle. Reproduce offline with
 `scripts/test.sh tests/test_v2_daily_builds.py tests/test_v2_market_versions.py -q`.
+
+## Cross-shard ETF review (#355 → #226)
+
+Use the [ETF-only handoff](minimal-etf.md#etf-only-consumer-handoff-355) in
+the same private workspace. The following is **offline synthetic only**.
+Use its returned `etf_handoff_version`, not a shard, plan ID or path. For this
+exercise set `cutoff` to the latest actual `shards[].collected_at` from the
+verified receipt. Never substitute a historical market close for the receipt.
+
+Before creation **and each read**, the trusted operator independently checks
+caller, workspace, private retention and reuse rights for the entire pinned
+archive, plus permitted purpose, fields and times. Stop if missing or revoked.
+A hash, a matching reference or `recorded` is not authority. The CLI checks an
+operator assertion against the frozen evidence; it cannot authenticate rights.
+The exact fund set, interval, evidence kind and archive reference authorize
+verification of all input shards. The field grant limits the review projection;
+the grant cutoff must cover the archive. Select a subset only with the ordinary
+Build selectors. A narrower grant must still cover the actual read.
+
+```bash
+review_etfs() {
+    prajna-data "$@" --workspace "$ws" --etf-handoff-version "$etf_handoff_version" \
+        --archive-reference fixture-v1 --expect-data-kind synthetic --purpose review \
+        --grant-symbols 511260 513300 518880 --grant-start 2024-04-29 --grant-end 2024-04-30 \
+        --grant-as-of "$cutoff" --grant-fields etf_close suspended
+}
+review_etfs build-daily --symbols 511260 513300 --fields etf_close suspended \
+    --start 2024-04-29 --end 2024-04-30 --as-of "$cutoff"
+# Use the returned build_id. Expect only 513300's two invented closes, no status.
+review_etfs read-build --build "$build_id" --symbols 513300 --fields etf_close
+# Expect exit 2, no rows: within archive scope, but outside this Build.
+review_etfs read-build --build "$build_id" --symbols 518880
+```
+
+A `cn-etf-handoff-build-v1` list pins the handoff in `version_id`. This
+transitively fixes the native versions, source and partition hashes, joint
+calendar, identity and quality evidence. No copied prices or new collector.
+Every use revalidates the exact #355 receipt. Holes, overlaps, conflicting
+identities, lost bindings, altered evidence and cutoffs preceding a selected
+shard's receipt fail closed. Restore exact evidence or publish a new handoff
+and Build. A status-only suspension stays distinct from a zero or a bar.
+Only the operator sees rows. Not a historical decision claim, cycle grant,
+Discovery entry or Validation admission. Joint Standard consumption remains
+separate.
+
+The original `--version` single-version route is not a handoff. Existing
+authorized Minimal ETF pins keep their original IDs and selection rules.
+They require an intact acquisition binding, including the historical exact
+receipt fallback; a copied, unbound version is insufficient. Manually
+imported versions remain declarations only. Exercise both contracts with
+`scripts/test.sh tests/test_v2_etf_builds.py tests/test_v2_daily_builds.py -q`.

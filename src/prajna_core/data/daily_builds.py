@@ -4,11 +4,14 @@ from pathlib import Path
 
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import digest
-from prajna_core.data.daily_package import daily_units, package_instant
+from prajna_core.data.daily_package import check_publication_origin, daily_units, package_instant
 from prajna_core.data.market_versions import (
+    ETF_BUILD_SCHEMA,
+    acquired_version_id,
     archive_build,
     field_clock,
     load_build,
+    read_daily_version_header,
     read_market_version,
 )
 from prajna_core.market.pit import observed_signal_cutoff
@@ -43,6 +46,25 @@ def daily_columns(fields, *, verify_only=False):
     return columns
 
 
+def _check_single_version(data_root, version_id):
+    """Legacy Minimal pins still need their exact acquisition, not a new basket."""
+    meta = read_daily_version_header(data_root, version_id)
+    if "acquisition" not in meta:
+        return
+    try:
+        binding = meta["acquisition"]
+        plan = binding["plan"]
+        if plan["asset"] != "etf" or plan["profile"] != "minimal":
+            return
+        check_publication_origin(meta, meta["data_kind"])
+        request = digest({"plan": plan, "license": meta["license"]})
+        if (digest(plan) != binding["plan_id"] or request != binding["request_id"]
+                or acquired_version_id(data_root, request) != version_id):
+            raise ValueError("Restore the original Minimal ETF acquisition binding")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid Minimal ETF acquisition") from exc
+
+
 def build_daily(data_root: Path, version_id: str, *, symbols, fields, start, end, as_of) -> dict:
     """A fixed universe; no listing, common coverage or split inferred from quotes."""
     interval = DateRange(start, end)
@@ -51,6 +73,7 @@ def build_daily(data_root: Path, version_id: str, *, symbols, fields, start, end
     fields = _names(fields, "fields")
     if not set(fields) <= _FIELDS["etf"] | _FIELDS["stock"]:
         raise ValueError("Unknown daily field")
+    _check_single_version(data_root, version_id)
     version, rows = read_market_version(
         data_root, version_id, interval=interval, symbols=symbols, columns=daily_columns(fields, verify_only=True),
     )
@@ -82,7 +105,7 @@ def read_build_manifest(data_root: Path, build_id: str) -> dict:
     return load_build(data_root, build_id)
 
 
-def _project(rows, symbols, fields, interval, cutoff, signal_clock):
+def project_daily_rows(rows, symbols, fields, interval, cutoff, signal_clock):
     securities = {item["symbol"]: item for item in rows["securities"]}
     if set(securities) != set(symbols):
         raise ValueError("Daily Build security identity mismatch")
@@ -124,6 +147,8 @@ def _project(rows, symbols, fields, interval, cutoff, signal_clock):
 
 def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, end=None, as_of=None) -> dict:
     """Normalize a grant against a checked Build before opening any market partitions."""
+    if manifest.get("schema") == ETF_BUILD_SCHEMA:
+        raise ValueError("ETF handoff Builds require current operator authority")
     allowed = manifest["universe"]["symbols"]
     bounds = manifest["interval"]
     symbols = allowed if symbols is None else _names(symbols, "symbols")
@@ -142,6 +167,7 @@ def verify_daily_selection(data_root: Path, build_id: str, selection: dict) -> N
     manifest = read_build_manifest(data_root, build_id)
     if daily_selection(manifest, **selection) != selection:
         raise ValueError("Noncanonical daily selection")
+    _check_single_version(data_root, manifest["version_id"])
     read_market_version(
         data_root, manifest["version_id"], interval=DateRange(selection["start"], selection["end"]),
         columns={table: [] for table in daily_columns(selection["fields"])},
@@ -156,6 +182,7 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
     interval = DateRange(selected["start"], selected["end"])
     cutoff = package_instant(selected["as_of"], "as_of")
     symbols, fields = selected["symbols"], selected["fields"]
+    _check_single_version(data_root, manifest["version_id"])
     _, rows = read_market_version(
         data_root, manifest["version_id"], interval=interval, symbols=symbols, columns=daily_columns(fields),
         with_clocks=True, use_threads=use_threads,
@@ -165,5 +192,5 @@ def read_daily_build(data_root: Path, build_id: str, *, symbols=None, fields=Non
         "price_basis": manifest["price_basis"], "quality": manifest["quality"],
         "interval": interval.to_json(), "as_of": cutoff.isoformat(),
         "units": {field: manifest["units"][field] for field in fields},
-        "rows": _project(rows, symbols, fields, interval, cutoff, signal_clock),
+        "rows": project_daily_rows(rows, symbols, fields, interval, cutoff, signal_clock),
     }
