@@ -41,9 +41,15 @@ def audit_denial(event, args):
         protected = {"daily_sources", "daily_parquet", "daily_clocks", "daily_projections"}
         writes = event != "open" or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
         allowed = os.environ.get("PRAJNA_TEST_ALLOWED_PARTITIONS", "").split(",")
-        selected = key.parts[0] == "daily_parquet" and path.name in allowed and not writes
-        if (key.parts[0] in protected and not selected) or (writes and key.parts != (".writer.lock",)):
-            sys.stderr.write("Denied request attempted market payload access or mutation\\n")
+        references = os.environ.get("PRAJNA_TEST_ALLOWED_REFERENCES", "").split(",")
+        metadata = os.environ.get("PRAJNA_TEST_ALLOWED_METADATA_WRITES", "").split(",")
+        allowed_open = not writes and (
+            (key.parts[0] == "daily_parquet" and path.name in allowed) or
+            (key.parts[0] == "daily_projections" and (path.name in references or "daily_projections" in metadata))
+        )
+        allowed_write = key.parts == (".writer.lock",) or key.parts[0] in metadata
+        if (key.parts[0] in protected and not allowed_open and not (writes and allowed_write)) or (writes and not allowed_write):
+            sys.stderr.write("Denied request attempted market payload access or mutation: " + key.parts[0] + "\\n")
             os._exit(87)
 
 sys.addaudithook(audit_denial)
@@ -53,22 +59,25 @@ sys.addaudithook(audit_denial)
 @pytest.fixture
 def operator(tmp_path):
     ws = tmp_path.resolve()
-    entry = Path(sys.executable).with_name("prajna-data")
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
     env.update(offline_env(ws))
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
-    def invoke(*options, code=0, shanghai_day=None, allowed=None):
+    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
+               blocked_group=None, program="prajna-data", workspace=ws):
+        entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
         if code != 0 or allowed is not None:
             current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
         if allowed is not None:
             current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
+        current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
+        current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
         run = subprocess.run(
-            [entry, options[0], "--workspace", str(ws), *map(str, options[1:])],
-            cwd=ws, env=current, capture_output=True, text=True, timeout=60,
+            [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
+            cwd=workspace, env=current, capture_output=True, text=True, timeout=60,
         )
         if shanghai_day is not None and datetime.now(SHANGHAI).date().isoformat() != shanghai_day:
             # The child may correctly accept yesterday after midnight.
@@ -78,10 +87,15 @@ def operator(tmp_path):
         assert run.returncode == code, run.stdout or run.stderr
         if code == 87:  # Positive control: a permitted review opens protected bytes.
             assert "attempted market payload access or mutation" in run.stderr
+            if blocked_group is not None:
+                assert f"mutation: {blocked_group}" in run.stderr
             return None
         report = json.loads(run.stdout)
         if code == 2:
-            assert report["status"] == "error" and report["stage"] == options[0]
+            if program == "prajna-data":
+                assert report["status"] == "error" and report["stage"] == options[0]
+            else:
+                assert report["status"] == "blocked"
             assert not {"rows", "build_id", "cycle_id", "dev_snapshot_id", "validation"} & report.keys()
             assert str(ws) not in run.stdout
         return report
@@ -255,3 +269,70 @@ def test_installed_grant_cannot_open_mixed_same_day_object(tmp_path, capsys, ope
     )["grant_id"]
     refusal = operator("build-daily", "--research-grant", grant, *selection, code=2)
     assert "complete native partition" in refusal["error"]
+
+
+def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, capsys, operator):
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import END, SESSIONS, START, synthetic_release
+    from test_v2_native_etf_cycles import (
+        cycle_args,
+        grant_args,
+        legacy_fixture,
+        project_args,
+        registration,
+    )
+
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    record_workspace(tmp_path)
+    # Native synthetic production/initial publication is a separate phase from
+    # authorized research I/O, before any protected boundary is chosen.
+    legacy = legacy_fixture(tmp_path, capsys, START, END)
+    other = tmp_path / "legacy-owner"
+    other.mkdir(mode=0o700)
+    shared_data = tmp_path / "PrajnaData"
+    record_workspace(other, data=shared_data)
+    scope = ("--data-root", shared_data)
+    universe = operator("create", "--universe", "one", "--symbols", "511260", *scope,
+                        program="prajna-universe", workspace=other)["version"]
+    release, acquisitions = synthetic_release(tmp_path, capsys)
+    approved_days = set(SESSIONS[1:10])
+    wanted, protected = set(), set()
+    for source in acquisitions:
+        header = read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])
+        for part in header["partitions"]:
+            if part["date"] in approved_days and part["table"] in ("daily", "status"):
+                wanted.add(part["sha256"])
+            elif part["date"] in SESSIONS[10:]:
+                protected.add(part["sha256"])
+    assert wanted and protected and not wanted.intersection(protected)
+    grant = operator(*grant_args(release), allowed=set())["grant_id"]
+    build = operator(*registration(grant), allowed=set(), metadata_writes={"daily_builds"})["build_id"]
+    freeze = cycle_args(build, grant)
+    cycle = operator(*freeze, allowed=set(), metadata_writes={"daily_cycles"})
+    assert operator(*freeze, allowed=set()) == cycle
+    # A refusal based on someone else's protected range is not distinguishable
+    # from a normal, non-secret scope error, even at an installed entry point.
+    refused = operator(*cycle_args(build, grant, name="reverse"), "--end", SESSIONS[7], code=2)
+    ordinary = operator(*cycle_args(build, grant, name="ordinary"), "--end", "2024-04-30", code=2)
+    assert refused == ordinary == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
+    legacy_args = ("cycle-daily", "--build", legacy, "--name", "legacy-after-native", *scope)
+    refused = operator(*legacy_args, "--end", SESSIONS[5], code=2, workspace=other)
+    assert refused == operator(*legacy_args, "--start", "2024-03-29", code=2, workspace=other)
+    assert refused == {"status": "error", "stage": "cycle-daily", "error": "Selection outside daily Build"}
+    bind = ("bind", "--universe", "one", "--version", universe, "--name", "legacy-membership", *scope)
+    refused = operator(*bind, "--build", legacy, code=2, program="prajna-universe", workspace=other)
+    ordinary = operator(*bind, "--build", build, code=2, program="prajna-universe", workspace=other)
+    assert refused == ordinary == {"status": "blocked", "error": "Membership outside authorized Build"}
+    command = project_args(cycle, grant)
+    operator(*command, code=87, blocked_group="daily_parquet")
+    got = operator(*command, allowed=wanted)
+    assert set(row["session"] for row in got["observations"]) == approved_days
+    assert got["dev_calendar"] == SESSIONS[3:10] and "validation_boundary" not in got
+    day = SESSIONS[3]
+    narrow = operator(*command, "--symbols", "511260", "--fields", "etf_close",
+                      "--start", day, "--end", day, allowed=wanted)
+    assert [(row["session"], row["symbol"], row["field"]) for row in narrow["observations"]] == [(day, "511260", "etf_close")]
+    operator(*command, "--start", SESSIONS[10], code=2)
+    operator("revoke-etf-research", "--research-grant", grant, allowed=set())
+    operator(*command, code=2)

@@ -1,6 +1,7 @@
 """Owner-local authority; market receipts and Build/cache IDs are not grants."""
 
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from prajna_core.adapters import legacy_v1
@@ -30,6 +31,13 @@ def _directory(roots, create=False):
         base.mkdir(mode=0o700, exist_ok=True)
         validate_private_directory(base)
     return base
+
+
+@contextmanager
+def research_grant_lock(roots):
+    """Pin the owner grant store against revocation during a protected operation."""
+    with legacy_v1.writer_lock(_directory(roots)):
+        yield
 
 
 def _read(base, key):

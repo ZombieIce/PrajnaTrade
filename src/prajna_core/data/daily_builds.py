@@ -20,6 +20,10 @@ from prajna_core.data.market_versions import (
 from prajna_core.market.pit import observed_signal_cutoff
 
 
+class DailyBuildScopeError(ValueError):
+    """An operation or selection falls outside the pinned Build authority."""
+
+
 def _names(values, name):
     if (not isinstance(values, (list, tuple)) or not values or any(type(v) is not str for v in values)
             or len(set(values)) != len(values)):
@@ -168,7 +172,7 @@ def project_daily_rows(rows, symbols, fields, interval, cutoff, signal_clock):
 def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, end=None, as_of=None) -> dict:
     """Normalize a grant against a checked Build before opening any market partitions."""
     if manifest.get("schema") in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA):
-        raise ValueError("ETF handoff Builds require current operator authority")
+        raise DailyBuildScopeError("ETF handoff Builds require current operator authority")
     allowed = manifest["universe"]["symbols"]
     bounds = manifest["interval"]
     symbols = allowed if symbols is None else _names(symbols, "symbols")
@@ -178,7 +182,7 @@ def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, en
     cutoff = ceiling if as_of is None else package_instant(as_of, "as_of")
     if (not set(symbols) <= set(allowed) or not set(fields) <= set(manifest["fields"])
             or interval.start < bounds["start"] or interval.end > bounds["end"] or cutoff > ceiling):
-        raise ValueError("Selection outside daily Build")
+        raise DailyBuildScopeError("Selection outside daily Build")
     return {"symbols": symbols, "fields": fields, **interval.to_json(), "as_of": cutoff.isoformat()}
 
 

@@ -112,3 +112,83 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle <cycle_id>
   names with shared projection, revision with an earlier listing, and
   isolated read/write boundaries. No real local, online, manual or
   Formal Validation result follows from this rehearsal.
+
+## Native synthetic fixed ETF cycle (#227)
+
+This separate operator entry accepts only the recorded #355 native three-ETF
+release, a current workspace-local #226 authorization and the metadata-only
+[cycle Build reference](daily-build.md). No Review, raw path, general Research
+Build or fixture import can stand in for those references. First use
+`prajna-data build-daily --research-grant "$grant" --cycle-reference` with the
+authorized symbols, fields, interval and cutoff. Then:
+
+```bash
+prajna-data cycle-daily --workspace "$ws" --name basket --build "$build" \
+  --research-grant "$grant" --warmup 2
+prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
+  --research-grant "$grant"
+```
+
+- The decision clock stays Shanghai 15:31 on the original day. Calendar
+  dates are reconstructed from authenticated status partition metadata and
+  must match the original #355 calendar digest. Any mismatch fails closed;
+  the calendar is not loaded from market payload or inferred from price
+  rows. The planner inspects only the eligibility of the prefix needed to
+  find the first common anchor. All requested fields must qualify for all
+  three ETFs on the consecutive warmup sessions and first decision.
+- The post-anchor calendar is split once, 70/30 by floor. Later evidence
+  gaps remain on the calendar, separately marked by field and date inside
+  Discovery. No common start reports missing fields without issuing a
+  cycle. The operator can see the new Validation date bounds and count,
+  but not Validation observations or individual protected dates.
+- Retrying the same authorized cycle returns its frozen references. Equal
+  calendar bounds may be reused under a different current approval whose
+  fields and purpose qualify at the existing anchor. Changing parameters
+  does not resplit that window. A new request that would put an already
+  protected date into warmup or Discovery fails without disclosing those
+  dates or unrelated cycle identities. New native Validation may not make
+  earlier frozen warmup/Discovery dates inaccessible either. Both writers
+  check this shared protection domain under the same market lock. Legacy
+  verification must open the complete source object, not just the selected
+  day rows; it fails closed before reading a source whose recorded span
+  crosses native protection. A new native boundary likewise cannot prevent
+  a previously authorized legacy whole-source verification. A revision
+  is a distinct source identity; it never moves an existing split.
+  Overlap is reported as a count only among prior records for the current
+  owner and exact authorized scope. Renewal of the same scope does not
+  reset it. No other owner's dates, IDs or counts are disclosed.
+- Build registration and cycle creation are metadata-only. The cycle and
+  reusable projection cache bind the original evidence, exact grant,
+  physical workspace, date boundary and current source restrictions, but
+  contain no market values. The native reference is inline in one atomic
+  cycle record, so a refused declaration cannot leave a separate orphan
+  reference. Native operations hold the market lock and then the owner
+  grant lock. Revocation holds only the owner lock. Current grant and
+  source deadlines are checked at the same observed time immediately
+  before cache-file opens and the atomic publication. An admitted open or
+  atomic write linearizes at its current check, not at process startup.
+  Revocation cannot undo bytes already read while authorized. The projection
+  may narrow dates/fields/symbols without changing the cut, but only if entire
+  selected physical objects are authorized. It returns only Discovery and
+  necessary warmup. It does not open Validation Parquet, raw SDK/source
+  packages, or unauthorized physical partitions. Whole-object checksum
+  reads are not column-byte isolation; the acceptance sentinel audits
+  Python file opens, not syscalls or Arrow internals.
+- Both the market evidence and actual receipt/queryability clocks remain
+  intact. Any L3 content stays explicitly Discovery/exploration-only, with
+  its assumptions and limitations on returned rows. The cached broad
+  projection's exploration restriction is inherited even on a narrower
+  slice. The entry preserves the existing original-day 15:31 policy and
+  does not implement next-open execution. Unknown evidence does not become
+  L3. The release pins the exact version and its available correction or
+  withdrawal evidence; it does not reconstruct a complete historical
+  version chain or verify a real source. Nothing here allows Formal
+  Validation or Shadow.
+
+**#321 follow-up, not implemented here:** use a distinct least-authority
+handoff over an independently current cycle and its already frozen Discovery
+projection. A cycle ID or cache digest is not permission. The data here are
+decision inputs, not executable future labels or fit authority. A future
+consumer must obtain the separate fit grant, prove endpoint maturity within
+Discovery and never re-read the source lake or protected partition. This
+entry does not launch workers or issue label windows.

@@ -510,7 +510,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if name in {"cycle-daily", "project-daily"}:
             command.allow_abbrev = False
             command.add_argument("--name", action=_SingleSourceOption, required=True)
+            command.add_argument("--research-grant", action=_SingleSourceOption)
             if name == "project-daily":
+                for field in ("start", "end"):
+                    command.add_argument("--" + field, action=_SingleSourceOption)
+                for field in ("symbols", "fields"):
+                    command.add_argument("--" + field, nargs="+", action=_SingleSourceOption)
                 command.add_argument("--cycle", action=_SingleSourceOption, required=True)
                 command.add_argument("--label-from", action=_SingleSourceOption, help="First Discovery session")
                 command.add_argument("--horizon", type=int, action=_SingleSourceOption, help="Forward sessions")
@@ -534,6 +539,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if create:
                 origin = command.add_mutually_exclusive_group(required=True)
                 origin.add_argument("--version", action=_SingleSourceOption)
+                command.add_argument("--cycle-reference", action="store_true",
+                                     help="Register a synthetic research-cycle reference without market reads")
             else:
                 command.add_argument("--build", action=_SingleSourceOption, required=True)
             if name != "cycle-daily":
@@ -647,6 +654,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
+    if args.command == "project-daily" and args.research_grant is None:
+        unsupported = [
+            word
+            for key in ("symbols", "fields", "start", "end")
+            if (value := getattr(args, key)) is not None
+            for word in ("--" + key, *(value if isinstance(value, list) else (value,)))
+        ]
+        if unsupported:
+            parser.error("unrecognized arguments: " + " ".join(unsupported))
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command == "update-packs":
@@ -845,11 +861,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     initialize = initialize_history
                 report = initialize(roots, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
             elif args.command == "project-daily":
-                from prajna_core.data.daily_cycles import read_daily_projection
+                options = {key: getattr(args, key) for key in ("symbols", "fields", "start", "end")}
+                if args.research_grant is not None:
+                    from prajna_core.data.etf_research_cycles import project_native_etf_cycle
 
-                report = read_daily_projection(
-                    roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
-                )
+                    report = project_native_etf_cycle(roots, args, options)
+                else:
+                    from prajna_core.data.daily_cycles import read_daily_projection
+
+                    report = read_daily_projection(
+                        roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
+                    )
             elif args.command in {"build-daily", "read-build", "cycle-daily"}:
                 from prajna_core.data.daily_builds import build_daily, read_daily_build
 
@@ -859,6 +881,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     "etf_handoff_version", "purpose", "expect_data_kind", "archive_reference", "grant_start",
                     "grant_end", "grant_as_of", "grant_symbols", "grant_fields",
                 ))
+                if args.command == "build-daily" and args.cycle_reference and args.research_grant is None:
+                    raise ValueError("Cycle reference requires a synthetic ETF research grant")
                 if args.command != "cycle-daily" and args.research_grant is not None:
                     from prajna_core.data.etf_research_builds import operate_research_build
 
@@ -872,12 +896,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 elif args.command == "build-daily":
                     report = build_daily(roots.data, args.version, **selection)
                 elif args.command == "cycle-daily":
-                    from prajna_core.data.daily_cycles import freeze_daily_cycle
+                    if args.research_grant is not None:
+                        from prajna_core.data.etf_research_cycles import freeze_native_etf_cycle
 
-                    report = freeze_daily_cycle(
-                        roots.data, args.name, args.build, warmup=args.warmup or 0,
-                        signal_cutoff=args.signal_cutoff, **selection,
-                    )
+                        report = freeze_native_etf_cycle(roots, args, selection)
+                    else:
+                        from prajna_core.data.daily_cycles import freeze_daily_cycle
+
+                        report = freeze_daily_cycle(
+                            roots.data, args.name, args.build, warmup=args.warmup or 0,
+                            signal_cutoff=args.signal_cutoff, **selection,
+                        )
                 else:
                     # A short-lived operator process must exit after projecting the report.
                     # Leave the default reader policy unchanged for research workers.
@@ -1025,7 +1054,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 report["request_scope"] = "shared_data_only"
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         if (args.command not in {"authorize-etf-research", "revoke-etf-research"}
-                and (args.command not in {"build-daily", "read-build"} or args.research_grant is None)):
+                and (args.command not in {"build-daily", "read-build", "cycle-daily", "project-daily"} or args.research_grant is None)):
             raise
         report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
     except (ValueError, OSError, RuntimeError) as error:
@@ -1043,10 +1072,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
             reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF update scope, clock or evidence"
         elif (args.command in {"authorize-etf-research", "revoke-etf-research"}
-              or (args.command in {"build-daily", "read-build"} and args.research_grant is not None)):
+              or (args.command in {"build-daily", "read-build", "cycle-daily", "project-daily"} and args.research_grant is not None)):
             from prajna_core.data.etf_research_grants import ResearchBuildError
 
             reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"
+        elif args.command == "cycle-daily":
+            from prajna_core.data.daily_cycles import CycleProtectionError
+
+            # Do not distinguish shared protection from an ordinary scope refusal.
+            reason = "Selection outside daily Build" if isinstance(error, CycleProtectionError) else str(error)
         elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
             reason = "Invalid ETF Build scope, grant, cutoff or evidence"
         elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):

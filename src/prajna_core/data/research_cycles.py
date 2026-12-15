@@ -25,12 +25,14 @@ def cycle_records(lake: Path, strategy_id: str) -> list[dict]:
     return read_cycle_index(_directory(lake, strategy_id), strategy_id=strategy_id)
 
 
-def read_cycle_index(directory: Path, *, strategy_id: str | None = None) -> list[dict]:
+def read_cycle_index(directory: Path, *, strategy_id: str | None = None, before_read=None) -> list[dict]:
     """Check the sequence and content binding of a private cycle index."""
     records = []
     for path in sorted(directory.glob("*.json")):
         if path.is_symlink():
             raise ValueError("Unsafe research cycle link.")
+        if before_read is not None:
+            before_read()
         body = json.loads(path.read_bytes())
         identity = digest(body)
         if (path.name != f"{len(records) + 1:08d}-{identity}.json" or "cycle_id" in body
@@ -99,11 +101,14 @@ def publish_cycle(lake, assembled, report, *, strategy_id, clock, cycle_request_
     return {"cycle_action": "created", **append_cycle(_directory(lake, strategy_id), records, body)}
 
 
-def append_cycle(directory: Path, records: list[dict], body: dict) -> dict:
+def append_cycle(directory: Path, records: list[dict], body: dict, *, before_write=None) -> dict:
     """Publish under the caller's market writer lock."""
     identity = digest(body)
     path = directory / f"{len(records) + 1:08d}-{identity}.json"
-    legacy_v1.write_text_atomic(path, canonical_json(body) + "\n", mode=0o600)
+    raw = canonical_json(body) + "\n"
+    if before_write is not None:
+        before_write()
+    legacy_v1.write_text_atomic(path, raw, mode=0o600)
     return {"cycle_id": identity, **body}
 
 

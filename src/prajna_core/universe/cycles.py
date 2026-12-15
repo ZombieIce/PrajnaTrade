@@ -8,11 +8,19 @@ from prajna_core.contracts.data import DateRange
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.capital import checked_capital_history, read_local_evidence
 from prajna_core.data.daily_builds import (
+    DailyBuildScopeError,
     daily_selection,
     read_build_manifest,
     verify_daily_selection,
 )
-from prajna_core.data.daily_cycles import daily_records, publish_daily_cycle
+from prajna_core.data.daily_cycles import (
+    check_shared_cycle_schedule,
+    daily_records,
+    guard_legacy_read,
+    native_daily_records,
+    protected_sessions,
+    publish_daily_cycle,
+)
 from prajna_core.data.daily_package import daily_decimal
 from prajna_core.data.development import research_cut
 from prajna_core.data.historical_directory import visible_notice
@@ -46,16 +54,16 @@ def _entries(data, rule, by_symbol):
         for entry in history_rows(raw, rule["format"], rule["collected_at"]):
             row = by_symbol.get(entry["symbol"])
             if not row or entry["exchange"] != row["exchange"]:
-                raise ValueError("Membership identity outside authorized Build")
+                raise DailyBuildScopeError("Membership identity outside authorized Build")
             if (entry["effective_from"] < row["listing"] or
                     (row["delisting"] and entry["effective_from"] >= row["delisting"])):
-                raise ValueError("Membership starts outside listed interval")
+                raise DailyBuildScopeError("Membership starts outside listed interval")
             yield entry
         return
     if rule["type"] == "fixed":
         selected = rule["symbols"]
         if not set(selected) <= by_symbol.keys():
-            raise ValueError("Fixed identity outside authorized Build")
+            raise DailyBuildScopeError("Fixed identity outside authorized Build")
     else:
         board = {"cn_main_board": "main", "cn_etf": "etf", "cn_all": None}[rule["market"]]
         selected = [s for s, r in by_symbol.items() if board is None or r["board"] == board]
@@ -92,7 +100,7 @@ def _project(data, rule, securities, days, clock):
     return intervals
 
 
-def _materialize(data: Path, lake, build, grant, rule, references):
+def _materialize(data: Path, lake, build, grant, rule, references, native):
     selection, clock = grant["selection"], grant["clock"]
     interval = DateRange(selection["start"], selection["end"])
     manifest, rows = read_market_version(
@@ -109,6 +117,7 @@ def _materialize(data: Path, lake, build, grant, rule, references):
     days = list(open_venues)
     cut = research_cut(days)
     development = days[:cut]
+    check_shared_cycle_schedule({"warmup": [], "development": development, "validation": days[cut:]}, native)
     extras = {}
     base = rule
     if rule["type"] == "selection":
@@ -194,6 +203,18 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
     clock = observed_signal_clock({"signal_cutoff": signal_cutoff})
     build = read_build_manifest(roots.data, build_id)
     selection = daily_selection(build)
+    lake = market_lake(roots.data)
+    with legacy_v1.writer_lock(lake):
+        native = native_daily_records(lake)
+        guard_legacy_read(roots.data, build, protected_sessions(native))
+        return _bind_locked(
+            roots, lake, native, definition, universe, version, name, build, build_id, selection, clock,
+            plan_policy_json, capital, capital_sha256, industry_snapshot, cap_bands, strategy_id,
+        )
+
+
+def _bind_locked(roots, lake, native, definition, universe, version, name, build, build_id, selection, clock,
+                 plan_policy_json, capital, capital_sha256, industry_snapshot, cap_bands, strategy_id):
     verify_daily_selection(roots.data, build_id, selection)
     grant = {
         "universe_version": version, "universe": universe, "build_id": build_id,
@@ -227,7 +248,7 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         if needs_cap:
             explicit.add("close")
         if not explicit.issubset(build["fields"]):
-            raise ValueError("Condition outside authorized Build")
+            raise DailyBuildScopeError("Condition outside authorized Build")
         flags = set().union(*(step.get("exclude", []) for step in steps))
         grant["selection"]["fields"] = sorted(explicit | flags.intersection(build["fields"]))
     if plan_policy_json is not None:
@@ -235,7 +256,7 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         grant["plan_fields"] = sorted({"st", "suspended", "delisting_period"} & set(build["fields"]))
         for schedule in grant["plan_policy"].values():
             if isinstance(schedule, dict) and "event" in schedule and schedule["event"] not in grant["plan_fields"]:
-                raise ValueError("Planning event requires authorized status in Build")
+                raise DailyBuildScopeError("Planning event requires authorized status in Build")
     if industry_snapshot is not None:
         load_snapshots(roots.data, industry_snapshot, build["data_kind"])
         grant["industry_snapshot"] = industry_snapshot
@@ -258,21 +279,19 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
         if needs_cap:
             grant["capital_sha256"] = capital_sha256
         grant["membership_sources"] = sorted(set(grant.get("membership_sources", [])) | {capital_sha256})
-    lake = market_lake(roots.data)
-    with legacy_v1.writer_lock(lake):
-        records = daily_records(lake)
-        for record in records:
-            if record["name"] == name:
-                if record["authorization"] != grant:
-                    raise ValueError("Daily cycle is frozen; choose a new name")
-                load_daily_projection(lake, record["dev_snapshot_id"])
-                if archive_cap:
-                    membership_source(roots.data, capital_sha256, verify_only=True)
-                return record
-        frozen = _materialize(roots.data, lake, build, grant, definition["rule"], references)
-        if archive_cap:
-            archive_membership_locked(lake, raw)
-        return publish_daily_cycle(lake, records, name, grant, frozen)
+    records = daily_records(lake)
+    for record in records:
+        if record["name"] == name:
+            if record["authorization"] != grant:
+                raise ValueError("Daily cycle is frozen; choose a new name")
+            load_daily_projection(lake, record["dev_snapshot_id"])
+            if archive_cap:
+                membership_source(roots.data, capital_sha256, verify_only=True)
+            return record
+    frozen = _materialize(roots.data, lake, build, grant, definition["rule"], references, native)
+    if archive_cap:
+        archive_membership_locked(lake, raw)
+    return publish_daily_cycle(lake, records, name, grant, frozen)
 
 
 def _visible_members(projection, date, intervals):

@@ -77,12 +77,17 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
     for group in lake.iterdir():
         if group.name == "daily_cycles":
             _verify_directory(group)
-            for record in group.glob("*.json"):
-                # Only the numbered append-only index is managed. _references
-                # verifies its sequence, body IDs, grants and projections.
-                if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{64}\.json", record.name):
-                    raise ValueError("Unexpected daily cycle index entry")
-                files[record.relative_to(lake)] = _fingerprint(record)
+            native = group / "native-etf"
+            dirs = [group]
+            if os.path.lexists(native):
+                _verify_directory(native)
+                dirs.append(native)
+            for index in dirs:
+                for record in index.glob("*.json"):
+                    # Only the numbered append-only index is managed.
+                    if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{64}\.json", record.name):
+                        raise ValueError("Unexpected daily cycle index entry")
+                    files[record.relative_to(lake)] = _fingerprint(record)
             continue
         if group.name not in _OBJECTS:
             continue
@@ -139,6 +144,16 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             "build": require("daily_builds", record["authorization"]["build_id"]),
             "projection": require("daily_projections", record["dev_snapshot_id"]),
         }
+    # Preserve native references in storage copies, without adding private
+    # native cycle IDs or held-out metadata to the legacy operator report.
+    for record in read_cycle_index(root / "market_data" / "daily_cycles" / "native-etf"):
+        if record["scope"] != "native_etf_daily_cycle_v1" or record["status"] != "recorded":
+            raise ValueError("Invalid native ETF cycle evidence")
+        require("daily_builds", record["authorization"]["build_id"])
+        projection = record["projection_reference"]
+        if (digest(projection) != record["dev_snapshot_id"] or projection["authorization"] != record["authorization"]
+                or projection["frozen_id"] != record["frozen_id"]):
+            raise ValueError("Invalid native ETF projection references")
     comparisons, acquisitions, claims = {}, {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
     prepared, accepted, filing_plans, action_plans, nav_plans = {}, set(), {}, {}, {}

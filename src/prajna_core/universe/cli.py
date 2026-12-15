@@ -8,6 +8,8 @@ from pathlib import Path
 import pyarrow as pa
 
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.data.daily_builds import DailyBuildScopeError
+from prajna_core.data.daily_cycles import CycleProtectionError
 from prajna_core.universe.analysis import analyze_universe
 from prajna_core.universe.cycles import bind_universe, export_universe
 from prajna_core.universe.definitions import create_definition, read_definition
@@ -107,7 +109,13 @@ def main(argv=None):
         else:
             report = read_definition(roots, args.universe, args.version)
     except (OSError, ValueError, RuntimeError, csv.Error, pa.ArrowException) as error:
-        reason = "Unavailable or unauthorized Discovery membership" if args.command in ("export", "analyze", "assess", "plan") else str(error)
+        if args.command in ("export", "analyze", "assess", "plan"):
+            reason = "Unavailable or unauthorized Discovery membership"
+        elif args.command == "bind" and isinstance(error, (CycleProtectionError, DailyBuildScopeError)):
+            # A shared protection conflict is not a distinct public bind diagnosis.
+            reason = "Membership outside authorized Build"
+        else:
+            reason = str(error)
         print(json.dumps({"status": "blocked", "error": reason}))
         return 2
     print(json.dumps(report, sort_keys=True))
