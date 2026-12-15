@@ -144,8 +144,11 @@ versions, the Build archive and any caches. It binds the physical recorded
 workspace, exact field release, intended use, expiry, date/field/symbol scope
 and cutoff. Copying a grant, market store or Build to another workspace does
 not transfer authority. The owner can revoke its local grant without changing
-any data or history. Grant/current source rights checks run before opening a
-Build or protected payload and again at per-partition reads and publication.
+any data or history, even after source permission expires. Current source
+rights are resolved from the authenticated grant before opening a Build, not
+from a caller-provided Build. Grant issuance checks both owner/expiry and
+source deadline under the grant writer lock before publication. The Build
+rechecks current rights before protected reads and persistence.
 Market backups preserve the Build-to-release reference but not the grant.
 A different purpose, narrower grant or new field release requires an
 independent approval; the old receipt does not inherit it.
@@ -165,14 +168,24 @@ no market payload.
 
 The trusted operator path validates the immutable #355 publication,
 direct native binding, receipt IDs, source, hashed headers and field
-eligibility before following partition references. It opens only selected
-symbol/date/table groups with eligible cells, validates the pinned partition
-and exact cell value and receipt clock, and returns only selected values and
-evidence. It does not open the SDK capture, unsplit source package, sibling
-dates, calendar payload, or unrelated stocks/fields. The initial publisher
-still supplies source-level integrity; this read does not repeat that
-unbounded publication check. The Build itself is a reference document;
-no market values or projections are persisted.
+eligibility before following partition references. The requested scope and
+eligible fields must cover the complete symbol set of each selected physical
+date/table partition, as proven by trusted presence and counts. Every row in
+that object must be eligible for the same decoded columns. Otherwise the
+entire request fails before opening market payload; read narrowing cannot
+turn a mixed partition into a separately authorized object.
+
+An authorized object is read in full for its content digest. Arrow decodes
+only the approved columns, and there is no post-read filter that substitutes
+for symbol authorization. This is not physical per-column or per-byte
+isolation inside a Parquet object. The installed test uses Python file-open
+audit sentinels for object-level bounds; it is not a syscall or Arrow audit.
+The path does not open the SDK capture, unsplit source package, sibling
+dates, calendar payload or out-of-scope symbol objects. Source integrity at
+publication still belongs to #355; this path does not rerun the full
+publication. The Build stores references only, not values or projections.
+An input with no settled quote for a selected ETF across its entire span
+cannot supply a recorded #355 release and is not covered here.
 
 **#227 handoff, not implemented here:** a separate consumer may use the
 trusted authorization, eligible observation/clock metadata, immutable

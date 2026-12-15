@@ -2,17 +2,22 @@
 
 import pytest
 from cli_helpers import data_report
-from test_v2_etf_evidence_handoff import acquire, publish_args
-from test_v2_etf_field_evidence import DAY, claim
+from test_v2_etf_evidence_handoff import acquire, physical_request, publish_args
+from test_v2_etf_field_evidence import DAY, FUNDS, claim
 from test_v2_factor_fixed import record_workspace
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 CUT = f"{DAY}T15:31:00+08:00"
 
 
-def source(path, capsys, records):
-    packet = acquire(path, capsys, records)
-    args = publish_args(packet)
+def source(path, capsys, records, *, split=True):
+    if split:
+        packets = [acquire(path, capsys, [r for r in records if r["symbol"] == symbol], funds=(symbol,))
+                   for symbol in FUNDS]
+        args, _ = physical_request(packets)
+    else:
+        packet = acquire(path, capsys, records)
+        args = publish_args(packet)
     plan = data_report(path, capsys, *args, "--preview")
     return data_report(path, capsys, *args, "--execute", "--confirm-private-archive", plan["plan_id"])
 
@@ -43,7 +48,8 @@ def test_historical_build_uses_original_market_evidence_without_rewriting_receip
     assert item["value"] == "9"
     assert item["field"] == "etf_close" and item["grade"] == "L1" and item["cutoff"] == CUT
     assert item["release"]["upper"] == f"{DAY}T15:30:00+08:00"
-    assert item["system"]["received_at"] == publication["shards"][0]["collected_at"]
+    shard = next(s for s in publication["shards"] if "511260" in s["securities"])
+    assert item["system"]["received_at"] == shard["collected_at"]
     assert item["system"]["received_at"] > CUT
     assert data_report(tmp_path, capsys, *read) == report
     data_report(tmp_path, capsys, "read-build", "--build", build["build_id"], code=2)
@@ -197,3 +203,97 @@ def test_late_revision_does_not_rewrite_original_release_or_issue_build(tmp_path
         blocked = create(tmp_path, capsys, later, code=3)
         assert not blocked.get("build_id") and blocked["gaps"][0]["reason"] == "known_after_cutoff"
     assert data_report(tmp_path, capsys, *read) == before
+
+
+def test_mixed_native_partition_cannot_be_opened_for_only_one_symbol(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+
+    record_workspace(tmp_path)
+    handoff = source(tmp_path, capsys, [claim()], split=False)
+    grant = issue(tmp_path, capsys, handoff)
+    with no_payload(monkeypatch):
+        refused = create(tmp_path, capsys, grant, code=2)
+        assert "complete native partition" in refused["error"]
+
+
+def test_expired_source_rights_are_checked_before_build_metadata(tmp_path, capsys, monkeypatch):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_evidence_refs
+
+    record_workspace(tmp_path)
+    handoff = source(tmp_path, capsys, [claim(expires_at="2050-01-01T00:00:00+08:00")])
+    grant = issue(tmp_path, capsys, handoff)
+    build = create(tmp_path, capsys, grant)["build_id"]
+    original_open = type(tmp_path).open
+
+    def guarded(path, *args, **kwargs):
+        if path.parent.parent.name in {"daily_builds", "daily_sources", "daily_parquet"}:
+            pytest.fail("Expired source rights must deny before touching a Build or payload")
+        return original_open(path, *args, **kwargs)
+
+    class AfterRightsExpiry:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    monkeypatch.setattr(etf_evidence_refs, "datetime", AfterRightsExpiry)
+    monkeypatch.setattr(type(tmp_path), "open", guarded)
+    refused = data_report(tmp_path, capsys, "read-build", "--build", build, "--research-grant", grant, code=2)
+    assert "observations" not in refused
+
+
+@pytest.mark.parametrize("deadline_side", ["source", "grant"])
+def test_expiry_while_waiting_for_grant_lock_prevents_publication(tmp_path, capsys, monkeypatch, deadline_side):
+    from contextlib import contextmanager
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_grants as grant_storage
+
+    record_workspace(tmp_path)
+    expiry = "2050-01-01T00:00:00+08:00"
+    handoff = source(tmp_path, capsys, [claim(expires_at=expiry if deadline_side == "source" else None)])
+    writer = grant_storage.legacy_v1.writer_lock
+
+    class AfterLock:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    @contextmanager
+    def lock(base):
+        with writer(base):
+            monkeypatch.setattr(grant_storage, "datetime", AfterLock)
+            yield
+
+    monkeypatch.setattr(grant_storage.legacy_v1, "writer_lock", lock)
+    refused = data_report(
+        tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", handoff["etf_handoff_version"],
+        "--research-purpose", "historical_discovery", "--symbols", "511260", "--fields", "etf_close",
+        "--start", DAY, "--end", DAY, "--as-of", CUT,
+        "--expires-at", expiry if deadline_side == "grant" else "2099-01-01T00:00:00+08:00", code=2,
+    )
+    assert "grant_id" not in refused
+    folder, = tmp_path.glob("*/etf-research")
+    assert not any(path.name != ".writer.lock" for path in folder.iterdir())
+
+
+def test_mixed_object_reads_only_when_complete_scope_and_uniform_fields_are_eligible(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+
+    record_workspace(tmp_path)
+    complete = source(tmp_path, capsys, [claim(symbol) for symbol in FUNDS], split=False)
+    grant = issue(tmp_path, capsys, complete, symbols=FUNDS)
+    build = create(tmp_path, capsys, grant, symbols=FUNDS)
+    read = ("read-build", "--build", build["build_id"], "--research-grant", grant)
+    assert {item["symbol"] for item in data_report(tmp_path, capsys, *read)["observations"]} == set(FUNDS)
+    with no_payload(monkeypatch):
+        result = data_report(tmp_path, capsys, *read, "--symbols", FUNDS[0], code=2)
+        assert "complete native partition" in result["error"]
+
+    uneven = source(tmp_path, capsys, [*[claim(symbol) for symbol in FUNDS], claim(field="etf_amount")], split=False)
+    fields = ("etf_close", "etf_amount")
+    narrower = issue(tmp_path, capsys, uneven, symbols=FUNDS, fields=fields)
+    with no_payload(monkeypatch):
+        result = create(tmp_path, capsys, narrower, symbols=FUNDS, fields=fields, code=2)
+        assert "complete native partition" in result["error"]

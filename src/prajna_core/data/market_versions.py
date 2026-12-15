@@ -907,8 +907,8 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
             or header["acquisition"]["plan"]["profile"] != "minimal" or table not in ("daily", "status")):
         raise ValueError("Expected one native synthetic ETF daily partition")
     parts = [part for part in header["partitions"] if part["table"] == table and part["date"] == day]
-    if len(parts) != 1 or "clock_id" in parts[0]:
-        raise ValueError("Missing original native ETF partition")
+    if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
+            or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):
+        raise ValueError("Missing fully authorized native ETF partition")
     before_read()
-    wanted = pa.array(symbols, type=pa.string())
-    return _partition_rows(market_lake(data_root), parts[0], columns, wanted)
+    return _partition_rows(market_lake(data_root), parts[0], columns)

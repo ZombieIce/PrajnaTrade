@@ -8,6 +8,7 @@ from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_builds import daily_fields, daily_selection
 from prajna_core.data.daily_package import package_instant
+from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import owner_workspace_reference
@@ -66,13 +67,15 @@ def _workspace(roots):
     return owner_workspace_reference(roots)
 
 
-def permitted(roots, key):
+def permitted(roots, key, *, source_deadline=None):
     workspace = _workspace(roots)
     record = _read(_directory(roots), key)
     _owner(record, workspace)
     grant = record["grant"]
-    if record["revoked"] or datetime.now(UTC) >= package_instant(grant["expires_at"], "grant expiry"):
+    now = datetime.now(UTC)
+    if record["revoked"] or now >= package_instant(grant["expires_at"], "grant expiry"):
         raise ResearchBuildError("ETF research grant expired or revoked")
+    require_current_evidence(source_deadline, now)
     return grant
 
 
@@ -95,11 +98,18 @@ def record_grant(roots, args, inspect):
     }
     version = sha256_text(args.etf_handoff_version, "ETF field handoff")
 
-    def checkpoint():
-        if _workspace(roots) != workspace or datetime.now(UTC) >= expiry:
-            raise ResearchBuildError("ETF research owner or expiry changed")
+    deadline = None
 
-    stored, _, _ = inspect(roots, version, checkpoint)
+    def checkpoint():
+        if _workspace(roots) != workspace:
+            raise ResearchBuildError("ETF research owner changed")
+        instant = datetime.now(UTC)
+        if instant >= expiry:
+            raise ResearchBuildError("ETF research grant expired")
+        require_current_evidence(deadline, instant)
+
+    stored, _, receipts = inspect(roots, version, checkpoint)
+    deadline = evidence_deadline(receipts.values())
     plan = stored["plan"]
     selection = daily_selection({"universe": {"symbols": plan["etf_symbols"]}, "fields": fields,
                                  "interval": plan["interval"], "as_of": ceiling.isoformat()},
@@ -127,4 +137,4 @@ def revoke(roots, key):
         record = _read(base, key)
         _owner(record, workspace)
         _save(base, key, {**record, "revoked": True})
-    return {"status": "completed", "scope": "etf_research_grant_revocation", "grant_id": key}
+    return {"status": "completed", "scope": "etf_research_grant_revocation", "data_kind": "synthetic", "grant_id": key}

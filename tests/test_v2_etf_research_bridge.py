@@ -219,7 +219,7 @@ def test_installed_research_grant_only_opens_selected_partition(tmp_path, capsys
 
     record_workspace(tmp_path)
     handoff = source(tmp_path, capsys, [claim()])
-    version = handoff["shards"][0]["version_id"]
+    version = next(s["version_id"] for s in handoff["shards"] if tuple(s["securities"]) == ("511260",))
     header = read_daily_version_header(tmp_path / "PrajnaData", version)
     wanted = {p["sha256"] for p in header["partitions"] if p["date"] == DAY and p["table"] == "daily"}
     assert len(wanted) == 1
@@ -238,3 +238,20 @@ def test_installed_research_grant_only_opens_selected_partition(tmp_path, capsys
     ]
     operator("revoke-etf-research", "--research-grant", grant, allowed=set())
     operator(*read, code=2)
+
+
+def test_installed_grant_cannot_open_mixed_same_day_object(tmp_path, capsys, operator):
+    from test_v2_etf_field_evidence import DAY, claim
+    from test_v2_etf_research_build import CUT, source
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    publication = source(tmp_path, capsys, [claim()], split=False)
+    selection = ("--symbols", "511260", "--fields", "etf_close", "--start", DAY, "--end", DAY, "--as-of", CUT)
+    grant = operator(
+        "authorize-etf-research", "--etf-handoff-version", publication["etf_handoff_version"],
+        "--research-purpose", "historical_discovery", "--expires-at", "2099-01-01T00:00:00+08:00",
+        *selection, allowed=set(),
+    )["grant_id"]
+    refusal = operator("build-daily", "--research-grant", grant, *selection, code=2)
+    assert "complete native partition" in refusal["error"]
