@@ -243,3 +243,67 @@ The synthetic cases cover 1/3/5/50 sessions, cross-month extension, denials,
 partial results, reruns and backup references. Real local and online evidence,
 human review, and the broader Standard market, listing and late-revision
 cases remain separate.
+
+### Shared offline ETF jobs (#231, synthetic only)
+
+The direct ETF mode above remains unscheduled. To opt into the shared
+operator queue, use `--etf-job-until ISO_WITH_OFFSET` on **both** preview
+and execute. This is an exclusive local deadline for a synthetic job,
+not a license, retention extension, provider check or query clock.
+Only native synthetic Minimal pins under `fixture-v1` qualify. Real and
+unknown grants are refused: an archive reference alone cannot provide
+machine-verifiable expiry or revocation. No collector or timeout options.
+
+Continue the synthetic `audit_etf` example above. Keep the same `as_of`,
+base and deadline throughout; inspect the new plan before approving it.
+For an extension include the same `--add-versions` and `--through` at both
+steps. Use a future ISO timestamp for a real timer exercise; the past
+timestamp here simulates a missed one-shot invocation, not the data date.
+
+```bash
+until_utc=$(python -c 'from datetime import datetime,UTC,timedelta; print((datetime.now(UTC)+timedelta(hours=1)).isoformat())')
+timed_etf() { audit_etf --through 2024-04-30 --etf-job-until "$until_utc" "$@"; }
+timed_etf --preview
+# Use the timed preview's plan_id, not the direct maintenance plan ID.
+timed_etf --execute --confirm-private-archive "$job_plan_id" --schedule-at 2000-01-01T00:00:00Z
+timed_etf --execute --confirm-private-archive "$job_plan_id" --trigger manual --enqueue
+# Save FIRST and SECOND subscription IDs; both calls return the same job_id.
+prajna-data update-jobs cancel --workspace "$ws" --subscription SECOND
+prajna-data update-jobs wake --workspace "$ws" --limit 1
+prajna-data update-jobs status --workspace "$ws" --subscription FIRST
+prajna-data update-jobs wake --workspace "$ws"
+```
+
+- Without `--enqueue` or a schedule, on-demand (default) and manual
+  execution try the shared worker immediately. Only execute takes trigger
+  options. Wake is explicit, not a background daemon. The first wake
+  processes one due job, the next zero in an otherwise empty queue.
+  A cancelled subscription receives no result. The existing lease,
+  subscriber limits and final-publication cancellation boundary apply.
+- The timed digest (`approval_id` on status) binds the exact maintenance
+  inputs and normalized deadline, not the subscriber or trigger. Every
+  admission, resume and dispatch rechecks the pinned native headers,
+  grant and identity. Timed preview checks expiry before each new
+  protected payload and before returning a plan. A worker checks time
+  and cancellation before opening the next capture, normalized object
+  or Parquet partition, before consuming a shared audit projection,
+  and when admitting publication. It does not interrupt an object read
+  already in progress. Once admitted, the immutable commit finishes. After expiry use a new preview and approval,
+  never retry with a stale digest. Only `state=completed` supplies a
+  successful maintenance receipt and consumable `etf_handoff_version`;
+  check it and the old pin separately via `init-packs --offline`.
+- Overlapping targets stay independently scoped. During one wake, the
+  worker loads each distinct calendar audit projection once by immutable
+  version (at most 8 × 64). `audit_shards_loaded` and `audit_shards_reused`
+  count **only** these projections. Each job still revalidates its full
+  source and selection before publication. No new raw data cache or
+  dependency. The separate catalog route can reuse a previously archived
+  exact input digest across overlapping rechecks, not splice different
+  source files. Neither observation proves shared real downloads.
+
+Run `scripts/test.sh tests/test_v2_etf_jobs.py tests/test_v2_etf_increment.py tests/test_v2_update_packs.py -q`.
+The synthetic cases cover controlled sleep, repeated wake, a killed
+process, independent cancellation, overlapping scopes, simulated grant
+denial, conflicting pins and deadline rejection. Real local data, live
+downloads, real grant lifecycle, OS scheduling and user acceptance are
+not exercised. Real evidence remains with #225/#229/#231 and #233.

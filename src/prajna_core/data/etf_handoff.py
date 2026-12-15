@@ -145,31 +145,35 @@ def _plan(versions, selection):
             "versions": sorted(sha256_text(v, "ETF version") for v in versions)}
 
 
-def _verified_rows(root, meta):
+def _verified_rows(root, meta, before_read):
     # A valid digest per file does not prove that the pinned partitions
     # actually represent the normalized capture verified by acquisition.
+    if before_read is not None:
+        before_read()
     normalized = archived_pack(root, meta["package_sha256"])
     if not normalized:
         raise ETFHandoffError("Missing normalized Minimal ETF input")
     expected, records = decode_daily(normalized)
     if digest({k: meta[k] for k in expected}) != digest(expected):
         raise ETFHandoffError("ETF version does not match the authorized SDK evidence")
-    verify_native_partitions(root, meta, records)
+    verify_native_partitions(root, meta, records, before_read=before_read)
     return records
 
 
-def _compose(roots, plan):
+def _compose(roots, plan, before_read):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
     gaps = _holes(plan, pins)
     shards, calendar, identities = [], {}, {}
     # All headers first; then rederive every package digest before following
     # even one normalized package or partition reference.
     for pin in pins:
+        if before_read is not None:
+            before_read()
         verify_minimal_capture(roots.data, pin.meta)
     for pin in pins:
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
-        rows = _verified_rows(roots.data, meta)
+        rows = _verified_rows(roots.data, meta, before_read)
         proof, days, _ = audit_daily_rows(meta, rows, version, "etf", gaps)
         for day, markets in days.items():
             if calendar.setdefault(day, markets) != markets:
@@ -304,13 +308,13 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     return plan["versions"]
 
 
-def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference):
+def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None):
     """Verify the complete externally authorized selection; not a query or field grant."""
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
     try:
         plan, _ = _stored_plan(roots, version, selection)
-        expected = _compose(roots, plan)
+        expected = _compose(roots, plan, before_read)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
         return {**expected, "etf_handoff_version": version}
@@ -318,7 +322,7 @@ def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind,
         raise ETFHandoffError("Invalid ETF handoff receipt") from exc
 
 
-def initialize_etf_handoff(roots, args, emit):
+def initialize_etf_handoff(roots, args, emit, *, before_read=None):
     if any(getattr(args, name) is not None for name in (
         "profile", "pack", "collector_port", "timeout", "market", "synthetic_sha256", "synthetic_sdk",
         "input_source", "directory_version", "reported_version", "sha256", "resume_history",
@@ -330,14 +334,14 @@ def initialize_etf_handoff(roots, args, emit):
     if args.etf_handoff_version is not None:
         if not args.offline or args.confirm_private_archive is not None:
             raise ETFHandoffError("Use the exact ETF handoff offline")
-        return read_etf_handoff(roots, args.etf_handoff_version, **scope)
+        return read_etf_handoff(roots, args.etf_handoff_version, **scope, before_read=before_read)
     if not (args.preview or args.execute):
         raise ETFHandoffError("Preview or approve the exact ETF handoff")
     try:
         plan = _plan(args.publish_etf, _selection(**scope))
         if args.confirm_private_archive != (None if args.preview else digest(plan)):
             raise ETFHandoffError("Confirm the exact ETF handoff plan")
-        result = _compose(roots, plan)
+        result = _compose(roots, plan, before_read)
     except (KeyError, AttributeError, TypeError, RecursionError) as exc:
         raise ETFHandoffError("Expected a Minimal ETF acquisition") from exc
     if result["status"] != "recorded":
