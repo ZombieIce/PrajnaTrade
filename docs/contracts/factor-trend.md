@@ -52,3 +52,25 @@ from zero. The additional general `rolling_rms` uses Python's `math.hypot`
 on scaled inputs and `math.sqrt` to avoid overflow in squared sums.
 Reproduce offline with
 `pytest -q tests/test_v2_factor_trend.py tests/test_v2_factor_expression.py tests/test_v2_factor_registry.py`.
+
+## Same clock, different recovery
+
+Run the [six ETF commands](factor-returns.md#compare-all-six-etf-windows-on-one-clock).
+With `days=2`, trend needs two consecutive observed closes. Breakout and
+downside risk need three. Reasons below mean a null value.
+
+| January session | Trend | Breakout | Downside risk |
+| --- | --- | --- | --- |
+| 12 | suspended | suspended | suspended |
+| 13 | −1/3 | suspended | suspended |
+| 14 | 1/3 | false (tie) | √(1/8) |
+| 16 | 0 | false | 0 |
+| 20 | stale | stale | stale |
+| 21 | −1/5 | stale | stale |
+| 22 | 1/3 | true | √(1/18) |
+
+On January 22, 8 clears the prior high of 6, but the window still contains
+the loss from 6 to 4. The rebound to 8 contributes zero to downside risk;
+both returns count. Changing only the two carried marks to 999 and 0
+must leave every row unchanged, including reasons. Check all six series
+with `pytest -q tests/test_v2_factor_etf_windows.py`.
