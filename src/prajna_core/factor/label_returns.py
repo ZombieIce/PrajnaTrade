@@ -1,6 +1,7 @@
 """Nominal return labels, not trade matching, account returns or decision features."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from math import isfinite, log
 
 from prajna_core.contracts.schema import number, session
@@ -43,6 +44,11 @@ def _missing(reason):
     return {"value": None, "reason": reason, "mature_at": None}
 
 
+def _latest(*times):
+    # Compare instants, not local wall times or the order of the two prints.
+    return max(times, key=datetime.fromisoformat)
+
+
 def _outcome(value, stamp):
     if not isfinite(value):
         return _missing("nonfinite_return")
@@ -77,6 +83,7 @@ class LabelWindow:
     end: Cell | None
     buy: str
     sell: str
+    status_times: tuple[str, ...] = ()
 
     def reason(self):
         if self.buy not in ("tradable", "sell_blocked"):
@@ -90,9 +97,7 @@ class LabelWindow:
         return None
 
     def mature_at(self):
-        # Alignment normalizes both usable clocks to the same Shanghai offset.
-        # A same-day open can actually be published after the closing quote.
-        return max(self.entry.usable_at, self.end.usable_at)
+        return _latest(self.entry.usable_at, self.end.usable_at, *self.status_times)
 
     def total_return(self):
         if reason := self.reason():
@@ -103,13 +108,12 @@ class LabelWindow:
     def excess(self, growth, stamp):
         if reason := self.reason():
             return _missing("benchmark:" + reason)
-        return _outcome(growth - self.end.value / self.entry.value, max(stamp, self.mature_at()))
+        return _outcome(growth - self.end.value / self.entry.value, _latest(stamp, self.mature_at()))
 
     def measure(self, policy, history, total, benchmark):
         if reason := self.reason():
             return {key: _missing(reason) for key in policy["metrics"]}
         growth = self.end.value / self.entry.value
-        # Both endpoint observations are gated at their own daily cutoffs.
         stamp = self.mature_at()
         outcomes = {}
         for key in policy["metrics"]:
@@ -124,7 +128,11 @@ class LabelWindow:
                 result = _outcome(growth * multiplier - 1, stamp)
             elif key == "risk_adjusted":
                 sigma, reason = _volatility(history)
-                result = _missing(reason) if reason else _outcome((growth - 1) / sigma, stamp)
+                if reason:
+                    result = _missing(reason)
+                else:
+                    ready = _latest(stamp, *(cell.usable_at for cell in history))
+                    result = _outcome((growth - 1) / sigma, ready)
             elif key == "excess":
                 result = benchmark.excess(growth, stamp)
             elif key == "total_return":

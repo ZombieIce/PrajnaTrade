@@ -2,11 +2,11 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import time
+from datetime import UTC, time
 
 from prajna_core.contracts.schema import digest, session
-from prajna_core.data.daily_package import package_instant
-from prajna_core.factor.alignment import Cell, align_sample
+from prajna_core.data.daily_package import package_instant, require_columns
+from prajna_core.factor.alignment import Cell, align_sample, label_cells
 from prajna_core.factor.label_returns import METRICS, OPTIONS, LabelWindow, return_policy
 from prajna_core.universe.schedule import due
 
@@ -71,7 +71,44 @@ def _calendar(request):
     return days
 
 
-def _assets(request, days):
+def _receipt(item):
+    """Combine publication and optional receipt without inventing an earlier clock."""
+    if not isinstance(item, dict) or "received_at" not in item:
+        return item
+    normalized = item.copy()
+    received = package_instant(normalized.pop("received_at"), "received_at")
+    published = package_instant(item.get("available_at"), "available_at")
+    if received.astimezone(UTC) < published.astimezone(UTC):
+        raise ValueError("Receipt precedes publication")
+    if "economic_at" in item:
+        stamp = package_instant(item["economic_at"], "economic_at")
+        if published.astimezone(UTC) < stamp.astimezone(UTC):
+            raise ValueError("Publication precedes observation")
+    normalized["available_at"] = received.isoformat()
+    return normalized
+
+
+def _opening(value, day, bound):
+    ready = None
+    if bound is not None:
+        value = _receipt(value)
+        require_columns(value, {"value", "economic_at", "available_at"}, "timed opening status")
+        stamp = package_instant(value["economic_at"], "economic_at")
+        ready = package_instant(value["available_at"], "available_at")
+        if (stamp.date().isoformat() != day or stamp.time() != time(9, 30)
+                or ready.astimezone(UTC) < stamp.astimezone(UTC)):
+            raise ValueError("Expected a timed status for this exact open")
+        value = value["value"]
+    if value not in ("tradable", "unknown", "buy_blocked", "sell_blocked", "suspended"):
+        raise ValueError("Invalid opening status")
+    if ready is None:
+        return value, None
+    if ready.astimezone(UTC) > bound:
+        return "status_not_visible", None
+    return value, ready.isoformat()
+
+
+def _assets(request, days, bound):
     sessions = set(days)
     for name, fields, clock in (("opens", ("open", "etf_open"), time(9, 30)),
                                 ("closes", ("close", "etf_close"), time(15))):
@@ -92,21 +129,34 @@ def _assets(request, days):
             a["asset"] != b["asset"] or a["field"].replace("open", "close") != b["field"]
             for a, b in zip(request["opens"], request["closes"], strict=True))):
         raise ValueError("Opening and closing identities and units must match")
+    if len(set(assets)) != len(assets) or any(a.strip() != a for a in assets):
+        raise ValueError("Expected distinct unpadded asset identifiers")
     states = request["open_status"]
     if not isinstance(states, dict) or states.keys() != set(assets):
         raise ValueError("Expected opening eligibility per asset")
-    for values in states.values():
-        if (not isinstance(values, list) or len(values) != len(days)
-                or any(x not in ("tradable", "unknown", "buy_blocked", "sell_blocked", "suspended")
-                       for x in values)):
+    openings = {}
+    for asset, values in states.items():
+        if not isinstance(values, list) or len(values) != len(days):
             raise ValueError("Expected one opening status per Discovery session")
-    return assets
+        openings[asset] = [_opening(v, day, bound) for v, day in zip(values, days, strict=True)]
+    return assets, openings
 
 
-def _quotes(request, basis):
+def _quotes(request, basis, bound):
     # The session axis lives outside the quote union, including whole-pool gaps.
     quotes = {}
     for side in ("opens", "closes"):
+        if bound is not None:
+            for series in request[side]:
+                ticks = []
+                for tick in series["observations"]:
+                    item = _receipt(tick)
+                    if "total_return" in item:
+                        item = {**item, "total_return": _receipt(item["total_return"])}
+                    ticks.append(item)
+                cells = label_cells({**series, "observations": ticks}, cutoff=bound, basis=basis)
+                quotes.update({(side, day, cell.asset): cell for day, cell in cells.items()})
+            continue
         view = align_sample({"scope": request["scope"], "decisions": request["decisions"],
                              "series": request[side]}, mode="union", basis=basis, purpose="label")
         quotes.update({(side, r.session, c.asset): c for r in view.rows for c in r.cells})
@@ -117,7 +167,7 @@ def _quotes(request, basis):
 class _Panel:
     days: list[str]
     decisions: list[str]
-    states: dict[str, list[str]]
+    states: dict[str, list[tuple[str, str | None]]]
     raw: dict[tuple[str, str, str], Cell]
     total: dict[tuple[str, str, str], Cell]
     policy: dict
@@ -125,11 +175,15 @@ class _Panel:
     def window(self, quotes, asset, path, entry, end):
         first = "closes" if path == "close_close" else "opens"
         last = "opens" if path == "next_open_open" else "closes"
-        states = self.states[asset]
+        buy = sell = "tradable"
+        status_times = ()
+        if last == "opens":
+            buy, buy_at = self.states[asset][entry]
+            sell, sell_at = self.states[asset][end]
+            status_times = tuple(t for t in (buy_at, sell_at) if t is not None)
         return LabelWindow(
             quotes.get((first, self.days[entry], asset)), quotes.get((last, self.days[end], asset)),
-            states[entry] if last == "opens" else "tradable",
-            states[end] if last == "opens" else "tradable",
+            buy, sell, status_times,
         )
 
     def row(self, asset, i, path, horizon, entry, end):
@@ -158,15 +212,38 @@ class _Panel:
 
 def label_preview(request):
     """Compare forward endpoints on a supplied Discovery clock, not a quote union."""
+    if isinstance(request, dict) and "fit_at" in request and isinstance(request.get("decisions"), list):
+        # This fixture contributes both sides of the comparison. It grants nothing.
+        sample = request.copy()
+        fit_at = sample.pop("fit_at")
+        return bounded_labels(sample, discovery_decisions=tuple(sample["decisions"]), fit_at=fit_at)
+    return _scan(request, _calendar(request), None)
+
+
+def bounded_labels(request, *, discovery_decisions: tuple[str, ...], fit_at: str):
+    """Pure label arithmetic; the caller must verify its projection and clock separately."""
+    if (not isinstance(request, dict) or "fit_at" in request
+            or not isinstance(request.get("decisions"), list)
+            or tuple(request["decisions"]) != discovery_decisions):
+        raise ValueError("Label request conflicts with frozen Discovery clock")
     days = _calendar(request)
+    cutoff = discovery_decisions[-1]
+    bound = min(package_instant(fit_at, "fit_at").astimezone(UTC),
+                package_instant(cutoff, "decision_at").astimezone(UTC))
+    report = _scan(request, days, bound)
+    report["timing"] = {"fit_at": fit_at, "discovery_cutoff": cutoff, "authority": "synthetic_only"}
+    return report
+
+
+def _scan(request, days, bound):
     horizons, paths = _clocks(request, days)
-    assets = _assets(request, days)
+    assets, openings = _assets(request, days, bound)
     metrics = _selection(request.get("metrics", ["raw"]), METRICS, "metrics")
     policy = return_policy(request, metrics, assets, days[0])
     if len(days) * len(assets) * len(paths) * len(horizons) * len(metrics) > 100_000:
         raise ValueError("At most 100000 label outcomes")
-    total = _quotes(request, "total_return") if "total_return" in metrics else {}
-    panel = _Panel(days, request["decisions"], request["open_status"], _quotes(request, "raw"), total, policy)
+    total = _quotes(request, "total_return", bound) if "total_return" in metrics else {}
+    panel = _Panel(days, request["decisions"], openings, _quotes(request, "raw", bound), total, policy)
     rows, clipped = [], []
     for horizon in horizons:
         ends = _ends(horizon, days, request)
@@ -183,7 +260,8 @@ def label_preview(request):
             clipped.append({"path": path, "horizon": horizon, "count": skipped})
     fields = {a["asset"]: {"opens": a["field"], "closes": b["field"]}
               for a, b in zip(request["opens"], request["closes"], strict=True)}
-    definition = {"schema": "synthetic-label-v1", "policy": policy, "horizons": horizons,
+    schema = "synthetic-label-v1" if bound is None else "synthetic-label-timed-v2"
+    definition = {"schema": schema, "policy": policy, "horizons": horizons,
                   "paths": paths, "rebalance_dates": request.get("rebalance_dates", [])}
     return {
         "status": "preview", "scope": "synthetic", "data_kind": "synthetic",
