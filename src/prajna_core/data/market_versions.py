@@ -182,15 +182,33 @@ def _partitions(rows: dict):
             yield name, None, records
 
 
-def _parquet(records: list[dict], data_kind: str) -> bytes:
+def _native_table(records: list[dict], data_kind: str) -> pa.Table:
     # Explicit nullable types: all-null flags and prices must not change their type.
     types = {"delisting_period": pa.bool_(), "st": pa.bool_(), "suspended": pa.bool_(), "volume": pa.int64(),
              "open_exchanges": pa.list_(pa.string())}
     schema = pa.schema([(name, types.get(name, pa.string())) for name in sorted(records[0])])
     schema = schema.with_metadata({"scope": "market_data_version", "data_kind": data_kind})
+    return pa.Table.from_pylist(records, schema=schema)
+
+
+def _parquet(records: list[dict], data_kind: str) -> bytes:
     buffer = pa.BufferOutputStream()
-    pq.write_table(pa.Table.from_pylist(records, schema=schema), buffer)
+    pq.write_table(_native_table(records, data_kind), buffer)
     return buffer.getvalue().to_pybytes()
+
+
+def verify_native_partitions(data_root: Path, manifest: dict, rows: dict) -> None:
+    """Match each original partition to its native rows; Parquet byte encodings may vary."""
+    lake = market_lake(data_root)
+    for part, (name, day, batch) in zip(manifest["partitions"], _partitions(rows), strict=True):
+        if (part["table"] != name or part["date"] != day
+                or type(part["count"]) is not int or part["count"] != len(batch)):
+            raise ValueError("Invalid native partition index")
+        raw = _checked(lake, "daily_parquet", part["sha256"])
+        actual = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=False)
+        expected = _native_table(batch, manifest["data_kind"])
+        if actual.schema.metadata != expected.schema.metadata or not actual.equals(expected):
+            raise ValueError("Partition does not match its native schema and evidence")
 
 
 def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
@@ -393,13 +411,18 @@ def _receipt_binding(data_root, request_id):
     return next(iter(matches), None)
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
-    """Verify the exact published handoff, not the latest or a new fetch."""
+def acquired_version_id(data_root: Path, request_id: str) -> str | None:
+    """Resolve the pinned acquisition binding without opening any payload."""
     version_ids = {item for group in ACQUISITION_BINDINGS
                    if (item := acquisition_link(data_root, group, request_id)) is not None}
     if len(version_ids) > 1:
         raise ValueError("Conflicting acquisition bindings; restore the exact evidence")
-    version_id = next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+    return next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Verify the exact published handoff, not the latest or a new fetch."""
+    version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
         return None
     lake = market_lake(data_root)

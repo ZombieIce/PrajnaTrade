@@ -781,6 +781,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     from prajna_core.data.standard_handoff import initialize_standard_handoff
 
                     initialize = initialize_standard_handoff
+                elif args.publish_etf is not None or args.etf_handoff_version is not None:
+                    from prajna_core.data.etf_handoff import initialize_etf_handoff
+
+                    initialize = initialize_etf_handoff
                 elif selection:
                     from prajna_core.data.standard_selection import initialize_selection
 
@@ -967,6 +971,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = AcquisitionIssue.UNKNOWN
             if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
                 reason = error.issue
+        elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
+            from prajna_core.data.etf_handoff import ETFHandoffError
+
+            reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF scope, permission or evidence"
         else:
             reason = str(error)
         report = {"status": "error", "stage": args.command, "error": reason}
