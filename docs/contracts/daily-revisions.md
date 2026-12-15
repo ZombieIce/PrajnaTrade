@@ -76,7 +76,9 @@ only for invented bytes; real transfers require independent provenance.
   recalculation or publication. Keep it private.
 - Match the base and its ancestors through completed update receipts,
   not provider or strategy names. Missing update links in the manifest
-  parent chain stop the trace. Match selections by symbol, field and
+  parent chain stop both tracing and recalculation, even for a Build
+  pinned to the update's immediate parent. An initial Version has no
+  parent update to resolve. Match selections by symbol, field and
   interval. A changed close does not retract unchanged volume; a release
   clock correction alone affects all fields of that row. Report impacted
   Build IDs, named cycles and affected warmup, Discovery and Validation

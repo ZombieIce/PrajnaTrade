@@ -301,13 +301,14 @@ def recalculate_daily(root: Path, receipt: str, name: str, cycle_id: str) -> dic
     received = package_instant(update["collected_at"], "collected_at")
     kinds = {item["symbol"]: item["security_type"] for item in view["securities"]}
     sessions = set(view["warmup"] + view["dev_calendar"])
+    # Verify the receipt chain even when the frozen Build pins the immediate
+    # parent. Resolve provenance from metadata, not protected rows or aliases.
+    with legacy_v1.writer_lock(market_lake(root)):
+        ancestors, _ = _lineage(root, update)
+    if original_version not in ancestors:
+        raise ValueError("Update does not descend from the frozen Build")
     if original_version != update["base"]:
-        # Resolve provenance without opening protected rows or relying on a
-        # matching provider name. A no-op leaf is not a new correction.
-        with legacy_v1.writer_lock(market_lake(root)):
-            ancestors, _ = _lineage(root, update)
-        if original_version not in ancestors:
-            raise ValueError("Update does not descend from the frozen Build")
+        # Require this leaf itself to change an authorized field.
         if not any(
             fields.intersection(selection["fields"])
             for part, before, after in revision_partitions(

@@ -118,14 +118,35 @@ def test_explicit_replay_reprices_both_edges_but_not_the_original_or_protected_d
 def test_an_absent_historical_update_is_not_evidence_of_no_dependencies(history, tmp_path):
     run, base, _, cycle, update = history
     first = update(base, 1)
+    build = run("build-daily", "--version", first["version_id"], "--symbols", "513300", "--fields", "etf_close",
+                "--start", DAYS[0], "--end", DAYS[-1], "--as-of", first["collected_at"])["build_id"]
+    direct = run("cycle-daily", "--name", "direct", "--build", build)
     second = update(first["version_id"], 2, received="2026-12-03T16:00:00+08:00")
-    saved, = (tmp_path / "PrajnaData").rglob(first["receipt_id"])
-    saved.unlink()
     args = ("--receipt", second["receipt_id"])
+
+    def grant(record):
+        return ("--name", record["name"], "--cycle", record["cycle_id"])
+
+    assert direct["cycle_id"] != cycle["cycle_id"]
+    assert direct["dev_snapshot_id"] != cycle["dev_snapshot_id"]
+    data = tmp_path / "PrajnaData"
+    saved, = data.rglob(first["receipt_id"])
+    content = saved.read_bytes()
+    saved.unlink()
+    before = {p: p.read_bytes() for p in data.rglob("*") if p.is_file()}
     failed = run("revision-impact", *args, code=2)
     assert "dependencies" not in failed and "lineage" in failed["error"]
-    denied = run("recalculate-daily", *args, "--name", "pilot", "--cycle", cycle["cycle_id"], code=2)
-    assert "result_id" not in denied
+    for record in (cycle, direct):
+        denied = run("recalculate-daily", *args, *grant(record), code=2)
+        assert "result_id" not in denied and "lineage" in denied["error"]
+    assert {p: p.read_bytes() for p in data.rglob("*") if p.is_file()} == before
+
+    saved.write_bytes(content)
+    saved.chmod(0o600)
+    for record, version in ((cycle, base), (direct, first["version_id"])):
+        result = run("recalculate-daily", *args, *grant(record))
+        assert result["original_result_id"] == record["dev_snapshot_id"]
+        assert result["original_version"] == version
 
 
 @pytest.mark.parametrize("history", [DAYS[1]], indirect=True)
