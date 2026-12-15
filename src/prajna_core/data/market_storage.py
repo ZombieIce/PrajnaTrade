@@ -11,6 +11,7 @@ from pathlib import Path
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
+from prajna_core.data.etf_build_refs import check_etf_build_link, check_etf_handoff_links
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
@@ -164,6 +165,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             if receipt.get("scope") == "membership_publication_v1":
                 require("universe_sources", receipt["snapshot_id"])
             if receipt.get("scope") == "etf_input_handoff_v1":
+                check_etf_handoff_links(root, receipt)
                 ids.update(receipt["plan"]["versions"])
             if receipt.get("scope") == "standard_input_handoff_v1":
                 plan = receipt["plan"]
@@ -209,6 +211,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             build = read_build_manifest(root, key.name)
             group = "pack_receipts" if build["schema"] == ETF_BUILD_SCHEMA else "daily_versions"
             builds[key.name] = require(group, build["version_id"])
+            if build["schema"] == ETF_BUILD_SCHEMA:
+                check_etf_build_link(key.name, build, read_pack_receipt(root, build["version_id"]))
         elif key.parts[0] == "daily_versions":
             version = read_version_manifest(root, key.name)
             kinds.add(version["data_kind"])
