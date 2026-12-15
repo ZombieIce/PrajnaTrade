@@ -4,27 +4,26 @@ import re
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest
-from prajna_core.data.daily_cycles import daily_records
+from prajna_core.data.daily_cycles import (
+    CycleProtectionError,
+    check_shared_cycle_schedule,
+    daily_records,
+    native_cycle_index,
+    native_daily_records,
+    protect_legacy_replay,
+    protected_sessions,
+)
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
-from prajna_core.data.etf_research_grants import ResearchBuildError
+from prajna_core.data.etf_research_grants import ResearchBuildError, research_grant_lock
 from prajna_core.data.market_versions import (
-    archive_daily_projection,
-    load_daily_projection,
     market_lake,
 )
-from prajna_core.data.research_cycles import append_cycle, read_cycle_index
+from prajna_core.data.research_cycles import append_cycle
 from prajna_core.market.pit import observed_signal_clock
-from prajna_core.workspace.upgrade import safe_directory
 
 NATIVE_CYCLE = "native_etf_daily_cycle_v1"
 _PROJECTION = "native_etf_discovery_reference_v1"
-
-
-def _index(lake):
-    path = lake / "daily_cycles" / "native-etf"
-    safe_directory(path)
-    return path
 
 
 def _check_name(name):
@@ -49,13 +48,17 @@ def _axis(auth):
     return (auth["workspace_ref"], auth["version_id"], selection["start"], selection["end"], selection["as_of"])
 
 
-def _protected(records):
-    return {day for record in records for day in record["validation"]}
-
-
 def _protect(days, protected):
     if protected.intersection(days):
         raise ResearchBuildError("ETF cycle request overlaps protected sessions")
+
+
+def _protect_new(data_root, schedule, native, legacy):
+    try:
+        check_shared_cycle_schedule(schedule, native + legacy)
+        protect_legacy_replay(data_root, legacy, schedule["validation"])
+    except CycleProtectionError:
+        raise ResearchBuildError("ETF cycle request overlaps protected sessions") from None
 
 
 def _admitted_for_day(access, selection, day, protected):
@@ -119,13 +122,15 @@ def _projection_plan(access, authorization, schedule):
     }
 
 
-def _current_projection(lake, access, record):
+def _current_projection(access, record):
     access.checkpoint()
     expected = _projection_plan(access, record["authorization"], record)
     if record["frozen_id"] != expected["frozen_id"] or record["dev_snapshot_id"] != digest(expected):
         raise ResearchBuildError("ETF cycle projection differs from its frozen reference")
-    document = load_daily_projection(lake, record["dev_snapshot_id"])
+    # The reference is immutable metadata in the single atomic cycle record,
+    # not a second cache file (and never materialized market values).
     access.checkpoint()
+    document = record["projection_reference"]
     if document != expected:
         raise ResearchBuildError("ETF cycle reference cache does not match current evidence")
     return document
@@ -154,11 +159,15 @@ def freeze_native_etf_cycle(roots, args, selection):
     selected = access.selection(manifest["selection"], **selection)
     auth = _authorization(access, manifest, args.build, selected, warmup)
     lake = market_lake(roots.data)
-    with legacy_v1.writer_lock(lake):
+    # Fixed lock order: market then owner grant. Revocation/issuance hold
+    # only the owner lock. Under both locks one current double-deadline
+    # check immediately before the atomic write linearizes publication.
+    with legacy_v1.writer_lock(lake), research_grant_lock(roots):
         access.checkpoint()
-        directory = _index(lake)
-        records = read_cycle_index(directory)
-        protected = _protected(records + daily_records(lake))
+        directory = native_cycle_index(lake)
+        records = native_daily_records(lake, before_read=access.checkpoint)
+        legacy = daily_records(lake)
+        protected = protected_sessions(records + legacy)
         same_name = next((r for r in records if r["name"] == args.name
                           and r["authorization"]["workspace_ref"] == auth["workspace_ref"]), None)
         if same_name is not None and same_name["authorization"] != auth:
@@ -166,31 +175,32 @@ def freeze_native_etf_cycle(roots, args, selection):
         alias = same_name or next((r for r in records if r["authorization"] == auth), None)
         if alias is not None:
             _protect(alias["warmup"] + alias["development"], protected)
-            document = _current_projection(lake, access, alias)
+            document = _current_projection(access, alias)
             if same_name is not None:
                 return _cycle_report(same_name)
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
+            _protect_new(roots.data, schedule, records, legacy)
         else:
             schedule = _schedule(access, auth, records, protected)
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": "synthetic", **schedule}
-            _protect(schedule["warmup"] + schedule["development"], protected)
+            _protect_new(roots.data, schedule, records, legacy)
             document = _projection_plan(access, auth, schedule)
-        access.checkpoint()
-        snapshot = archive_daily_projection(lake, document)
-        access.checkpoint()
+        snapshot = digest(document)
         validation = schedule["validation"]
-        overlap_count = sum(r["authorization"]["grant_id"] == access.key
+        visible = auth.keys() - {"grant_id", "build_id"}
+        overlap_count = sum(all(r["authorization"][key] == auth[key] for key in visible)
                             and bool(set(r["validation"]).intersection(validation)) for r in records)
         record = append_cycle(directory, records, {
             **{key: schedule[key] for key in ("warmup", "development", "validation")},
             "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": "synthetic",
             "authorization": auth, "dev_snapshot_id": snapshot, "frozen_id": document["frozen_id"],
+            "projection_reference": document,
             "previous_cycle_id": records[-1]["cycle_id"] if records else None,
             "validation_overlap_count": overlap_count, "exploration_only": document["exploration_only"],
             "formal_validation_eligible": False, "shadow_eligible": False,
-        })
+        }, before_write=access.checkpoint)
         return _cycle_report(record)
 
 
@@ -202,9 +212,9 @@ def project_native_etf_cycle(roots, args, selection):
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
-    with legacy_v1.writer_lock(lake):
+    with legacy_v1.writer_lock(lake), research_grant_lock(roots):
         access.checkpoint()
-        records = read_cycle_index(_index(lake))
+        records = native_daily_records(lake, before_read=access.checkpoint)
         record = next((r for r in records if r["name"] == args.name and r["cycle_id"] == args.cycle
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
                        and r["authorization"]["grant_id"] == access.key), None)
@@ -216,9 +226,9 @@ def project_native_etf_cycle(roots, args, selection):
         if auth != _authorization(access, manifest, auth["build_id"], selected, len(record["warmup"])):
             raise ResearchBuildError("ETF cycle authorization no longer matches its Build")
         days = record["warmup"] + record["development"]
-        _protect(days, _protected(records + daily_records(lake)))
+        _protect(days, protected_sessions(records + daily_records(lake)))
         narrowed = access.selection(_discovery_bounds(selected, days), **selection)
-        document = _current_projection(lake, access, record)
+        document = _current_projection(access, record)
         admitted, gaps = _assessment(access, narrowed, set(days))
         values = access.materialize(access.eligible_objects(admitted))
         return {

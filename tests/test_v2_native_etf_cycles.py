@@ -75,8 +75,14 @@ def test_native_cycle_freezes_one_boundary_and_reads_only_eligible_development(t
     assert {o["session"] for o in projected["observations"]} == set(SESSIONS[1:10])
     late = [gap for gap in projected["gaps"] if gap["session"] == SESSIONS[5]]
     assert len(late) == 1 and late[0]["field"] == "suspended" and late[0]["reason"] == "known_after_cutoff"
+    crossed, = [gap for gap in projected["gaps"] if gap["session"] == SESSIONS[6]]
+    assert crossed["reason"] == "release_interval_crosses_cutoff"
+    exact, = [item for item in projected["observations"]
+              if (item["session"], item["symbol"], item["field"]) == (SESSIONS[3], "513300", "etf_close")]
+    assert exact["release"]["upper"] == exact["cutoff"] and exact["grade"] == "L1"
     l3, = [obs for obs in projected["observations"] if obs["grade"] == "L3"]
     assert l3["restriction"] == "discovery_exploration_only" and l3["system"]["received_at"] > l3["cutoff"]
+    assert l3["system"]["queryable_observed_by"] >= l3["system"]["received_at"]
     assert l3["cutoff"].endswith("15:31:00+08:00") and not projected["formal_validation_eligible"]
     narrow = data_report(tmp_path, capsys, *project_args(cycle, grant), "--fields", "etf_close")
     assert narrow["frozen_id"] == projected["frozen_id"]
@@ -247,3 +253,395 @@ def test_review_build_is_not_a_native_cycle_reference(tmp_path, capsys, monkeypa
         grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
         denied = data_report(tmp_path, capsys, *cycle_args(review["build_id"], grant), code=2)
         assert "cycle_id" not in denied and "validation_boundary" not in denied
+
+
+def _native_references(path):
+    lake = path / "PrajnaData" / "market_data"
+    return {
+        file.relative_to(lake): file.read_bytes()
+        for group in (lake / "daily_cycles" / "native-etf", lake / "daily_projections")
+        for file in group.rglob("*") if file.is_file()
+    }
+
+
+def test_new_validation_cannot_invalidate_already_authorized_discovery(tmp_path, capsys, monkeypatch):
+    import json
+
+    from test_v2_etf_builds import no_payload
+    from test_v2_native_etf_cycle_plan import SESSIONS
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    original = data_report(tmp_path, capsys, *cycle_args(build, grant))
+    reference = _native_references(tmp_path)
+    with no_payload(monkeypatch):
+        # New development ends before any earlier Validation, but the new
+        # Validation would absorb two already-visible earlier sessions.
+        refused = data_report(tmp_path, capsys, *cycle_args(build, grant, name="reverse"),
+                              "--end", SESSIONS[7], code=2)
+        assert "protected" in refused["error"]
+        assert SESSIONS[6] not in json.dumps(refused) and original["cycle_id"] not in json.dumps(refused)
+    assert reference == _native_references(tmp_path)
+    got = data_report(tmp_path, capsys, *project_args(original, grant))
+    assert got["dev_calendar"] == SESSIONS[3:10]
+
+
+def test_source_expiry_during_projection_replan_precedes_reference_open(tmp_path, capsys, monkeypatch):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_cycles, etf_research_grants
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys, source_expiry="2050-01-01T00:00:00+08:00")
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    cycle = data_report(tmp_path, capsys, *cycle_args(build, grant))
+    prepare = etf_research_cycles._projection_plan
+    opened = type(tmp_path).open
+
+    class AfterSourceExpiry:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    def replan(*args):
+        result = prepare(*args)
+        monkeypatch.setattr(etf_research_grants, "datetime", AfterSourceExpiry)
+        return result
+
+    def guard(path, *args, **kwargs):
+        if path.parent.parent.name in {"daily_projections", "daily_parquet", "daily_sources"}:
+            pytest.fail("Expired source evidence reached a cached reference or market payload")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(etf_research_cycles, "_projection_plan", replan)
+    monkeypatch.setattr(type(tmp_path), "open", guard)
+    assert "observations" not in data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+
+
+@pytest.mark.parametrize("deadline", ["source", "grant"])
+def test_double_deadline_at_final_atomic_commit_leaves_no_reference(tmp_path, capsys, monkeypatch, deadline):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_grants, research_cycles
+
+    record_workspace(tmp_path)
+    end = "2050-01-01T00:00:00+08:00"
+    publication, _ = synthetic_release(tmp_path, capsys, source_expiry=end if deadline == "source" else None)
+    grant = data_report(tmp_path, capsys, *grant_args(
+        publication, expires=end if deadline == "grant" else "2099-01-01T00:00:00+08:00",
+    ))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    reference = _native_references(tmp_path)
+    canonical = research_cycles.canonical_json
+    reached = []
+
+    class AtExpiry:
+        @staticmethod
+        def now(zone):
+            return datetime(2049, 12, 31, 16, tzinfo=UTC).astimezone(zone)
+
+    def serialize(body):
+        raw = canonical(body)
+        if body.get("scope") == "native_etf_daily_cycle_v1":
+            reached.append(True)
+            monkeypatch.setattr(etf_research_grants, "datetime", AtExpiry)
+        return raw
+
+    monkeypatch.setattr(research_cycles, "canonical_json", serialize)
+    refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
+    assert reached and "dev_snapshot_id" not in refused
+    assert reference == _native_references(tmp_path)
+
+
+def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, capsys, monkeypatch):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_grants
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys, source_expiry="2050-01-01T00:00:00+08:00")
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    cycle = data_report(tmp_path, capsys, *cycle_args(build, grant))
+
+    glob = type(tmp_path).glob
+    opened = type(tmp_path).open
+    reached = []
+
+    class AtExpiry:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    def enumerate_files(path, pattern):
+        targets = list(glob(path, pattern))
+        if path.name == "native-etf":
+            reached.append(True)
+            monkeypatch.setattr(etf_research_grants, "datetime", AtExpiry)
+        return targets
+
+    def guard(path, *args, **kwargs):
+        if path.parent.name == "native-etf" or path.parent.parent.name in {"daily_parquet", "daily_sources"}:
+            pytest.fail("An expired inline reference or payload was opened")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "glob", enumerate_files)
+    monkeypatch.setattr(type(tmp_path), "open", guard)
+    data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+    assert reached
+
+
+def test_native_cycle_lock_order_pins_revocation_and_checks_when_revocation_wins(tmp_path, capsys, monkeypatch):
+    import fcntl
+    import os
+    from contextlib import contextmanager
+
+    from prajna_core.data import etf_research_cycles, etf_research_grants
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    cycle = data_report(tmp_path, capsys, *cycle_args(build, grant))
+    expected = data_report(tmp_path, capsys, *project_args(cycle, grant))
+    original_lease = etf_research_cycles.research_grant_lock
+    owner_dir, = tmp_path.glob("*/etf-research")
+    latches = []
+
+    @contextmanager
+    def prove_order(roots):
+        for path, label in ((tmp_path / "PrajnaData" / "market_data", "market"), (owner_dir, "owner")):
+            fd = os.open(path / ".writer.lock", os.O_RDONLY)
+            try:
+                if label == "market":
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    latches.append(label)
+                else:
+                    # Revocation uses the same exclusive lock as the lease.
+                    with original_lease(roots):
+                        with pytest.raises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        latches.append(label)
+                        yield
+            finally:
+                os.close(fd)
+
+    monkeypatch.setattr(etf_research_cycles, "research_grant_lock", prove_order)
+    assert data_report(tmp_path, capsys, *project_args(cycle, grant)) == expected
+    assert latches == ["market", "owner"]
+
+    @contextmanager
+    def revocation_first(roots):
+        etf_research_grants.revoke(resolve_workspace(tmp_path), grant)
+        with original_lease(roots):
+            yield
+
+    monkeypatch.setattr(etf_research_cycles, "research_grant_lock", revocation_first)
+    opened = type(tmp_path).open
+
+    def guard(path, *args, **kwargs):
+        if path.parent.name == "native-etf" or path.parent.parent.name == "daily_parquet":
+            pytest.fail("Winning revocation did not prevent the protected open")
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "open", guard)
+    data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+
+
+def legacy_fixture(root, capsys, start, end):
+    import json
+    from datetime import date, timedelta
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    packet = json.loads((repo_root() / "examples/minimal-etf-synthetic.json").read_text())
+    template = next(row for row in packet["daily"] if row["symbol"] == "511260")
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    dates = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+    days = [day.isoformat() for day in dates if day.weekday() < 5]
+    packet["securities"] = {"511260": {**packet["securities"]["511260"], "listing": "2020-01-06"}}
+    packet["calendar"] = {day.isoformat(): ["SSE", "SZSE"] if day.weekday() < 5 else [] for day in dates}
+    packet["collected_at"] = f"{end}T16:00:00+08:00"
+    packet["daily"] = [{**template, "date": day, "available_at": f"{day}T15:30:00+08:00"} for day in days]
+    packet["status"] = [{"symbol": "511260", "date": day, "available_at": f"{day}T15:00:00+08:00",
+                         "st": None, "suspended": False} for day in days]
+    raw = json.dumps(packet).encode()
+    checksum = sha256(raw).hexdigest()
+    path = root / f"{checksum}.json"
+    path.write_bytes(raw)
+    version = data_report(root, capsys, "import-daily", "--file", path, "--sha256", checksum,
+                          "--expect-data-kind", "synthetic")["version_id"]
+    return data_report(root, capsys, "build-daily", "--version", version, "--symbols", "511260",
+                       "--fields", *FIELDS, "--start", start, "--end", end, "--as-of", packet["collected_at"])["build_id"]
+
+
+def test_cross_lane_preflight_protects_entire_source_and_nonintersecting_lanes_work(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+    from test_v2_native_etf_cycle_plan import SESSIONS
+    from universe_helpers import universe_cli
+
+    record_workspace(tmp_path)
+    # This pre-exists the protected boundary; legacy reads of its full source
+    # would touch protected dates even if the later requested slice is short.
+    overlap = legacy_fixture(tmp_path, capsys, START, END)
+    reverse = legacy_fixture(tmp_path, capsys, START, SESSIONS[7])
+    separate = legacy_fixture(tmp_path, capsys, "2024-05-01", "2024-05-10")
+    invoke = universe_cli(capsys)
+    universe = invoke(tmp_path, "create", "--universe", "one", "--symbols", "511260")["version"]
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    native = data_report(tmp_path, capsys, *cycle_args(build, grant))
+
+    with no_payload(monkeypatch):
+        refused = data_report(tmp_path, capsys, "cycle-daily", "--name", "outside", "--build", overlap,
+                              "--end", SESSIONS[5], code=2)
+        denied_universe = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
+                                 "--name", "outside-universe", "--build", overlap, code=2)
+        assert "protected" in refused["error"] and refused["error"] == denied_universe["error"]
+
+    # These independent legacy candidates stop before the first native
+    # protected session. Their pure plans would newly protect native D.
+    before = _native_references(tmp_path)
+    for operation in (
+        lambda: data_report(tmp_path, capsys, "cycle-daily", "--name", "reverse-legacy", "--build", reverse, code=2),
+        lambda: invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
+                       "--name", "reverse-universe", "--build", reverse, code=2),
+    ):
+        assert "protected" in operation()["error"]
+        assert _native_references(tmp_path) == before
+
+    plain = data_report(tmp_path, capsys, "cycle-daily", "--name", "independent-old", "--build", separate)
+    bound = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
+                   "--name", "independent-universe", "--build", separate)
+    assert plain["scope"] == bound["scope"] == "daily_cycle"
+    assert plain["validation"] == bound["validation"]
+    assert data_report(tmp_path, capsys, *cycle_args(build, grant)) == native
+
+
+def test_new_native_validation_cannot_block_existing_legacy_read_scope(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+    from test_v2_native_etf_cycle_plan import SESSIONS
+
+    record_workspace(tmp_path)
+    legacy = legacy_fixture(tmp_path, capsys, START, END)
+    old_args = ("cycle-daily", "--name", "legacy-first", "--build", legacy, "--start", SESSIONS[8])
+    old = data_report(tmp_path, capsys, *old_args)
+    assert old["validation"] == SESSIONS[11:] and SESSIONS[10] in old["development"]
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    before = _native_references(tmp_path)
+    with no_payload(monkeypatch):
+        refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
+        assert "protected" in refused["error"]
+    assert _native_references(tmp_path) == before
+
+
+def test_resigning_same_owner_scope_counts_overlap_without_exposing_other_cycles(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys)
+    with no_payload(monkeypatch):
+        original_grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+        build = data_report(tmp_path, capsys, *registration(original_grant))["build_id"]
+        original = data_report(tmp_path, capsys, *cycle_args(build, original_grant))
+        assert original["validation_overlap_count"] == 0
+        fresh_grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+        fresh_build = data_report(tmp_path, capsys, *registration(fresh_grant))["build_id"]
+        fresh = data_report(tmp_path, capsys, *cycle_args(fresh_build, fresh_grant, name="fresh"))
+        assert fresh["frozen_id"] == original["frozen_id"] and fresh["validation_overlap_count"] == 1
+
+        other = tmp_path / "other"
+        other.mkdir(mode=0o700)
+        shared = tmp_path / "PrajnaData"
+        record_workspace(other, data=shared)
+        scope = ("--data-root", shared)
+        other_grant = data_report(other, capsys, *grant_args(publication), *scope)["grant_id"]
+        other_build = data_report(other, capsys, *registration(other_grant), *scope)["build_id"]
+        separate = data_report(other, capsys, *cycle_args(other_build, other_grant), *scope)
+        assert separate["validation_overlap_count"] == 0
+        assert "previous_cycle_id" not in separate
+
+
+def test_native_declaration_respects_legacy_physical_replay_beyond_its_read_list(tmp_path, capsys, monkeypatch):
+    from test_v2_etf_builds import no_payload
+    from test_v2_native_etf_cycle_plan import SESSIONS
+
+    record_workspace(tmp_path)
+    legacy = legacy_fixture(tmp_path, capsys, "2024-03-25", END)
+    old = data_report(tmp_path, capsys, "cycle-daily", "--name", "legacy-full-source",
+                      "--build", legacy, "--end", SESSIONS[0])
+    assert max(old["validation"]) < SESSIONS[1]
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    before = _native_references(tmp_path)
+    with no_payload(monkeypatch):
+        # The proposed split has no date overlap with the old cycle, but
+        # it would bar the legacy reader's still-required source checksum.
+        refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
+        assert "protected" in refused["error"]
+    assert _native_references(tmp_path) == before
+
+
+def test_concurrent_revocation_linearizes_after_an_already_authorized_projection(tmp_path, capsys, monkeypatch):
+    import fcntl
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, current_thread
+
+    from prajna_core.data import etf_research_cycles, etf_research_grants
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys)
+    grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
+    cycle = data_report(tmp_path, capsys, *cycle_args(build, grant))
+    roots = resolve_workspace(tmp_path)
+    planning = etf_research_cycles._projection_plan
+    original_lock = etf_research_grants.legacy_v1.writer_lock
+    caller = current_thread()
+    writer_waiting = Event()
+    jobs = []
+
+    @contextmanager
+    def detect_revoke_lock(path):
+        if path.name == "etf-research" and current_thread() is not caller:
+            fd = os.open(path / ".writer.lock", os.O_RDONLY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            writer_waiting.set()
+        with original_lock(path):
+            yield
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def plan(*args):
+            if not jobs:
+                jobs.append(executor.submit(etf_research_grants.revoke, roots, grant))
+                assert writer_waiting.wait(5), "revocation did not attempt the current protected lease"
+                assert not jobs[0].done()
+            return planning(*args)
+
+        monkeypatch.setattr(etf_research_grants.legacy_v1, "writer_lock", detect_revoke_lock)
+        monkeypatch.setattr(etf_research_cycles, "_projection_plan", plan)
+        old = data_report(tmp_path, capsys, *project_args(cycle, grant))
+        assert old["observations"] and jobs[0].result(timeout=5)["status"] == "completed"
+
+    from test_v2_etf_builds import no_payload
+
+    with no_payload(monkeypatch):
+        denied = data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+        assert "expired or revoked" in denied["error"]

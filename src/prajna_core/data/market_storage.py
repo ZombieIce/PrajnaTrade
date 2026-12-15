@@ -150,7 +150,10 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         if record["scope"] != "native_etf_daily_cycle_v1" or record["status"] != "recorded":
             raise ValueError("Invalid native ETF cycle evidence")
         require("daily_builds", record["authorization"]["build_id"])
-        require("daily_projections", record["dev_snapshot_id"])
+        projection = record["projection_reference"]
+        if (digest(projection) != record["dev_snapshot_id"] or projection["authorization"] != record["authorization"]
+                or projection["frozen_id"] != record["frozen_id"]):
+            raise ValueError("Invalid native ETF projection references")
     comparisons, acquisitions, claims = {}, {}, {}
     builds, versions, receipts, kinds = {}, {}, {}, set()
     prepared, accepted, filing_plans, action_plans, nav_plans = {}, set(), {}, {}, {}

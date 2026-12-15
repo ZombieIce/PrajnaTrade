@@ -146,15 +146,29 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
   fields and purpose qualify at the existing anchor. Changing parameters
   does not resplit that window. A new request that would put an already
   protected date into warmup or Discovery fails without disclosing those
-  dates or unrelated cycle identities. A revision is a distinct source
-  identity; it never moves an existing split. Authorized overlap is
-  reported as a count, not dates or IDs of previous cycles.
+  dates or unrelated cycle identities. New native Validation may not make
+  earlier frozen warmup/Discovery dates inaccessible either. Both writers
+  check this shared protection domain under the same market lock. Legacy
+  verification must open the complete source object, not just the selected
+  day rows; it fails closed before reading a source whose recorded span
+  crosses native protection. A new native boundary likewise cannot prevent
+  a previously authorized legacy whole-source verification. A revision
+  is a distinct source identity; it never moves an existing split.
+  Overlap is reported as a count only among prior records for the current
+  owner and exact authorized scope. Renewal of the same scope does not
+  reset it. No other owner's dates, IDs or counts are disclosed.
 - Build registration and cycle creation are metadata-only. The cycle and
   reusable projection cache bind the original evidence, exact grant,
   physical workspace, date boundary and current source restrictions, but
-  contain no market values. Before each cache hit and market object open
-  the operator path rechecks current rights. The projection may narrow
-  dates/fields/symbols without changing the cut, but only if entire
+  contain no market values. The native reference is inline in one atomic
+  cycle record, so a refused declaration cannot leave a separate orphan
+  reference. Native operations hold the market lock and then the owner
+  grant lock. Revocation holds only the owner lock. Current grant and
+  source deadlines are checked at the same observed time immediately
+  before cache-file opens and the atomic publication. An admitted open or
+  atomic write linearizes at its current check, not at process startup.
+  Revocation cannot undo bytes already read while authorized. The projection
+  may narrow dates/fields/symbols without changing the cut, but only if entire
   selected physical objects are authorized. It returns only Discovery and
   necessary warmup. It does not open Validation Parquet, raw SDK/source
   packages, or unauthorized physical partitions. Whole-object checksum
@@ -164,7 +178,12 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
   intact. Any L3 content stays explicitly Discovery/exploration-only, with
   its assumptions and limitations on returned rows. The cached broad
   projection's exploration restriction is inherited even on a narrower
-  slice. Nothing in this entry allows Formal Validation or Shadow.
+  slice. The entry preserves the existing original-day 15:31 policy and
+  does not implement next-open execution. Unknown evidence does not become
+  L3. The release pins the exact version and its available correction or
+  withdrawal evidence; it does not reconstruct a complete historical
+  version chain or verify a real source. Nothing here allows Formal
+  Validation or Shadow.
 
 **#321 follow-up, not implemented here:** use a distinct least-authority
 handoff over an independently current cycle and its already frozen Discovery

@@ -270,14 +270,21 @@ def test_installed_grant_cannot_open_mixed_same_day_object(tmp_path, capsys, ope
 
 def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, capsys, operator):
     from test_v2_factor_fixed import record_workspace
-    from test_v2_native_etf_cycle_plan import SESSIONS, synthetic_release
-    from test_v2_native_etf_cycles import cycle_args, grant_args, project_args, registration
+    from test_v2_native_etf_cycle_plan import END, SESSIONS, START, synthetic_release
+    from test_v2_native_etf_cycles import (
+        cycle_args,
+        grant_args,
+        legacy_fixture,
+        project_args,
+        registration,
+    )
 
     from prajna_core.data.market_versions import read_daily_version_header
 
     record_workspace(tmp_path)
     # Native synthetic production/initial publication is a separate phase from
     # authorized research I/O, before any protected boundary is chosen.
+    legacy = legacy_fixture(tmp_path, capsys, START, END)
     release, acquisitions = synthetic_release(tmp_path, capsys)
     approved_days = set(SESSIONS[1:10])
     wanted, protected = set(), set()
@@ -292,12 +299,13 @@ def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, ca
     grant = operator(*grant_args(release), allowed=set())["grant_id"]
     build = operator(*registration(grant), allowed=set(), metadata_writes={"daily_builds"})["build_id"]
     freeze = cycle_args(build, grant)
-    cycle = operator(*freeze, allowed=set(), metadata_writes={"daily_cycles", "daily_projections"})
-    references = {cycle["dev_snapshot_id"]}
-    assert operator(*freeze, allowed=set(), references=references) == cycle  # cached metadata only
+    cycle = operator(*freeze, allowed=set(), metadata_writes={"daily_cycles"})
+    assert operator(*freeze, allowed=set()) == cycle
+    operator(*cycle_args(build, grant, name="reverse"), "--end", SESSIONS[7], code=2)
+    operator("cycle-daily", "--build", legacy, "--name", "legacy-after-native", "--end", SESSIONS[5], code=2)
     command = project_args(cycle, grant)
-    operator(*command, code=87, references=references, blocked_group="daily_parquet")
-    got = operator(*command, allowed=wanted, references=references)
+    operator(*command, code=87, blocked_group="daily_parquet")
+    got = operator(*command, allowed=wanted)
     assert set(row["session"] for row in got["observations"]) == approved_days
     assert got["dev_calendar"] == SESSIONS[3:10] and "validation_boundary" not in got
     operator(*command, "--start", SESSIONS[10], code=2)

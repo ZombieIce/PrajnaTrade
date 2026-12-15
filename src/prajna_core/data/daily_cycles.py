@@ -18,6 +18,7 @@ from prajna_core.data.market_versions import (
     archive_daily_projection,
     load_daily_projection,
     market_lake,
+    read_daily_version_header,
 )
 from prajna_core.data.research_cycles import append_cycle, read_cycle_index, validation_overlap
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -32,6 +33,48 @@ def _index(lake: Path) -> Path:
 
 def daily_records(lake: Path) -> list[dict]:
     return read_cycle_index(_index(lake))
+
+
+def native_cycle_index(lake: Path) -> Path:
+    directory = _index(lake) / "native-etf"
+    safe_directory(directory)
+    return directory
+
+
+def native_daily_records(lake: Path, *, before_read=None) -> list[dict]:
+    return read_cycle_index(native_cycle_index(lake), before_read=before_read)
+
+
+def protected_sessions(records):
+    return {day for record in records for day in record["validation"]}
+
+
+class CycleProtectionError(ValueError):
+    """A new declaration or payload access would break the shared frozen boundary."""
+
+
+def check_shared_cycle_schedule(schedule, prior):
+    """Both writers call this before persisting anything under the market lock."""
+    read = set(schedule["warmup"] + schedule["development"])
+    protected = set(schedule["validation"])
+    if any(read.intersection(row["validation"]) or protected.intersection(row["warmup"] + row["development"])
+           for row in prior):
+        raise CycleProtectionError("Daily cycle request overlaps protected sessions")
+
+
+def guard_legacy_read(data_root, build, protected):
+    """Legacy checksum verification opens the whole source, even for a narrower read."""
+    if not protected:
+        return
+    interval = read_daily_version_header(data_root, build["version_id"])["interval"]
+    if any(interval["start"] <= day <= interval["end"] for day in protected):
+        raise CycleProtectionError("Daily cycle request overlaps protected sessions")
+
+
+def protect_legacy_replay(data_root, records, newly_protected):
+    """Do not declare protection that would invalidate an existing full-source check."""
+    for build_id in sorted({row["authorization"]["build_id"] for row in records}):
+        guard_legacy_read(data_root, read_build_manifest(data_root, build_id), newly_protected)
 
 
 def _eligible(view, warmup, clock):
@@ -74,7 +117,10 @@ def freeze_daily_cycle(data_root: Path, name: str, build_id: str, *, warmup=0,
     with legacy_v1.writer_lock(lake):
         directory = _index(lake)
         records = read_cycle_index(directory)
-        selected = daily_selection(read_build_manifest(data_root, build_id), **selection)
+        native = native_daily_records(lake)
+        build = read_build_manifest(data_root, build_id)
+        selected = daily_selection(build, **selection)
+        guard_legacy_read(data_root, build, protected_sessions(native))
         grant = {"build_id": build_id, "selection": selected, "warmup_sessions": warmup, "clock": clock}
         same_name = next((r for r in records if r["name"] == name), None)
         if same_name and same_name["authorization"] != grant:
@@ -87,7 +133,7 @@ def freeze_daily_cycle(data_root: Path, name: str, build_id: str, *, warmup=0,
             frozen = {key: match[key] for key in ("dev_snapshot_id", "development", "validation", "warmup", "data_kind")}
         else:
             view = read_daily_build(data_root, build_id, **selected, signal_clock=clock)
-            frozen = _materialize(lake, view, warmup, clock)
+            frozen = _materialize(lake, view, warmup, clock, native)
         return publish_daily_cycle(lake, records, name, grant, frozen)
 
 
@@ -107,11 +153,12 @@ def publish_daily_cycle(lake, records, name, grant, frozen):
     })
 
 
-def _materialize(lake, view, warmup, clock):
+def _materialize(lake, view, warmup, clock, native):
     rows = view["rows"]
     prior, calendar, timely = _eligible(view, warmup, clock)
     cut = research_cut(calendar)
     development, validation = calendar[:cut], calendar[cut:]
+    check_shared_cycle_schedule({"warmup": prior, "development": development, "validation": validation}, native)
     kind = view["data_kind"]
     prior_start = (prior or development)[0]
     snapshot = archive_daily_projection(lake, {

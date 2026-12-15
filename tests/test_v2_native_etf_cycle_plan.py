@@ -35,10 +35,15 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, a
                     continue
                 if i >= 10:
                     continue  # A verified market calendar, not proof for protected decisions.
-                late = i == 5 and symbol == "518880" and field == "suspended"
-                exploratory = i == 4 and symbol == "511260" and field == "etf_close"
-                params = ({"kind": "exploratory_assumption", "upper": "15:30:42"} if exploratory else
-                          {"lower": "15:32:00"} if late else {})
+                params = {}
+                if (i, symbol, field) == (3, "513300", "etf_close"):
+                    params = {"lower": "15:31:00"}
+                elif (i, symbol, field) == (4, "511260", "etf_close"):
+                    params = {"kind": "exploratory_assumption", "upper": "15:30:42"}
+                elif (i, symbol, field) == (5, "518880", "suspended"):
+                    params = {"lower": "15:31:00.000001"}
+                elif (i, symbol, field) == (6, "518880", "suspended"):
+                    params = {"kind": "contemporaneous_bound", "lower": "15:30:59", "upper": "15:31:00.000001"}
                 evidence.append(claim(symbol, field, day=day, revision=revision_tag, expires_at=source_expiry,
                                       **params))
         acquisitions.append(acquire(root, capsys, evidence, start=START, end=END, funds=(symbol,), amend=amend))
