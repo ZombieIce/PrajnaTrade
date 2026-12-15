@@ -3,9 +3,6 @@
 from argparse import Namespace
 from pathlib import Path
 
-# This operator can verify exactly the original Minimal observation fields.
-_FIELDS = ("amount", "close", "high", "low", "open", "previous_close", "suspended", "volume")
-
 
 def add_options(command, once):
     source = command.add_mutually_exclusive_group(required=True)
@@ -51,11 +48,12 @@ def update_etf(roots, args):
 def _verified_sessions(root, shards, cutoff):
     from prajna_core.data.calendar_preview import check_calendar
     from prajna_core.data.daily_package import package_instant
+    from prajna_core.data.etf_handoff import ETF_OBSERVATION_FIELDS
     from prajna_core.data.market_versions import read_market_version
 
     calendar = {}
     for shard in shards:
-        if tuple(sorted(shard["last_evidence_at"])) != _FIELDS:
+        if tuple(sorted(shard["last_evidence_at"])) != ETF_OBSERVATION_FIELDS:
             raise ValueError("Unexpected maintenance fields")
         if any(package_instant(v, key) > cutoff for key, v in shard["last_evidence_at"].items()):
             raise ValueError("ETF field beyond requested evidence clock")
@@ -70,6 +68,7 @@ def _update(roots, args):
     from prajna_core.contracts.schema import digest
     from prajna_core.data.calendar_preview import settlement_bound
     from prajna_core.data.etf_handoff import (
+        ETF_OBSERVATION_FIELDS,
         initialize_etf_handoff,
         preflight_etf_increment,
         read_etf_handoff,
@@ -86,7 +85,7 @@ def _update(roots, args):
         raise ValueError("Recheck only the authorized base history")
     additions = sorted(args.add_versions or [])
     plan = {"scope": "etf_increment_v1", "purpose": "offline_coverage_audit", "base": args.base,
-            **scope, "fields": list(_FIELDS), "through": args.through, "additions": additions, "as_of": cutoff.isoformat(),
+            **scope, "fields": list(ETF_OBSERVATION_FIELDS), "through": args.through, "additions": additions, "as_of": cutoff.isoformat(),
             "recheck": args.recheck, "monthly": args.monthly}
     if args.confirm_private_archive != (None if args.preview else digest(plan)):
         raise ValueError("Confirm the exact ETF maintenance plan")

@@ -210,3 +210,63 @@ def test_backup_and_recovery_require_both_handoffs(tmp_path, capsys):
         assert not path.exists()
         path.write_bytes(saved)
     assert update(*execute, clock=clock) == report
+
+
+def test_rehashed_receipt_claims_rejected_before_any_market_read(tmp_path, capsys, monkeypatch):
+    from copy import deepcopy
+
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data import acquisition, etf_handoff, market_versions
+    from prajna_core.workspace.roots import resolve_workspace
+
+    # Two distinct shards; a separately hashed receipt is not proof of either.
+    old = publish(tmp_path, capsys, acquire(tmp_path, capsys, FIRST, FIRST), acquire(tmp_path, capsys, LAST, LAST))
+    plan = update(tmp_path, capsys, old, LAST, "--preview")["plan"]
+    original = old["etf_handoff_version"]
+    original_shards = old["shards"]
+
+    def denied(*args, **kwargs):
+        pytest.fail("Rehashed ETF receipt reached market data")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(acquisition, "archived_pack", denied)
+        patch.setattr(etf_handoff, "archived_pack", denied)
+        patch.setattr(market_versions, "read_market_version", denied)
+        patch.setattr(etf_handoff, "verify_native_partitions", denied)
+        for trail, invalid in [
+            (("status",), "partial"), (("requests",), False), (("scope",), "another_family"),
+            (("data_kind",), "real"), (("decision_ready",), 0), (("formal_validation_eligible",), True),
+            (("historical_coverage_verified",), True), (("gaps",), [{"code": "missing_daily_fields"}]),
+            (("calendar_sha256",), "not-a-digest"), (("calendar_sha256",), "f" * 64), (("extra",), True),
+            (("shards",), original_shards[::-1]), (("shards",), original_shards[:1]),
+            (("shards", 1, "version_id"), original_shards[0]["version_id"]),
+            (("shards", 1, "securities"), {}), (("shards", 1, "license", "reference"), "revoked"),
+            (("shards", 1, "acquisition_plan_id"), "0" * 64), (("shards", 1, "package_sha256"), "0" * 64),
+            (("shards", 1, "clock_basis"), "decision"), (("shards", 1, "collected_at"), "2024-05-01T12:00:00Z"),
+            (("shards", 1, "last_evidence_at", "close"), "2024-05-01T00:00:00Z"),
+            (("shards", 1, "etf_coverage", "511260", "settled_quotes"), True),
+            (("shards", 1, "securities", "511260", "missing_dates"), [LAST]),
+        ]:
+            wrong = deepcopy(old)
+            wrong.pop("etf_handoff_version")
+            target = wrong
+            for part in trail[:-1]:
+                target = target[part]
+            target[trail[-1]] = invalid
+            version = market_versions.archive_pack_receipt(resolve_workspace(tmp_path).data, wrong)
+            request = (tmp_path, capsys, {**old, "etf_handoff_version": version}, LAST)
+            update(*request, "--preview", code=2)
+            update(*request, "--execute", "--confirm-private-archive", digest({**plan, "base": version}), code=2)
+    assert update(tmp_path, capsys, old, LAST, "--preview")["plan"]["base"] == original
+
+
+def test_valid_status_only_halt_and_reported_zero_survive_update_preflight(tmp_path, capsys):
+    def flags(packet):
+        packet["bars"]["sh.511260"]["rows"][0][2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+        packet["bars"]["sh.518880"]["rows"][0][7:9] = ["0", "0"]
+
+    original = publish(tmp_path, capsys, acquire(tmp_path, capsys, FIRST, LAST, change=flags))
+    audit = update(tmp_path, capsys, original, LAST, "--preview")
+    assert audit["audit_sessions"] == [FIRST, LAST]
+    executed = update(tmp_path, capsys, original, LAST, "--execute", "--confirm-private-archive", audit["plan_id"])
+    assert executed["etf_handoff_version"] == original["etf_handoff_version"]

@@ -1,6 +1,7 @@
 """Operator-only, fixed Minimal ETF shard references. Never a Build or a data grant."""
 
 from argparse import Namespace
+from collections import Counter
 from datetime import date, timedelta
 from typing import NamedTuple
 
@@ -28,6 +29,7 @@ from prajna_core.data.standard_handoff import audit_daily_rows
 from prajna_core.data.standard_selection import selected_etf_symbols
 
 _SCOPE = "etf_input_handoff_v1"
+ETF_OBSERVATION_FIELDS = ("amount", "close", "high", "low", "open", "previous_close", "suspended", "volume")
 
 
 class ETFHandoffError(ValueError):
@@ -194,7 +196,63 @@ def _stored_plan(roots, version, selection):
     plan = _plan(stored["plan"]["versions"], selection)
     if stored["scope"] != _SCOPE or stored["plan"] != plan or stored["plan_id"] != digest(plan):
         raise ETFHandoffError("ETF grant or scope does not match the requested handoff")
-    return plan
+    return plan, stored
+
+
+def _check_shard_header(pin, shard, identities):
+    """Check only claims derivable from immutable receipt/header metadata, never open a partition."""
+    meta = pin.meta
+    capture = meta["acquisition"]
+    coverage = capture["coverage"]
+    clock = settlement_bound(meta["collected_at"])[0].isoformat()
+    status = {p["date"]: p["count"] for p in meta["partitions"] if p["table"] == "status"}
+    daily = {p["date"]: p["count"] for p in meta["partitions"] if p["table"] == "daily"}
+    expected_status, expected_daily = Counter(), Counter()
+    funds, counts = {}, {}
+    zeros = 0
+    for code in capture["plan"]["codes"]:
+        symbol = code[3:]
+        summary = shard["securities"][symbol]
+        listing = session(summary["listing"], "listing")
+        end = summary["delisting"]
+        if end is not None:
+            session(end, "delisting")
+        if identities.setdefault(symbol, (listing, end)) != (listing, end):
+            raise ETFHandoffError("Inconsistent ETF identities in update base")
+        # The Minimal adapter uses one calendar for both exchanges. A complete
+        # handoff has one status per active fund and one price unless halted.
+        active = sorted(d for d in status if listing <= d and (end is None or d < end))
+        halted = sorted(set(summary["suspended_dates"]))
+        quoted = sorted(set(active) - set(halted))
+        zero = sorted(set(summary["zero_volume_dates"]))
+        if not quoted or not set(halted) <= set(active) or not set(zero) <= set(quoted):
+            raise ETFHandoffError("Invalid ETF observation coverage")
+        expected_status.update(active)
+        expected_daily.update(quoted)
+        zeros += len(zero)
+        funds[symbol] = {
+            "exchange": "SSE" if code.startswith("sh.") else "SZSE", "listing": listing, "delisting": end,
+            "calendar_starts_after_listing": pin.start > listing, "latest_settled_session": coverage["latest_settled"],
+            "first_quote": quoted[0], "last_quote": quoted[-1], "first_settled_quote": quoted[0],
+            "last_settled_quote": quoted[-1], "missing_dates": halted, "suspended_dates": halted,
+            "zero_volume_dates": zero,
+        }
+        counts[symbol] = {"in_scope_sessions": len(active), "settled_quotes": len(quoted),
+                          "status_only_halts": len(halted)}
+    halts = expected_status.total() - expected_daily.total()
+    proof = {
+        **{k: meta[k] for k in ("interval", "data_kind", "source", "license", "price_basis", "collected_at",
+                                "units", "package_sha256")},
+        "version_id": pin.version, "acquisition_plan_id": capture["plan_id"], "source_assurance": source_assurance(meta),
+        "clock_basis": capture["plan"]["clock"], "last_evidence_at": dict.fromkeys(ETF_OBSERVATION_FIELDS, clock),
+        "first_observation": coverage["first_observation"], "last_observation": coverage["available_through"],
+        "identities": len(funds), "active_identities": len(funds), "status_only_halts": halts,
+        "dated_delisting_identities": sum(item["delisting"] is not None for item in funds.values()),
+        "securities": funds, "etf_coverage": counts,
+    }
+    if (expected_status != status or expected_daily != daily or halts != coverage["suspended_rows"]
+            or zeros != coverage["zero_volume_rows"] or digest(shard) != digest(proof)):
+        raise ETFHandoffError("ETF update base does not match original shard evidence")
 
 
 def preflight_etf_increment(roots, version, *, through, additions, as_of, **scope):
@@ -205,7 +263,15 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     end = selection["interval"]["end"]
     if not end <= session(through, "through") <= bound:
         raise ETFHandoffError("Extend only to an authorized settled date")
-    base = _stored_plan(roots, version, selection)
+    base, stored = _stored_plan(roots, version, selection)
+    # A new hash for a modified receipt is not a native publication. Require
+    # the exact envelope and strict JSON types (false is not a request count).
+    envelope = {"scope": _SCOPE, "requests": 0, "data_kind": selection["data_kind"], "status": "recorded",
+                "decision_ready": False, "formal_validation_eligible": False, "historical_coverage_verified": False,
+                "gaps": [], "plan": base, "plan_id": digest(base), "shards": stored["shards"],
+                "calendar_sha256": sha256_text(stored["calendar_sha256"], "calendar")}
+    if digest(envelope) != version or not isinstance(stored["shards"], list):
+        raise ETFHandoffError("Invalid ETF update base receipt")
     target = {**selection, "interval": DateRange(selection["interval"]["start"], through).to_json()}
     plan = _plan([*base["versions"], *additions], target)
     pins = []
@@ -217,7 +283,24 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
         if collected > now or pin.end > settled:
             raise ETFHandoffError("ETF evidence is outside the authorized clock")
         pins.append(pin)
-    _holes(plan, sorted(pins))
+    ordered = sorted(pins)
+    _holes(plan, ordered)
+    original = [pin for pin in ordered if pin.version in base["versions"]]
+    if _holes(base, original):
+        raise ETFHandoffError("Incomplete ETF update base")
+    identities = {}
+    for pin, shard in zip(original, stored["shards"], strict=True):
+        _check_shard_header(pin, shard, identities)
+    # When at least one ETF is active throughout, the adapter's shared SSE/SZSE
+    # calendar is also determined by the complete status partition index.
+    # Outside listed lifetimes only the full capture can attest open days.
+    start = base["interval"]["start"]
+    if any(listing <= start and (not out or out > end) for listing, out in identities.values()):
+        days = {part["date"] for pin in original for part in pin.meta["partitions"] if part["table"] == "status"}
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        dates = ((first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1))
+        if digest({d: ["SSE", "SZSE"] if d in days else [] for d in dates}) != stored["calendar_sha256"]:
+            raise ETFHandoffError("ETF update base calendar does not match the status index")
     return plan["versions"]
 
 
@@ -226,7 +309,7 @@ def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind,
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
     try:
-        plan = _stored_plan(roots, version, selection)
+        plan, _ = _stored_plan(roots, version, selection)
         expected = _compose(roots, plan)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
