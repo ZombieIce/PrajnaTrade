@@ -299,17 +299,18 @@ def _normalized_input(report, license_info, request_id, raw, candidate, coverage
 
 
 def verify_minimal_capture(data_root, manifest):
-    """After scoped preflight, authenticate the package ID from the permitted SDK capture alone."""
+    """Authenticate the package from the permitted SDK capture; return its optional synthetic field facts."""
     bound = manifest["acquisition"]
     raw = archived_pack(data_root, bound["capture_sha256"])
     if not raw or len(raw) != bound["capture_bytes"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    candidate, coverage, _, _ = _inspect(bound["plan"], raw, manifest["collected_at"])
+    candidate, coverage, _, cells = _inspect(bound["plan"], raw, manifest["collected_at"])
     _, fingerprint, expected = _normalized_input(
         bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
     )
     if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    return cells
 
 
 def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None):

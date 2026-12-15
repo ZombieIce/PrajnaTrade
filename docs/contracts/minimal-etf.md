@@ -289,3 +289,49 @@ It must independently recheck permission, revisions, coverage and purpose,
 never rely on an observation receipt as a grant. This rehearsal does not
 change #355 publication, Build, cycle, label, Discovery or downstream
 eligibility. It does not verify real market publication or licensing.
+
+### Publish the field evidence references separately (#355, synthetic only)
+
+For the three-ETF synthetic field rehearsal, use the existing
+`prajna-data init-packs --publish-etf` preview and confirmation with two
+additional options:
+
+```bash
+handoff --publish-etf "$version" --etf-evidence-purpose field_evidence_review \
+    --etf-field-references "$version:$receipt_id:$field_evidence_id" --preview
+# Repeat with --execute --confirm-private-archive "$plan_id".
+handoff --etf-handoff-version "$etf_handoff_version" \
+    --etf-evidence-purpose field_evidence_review --offline
+```
+
+The three IDs come from the same native synthetic Minimal acquisition (not
+from the ordinary import, Review Build, or an external JSON injection).
+Pass one triple per exact native version; order does not affect the plan.
+The same fixture archive reference, interval, and three ETF codes are
+required for offline readback. Do not resupply or substitute references on
+offline reads. The explicit purpose selects the new
+`etf_field_evidence_handoff_v1` scope, which cannot be opened as the old
+Review handoff, a Build source, or as an increment. A legacy handoff cannot
+be opened with the new purpose.
+
+This publication writes only a reference receipt. Its `field_evidence`
+entries bind the exact native version, acquisition receipt and evidence
+object digest, rule, source, permissions, Shanghai decision clock and
+actual system clock observation. The original raw observation clocks are
+unchanged. Per-shard summaries separate physical missing rows/fields,
+zero and reasons for observations present but historically unqualified.
+Physical coverage gaps still yield a partial result; a time-unqualified
+observation does not silently change physical coverage. The objects and
+history are not copied, merged or replaced by newer receipts.
+
+Each offline read rechecks the trusted acquisition receipt, source, scope
+and current synthetic evidence-use permission before opening native
+payloads, then rederives the pinned evidence from the exact capture. A
+missing or corrupt referenced receipt, expired or revoked fixture evidence,
+or mismatched native capture fails without falling back to an older view.
+The queryability timestamp remains the upstream observed upper bound,
+not proof of earliest availability; the archive is an operator-controlled
+integrity boundary, not a signature or an external entitlement service.
+The release conveys no decision, research, formal Validation or Shadow
+authority. The original permission to inspect an independently authorized
+raw Review version remains separate from this synthetic evidence-use scope.

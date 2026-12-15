@@ -790,6 +790,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 ))
                 initialize = compose_references if compose else initialize_packs
                 selection = args.stock_reference is not None or args.selected_standard_version is not None
+                if ((args.etf_evidence_purpose is not None or args.etf_field_references is not None)
+                        and args.publish_etf is None and args.etf_handoff_version is None):
+                    raise ValueError("ETF field references require the ETF-only handoff")
                 if args.standard_source is not None:
                     from prajna_core.data.standard_plan import initialize_standard_plan
 

@@ -12,6 +12,8 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.etf_build_refs import check_etf_build_link, check_etf_handoff_links
+from prajna_core.data.etf_evidence_refs import SCOPE as FIELD_HANDOFF_SCOPE
+from prajna_core.data.etf_evidence_refs import evidence_plan
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
@@ -184,6 +186,19 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             if receipt.get("scope") == "etf_input_handoff_v1":
                 check_etf_handoff_links(root, receipt)
                 ids.update(receipt["plan"]["versions"])
+            if receipt.get("scope") == FIELD_HANDOFF_SCOPE:
+                plan = receipt["plan"]
+                refs = plan["field_references"]
+                if (digest(plan) != receipt["plan_id"]
+                        or evidence_plan(plan, plan["evidence_purpose"], refs) != plan):
+                    raise ValueError("Invalid synthetic ETF field handoff reference plan")
+                for ref in refs:
+                    require("pack_receipts", ref["receipt_id"])
+                    upstream = read_pack_receipt(root, ref["receipt_id"])
+                    if (not is_acquisition_receipt(upstream) or upstream["version_id"] != ref["version_id"]
+                            or digest(upstream["field_evidence"]) != ref["field_evidence_id"]):
+                        raise ValueError("Missing or inconsistent ETF field handoff reference")
+                    ids.add(ref["version_id"])
             if receipt.get("scope") == "etf_increment_v1":
                 require("pack_receipts", receipt["plan"]["base"])
                 require("pack_receipts", receipt["etf_handoff_version"])

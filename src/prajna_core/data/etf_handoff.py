@@ -14,6 +14,15 @@ from prajna_core.data.acquisition import (
 )
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_package import check_publication_origin, decode_daily
+from prajna_core.data.etf_evidence_refs import (
+    FieldEvidencePermissionError,
+    evidence_deadline,
+    evidence_plan,
+    evidence_receipts,
+    evidence_summary,
+    require_current_evidence,
+    require_evidence_scope,
+)
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     acquired_version_id,
@@ -163,17 +172,28 @@ def _verified_rows(root, meta, before_read):
 def _compose(roots, plan, before_read):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
     gaps = _holes(plan, pins)
-    shards, calendar, identities = [], {}, {}
+    headers = {pin.version: pin.meta for pin in pins}
+    evidence = evidence_receipts(roots.data, plan, headers, before_read)
+    refs = {ref["version_id"]: ref for ref in plan.get("field_references", [])}
+    shards, calendar, identities, field_summaries = [], {}, {}, []
+    deadline = evidence_deadline(evidence.values())
+
+    def checkpoint():
+        require_current_evidence(deadline)
+        if before_read is not None:
+            before_read()
+
     # All headers first; then rederive every package digest before following
     # even one normalized package or partition reference.
     for pin in pins:
-        if before_read is not None:
-            before_read()
-        verify_minimal_capture(roots.data, pin.meta)
+        checkpoint()
+        cells = verify_minimal_capture(roots.data, pin.meta)
+        if pin.version in refs:
+            field_summaries.append(evidence_summary(pin.meta, refs[pin.version], evidence[pin.version], cells))
     for pin in pins:
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
-        rows = _verified_rows(roots.data, meta, before_read)
+        rows = _verified_rows(roots.data, meta, checkpoint)
         proof, days, _ = audit_daily_rows(meta, rows, version, "etf", gaps)
         for day, markets in days.items():
             if calendar.setdefault(day, markets) != markets:
@@ -186,8 +206,11 @@ def _compose(roots, plan, before_read):
         funds = summarize_etfs(symbols, pin.start, meta["collected_at"], rows)
         shards.append({**proof, "securities": funds, "acquisition_plan_id": meta["acquisition"]["plan_id"],
                        "package_sha256": meta["package_sha256"], "source_assurance": source_assurance(meta)})
-    context = {"scope": _SCOPE, "requests": 0, "data_kind": plan["data_kind"], "decision_ready": False,
+    context = {"scope": plan["scope"], "requests": 0, "data_kind": plan["data_kind"], "decision_ready": False,
                "formal_validation_eligible": False, "historical_coverage_verified": False, "gaps": gaps}
+    if refs:
+        require_current_evidence(deadline)
+        context.update(field_evidence=field_summaries, shadow_eligible=False)
     if gaps:
         return {**context, "status": "partial", "shards": shards, "selection": plan,
                 "recovery": "Verify missing prices independently and preview a new set of authorized versions"}
@@ -195,10 +218,14 @@ def _compose(roots, plan, before_read):
             "calendar_sha256": digest(calendar), "shards": shards}
 
 
-def _stored_plan(roots, version, selection):
+def _stored_plan(roots, version, selection, evidence_purpose=None):
+    if evidence_purpose is not None:
+        require_evidence_scope(evidence_purpose, selection)
     stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
     plan = _plan(stored["plan"]["versions"], selection)
-    if stored["scope"] != _SCOPE or stored["plan"] != plan or stored["plan_id"] != digest(plan):
+    if evidence_purpose is not None:
+        plan = evidence_plan(plan, evidence_purpose, stored["plan"].get("field_references"))
+    if stored["scope"] != plan["scope"] or stored["plan"] != plan or stored["plan_id"] != digest(plan):
         raise ETFHandoffError("ETF grant or scope does not match the requested handoff")
     return plan, stored
 
@@ -308,16 +335,19 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     return plan["versions"]
 
 
-def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None):
+def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None,
+                     evidence_purpose=None):
     """Verify the complete externally authorized selection; not a query or field grant."""
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
     try:
-        plan, _ = _stored_plan(roots, version, selection)
+        plan, _ = _stored_plan(roots, version, selection, evidence_purpose)
         expected = _compose(roots, plan, before_read)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
         return {**expected, "etf_handoff_version": version}
+    except FieldEvidencePermissionError as exc:
+        raise ETFHandoffError(str(exc)) from None
     except (KeyError, AttributeError, TypeError, RecursionError) as exc:
         raise ETFHandoffError("Invalid ETF handoff receipt") from exc
 
@@ -331,17 +361,24 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
         raise ETFHandoffError("Select only Minimal ETF versions, scope and archive grant")
     scope = dict(symbols=args.etf_symbols, start=args.start, end=args.end, expected_data_kind=args.expect_data_kind,
                  archive_reference=args.archive_reference)
+    purpose = getattr(args, "etf_evidence_purpose", None)
+    field_refs = getattr(args, "etf_field_references", None)
     if args.etf_handoff_version is not None:
-        if not args.offline or args.confirm_private_archive is not None:
+        if not args.offline or args.confirm_private_archive is not None or field_refs is not None:
             raise ETFHandoffError("Use the exact ETF handoff offline")
-        return read_etf_handoff(roots, args.etf_handoff_version, **scope, before_read=before_read)
+        return read_etf_handoff(roots, args.etf_handoff_version, **scope, before_read=before_read,
+                                evidence_purpose=purpose)
     if not (args.preview or args.execute):
         raise ETFHandoffError("Preview or approve the exact ETF handoff")
     try:
         plan = _plan(args.publish_etf, _selection(**scope))
+        if purpose is not None or field_refs is not None:
+            plan = evidence_plan(plan, purpose, field_refs)
         if args.confirm_private_archive != (None if args.preview else digest(plan)):
             raise ETFHandoffError("Confirm the exact ETF handoff plan")
         result = _compose(roots, plan, before_read)
+    except FieldEvidencePermissionError as exc:
+        raise ETFHandoffError(str(exc)) from None
     except (KeyError, AttributeError, TypeError, RecursionError) as exc:
         raise ETFHandoffError("Expected a Minimal ETF acquisition") from exc
     if result["status"] != "recorded":
@@ -349,6 +386,6 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
     estimate = {"requests": 0, "new_market_versions": 0, "shards": len(args.publish_etf)}
     if args.preview:
         return {**result, "status": "planned", "estimate": estimate}
-    emit({"event": "estimate", "scope": _SCOPE, **estimate})
+    emit({"event": "estimate", "scope": plan["scope"], **estimate})
     version = archive_pack_receipt(roots.data, result)
     return {**result, "etf_handoff_version": version}
