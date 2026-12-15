@@ -17,6 +17,7 @@ from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejec
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import check_local_origin, daily_units
+from prajna_core.data.etf_field_evidence import field_contract, readback_observation
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
@@ -24,6 +25,7 @@ from prajna_core.data.market_versions import (
     archived_pack,
     import_pack,
     read_daily_version_header,
+    read_market_version,
     source_assurance,
 )
 from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
@@ -302,7 +304,7 @@ def verify_minimal_capture(data_root, manifest):
     raw = archived_pack(data_root, bound["capture_sha256"])
     if not raw or len(raw) != bound["capture_bytes"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    candidate, coverage, _ = _inspect(bound["plan"], raw, manifest["collected_at"])
+    candidate, coverage, _, _ = _inspect(bound["plan"], raw, manifest["collected_at"])
     _, fingerprint, expected = _normalized_input(
         bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
     )
@@ -362,7 +364,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             collected = datetime.now(legacy_v1.CN_TZ).isoformat()
     if inspected is None:
         inspected = _inspect(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
-    candidate, coverage, directory_depth = inspected
+    candidate, coverage, directory_depth, cells = inspected
     # Given the verified total, a stock directory depth fixes the exact
     # calendar/directory/all-A schedule. ETF has only one planned schedule.
     # The sanitizer's depths already account for every accepted marker, not
@@ -412,6 +414,14 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         version_id=version["version_id"],
         **binding,
     )
+    if cells is not None and write_receipt:
+        read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False)
+        contract = field_contract(report, cells)
+        stamp = datetime.now(legacy_v1.CN_TZ).isoformat()
+        report.update(
+            field_evidence=contract, field_evidence_id=digest(contract),
+            field_evidence_observation=readback_observation(contract, collected, stamp),
+        )
     if not write_receipt or (shared_budget is not None and cached):
         return report
     # Transient worker observations are display-only, including on a

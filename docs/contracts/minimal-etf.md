@@ -234,3 +234,58 @@ must enforce their own field, time, purpose and projection limits; changes requi
 a new immutable publication. The handoff neither builds a strategy nor scans
 for revisions. Run `scripts/test.sh tests/test_v2_etf_handoff.py -q` for
 synthetic cross-shard, authorization and corruption/recovery controls.
+
+### Three-ETF field-time rehearsal (#225, synthetic only)
+
+The existing Minimal synthetic SDK capture, for exactly 511260/513300/518880,
+can carry a synthetic `field_evidence` member next to its calendar, directory
+and bars. It remains part of the same preview/confirmed capture digest.
+There is no extra input flag, trusted real-source claim, or research grant.
+Real SDK responses, other source scopes and ordinary imports do not support
+this member. Existing captures without it keep the old format and behavior.
+See [the acceptance fixture builder](../../tests/test_v2_etf_field_evidence.py)
+for complete examples.
+
+- `schema` is `synthetic-etf-field-records-v1`. Each record refers to exactly
+  one normalized symbol, session, field and exact value/unit digest (canonical
+  JSON of `{"value": ..., "unit": ...}`). It carries a Shanghai-session economic
+  time and a synthetic release record with kind, basis and inclusive bounds.
+  A source revision has a new revision label and a predecessor record digest.
+  Source claims against an absent cell, duplicate claim or mismatched value
+  are rejected. Operational archive permissions and plan confirmation remain
+  independent; no archive grant means no evidence receipt.
+- `exact`, `contemporaneous_bound`, `exploratory_assumption` and `unknown`
+  are different assertions. The upper bound of a contemporaneous capture need
+  not assert any lower bound. An interval crossing Shanghai 15:31 cannot prove
+  timely availability. A verified economic time or proven publication lower
+  bound after cutoff, or a withdrawn value, is diagnostic only (L4). A late
+  exploratory assumption is unqualified, not proof of lateness. An on-time
+  correction does not qualify without verified
+  predecessor lineage. A current capture alone is not historical evidence.
+  L1 and L2 describe only synthetic scenarios; L3 labels an explicit invented
+  publishing assumption and is exploration-only. Missing rows, missing fields,
+  zero volume/amount and present-but-unqualified fields are separate.
+- The immutable `field_evidence` object is inside the existing acquisition
+  `receipt_id`. Its `field_evidence_id` is the digest of that object; pin it
+  together with the receipt and exact `version_id`, capture/package digests,
+  plan, scope, license and rule. It contains no raw prices. Reopening the
+  original capture verifies the same evidence body, never a newer version.
+  The source-specific bounds and revision claims are retained, not merged
+  into the existing bar or status timestamp.
+- The separate `field_evidence_observation` in each receipt records when the
+  local SDK capture was read and received (one local operation) and when the
+  authorized publication readback actually completed. The latter is an upper
+  bound: the first instant the version could be queried is unknown. Offline
+  recheck emits a new observation without replacing the original. Receipt,
+  queryability observation, file timestamps and row dates never establish
+  historical market availability. No same-session system replay is proven.
+  Synthetic evidence expiry/revocation limits the observation's assessment;
+  neither a historical classification nor an archived cache overrides it.
+
+A future #355 consumer can verify a pinned operator receipt, compare its
+field evidence digest, recompute the evidence against the exact authorized
+native capture, and bind those references without copying market rows.
+It must independently recheck permission, revisions, coverage and purpose,
+never rely on an observation receipt as a grant. This rehearsal does not
+change #355 publication, Build, cycle, label, Discovery or downstream
+eligibility. It does not verify real market publication or licensing.

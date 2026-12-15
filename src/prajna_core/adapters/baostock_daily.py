@@ -14,6 +14,7 @@ from prajna_core.data.daily_package import (
     require_columns,
     transient_daily_rows,
 )
+from prajna_core.data.etf_field_evidence import synthetic_field_cells, synthetic_field_scope
 from prajna_core.data.pack_snapshot import snapshot_summary
 
 COLUMNS = {
@@ -257,6 +258,10 @@ class BoardRange:
 
 def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
+    has_evidence = isinstance(tables, dict) and "field_evidence" in tables
+    if has_evidence and not synthetic_field_scope(plan):
+        raise ValueError("Field claims are supported only by the native three-ETF synthetic capture")
+    evidence = tables.pop("field_evidence") if has_evidence else None
     require_columns(tables, {"calendar", "directory", "bars"}, "capture")
     calendar = _calendar(tables["calendar"], plan["interval"])
     candidate = {
@@ -301,7 +306,8 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
     }
     if empty_halts:  # Preserve the exact coverage binding of existing archives.
         coverage["missing_volume_halt_rows"] = len(empty_halts)
-    return candidate, coverage, directory_calls
+    cells = synthetic_field_cells(evidence, rows, candidate) if has_evidence else None
+    return candidate, coverage, directory_calls, cells
 
 
 def _funds(plan, tables, candidate):
