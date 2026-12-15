@@ -41,9 +41,15 @@ def audit_denial(event, args):
         protected = {"daily_sources", "daily_parquet", "daily_clocks", "daily_projections"}
         writes = event != "open" or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
         allowed = os.environ.get("PRAJNA_TEST_ALLOWED_PARTITIONS", "").split(",")
-        selected = key.parts[0] == "daily_parquet" and path.name in allowed and not writes
-        if (key.parts[0] in protected and not selected) or (writes and key.parts != (".writer.lock",)):
-            sys.stderr.write("Denied request attempted market payload access or mutation\\n")
+        references = os.environ.get("PRAJNA_TEST_ALLOWED_REFERENCES", "").split(",")
+        metadata = os.environ.get("PRAJNA_TEST_ALLOWED_METADATA_WRITES", "").split(",")
+        allowed_open = not writes and (
+            (key.parts[0] == "daily_parquet" and path.name in allowed) or
+            (key.parts[0] == "daily_projections" and (path.name in references or "daily_projections" in metadata))
+        )
+        allowed_write = key.parts == (".writer.lock",) or key.parts[0] in metadata
+        if (key.parts[0] in protected and not allowed_open and not (writes and allowed_write)) or (writes and not allowed_write):
+            sys.stderr.write("Denied request attempted market payload access or mutation: " + key.parts[0] + "\\n")
             os._exit(87)
 
 sys.addaudithook(audit_denial)
@@ -59,13 +65,16 @@ def operator(tmp_path):
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
-    def invoke(*options, code=0, shanghai_day=None, allowed=None):
+    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
+               blocked_group=None):
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
         if code != 0 or allowed is not None:
             current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
         if allowed is not None:
             current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
+        current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
+        current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
         run = subprocess.run(
             [entry, options[0], "--workspace", str(ws), *map(str, options[1:])],
             cwd=ws, env=current, capture_output=True, text=True, timeout=60,
@@ -78,6 +87,8 @@ def operator(tmp_path):
         assert run.returncode == code, run.stdout or run.stderr
         if code == 87:  # Positive control: a permitted review opens protected bytes.
             assert "attempted market payload access or mutation" in run.stderr
+            if blocked_group is not None:
+                assert f"mutation: {blocked_group}" in run.stderr
             return None
         report = json.loads(run.stdout)
         if code == 2:
@@ -255,3 +266,40 @@ def test_installed_grant_cannot_open_mixed_same_day_object(tmp_path, capsys, ope
     )["grant_id"]
     refusal = operator("build-daily", "--research-grant", grant, *selection, code=2)
     assert "complete native partition" in refusal["error"]
+
+
+def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, capsys, operator):
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import SESSIONS, synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, project_args, registration
+
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    record_workspace(tmp_path)
+    # Native synthetic production/initial publication is a separate phase from
+    # authorized research I/O, before any protected boundary is chosen.
+    release, acquisitions = synthetic_release(tmp_path, capsys)
+    approved_days = set(SESSIONS[1:10])
+    wanted, protected = set(), set()
+    for source in acquisitions:
+        header = read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])
+        for part in header["partitions"]:
+            if part["date"] in approved_days and part["table"] in ("daily", "status"):
+                wanted.add(part["sha256"])
+            elif part["date"] in SESSIONS[10:]:
+                protected.add(part["sha256"])
+    assert wanted and protected and not wanted.intersection(protected)
+    grant = operator(*grant_args(release), allowed=set())["grant_id"]
+    build = operator(*registration(grant), allowed=set(), metadata_writes={"daily_builds"})["build_id"]
+    freeze = cycle_args(build, grant)
+    cycle = operator(*freeze, allowed=set(), metadata_writes={"daily_cycles", "daily_projections"})
+    references = {cycle["dev_snapshot_id"]}
+    assert operator(*freeze, allowed=set(), references=references) == cycle  # cached metadata only
+    command = project_args(cycle, grant)
+    operator(*command, code=87, references=references, blocked_group="daily_parquet")
+    got = operator(*command, allowed=wanted, references=references)
+    assert set(row["session"] for row in got["observations"]) == approved_days
+    assert got["dev_calendar"] == SESSIONS[3:10] and "validation_boundary" not in got
+    operator(*command, "--start", SESSIONS[10], code=2)
+    operator("revoke-etf-research", "--research-grant", grant, allowed=set())
+    operator(*command, code=2)

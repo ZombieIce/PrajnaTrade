@@ -322,9 +322,10 @@ offline reads. The explicit purpose selects the new
 handoff, an increment or an ordinary Build source. Only the separately
 authorized, owner-local synthetic [Research Build](daily-build.md) may read
 its approved physical partitions. A bare version reference or legacy Review
-does not grant research access. The Research Build cannot issue a #227 cycle
-or dispatch work; it does not expand any real-data permission. A legacy
-handoff cannot be opened with the new evidence purpose.
+does not grant research access. The normal Research Build does not issue a
+#227 cycle. The separate cycle-only reference and authorized
+[fixed cycle path](daily-cycle.md) do not dispatch work or expand real-data
+permissions. A legacy handoff cannot be opened with the new evidence purpose.
 
 This publication writes only a reference receipt. Its `field_evidence`
 entries bind the exact native version, acquisition receipt and evidence

@@ -15,7 +15,7 @@ CELLS = {(symbol, field) for symbol in FUNDS for field in FIELDS}
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def synthetic_release(root, capsys, *, revision_tag="original-1", common=True):
+def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None):
     """Produce actual independent single-ETF #225 captures and a recorded #355 release."""
     acquisitions = []
     for symbol in FUNDS:
@@ -31,7 +31,7 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True):
             for field in FIELDS:
                 if not common and symbol == "518880" and field == "suspended":
                     continue
-                if i == 0 and symbol == "518880" and field == "suspended":
+                if i < anchor_delay and symbol == "518880" and field == "suspended":
                     continue
                 if i >= 10:
                     continue  # A verified market calendar, not proof for protected decisions.
@@ -39,7 +39,8 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True):
                 exploratory = i == 4 and symbol == "511260" and field == "etf_close"
                 params = ({"kind": "exploratory_assumption", "upper": "15:30:42"} if exploratory else
                           {"lower": "15:32:00"} if late else {})
-                evidence.append(claim(symbol, field, day=day, revision=revision_tag, **params))
+                evidence.append(claim(symbol, field, day=day, revision=revision_tag, expires_at=source_expiry,
+                                      **params))
         acquisitions.append(acquire(root, capsys, evidence, start=START, end=END, funds=(symbol,), amend=amend))
     publish = (
         "init-packs", "--publish-etf", *(a["version_id"] for a in acquisitions), "--etf-symbols", *FUNDS,

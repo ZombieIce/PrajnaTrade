@@ -510,7 +510,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if name in {"cycle-daily", "project-daily"}:
             command.allow_abbrev = False
             command.add_argument("--name", action=_SingleSourceOption, required=True)
+            command.add_argument("--research-grant", action=_SingleSourceOption)
             if name == "project-daily":
+                for field in ("start", "end"):
+                    command.add_argument("--" + field, action=_SingleSourceOption)
+                for field in ("symbols", "fields"):
+                    command.add_argument("--" + field, nargs="+", action=_SingleSourceOption)
                 command.add_argument("--cycle", action=_SingleSourceOption, required=True)
                 command.add_argument("--label-from", action=_SingleSourceOption, help="First Discovery session")
                 command.add_argument("--horizon", type=int, action=_SingleSourceOption, help="Forward sessions")
@@ -847,11 +852,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     initialize = initialize_history
                 report = initialize(roots, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
             elif args.command == "project-daily":
-                from prajna_core.data.daily_cycles import read_daily_projection
+                options = {key: getattr(args, key) for key in ("symbols", "fields", "start", "end")}
+                if args.research_grant is not None:
+                    from prajna_core.data.etf_research_cycles import project_native_etf_cycle
 
-                report = read_daily_projection(
-                    roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
-                )
+                    report = project_native_etf_cycle(roots, args, options)
+                else:
+                    from prajna_core.data.daily_cycles import read_daily_projection
+
+                    if any(value is not None for value in options.values()):
+                        raise ValueError("Projection selection requires a native ETF research grant")
+                    report = read_daily_projection(
+                        roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
+                    )
             elif args.command in {"build-daily", "read-build", "cycle-daily"}:
                 from prajna_core.data.daily_builds import build_daily, read_daily_build
 
@@ -876,12 +889,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 elif args.command == "build-daily":
                     report = build_daily(roots.data, args.version, **selection)
                 elif args.command == "cycle-daily":
-                    from prajna_core.data.daily_cycles import freeze_daily_cycle
+                    if args.research_grant is not None:
+                        from prajna_core.data.etf_research_cycles import freeze_native_etf_cycle
 
-                    report = freeze_daily_cycle(
-                        roots.data, args.name, args.build, warmup=args.warmup or 0,
-                        signal_cutoff=args.signal_cutoff, **selection,
-                    )
+                        report = freeze_native_etf_cycle(roots, args, selection)
+                    else:
+                        from prajna_core.data.daily_cycles import freeze_daily_cycle
+
+                        report = freeze_daily_cycle(
+                            roots.data, args.name, args.build, warmup=args.warmup or 0,
+                            signal_cutoff=args.signal_cutoff, **selection,
+                        )
                 else:
                     # A short-lived operator process must exit after projecting the report.
                     # Leave the default reader policy unchanged for research workers.
@@ -1029,7 +1047,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 report["request_scope"] = "shared_data_only"
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         if (args.command not in {"authorize-etf-research", "revoke-etf-research"}
-                and (args.command not in {"build-daily", "read-build"} or args.research_grant is None)):
+                and (args.command not in {"build-daily", "read-build", "cycle-daily", "project-daily"} or args.research_grant is None)):
             raise
         report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
     except (ValueError, OSError, RuntimeError) as error:
@@ -1047,7 +1065,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
             reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF update scope, clock or evidence"
         elif (args.command in {"authorize-etf-research", "revoke-etf-research"}
-              or (args.command in {"build-daily", "read-build"} and args.research_grant is not None)):
+              or (args.command in {"build-daily", "read-build", "cycle-daily", "project-daily"} and args.research_grant is not None)):
             from prajna_core.data.etf_research_grants import ResearchBuildError
 
             reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"

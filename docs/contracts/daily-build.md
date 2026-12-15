@@ -187,11 +187,16 @@ publication. The Build stores references only, not values or projections.
 An input with no settled quote for a selected ETF across its entire span
 cannot supply a recorded #355 release and is not covered here.
 
-**#227 handoff, not implemented here:** a separate consumer may use the
-trusted authorization, eligible observation/clock metadata, immutable
-calendar identity and verified narrow reference path to design its own
-calendar, one-time split and least-authority Discovery projection. A Build ID
-or current operator output is not a cycle grant. Generic `cycle-daily`, factor
-workers, Formal Validation and Shadow cannot consume this Build. New
-per-purpose approvals and independent evidence are required before any
-future expansion.
+**#227 handoff:** add `--cycle-reference` to `build-daily --research-grant`
+to register a cycle-only reference. This optional form checks the same live
+owner/source authorization, immutable native metadata, published calendar
+digest and at least one eligible field, but opens no market payload. It
+does not return eligibility details from the candidate window. Neither the
+flag nor its Build ID grants new privileges.
+
+The normal operator Research Build and its default behavior are unchanged;
+they do not provide a no-payload cycle registration. A cycle-only reference
+can be consumed only by the separately authorized native
+[fixed cycle entry](daily-cycle.md). Regular `read-build`, ungranted
+`cycle-daily`, factor workers, Formal Validation and Shadow cannot use it.
+The original source, market-vs-system time, and L3 restrictions are preserved.

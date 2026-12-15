@@ -112,3 +112,64 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle <cycle_id>
   names with shared projection, revision with an earlier listing, and
   isolated read/write boundaries. No real local, online, manual or
   Formal Validation result follows from this rehearsal.
+
+## Native synthetic fixed ETF cycle (#227)
+
+This separate operator entry accepts only the recorded #355 native three-ETF
+release, a current workspace-local #226 authorization and the metadata-only
+[cycle Build reference](daily-build.md). No Review, raw path, general Research
+Build or fixture import can stand in for those references. First use
+`prajna-data build-daily --research-grant "$grant" --cycle-reference` with the
+authorized symbols, fields, interval and cutoff. Then:
+
+```bash
+prajna-data cycle-daily --workspace "$ws" --name basket --build "$build" \
+  --research-grant "$grant" --warmup 2
+prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
+  --research-grant "$grant"
+```
+
+- The decision clock stays Shanghai 15:31 on the original day. Calendar
+  dates are reconstructed from authenticated status partition metadata and
+  must match the original #355 calendar digest. Any mismatch fails closed;
+  the calendar is not loaded from market payload or inferred from price
+  rows. The planner inspects only the eligibility of the prefix needed to
+  find the first common anchor. All requested fields must qualify for all
+  three ETFs on the consecutive warmup sessions and first decision.
+- The post-anchor calendar is split once, 70/30 by floor. Later evidence
+  gaps remain on the calendar, separately marked by field and date inside
+  Discovery. No common start reports missing fields without issuing a
+  cycle. The operator can see the new Validation date bounds and count,
+  but not Validation observations or individual protected dates.
+- Retrying the same authorized cycle returns its frozen references. Equal
+  calendar bounds may be reused under a different current approval whose
+  fields and purpose qualify at the existing anchor. Changing parameters
+  does not resplit that window. A new request that would put an already
+  protected date into warmup or Discovery fails without disclosing those
+  dates or unrelated cycle identities. A revision is a distinct source
+  identity; it never moves an existing split. Authorized overlap is
+  reported as a count, not dates or IDs of previous cycles.
+- Build registration and cycle creation are metadata-only. The cycle and
+  reusable projection cache bind the original evidence, exact grant,
+  physical workspace, date boundary and current source restrictions, but
+  contain no market values. Before each cache hit and market object open
+  the operator path rechecks current rights. The projection may narrow
+  dates/fields/symbols without changing the cut, but only if entire
+  selected physical objects are authorized. It returns only Discovery and
+  necessary warmup. It does not open Validation Parquet, raw SDK/source
+  packages, or unauthorized physical partitions. Whole-object checksum
+  reads are not column-byte isolation; the acceptance sentinel audits
+  Python file opens, not syscalls or Arrow internals.
+- Both the market evidence and actual receipt/queryability clocks remain
+  intact. Any L3 content stays explicitly Discovery/exploration-only, with
+  its assumptions and limitations on returned rows. The cached broad
+  projection's exploration restriction is inherited even on a narrower
+  slice. Nothing in this entry allows Formal Validation or Shadow.
+
+**#321 follow-up, not implemented here:** use a distinct least-authority
+handoff over an independently current cycle and its already frozen Discovery
+projection. A cycle ID or cache digest is not permission. The data here are
+decision inputs, not executable future labels or fit authority. A future
+consumer must obtain the separate fit grant, prove endpoint maturity within
+Discovery and never re-read the source lake or protected partition. This
+entry does not launch workers or issue label windows.
