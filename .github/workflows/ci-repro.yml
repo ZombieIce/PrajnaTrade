@@ -1,0 +1,26 @@
+name: Disposable synthetic ML4T reproduction
+on:
+  pull_request:
+    branches: [codex/ci327-repro-base-1215]
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: github.head_ref == 'codex/ci327-repro-event-1215'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install optional research stack
+        run: python -m pip install -e ".[test,ml4t]"
+      - name: Synthetic repeated test only
+        env:
+          CI_FORCE_FULL: "false"
+        run: python -I scripts/repro_ci_327.py

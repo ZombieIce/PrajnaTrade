@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches-ignore: [codex/ci327-repro-base-1215]
 
 # Only supersede ordinary first attempts on the same integration feature PR.
 concurrency:
