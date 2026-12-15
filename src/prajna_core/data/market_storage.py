@@ -11,9 +11,11 @@ from pathlib import Path
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
+from prajna_core.data.etf_build_refs import check_etf_build_link, check_etf_handoff_links
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
+    MarketObjectPathError,
     acquisition_link,
     is_acquisition_receipt,
     market_lake,
@@ -46,6 +48,27 @@ def _fingerprint(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _archive_files(group: Path):
+    _verify_directory(group)
+    for shard in group.iterdir():
+        _verify_directory(shard)
+        if not re.fullmatch("[0-9a-f]{2}", shard.name):
+            raise ValueError("Unexpected daily archive shard")
+        yield from shard.iterdir()
+
+
+def _preflight_etf_builds(root: Path, lake: Path) -> None:
+    group = lake / "daily_builds"
+    if not os.path.lexists(group):
+        return
+    for path in _archive_files(group):
+        if not re.fullmatch("[0-9a-f]{64}", path.name) or path.parent.name != path.name[:2]:
+            continue  # Inventory checks scratch and rejects malformed filenames.
+        build = read_build_manifest(root, path.name)
+        if build["schema"] == ETF_BUILD_SCHEMA:
+            check_etf_build_link(root, path.name, build, read_pack_receipt(root, build["version_id"]))
+
+
 def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
     files, temporary = {}, {}
     for group in lake.iterdir():
@@ -60,23 +83,18 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
             continue
         if group.name not in _OBJECTS:
             continue
-        _verify_directory(group)
-        for shard in group.iterdir():
-            _verify_directory(shard)
-            if not re.fullmatch("[0-9a-f]{2}", shard.name):
-                raise ValueError("Unexpected daily archive shard")
-            for path in shard.iterdir():
-                fingerprint = _fingerprint(path)
-                key = path.relative_to(lake)
-                if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
-                    temporary[key] = fingerprint
-                elif path.name == fingerprint and shard.name == fingerprint[:2]:
-                    files[key] = fingerprint
-                elif (group.name in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", path.name)
-                      and shard.name == path.name[:2]):
-                    files[key] = fingerprint
-                else:
-                    raise ValueError("Hash mismatch in daily market storage")
+        for path in _archive_files(group):
+            fingerprint = _fingerprint(path)
+            key = path.relative_to(lake)
+            if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                temporary[key] = fingerprint
+            elif path.name == fingerprint and path.parent.name == fingerprint[:2]:
+                files[key] = fingerprint
+            elif (group.name in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", path.name)
+                  and path.parent.name == path.name[:2]):
+                files[key] = fingerprint
+            else:
+                raise ValueError("Hash mismatch in daily market storage")
     if not files:
         raise ValueError("No daily market evidence to maintain")
     # Immutable references use digest keys only. Even in the writer's own
@@ -164,6 +182,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             if receipt.get("scope") == "membership_publication_v1":
                 require("universe_sources", receipt["snapshot_id"])
             if receipt.get("scope") == "etf_input_handoff_v1":
+                check_etf_handoff_links(root, receipt)
                 ids.update(receipt["plan"]["versions"])
             if receipt.get("scope") == "etf_increment_v1":
                 require("pack_receipts", receipt["plan"]["base"])
@@ -312,6 +331,13 @@ def market_storage(roots: WorkspaceRoots, operation: str, target: Path | None = 
     _verify_directory(lake)
     validate_market_file(lake / ".writer.lock")
     with legacy_v1.writer_lock(lake):
+        try:
+            # Authenticate composite Build links and their time bounds before
+            # opening raw captures or parquet to compute the snapshot hashes.
+            _preflight_etf_builds(source, lake)
+        except (MarketObjectPathError, OSError, KeyError, TypeError, IndexError,
+                AttributeError, RecursionError, OverflowError) as error:
+            raise ValueError("Malformed market evidence; restore the original snapshot") from error
         files, duplicates = _inventory(lake)
         snapshot = digest({str(path): value for path, value in files.items()})
         if expected is not None and snapshot != expected:
