@@ -125,9 +125,9 @@ def test_missing_mapping_or_git_failure_never_runs_a_subset(tmp_path, candidate)
 def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
     for body, expected in [
         ("import pytest; pytest.skip('not available')", "no passing tests"),
-        ("assert 1 == 0", "test_example"),
+        ("assert 1 == 0", "pytest reported a case failure"),
     ]:
-        (tmp_path / "test_synthetic.py").write_text(f"def test_example():\n    {body}\n")
+        (tmp_path / "test_synthetic.py").write_text(f"def test_PRIVATE_FAILURE():\n    {body}\n")
         result = subprocess.run(
             [sys.executable, str(CI), "fast"], cwd=tmp_path,
             env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
@@ -135,6 +135,7 @@ def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
             capture_output=True, text=True,
         )
         assert result.returncode != 0
+        assert "PRIVATE_FAILURE" not in result.stdout + result.stderr
         assert expected in result.stderr
 
 
@@ -539,8 +540,8 @@ def test_public_legacy_skip_reason_cannot_publish_a_private_parameter_id(tmp_pat
     )
     result = subprocess.run(
         [sys.executable, str(CI), "fast"], cwd=tmp_path,
-        env={**os.environ, "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "",
-             "PYTEST_XDIST_AUTO_NUM_WORKERS": "1"},
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="",
+                              PYTEST_XDIST_AUTO_NUM_WORKERS="1", PYTEST_ADDOPTS="--durations-min=0"),
         capture_output=True, text=True,
     )
     assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
@@ -567,3 +568,220 @@ def test_identity_sets_are_strict_before_any_coverage_summary():
             verify("fast", passing, skipped)
     with pytest.raises(SystemExit, match="unsafe"):
         verify("ml4t", [good], [optional])
+
+
+def test_shadow_ml4t_process_reports_status_without_test_transcript(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copy2(ROOT / "scripts/test.sh", scripts)
+    for module in ("test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"):
+        (tmp_path / f"{module}.py").write_text(
+            "import os, warnings\n"
+            "def test_kept_in_stock_shell():\n"
+            "    os.write(1, b'PRIVATE_CHILD_STDOUT\\n')\n"
+            "    os.write(2, b'PRIVATE_CHILD_STDERR\\n')\n"
+            "    warnings.warn('PRIVATE_CHILD_WARNING', stacklevel=1)\n"
+            "    assert os.environ['PYTHONPATH'] == 'src'\n"
+        )
+    launches = []
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, str(CI), "ml4t"], cwd=tmp_path, check=True, capture_output=True, text=True,
+            env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0",
+                                  PYTEST_ADDOPTS="-s -W default --durations-min=0"),
+        )
+        assert "PRIVATE_CHILD_" not in result.stdout + result.stderr
+        header, command, completion, receipt = map(json.loads, result.stdout.splitlines())
+        assert header["lane"] == "ml4t" and header["execute"] == "full"
+        assert command["pytest_phase"] == "run" and len(command["argv_sha256"]) == 64
+        assert completion["pytest_phase"] == "run" and completion["pytest_exit"] == 0
+        assert type(completion["elapsed_ms"]) is int and completion["elapsed_ms"] >= 0
+        assert receipt["passed"] == 2 and "passed_ids_sha256" in receipt
+        launches.append(command["argv_sha256"])
+    assert launches[0] == launches[1]
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("startup", "mapped pytest collection failed"),
+    ("truncated", "incomplete mapped pytest collection"),
+    ("oversized", "mapped pytest collection exceeded its byte limit"),
+    ("inconsistent", "incomplete or inconsistent mapped pytest collection"),
+    ("encoding", "unreadable mapped pytest collection"),
+])
+def test_mapped_collection_failure_exposes_only_its_status(tmp_path, candidate, scenario, expected):
+    if scenario == "startup":
+        conftest = (
+            "import pytest\n"
+            "def pytest_configure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        raise pytest.UsageError('PRIVATE_COLLECTION_DIAGNOSTIC')\n"
+        )
+    else:
+        trailer = {
+            "truncated": "b'PRIVATE_COLLECTION_DIAGNOSTIC'",
+            "oversized": "b'X' * (8 * 1024 * 1024 + 1) + b'\\n'",
+            "inconsistent": "b'2 tests collected in 0.01s\\n'",
+            "encoding": "b'PRIVATE_COLLECTION_DIAGNOSTIC\\xff\\n'",
+        }
+        conftest = (
+            "import os, sys\n"
+            "def pytest_unconfigure(config):\n"
+            "    if config.option.collectonly:\n"
+            "        sys.stdout.flush()\n"
+            f"        os.write(1, {trailer[scenario]})\n"
+        )
+    (tmp_path / "tests/conftest.py").write_text(conftest)
+    (tmp_path / "tests/test_v2_define_cli.py").write_text("def test_known_consumer(): pass\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "synthetic collection failure")
+    git(tmp_path, "branch", "-f", "integration", "HEAD")
+    env = candidate("README.md")
+    env["CI_BASE"] = git(tmp_path, "rev-parse", "HEAD^1")
+    result = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "scripts/ci.py"), "fast"],
+        cwd=tmp_path, env=exact_fixture_env(**env), capture_output=True, text=True,
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    assert "PRIVATE_COLLECTION_DIAGNOSTIC" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+    telemetry = [json.loads(line) for line in result.stdout.splitlines()]
+    assert telemetry[0]["source_verified"] is True
+    assert telemetry[-1]["pytest_phase"] == "collect"
+    if scenario == "oversized":
+        assert "pytest_exit" not in telemetry[-1]
+    else:
+        assert (telemetry[-1]["pytest_exit"] != 0) == (scenario == "startup")
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("launch", "could not launch or read pytest run"),
+    ("missing", "missing pytest report"),
+    ("encoding", "unreadable pytest report"),
+    ("signal", "missing pytest report"),
+])
+def test_shadow_probe_aborts_safely_without_a_readable_report(tmp_path, scenario, expected):
+    # Deliberately use an unverified synthetic shell; the real stock shell is
+    # exercised by the success test. No malformed report can act as approval.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    if scenario != "launch":
+        shell = scripts / "test.sh"
+        script = "#!/bin/sh\nprintf 'PRIVATE_SHELL_STDOUT\\n'\nprintf 'PRIVATE_SHELL_STDERR\\n' >&2\n"
+        if scenario == "encoding":
+            script += """
+for argument in "$@"; do
+  case "$argument" in
+    --junitxml=*) printf '%s' '<?xml version="1.0" encoding="PRIVATE-XML-ENCODING"?><testsuite/>' > "${argument#*=}";;
+  esac
+done
+"""
+        elif scenario == "signal":
+            script += "kill -TERM $$\n"
+        shell.write_text(script)
+        shell.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "ml4t"], cwd=tmp_path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_WORKERS="0"),
+    )
+    assert result.returncode != 0 and expected in result.stderr
+    text = result.stdout + result.stderr
+    assert "PRIVATE_" not in text and "PRIVATE-" not in text and "Traceback" not in text
+    assert "passed_ids_sha256" not in result.stdout
+    if scenario == "signal":
+        assert json.loads(result.stdout.splitlines()[-1])["pytest_exit"] < 0
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("overflow", "mapped pytest collection exceeded its byte limit"),
+    ("timeout", "mapped pytest collection timed out"),
+    ("closed-pipe", "mapped pytest collection timed out"),
+])
+def test_private_collection_stops_and_reaps_owned_hanging_process(
+    tmp_path, monkeypatch, capsys, mode, expected,
+):
+    import runpy
+
+    # Test the same real child-process seam as the CLI against a small budget;
+    # the production CLI exposes no time or byte-limit override.
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    monkeypatch.setitem(probe.__globals__, "MAX_COLLECT_BYTES", 1024)
+    monkeypatch.setitem(probe.__globals__, "COLLECTION_TIMEOUT_SECONDS", 1.5)
+    ready = tmp_path / "ready"
+    late = tmp_path / "late"
+    program = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+ready, late = (Path(value) for value in sys.argv[1:3])
+if sys.argv[3] == "overflow":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    bridge = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def stop(*unused):
+        bridge.wait(timeout=2)
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+ready.write_text(str(os.getpid()))
+if sys.argv[3] == "overflow":
+    os.write(1, b"PRIVATE_SYNTHETIC_PRODUCER " + b"X" * 32768)
+    os.write(2, b"PRIVATE_SYNTHETIC_PRODUCER")
+elif sys.argv[3] == "closed-pipe":
+    os.close(1)
+time.sleep(4)
+late.touch()
+"""
+    sibling = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with pytest.raises(SystemExit, match=expected):
+            probe([sys.executable, "-c", program, str(ready), str(late), mode],
+                  os.environ.copy(), phase="collect")
+        assert sibling.poll() is None
+        assert ready.is_file() and not late.exists()
+        pid = int(ready.read_text())
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+        child_output = capsys.readouterr()
+        assert "PRIVATE_SYNTHETIC_PRODUCER" not in child_output.out + child_output.err
+        assert "passed_ids_sha256" not in child_output.out
+    finally:
+        if sibling.poll() is None:
+            sibling.terminate()
+            sibling.wait(timeout=3)
+
+
+def test_collection_rejects_redirected_descendant_after_leader_exits(tmp_path, capsys):
+    import runpy
+    import threading
+
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    ready = tmp_path / "descendant-ready"
+    late = tmp_path / "descendant-late"
+    leader = tmp_path / "leader"
+    producer = """
+import os, subprocess, sys, time
+from pathlib import Path
+leader, ready, late = [Path(value) for value in sys.argv[1:]]
+leader.write_text(str(os.getpid()))
+body = "from pathlib import Path; import sys, time; Path(sys.argv[1]).touch(); time.sleep(2); Path(sys.argv[2]).touch()"
+subprocess.Popen([sys.executable, "-c", body, str(ready), str(late)],
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+while not ready.exists():
+    time.sleep(.01)
+print("synthetic complete collection")
+"""
+    try:
+        with pytest.raises(SystemExit, match="mapped pytest collection left a process in its group"):
+            probe([sys.executable, "-c", producer, str(leader), str(ready), str(late)],
+                  os.environ.copy(), phase="collect")
+    finally:
+        # Let the entire harmless sentinel window elapse. Do not signal the
+        # already-reaped PID from the test, even when exercising a regression.
+        threading.Event().wait(2.1)
+    assert ready.is_file() and not late.exists()
+    with pytest.raises(ChildProcessError):
+        os.waitpid(int(leader.read_text()), os.WNOHANG)
+    public = capsys.readouterr()
+    assert "synthetic complete collection" not in public.out + public.err
+    assert "passed_ids_sha256" not in public.out
