@@ -210,3 +210,122 @@ def test_rejects_private_path_errors_and_unrelated_modes(tmp_path, capsys):
     invalid = data_report(tmp_path, capsys, "init-packs", "--publish-etf", price, *SCOPE, "--preview",
                           "--data-root", tmp_path / "PrajnaStrategies", code=2)
     assert str(tmp_path) not in invalid["error"]
+
+
+def _replace_pin(lake, old, meta, receipt):
+    from prajna_core.contracts.schema import canonical_json, digest
+
+    def write(group, value):
+        key = digest(value)
+        target = lake / group / key[:2] / key
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(canonical_json(value).encode("ascii"))
+        return key
+
+    pin = write("daily_versions", meta)
+    request = meta["acquisition"]["request_id"]
+    for group in ("daily_acquisitions", "daily_acquisition_commits"):
+        (lake / group / request[:2] / request).write_text(pin)
+    altered = json.loads(json.dumps(receipt).replace(old, pin))
+    altered.pop("etf_handoff_version")
+    altered["plan"]["versions"].sort()
+    approval = altered["plan_id"] = digest(altered["plan"])
+    return pin, approval, write("pack_receipts", altered)
+
+
+@pytest.mark.parametrize("fault", ["extra", "missing", "swap_capture", "wrong_package", "size", "revision", "clock"])
+def test_all_headers_precede_any_source_and_only_verified_capture_can_select_package(
+    tmp_path, capsys, monkeypatch, fault,
+):
+    from pathlib import Path
+
+    first = acquire(tmp_path, capsys, FIRST, FIRST)
+    last = acquire(tmp_path, capsys, LAST, LAST)
+    unused = acquire(tmp_path, capsys, FIRST, LAST)
+    receipt = publish(tmp_path, capsys, first, last)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    foreign = data_report(tmp_path, capsys, "version", "--version", unused)["acquisition"]["capture_sha256"]
+    meta = json.loads((lake / "daily_versions" / last[:2] / last).read_bytes())
+    acquisition = meta["acquisition"]
+    capture = acquisition["capture_sha256"]
+    if fault == "extra":
+        meta["source_sha256s"].append(foreign)
+    elif fault == "missing":
+        del meta["source_sha256s"]
+    elif fault == "swap_capture":
+        acquisition["capture_sha256"] = foreign
+        meta["source_sha256s"] = sorted([foreign, meta["package_sha256"]])
+    elif fault == "wrong_package":
+        meta["package_sha256"] = foreign
+        meta["source_sha256s"] = sorted([capture, foreign])
+    elif fault == "size":
+        acquisition["capture_bytes"] = float(acquisition["capture_bytes"])
+    elif fault == "revision":
+        meta["parent_version"] = unused
+    else:
+        meta["partitions"][0]["clock_id"] = foreign
+    fake, approval, replay = _replace_pin(lake, last, meta, receipt)
+    args = ("init-packs", "--publish-etf", first, fake, *SCOPE)
+    opened = []
+    original = Path.open
+
+    def observe(path, *pos, **kw):
+        if path.parent.parent.name in ("daily_sources", "daily_parquet", "daily_clocks"):
+            opened.append(path.name)
+        return original(path, *pos, **kw)
+
+    allowed = {capture, data_report(tmp_path, capsys, "version", "--version", first)["acquisition"]["capture_sha256"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", observe)
+        for command in ((*args, "--preview"), (*args, "--execute", "--confirm-private-archive", approval),
+                        ("init-packs", "--etf-handoff-version", replay, *SCOPE, "--offline")):
+            data_report(tmp_path, capsys, *command, code=2)
+            assert set(opened) <= (allowed if fault == "wrong_package" else set())
+            opened.clear()
+
+
+@pytest.mark.parametrize("fault", ["date", "count", "float_count", "table", "duplicate", "scope", "kind", "dtype"])
+def test_physical_partition_must_match_native_index_and_schema(tmp_path, capsys, fault):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pin = acquire(tmp_path, capsys, FIRST, LAST)
+    receipt = publish(tmp_path, capsys, pin)
+    lake = tmp_path / "PrajnaData" / "market_data"
+    meta = json.loads((lake / "daily_versions" / pin[:2] / pin).read_bytes())
+    part = next(p for p in meta["partitions"] if p["table"] == "daily")
+    if fault == "date":
+        part["date"] = "2024-05-06"
+    elif fault == "count":
+        part["count"] += 1
+    elif fault == "float_count":
+        part["count"] = float(part["count"])
+    elif fault == "table":
+        part["table"] = "status"
+    elif fault == "duplicate":
+        meta["partitions"].append(part)
+    else:
+        path = lake / "daily_parquet" / part["sha256"][:2] / part["sha256"]
+        table = pq.ParquetFile(path).read(use_threads=False)
+        if fault == "dtype":
+            table = table.set_column(table.schema.get_field_index("volume"), "volume",
+                                     table["volume"].cast(pa.float64()))
+        else:
+            key = b"scope" if fault == "scope" else b"data_kind"
+            table = table.replace_schema_metadata({**table.schema.metadata, key: b"different"})
+        buffer = pa.BufferOutputStream()
+        pq.write_table(table, buffer)
+        raw = buffer.getvalue().to_pybytes()
+        key = part["sha256"] = sha256(raw).hexdigest()
+        path = lake / "daily_parquet" / key[:2] / key
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(raw)
+    fake, approval, replay = _replace_pin(lake, pin, meta, receipt)
+    args = ("init-packs", "--publish-etf", fake, *SCOPE)
+    data_report(tmp_path, capsys, *args, "--preview", code=2)
+    data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", approval, code=2)
+    data_report(tmp_path, capsys, "init-packs", "--etf-handoff-version", replay, *SCOPE, "--offline", code=2)
+    for group in ("daily_acquisitions", "daily_acquisition_commits"):
+        (lake / group / meta["acquisition"]["request_id"][:2] / meta["acquisition"]["request_id"]).write_text(pin)
+    assert data_report(tmp_path, capsys, "init-packs", "--etf-handoff-version", receipt["etf_handoff_version"],
+                       *SCOPE, "--offline") == receipt
