@@ -71,3 +71,44 @@ or retain market-wide gaps. Reproduce offline with
 `scripts/test.sh tests/test_v2_daily_cycles.py tests/test_v2_research_cycles.py -q`
 on an isolation-capable Mac. Elsewhere use `-m "not isolation"` and report
 that boundary separately.
+
+## Fixed ETF rehearsal (#227, offline synthetic only)
+
+Use a fresh, independently authorized `cn-daily-v1` fixture with
+`private_research_and_archive` scope. This exercises the **single-version**
+research route, not real-data acceptance or the [review-only ETF handoff](daily-build.md).
+A review Build cannot open a cycle; a digest, a review grant or an old
+cache entry is not research authority. Do not convert review payloads
+into research imports.
+
+With the test extra and console scripts installed, run from the checkout.
+Substitute each operator result's ID in the next command:
+
+```bash
+ws="$(mktemp -d)"
+ws="$(cd "$ws" && pwd -P)"
+PYTHONPATH=tests python -c 'import json; from test_v2_etf_cycles import synthetic_basket; print(json.dumps(synthetic_basket()), end="")' > "$ws/fixture.json"
+prajna-data import-daily --workspace "$ws" --expect-data-kind synthetic \
+  --file "$ws/fixture.json" --sha256 "$(shasum -a 256 "$ws/fixture.json" | cut -d' ' -f1)"
+prajna-data build-daily --workspace "$ws" --version <version_id> \
+  --symbols 511260 513300 518880 --fields etf_close etf_volume suspended \
+  --start 2026-11-24 --end 2026-12-10 --as-of 2026-12-10T16:00:00+08:00
+prajna-data cycle-daily --workspace "$ws" --build <build_id> --name basket \
+  --warmup 2 --fields etf_close suspended
+prajna-data project-daily --workspace "$ws" --name basket --cycle <cycle_id>
+```
+
+- 518880 lists Nov 25. Warmup Nov 25–26 leaves ten sessions: seven
+  Discovery (Nov 27–Dec 7), three protected (Dec 8–10). The Dec 2
+  15:31:01 close is late, and Dec 3 has no rows. Both sessions stay
+  in the calendar. Expect 23 closes and 24 suspension flags including
+  warmup, no volumes or protected dates.
+- For #320/#321 reuse the checked projection above, not a second split.
+  Add `--label-from 2026-12-02 --horizon 1`: the input window stops at
+  the gap, not the next quote. Dec 7 as origin must fail. Neither case
+  produces an executable label. Pass only the isolated grant to researchers.
+- Run `scripts/test.sh tests/test_v2_etf_cycles.py tests/test_v2_etf_builds.py -q`
+  on macOS for the review fence, wrong grant/cache rejection, independent
+  names with shared projection, revision with an earlier listing, and
+  isolated read/write boundaries. No real local, online, manual or
+  Formal Validation result follows from this rehearsal.
