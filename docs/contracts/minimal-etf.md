@@ -161,3 +161,76 @@ On error check the reason, correct the package and verify its new digest.
 With the current checkout installed, run
 `scripts/test.sh tests/test_v2_minimal_etf.py tests/test_v2_acquire_daily.py -k minimal -q`
 for focused offline synthetic checks. Real local, online and human acceptance are separate.
+
+## ETF-only consumer handoff (#355)
+
+Use the installed operator commands above to produce **Minimal acquisition**
+version IDs, not manually imported packages, a catalog, a Selected Standard,
+a transient response or a receipt ID. No stock market request, key or new
+collector is needed. Check current caller/workspace, purpose, source terms,
+private retention and reuse rights independently **before every operation**.
+If unavailable or revoked, stop. A matching ID is not proof of current rights.
+The operator supplies the current non-secret archive reference and expected
+evidence kind. Never copy these examples' fixture grant to a real request.
+
+Continue the offline synthetic acquisition above with its `ws` and `version`:
+
+```bash
+handoff() {
+    prajna-data init-packs --workspace "$ws" --etf-symbols 511260 513300 518880 \
+        --start 2024-04-29 --end 2024-04-30 --expect-data-kind synthetic \
+        --archive-reference fixture-v1 "$@"
+}
+handoff --publish-etf "$version" --preview
+# After checking scope, gaps, units, clock basis and versions, use the returned plan_id:
+handoff --publish-etf "$version" --execute --confirm-private-archive "$plan_id"
+# Save the returned etf_handoff_version (not plan_id):
+handoff --etf-handoff-version "$etf_handoff_version" --offline
+```
+
+For two adjacent daily shards replace `--publish-etf "$version"` in **both**
+commands with `--publish-etf "$day1_version" "$day2_version"`, acquired separately
+for each day. A version may cover one or more selected funds. Select 1–16 funds
+and 1–64 distinct immutable Minimal versions (each ≤366 calendar days) with one
+source convention and grant. The plan binds the inclusive requested interval,
+funds, kind, reference and exact unordered set of IDs. Execute archives only the
+verified reference receipt. No price copies, silent acquisition, repair or new
+authority. Report the producer's initial transfer separately from exact reuse
+(`requests: 0`, `reused: true`); the handoff itself is always offline.
+
+- Overlapping windows for one fund, incompatible identities or calendars,
+  incorrect grants, source/kind changes and failed hashes are errors (exit 2).
+  Restore the exact authorized evidence or explicitly preview a replacement.
+  An old receipt never switches to a later version.
+- Uncovered calendar intervals by symbol, missing daily fields, or insufficient
+  settled observations yield `partial` (exit 3), gaps and no handoff ID. Only
+  authorized missing inputs should be acquired. A reported zero is not an
+  absent row; a status-only suspension is not a price. Inspect each shard's
+  `securities` and `etf_coverage`. The calendar is not a union of quote dates.
+- A successful publication pins the shards and their actual receipt clocks;
+  it does not establish historical availability, complete listing history,
+  decision readiness, formal eligibility or the joint Standard gate. Keep all
+  private reports local. For a separately authorized subset inspection use
+  `minimal-etf --version <daily-version-id> --symbol 513300`, not a narrowed
+  replay of the handoff.
+
+**Shared trusted consumer contract** for Build (#226) and incremental planning
+(#229), using the caller's independently approved roots and inputs:
+
+```python
+from prajna_core.data.etf_handoff import read_etf_handoff
+
+receipt = read_etf_handoff(
+    roots, etf_handoff_version, symbols=["511260", "513300", "518880"],
+    start="2024-04-29", end="2024-04-30",
+    expected_data_kind="synthetic", archive_reference="fixture-v1",
+)
+pins = [(s["version_id"], s["interval"], sorted(s["securities"])) for s in receipt["shards"]]
+```
+
+Revalidate the exact scope before using the chronological pins. The contract
+returns references and checked coverage, not a read grant or raw rows. Consumers
+must enforce their own field, time, purpose and projection limits; changes require
+a new immutable publication. The handoff neither builds a strategy nor scans
+for revisions. Run `scripts/test.sh tests/test_v2_etf_handoff.py -q` for
+synthetic cross-shard, authorization and corruption/recovery controls.

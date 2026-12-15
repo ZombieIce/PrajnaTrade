@@ -95,6 +95,8 @@ def check_local_origin(
 ) -> None:
     """Compare the manual operator's pins. This is not authentication or a license grant."""
     origin = manifest["source"], manifest["license"]["reference"]
+    if "quarantined" in (origin[0].casefold(), origin[1].casefold()):
+        raise ValueError("Quarantined input")
     synthetic = manifest["data_kind"] == "synthetic"
     if not synthetic and (origin[0].casefold() in _FIXTURE_SOURCES or origin[1].casefold() == "fixture-v1"):
         raise ValueError("A reserved synthetic fixture source or license cannot be used for real or replay data")
@@ -120,8 +122,6 @@ def check_publication_origin(meta, kind, plan=None):
     check_source_license(meta)
     package_instant(meta["collected_at"], "collected_at")
     source, grant = meta["source"], meta["license"]["reference"]
-    if "quarantined" in (source.casefold(), grant.casefold()):
-        raise ValueError("Quarantined input")
     check_local_origin(meta, plan["source"] if plan else source,
                        plan["license_reference"] if plan else grant, kind)
     if kind != "synthetic" and source.casefold() in {

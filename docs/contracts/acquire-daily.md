@@ -66,6 +66,9 @@ If unknown, too narrow, expired or incompatible with this immutable store,
 on execution. Neither value comes from an SDK response. This bounds a trusted
 operator's assertion to one plan; it cannot authenticate the grant or legal
 rights. No bundled real-data grant. No redistribution.
+An archive reference marked `quarantined` (case-insensitive) is not a
+grant. Both execution and offline replay reject it with
+`permission_rejected` before cache lookup or collection.
 
 On subsequent identical runs repeat the currently valid grant and exact
 scope. `--offline` instead of `--execute` refuses a miss without a network
@@ -273,8 +276,10 @@ refusal keeps its native failure classification. A reported rate/policy stop sti
 the source. An exact local archive conflict does not stop an independently
 eligible sibling. These limits add no source permission, decision readiness
 or new retry mode. Standalone CLI behavior is unchanged, and
-`init-packs --standard-source baostock-public-daily --execute` **still cannot
-start coordinated real transport**.
+coordinated real transport remains disabled by default. It requires a new
+[Standard plan](init-packs.md#prepare-a-governed-standard-source-plan)
+that explicitly selects `--standard-transport isolated-baostock` and
+an exact execution confirmation.
 
 
 ### Exit 2 diagnostics

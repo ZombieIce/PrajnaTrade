@@ -121,7 +121,17 @@ the raw JUnit skip message, text, arbitrary type or path in the receipt.
 Only the exact public IDs in the lane inventory may appear as skipped:
 the two missing-ML4T collection entries on base/macOS, and on Linux the
 two native-only cases, four explicit container tests and four fixed legacy
-ETF parameter combinations. No arbitrary parameters, other collection IDs,
+ETF parameter combinations. The non-isolation fast and ML4T lanes also
+check the eleven fixed synthetic cases in `test_v2_shared_pinned_sdk.py`
+whenever the module is in scope. If both the BaoStock module and distribution
+are absent, every case must have an exact `pytest.skip` / `missing_baostock`
+record. With the pinned extra installed, all eleven must pass. A partial set,
+a mixed outcome or an inconsistent installation blocks the receipt. The
+macOS isolation lane has no SDK exemption. A missing-extra receipt gives no
+SDK coverage. Release evidence still requires a separate installed
+`.[test,source]` run of the module using its synthetic transport.
+
+No arbitrary parameters, other collection IDs,
 empty, duplicate or overlapping passed/skipped IDs. Reject unsafe evidence
 without printing the offending skip ID in the receipt. Compare **by ID**, not
 execution order. Collection skips have no pytest type (`untyped`). These observations

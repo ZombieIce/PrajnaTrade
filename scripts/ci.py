@@ -210,6 +210,7 @@ LINUX_SKIPS = {
 
 MISSING_ML4T = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
 SKIP_REASONS = {
+    "could not import 'baostock': No module named 'baostock'": "missing_baostock",
     "macOS restricted Discovery required": "macos_discovery",
     "macOS bootstrap failure simulation": "macos_bootstrap",
     "Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.": "legacy_source",
@@ -516,8 +517,55 @@ PUBLIC_SKIPS = {name for name, _ in LINUX_SKIPS} | {
 }
 
 
-def verify_case_ids(lane, passing, skipped):
+# Non-isolation cases use pytest.importorskip inside the test, not at collection.
+# A missing optional extra must account for every case but cannot pass any of them.
+SDK_MODULE = "tests.test_v2_shared_pinned_sdk"
+SDK_CASES = {
+    f"{SDK_MODULE}::test_pinned_sdk_actual_operations_use_governed_transport_without_network[{params}]"
+    for params in (
+        "login-socket_timeout-0-login",
+        "query_trade_dates-socket_timeout-1-query_trade_dates",
+        "query_stock_basic-socket_timeout-2-query_stock_basic",
+        "continuation-socket_timeout-3-query_stock_basic",
+        "query_daily_history_k_AStock-socket_timeout-3-query_daily_history_k_AStock",
+        "logout-socket_timeout-4-logout",
+        "deadline_at_receive-timeout-1-query_trade_dates",
+        "extra_send-source_query_bound-1-query_trade_dates",
+        "login_policy-source_policy_stop-0-login",
+        "logout_policy-source_policy_stop-4-logout",
+        "None-None-4-logout",
+    )
+}
+
+
+def sdk_expectation(lane, paths):
+    path = "tests/test_v2_shared_pinned_sdk.py"
+    in_scope = path in paths if paths else Path(path).is_file()
+    if lane not in {"fast", "ml4t"} or not in_scope:
+        return None
+    present = importlib.util.find_spec("baostock") is not None
+    try:
+        version = importlib.metadata.version("baostock")
+    except importlib.metadata.PackageNotFoundError:
+        if not present:
+            return "missing"
+    else:
+        if present and version == "0.9.4":
+            return "installed"
+    raise SystemExit("inconsistent or unpinned optional SDK installation")
+
+
+def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
     allowed = set(PUBLIC_SKIPS) if lane in {"fast", "ml4t"} else set()
+    sdk_passed = {name for name in passing if name.startswith(SDK_MODULE + "::")}
+    if sdk_passed != (SDK_CASES if sdk == "installed" else set()):
+        raise SystemExit("unexpected or incomplete SDK pass evidence")
+    if sdk == "missing" and lane in {"fast", "ml4t"}:
+        if (not SDK_CASES.issubset(skipped) or len(details) != len(skipped)
+                or any(detail != ("pytest.skip", "missing_baostock")
+                       for name, detail in zip(skipped, details, strict=True) if name in SDK_CASES)):
+            raise SystemExit("unexpected or incomplete SDK skip evidence")
+        allowed.update(SDK_CASES)
     if lane in {"fast", "mac"}:
         allowed.update(f"::tests.test_{name}" for name in EXTRAS)
     if len(skipped) != len(set(skipped)) or not set(skipped) <= allowed:
@@ -531,6 +579,7 @@ def verify_case_ids(lane, passing, skipped):
 def run_tests(lane, decision):
     paths = decision["selected"] if decision["execute"] == "selected" else []
     marker = "isolation" if lane == "mac" else "not isolation"
+    sdk = sdk_expectation(lane, paths)
     audit = paths or (decision["selected"] if decision.get("eligible") else [])
     if audit:
         scope = expected_cases(lane, marker, audit)
@@ -578,7 +627,7 @@ def run_tests(lane, decision):
         raise SystemExit(code)
     if not passing:
         raise SystemExit("no passing tests")
-    verify_case_ids(lane, passing, skipped)
+    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
     if audit:
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     # A green job must exercise its distinguishing boundary, even on small PRs.

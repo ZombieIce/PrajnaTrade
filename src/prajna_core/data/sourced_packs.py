@@ -26,6 +26,8 @@ def add_options(command, once):
     origin.add_argument("--catalog", type=Path, action=once, help="Trusted local snapshot catalog")
     origin.add_argument("--source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
     origin.add_argument("--standard-source", choices=("baostock-public-daily", _SYNTHETIC), action=once)
+    command.add_argument("--standard-transport", choices=("isolated-baostock",), action=once,
+                         help="Select the isolated shared transport in a new Standard source plan")
     for name in ("stock-archive-reference", "etf-archive-reference", "stock-collection", "etf-price-version"):
         command.add_argument("--" + name, action=once)
     for name in ("query-budget", "source-time-budget"):
@@ -45,11 +47,13 @@ def add_options(command, once):
     origin.add_argument("--standard-version", action=once, help="Recheck a pinned reference pack offline")
     origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
     origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
+    origin.add_argument("--publish-etf", nargs="+", action=once, help="Publish verified Minimal ETF shard references")
+    origin.add_argument("--etf-handoff-version", action=once, help="Recheck a pinned ETF-only publication offline")
     origin.add_argument("--publish-standard", action=once, help="Verify a Selected Standard for bounded publication")
     origin.add_argument("--standard-handoff-version", action=once, help="Read a verified Standard handoff offline")
     origin.add_argument("--stock-reference", action=once, help="Review an approved stock reference with ETF prices")
     origin.add_argument("--selected-standard-version", action=once, help="Recheck the exact selected reference set")
-    command.add_argument("--etf-symbols", nargs="+", action=once, help="ETF codes for a Selected Standard inventory")
+    command.add_argument("--etf-symbols", nargs="+", action=once, help="ETF codes for an ETF handoff or Selected Standard inventory")
     command.add_argument("--etf-price-versions", nargs="+", action=once, help="Exact approved Minimal ETF prices")
     command.add_argument("--resume-history", action=once, help="Extend a verified inventory without fetching")
     command.add_argument("--share-event-versions", nargs="+", action=once)
@@ -255,13 +259,17 @@ def _range_receipt(data_root, report, board):
     return receipt
 
 
-def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None):
+def read_daily_range(roots, collection_id: str, *, allow_partial: bool = False, enclosing=None,
+                     expected_plan_id=None, expected_retention=None):
     """Trusted, read-only consumer seam. Never choose latest or accept partial by default."""
     stored = read_pack_receipt(roots.data, collection_id)
     try:
         plan = stored["plan"]
         if plan["source"] not in (_SYNTHETIC, "baostock-public-daily") or plan["market"] != "cn_main_board":
             raise ValueError("Not a Mainboard daily collection")
+        if ((expected_plan_id is not None and stored["plan_id"] != expected_plan_id)
+                or (expected_retention is not None and stored["retention"] != expected_retention)):
+            raise ValueError("Daily collection is outside the requested source plan or grant")
         args = Namespace(
             source=plan["source"], market=plan["market"], pack=["daily"],
             start=plan["interval"]["start"], end=plan["interval"]["end"],

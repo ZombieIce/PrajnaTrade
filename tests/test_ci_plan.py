@@ -26,7 +26,8 @@ def candidate(tmp_path):
     git(tmp_path, "init", "-q", "-b", "integration")
     (tmp_path / "tests").mkdir()
     for source in (ROOT / "tests").glob("test_*.py"):
-        (tmp_path / "tests" / source.name).touch()
+        if source.name != "test_v2_shared_pinned_sdk.py":  # Optional SDK has its own exact inventory.
+            (tmp_path / "tests" / source.name).touch()
     for name in ("README.md", ".github/skills/prajna-data/SKILL.md", "src/prajna_core/factor/trend.py", "src/prajna_core/data/indicators.py",
                  "src/prajna_core/universe/analysis.py", "src/prajna_core/contracts/data.py",
                  "src/prajna_core/adapters/decision_runtime.py", "src/prajna_core/workspace/storage.py",
@@ -436,6 +437,77 @@ def test_full_receipt_refuses_oversized_or_path_bearing_skip_ids(tmp_path, ids):
     assert result.returncode != 0 and "unsafe skip evidence" in result.stderr
     assert "/private/case" not in result.stdout and "private-message" not in result.stdout
     assert "passed_ids_sha256" not in result.stdout
+
+
+def test_fast_receipt_separates_optional_sdk_from_passing_cases():
+    import importlib.util
+
+    # Exercise the real public parameters, importorskip and xdist JUnit output.
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "fast"], cwd=ROOT,
+        env=exact_fixture_env(
+            GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_XDIST_AUTO_NUM_WORKERS="1",
+            PYTEST_ADDOPTS="tests/test_v2_shared_pinned_sdk.py "
+                           "tests/test_import_boundaries.py::test_repository_packages_respect_the_import_boundary",
+        ), text=True, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads(result.stdout.splitlines()[-1])
+    if importlib.util.find_spec("baostock") is None:
+        assert receipt["passed"] == 1 and len(set(receipt["skipped"])) == 11
+        assert receipt["skip_details"] == [["pytest.skip", "missing_baostock"]] * 11
+    else:
+        assert receipt["passed"] == 12 and not receipt["skipped"]
+
+
+@pytest.mark.parametrize("lane", ["fast", "ml4t"])
+def test_optional_sdk_receipt_requires_all_exact_cases_and_actual_absence(lane, monkeypatch):
+    import importlib.metadata
+    import runpy
+
+    ci = runpy.run_path(str(CI))
+    verify = ci["verify_case_ids"]
+    ids = sorted(ci["SDK_CASES"])
+    missing = ("pytest.skip", "missing_baostock")
+    details = [missing] * len(ids)
+    passed = ["tests.test_import_boundaries::test_boundary"]
+    assert ci["sdk_expectation"]("mac", []) is None
+    assert ci["sdk_expectation"](lane, ["tests/test_import_boundaries.py"]) is None
+    verify(lane, passed, [])
+
+    def absent(_package):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", absent)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: None)
+    assert ci["sdk_expectation"](lane, []) == "missing"
+    verify(lane, passed, ids, sdk="missing", details=details)
+    for bad_ids, bad_details in (
+        ([], []), (ids[1:], details[1:]), (ids * 2, details * 2), (ids, []),
+        (ids, [("pytest.xfail", missing[1])] + details[1:]),
+        (ids, [("pytest.skip", "unknown")] + details[1:]),
+        (ids[1:] + [ids[0] + "PRIVATE_CASE"], details),
+    ):
+        with pytest.raises(SystemExit) as error:
+            verify(lane, passed, bad_ids, sdk="missing", details=bad_details)
+        assert "PRIVATE_CASE" not in str(error.value)
+    for sdk in (None, "installed"):
+        with pytest.raises(SystemExit):
+            verify(lane, passed, ids, sdk=sdk, details=details)
+    with pytest.raises(SystemExit):
+        verify(lane, passed + ids, [], sdk="missing")
+    with pytest.raises(SystemExit):
+        verify(lane, passed + ids[1:], [], sdk="installed")
+    verify(lane, passed + ids, [], sdk="installed")
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "0.9.4")
+    with pytest.raises(SystemExit):
+        ci["sdk_expectation"](lane, [])
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _: object())
+    assert ci["sdk_expectation"](lane, []) == "installed"
+    monkeypatch.setattr(importlib.metadata, "version", lambda _: "other")
+    with pytest.raises(SystemExit):
+        ci["sdk_expectation"](lane, [])
 
 
 def test_redacted_types_do_not_turn_unknowns_into_exemptions():

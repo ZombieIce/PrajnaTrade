@@ -147,6 +147,61 @@ def test_exact_offline_invalid_input_does_not_hide_healthy_sibling_or_repair(tmp
     assert data_report(tmp_path, capsys, "storage", "space")["snapshot_sha256"] == snapshot
 
 
+@pytest.mark.parametrize("mismatch", ["grant", "span", "etf_selection"])
+def test_standard_checks_caller_scope_and_grants_before_opening_archive_payload(
+        tmp_path, capsys, captures, monkeypatch, mismatch):
+    from prajna_core.data import acquisition, market_versions
+
+    args, paths = captures
+    options = (*args, *FIXTURE_GRANTS)
+    plan = data_report(tmp_path, capsys, *options, "--preview")
+    saved = data_report(tmp_path, capsys, *options, "--execute", "--confirm-private-archive", plan["plan_id"],
+                        "--synthetic-sdk", *paths, code=3)
+    ids = ("--stock-collection", saved["packages"]["daily"]["collection_id"],
+           "--etf-price-version", saved["packages"]["etf"]["version_id"])
+    changes = list(options)
+    if mismatch == "grant":
+        for flag in ("--stock-archive-reference", "--etf-archive-reference"):
+            changes[changes.index(flag) + 1] = "FIXTURE-V1"
+    elif mismatch == "span":
+        changes[changes.index("--end") + 1] = "2024-04-29"
+    else:
+        changes.remove("518880")
+    seen = []
+    read, verify, checked = acquisition.archived_pack, market_versions._verify, market_versions._checked
+
+    def trace_source(root, fingerprint):
+        seen.append(("read", fingerprint))
+        return read(root, fingerprint)
+
+    def trace_payload(lake, group, fingerprint):
+        seen.append((group, fingerprint))
+        return verify(lake, group, fingerprint)
+
+    def trace_partition(lake, group, fingerprint):
+        if group in ("daily_sources", "daily_parquet", "daily_clocks"):
+            seen.append((group, fingerprint))
+        return checked(lake, group, fingerprint)
+
+    revised = data_report(tmp_path, capsys, *changes, "--preview")
+    with monkeypatch.context() as patch:
+        patch.setattr(acquisition, "archived_pack", trace_source)
+        patch.setattr(market_versions, "_verify", trace_payload)
+        patch.setattr(market_versions, "_checked", trace_partition)
+        result = data_report(tmp_path, capsys, *changes, "--offline", "--confirm-private-archive", revised["plan_id"],
+                             *ids, code=3)
+    assert result["requests"] == 0
+    assert result["packages"]["etf"]["reason"] == "exact_reference_not_verified"
+    if mismatch == "etf_selection":
+        assert result["packages"]["daily"]["collection_id"] == ids[1]
+        assert [fingerprint for kind, fingerprint in seen if kind == "read"] == [sha256(paths[0].read_bytes()).hexdigest()]
+        # The mismatched ETF must not be verified at the raw-object layer either.
+        assert sha256(paths[1].read_bytes()).hexdigest() not in [fingerprint for _, fingerprint in seen]
+    else:
+        assert result["packages"]["daily"]["reason"] == "exact_reference_not_verified"
+        assert not seen
+
+
 @pytest.mark.parametrize("flags", [("--query-budget", "0"), ("--source-time-budget", "181"),
                                    ("--stock-archive-reference", "fixture-v1"), ("--profile", "full")])
 def test_kind_and_limit_conflicts_fail_before_any_plan_or_write(tmp_path, capsys, flags):
@@ -183,10 +238,27 @@ def test_fixture_rejection_keeps_other_package_and_replays_only_corrected_input(
     assert recovered["requests"] == 0 and not recovered["standard_handoff_issued"]
 
 
-@pytest.mark.parametrize("blocked_package", ["daily", "etf"])
+@pytest.mark.parametrize(("blocked_package", "microsecond", "shared_prefix"), [
+    pytest.param("daily", 0, False, id="daily"),
+    pytest.param("etf", 0, False, id="etf"),
+    pytest.param("daily", 497, True, id="daily-shared-prefix"),
+    pytest.param("etf", 132, True, id="etf-shared-prefix"),
+])
 def test_package_archive_path_failure_does_not_skip_or_drop_healthy_sibling(
-    tmp_path, capsys, captures, blocked_package,
+    tmp_path, capsys, captures, monkeypatch, blocked_package, microsecond, shared_prefix,
 ):
+    from datetime import datetime
+
+    from prajna_core.data import acquisition
+
+    # Collection time contributes to the normalized object's hash. These fixture
+    # instants put it inside or outside the other package's raw capture shard.
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2025, 1, 15, 18, microsecond=microsecond, tzinfo=tz)
+
+    monkeypatch.setattr(acquisition, "datetime", FixedClock)
     args, paths = captures
     plan = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, "--preview")
     auth = ("--confirm-private-archive", plan["plan_id"])
@@ -199,23 +271,33 @@ def test_package_archive_path_failure_does_not_skip_or_drop_healthy_sibling(
     hashes = [sha256(file.read_bytes()).hexdigest() for file in paths]
     assert hashes[0][:2] != hashes[1][:2]
     blocked_hash = hashes[0] if blocked_package == "daily" else hashes[1]
-    conflict = directory / blocked_hash[:2]
-    conflict.write_text("not a directory and never reusable")
+    # Refuse only this capture: an invalid object, not an invalid shared shard.
+    conflict = directory / blocked_hash[:2] / blocked_hash
+    conflict.parent.mkdir(mode=0o700)
+    conflict.mkdir(mode=0o700)
+    witness = conflict / "witness"
+    witness.write_text("not a file and never reusable")
     result = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--execute",
                          "--synthetic-sdk", *paths, code=3)
     blocked = result["packages"][blocked_package]
     assert blocked["reason"] == "package_archive_unavailable" and not result["standard_handoff_issued"]
     assert blocked["recovery"] == "inspect_or_restore_exact_archive_evidence"
     assert not {"collection_id", "version_id"} & blocked.keys()
-    assert "Path conflict" not in str(result) and str(conflict) not in str(result)
-    assert conflict.read_text() == "not a directory and never reusable"
+    assert "Path conflict" not in str(result) and "Expected a private" not in str(result)
+    assert str(directory) not in str(result) and blocked_hash not in str(result)
+    assert witness.read_text() == "not a file and never reusable"
     other = "etf" if blocked_package == "daily" else "daily"
     field = "version_id" if other == "etf" else "collection_id"
     pinned = result["packages"][other][field]
+    version = pinned if other == "etf" else result["packages"]["daily"]["shards"][0]["version_id"]
+    normalized = data_report(tmp_path, capsys, "version", "--version", version)["package_sha256"]
+    assert (normalized[:2] == blocked_hash[:2]) is shared_prefix
+    assert sha256((directory / normalized[:2] / normalized).read_bytes()).hexdigest() == normalized
     switch = "--etf-price-version" if other == "etf" else "--stock-collection"
     replay = data_report(tmp_path, capsys, *args, *FIXTURE_GRANTS, *auth, "--offline", switch, pinned, code=3)
     assert replay["packages"][other][field] == pinned
     assert replay["packages"][blocked_package]["reason"] == "exact_reference_required"
+    assert result["requests"] == replay["requests"] == 0
 
 
 def test_package_archive_write_fault_is_bounded_but_programmer_assertion_is_not(tmp_path, capsys, captures, monkeypatch):

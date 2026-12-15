@@ -2,11 +2,12 @@
 
 import ast
 
-from prajna_core.contracts.schema import digest, number
+from prajna_core.contracts.schema import canonical_json, digest, number
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.factor.definitions import BUILTINS, instance
 from prajna_core.factor.operators import CALL_ARITY, ROLLING, apply_row, infer
 from prajna_core.factor.pair import PAIR_OPERATOR, pair_preview
+from prajna_core.factor.registry import checked_upstream
 from prajna_core.factor.sample import expression_column, expression_status
 from prajna_core.factor.shapes import CROSS_SECTION
 
@@ -28,16 +29,28 @@ def preview_coverage():
 
 
 class _Plan:
-    def __init__(self, resolution):
+    def __init__(self, resolution, nodes, indices, references):
         self.definition = resolution["definition"]
         self.parameters = resolution["parameters"]
-        self.nodes = []
+        self.nodes = nodes
+        self.indices = indices
+        self.references = references
+        self.used = set()
+        self.has_field = False
 
     def build(self, expr):
+        if isinstance(expr, ast.Name) and expr.id in self.references:
+            self.used.add(expr.id)
+            return self.references[expr.id]
         node = self.translate(expr)
-        if node not in self.nodes:
+        # Match calculation identity, not Python equality (1 == 1.0).
+        key = canonical_json(node)
+        if key not in self.indices:
+            if len(self.nodes) >= 512:
+                raise ValueError("Composite expression node limit exceeded")
+            self.indices[key] = len(self.nodes)
             self.nodes.append(node)
-        return self.nodes.index(node)
+        return self.indices[key]
 
     def operation(self, op, operands, window=None):
         args = [self.build(child) for child in operands]
@@ -51,6 +64,7 @@ class _Plan:
 
     def translate(self, expr):
         if isinstance(expr, ast.Name) and expr.id in self.definition["inputs"]:
+            self.has_field = True
             return {"op": "field", "name": expr.id, "history": 1, **self.definition["inputs"][expr.id]}
         if isinstance(expr, ast.Name) and expr.id in self.parameters:
             kind = self.definition["parameters"][expr.id]["type"]
@@ -92,10 +106,10 @@ def _parse(definition):
     if (definition["kind"] != "expression" or definition["output"]["shape"] != "Asset"
             or definition["price_basis"] != "raw" or definition["timing"] != "close"
             or definition["quality"] != "missing_with_reason"
-            or definition["dependencies"] != {"upstream": {}, "compute": {"expression": "1"}}):
-        raise ValueError("Expected standalone raw close Asset expression v1 with missing_with_reason")
-    if definition["parameters"].keys() & FIELDS.keys():
-        raise ValueError("Parameters may not shadow field names")
+            or definition["dependencies"]["compute"] != {"expression": "1"}):
+        raise ValueError("Expected raw close Asset expression v1 with missing_with_reason")
+    if (definition["parameters"].keys() | definition["dependencies"]["upstream"].keys()) & FIELDS.keys():
+        raise ValueError("Parameters and upstream symbols may not shadow field names")
     for name in definition["inputs"]:
         if "decision" not in FIELDS[name].uses:
             raise ValueError(f"Field unavailable at decision: {name}")
@@ -130,19 +144,18 @@ def _evaluate(plan, sample, status):
             for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
 
 
-def expression_preview(resolution, sample=None):
-    """Consume a trusted registry resolution, never an externally supplied execution plan."""
+def _compile(resolution, nodes, indices, roots, inputs):
     definition = resolution["definition"]
-    bound = instance(definition, resolution["parameters"])
-    if (digest(definition) != resolution["version"] or bound["calculation_id"] != resolution["calculation_id"]
-            or bound["parameters"] != resolution["parameters"]):
-        raise ValueError("Factor expression identity mismatch")
-    if definition["output"]["shape"] == "Pair":
-        return pair_preview(resolution, sample)
-    builder = _Plan(resolution)
-    root = builder.build(_parse(builder.definition))
-    nodes = builder.nodes
-    if not any(n["op"] == "field" for n in nodes):
+    for field, spec in definition["inputs"].items():
+        if inputs.setdefault(field, spec) != spec:
+            raise ValueError(f"Conflicting input types for {field}")
+    references = {name: roots[resolution["strategy_id"], name, pin]
+                  for name, pin in definition["dependencies"]["upstream"].items()}
+    builder = _Plan(resolution, nodes, indices, references)
+    root = builder.build(_parse(definition))
+    if builder.used != references.keys():
+        raise ValueError("Unused upstream binding")
+    if not (builder.has_field or builder.used):
         raise ValueError("Expression must reference an input field")
     computed, output = nodes[root], builder.definition["output"]
     widening = computed["type"] == "integer" and output["type"] == "number"
@@ -151,10 +164,33 @@ def expression_preview(resolution, sample=None):
     history = builder.definition["history"]
     if history != "infer" and history < computed["history"]:
         raise ValueError("Declared history shorter than inferred window")
-    plan = {"nodes": nodes, "root": root, "history": computed["history"]}
+    return root
+
+
+def expression_preview(resolution, sample=None, *, upstream=None):
+    """Consume a trusted registry resolution, never an externally supplied execution plan."""
+    definition = resolution["definition"]
+    bound = instance(definition, resolution["parameters"])
+    if (digest(definition) != resolution["version"] or bound["calculation_id"] != resolution["calculation_id"]
+            or bound["parameters"] != resolution["parameters"]):
+        raise ValueError("Factor expression identity mismatch")
+    graph = {}
+    if upstream or definition["dependencies"]["upstream"]:
+        graph = checked_upstream(resolution, upstream)
+    if definition["output"]["shape"] == "Pair":
+        return pair_preview(resolution, sample)
+    nodes, indices, roots, inputs = [], {}, {}, {}
+    for key, child in graph.items():
+        roots[key] = _compile(child, nodes, indices, roots, inputs)
+    root = _compile(resolution, nodes, indices, roots, inputs)
+    plan = {"nodes": nodes, "root": root, "history": nodes[root]["history"]}
+    if graph:
+        plan["inputs"] = inputs
+        plan["upstream"] = [{"owner": key[0], "symbol": key[1], "version": key[2], "root": roots[key],
+                             "calculation_id": child["calculation_id"]} for key, child in graph.items()]
     result = {"resolution": resolution, "scope": "synthetic", "data_kind": "synthetic",
               "plan": plan, "status": "planned"}
     if sample is not None:
-        status = expression_status(builder.definition, sample)
+        status = expression_status({"inputs": inputs}, sample)
         result.update(status="preview", rows=_evaluate(plan, sample, status))
     return result

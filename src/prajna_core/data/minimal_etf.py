@@ -50,7 +50,7 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
         columns={"calendar": None, "securities": None, "daily": ["date", "symbol", "volume"],
                  "status": ["date", "symbol", "suspended"]},
     )
-    result = _summarize(symbols, manifest["interval"]["start"], manifest["collected_at"], rows)
+    result = summarize_etfs(symbols, manifest["interval"]["start"], manifest["collected_at"], rows)
     return {
         **{k: manifest[k] for k in ("data_kind", "source", "license", "package_sha256", "interval",
                                     "collected_at", "price_basis", "units")},
@@ -61,7 +61,7 @@ def minimal_etf(data_root: Path, symbols: list[str], path: Path | None,
 
 def transient_etf_gaps(candidate: dict) -> dict:
     """Display coverage only, never raw values, listing records or an archival identity."""
-    report = _summarize(
+    report = summarize_etfs(
         candidate["securities"], min(candidate["calendar"]), candidate["collected_at"],
         transient_daily_rows(candidate),
     )
@@ -69,7 +69,7 @@ def transient_etf_gaps(candidate: dict) -> dict:
     return {symbol: {k: item[k] for k in fields} for symbol, item in report.items()}
 
 
-def _summarize(symbols, calendar_start, collected_at, rows):
+def summarize_etfs(symbols, calendar_start, collected_at, rows):
     _, bound = settlement_bound(collected_at)
     funds = {s["symbol"]: s for s in rows["securities"] if s["security_type"] == "etf"}
     if missing := set(symbols) - funds.keys():

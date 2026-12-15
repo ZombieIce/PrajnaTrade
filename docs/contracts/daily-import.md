@@ -52,6 +52,9 @@ package label and restating it on the command line cannot promote a fixture. Use
 abbreviation. A non-synthetic collection cannot postdate the operator clock.
 An unknown placeholder such as `unknown` or `unverified` is not a reference.
 The same rules apply to [minimal-etf file imports](minimal-etf.md).
+A source or license ID marked `quarantined` (case-insensitive) rejects the
+import before publication, even with matching pins. A rejection does not
+replace an existing version.
 
 The pins are checks, **not** proof of authenticity, independence or rights.
 The version binds the original package, not the invocation. No change to v1

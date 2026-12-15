@@ -774,13 +774,17 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     initialize = initialize_standard_plan
                 elif any(getattr(args, key) is not None for key in (
                     "stock_archive_reference", "etf_archive_reference", "stock_collection", "etf_price_version",
-                    "query_budget", "source_time_budget",
+                    "query_budget", "source_time_budget", "standard_transport",
                 )):
                     raise ValueError("Standard source options require --standard-source")
                 elif args.publish_standard is not None or args.standard_handoff_version is not None:
                     from prajna_core.data.standard_handoff import initialize_standard_handoff
 
                     initialize = initialize_standard_handoff
+                elif args.publish_etf is not None or args.etf_handoff_version is not None:
+                    from prajna_core.data.etf_handoff import initialize_etf_handoff
+
+                    initialize = initialize_etf_handoff
                 elif selection:
                     from prajna_core.data.standard_selection import initialize_selection
 
@@ -958,12 +962,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (ValueError, OSError, RuntimeError) as error:
-        if acquisition or (args.command == "init-packs" and args.source):
+        sourced_run = args.command == "init-packs" and (args.source or (
+            args.standard_source and args.standard_transport and args.execute
+        ))
+        if acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN
             if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
                 reason = error.issue
+        elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
+            from prajna_core.data.etf_handoff import ETFHandoffError
+
+            reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF scope, permission or evidence"
         else:
             reason = str(error)
         report = {"status": "error", "stage": args.command, "error": reason}

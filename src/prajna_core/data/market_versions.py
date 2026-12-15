@@ -182,15 +182,33 @@ def _partitions(rows: dict):
             yield name, None, records
 
 
-def _parquet(records: list[dict], data_kind: str) -> bytes:
+def _native_table(records: list[dict], data_kind: str) -> pa.Table:
     # Explicit nullable types: all-null flags and prices must not change their type.
     types = {"delisting_period": pa.bool_(), "st": pa.bool_(), "suspended": pa.bool_(), "volume": pa.int64(),
              "open_exchanges": pa.list_(pa.string())}
     schema = pa.schema([(name, types.get(name, pa.string())) for name in sorted(records[0])])
     schema = schema.with_metadata({"scope": "market_data_version", "data_kind": data_kind})
+    return pa.Table.from_pylist(records, schema=schema)
+
+
+def _parquet(records: list[dict], data_kind: str) -> bytes:
     buffer = pa.BufferOutputStream()
-    pq.write_table(pa.Table.from_pylist(records, schema=schema), buffer)
+    pq.write_table(_native_table(records, data_kind), buffer)
     return buffer.getvalue().to_pybytes()
+
+
+def verify_native_partitions(data_root: Path, manifest: dict, rows: dict) -> None:
+    """Match each original partition to its native rows; Parquet byte encodings may vary."""
+    lake = market_lake(data_root)
+    for part, (name, day, batch) in zip(manifest["partitions"], _partitions(rows), strict=True):
+        if (part["table"] != name or part["date"] != day
+                or type(part["count"]) is not int or part["count"] != len(batch)):
+            raise ValueError("Invalid native partition index")
+        raw = _checked(lake, "daily_parquet", part["sha256"])
+        actual = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=False)
+        expected = _native_table(batch, manifest["data_kind"])
+        if actual.schema.metadata != expected.schema.metadata or not actual.equals(expected):
+            raise ValueError("Partition does not match its native schema and evidence")
 
 
 def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
@@ -201,6 +219,14 @@ def _version_header(lake: Path, version_id: str) -> dict:
     manifest = json.loads(_checked(lake, "daily_versions", version_id))
     if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
             or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
+def read_daily_version_header(data_root: Path, version_id: str) -> dict:
+    """Read only daily metadata for authorization; never read a bound payload."""
+    manifest = _version_header(market_lake(data_root), version_id)
+    if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
         raise ValueError("Expected a daily market data version")
     return manifest
 
@@ -385,21 +411,34 @@ def _receipt_binding(data_root, request_id):
     return next(iter(matches), None)
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
-    """Verify the exact published handoff, not the latest or a new fetch."""
+def acquired_version_id(data_root: Path, request_id: str) -> str | None:
+    """Resolve the pinned acquisition binding without opening any payload."""
     version_ids = {item for group in ACQUISITION_BINDINGS
                    if (item := acquisition_link(data_root, group, request_id)) is not None}
     if len(version_ids) > 1:
         raise ValueError("Conflicting acquisition bindings; restore the exact evidence")
-    version_id = next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+    return next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Verify the exact published handoff, not the latest or a new fetch."""
+    version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
         return None
-    if not _object(market_lake(data_root), _key("daily_versions", version_id)).exists():
+    lake = market_lake(data_root)
+    if not _object(lake, _key("daily_versions", version_id)).exists():
         raise AcquisitionRejected(AcquisitionIssue.PUBLICATION_INCOMPLETE)
-    version = version_report(data_root, version_id)
-    if version.get("acquisition", {}).get("request_id") != request_id:
+    manifest = read_daily_version_header(data_root, version_id)
+    handoff = manifest.get("acquisition")
+    if not isinstance(handoff, dict) or handoff.get("request_id") != request_id:
         raise ValueError("Acquisition binding points to a different request")
-    return version
+    plan, license_info = handoff.get("plan"), manifest.get("license")
+    if (not isinstance(plan, dict) or not isinstance(license_info, dict)
+            or digest(plan) != handoff.get("plan_id")
+            or digest({"plan": plan, "license": license_info}) != request_id):
+        raise ValueError("Acquisition binding does not match its plan and grant")
+    _verify_payload(lake, manifest)
+    return _report(manifest, version_id)
 
 
 def _report(manifest: dict, version_id: str) -> dict:

@@ -131,6 +131,14 @@ verified private retention rights add `--archive-reference <license-id>
 `--offline` for exact reuse. Do not invent permissions or retry pauses.
 Pass a recorded version to `diagnose --version`; keep the report private.
 
+For a [fixed ETF-only handoff](../../../docs/contracts/minimal-etf.md#etf-only-consumer-handoff-355),
+use `init-packs --publish-etf <minimal-version> ... --preview` with exact
+`--etf-symbols`, `--start`, `--end`, `--expect-data-kind` and a currently
+verified `--archive-reference`. Stop on missing rights, conflicts or gaps.
+Only after approval replace preview with `--execute --confirm-private-archive <plan_id>`.
+With the same current scope and grant reopen `--etf-handoff-version <id> --offline`
+instead of publishing. No Mainboard, research grant or data transfer.
+
 Alternatively use `prajna-data minimal-etf --workspace <outer>
 --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must
@@ -206,12 +214,13 @@ research grant.
 To [prepare a no-catalog Standard source plan](../../../docs/contracts/init-packs.md#prepare-a-governed-standard-source-plan),
 preview `init-packs --standard-source baostock-public-daily --start ...
 --end ... --etf-symbols ...`. Separate verified stock and ETF grants change
-the confirmation. Reopen only the exact original collection/version with
-`--offline`, not a newer version. Real coordinated execution is unavailable;
-the integrated execution route is for explicitly pinned synthetic files only.
-Report the execution mode, observed requests versus reserved query allowance,
-and the stop/block reason. An unknown count is not zero. Use the existing
-standalone rules for any separately authorized access. This planner never
+the confirmation. A separately authorized real run needs a new preview with
+`--standard-transport isolated-baostock`, and the same transport and exact
+plan ID at execution. Do not run on unknown rights or zero-retention authority.
+Reopen only the exact original collection/version with `--offline`, not a
+newer version; no worker starts during preview or offline replay. Report the
+execution mode, observed requests versus reserved query allowance, and the
+stop/block reason. An unknown count is not zero. This planner never
 substitutes missing share evidence or publishes a Standard handoff.
 
 To [publish a verified Standard input handoff](../../../docs/contracts/init-packs.md#publish-verified-standard-input-references),

@@ -1,6 +1,7 @@
-"""A no-catalog Standard plan and exact replay. No coordinated real transport."""
+"""No-catalog Standard planning, governed acquisition and exact offline replay."""
 
 from argparse import Namespace
+from datetime import UTC, datetime
 
 from prajna_core.contracts.acquisition import AcquisitionRejected
 from prajna_core.contracts.acquisition_budget import SharedAcquisitionBudget
@@ -11,6 +12,7 @@ from prajna_core.data.acquisition import (
     plan_archive_permission,
     read_minimal_etf_handoff,
 )
+from prajna_core.data.daily_package import check_publication_origin
 from prajna_core.data.market_versions import (
     ConcurrentMarketAcquisition,
     MarketObjectIntegrityError,
@@ -26,6 +28,8 @@ from prajna_core.data.sourced_packs import (
 
 _SCOPE = "standard_acquisition_plan_v1"
 _FIXTURE = "synthetic-baostock-sdk"
+_REAL_SOURCE = "baostock-public-daily"
+_TRANSPORT = "isolated-baostock"
 _REAL_UNAVAILABLE = "real_shared_budget_execution_unavailable"
 
 
@@ -63,12 +67,21 @@ def _native_args(args):
 def _permission(report, grant):
     if grant is None:
         return None
-    return plan_archive_permission(
+    permission = plan_archive_permission(
         report, Namespace(archive_reference=grant, confirm_private_archive=report["plan_id"], mode="execute")
     )
+    check_publication_origin({
+        "source": report["plan"]["source"], "license": permission, "data_kind": report["data_kind"],
+        "collected_at": datetime.now(UTC).isoformat(),
+    }, report["data_kind"])
+    return permission
 
 
 def _plan(roots, args):
+    if args.standard_transport is not None and (
+        args.standard_source != _REAL_SOURCE or args.standard_transport != _TRANSPORT
+    ):
+        raise ValueError("The isolated Standard transport requires the real BaoStock daily source")
     stocks, etfs, fixtures = _native_args(args)
     # Both previews and both permission checks precede any execution or archive readback.
     stock = initialize_packs(roots, stocks, lambda _event: None)
@@ -84,9 +97,15 @@ def _plan(roots, args):
         "scope": _SCOPE, "source": args.standard_source, "interval": stock["plan"]["interval"],
         "etf_symbols": sorted(args.etf_symbols), "limits": _limits(args), "components": components,
     }
+    if args.standard_transport is not None:
+        if any(result["data_kind"] != "real" or result["plan"]["source"] != _REAL_SOURCE for result in (stock, etf)):
+            raise ValueError("Unexpected native source or evidence kind for the isolated Standard transport")
+        # Old previews have no transport authority. This key binds the new
+        # scope to the exact plan confirmation without rewriting old IDs.
+        plan["transport"] = args.standard_transport
     report = {
         "scope": _SCOPE, "status": "planned", "data_kind": stock["data_kind"], "plan": plan, "plan_id": digest(plan),
-        "requests": 0, "real_coordinated_execution_supported": False, "standard_handoff_issued": False,
+        "requests": 0, "real_coordinated_execution_supported": "transport" in plan, "standard_handoff_issued": False,
         "history_targets": {"mainboard": "2010-01-01", "etf": "listing", "shares": "listing_where_verified"},
         "profile_complete": False, "decision_ready": False, "formal_validation_eligible": False,
         "estimate": {
@@ -120,7 +139,8 @@ def _stock_report(result, identity=None):
     info["requests"] = result.get("requests", 0)
     # A stop after an earlier valid shard does not erase that immutable evidence.
     info["shards"] = [
-        {**{k: item[k] for k in ("status", "reason", "version_id", "requests", "attempts") if k in item},
+        {**{k: item[k] for k in ("status", "reason", "plan_id", "request_id", "version_id",
+                                "requests", "attempts", "reused") if k in item},
          **{k: item["coverage"][k] for k in ("first_observation", "available_through")
             if k in item.get("coverage", {})}}
         for item in result.get("packs", {}).get("daily", [])
@@ -131,7 +151,8 @@ def _stock_report(result, identity=None):
 
 
 def _etf_report(result):
-    info = {k: result[k] for k in ("status", "reason", "version_id", "securities", "attempts") if k in result}
+    info = {k: result[k] for k in ("status", "reason", "plan_id", "request_id", "version_id",
+                                  "securities", "attempts", "reused") if k in result}
     info["requests"] = result.get("requests", 0)
     fields = ("first_observation", "available_through", "missing_sessions", "field_cutoffs")
     return {**info, **{k: result["coverage"][k] for k in fields if k in result.get("coverage", {})}}
@@ -140,11 +161,12 @@ def _etf_report(result):
 def _offline(roots, key, identity, component, symbols):
     if identity is None:
         return _blocked("exact_reference_required")
+    expected = {"expected_plan_id": component["plan_id"], "expected_retention": component["archive"]}
     try:
         if key == "daily":
-            result = read_daily_range(roots, identity, allow_partial=True)
+            result = read_daily_range(roots, identity, allow_partial=True, **expected)
         else:
-            result = read_minimal_etf_handoff(roots, identity)
+            result = read_minimal_etf_handoff(roots, identity, **expected)
         if result["plan_id"] != component["plan_id"] or result["retention"] != component["archive"]:
             raise ValueError("Wrong source plan or grant")
         if key == "daily":
@@ -154,7 +176,7 @@ def _offline(roots, key, identity, component, symbols):
         return _blocked("exact_reference_not_verified")
 
 
-def _fixture_package(roots, key, native, emit, budget):
+def _execute_package(roots, key, native, emit, budget):
     before = budget.reserved_queries
 
     def rejected(reason):
@@ -190,6 +212,8 @@ def _execution_mode(args, report):
         and all(item["source"] == _FIXTURE for item in plan["components"].values())
     ):
         return "fixture_only"
+    if plan.get("transport") == _TRANSPORT:
+        return "governed_transport"
     return "external_disabled"
 
 
@@ -209,7 +233,7 @@ def initialize_standard_plan(roots, args, emit):
     )):
         raise ValueError("Use one Standard source plan and explicit package grants")
     if not (args.preview or args.execute or args.offline):
-        raise ValueError("Select Standard preview, fixture execution or offline verification")
+        raise ValueError("Select Standard preview, execution or offline verification")
     if not args.offline and any(v is not None for v in (args.stock_collection, args.etf_price_version)):
         raise ValueError("Pinned package references are only for offline verification")
     report, stocks, etfs = _plan(roots, args)
@@ -224,7 +248,7 @@ def initialize_standard_plan(roots, args, emit):
     context = {key: report[key] for key in ("scope", "data_kind", "plan_id")}
     emit({**context, "event": "estimate", **report["estimate"]})
     budget = None
-    if mode == "fixture_only":
+    if mode in ("fixture_only", "governed_transport"):
         limits = report["plan"]["limits"]
         budget = SharedAcquisitionBudget(limits["max_data_queries"], limits["max_seconds"])
     packages = {}
@@ -236,7 +260,7 @@ def initialize_standard_plan(roots, args, emit):
         elif mode == "offline_exact":
             result = _offline(roots, key, identity, component, args.etf_symbols)
         elif budget is not None:
-            result = _fixture_package(roots, key, native, emit, budget)
+            result = _execute_package(roots, key, native, emit, budget)
         else:
             result = _blocked(_REAL_UNAVAILABLE)
         packages[key] = result
