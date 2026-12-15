@@ -346,7 +346,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("directory", "Inspect historical main-board membership and status on one open day"),
                        ("import-membership", "Pin licensed whole-roster and industry snapshots"),
                        ("membership", "Intersect a historical index or classification with the main board"),
-                       ("build-daily", "Pin an operator read list over one daily market version"),
+                       ("build-daily", "Pin an operator read list over a daily version or an ETF handoff"),
                        ("read-build", "Read an operator daily Build or a narrower selection"),
                        ("cycle-daily", "Freeze a named research cycle over a daily Build"),
                        ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
@@ -514,7 +514,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if name in {"build-daily", "read-build", "cycle-daily"}:
             create = name == "build-daily"
             command.allow_abbrev = False
-            command.add_argument("--version" if create else "--build", action=_SingleSourceOption, required=True)
+            if create:
+                origin = command.add_mutually_exclusive_group(required=True)
+                origin.add_argument("--version", action=_SingleSourceOption)
+            else:
+                command.add_argument("--build", action=_SingleSourceOption, required=True)
+            if name != "cycle-daily":
+                (origin if create else command).add_argument("--etf-handoff-version", action=_SingleSourceOption)
+                command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption)
+                command.add_argument("--expect-data-kind", choices=("real", "synthetic"), action=_SingleSourceOption)
+                for key in ("archive-reference", "grant-start", "grant-end", "grant-as-of"):
+                    command.add_argument("--" + key, action=_SingleSourceOption)
+                for key in ("grant-symbols", "grant-fields"):
+                    command.add_argument("--" + key, nargs="+", action=_SingleSourceOption)
             if name == "cycle-daily":
                 command.add_argument("--warmup", type=int, action=_SingleSourceOption, help="Prior complete sessions")
                 command.add_argument("--signal-cutoff", action=_SingleSourceOption, help="Shanghai HH:MM (15:31)")
@@ -807,7 +819,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
                                  as_of=args.as_of)
-                if args.command == "build-daily":
+                if args.command != "cycle-daily" and any(getattr(args, key) is not None for key in (
+                    "etf_handoff_version", "purpose", "expect_data_kind", "archive_reference", "grant_start",
+                    "grant_end", "grant_as_of", "grant_symbols", "grant_fields",
+                )):
+                    from prajna_core.data.etf_builds import operate_etf_build
+
+                    report = operate_etf_build(roots, args, selection)
+                elif args.command == "build-daily":
                     report = build_daily(roots.data, args.version, **selection)
                 elif args.command == "cycle-daily":
                     from prajna_core.data.daily_cycles import freeze_daily_cycle
@@ -971,6 +990,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = AcquisitionIssue.UNKNOWN
             if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
                 reason = error.issue
+        elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
+            reason = "Invalid ETF Build scope, grant, cutoff or evidence"
         elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
             from prajna_core.data.etf_handoff import ETFHandoffError
 

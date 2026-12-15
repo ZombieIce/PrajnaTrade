@@ -650,9 +650,13 @@ def archive_build(data_root: Path, manifest: dict) -> str:
     return build_id
 
 
+ETF_BUILD_SCHEMA = "cn-etf-handoff-build-v1"
+
+
 def load_build(data_root: Path, build_id: str) -> dict:
     manifest = json.loads(_checked(market_lake(data_root), "daily_builds", build_id))
-    if manifest.get("schema") != "cn-daily-build-v1" or manifest.get("scope") != "daily_build":
+    if (not isinstance(manifest, dict) or manifest.get("schema") not in ("cn-daily-build-v1", ETF_BUILD_SCHEMA)
+            or manifest.get("scope") != "daily_build"):
         raise ValueError("Expected a daily Build")
     return manifest
 
