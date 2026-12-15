@@ -235,3 +235,85 @@ def test_legacy_review_still_replays_physical_same_day_symbol_shards(tmp_path, c
     assert "field_evidence" not in receipt
     assert data_report(tmp_path, capsys, "init-packs", "--etf-handoff-version", receipt["etf_handoff_version"],
                        *SCOPE, "--offline") == receipt
+
+
+def physical_request(acquisitions, *, end=END, references=None):
+    scope = (*SCOPE[:3], end, *SCOPE[4:])
+    refs = list(map(reference, acquisitions)) if references is None else references
+    args = ("init-packs", "--publish-etf", *(a["version_id"] for a in acquisitions),
+            *scope, *PURPOSE, "--etf-field-references", *refs)
+    return args, scope
+
+
+def test_field_publication_links_three_independent_native_shards_on_one_day(tmp_path, capsys):
+    acquisitions = [
+        acquire(tmp_path, capsys, [claim(code)], funds=(code,), start=DAY, end=DAY)
+        for code in FUNDS
+    ]
+    assert len({report["capture_sha256"] for report in acquisitions}) == 3
+    assert len({report["receipt_id"] for report in acquisitions}) == 3
+    assert len({report["field_evidence_id"] for report in acquisitions}) == 3
+    keyed = {a["version_id"]: a for a in acquisitions}
+    args, scope = physical_request(acquisitions, end=DAY)
+    preview = data_report(tmp_path, capsys, *args, "--preview")
+    reordered, _ = physical_request(acquisitions[::-1], end=DAY)
+    assert data_report(tmp_path, capsys, *reordered, "--preview")["plan_id"] == preview["plan_id"]
+    released = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", preview["plan_id"])
+    assert released["gaps"] == [] and released["requests"] == 0 and not released["decision_ready"]
+    assert len(released["shards"]) == 3
+    assert set(released["plan"]["versions"]) == set(keyed)
+    for raw, pinned in zip(released["shards"], released["field_evidence"], strict=True):
+        version = raw["version_id"]
+        assert raw["securities"].keys() == keyed[version]["securities"].keys()
+        assert raw["interval"] == {"start": DAY, "end": DAY}
+        assert pinned["version_id"] == version
+        assert pinned["receipt_id"] == keyed[version]["receipt_id"]
+        assert pinned["field_evidence_id"] == keyed[version]["field_evidence_id"]
+        assert pinned["system"]["received_at"] == keyed[version]["collected_at"]
+        assert pinned["grade_counts"] == {"L1": 1}
+    assert data_report(tmp_path, capsys, "init-packs", "--etf-handoff-version", released["etf_handoff_version"],
+                       *scope, *PURPOSE, "--offline") == released
+    missing, _ = physical_request(acquisitions[:-1], end=DAY)
+    incomplete = data_report(tmp_path, capsys, *missing, "--preview", code=3)
+    assert incomplete["gaps"] == [{"code": "uncovered_interval", "symbol": FUNDS[-1], "start": DAY, "end": DAY}]
+    assert "etf_handoff_version" not in incomplete
+
+    dupe, _ = physical_request([*acquisitions, acquisitions[0]], end=DAY)
+    assert "shards" not in data_report(tmp_path, capsys, *dupe, "--preview", code=2)
+    wrong = ":".join((acquisitions[0]["version_id"], acquisitions[1]["receipt_id"],
+                      acquisitions[0]["field_evidence_id"]))
+    mismatched, _ = physical_request(acquisitions, end=DAY, references=[wrong, *map(reference, acquisitions[1:])])
+    assert "shards" not in data_report(tmp_path, capsys, *mismatched, "--preview", code=2)
+
+
+def test_field_publication_links_independent_date_shards_without_refetch(tmp_path, capsys):
+    acquisitions = [
+        acquire(tmp_path, capsys, [claim(day=d)], start=d, end=d)
+        for d in (DAY, END)
+    ]
+    args, scope = physical_request(acquisitions[::-1])
+    preview = data_report(tmp_path, capsys, *args, "--preview")
+    released = data_report(tmp_path, capsys, *args, "--execute", "--confirm-private-archive", preview["plan_id"])
+    assert [r["interval"] for r in released["shards"]] == [{"start": d, "end": d} for d in (DAY, END)]
+    assert [r["field_evidence_id"] for r in released["field_evidence"]] == [
+        item["field_evidence_id"] for item in acquisitions
+    ]
+    read = ("init-packs", "--etf-handoff-version", released["etf_handoff_version"], *scope, *PURPOSE, "--offline")
+    assert data_report(tmp_path, capsys, *read) == released
+
+
+def test_same_day_symbol_overlap_and_conflicting_calendars_reject(tmp_path, capsys):
+    def closed_second_day(packet):
+        packet["calendar"]["rows"][1][1] = "0"
+        packet["bars"]["sh.518880"]["rows"].pop()
+
+    wrong_calendar = acquire(tmp_path, capsys, [claim("518880")], funds=("518880",), amend=closed_second_day)
+    other = acquire(tmp_path, capsys, [claim("511260")], funds=("511260", "513300"))
+    args, _ = physical_request([wrong_calendar, other])
+    conflict = data_report(tmp_path, capsys, *args, "--preview", code=2)
+    assert "Inconsistent ETF calendar" in conflict["error"] and "etf_handoff_version" not in conflict
+
+    third = acquire(tmp_path, capsys, [claim("518880")], funds=("518880",))
+    overlap, _ = physical_request([wrong_calendar, other, third])
+    rejected = data_report(tmp_path, capsys, *overlap, "--preview", code=2)
+    assert "overlapping ETF versions" in rejected["error"] and "etf_handoff_version" not in rejected

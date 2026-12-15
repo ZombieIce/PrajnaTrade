@@ -237,9 +237,10 @@ synthetic cross-shard, authorization and corruption/recovery controls.
 
 ### Three-ETF field-time rehearsal (#225, synthetic only)
 
-The existing Minimal synthetic SDK capture, for exactly 511260/513300/518880,
-can carry a synthetic `field_evidence` member next to its calendar, directory
-and bars. It remains part of the same preview/confirmed capture digest.
+A native Minimal synthetic SDK capture scoped to a nonempty subset of
+511260/513300/518880 can carry a synthetic `field_evidence` member next to
+its calendar, directory and bars. The entire three-ETF basket also works
+as one capture. It remains part of the same preview/confirmed capture digest.
 There is no extra input flag, trusted real-source claim, or research grant.
 Real SDK responses, other source scopes and ordinary imports do not support
 this member. Existing captures without it keep the old format and behavior.
@@ -307,6 +308,13 @@ handoff --etf-handoff-version "$etf_handoff_version" \
 The three IDs come from the same native synthetic Minimal acquisition (not
 from the ordinary import, Review Build, or an external JSON injection).
 Pass one triple per exact native version; order does not affect the plan.
+The basket can be represented by independently acquired native synthetic
+captures split by day and/or symbol. Each capture carries only its own
+calendar, directory, bars and field evidence; it has its own bound archive
+receipt and version. A complete handoff still requires the same outer three
+ETF codes and full date coverage per ticker. Missing ticker or date coverage
+returns a partial result. Same-symbol overlapping captures, discordant
+calendars and identities are rejected, not resolved by the latest capture.
 The same fixture archive reference, interval, and three ETF codes are
 required for offline readback. Do not resupply or substitute references on
 offline reads. The explicit purpose selects the new
