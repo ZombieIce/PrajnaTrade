@@ -851,3 +851,24 @@ def membership_source(data_root: Path, identity: str, *, verify_only=False) -> b
         _verify(lake, "universe_sources", identity)
         return None
     return _checked(lake, "universe_sources", identity)
+
+
+def discovery_pins(version: dict, sessions) -> dict:
+    """Index immutable per-date objects, recording absence separately from a missing file."""
+    pins = {day: {"daily": None, "status": None} for day in sorted(sessions)}
+    for part in version["partitions"]:
+        day, table = part["date"], part["table"]
+        if day in pins:
+            if table not in pins[day] or pins[day][table] is not None:
+                raise ValueError("Expected unique daily Discovery shard")
+            pins[day][table] = part
+    return pins
+
+
+def verify_projection_pins(data_root: Path, pins: dict, before_read) -> None:
+    """Recheck Discovery's backing partitions, not the unsplit original or held-out shards."""
+    lake = market_lake(data_root)
+    for day in pins.values():
+        for part in day.values():
+            if part is not None:
+                _verify_part(lake, part, before_read=before_read)

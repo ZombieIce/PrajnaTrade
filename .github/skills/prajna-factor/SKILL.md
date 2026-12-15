@@ -80,3 +80,10 @@ Only asof requires `--max-age-seconds N`. Report the Asset, Pair, Market
 or Matrix identities, actual units, price bases, timestamps and gaps.
 Do not promote a carried observation, a label or a retrospective value
 to a fresh decision input. This preview does not load market data.
+
+For an explicitly authorized [fixed synthetic first calculation](../../../docs/contracts/factor-fixed.md),
+use a named daily cycle and strategy-bound study. `authorize-fixed` only
+issues a grant; `evaluate-fixed` returns the computed value or missing
+reason. Keep the original context, expiry and L3 **仅探索** ceiling.
+Training proxies need separate registered synthetic opening evidence,
+`authorize-fit` and `fit-fixed`. Never use their results as decision fields.
