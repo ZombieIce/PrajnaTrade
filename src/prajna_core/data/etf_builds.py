@@ -10,7 +10,7 @@ from prajna_core.data.daily_builds import (
     read_build_manifest,
 )
 from prajna_core.data.daily_package import package_instant
-from prajna_core.data.etf_build_refs import etf_build_manifest, etf_shard_headers
+from prajna_core.data.etf_build_refs import check_etf_shard_cutoffs, etf_build_manifest
 from prajna_core.data.etf_handoff import read_etf_handoff
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.data.market_versions import (
@@ -65,14 +65,7 @@ def _check_receipts(root, stored, grant, selected, args):
             or plan["archive_reference"] != args.archive_reference or plan["interval"] != grant["interval"]
             or plan["etf_symbols"] != grant["universe"]["symbols"]):
         raise ValueError("Expected a recorded ETF input handoff")
-    ceiling = package_instant(grant["as_of"], "grant-as-of")
-    cutoff = package_instant(selected["as_of"], "as-of")
-    for meta, symbols, received in etf_shard_headers(root, stored):
-        interval = meta["interval"]
-        overlaps = (interval["start"] <= selected["end"] and selected["start"] <= interval["end"]
-                    and set(selected["symbols"]).intersection(symbols))
-        if received > ceiling or (overlaps and received > cutoff):
-            raise ValueError("Inconsistent or late ETF evidence")
+    check_etf_shard_cutoffs(root, stored, selected, grant_as_of=grant["as_of"])
 
 
 def operate_etf_build(roots, args, selection):

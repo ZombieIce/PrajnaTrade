@@ -76,7 +76,7 @@ def _check_etf_shard(shard, meta, symbols, received):
         raise ValueError("Inconsistent ETF coverage totals")
 
 
-def check_etf_build_link(build_id, build, receipt):
+def check_etf_build_link(root, build_id, build, receipt):
     """Check a read list against its own pinned handoff, never an operator grant."""
     if receipt["scope"] != "etf_input_handoff_v1" or receipt["status"] != "recorded":
         raise ValueError("Missing recorded ETF handoff for Build")
@@ -88,6 +88,7 @@ def check_etf_build_link(build_id, build, receipt):
     expected = etf_build_manifest({**receipt, "etf_handoff_version": build["version_id"]}, selected)
     if digest(expected) != build_id:
         raise ValueError("Inconsistent ETF Build reference")
+    check_etf_shard_cutoffs(root, receipt, selected)
 
 
 def etf_shard_headers(root, stored):
@@ -114,6 +115,19 @@ def etf_shard_headers(root, stored):
         yield meta, symbols, received
     if order != sorted(set(order)):
         raise ValueError("Expected ETF shards in native publication order")
+
+
+def check_etf_shard_cutoffs(root, stored, selected, *, grant_as_of=None):
+    """Reject late native receipts before payload access, applying a grant ceiling only on reads."""
+    ceiling = None if grant_as_of is None else package_instant(grant_as_of, "grant-as-of")
+    cutoff = package_instant(selected["as_of"], "as-of")
+    symbols = set(selected["symbols"])
+    for meta, native_symbols, received in etf_shard_headers(root, stored):
+        interval = meta["interval"]
+        overlaps = (interval["start"] <= selected["end"] and selected["start"] <= interval["end"]
+                    and symbols.intersection(native_symbols))
+        if (ceiling is not None and received > ceiling) or (overlaps and received > cutoff):
+            raise ValueError("Inconsistent or late ETF evidence")
 
 
 def check_etf_handoff_links(root, stored):

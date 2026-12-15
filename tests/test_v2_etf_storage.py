@@ -95,6 +95,9 @@ def test_external_copies_preserve_both_pins_but_never_transfer_authority(tmp_pat
     destination = tmp_path / "new-workspace"
     destination.mkdir()
     restored = tmp_path / "restored"
+    bad = data_report(destination, capsys, "storage", "restore", "--data-root", restored,
+                      "--from", backup, "--sha256", "0" * 64, code=2)
+    assert bad["error"] == "Backup snapshot SHA-256 mismatch" and not restored.exists()
     data_report(destination, capsys, "storage", "restore", "--data-root", restored,
                 "--from", backup, "--sha256", before["snapshot_sha256"])
     for path in (moved, restored):
@@ -124,3 +127,44 @@ def test_missing_second_shard_evidence_blocks_restore_without_replacing_old_data
     assert not target.exists()
     data_report(tmp_path, capsys, "storage", "space", "--data-root", backup, code=2)
     data_report(tmp_path, capsys, "read-build", "--build", build, *authority(receipt))
+
+
+def test_migration_rejects_selected_late_shard_before_opening_payload(tmp_path, capsys, pinned, monkeypatch):
+    from prajna_core.data.market_versions import archive_build, load_build
+
+    receipt, valid = pinned
+    data = tmp_path / "PrajnaData"
+    earlier, later = sorted(shard["collected_at"] for shard in receipt["shards"])
+    assert earlier < later
+    late = archive_build(data, {**load_build(data, valid), "as_of": earlier})
+    target = tmp_path / "late"
+    with no_payload(monkeypatch):
+        build = data_report(tmp_path, capsys, *build_request(receipt, *FUNDS, cutoff=earlier),
+                            *authority(receipt), code=2)
+        read = data_report(tmp_path, capsys, "read-build", "--build", late, *authority(receipt), code=2)
+        migrate = data_report(tmp_path, capsys, "storage", "migrate", "--to", target, code=2)
+    assert build["error"] == read["error"] == "Invalid ETF Build scope, grant, cutoff or evidence"
+    assert migrate["error"] == "Inconsistent or late ETF evidence"
+    assert not target.exists()
+    data_report(tmp_path, capsys, "read-build", "--build", valid, *authority(receipt))
+
+
+@pytest.mark.parametrize("separation", ["dates", "symbols"])
+def test_migration_accepts_later_shard_outside_selected_window_or_symbols(tmp_path, capsys, separation):
+    if separation == "dates":
+        a = acquire(tmp_path, capsys, FIRST, FIRST)
+        b = acquire(tmp_path, capsys, LAST, LAST)
+    else:
+        a = acquire(tmp_path, capsys, FIRST, LAST, symbols=FUNDS[:1])
+        b = acquire(tmp_path, capsys, FIRST, LAST, symbols=FUNDS[1:])
+    receipt = publish(tmp_path, capsys, a, b)
+    times = {shard["version_id"]: shard["collected_at"] for shard in receipt["shards"]}
+    assert times[a] < times[b]
+    selected_end = FIRST if separation == "dates" else LAST
+    build = data_report(tmp_path, capsys, "build-daily", "--symbols", FUNDS[0], "--fields", "etf_close",
+                        "--start", FIRST, "--end", selected_end, "--as-of", times[a], *authority(receipt))
+    read = ("read-build", "--build", build["build_id"], *authority(receipt))
+    before = data_report(tmp_path, capsys, *read)
+    target = tmp_path / "moved"
+    data_report(tmp_path, capsys, "storage", "migrate", "--to", target)
+    assert data_report(tmp_path, capsys, *read, "--data-root", target) == before
