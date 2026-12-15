@@ -534,6 +534,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if create:
                 origin = command.add_mutually_exclusive_group(required=True)
                 origin.add_argument("--version", action=_SingleSourceOption)
+                command.add_argument("--cycle-reference", action="store_true",
+                                     help="Register a synthetic research-cycle reference without market reads")
             else:
                 command.add_argument("--build", action=_SingleSourceOption, required=True)
             if name != "cycle-daily":
@@ -859,6 +861,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     "etf_handoff_version", "purpose", "expect_data_kind", "archive_reference", "grant_start",
                     "grant_end", "grant_as_of", "grant_symbols", "grant_fields",
                 ))
+                if args.command == "build-daily" and args.cycle_reference and args.research_grant is None:
+                    raise ValueError("Cycle reference requires a synthetic ETF research grant")
                 if args.command != "cycle-daily" and args.research_grant is not None:
                     from prajna_core.data.etf_research_builds import operate_research_build
 

@@ -1,12 +1,14 @@
 """Scoped operator read lists over one published native ETF evidence release."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline
 from prajna_core.data.etf_handoff import read_field_handoff_headers
+from prajna_core.data.etf_research_cycle_plan import checked_calendar, scoped_sessions
 from prajna_core.data.etf_research_grants import ResearchBuildError, permitted, record_grant, revoke
 from prajna_core.data.market_versions import (
     ETF_RESEARCH_BUILD_SCHEMA,
@@ -149,48 +151,101 @@ def _read_cells(root, requests, checkpoint):
                 values.append({**fact, "value": value})
     return values
 
-def operate_research_build(roots, args, selection):
-    key = args.research_grant
+@dataclass(frozen=True)
+class ETFResearchAccess:
+    """Trusted authenticated operator context; never sent to a research worker."""
+
+    roots: object
+    key: str
+    grant: dict
+    stored: dict
+    headers: dict
+    receipts: dict
+    deadline: object
+
+    def checkpoint(self):
+        if permitted(self.roots, self.key, source_deadline=self.deadline) != self.grant:
+            raise ResearchBuildError("ETF research authorization changed")
+
+    def selection(self, frozen, **requested):
+        return daily_selection(_bounds(frozen), **requested)
+
+    def assess(self, selected):
+        return _assess(self.stored, self.receipts, selected, self.grant)
+
+    def manifest(self, selected, *, cycle_reference=False):
+        body = _manifest(self.grant, self.key, selected, self.stored)
+        return {**body, "cycle_reference_only": True} if cycle_reference else body
+
+    def read_build(self, build_id, *, cycle_reference=False):
+        self.checkpoint()
+        saved = read_build_manifest(self.roots.data, build_id)
+        if (saved["schema"] != ETF_RESEARCH_BUILD_SCHEMA or saved["grant_id"] != self.key
+                or saved["workspace_ref"] != self.grant["workspace_ref"] or saved["purpose"] != self.grant["purpose"]
+                or saved["version_id"] != self.grant["version_id"]):
+            raise ResearchBuildError("Build is not authorized by this exact research grant")
+        frozen = self.selection(self.grant["selection"], **saved["selection"])
+        manifest = self.manifest(frozen, cycle_reference=cycle_reference)
+        if saved != manifest or digest(manifest) != build_id:
+            raise ResearchBuildError("Research Build does not match the requested read type or pinned evidence")
+        return manifest
+
+    def eligible_objects(self, admitted):
+        return _selected_objects(admitted, self.headers, self.receipts)
+
+    def materialize(self, objects):
+        self.checkpoint()
+        values = _read_cells(self.roots.data, objects, self.checkpoint)
+        self.checkpoint()
+        return values
+
+
+def authorize_research_access(roots, key):
     grant = permitted(roots, key)
 
-    def authority(source_deadline=None):
-        if permitted(roots, key, source_deadline=source_deadline) != grant:
+    def authority():
+        if permitted(roots, key) != grant:
             raise ResearchBuildError("ETF research authorization changed")
 
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
-    deadline = evidence_deadline(receipts.values())
+    access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()))
+    access.checkpoint()
+    return access
 
-    def checkpoint():
-        authority(deadline)
 
-    checkpoint()
+def _register_cycle_reference(access, selected):
+    manifest = access.manifest(selected, cycle_reference=True)
+    calendar = checked_calendar(access.stored, access.headers)
+    for day in scoped_sessions(calendar, selected):
+        admitted, _ = access.assess({**selected, "start": day, "end": day})
+        if admitted:
+            build_id = archive_build(access.roots.data, manifest, before_write=access.checkpoint)
+            return {**manifest, "status": "recorded", "build_id": build_id}
+    access.checkpoint()
+    return {**manifest, "status": "partial", "reason": "no_qualified_observation"}
+
+
+def operate_research_build(roots, args, selection):
+    access = authorize_research_access(roots, args.research_grant)
     create = args.command == "build-daily"
-    if not create:
-        saved = read_build_manifest(roots.data, args.build)
-        if (saved["schema"] != ETF_RESEARCH_BUILD_SCHEMA or saved["grant_id"] != key
-                or saved["workspace_ref"] != grant["workspace_ref"] or saved["purpose"] != grant["purpose"]
-                or saved["version_id"] != grant["version_id"]):
-            raise ResearchBuildError("Build is not authorized by this exact research grant")
-        frozen = daily_selection(_bounds(grant["selection"]), **saved["selection"])
+    if create:
+        selected = access.selection(access.grant["selection"], **selection)
+        if args.cycle_reference:
+            return _register_cycle_reference(access, selected)
+        manifest = access.manifest(selected)
     else:
-        frozen = daily_selection(_bounds(grant["selection"]), **selection)
-    selected = daily_selection(_bounds(frozen), **selection)
-
-    manifest = _manifest(grant, key, frozen, stored)
-    if not create and (saved != manifest or digest(manifest) != args.build):
-        raise ResearchBuildError("Research Build does not match its pinned evidence")
-    admitted, gaps = _assess(stored, receipts, selected, grant)
-    checkpoint()
+        manifest = access.read_build(args.build)
+        selected = access.selection(manifest["selection"], **selection)
+    admitted, gaps = access.assess(selected)
+    access.checkpoint()
     if not admitted:
         return {**manifest, "status": "partial", "reason": "no_qualified_observation",
                 "selection": selected, "gaps": gaps}
-    requests = _selected_objects(admitted, headers, receipts)
-    values = _read_cells(roots.data, requests, checkpoint)
-    checkpoint()
+    values = access.materialize(access.eligible_objects(admitted))
     if create:
-        build_id = archive_build(roots.data, manifest, before_write=checkpoint)
+        build_id = archive_build(roots.data, manifest, before_write=access.checkpoint)
         return {**manifest, "status": "recorded", "build_id": build_id, "gaps": gaps}
     return {**manifest, "scope": "etf_research_build_read_v1", "status": "completed", "selection": selected,
             "observations": values, "gaps": gaps}
