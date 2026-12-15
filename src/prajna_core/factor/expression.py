@@ -2,7 +2,7 @@
 
 import ast
 
-from prajna_core.contracts.schema import digest, number
+from prajna_core.contracts.schema import canonical_json, digest, number
 from prajna_core.data.field_catalog import FIELDS
 from prajna_core.factor.definitions import BUILTINS, instance
 from prajna_core.factor.operators import CALL_ARITY, ROLLING, apply_row, infer
@@ -29,10 +29,11 @@ def preview_coverage():
 
 
 class _Plan:
-    def __init__(self, resolution, nodes, references):
+    def __init__(self, resolution, nodes, indices, references):
         self.definition = resolution["definition"]
         self.parameters = resolution["parameters"]
         self.nodes = nodes
+        self.indices = indices
         self.references = references
         self.used = set()
         self.has_field = False
@@ -42,11 +43,14 @@ class _Plan:
             self.used.add(expr.id)
             return self.references[expr.id]
         node = self.translate(expr)
-        if node not in self.nodes:
+        # Match calculation identity, not Python equality (1 == 1.0).
+        key = canonical_json(node)
+        if key not in self.indices:
             if len(self.nodes) >= 512:
                 raise ValueError("Composite expression node limit exceeded")
+            self.indices[key] = len(self.nodes)
             self.nodes.append(node)
-        return self.nodes.index(node)
+        return self.indices[key]
 
     def operation(self, op, operands, window=None):
         args = [self.build(child) for child in operands]
@@ -140,14 +144,14 @@ def _evaluate(plan, sample, status):
             for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
 
 
-def _compile(resolution, nodes, roots, inputs):
+def _compile(resolution, nodes, indices, roots, inputs):
     definition = resolution["definition"]
     for field, spec in definition["inputs"].items():
         if inputs.setdefault(field, spec) != spec:
             raise ValueError(f"Conflicting input types for {field}")
     references = {name: roots[resolution["strategy_id"], name, pin]
                   for name, pin in definition["dependencies"]["upstream"].items()}
-    builder = _Plan(resolution, nodes, references)
+    builder = _Plan(resolution, nodes, indices, references)
     root = builder.build(_parse(definition))
     if builder.used != references.keys():
         raise ValueError("Unused upstream binding")
@@ -175,10 +179,10 @@ def expression_preview(resolution, sample=None, *, upstream=None):
         graph = checked_upstream(resolution, upstream)
     if definition["output"]["shape"] == "Pair":
         return pair_preview(resolution, sample)
-    nodes, roots, inputs = [], {}, {}
+    nodes, indices, roots, inputs = [], {}, {}, {}
     for key, child in graph.items():
-        roots[key] = _compile(child, nodes, roots, inputs)
-    root = _compile(resolution, nodes, roots, inputs)
+        roots[key] = _compile(child, nodes, indices, roots, inputs)
+    root = _compile(resolution, nodes, indices, roots, inputs)
     plan = {"nodes": nodes, "root": root, "history": nodes[root]["history"]}
     if graph:
         plan["inputs"] = inputs

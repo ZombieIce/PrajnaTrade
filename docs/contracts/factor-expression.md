@@ -61,6 +61,8 @@ different, older version is not a graph cycle. No implicit latest lookup.
   Map the supplied columns by those names, not by order. The preview shares
   structurally identical typed operations on the same sample and axis;
   field names, bound values, windows and input nodes distinguish computations.
+  Node identity follows canonical JSON: even for a `number` parameter,
+  `1` and `1.0` are distinct because their arithmetic can differ.
   There is no reuse between calls or across data versions.
 - Only synthetic raw close-time Asset inputs on one axis are supported.
   Formal first evaluation with an authorized cycle belongs to #321.
