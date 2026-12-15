@@ -170,13 +170,18 @@ def test_protected_checks_and_no_event_path_filter():
         workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
         triggers = workflow[True]  # YAML 1.1 "on"
         assert triggers == {"pull_request": None, "push": {"branches": ["main"]}}
-        if filename == "tests.yml":
-            assert workflow["concurrency"] == {
-                "group": "tests-${{ github.workflow }}-${{ github.ref }}",
-                "cancel-in-progress": True,
-            }
-        else:
-            assert "concurrency" not in workflow
+        # Protect both queued and running fixed candidates from supersession.
+        assert workflow["concurrency"] == {
+            "group": (
+                "${{ github.workflow }}-${{ github.event_name == 'pull_request' && "
+                "github.base_ref == 'codex/issue-218-v2' && github.run_attempt == '1' && "
+                "github.event.pull_request.number && github.event.pull_request.labels && "
+                "!contains(github.event.pull_request.labels.*.name, 'ci:full') && "
+                "format('pr-{0}', github.event.pull_request.number) || "
+                "format('run-{0}-{1}', github.run_id, github.run_attempt) }}"
+            ),
+            "cancel-in-progress": True,
+        }
         assert workflow["permissions"] == {"contents": "read"}
         for job in workflow["jobs"].values():
             assert "if" not in job
