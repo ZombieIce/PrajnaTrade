@@ -320,11 +320,10 @@ def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, ca
     refused = operator(*legacy_args, "--end", SESSIONS[5], code=2, workspace=other)
     assert refused == operator(*legacy_args, "--start", "2024-03-29", code=2, workspace=other)
     assert refused == {"status": "error", "stage": "cycle-daily", "error": "Selection outside daily Build"}
-    refused = operator("bind", "--universe", "one", "--version", universe, "--name", "legacy-membership",
-                       "--build", legacy, *scope, code=2, program="prajna-universe", workspace=other)
-    assert refused == operator("export", "--name", "missing", "--cycle", "0" * 64, *scope,
-                               code=2, program="prajna-universe", workspace=other)
-    assert refused == {"status": "blocked", "error": "Unavailable or unauthorized Discovery membership"}
+    bind = ("bind", "--universe", "one", "--version", universe, "--name", "legacy-membership", *scope)
+    refused = operator(*bind, "--build", legacy, code=2, program="prajna-universe", workspace=other)
+    ordinary = operator(*bind, "--build", build, code=2, program="prajna-universe", workspace=other)
+    assert refused == ordinary == {"status": "blocked", "error": "Membership outside authorized Build"}
     command = project_args(cycle, grant)
     operator(*command, code=87, blocked_group="daily_parquet")
     got = operator(*command, allowed=wanted)

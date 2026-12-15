@@ -8,6 +8,7 @@ from prajna_core.contracts.data import DateRange
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.capital import checked_capital_history, read_local_evidence
 from prajna_core.data.daily_builds import (
+    DailyBuildScopeError,
     daily_selection,
     read_build_manifest,
     verify_daily_selection,
@@ -53,16 +54,16 @@ def _entries(data, rule, by_symbol):
         for entry in history_rows(raw, rule["format"], rule["collected_at"]):
             row = by_symbol.get(entry["symbol"])
             if not row or entry["exchange"] != row["exchange"]:
-                raise ValueError("Membership identity outside authorized Build")
+                raise DailyBuildScopeError("Membership identity outside authorized Build")
             if (entry["effective_from"] < row["listing"] or
                     (row["delisting"] and entry["effective_from"] >= row["delisting"])):
-                raise ValueError("Membership starts outside listed interval")
+                raise DailyBuildScopeError("Membership starts outside listed interval")
             yield entry
         return
     if rule["type"] == "fixed":
         selected = rule["symbols"]
         if not set(selected) <= by_symbol.keys():
-            raise ValueError("Fixed identity outside authorized Build")
+            raise DailyBuildScopeError("Fixed identity outside authorized Build")
     else:
         board = {"cn_main_board": "main", "cn_etf": "etf", "cn_all": None}[rule["market"]]
         selected = [s for s, r in by_symbol.items() if board is None or r["board"] == board]
@@ -247,7 +248,7 @@ def _bind_locked(roots, lake, native, definition, universe, version, name, build
         if needs_cap:
             explicit.add("close")
         if not explicit.issubset(build["fields"]):
-            raise ValueError("Condition outside authorized Build")
+            raise DailyBuildScopeError("Condition outside authorized Build")
         flags = set().union(*(step.get("exclude", []) for step in steps))
         grant["selection"]["fields"] = sorted(explicit | flags.intersection(build["fields"]))
     if plan_policy_json is not None:
@@ -255,7 +256,7 @@ def _bind_locked(roots, lake, native, definition, universe, version, name, build
         grant["plan_fields"] = sorted({"st", "suspended", "delisting_period"} & set(build["fields"]))
         for schedule in grant["plan_policy"].values():
             if isinstance(schedule, dict) and "event" in schedule and schedule["event"] not in grant["plan_fields"]:
-                raise ValueError("Planning event requires authorized status in Build")
+                raise DailyBuildScopeError("Planning event requires authorized status in Build")
     if industry_snapshot is not None:
         load_snapshots(roots.data, industry_snapshot, build["data_kind"])
         grant["industry_snapshot"] = industry_snapshot

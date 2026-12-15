@@ -494,6 +494,7 @@ def test_cross_lane_preflight_protects_entire_source_and_nonintersecting_lanes_w
     separate = legacy_fixture(tmp_path, capsys, "2024-05-01", "2024-05-10")
     invoke = universe_cli(capsys)
     universe = invoke(tmp_path, "create", "--universe", "one", "--symbols", "511260")["version"]
+    outside = invoke(tmp_path, "create", "--universe", "one", "--symbols", "513300")["version"]
     publication, _ = synthetic_release(tmp_path, capsys)
     grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
     build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
@@ -505,7 +506,14 @@ def test_cross_lane_preflight_protects_entire_source_and_nonintersecting_lanes_w
         denied_universe = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
                                  "--name", "outside-universe", "--build", overlap, code=2)
         assert refused == {"status": "error", "stage": "cycle-daily", "error": "Selection outside daily Build"}
-        assert denied_universe == {"status": "blocked", "error": "Unavailable or unauthorized Discovery membership"}
+
+    # Ordinary fixed membership is outside this independent Build, with no
+    # shared-boundary collision.  Compare the same bind command's refusal.
+    before = _cycle_references(tmp_path)
+    ordinary = invoke(tmp_path, "bind", "--universe", "one", "--version", outside,
+                      "--name", "outside-universe", "--build", separate, code=2)
+    assert ordinary == denied_universe == {"status": "blocked", "error": "Membership outside authorized Build"}
+    assert _cycle_references(tmp_path) == before
 
     # These independent legacy candidates stop before the first native
     # protected session. Their pure plans would newly protect native D.
