@@ -11,6 +11,7 @@ from prajna_core.data.acquisition import (
     plan_archive_permission,
     verify_minimal_capture,
 )
+from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.daily_package import check_publication_origin, decode_daily
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
@@ -188,15 +189,44 @@ def _compose(roots, plan):
             "calendar_sha256": digest(calendar), "shards": shards}
 
 
+def _stored_plan(roots, version, selection):
+    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
+    plan = _plan(stored["plan"]["versions"], selection)
+    if stored["scope"] != _SCOPE or stored["plan"] != plan or stored["plan_id"] != digest(plan):
+        raise ETFHandoffError("ETF grant or scope does not match the requested handoff")
+    return plan
+
+
+def preflight_etf_increment(roots, version, *, through, additions, as_of, **scope):
+    """Validate every source header before payload access. Returns only IDs, never read authority."""
+    validate_market_roots(roots)
+    selection = _selection(**scope)
+    now, bound = settlement_bound(as_of)
+    end = selection["interval"]["end"]
+    if not end <= session(through, "through") <= bound:
+        raise ETFHandoffError("Extend only to an authorized settled date")
+    base = _stored_plan(roots, version, selection)
+    target = {**selection, "interval": DateRange(selection["interval"]["start"], through).to_json()}
+    plan = _plan([*base["versions"], *additions], target)
+    pins = []
+    for key in plan["versions"]:
+        pin = _preflight(roots, key, selection if key in base["versions"] else target)
+        if key in additions and pin.start <= end:
+            raise ETFHandoffError("Overlapping ETF updates and corrections require a separate verified replacement")
+        collected, settled = settlement_bound(pin.meta["collected_at"])
+        if collected > now or pin.end > settled:
+            raise ETFHandoffError("ETF evidence is outside the authorized clock")
+        pins.append(pin)
+    _holes(plan, sorted(pins))
+    return plan["versions"]
+
+
 def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference):
     """Verify the complete externally authorized selection; not a query or field grant."""
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
-    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
     try:
-        plan = _plan(stored["plan"]["versions"], selection)
-        if stored["scope"] != _SCOPE or stored["plan"] != plan or stored["plan_id"] != digest(plan):
-            raise ETFHandoffError("ETF grant or scope does not match the requested handoff")
+        plan = _stored_plan(roots, version, selection)
         expected = _compose(roots, plan)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")

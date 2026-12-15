@@ -458,8 +458,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 add_options(command, _SingleSourceOption)
             else:
-                command.add_argument("--catalog", type=Path, required=True, action=_SingleSourceOption,
-                                     help="Trusted local snapshot catalog")
+                from prajna_core.data.etf_increment import add_options
+
+                add_options(command, _SingleSourceOption)
             command.add_argument("--collector-port", type=int, action=_SingleSourceOption,
                                  help="Opt in to an independent collector on 127.0.0.1")
             command.add_argument("--timeout", type=float, action=_SingleSourceOption,
@@ -619,6 +620,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     args = parser.parse_args(argv)
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
+        if args.command == "update-packs":
+            from prajna_core.data.etf_increment import check_options
+
+            check_options(args)
         if args.command not in {"calendar", "diagnose", "financials"}:
             roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
         if args.command == "diagnose":
@@ -755,6 +760,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
 
                 acquire = acquire_selected_etfs if args.command == "minimal-etf" else acquire_daily
                 report = acquire(roots, args)
+            elif args.command == "update-packs" and args.etf_handoff:
+                from prajna_core.data.etf_increment import update_etf
+
+                report = update_etf(roots, args)
             elif args.command in {"update-packs", "update-jobs"}:
                 from prajna_core.data.update_jobs import manage_updates
 
@@ -971,6 +980,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = AcquisitionIssue.UNKNOWN
             if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
                 reason = error.issue
+        elif args.command == "update-packs" and args.etf_handoff:
+            from prajna_core.data.etf_handoff import ETFHandoffError
+
+            reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF update scope, clock or evidence"
         elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
             from prajna_core.data.etf_handoff import ETFHandoffError
 

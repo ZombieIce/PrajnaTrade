@@ -175,3 +175,71 @@ Run `scripts/test.sh tests/test_v2_update_packs.py -q` for synthetic
 examples including concurrent subscribers, a killed CLI worker, a local
 loopback collector and recovery. No external source, OS wake integration,
 real-data coverage or Validation is certified by these tests.
+
+## Offline Minimal ETF handoff updates
+
+The catalog above updates one market version. For the
+[ETF-only handoff](minimal-etf.md#etf-only-consumer-handoff-355), use
+`--etf-handoff` **instead of** `--catalog`. The existing operator command
+can audit and extend those references without re-importing history,
+copying prices, contacting a provider or granting research access.
+Independently confirm the current caller, workspace, maintenance purpose,
+source, full base scope, new interval, private archive and reuse rights
+before each operation. Stop on unknown or revoked rights. Neither receipt
+nor plan ID grants permission.
+
+Continue the **synthetic** Minimal example with the original
+`etf_handoff_version` and the current authorized receipt clock. Pin
+`as_of` once for the preview and execution. Set it no earlier than collection
+of all inputs, not to a simulated historical decision time.
+
+```bash
+as_of=$(python -c 'from datetime import datetime, UTC; print(datetime.now(UTC).isoformat())')
+audit_etf() {
+    prajna-data update-packs --workspace "$ws" --pack etf --etf-handoff \
+        --base "$etf_handoff_version" --etf-symbols 511260 513300 518880 \
+        --start 2024-04-29 --end 2024-04-30 --as-of "$as_of" \
+        --expect-data-kind synthetic --archive-reference fixture-v1 "$@"
+}
+audit_etf --through 2024-04-30 --preview
+# Exact hit: verify the selection first; use this update's plan_id.
+audit_etf --through 2024-04-30 --execute --confirm-private-archive "$plan_id"
+audit_etf --through 2024-04-30 --recheck 2024-04-29 2024-04-29 --preview
+# Without new pins: exit 3 with uncovered calendar ranges, not current coverage.
+audit_etf --through 2024-05-06 --preview
+```
+
+- `--start` and `--end` must match the immutable base exactly. The
+  inclusive `--through` cannot precede its end or exceed the Shanghai
+  settlement bound. A shorter authorized target is not a latest-data claim.
+  Audit all original fields (unadjusted OHLC, previous close, quantity,
+  amount, suspension) against the original evidence. Plan five prior open
+  sessions, 20 across a month or with `--monthly`; `--recheck START END`
+  selects settled base sessions only, with no extension. The integrity
+  check still covers every authorized shard. No supplier revision scan
+  is implied (`revision_scan: not_supported`).
+- For an extension, separately use `minimal-etf` for **only** the authorized
+  missing calendar ranges and funds (including closed dates). Report any
+  actual transfer separately. Use the resulting original version IDs as
+  `--add-versions ID ...` on both preview and execute; pin a new clock
+  after those receipts. Check the plan, then confirm its exact digest.
+  Do not mix in collector, scheduling, trigger, queue or catalog options.
+  Publication verifies the entire new selection with the same 64-shard,
+  grant, source, field, calendar and identity rules as the original handoff.
+- Partial evidence exits 3 with gaps; check field counts and
+  `missing_quotes` (excludes reported suspensions). Replace incomplete
+  **candidate** shards, not previously published history. A corrupt base,
+  wrong scope or overlap exits 2. Never append corrections. Where needed,
+  separately verify a complete non-overlapping replacement via `init-packs`.
+  No corrected-history lineage or retroactive availability is inferred.
+- Execute returns an immutable maintenance `receipt_id` and the existing
+  or new `etf_handoff_version`. Only the latter goes to the handoff reader
+  with its exact new scope. The old scope and version still replay.
+  Repeating the identical plan reuses both IDs, with zero market requests.
+  This is not a catalog revision-impact receipt, Build or research grant.
+
+Run `scripts/test.sh tests/test_v2_etf_increment.py tests/test_v2_etf_handoff.py tests/test_v2_update_packs.py -q`.
+The synthetic cases cover 1/3/5/50 sessions, cross-month extension, denials,
+partial results, reruns and backup references. Real local and online evidence,
+human review, and the broader Standard market, listing and late-revision
+cases remain separate.
