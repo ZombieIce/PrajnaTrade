@@ -184,6 +184,9 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             if receipt.get("scope") == "etf_input_handoff_v1":
                 check_etf_handoff_links(root, receipt)
                 ids.update(receipt["plan"]["versions"])
+            if receipt.get("scope") == "etf_increment_v1":
+                require("pack_receipts", receipt["plan"]["base"])
+                require("pack_receipts", receipt["etf_handoff_version"])
             if receipt.get("scope") == "standard_input_handoff_v1":
                 plan = receipt["plan"]
                 require("pack_receipts", plan["selected_standard"])

@@ -25,6 +25,12 @@ def _sessions(calendar, bound):
     return [day for day, opened in sorted(calendar.items()) if opened and day <= bound]
 
 
+def audit_window(prior, cursor, latest, monthly):
+    """Select the same trading-session sample for catalog and Minimal handoff updates."""
+    expanded = monthly or latest[:7] != prior[max(cursor - 1, 0)][:7]
+    return ("monthly" if expanded else "daily"), prior[max(0, cursor - (20 if expanded else 5)):cursor]
+
+
 def _trailing_gap(base, before, calendar, prior):
     """Do not treat an initializer's calendar as a successful update cursor.
 
@@ -214,9 +220,7 @@ def update_pack(root, args, *, checkpoint=None):
         sessions = _sessions(calendar, bound)
         cursor = _trailing_gap(base, before, old, prior)
         catch_up = sessions[cursor:]
-        monthly = args.monthly or sessions[-1][:7] != prior[max(cursor - 1, 0)][:7]
-        mode = "monthly" if monthly else "daily"
-        audit = prior[max(0, cursor - (20 if monthly else 5)) : cursor]
+        mode, audit = audit_window(prior, cursor, sessions[-1], args.monthly)
         start, end = (audit or catch_up)[0], sessions[-1]
         watermark = end
     report.update(
