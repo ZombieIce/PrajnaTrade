@@ -393,13 +393,18 @@ def _receipt_binding(data_root, request_id):
     return next(iter(matches), None)
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
-    """Verify the exact published handoff, not the latest or a new fetch."""
+def acquired_version_id(data_root: Path, request_id: str) -> str | None:
+    """Resolve the pinned acquisition binding without opening any payload."""
     version_ids = {item for group in ACQUISITION_BINDINGS
                    if (item := acquisition_link(data_root, group, request_id)) is not None}
     if len(version_ids) > 1:
         raise ValueError("Conflicting acquisition bindings; restore the exact evidence")
-    version_id = next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+    return next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
+
+
+def acquired_version(data_root: Path, request_id: str) -> dict | None:
+    """Verify the exact published handoff, not the latest or a new fetch."""
+    version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
         return None
     lake = market_lake(data_root)

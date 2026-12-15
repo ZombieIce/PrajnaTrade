@@ -51,6 +51,11 @@ def _latest(row, name, clocks, instants):
 
 def _audit_daily(root, version_id, kind, gaps):
     meta, rows = read_market_version(root, version_id, with_clocks=True, use_threads=False)
+    return audit_daily_rows(meta, rows, version_id, kind, gaps)
+
+
+def audit_daily_rows(meta, rows, version_id, kind, gaps):
+    """Check the verified daily partitions with their field clocks for input handoff."""
     if meta["price_basis"] != "unadjusted" or meta["units"] != daily_units({kind}):
         raise ValueError("Unexpected daily price basis or units")
     fields = _PRICE + (("turnover",) if kind == "stock" else ())

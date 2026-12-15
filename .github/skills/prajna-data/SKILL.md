@@ -131,6 +131,14 @@ verified private retention rights add `--archive-reference <license-id>
 `--offline` for exact reuse. Do not invent permissions or retry pauses.
 Pass a recorded version to `diagnose --version`; keep the report private.
 
+For a [fixed ETF-only handoff](../../../docs/contracts/minimal-etf.md#etf-only-consumer-handoff-355),
+use `init-packs --publish-etf <minimal-version> ... --preview` with exact
+`--etf-symbols`, `--start`, `--end`, `--expect-data-kind` and a currently
+verified `--archive-reference`. Stop on missing rights, conflicts or gaps.
+Only after approval replace preview with `--execute --confirm-private-archive <plan_id>`.
+With the same current scope and grant reopen `--etf-handoff-version <id> --offline`
+instead of publishing. No Mainboard, research grant or data transfer.
+
 Alternatively use `prajna-data minimal-etf --workspace <outer>
 --symbol 511260 --file <package.json> --sha256 <digest>`. Repeat
 `--symbol` for every requested ETF; the licensed single-source file must

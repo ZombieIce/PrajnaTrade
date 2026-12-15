@@ -162,6 +162,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 accepted.add(require("pack_receipts", receipt["approval_id"]))
             if receipt.get("scope") == "membership_publication_v1":
                 require("universe_sources", receipt["snapshot_id"])
+            if receipt.get("scope") == "etf_input_handoff_v1":
+                ids.update(receipt["plan"]["versions"])
             if receipt.get("scope") == "standard_input_handoff_v1":
                 plan = receipt["plan"]
                 require("pack_receipts", plan["selected_standard"])
