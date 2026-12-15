@@ -66,5 +66,3 @@ scripts/test.sh full   # 完整测试套件
 - **领域术语表：** [GLOSSARY.md](GLOSSARY.md)
 - **编码规范与测试指南：** [CODING_STANDARDS.md](CODING_STANDARDS.md) · [docs/agents/testing.md](docs/agents/testing.md)
 - **冻结的 V1 参考：** [Legacy V1 CLI 手册](docs/legacy-v1-cli.md) · [Legacy V1 模块地图](docs/agents/architecture.md)
-
-<!-- Isolated #327 supersession control -->
