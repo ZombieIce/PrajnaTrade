@@ -126,7 +126,7 @@ def test_cycle_compatible_fields_reuse_frozen_days_while_shift_rejects_without_d
         shift_grant = data_report(tmp_path, capsys, *grant_args(shifted))["grant_id"]
         shift_build = data_report(tmp_path, capsys, *registration(shift_grant))["build_id"]
         refused = data_report(tmp_path, capsys, *cycle_args(shift_build, shift_grant, name="shift", warmup=0), code=2)
-        assert "protected" in refused["error"]
+        assert refused == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
         assert original["cycle_id"] not in json.dumps(refused) and SESSIONS[10] not in json.dumps(refused)
 
         # Independently owned approval in a shared data store cannot bypass
@@ -255,11 +255,11 @@ def test_review_build_is_not_a_native_cycle_reference(tmp_path, capsys, monkeypa
         assert "cycle_id" not in denied and "validation_boundary" not in denied
 
 
-def _native_references(path):
+def _cycle_references(path):
     lake = path / "PrajnaData" / "market_data"
     return {
         file.relative_to(lake): file.read_bytes()
-        for group in (lake / "daily_cycles" / "native-etf", lake / "daily_projections")
+        for group in (lake / "daily_cycles", lake / "daily_projections", lake / "universe_sources")
         for file in group.rglob("*") if file.is_file()
     }
 
@@ -275,15 +275,15 @@ def test_new_validation_cannot_invalidate_already_authorized_discovery(tmp_path,
     grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
     build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
     original = data_report(tmp_path, capsys, *cycle_args(build, grant))
-    reference = _native_references(tmp_path)
+    reference = _cycle_references(tmp_path)
     with no_payload(monkeypatch):
         # New development ends before any earlier Validation, but the new
         # Validation would absorb two already-visible earlier sessions.
         refused = data_report(tmp_path, capsys, *cycle_args(build, grant, name="reverse"),
                               "--end", SESSIONS[7], code=2)
-        assert "protected" in refused["error"]
+        assert refused == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
         assert SESSIONS[6] not in json.dumps(refused) and original["cycle_id"] not in json.dumps(refused)
-    assert reference == _native_references(tmp_path)
+    assert reference == _cycle_references(tmp_path)
     got = data_report(tmp_path, capsys, *project_args(original, grant))
     assert got["dev_calendar"] == SESSIONS[3:10]
 
@@ -334,7 +334,7 @@ def test_double_deadline_at_final_atomic_commit_leaves_no_reference(tmp_path, ca
         publication, expires=end if deadline == "grant" else "2099-01-01T00:00:00+08:00",
     ))["grant_id"]
     build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
-    reference = _native_references(tmp_path)
+    reference = _cycle_references(tmp_path)
     canonical = research_cycles.canonical_json
     reached = []
 
@@ -353,7 +353,7 @@ def test_double_deadline_at_final_atomic_commit_leaves_no_reference(tmp_path, ca
     monkeypatch.setattr(research_cycles, "canonical_json", serialize)
     refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
     assert reached and "dev_snapshot_id" not in refused
-    assert reference == _native_references(tmp_path)
+    assert reference == _cycle_references(tmp_path)
 
 
 def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, capsys, monkeypatch):
@@ -504,18 +504,17 @@ def test_cross_lane_preflight_protects_entire_source_and_nonintersecting_lanes_w
                               "--end", SESSIONS[5], code=2)
         denied_universe = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
                                  "--name", "outside-universe", "--build", overlap, code=2)
-        assert "protected" in refused["error"] and refused["error"] == denied_universe["error"]
+        assert refused == {"status": "error", "stage": "cycle-daily", "error": "Selection outside daily Build"}
+        assert denied_universe == {"status": "blocked", "error": "Unavailable or unauthorized Discovery membership"}
 
     # These independent legacy candidates stop before the first native
     # protected session. Their pure plans would newly protect native D.
-    before = _native_references(tmp_path)
-    for operation in (
-        lambda: data_report(tmp_path, capsys, "cycle-daily", "--name", "reverse-legacy", "--build", reverse, code=2),
-        lambda: invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
-                       "--name", "reverse-universe", "--build", reverse, code=2),
-    ):
-        assert "protected" in operation()["error"]
-        assert _native_references(tmp_path) == before
+    before = _cycle_references(tmp_path)
+    denied = data_report(tmp_path, capsys, "cycle-daily", "--name", "reverse-legacy", "--build", reverse, code=2)
+    assert denied == refused and _cycle_references(tmp_path) == before
+    denied = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
+                    "--name", "reverse-universe", "--build", reverse, code=2)
+    assert denied == denied_universe and _cycle_references(tmp_path) == before
 
     plain = data_report(tmp_path, capsys, "cycle-daily", "--name", "independent-old", "--build", separate)
     bound = invoke(tmp_path, "bind", "--universe", "one", "--version", universe,
@@ -537,11 +536,11 @@ def test_new_native_validation_cannot_block_existing_legacy_read_scope(tmp_path,
     publication, _ = synthetic_release(tmp_path, capsys)
     grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
     build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
-    before = _native_references(tmp_path)
+    before = _cycle_references(tmp_path)
     with no_payload(monkeypatch):
         refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
-        assert "protected" in refused["error"]
-    assert _native_references(tmp_path) == before
+        assert refused == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
+    assert _cycle_references(tmp_path) == before
 
 
 def test_resigning_same_owner_scope_counts_overlap_without_exposing_other_cycles(tmp_path, capsys, monkeypatch):
@@ -583,13 +582,13 @@ def test_native_declaration_respects_legacy_physical_replay_beyond_its_read_list
     publication, _ = synthetic_release(tmp_path, capsys)
     grant = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
     build = data_report(tmp_path, capsys, *registration(grant))["build_id"]
-    before = _native_references(tmp_path)
+    before = _cycle_references(tmp_path)
     with no_payload(monkeypatch):
         # The proposed split has no date overlap with the old cycle, but
         # it would bar the legacy reader's still-required source checksum.
         refused = data_report(tmp_path, capsys, *cycle_args(build, grant), code=2)
-        assert "protected" in refused["error"]
-    assert _native_references(tmp_path) == before
+        assert refused == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
+    assert _cycle_references(tmp_path) == before
 
 
 def test_concurrent_revocation_linearizes_after_an_already_authorized_projection(tmp_path, capsys, monkeypatch):

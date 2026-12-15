@@ -50,7 +50,7 @@ def _axis(auth):
 
 def _protect(days, protected):
     if protected.intersection(days):
-        raise ResearchBuildError("ETF cycle request overlaps protected sessions")
+        raise CycleProtectionError("ETF cycle request overlaps protected sessions")
 
 
 def _protect_new(data_root, schedule, native, legacy):
@@ -58,7 +58,7 @@ def _protect_new(data_root, schedule, native, legacy):
         check_shared_cycle_schedule(schedule, native + legacy)
         protect_legacy_replay(data_root, legacy, schedule["validation"])
     except CycleProtectionError:
-        raise ResearchBuildError("ETF cycle request overlaps protected sessions") from None
+        raise CycleProtectionError("ETF cycle request overlaps protected sessions") from None
 
 
 def _admitted_for_day(access, selection, day, protected):

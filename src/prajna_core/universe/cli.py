@@ -8,6 +8,7 @@ from pathlib import Path
 import pyarrow as pa
 
 from prajna_core.data.cli import SingleSourceOption
+from prajna_core.data.daily_cycles import CycleProtectionError
 from prajna_core.universe.analysis import analyze_universe
 from prajna_core.universe.cycles import bind_universe, export_universe
 from prajna_core.universe.definitions import create_definition, read_definition
@@ -107,7 +108,8 @@ def main(argv=None):
         else:
             report = read_definition(roots, args.universe, args.version)
     except (OSError, ValueError, RuntimeError, csv.Error, pa.ArrowException) as error:
-        reason = "Unavailable or unauthorized Discovery membership" if args.command in ("export", "analyze", "assess", "plan") else str(error)
+        restricted = isinstance(error, CycleProtectionError) or args.command in ("export", "analyze", "assess", "plan")
+        reason = "Unavailable or unauthorized Discovery membership" if restricted else str(error)
         print(json.dumps({"status": "blocked", "error": reason}))
         return 2
     print(json.dumps(report, sort_keys=True))

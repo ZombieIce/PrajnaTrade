@@ -654,6 +654,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
+    if args.command == "project-daily" and args.research_grant is None:
+        unsupported = [
+            word
+            for key in ("symbols", "fields", "start", "end")
+            if (value := getattr(args, key)) is not None
+            for word in ("--" + key, *(value if isinstance(value, list) else (value,)))
+        ]
+        if unsupported:
+            parser.error("unrecognized arguments: " + " ".join(unsupported))
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command == "update-packs":
@@ -860,8 +869,6 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 else:
                     from prajna_core.data.daily_cycles import read_daily_projection
 
-                    if any(value is not None for value in options.values()):
-                        raise ValueError("Projection selection requires a native ETF research grant")
                     report = read_daily_projection(
                         roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
                     )
@@ -1069,6 +1076,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.etf_research_grants import ResearchBuildError
 
             reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"
+        elif args.command == "cycle-daily":
+            from prajna_core.data.daily_cycles import CycleProtectionError
+
+            # Do not distinguish shared protection from an ordinary scope refusal.
+            reason = "Selection outside daily Build" if isinstance(error, CycleProtectionError) else str(error)
         elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
             reason = "Invalid ETF Build scope, grant, cutoff or evidence"
         elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):

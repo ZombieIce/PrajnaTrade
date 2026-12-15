@@ -59,14 +59,14 @@ sys.addaudithook(audit_denial)
 @pytest.fixture
 def operator(tmp_path):
     ws = tmp_path.resolve()
-    entry = Path(sys.executable).with_name("prajna-data")
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
     env.update(offline_env(ws))
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
-               blocked_group=None):
+               blocked_group=None, program="prajna-data", workspace=ws):
+        entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
         if code != 0 or allowed is not None:
@@ -76,8 +76,8 @@ def operator(tmp_path):
         current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
         current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
         run = subprocess.run(
-            [entry, options[0], "--workspace", str(ws), *map(str, options[1:])],
-            cwd=ws, env=current, capture_output=True, text=True, timeout=60,
+            [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
+            cwd=workspace, env=current, capture_output=True, text=True, timeout=60,
         )
         if shanghai_day is not None and datetime.now(SHANGHAI).date().isoformat() != shanghai_day:
             # The child may correctly accept yesterday after midnight.
@@ -92,7 +92,10 @@ def operator(tmp_path):
             return None
         report = json.loads(run.stdout)
         if code == 2:
-            assert report["status"] == "error" and report["stage"] == options[0]
+            if program == "prajna-data":
+                assert report["status"] == "error" and report["stage"] == options[0]
+            else:
+                assert report["status"] == "blocked"
             assert not {"rows", "build_id", "cycle_id", "dev_snapshot_id", "validation"} & report.keys()
             assert str(ws) not in run.stdout
         return report
@@ -285,6 +288,13 @@ def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, ca
     # Native synthetic production/initial publication is a separate phase from
     # authorized research I/O, before any protected boundary is chosen.
     legacy = legacy_fixture(tmp_path, capsys, START, END)
+    other = tmp_path / "legacy-owner"
+    other.mkdir(mode=0o700)
+    shared_data = tmp_path / "PrajnaData"
+    record_workspace(other, data=shared_data)
+    scope = ("--data-root", shared_data)
+    universe = operator("create", "--universe", "one", "--symbols", "511260", *scope,
+                        program="prajna-universe", workspace=other)["version"]
     release, acquisitions = synthetic_release(tmp_path, capsys)
     approved_days = set(SESSIONS[1:10])
     wanted, protected = set(), set()
@@ -301,13 +311,29 @@ def test_installed_native_cycle_uses_only_discovery_partition_opens(tmp_path, ca
     freeze = cycle_args(build, grant)
     cycle = operator(*freeze, allowed=set(), metadata_writes={"daily_cycles"})
     assert operator(*freeze, allowed=set()) == cycle
-    operator(*cycle_args(build, grant, name="reverse"), "--end", SESSIONS[7], code=2)
-    operator("cycle-daily", "--build", legacy, "--name", "legacy-after-native", "--end", SESSIONS[5], code=2)
+    # A refusal based on someone else's protected range is not distinguishable
+    # from a normal, non-secret scope error, even at an installed entry point.
+    refused = operator(*cycle_args(build, grant, name="reverse"), "--end", SESSIONS[7], code=2)
+    ordinary = operator(*cycle_args(build, grant, name="ordinary"), "--end", "2024-04-30", code=2)
+    assert refused == ordinary == {"status": "error", "stage": "cycle-daily", "error": "Invalid ETF research scope or evidence"}
+    legacy_args = ("cycle-daily", "--build", legacy, "--name", "legacy-after-native", *scope)
+    refused = operator(*legacy_args, "--end", SESSIONS[5], code=2, workspace=other)
+    assert refused == operator(*legacy_args, "--start", "2024-03-29", code=2, workspace=other)
+    assert refused == {"status": "error", "stage": "cycle-daily", "error": "Selection outside daily Build"}
+    refused = operator("bind", "--universe", "one", "--version", universe, "--name", "legacy-membership",
+                       "--build", legacy, *scope, code=2, program="prajna-universe", workspace=other)
+    assert refused == operator("export", "--name", "missing", "--cycle", "0" * 64, *scope,
+                               code=2, program="prajna-universe", workspace=other)
+    assert refused == {"status": "blocked", "error": "Unavailable or unauthorized Discovery membership"}
     command = project_args(cycle, grant)
     operator(*command, code=87, blocked_group="daily_parquet")
     got = operator(*command, allowed=wanted)
     assert set(row["session"] for row in got["observations"]) == approved_days
     assert got["dev_calendar"] == SESSIONS[3:10] and "validation_boundary" not in got
+    day = SESSIONS[3]
+    narrow = operator(*command, "--symbols", "511260", "--fields", "etf_close",
+                      "--start", day, "--end", day, allowed=wanted)
+    assert [(row["session"], row["symbol"], row["field"]) for row in narrow["observations"]] == [(day, "511260", "etf_close")]
     operator(*command, "--start", SESSIONS[10], code=2)
     operator("revoke-etf-research", "--research-grant", grant, allowed=set())
     operator(*command, code=2)
