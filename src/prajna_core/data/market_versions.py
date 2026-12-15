@@ -272,6 +272,14 @@ def read_version_manifest(data_root: Path, version_id: str) -> dict:
     return manifest
 
 
+def _partition_rows(lake, part, columns, symbols=None, *, use_threads=False):
+    raw = _checked(lake, "daily_parquet", part["sha256"])
+    table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=columns, use_threads=use_threads)
+    if symbols is not None and part["table"] != "calendar":
+        table = table.filter(pc.is_in(table["symbol"], value_set=symbols))
+    return table.to_pylist()
+
+
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
@@ -302,11 +310,7 @@ def read_market_version(
             continue
         if before_read is not None:
             before_read()
-        raw = _checked(lake, "daily_parquet", part["sha256"])
-        table = pq.ParquetFile(pa.BufferReader(raw)).read(columns=selected, use_threads=use_threads)
-        if wanted is not None and part["table"] != "calendar":
-            table = table.filter(pc.is_in(table["symbol"], value_set=wanted))
-        batch = table.to_pylist()
+        batch = _partition_rows(lake, part, selected, wanted, use_threads=use_threads)
         if "clock_id" in part:
             if before_read is not None:
                 before_read()
@@ -872,3 +876,21 @@ def verify_projection_pins(data_root: Path, pins: dict, before_read) -> None:
         for part in day.values():
             if part is not None:
                 _verify_part(lake, part, before_read=before_read)
+
+
+
+def read_discovery_open_pins(data_root: Path, pins: dict, symbols, before_read) -> dict:
+    """Read only preauthorized synthetic endpoint shards; no whole-version or latest lookup."""
+    lake = market_lake(data_root)
+    wanted = pa.array(sorted(symbols), type=pa.string())
+    rows = {}
+    for day, parts in pins.items():
+        for table, column in (("daily", "open"), ("status", "suspended")):
+            part = parts[table]
+            if part is None:
+                continue
+            if "clock_id" in part or part["date"] != day or part["table"] != table:
+                raise ValueError("Expected original, dated synthetic endpoint shards")
+            before_read()
+            rows[day, column] = _partition_rows(lake, part, ["date", "symbol", "available_at", column], wanted)
+    return rows

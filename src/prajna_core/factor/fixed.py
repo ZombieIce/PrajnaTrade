@@ -1,6 +1,7 @@
 """Private operator grants over frozen synthetic daily cycles. No caller-supplied data windows."""
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from prajna_core.adapters import legacy_v1
@@ -17,10 +18,10 @@ from prajna_core.data.market_versions import (
 )
 from prajna_core.factor.expression import expression_preview
 from prajna_core.factor.python import run_python, verify_python_binding
-from prajna_core.factor.registry import identifier, resume_study
+from prajna_core.factor.registry import checked_strategy_package, resume_study
 from prajna_core.factor.storage import checked_file, publish, study_archive
-from prajna_core.market.pit import observed_signal_cutoff
-from prajna_core.registry.packages import load_package, strategies_root
+from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
+from prajna_core.workspace.setup import owner_workspace_reference
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
@@ -28,6 +29,20 @@ _POLICY = {
     "scope": "fixed_discovery", "data_kind": "synthetic", "grade_cap": "L3", "restriction": "仅探索 · 合成样本，不证明真实历史可得性",
     "formal_validation_eligible": False, "shadow_eligible": False, "price_basis": "unadjusted",
 }
+
+
+@dataclass(frozen=True)
+class FixedBinding:
+    grant: dict
+    study: dict
+    cycle: dict
+    version: dict
+    members: list[str]
+
+
+def check_workspace(roots, grant):
+    if grant.get("workspace_ref") != owner_workspace_reference(roots):
+        raise ValueError("Fixed grant is not authorized for this workspace")
 
 
 def _directory(roots, group, *, create=False):
@@ -94,12 +109,15 @@ def _plan(roots, study, lock):
     return plan.get("inputs", definition["inputs"]), history, digest(plan)
 
 
-def _binding(roots, args, symbol, day, expiry, lock):
+def _binding(roots, args, symbol, day, expiry, lock, workspace_ref):
     live(expiry)
     study = resume_study(roots, args.study, strategy_id=args.for_strategy)
-    package = load_package(strategies_root(roots.strategies) / identifier(args.for_strategy)).manifest
+    package = checked_strategy_package(roots, args.for_strategy).manifest
     cycle, build, version = _cycle(roots.data, args)
     auth = cycle["authorization"]
+    if ({"signal_cutoff", "signal_timezone"} & package.schedule_policy.keys()
+            and observed_signal_clock(package.schedule_policy) != auth["clock"]):
+        raise ValueError("Explicit strategy signal clock differs from the frozen daily cycle")
     selection = auth["selection"]
     days = cycle["development"]
     if day not in days or symbol not in selection["symbols"] or package.strategy_id != args.for_strategy:
@@ -126,7 +144,8 @@ def _binding(roots, args, symbol, day, expiry, lock):
         "name": args.name, "cycle_id": args.cycle, "build_id": auth["build_id"],
         "version_id": build["version_id"], "evidence_id": version["package_sha256"],
         "projection_id": cycle["dev_snapshot_id"], "source": version["source"], "license": version["license"],
-        "strategy_id": args.for_strategy, "manifest_id": digest(package.to_json()), "study_id": args.study,
+        "workspace_ref": workspace_ref, "strategy_id": args.for_strategy, "study_id": args.study,
+        "manifest_id": digest(package.to_json()),
         "symbol": symbol, "kind": kind, "version": pin["version"], "parameters": pin["parameters"],
         "calculation_id": pin["calculation_id"], "execution_id": execution, "environment_lock": lock,
         "partition_index_id": digest(discovery_pins(version, sessions)),
@@ -137,20 +156,32 @@ def _binding(roots, args, symbol, day, expiry, lock):
         "discovery_end": observed_signal_cutoff(days[-1], auth["clock"]).isoformat(),
         "expires_at": expiry,
     }
-    return grant, study, cycle, version, members
+    return FixedBinding(grant, study, cycle, version, members)
 
 
 def authorize(roots, args):
-    grant, *_ = _binding(roots, args, args.symbol, args.session, args.expires_at, args.environment_lock)
+    grant = _binding(roots, args, args.symbol, args.session, args.expires_at, args.environment_lock,
+                     owner_workspace_reference(roots)).grant
     return {**grant, "grant_id": record(roots, "decisions", grant), "status": "authorized"}
 
 
 def permitted(roots, args, key):
     grant = lookup(roots, "decisions", key)
-    binding = _binding(roots, args, grant["symbol"], grant["session"], grant["expires_at"], grant["environment_lock"])
-    if digest(binding[0]) != key:
+    check_workspace(roots, grant)
+    binding = _binding(roots, args, grant["symbol"], grant["session"], grant["expires_at"],
+                       grant["environment_lock"], grant["workspace_ref"])
+    if digest(binding.grant) != key:
         raise ValueError("Fixed authorization mismatch")
     return binding
+
+
+def checked_pins(grant, cycle, version, sessions):
+    pins = discovery_pins(version, sessions)
+    if (cycle["cycle_id"] != grant["cycle_id"] or cycle["dev_snapshot_id"] != grant["projection_id"]
+            or digest(version) != grant["version_id"] or digest(pins) != grant["partition_index_id"]
+            or not set(sessions) <= set(cycle["warmup"] + cycle["development"])):
+        raise ValueError("Mismatched Discovery partition index")
+    return pins
 
 
 def project(roots, grant, cycle, version):
@@ -158,22 +189,12 @@ def project(roots, grant, cycle, version):
     def checkpoint():
         live(grant["expires_at"])
 
+    if grant["purpose"] != "discovery_decision":
+        raise ValueError("Expected a decision projection")
     symbols = {grant["symbol"]}
-    if grant["purpose"] == "discovery_decision":
-        sessions = grant["sessions"]
-        fields = grant["inputs"].keys() | {"suspended"}
-    elif grant["purpose"] == "discovery_fit":
-        sessions = grant["fit_sessions"]
-        fields = {grant["opening_field"], "suspended"}
-        if grant["benchmark"] is not None:
-            symbols.add(grant["benchmark"])
-    else:
-        raise ValueError("Unknown Discovery purpose")
-    pins = discovery_pins(version, sessions)
-    if (cycle["cycle_id"] != grant["cycle_id"] or cycle["dev_snapshot_id"] != grant["projection_id"]
-            or digest(version) != grant["version_id"] or digest(pins) != grant["partition_index_id"]
-            or not set(sessions) <= set(cycle["warmup"] + cycle["development"])):
-        raise ValueError("Mismatched Discovery partition index")
+    sessions = grant["sessions"]
+    fields = grant["inputs"].keys() | {"suspended"}
+    pins = checked_pins(grant, cycle, version, sessions)
     verify_projection_pins(roots.data, pins, checkpoint)
     checkpoint()
     view = load_daily_projection(market_lake(roots.data), cycle["dev_snapshot_id"])
@@ -224,9 +245,10 @@ def receipt(roots, grant, result):
 
 
 def evaluate(roots, args):
-    grant, study, cycle, version, _ = permitted(roots, args, args.grant)
+    binding = permitted(roots, args, args.grant)
+    grant = binding.grant
     symbol, days = grant["symbol"], grant["sessions"]
-    values = project(roots, grant, cycle, version)
+    values = project(roots, grant, binding.cycle, binding.version)
 
     def column(field):
         return [values.get((symbol, day, field), (None,))[0] for day in days]
@@ -234,7 +256,7 @@ def evaluate(roots, args):
     statuses = [{None: "missing", True: "suspended", False: "observed"}[v] for v in column("suspended")]
     sample = {"scope": "synthetic", "sessions": days, "fields": {k: column(k) for k in grant["inputs"]}}
     live(grant["expires_at"])
-    value, reason = _compute(roots, grant, study, sample, statuses)
+    value, reason = _compute(roots, grant, binding.study, sample, statuses)
     return receipt(roots, grant, {"status": "computed" if reason is None else "missing",
                                   "value": value, "reason": reason,
                                   "window_digest": digest({"sample": sample, "status": statuses})})

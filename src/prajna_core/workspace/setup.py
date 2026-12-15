@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -12,7 +13,7 @@ from pathlib import Path
 from .migration import migration_plan
 from .preflight import isolation_precheck
 from .roots import WorkspaceRoots, contains_root, read_workspace_state, resolve_workspace
-from .storage import pending_storage, private_storage
+from .storage import pending_storage, private_storage, validate_private_directory
 from .upgrade import (
     CLIENTS,
     DISCOVERY,
@@ -98,6 +99,25 @@ def validate_workspace_roots(roots: WorkspaceRoots) -> None:
         installation = read_workspace_state(roots.root).get("installation", {})
         if "roots_sha256" in installation and installation["roots_sha256"] != _roots_hash(roots):
             raise ValueError(f"Managed roots changed; restore the recorded paths: {roots.state_path}")
+
+
+def owner_workspace_reference(roots: WorkspaceRoots) -> str:
+    """Local owner reference for grants, not a portable credential or setup install check."""
+    validate_private_directory(roots.state_path.parent)
+    validate_workspace_roots(roots)
+    state = read_workspace_state(roots.root)
+    fingerprint = _roots_hash(roots)
+    if state.get("roots") != roots.to_json() or state.get("installation", {}).get("roots_sha256") != fingerprint:
+        raise ValueError("Fixed grants require the current recorded workspace roots")
+    fd = os.open(roots.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            raise ValueError("Expected a direct owner-managed workspace")
+        anchor = (info.st_uid, info.st_dev, info.st_ino, fingerprint)
+        return hashlib.sha256(json.dumps(anchor).encode()).hexdigest()
+    finally:
+        os.close(fd)
 
 
 def _platform_check(roots: WorkspaceRoots, repository: str, revision: str) -> dict:

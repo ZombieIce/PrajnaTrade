@@ -13,9 +13,12 @@ qualification, total-return inference, downstream acceptance or #247 evidence.
 
 Install a non-editable wheel with test dependencies. In a clean local shell
 without workspace or asset overrides, from the checkout, use the installed
-programs and a fresh private workspace outside all repositories. The test
-helper only writes invented input and a matching Strategy Package; it does
-not import, build, grant or calculate. Use Bash:
+programs and a fresh private workspace outside all repositories. In actual
+use, fixed grants require the owner-checked roots recorded by `prajna-setup`;
+grants do not follow copied
+state. This offline test helper writes invented input, a matching Strategy
+Package and a test record in the setup-state format; it does not install,
+import, build, grant or calculate. Use Bash:
 
 ```bash
 set -eu
@@ -41,6 +44,9 @@ factor evaluate-fixed "${pin[@]}" --grant "$grant"
 Expect 12 / 10 − 1 = 20%, then 0% with a separate November 27
 authorization. December 1 has missing quotes, **not** a zero return.
 Warmup contributes history but is never an authorized decision date.
+An explicit strategy clock must match the cycle; a cycle at 15:31 cannot
+silently stand in for a strategy at 15:30. Without an explicit strategy
+clock, this synthetic test uses the frozen cycle clock.
 For the stock variant use a new workspace, `fixed_fixture(..., stock=True)`,
 `000066`, `open close suspended` and `returns`. For a [Python
 factor](python-factor.md) bind the prepared version to `start`, the lock to
@@ -70,7 +76,11 @@ factor fit-fixed "${pin[@]}" --grant "$fit"
 Raw h=1: enter November 27 at 12, exit November 30 at 18, +50%.
 h=2 is pending; h=3 clipped before access. This is **not** the i→i+h
 decision window. The cycle must already grant the matching raw open.
-Fit session picks an existing frozen decision clock. Price, daily status
+Fit session picks an existing frozen clock. Fit opens only the original
+version's selected date shards for raw open and daily suspension, not the
+decision cache. An observation that missed its own historical signal
+may become available for a later permitted fit, but the signal does not
+change. Price, daily status
 and timed opening eligibility must all be visible by both fit and the
 Discovery cap. A later optional status `received_at` delays maturity;
 missing, late or blocked execution evidence cannot be inferred. Register
@@ -81,15 +91,24 @@ Fit receipts have `decision_input=false`; no label field is admitted.
 
 ## Chain of custody
 
-Operator-only metadata binds owner manifest and pinned study graph, cycle
+Operator-only metadata binds the current workspace reference, owner
+manifest and pinned study graph, cycle
 index, Build, selection, source version, security/calendar/membership and
 Development snapshot digests. The decision or fit grant includes a separate
 date→table→partition digest index fingerprint; an absent observation in
 the original differs from a missing or damaged pinned file. Reconstruct the
-grant before each read. Verify the exact authorized dated shard hashes and
-the content-addressed Development snapshot before narrowing it. No read
+grant before each read. Verify the exact authorized dated shard hashes. The decision verifies
+the content-addressed Development snapshot before narrowing it; fit
+binds the same cycle identity but only reads its own endpoint shards and
+independent registered status events. No read
 of an unsplit original or protected shard; this is **not** a full backup
 integrity audit. The legacy general projection reader remains unchanged.
+Workspace binding reuses the checked setup roots fingerprint plus local
+owner and directory identity. Only the digest appears in grants and
+receipts. It prevents grant portability, not tampering by a trusted user
+who already controls the private store. A second workspace, moved
+installation or recovered copy needs renewed authorization; a shared
+PrajnaData directory or identical Strategy Package is not authority.
 Expiry authorizes access, not information availability. Receipts and grant
 IDs live in distinct owner-private archives; repeating an evaluation
 recomputes with the pinned study. A receipt, path or projection ID is not

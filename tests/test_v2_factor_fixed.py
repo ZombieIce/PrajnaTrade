@@ -20,11 +20,12 @@ OWNER = ("--for-strategy", "demo_template")
 EXPIRY = "2099-01-01T00:00:00Z"
 
 
-def fixed_fixture(root, *, stock=False):
+def fixed_fixture(root, *, stock=False, late_quote=None, late_flag=None, late_day=DAYS[3], final_gap=True):
     package = json.loads((repo_root() / "examples/daily-synthetic.json").read_text())
     package["securities"]["518880"] = package["securities"]["513300"]
     package.update(calendar={d: ["SSE", "SZSE"] for d in DAYS},
                    collected_at=DAYS[-1] + "T16:00:00+08:00", daily=[], status=[])
+    record_workspace(root)
     package["calendar"].update({"2026-11-28": [], "2026-11-29": []})
     symbols = ["000066"] if stock else ["513300", "518880"]
     strategy = root / "PrajnaStrategies/demo_template"
@@ -39,8 +40,13 @@ def fixed_fixture(root, *, stock=False):
         for symbol in symbols:
             p = str(20 if symbol == "518880" else price)
             row = {"date": d, "symbol": symbol, "available_at": d + "T15:31:00+08:00"}
-            package["status"].append(dict(row, st=None, suspended=False))
-            if d != DAYS[4]:
+            flag = dict(row, st=None, suspended=False)
+            if d == late_day and symbol == late_flag:
+                flag["available_at"] = d + "T15:31:01+08:00"
+            package["status"].append(flag)
+            if d == late_day and symbol == late_quote:
+                row["available_at"] = d + "T15:31:01+08:00"
+            if d != DAYS[4] or not final_gap:
                 package["daily"].append(dict(row, open=p, high=p, low=p, close=p, volume=1,
                                              previous_close=None, amount=p, turnover=None))
     src = root / "fixture.json"
@@ -48,8 +54,23 @@ def fixed_fixture(root, *, stock=False):
     return src, symbols
 
 
-def prepare(root, *, stock=False, opening=True):
-    src, symbols = fixed_fixture(root, stock=stock)
+def record_workspace(root, data=None):
+    """Write the recorded-root portion of setup state for an isolated fixture."""
+    from prajna_core.contracts.schema import canonical_json
+    from prajna_core.workspace import WorkspaceRoots
+
+    roots = WorkspaceRoots(root, root / "PrajnaTrade", root / "PrajnaStrategies",
+                           data if data is not None else root / "PrajnaData", root / ".venv")
+    roots.state_path.parent.mkdir(mode=0o700, exist_ok=True)
+    fingerprint = hashlib.sha256(json.dumps(roots.to_json(), sort_keys=True).encode()).hexdigest()
+    roots.state_path.write_text(canonical_json({
+        "schema_version": 1, "repository": "synthetic", "revision": "0" * 40,
+        "roots": roots.to_json(), "installation": {"roots_sha256": fingerprint},
+    }))
+
+
+def prepare(root, *, stock=False, opening=True, **scenario):
+    src, symbols = fixed_fixture(root, stock=stock, **scenario)
     data = root / "PrajnaData"
     version = import_daily(data, src, hashlib.sha256(src.read_bytes()).hexdigest())
     assert "version_id" in version, version
@@ -253,6 +274,7 @@ def test_public_consumer_never_opens_unsplit_or_held_out_payloads(tmp_path, fact
     fixture = status_fixture(factor, req, key)
     labels = fit(factor, req, key, fixture)
     assert labels["partition_index_id"] != result["partition_index_id"]
+    assert cycle["dev_snapshot_id"] not in reads
     assert set(reads).intersection(parts.values()) == {parts[d, name] for d in DAYS[2:4] for name in ("daily", "status")}
     sha = parts[DAYS[1], "daily"]
     path = data / "market_data/daily_parquet" / sha[:2] / sha
@@ -324,3 +346,145 @@ def test_fit_cap_binds_fixture_and_expires_before_any_projection(tmp_path, facto
     monkeypatch.setattr("prajna_core.factor.fixed.verify_projection_pins", lambda *a: pytest.fail("expired grant"))
     assert "Expired" in factor("evaluate-fixed", *req, "--grant", key, code=2)["error"]
     assert "Expired" in factor("fit-fixed", *req, "--grant", grant, code=2)["error"]
+
+
+def test_copied_and_shared_lake_grants_cannot_follow_other_workspace(tmp_path, capsys, factor, monkeypatch):
+    from prajna_core.factor.cli import main
+
+    first = tmp_path
+    cycle = prepare(first)
+    req = request(factor, cycle)
+    key = authorize(factor, req)
+    fixture = status_fixture(factor, req, key)
+    granted = factor("authorize-fit", *req, "--grant", key, "--fixture-version", fixture,
+                     "--fit-session", DAYS[3], "--horizons", "[1]")["grant_id"]
+    expected = factor("evaluate-fixed", *req, "--grant", key)
+    labels = factor("fit-fixed", *req, "--grant", granted)
+    second = tmp_path / "other"
+    second.mkdir(mode=0o700)
+    shutil.copytree(first / "PrajnaStrategies", second / "PrajnaStrategies")
+    shutil.copytree(first / "PrajnaData", second / "PrajnaData")
+    record_workspace(second)
+
+    def invoke(action, *args):
+        rc = main([action, "--workspace", str(second), *args])
+        return rc, json.loads(capsys.readouterr().out)
+
+    def blocked_read(*args, **kwargs):
+        pytest.fail("foreign grant accessed a partition, projection, or cached result")
+
+    with monkeypatch.context() as check:
+        check.setattr("prajna_core.factor.fixed.project", blocked_read)
+        check.setattr("prajna_core.factor.fixed_fit.read_discovery_open_pins", blocked_read)
+        check.setattr("prajna_core.factor.fixed_fit.opening_status", blocked_read)
+        for shared in (False, True):
+            if shared:
+                record_workspace(second, first / "PrajnaData")
+            for verb, grant in [("evaluate-fixed", key), ("fit-fixed", granted)]:
+                status, refusal = invoke(verb, *req, "--grant", grant)
+                assert status == 2 and "workspace" in refusal["error"].lower()
+    assert factor("evaluate-fixed", *req, "--grant", key) == expected
+    assert factor("fit-fixed", *req, "--grant", granted) == labels
+
+    # An explicit new authority can reuse the private synthetic version, not
+    # the other workspace's grants, fit statuses, result or cache identity.
+    def independent(action, *args, code=0):
+        rc, output = invoke(action, *args)
+        assert rc == code, output
+        return output
+
+    new_key = authorize(independent, req)
+    assert new_key != key
+    new_value = independent("evaluate-fixed", *req, "--grant", new_key)
+    assert new_value["value"] == expected["value"]
+    assert new_value["workspace_ref"] != expected["workspace_ref"]
+    assert new_value["receipt_id"] != expected["receipt_id"]
+    independent("authorize-fit", *req, "--grant", new_key, "--fixture-version", fixture,
+                "--fit-session", DAYS[3], "--horizons", "[1]", code=2)
+    new_fixture = status_fixture(independent, req, new_key)
+    new_label = fit(independent, req, new_key, new_fixture)
+    assert new_label["rows"][0]["returns"]["raw"] == labels["rows"][0]["returns"]["raw"]
+    assert new_label["receipt_id"] != labels["receipt_id"]
+
+
+
+def test_strategy_package_escape_rejected_before_manifest_load(tmp_path, factor, monkeypatch):
+    req = request(factor, prepare(tmp_path))
+    key = authorize(factor, req)
+    source = tmp_path / "PrajnaStrategies/demo_template"
+    outside = tmp_path / "outside"
+    source.rename(outside)
+    source.symlink_to(outside)
+
+    def blocked_read(*args):
+        pytest.fail("loaded package through a symlink before the strategy root check")
+
+    monkeypatch.setattr("prajna_core.registry.packages._read_sources", blocked_read)
+    refusal = factor("evaluate-fixed", *req, "--grant", key, code=2)
+    assert "symlink" in refusal["error"].lower()
+
+
+@pytest.mark.parametrize("late", [{"late_quote": "518880"}, {"late_flag": "518880"}])
+def test_fit_later_than_signal_recovers_daily_price_or_status_without_widening_decisions(tmp_path, factor, late):
+    req = request(factor, prepare(tmp_path, **late))
+    key = authorize(factor, req)
+    fixture = status_fixture(factor, req, key)
+    early = fit(factor, req, key, fixture)
+    later = fit(factor, req, key, fixture, fit_day=DAYS[4])
+    assert early["rows"][0]["returns"]["raw"]["value"] == pytest.approx(.5)
+    assert early["rows"][0]["returns"]["excess"]["value"] is None
+    assert later["rows"][0]["returns"]["excess"]["value"] == pytest.approx(.5)
+    assert later["rows"][0]["returns"]["excess"]["mature_at"] == DAYS[3] + "T15:31:01+08:00"
+    assert later["clipped"] == [3]
+    original = authorize(factor, req, "518880", DAYS[3])
+    assert factor("evaluate-fixed", *req, "--grant", original)["value"] is None
+
+
+def test_conflicting_explicit_strategy_clock_refused_before_projection(tmp_path, factor, monkeypatch):
+    req = request(factor, prepare(tmp_path))
+    fixed = authorize(factor, req)
+    strategy = tmp_path / "PrajnaStrategies/demo_template/manifest.yaml"
+    manifest = yaml.safe_load(strategy.read_text())
+    manifest["schedule_policy"]["signal_cutoff"] = "15:30"
+    strategy.write_text(yaml.safe_dump(manifest))
+
+    def forbid(*args):
+        pytest.fail("decision projection read at wrong clock")
+
+    monkeypatch.setattr("prajna_core.factor.fixed.verify_projection_pins", forbid)
+    assert "clock" in factor("evaluate-fixed", *req, "--grant", fixed, code=2)["error"]
+    blocked = factor("authorize-fixed", *req, "--symbol", "513300", "--session", DAYS[1], "--expires-at", EXPIRY,
+                     code=2)
+    assert "clock" in blocked["error"]
+
+
+def test_require_current_recorded_workspace_before_decision_or_fit(tmp_path, factor, monkeypatch):
+    req = request(factor, prepare(tmp_path))
+    key = authorize(factor, req)
+    fixture = status_fixture(factor, req, key)
+    grant = factor("authorize-fit", *req, "--grant", key, "--fixture-version", fixture,
+                   "--fit-session", DAYS[3], "--horizons", "[1]")["grant_id"]
+
+    def forbid(*args):
+        pytest.fail("unrecorded workspace reached feature or fit bytes")
+
+    monkeypatch.setattr("prajna_core.factor.fixed.load_daily_projection", forbid)
+    monkeypatch.setattr("prajna_core.factor.fixed_fit.read_discovery_open_pins", forbid)
+    state = tmp_path / ".prajna/workspace.json"
+    state.unlink()
+    for verb, ident in (("evaluate-fixed", key), ("fit-fixed", grant)):
+        assert "recorded workspace roots" in factor(verb, *req, "--grant", ident, code=2)["error"]
+
+
+def test_daily_endpoint_one_second_beyond_discovery_cap_never_matures(tmp_path, factor):
+    cycle = prepare(tmp_path, late_quote="513300", late_day=DAYS[4], final_gap=False)
+    req = request(factor, cycle)
+    key = authorize(factor, req)
+    evidence = status_fixture(factor, req, key)
+    final = fit(factor, req, key, evidence, fit_day=DAYS[4])
+    short, long = final["rows"]
+    assert short["returns"]["raw"]["value"] == pytest.approx(.5)
+    assert long["returns"]["raw"] == {
+        "value": None, "reason": "exit:no_visible_observation", "mature_at": None,
+    }
+    assert final["clipped"] == [3]

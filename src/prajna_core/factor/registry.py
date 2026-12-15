@@ -26,16 +26,29 @@ def identifier(name):
     return name
 
 
-def scopes(roots, strategy_id):
-    shared = {"workspace": workspace_registry(roots), "builtin": None}
-    if strategy_id is None:
-        return shared
+def _checked_strategy(roots, strategy_id):
+    """Resolve one declared private package without accepting an alias or path escape."""
+    safe_directory(roots.strategies)
     directory = strategies_root(roots.strategies) / identifier(strategy_id)
     private = directory / "factors"
     safe_directory(private)
     validate_private_directory(private)
-    if load_package(directory).manifest.strategy_id != strategy_id:
+    package = load_package(directory)
+    if package.manifest.strategy_id != strategy_id:
         raise ValueError("Strategy Package ID does not match its directory")
+    return private, package
+
+
+def checked_strategy_package(roots, strategy_id):
+    """Read the package only through the same checked directory used by factor scopes."""
+    return _checked_strategy(roots, strategy_id)[1]
+
+
+def scopes(roots, strategy_id):
+    shared = {"workspace": workspace_registry(roots), "builtin": None}
+    if strategy_id is None:
+        return shared
+    private, _ = _checked_strategy(roots, strategy_id)
     return {"strategy": private, **shared}
 
 

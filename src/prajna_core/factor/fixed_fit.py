@@ -6,7 +6,7 @@ from datetime import UTC
 from prajna_core.contracts.schema import digest
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.daily_package import package_instant, require_columns
-from prajna_core.data.market_versions import discovery_pins
+from prajna_core.data.market_versions import discovery_pins, read_discovery_open_pins
 from prajna_core.factor import fixed
 from prajna_core.factor.alignment import label_cells
 from prajna_core.factor.label_returns import LabelWindow
@@ -23,7 +23,8 @@ def _open_field(grant, cycle):
 
 def register(roots, args):
     """Operator-only fixture registration. No prices, cutoffs or unbound inputs in a fit request."""
-    decision, _, cycle, _, members = fixed.permitted(roots, args, args.grant)
+    binding = fixed.permitted(roots, args, args.grant)
+    decision, cycle, members = binding.grant, binding.cycle, binding.members
     _open_field(decision, cycle)
     fixture = json.loads(args.fixture, object_pairs_hook=unique_sample_keys)
     require_columns(fixture, {"source", "statuses"}, "opening fixture")
@@ -52,7 +53,8 @@ def register(roots, args):
 
 
 def _binding(roots, args, parent, fixture_id, fit_day, horizons, benchmark):
-    decision, _, cycle, version, members = fixed.permitted(roots, args, parent)
+    binding = fixed.permitted(roots, args, parent)
+    decision, cycle, version, members = binding.grant, binding.cycle, binding.version, binding.members
     field = _open_field(decision, cycle)
     days = cycle["development"]
     if (fit_day not in days or fit_day < decision["session"] or not isinstance(horizons, list)
@@ -124,8 +126,33 @@ def _endpoint(roots, grant, pins, values, symbol, day, cutoff):
     return cells.get(day), status, (stamp, flag_stamp)
 
 
+def _fit_values(roots, grant, cycle, version, symbols, cutoff):
+    pins = fixed.checked_pins(grant, cycle, version, grant["fit_sessions"])
+    if not pins.keys() <= set(cycle["development"]):
+        raise ValueError("Fit endpoints cannot use warmup or a protected session")
+
+    def checkpoint():
+        fixed.live(grant["expires_at"])
+
+    rows = read_discovery_open_pins(roots.data, pins, symbols, checkpoint)
+    result = {}
+    for (day, column), observations in rows.items():
+        name = grant["opening_field"] if column == "open" else column
+        for row in observations:
+            symbol = row["symbol"]
+            key = (symbol, day, name)
+            if row["date"] != day or symbol not in symbols or key in result:
+                raise ValueError("Endpoint row differs from its authorized partition")
+            stamp = row["available_at"]
+            if package_instant(stamp, "endpoint available_at").astimezone(UTC) <= cutoff:
+                value = float(row[column]) if column == "open" else row[column]
+                result[key] = (value, stamp)
+    return result
+
+
 def evaluate(roots, args):
     saved = fixed.lookup(roots, "fits", args.grant)
+    fixed.check_workspace(roots, saved)
     grant, cycle, version, symbols, pins = _binding(
         roots, args, saved["decision_grant"], saved["fixture_version"],
         saved["fit_session"], saved["horizons"], saved["benchmark"],
@@ -137,7 +164,7 @@ def evaluate(roots, args):
     rows = []
     if windows:
         days = grant["fit_sessions"]
-        values = fixed.project(roots, grant, cycle, version)
+        values = _fit_values(roots, grant, cycle, version, symbols, cutoff)
         endpoints = {(s, d): _endpoint(roots, grant, pins, values, s, d, cutoff) for s in symbols for d in days}
         for horizon, entry, end in windows:
             pairs = []
