@@ -152,3 +152,60 @@ def test_adjustment_visibility_is_not_the_raw_quote_clock_or_a_joint_raw_price(f
     raw = align(factor, sample, "--shape", "Pair", "--basis", "raw", mode="intersection")["rows"][0]
     assert raw["cells"][0]["usable_at"] == "2026-01-06T15:10:00+08:00"
     assert raw["output"]["value"] == 7
+
+
+def single_quote(decision, raw):
+    return {"scope": "synthetic", "decisions": [decision], "series": [
+        {"asset": "Z", "field": "etf_close", "observations": [raw]},
+    ]}
+
+
+def test_published_after_the_clock_repeats_is_still_future(factor):
+    # Synthetic Shanghai fall-back: the second 01:10 is 40 minutes after the first 01:30.
+    first = "1991-09-15T01:30:00+09:00"
+    second = "1991-09-15T01:10:00+08:00"
+    stamp = "1991-09-14T15:00:00+09:00"
+    raw = {"economic_at": stamp, "available_at": second, "raw": 8}
+    sample = single_quote(first, raw)
+    bound = ("--max-age-seconds", "40200")
+    result = align(factor, sample, *bound, mode="asof")
+    cell = result["rows"][0]["cells"][0]
+    assert cell["reason"] == "no_visible_observation"
+    assert cell["available_at"] is cell["value"] is None
+    sample["decisions"] = [second]
+    visible = align(factor, sample, *bound, mode="asof")["rows"][0]["cells"][0]
+    assert (visible["value"], visible["usable_at"], visible["lag_seconds"]) == (8, second, 40200)
+
+
+@pytest.mark.parametrize("basis", ["pit_adjusted", "total_return"])
+@pytest.mark.parametrize("later_clock", ["effective_at", "available_at"])
+def test_adjustment_needs_both_instants_across_a_repeated_hour(factor, basis, later_clock):
+    first = "1991-09-15T01:30:00+09:00"
+    second = "1991-09-15T01:10:00+08:00"
+    stamp = "1991-09-14T15:00:00+09:00"
+    packet = {"effective_at": first, "available_at": first, "value": 9}
+    packet[later_clock] = second
+    raw = {"economic_at": stamp, "available_at": stamp, "raw": 8, basis: packet}
+    sample = single_quote(first, raw)
+    flags = ("--max-age-seconds", "40200", "--basis", basis)
+    cell = align(factor, sample, *flags, mode="asof")["rows"][0]["cells"][0]
+    assert cell["reason"] == "missing_basis_evidence"
+    assert cell["value"] is cell["usable_at"] is cell["basis_available_at"] is cell["basis_effective_at"] is None
+    sample["decisions"] = [second]
+    visible = align(factor, sample, *flags, mode="asof")["rows"][0]["cells"][0]
+    assert (visible["value"], visible["usable_at"]) == (9, second)
+
+
+@pytest.mark.parametrize(("stamp", "decision", "bound", "seconds", "stale"), [
+    ("1991-09-14T15:00:00+09:00", "1991-09-15T15:00:00+08:00", 86400, 90000, True),
+    ("1991-04-13T15:00:00+08:00", "1991-04-14T15:00:00+09:00", 82800, 82800, False),
+    # Extreme synthetic span: float seconds round the extra microsecond away.
+    ("2026-01-05T15:00:00+08:00", "2626-01-05T15:00:00.000001+08:00", 18934128000, 18934128000, True),
+])
+def test_asof_bound_uses_elapsed_time_not_wall_clock_or_display_precision(factor, stamp, decision, bound, seconds, stale):
+    raw = {"economic_at": stamp, "available_at": stamp, "raw": 8}
+    sample = single_quote(decision, raw)
+    report = align(factor, sample, "--max-age-seconds", str(bound), mode="asof")
+    cell = report["rows"][0]["cells"][0]
+    assert cell["lag_seconds"] == seconds
+    assert (cell["value"], cell["reason"]) == ((None, "stale") if stale else (8, None))
