@@ -22,9 +22,14 @@ expected vs actual result and explicit decision with date. Silence is pending.
 
 Classify by **highest impact**, not extension. Risk is neither [CI execution
 level L0–L3](ci.md) nor [research evidence E0–E4](../../GLOSSARY.md).
-These are review targets under [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350),
-not permission to drop a check. #327 remains shadow-only: retain full CI,
-the [independent feature review](delivery.md) and native approvals.
+These are review targets under [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350).
+Keep all six checks, the [independent feature review](delivery.md) and
+native approvals. Only an ordinary feature PR eligible under [#327](ci.md)
+may use mapped tests. For R3, public contracts or semantic risk in any
+mapped file, require full regression. Apply `ci:full` before the PR event
+or request a complete replay of all three workflows. Check the actual
+candidate and all three pytest `execute=full` receipts before accepting it.
+Integration, stage and overall reviews always require full coverage.
 
 | Risk | Impact | Review focus |
 |---|---|---|
