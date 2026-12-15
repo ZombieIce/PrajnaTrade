@@ -501,3 +501,5 @@ or provider fallbacks to research scripts.
   timestamps to the operator; compare versions by separate replay, never
   change an existing account or research result. Do not give the task journal
   or trusted archive to Discovery.
+
+<!-- Inert CI coverage probe for #327. Disposable PR only. -->
