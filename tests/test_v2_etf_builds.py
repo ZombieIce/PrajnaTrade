@@ -228,3 +228,94 @@ def test_mismatched_grant_or_handoff_kind_stops_before_native_versions(tmp_path,
     for grant in (authority(two_shards, grant="quarantined"),
                   authority({**receipt, "etf_handoff_version": altered})):
         data_report(tmp_path, capsys, *build_request(two_shards, FUNDS[0]), *grant, code=2)
+
+
+def test_rehashed_legacy_plan_cannot_change_its_family_to_avoid_checks(tmp_path, capsys, two_shards, monkeypatch):
+    from prajna_core.contracts.schema import canonical_json, digest
+    from prajna_core.data.market_versions import (
+        ACQUISITION_BINDINGS,
+        archive_build,
+        load_build,
+        read_daily_version_header,
+    )
+
+    data = tmp_path / "PrajnaData"
+    lake = data / "market_data"
+    version = two_shards["shards"][0]["version_id"]
+    ask = ("build-daily", "--symbols", FUNDS[0], "--fields", "etf_close", "--start", FIRST, "--end", FIRST,
+           "--as-of", latest(two_shards), "--version")
+    original = data_report(tmp_path, capsys, *ask, version)
+    build = load_build(data, original["build_id"])
+    for change, rebind in (({"profile": "full"}, False), ({"asset": "stock"}, True),
+                           ({"profile": "invalid"}, True), ({"clock": "backdated"}, True)):
+        meta = read_daily_version_header(data, version)
+        bound = meta["acquisition"]
+        plan = bound["plan"]
+        plan.update(change)
+        if rebind:
+            bound["plan_id"] = digest(plan)
+            request = bound["request_id"] = digest({"plan": plan, "license": meta["license"]})
+        fake = digest(meta)
+        target = lake / "daily_versions" / fake[:2] / fake
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(canonical_json(meta).encode("ascii"))
+        if rebind:
+            for group in ACQUISITION_BINDINGS:
+                link = lake / group / request[:2] / request
+                link.parent.mkdir(exist_ok=True)
+                link.write_text(fake)
+        forged = archive_build(data, {**build, "version_id": fake})
+        with no_payload(monkeypatch):
+            data_report(tmp_path, capsys, *ask, fake, code=2)
+            data_report(tmp_path, capsys, "read-build", "--build", forged, code=2)
+    assert data_report(tmp_path, capsys, *ask, version) == original
+
+
+def test_authorized_nonminimal_etf_retains_exact_legacy_read(tmp_path, capsys):
+    from hashlib import sha256
+
+    from cli_helpers import repo_root
+
+    packet = repo_root() / "examples/sdk-daily-synthetic.json"
+    acquire_args = ("acquire-daily", "--asset", "etf", "--profile", "full", "--symbols", *FUNDS,
+                    "--start", FIRST, "--end", LAST, "--synthetic-sha256", sha256(packet.read_bytes()).hexdigest())
+    plan = data_report(tmp_path, capsys, *acquire_args, "--preview")
+    report = data_report(tmp_path, capsys, *acquire_args, "--execute", "--synthetic-sdk", packet,
+                         "--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"])
+    created = data_report(tmp_path, capsys, "build-daily", "--version", report["version_id"], "--start", FIRST,
+                          "--end", LAST, "--symbols", FUNDS[1], "--fields", "etf_close", "--as-of", report["collected_at"])
+    read = data_report(tmp_path, capsys, "read-build", "--build", created["build_id"])
+    assert [r["etf_close"] for r in read["rows"]["daily"]] == ["9", "9"]
+
+
+def test_entire_receipt_is_preflighted_before_any_payload(tmp_path, capsys, monkeypatch, two_shards):
+    from copy import deepcopy
+
+    from prajna_core.data.market_versions import archive_build, archive_pack_receipt, load_build
+
+    data = tmp_path / "PrajnaData"
+    ask = build_request(two_shards, FUNDS[0])
+    accepted = data_report(tmp_path, capsys, *ask, *authority(two_shards))
+    original = load_build(data, accepted["build_id"])
+    for key, value in (("requests", False), ("historical_coverage_verified", True), ("gaps", {}),
+                       ("data_kind", "real"), ("license", {"reference": "quarantined"}),
+                       ("source", "foreign"), ("source_assurance", "declaration_only"),
+                       ("price_basis", "adjusted"), ("units", {}), ("package_sha256", "0" * 64),
+                       ("acquisition_plan_id", "1" * 64), ("etf_coverage", {}), ("settled_quotes", True),
+                       ("in_scope_sessions", 0), ("status_only_halts", 0.0)):
+        altered = deepcopy(two_shards)
+        altered.pop("etf_handoff_version")
+        last = altered["shards"][-1]
+        if key in ("requests", "historical_coverage_verified", "gaps"):
+            altered[key] = value
+        elif key in last["etf_coverage"][FUNDS[1]]:
+            last["etf_coverage"][FUNDS[1]][key] = value
+        else:
+            last[key] = value
+        receipt = archive_pack_receipt(data, altered)
+        grant = authority({**altered, "etf_handoff_version": receipt})
+        forged = archive_build(data, {**original, "version_id": receipt})
+        with no_payload(monkeypatch):
+            data_report(tmp_path, capsys, *ask, *grant, code=2)
+            data_report(tmp_path, capsys, "read-build", "--build", forged, *grant, code=2)
+    assert data_report(tmp_path, capsys, *ask, *authority(two_shards)) == accepted

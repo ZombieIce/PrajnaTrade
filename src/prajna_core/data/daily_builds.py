@@ -1,9 +1,11 @@
 """Operator-owned, content-addressed daily read lists, not Discovery credentials."""
 
+from argparse import Namespace
 from pathlib import Path
 
 from prajna_core.contracts.data import DateRange
-from prajna_core.contracts.schema import digest
+from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.acquisition import acquire_daily, plan_archive_permission
 from prajna_core.data.daily_package import check_publication_origin, daily_units, package_instant
 from prajna_core.data.market_versions import (
     ETF_BUILD_SCHEMA,
@@ -47,22 +49,39 @@ def daily_columns(fields, *, verify_only=False):
 
 
 def _check_single_version(data_root, version_id):
-    """Legacy Minimal pins still need their exact acquisition, not a new basket."""
+    """Validate every native pin before reading it, regardless of claimed profile."""
     meta = read_daily_version_header(data_root, version_id)
     if "acquisition" not in meta:
         return
     try:
         binding = meta["acquisition"]
         plan = binding["plan"]
-        if plan["asset"] != "etf" or plan["profile"] != "minimal":
-            return
-        check_publication_origin(meta, meta["data_kind"])
-        request = digest({"plan": plan, "license": meta["license"]})
-        if (digest(plan) != binding["plan_id"] or request != binding["request_id"]
-                or acquired_version_id(data_root, request) != version_id):
-            raise ValueError("Restore the original Minimal ETF acquisition binding")
-    except (KeyError, TypeError, AttributeError) as exc:
-        raise ValueError("Invalid Minimal ETF acquisition") from exc
+        # Never branch on an unverified asset/profile to skip authorization.
+        asset = "etf" if meta["units"] == daily_units({"etf"}) else "stock"
+        if plan["profile"] not in ("minimal", "standard", "full"):
+            raise ValueError("Unknown native acquisition profile")
+        report = acquire_daily(None, Namespace(
+            mode="preview", asset=asset, profile=plan["profile"], **DateRange(**meta["interval"]).to_json(),
+            market=None if asset == "etf" else "cn_main_board",
+            symbols=[code[3:] for code in plan["codes"]] if asset == "etf" else None,
+            synthetic_sha256=plan["fixture_sha256"], synthetic_sdk=None,
+            archive_reference=None, confirm_private_archive=None,
+        ))
+        check_publication_origin(meta, report["data_kind"])
+        grant = plan_archive_permission(report, Namespace(
+            mode="offline", archive_reference=meta["license"]["reference"], confirm_private_archive=binding["plan_id"],
+        ))
+        request = digest({"plan": report["plan"], "license": grant})
+        capture = sha256_text(binding["capture_sha256"], "capture")
+        package = sha256_text(meta["package_sha256"], "package")
+        if (digest(meta) != version_id or digest(plan) != binding["plan_id"] or meta["license"] != grant
+                or any(meta[k] != plan[k] for k in ("source", "data_kind", "price_basis", "units", "frequency", "timezone"))
+                or capture == package or meta["source_sha256s"] != sorted([capture, package])
+                or (meta["data_kind"] == "synthetic" and capture != plan["fixture_sha256"])
+                or request != binding["request_id"] or acquired_version_id(data_root, request) != version_id):
+            raise ValueError("Restore the original daily acquisition binding")
+    except (KeyError, TypeError, AttributeError, IndexError, RecursionError, OverflowError) as exc:
+        raise ValueError("Invalid daily acquisition") from exc
 
 
 def build_daily(data_root: Path, version_id: str, *, symbols, fields, start, end, as_of) -> dict:

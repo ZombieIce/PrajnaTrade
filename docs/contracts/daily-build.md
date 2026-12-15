@@ -110,8 +110,10 @@ Discovery entry or Validation admission. Joint Standard consumption remains
 separate.
 
 The original `--version` single-version route is not a handoff. Existing
-authorized Minimal ETF pins keep their original IDs and selection rules.
-They require an intact acquisition binding, including the historical exact
+authorized native pins (including non-Minimal) keep their original IDs and
+selection rules. The reader rebuilds the native preview and checks the
+plan, source, asset and grant before following any acquisition payload.
+These pins require an intact acquisition binding, including the historical exact
 receipt fallback; a copied, unbound version is insufficient. Manually
 imported versions remain declarations only. Exercise both contracts with
 `scripts/test.sh tests/test_v2_etf_builds.py tests/test_v2_daily_builds.py -q`.

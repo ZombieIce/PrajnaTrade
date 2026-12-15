@@ -18,6 +18,7 @@ from prajna_core.data.market_versions import (
     read_daily_version_header,
     read_market_version,
     read_pack_receipt,
+    source_assurance,
 )
 from prajna_core.data.standard_selection import selected_etf_symbols
 
@@ -79,11 +80,48 @@ def _read_rows(root, receipt, selected):
     return project_daily_rows(rows, symbols, fields, interval, package_instant(selected["as_of"], "as_of"), None)
 
 
+def _check_shard(shard, meta, symbols):
+    bound = meta["acquisition"]
+    keys = ("data_kind", "source", "license", "interval", "collected_at", "units", "price_basis", "package_sha256")
+    if (any(shard[k] != meta[k] for k in keys) or shard["acquisition_plan_id"] != bound["plan_id"]
+            or shard["source_assurance"] != source_assurance(meta) or shard["clock_basis"] != "actual_receipt_only"
+            or sorted(shard["securities"]) != symbols or sorted(shard["etf_coverage"]) != symbols):
+        raise ValueError("Inconsistent ETF shard provenance")
+    # Validate the reported coverage independently of the selected subset.
+    # The complete #355 replay still rederives the facts from the payload.
+    coverage = bound["coverage"]
+    if (shard["first_observation"] != coverage["first_observation"]
+            or shard["last_observation"] != coverage["available_through"]
+            or type(shard["dated_delisting_identities"]) is not int
+            or shard["dated_delisting_identities"] != sum(bool(s["delisting"]) for s in shard["securities"].values())):
+        raise ValueError("Inconsistent ETF coverage dates")
+    total_quotes = total_halts = 0
+    for code, counts in shard["etf_coverage"].items():
+        quotes, halts = counts["settled_quotes"], counts["status_only_halts"]
+        if (counts.keys() != {"settled_quotes", "status_only_halts", "in_scope_sessions"}
+                or any(type(n) is not int for n in counts.values())
+                or quotes <= 0 or halts < 0 or quotes + halts != counts["in_scope_sessions"]):
+            raise ValueError("Expected complete ETF coverage")
+        detail = shard["securities"][code]
+        if (type(detail["calendar_starts_after_listing"]) is not bool
+                or any(type(detail[k]) is not list for k in ("missing_dates", "zero_volume_dates", "suspended_dates"))
+                or len(detail["missing_dates"]) != halts):
+            raise ValueError("Inconsistent ETF coverage gaps")
+        total_quotes += quotes
+        total_halts += halts
+    if (type(shard["status_only_halts"]) is not int or shard["status_only_halts"] != total_halts
+            or total_quotes != meta["counts"]["daily"] or total_quotes + total_halts != meta["counts"]["status"]
+            or any(type(shard[k]) is not int or shard[k] != len(symbols) for k in ("identities", "active_identities"))):
+        raise ValueError("Inconsistent ETF coverage totals")
+
+
 def _check_receipts(root, stored, grant, selected, args):
     # Do not rely on a handoff's own description of its collection times.
     # Check every pinned native header before #355 opens any evidence.
     plan = stored["plan"]
-    if (stored["scope"] != "etf_input_handoff_v1" or stored["status"] != "recorded" or stored["gaps"]
+    if (stored["scope"] != "etf_input_handoff_v1" or stored["status"] != "recorded" or stored["gaps"] != []
+            or type(stored["requests"]) is not int or stored["requests"] != 0
+            or stored["historical_coverage_verified"] is not False
             or stored["data_kind"] != args.expect_data_kind or plan["data_kind"] != args.expect_data_kind
             or plan["archive_reference"] != args.archive_reference or plan["interval"] != grant["interval"]
             or plan["etf_symbols"] != grant["universe"]["symbols"] or digest(plan) != stored["plan_id"]
@@ -91,18 +129,18 @@ def _check_receipts(root, stored, grant, selected, args):
             or stored["decision_ready"] is not False or stored["formal_validation_eligible"] is not False
             or sorted(s["version_id"] for s in stored["shards"]) != stored["plan"]["versions"]):
         raise ValueError("Expected a recorded ETF input handoff")
+    sha256_text(stored["calendar_sha256"], "calendar")
     ceiling = package_instant(grant["as_of"], "grant-as-of")
     cutoff = package_instant(selected["as_of"], "as-of")
     for shard in stored["shards"]:
         meta = read_daily_version_header(root, shard["version_id"])
         symbols = sorted(code[3:] for code in meta["acquisition"]["plan"]["codes"])
+        _check_shard(shard, meta, symbols)
         interval = meta["interval"]
         received = package_instant(meta["collected_at"], "collected_at")
         overlaps = (interval["start"] <= selected["end"] and selected["start"] <= interval["end"]
                     and set(selected["symbols"]).intersection(symbols))
-        if (received > ceiling or (overlaps and received > cutoff)
-                or meta["collected_at"] != shard["collected_at"] or interval != shard["interval"]
-                or symbols != sorted(shard["securities"]) or shard["clock_basis"] != "actual_receipt_only"):
+        if received > ceiling or (overlaps and received > cutoff):
             raise ValueError("Inconsistent or late ETF evidence")
 
 
