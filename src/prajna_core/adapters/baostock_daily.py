@@ -260,7 +260,7 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     has_evidence = isinstance(tables, dict) and "field_evidence" in tables
     if has_evidence and not synthetic_field_scope(plan):
-        raise ValueError("Field claims are supported only by the native three-ETF synthetic capture")
+        raise ValueError("Field claims are supported only by a native fixed-basket synthetic capture")
     evidence = tables.pop("field_evidence") if has_evidence else None
     require_columns(tables, {"calendar", "directory", "bars"}, "capture")
     calendar = _calendar(tables["calendar"], plan["interval"])

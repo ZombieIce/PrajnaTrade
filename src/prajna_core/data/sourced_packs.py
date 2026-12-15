@@ -49,6 +49,9 @@ def add_options(command, once):
     origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
     origin.add_argument("--publish-etf", nargs="+", action=once, help="Publish verified Minimal ETF shard references")
     origin.add_argument("--etf-handoff-version", action=once, help="Recheck a pinned ETF-only publication offline")
+    command.add_argument("--etf-evidence-purpose", action=once, help="Explicit synthetic field evidence review purpose")
+    command.add_argument("--etf-field-references", nargs="+", action=once,
+                         help="Synthetic native VERSION:RECEIPT:FIELD_EVIDENCE digest per --publish-etf shard")
     origin.add_argument("--publish-standard", action=once, help="Verify a Selected Standard for bounded publication")
     origin.add_argument("--standard-handoff-version", action=once, help="Read a verified Standard handoff offline")
     origin.add_argument("--stock-reference", action=once, help="Review an approved stock reference with ETF prices")

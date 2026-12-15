@@ -8,7 +8,7 @@ from prajna_core.data.daily_package import daily_decimal, package_instant, requi
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
 _SCOPE = "synthetic-etf-field-records-v1"
-_FUNDS = ("sh.511260", "sh.513300", "sh.518880")
+_FUNDS = frozenset({"sh.511260", "sh.513300", "sh.518880"})
 _FIELDS = {
     "etf_open": "open", "etf_high": "high", "etf_low": "low", "etf_close": "close",
     "etf_previous_close": "previous_close", "etf_volume": "volume", "etf_amount": "amount",
@@ -24,10 +24,12 @@ _BASES = {
 
 
 def synthetic_field_scope(plan):
+    codes = plan["codes"]
     return (
         plan["data_kind"] == "synthetic" and plan["source"] == "synthetic-baostock-sdk"
         and plan["fixture_sha256"] is not None and plan["profile"] == "minimal"
-        and plan["asset"] == "etf" and tuple(plan["codes"]) == _FUNDS
+        and plan["asset"] == "etf" and 1 <= len(codes) <= len(_FUNDS)
+        and set(codes) <= _FUNDS and list(codes) == sorted(set(codes))
     )
 
 

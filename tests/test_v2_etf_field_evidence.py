@@ -11,8 +11,13 @@ DAY = "2024-04-29"
 FUNDS = ("511260", "513300", "518880")
 
 
-def capture(tmp_path, records, *, amend=None):
+def capture(tmp_path, records, *, amend=None, funds=FUNDS, start=DAY, end="2024-04-30"):
     packet = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+    packet["calendar"]["rows"] = [row for row in packet["calendar"]["rows"] if start <= row[0] <= end]
+    for key in ("directory", "bars"):
+        packet[key] = {code: table for code, table in packet[key].items() if code[3:] in funds}
+    for table in packet["bars"].values():
+        table["rows"] = [row for row in table["rows"] if start <= row[0] <= end]
     if amend:
         amend(packet)
     annotated = []
@@ -37,15 +42,15 @@ def capture(tmp_path, records, *, amend=None):
     encoded = json.dumps(packet).encode()
     path = tmp_path / (sha256(encoded).hexdigest() + ".json")
     path.write_bytes(encoded)
-    args = ("minimal-etf", "--start", DAY, "--end", "2024-04-30",
-            *(arg for symbol in FUNDS for arg in ("--symbol", symbol)),
+    args = ("minimal-etf", "--start", start, "--end", end,
+            *(arg for symbol in funds for arg in ("--symbol", symbol)),
             "--synthetic-sha256", sha256(encoded).hexdigest())
     return args, path
 
 
-def claim(symbol="511260", field="etf_close", *, kind="exact", lower="15:30:00", upper=None, **changes):
+def claim(symbol="511260", field="etf_close", *, kind="exact", lower="15:30:00", upper=None, day=DAY, **changes):
     def instant(clock):
-        return f"{DAY}T{clock}+08:00"
+        return f"{day}T{clock}+08:00"
 
     basis = {"exact": "invented_original_release_record",
              "contemporaneous_bound": "invented_contemporaneous_capture",
@@ -53,14 +58,14 @@ def claim(symbol="511260", field="etf_close", *, kind="exact", lower="15:30:00",
              "unknown": "none"}[kind]
     evidence = {"kind": kind, "lower": instant(lower), "upper": instant(upper or lower), "basis": basis}
     return {
-        "symbol": symbol, "session": DAY, "field": field, "effective_at": instant("15:00:00"),
+        "symbol": symbol, "session": day, "field": field, "effective_at": instant("15:00:00"),
         "release": evidence, "revision": "original-1", "replaces": None, "state": "original",
         "expires_at": None, "revoked_at": None, **changes,
     }
 
 
-def authorized(tmp_path, capsys, records, *, amend=None):
-    args, path = capture(tmp_path, records, amend=amend)
+def authorized(tmp_path, capsys, records, **scope):
+    args, path = capture(tmp_path, records, **scope)
     plan = data_report(tmp_path, capsys, *args, "--preview")
     return (*args, "--archive-reference", "fixture-v1", "--confirm-private-archive", plan["plan_id"]), path
 
@@ -235,3 +240,36 @@ def test_distinguishes_late_assumption_from_proven_late_economic_fact(tmp_path, 
         assert {field: checked["511260", DAY, field]["use"] for field in expected} == {
             field: purpose for field, (_, _, purpose) in expected.items()
         }
+
+
+@pytest.mark.parametrize("funds", [("511260",), ("513300", "518880")])
+def test_producer_supports_native_synthetic_subset_capture(tmp_path, capsys, funds):
+    args, path = authorized(tmp_path, capsys, [claim(funds[0])], funds=funds)
+    first = data_report(tmp_path, capsys, *args, "--execute", "--synthetic-sdk", path)
+    assert tuple(code[3:] for code in first["plan"]["codes"]) == funds
+    assert {row["symbol"] for row in first["field_evidence"]["cells"]} == set(funds)
+    assert first["field_evidence"]["version_id"] == first["version_id"]
+    assert first["field_evidence"]["capture_sha256"] == first["capture_sha256"]
+    assert not first["field_evidence"]["decision_ready"] and first["requests"] == 0
+    path.unlink()
+    old = data_report(tmp_path, capsys, *args, "--offline")
+    assert old["field_evidence_id"] == first["field_evidence_id"] and old["version_id"] == first["version_id"]
+    assert old["reused"] and old["requests"] == 0
+
+
+def test_producer_does_not_expand_to_other_synthetic_etfs(tmp_path, capsys):
+    def unknown_fund(packet):
+        code = "sh.515080"
+        packet["directory"][code] = {
+            "error_code": "0", "fields": ["code", "code_name", "ipoDate", "outDate", "type", "status"],
+            "rows": [[code, "invented", "2020-01-06", "", "5", "1"]],
+        }
+        packet["bars"][code] = {
+            "error_code": "0", "fields": ["date", "code", "open", "high", "low", "close", "preclose",
+                                         "volume", "amount", "adjustflag", "tradestatus"],
+            "rows": [[DAY, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"]],
+        }
+
+    args, path = authorized(tmp_path, capsys, [claim("515080")], funds=("515080",), amend=unknown_fund)
+    refused = data_report(tmp_path, capsys, *args, "--execute", "--synthetic-sdk", path, code=2)
+    assert refused["error"] == "normalization_rejected" and "version_id" not in refused
