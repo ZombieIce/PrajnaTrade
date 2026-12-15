@@ -14,14 +14,20 @@ may run it (see below).
    history, input/output types and units, dependencies and actual parameters.
    Use `--scope builtin|workspace|strategy` for explicit selection. Include
    `--for-strategy ID` only for the requested package context.
-2. To create/import, use `register --factor NAME --definition JSON`. Default
+2. For inspection before publication use `draft --factor NAME --definition JSON`
+   and `resolve --factor NAME --version SHA`. To publish the same definition
+   use `register --factor NAME --definition JSON` (or upgrade). Default
    publication is to PrajnaFactors. Only an explicit private edit uses both
    `--scope strategy --for-strategy ID`: this changes the package seal.
    `alias --factor NAME --alias SHORT` creates an additional local name.
    `upgrade --factor NAME --previous SHA --definition JSON` and
    `deprecate --factor NAME --version SHA` never rewrite old definitions.
+   Only after deprecation, `archive --factor NAME --version SHA` retires it
+   from new starts, retaining inspection and old study replay.
 3. `start --factor NAME [--version SHA] [--parameters JSON] [--hypothesis TEXT]`
-   pins a definition-only study. Save the study ID. Use `resume --study SHA`
+   pins a definition-only study. Report the resolved `upstream` pins for
+   composite v2 studies. Unavailable upstreams block starts; historical v1
+   declarations alone do not verify upstream availability. Save the study ID. Use `resume --study SHA`
    (and the same strategy context, if any), not a fresh latest resolution.
    An explicitly selected deprecated version is historical reuse, not a recommendation.
 
@@ -51,7 +57,7 @@ and maturity. Never treat a proxy as a fill, use labels in a decision,
 or extend the calendar into Validation.
 
 Report `definition_pinned` as **not computed / Untested**. Pinning does not
-open a data cycle, run a formula, verify dependency availability, access
+open a data cycle, run a formula, verify runtime package availability, access
 Validation, authorize a decision or simulate an account. Do not expose the
 registry, private sources, workspace or study archive to research processes.
 

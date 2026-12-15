@@ -192,3 +192,126 @@ def test_factor_publication_refuses_to_invalidate_a_nearly_full_package(tmp_path
     factor("register", "--factor", "momentum", "--definition", json.dumps(definition),
            "--scope", "strategy", *owner, code=2)
     assert factor("resolve", "--factor", "momentum", *owner)["namespace"] == "builtin"
+
+
+def test_draft_and_archive_are_inspectable_but_not_selectable_for_new_studies(factor):
+    base = factor("resolve", "--factor", "momentum")["definition"]
+    name = ("--factor", "custom")
+    args = (*name, "--definition", json.dumps(base))
+    draft = factor("draft", *args)
+    pin = ("--version", draft["version"])
+    assert draft["lifecycle"] == "Draft"
+    assert factor("resolve", *name, *pin)["definition"] == base
+    for selector in ((), pin):
+        factor("start", *name, *selector, code=2)
+        factor("expression", *name, *selector, code=2)
+    active = factor("register", *args)
+    assert active["version"] == draft["version"] and active["lifecycle"] == "Registered"
+    study = factor("start", *name)
+    newer = json.dumps(dict(base, source="synthetic upgrade"))
+    pending = factor("draft", *name, "--definition", newer)
+    assert factor("start", *name) == study
+    factor("upgrade", *name, "--previous", pending["version"], "--definition", newer, code=2)
+    factor("upgrade", *name, "--previous", active["version"], "--definition", newer)
+    factor("archive", *name, *pin, code=2)
+    factor("deprecate", *name, *pin)
+    assert factor("archive", *name, *pin)["lifecycle"] == "Archived"
+    assert factor("resolve", *name, *pin)["lifecycle"] == "Archived"
+    factor("start", *name, *pin, code=2)
+    factor("expression", *name, *pin, code=2)
+    factor("draft", *args, code=2)
+    assert factor("resume", "--study", study["study_id"]) == study
+    assert factor("versions", *name)["versions"] == [
+        {"version": active["version"], "lifecycle": "Archived"},
+        {"version": pending["version"], "lifecycle": "Registered"},
+    ]
+
+
+def test_start_pins_reachable_upstreams_and_resume_never_follows_later_lifecycle(factor):
+    original = factor("resolve", "--factor", "momentum")
+    definition = dict(original["definition"], source="synthetic")
+    local = factor("register", "--factor", "local", "--definition", json.dumps(definition))
+    factor("alias", "--factor", "local", "--alias", "alpha")
+    child = dict(definition, formula="alpha", inputs={}, dependencies={
+        "compute": {"expression": "1"}, "upstream": {"alpha": local["version"]},
+    })
+    middle = factor("register", "--factor", "middle", "--definition", json.dumps(child))
+    root = dict(child, formula="middle + alpha", dependencies={
+        "compute": {"expression": "1"}, "upstream": {"middle": middle["version"], "alpha": local["version"]},
+    })
+    factor("register", "--factor", "combined", "--definition", json.dumps(root))
+    study = factor("start", "--factor", "combined")
+    assert study["computed"] is False and study["evaluation"] == "Untested"
+    assert [(node["factor"], node["version"]) for node in study["upstream"]] == [
+        ("local", local["version"]), ("middle", middle["version"]),
+    ]
+    assert study["upstream"][0]["requested"] == "alpha"
+    assert study["upstream"][0]["definition"] == definition
+    assert study["upstream"][1] == middle
+    factor("deprecate", "--factor", "local", "--version", local["version"])
+    factor("archive", "--factor", "local", "--version", local["version"])
+    factor("start", "--factor", "combined", code=2)
+    assert factor("resume", "--study", study["study_id"]) == study
+
+
+def test_replay_rejects_incomplete_or_substituted_graph_and_keeps_legacy_pins(factor, tmp_path):
+    from prajna_core.contracts.schema import canonical_json, digest
+
+    original = factor("resolve", "--factor", "momentum")
+    definition = dict(original["definition"], source="synthetic", formula="momentum", inputs={},
+                      dependencies={"compute": {"expression": "1"}, "upstream": {"momentum": original["version"]}})
+    factor("register", "--factor", "derived", "--definition", json.dumps(definition))
+    study = factor("start", "--factor", "derived")
+    study.pop("study_id")
+
+    def restore(record, code):
+        key = digest(record)
+        (tmp_path / "PrajnaData" / "factor_studies" / key).write_text(canonical_json(record))
+        return factor("resume", "--study", key, code=code)
+
+    for broken in ([], [dict(original, version="1" * 64)], [dict(original, strategy_id="private")],
+                   [dict(original, parameters={"days": 7})], [original, original]):
+        restore(dict(study, upstream=broken), 2)
+    legacy = dict(study, schema="factor-study-v1")
+    del legacy["upstream"]
+    assert restore(legacy, 0) == {"study_id": digest(legacy), **legacy}
+
+
+def test_unpublished_draft_does_not_replace_builtin_or_break_an_existing_pin(factor):
+    base = factor("resolve", "--factor", "momentum")
+    definition = dict(base["definition"], source="synthetic", formula="momentum", inputs={},
+                      dependencies={"compute": {"expression": "1"}, "upstream": {"momentum": base["version"]}})
+    factor("register", "--factor", "derived", "--definition", json.dumps(definition))
+    before = factor("start", "--factor", "derived")
+    replacement = json.dumps(dict(base["definition"], source="synthetic"))
+    draft = factor("draft", "--factor", "momentum", "--definition", replacement)
+    assert factor("resolve", "--factor", "momentum") == base
+    assert factor("resolve", "--factor", "momentum", "--scope", "workspace", "--version", draft["version"]) == draft
+    assert factor("start", "--factor", "derived") == before
+    factor("register", "--factor", "momentum", "--definition", replacement)
+    blocked = factor("start", "--factor", "derived", code=2)
+    assert "momentum" in blocked["error"] and base["version"] in blocked["error"]
+    assert factor("resume", "--study", before["study_id"]) == before
+
+
+def test_shared_definitions_cannot_capture_private_dependencies_even_with_a_strategy(factor, tmp_path):
+    import shutil
+
+    from cli_helpers import repo_root
+
+    shutil.copytree(repo_root() / "examples/strategies/demo_template", tmp_path / "PrajnaStrategies/demo_template")
+    owner = ("--for-strategy", "demo_template")
+    private = ("--scope", "strategy", *owner)
+    base = factor("resolve", "--factor", "momentum")
+    local = factor("register", "--factor", "momentum", *private,
+                   "--definition", json.dumps(dict(base["definition"], source="synthetic")))
+    definition = dict(base["definition"], source="synthetic", formula="momentum", inputs={},
+                      dependencies={"compute": {"expression": "1"}, "upstream": {"momentum": local["version"]}})
+    args = ("--factor", "derived", "--definition", json.dumps(definition))
+    factor("register", *args)
+    factor("start", "--factor", "derived", *owner, code=2)
+    factor("register", *args, *private)
+    pinned = factor("start", "--factor", "derived", *owner)
+    assert pinned["upstream"][0]["strategy_id"] == "demo_template"
+    factor("resume", "--study", pinned["study_id"], code=2)
+    assert factor("resume", "--study", pinned["study_id"], *owner) == pinned
