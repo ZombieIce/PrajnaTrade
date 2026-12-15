@@ -39,7 +39,8 @@ def scopes(roots, strategy_id):
     return {"strategy": private, **shared}
 
 
-def change(roots, name, namespace, *, strategy_id=None, definition=None, alias=None, previous=None, deprecate=None):
+def change(roots, name, namespace, *, strategy_id=None, definition=None, alias=None,
+           previous=None, deprecate=None, draft=False, archive=None):
     identifier(name)
     if (namespace == "strategy") != (strategy_id is not None):
         raise ValueError("Private writes require both --scope strategy and --for-strategy ID")
@@ -51,9 +52,23 @@ def change(roots, name, namespace, *, strategy_id=None, definition=None, alias=N
         if name in aliases:
             raise ValueError("Use the canonical factor name, not an alias")
         history = versions.get(name, [])
-        if alias is not None:
+        drafts = index.get("drafts", {}).get(name, [])
+        if draft:
+            version = digest(definition)
+            if version in history or version in drafts:
+                raise ValueError("Definition already exists")
+            index.setdefault("drafts", {})[name] = [*drafts, version]
+        elif archive is not None:
+            if archive not in history or archive not in index.get("deprecated", {}).get(name, []):
+                raise ValueError("Only a deprecated version can be archived")
+            read_definition(base, name, archive)
+            archived = index.setdefault("archived", {}).setdefault(name, [])
+            if archive not in archived:
+                archived.append(archive)
+            version = archive
+        elif alias is not None:
             identifier(alias)
-            if not history or alias in versions or alias in aliases:
+            if not history or alias in versions or alias in aliases or alias in index.get("drafts", {}):
                 raise ValueError("Expected an existing local factor and an unused alias")
             version = history[-1]
             read_definition(base, name, version)
@@ -76,11 +91,16 @@ def change(roots, name, namespace, *, strategy_id=None, definition=None, alias=N
             version = digest(definition)
             if version in history:
                 raise ValueError("Definition already registered")
+            if version in drafts:
+                drafts.remove(version)
+                if not drafts:
+                    del index["drafts"][name]
             versions[name] = [*history, version]
-    return resolve_factor(roots, alias or name, namespace=namespace, version=version, strategy_id=strategy_id)
+    return resolve_factor(roots, alias or name, namespace=namespace, version=version,
+                          strategy_id=strategy_id, inspect_only=True)
 
 
-def _select(roots, name, namespace, strategy_id):
+def _select(roots, name, namespace, strategy_id, *, list_drafts=False, inspect_version=None):
     identifier(name)
     path, selected, found = [], None, None
     for scope, base in scopes(roots, strategy_id).items():
@@ -88,17 +108,21 @@ def _select(roots, name, namespace, strategy_id):
             continue
         index = catalog(base)
         canonical = index["aliases"].get(name, name)
-        if canonical not in index["versions"]:
+        drafts = index.get("drafts", {}).get(canonical, [])
+        if canonical not in index["versions"] and not (drafts and (list_drafts or inspect_version in drafts)):
             continue
         path.append({"namespace": scope, "factor": canonical, "status": "shadowed" if selected else "selected"})
         if not selected:
             found = base
             retired = index.get("deprecated", {}).get(canonical, [])
+            archived = index.get("archived", {}).get(canonical, [])
+            history = [{"version": key, "lifecycle": "Archived" if key in archived else
+                        "Deprecated" if key in retired else "Registered"}
+                       for key in index["versions"].get(canonical, [])]
             selected = {
                 "scope": "factor_versions", "namespace": scope, "factor": canonical, "requested": name,
                 "strategy_id": strategy_id if scope == "strategy" else None,
-                "versions": [{"version": key, "lifecycle": "Deprecated" if key in retired else "Registered"}
-                             for key in index["versions"][canonical]],
+                "versions": history + [{"version": key, "lifecycle": "Draft"} for key in drafts],
             }
     if not selected:
         raise ValueError("Unknown factor in selected scope")
@@ -106,21 +130,53 @@ def _select(roots, name, namespace, strategy_id):
 
 
 def versions(roots, name, *, namespace=None, strategy_id=None):
-    return _select(roots, name, namespace, strategy_id)[1]
+    return _select(roots, name, namespace, strategy_id, list_drafts=True)[1]
 
 
-def resolve_factor(roots, name, *, namespace=None, strategy_id=None, version=None, parameters=None):
-    base, report = _select(roots, name, namespace, strategy_id)
+def resolve_factor(roots, name, *, namespace=None, strategy_id=None, version=None, parameters=None, inspect_only=False):
+    base, report = _select(roots, name, namespace, strategy_id, inspect_version=version if inspect_only else None)
     for entry in reversed(report.pop("versions")):
         if entry["version"] == version or (version is None and entry["lifecycle"] == "Registered"):
             break
     else:
         raise ValueError("No matching version in selected scope; select --scope and --version explicitly")
+    if not inspect_only and entry["lifecycle"] in {"Draft", "Archived"}:
+        raise ValueError("Draft and archived versions are for inspection only")
     definition = read_definition(base, report["factor"], entry["version"])
     return {
         **report, **entry, "scope": "factor_resolution", "definition": definition,
         **instance(definition, {} if parameters is None else parameters),
     }
+
+
+def _upstream(root, lookup):
+    """Parent-visible names and exact pins, once per binding, dependencies first."""
+    ordered, active, heights = {}, set(), {}
+
+    def visit(parent):
+        # A shared definition must never bind a strategy override.
+        owner = parent["strategy_id"]
+        height = 0
+        for symbol, pin in sorted(parent["definition"]["dependencies"]["upstream"].items()):
+            key = owner, symbol, pin
+            if key in active:
+                raise ValueError("Cyclic upstream factor definitions")
+            # A previously visited suffix still contributes its full depth to this path.
+            if len(active) + 1 + heights.get(key, 0) > 64:
+                raise ValueError("Upstream definition graph exceeds depth limit")
+            if key not in ordered:
+                if len(ordered) + len(active) >= 256:
+                    raise ValueError("Upstream definition graph exceeds size limit")
+                active.add(key)
+                node = lookup(owner, symbol, pin)
+                heights[key] = visit(node)
+                active.remove(key)
+                ordered[key] = node
+            height = max(height, 1 + heights[key])
+        return height
+
+    visit(root)
+    return list(ordered.values())
 
 
 def start_study(roots, name, *, hypothesis=None, strategy_id=None, namespace=None, version=None, parameters=None):
@@ -134,6 +190,16 @@ def start_study(roots, name, *, hypothesis=None, strategy_id=None, namespace=Non
         "strategy_id": strategy_id, "hypothesis": hypothesis, "resolution": resolution,
         "evaluation": "Untested", "computed": False,
     }
+
+    def lookup(owner, symbol, pin):
+        try:
+            return resolve_factor(roots, symbol, strategy_id=owner, version=pin)
+        except (ValueError, OSError) as error:
+            raise ValueError(f"Upstream factor unavailable: {symbol} at {pin}") from error
+
+    nodes = _upstream(resolution, lookup)
+    if nodes:
+        body.update(schema="factor-study-v2", upstream=nodes)
     directory = study_archive(roots, create=True)
     checked_file(directory / ".writer.lock")
     with legacy_v1.writer_lock(directory):
@@ -141,17 +207,56 @@ def start_study(roots, name, *, hypothesis=None, strategy_id=None, namespace=Non
     return {"study_id": study_id, **body}
 
 
+def _check_pin(node, strategy_id, *, upstream=False):
+    private = node["namespace"] == "strategy"
+    if (node["namespace"] not in {"strategy", "workspace", "builtin"}
+            or node["strategy_id"] != (strategy_id if private else None)
+            or (private and not strategy_id)):
+        raise ValueError("Private study unavailable")
+    definition = node["definition"]
+    bound = instance(definition, {} if upstream else node["parameters"])
+    if (node["lifecycle"] not in {"Registered", "Deprecated"}
+            or digest(definition) != node["version"]
+            or bound["calculation_id"] != node["calculation_id"]
+            or digest(bound["parameters"]) != digest(node["parameters"])):
+        raise ValueError("Factor study identity mismatch")
+
+
+def _check_study(body, strategy_id):
+    if (body["schema"] not in ("factor-study-v1", "factor-study-v2") or body["strategy_id"] != strategy_id
+            or body["scope"] != "factor_study" or body["status"] != "definition_pinned"
+            or body["evaluation"] != "Untested" or body["computed"] is not False):
+        raise ValueError("Study unavailable in this scope")
+    root = body["resolution"]
+    _check_pin(root, strategy_id)
+    if body["schema"] == "factor-study-v1":
+        if "upstream" in body:
+            raise ValueError("Legacy studies cannot carry a resolved graph")
+        return
+
+    # Use only the frozen bindings, never the live catalog or latest defaults.
+    nodes = body["upstream"]
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= 256:
+        raise ValueError("Invalid upstream graph")
+    bindings = {}
+    for node in nodes:
+        _check_pin(node, strategy_id, upstream=True)
+        bindings[node["strategy_id"], node["requested"], node["version"]] = node
+
+    def lookup(owner, symbol, pin):
+        return bindings.get((owner, symbol, pin)) or bindings[None, symbol, pin]
+
+    if _upstream(root, lookup) != nodes:
+        raise ValueError("Inconsistent upstream graph")
+
+
 def resume_study(roots, study_id, *, strategy_id=None):
     """Read an exact study, including its original alias path and version, never today's defaults."""
     directory = study_archive(roots)
     path = checked_file(directory / sha256_text(study_id, "study ID"))
     body = json.loads(legacy_v1.checked_bytes(path, study_id, "factor study"))
-    if body["schema"] != "factor-study-v1" or body["strategy_id"] != strategy_id:
-        raise ValueError("Study unavailable in this scope")
-    resolved = body["resolution"]
-    if resolved["namespace"] == "strategy" and (not strategy_id or resolved["strategy_id"] != strategy_id):
-        raise ValueError("Private study unavailable")
-    if (digest(resolved["definition"]) != resolved["version"]
-            or instance(resolved["definition"], resolved["parameters"])["calculation_id"] != resolved["calculation_id"]):
-        raise ValueError("Factor study identity mismatch")
+    try:
+        _check_study(body, strategy_id)
+    except (KeyError, TypeError) as error:
+        raise ValueError("Invalid factor study or missing upstream") from error
     return {"study_id": study_id, **body}

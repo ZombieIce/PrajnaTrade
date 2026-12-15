@@ -41,6 +41,32 @@ To execute a standalone synthetic window of a pinned Python declaration,
 use the separate [restricted Python operator](python-factor.md). None of
 the registry actions above execute submitted code.
 
+## Draft, publication and archive
+
+A `draft` saves an immutable, structurally valid definition for inspection.
+It does not publish a factor or replace a visible registered default. Use
+`versions` to list pending drafts after published history, and
+`resolve --version SHA` to inspect one. Publish exactly that declaration
+with `register` or, for a new version of an existing name, `upgrade` with
+the last **published** SHA as `--previous`. Editing a draft creates another
+content ID. To retire a published version use `deprecate`, then `archive`.
+Deprecation allows explicit historical selection. Archive retains the
+definition but prohibits new starts and operator previews with that version.
+Neither state rewrites any study or assigns an empirical evaluation.
+
+Continuing in the temporary workspace above:
+
+```sh
+factor draft --factor demo --definition "$spec"
+factor versions --factor demo
+factor register --factor demo --definition "$spec"
+factor start --factor demo
+factor deprecate --factor demo --version "$v1"
+factor archive --factor demo --version "$v1"
+factor resolve --factor demo --version "$v1"  # inspection only
+factor start --factor demo --version "$v1"    # blocked, exit 2
+```
+
 ## Visibility and identity
 
 - Names are lower-case identifiers (up to 64 characters). With
@@ -85,14 +111,50 @@ string for classifications and codes. Price basis is raw, pit_adjusted,
 retrospective or total_return. Timing and quality are declarations, not
 enforced execution rules at this step. Upstream entries map local symbols
 to full version SHAs, compute entries map dependency names to exact version
-strings. They are recorded, not downloaded or certified.
+strings. Registration records declarations only. No packages are downloaded
+or certified.
+
+## Pinning upstream definitions
+
+At `start`, each upstream symbol names a factor or alias, and the SHA
+selects its exact declared version, using its default parameters. Resolve
+each edge in the declaring factor’s scope context: a shared definition cannot
+acquire private overrides from the caller. A higher-priority published name
+with a different pin blocks selection rather than silently switching scopes.
+Missing, draft-only and archived dependencies block new study creation.
+Traversal is bounded to 64 upstream edges on the longest path (including
+shared suffixes) and 256 distinct bindings. One binding is the declaring
+strategy context or shared context, requested symbol, and exact version.
+A private and a shared parent can therefore record the same built-in
+twice. This preserves both lookup contexts; these are not two evaluations.
+
+For example, continuing after the initial walkthrough, build a synthetic
+definition referring to the **first** momentum SHA via its alias. Deprecation
+does not invalidate that explicit pin:
+
+```sh
+derived=$(python -c 'import json, sys
+d = json.loads(sys.argv[1])
+d.update(formula="mom", inputs={}, parameters={})
+d["dependencies"]["upstream"] = {"mom": sys.argv[2]}
+print(json.dumps(d))' "$spec" "$v1")
+factor register --factor derived --definition "$derived"
+factor start --factor derived  # inspect upstream, definition_pinned, computed=false
+```
+
+New composite studies use `factor-study-v2`, freezing exact resolutions
+in `upstream` (dependencies first). Resume checks the graph and identities
+without following live names. Study IDs for standalone definitions and
+historical v1 studies are preserved. Legacy v1 pins alone do not certify
+resolved dependencies. A lock is not expression planning (#249), selection
+of an authorized research cycle, or first evaluation (#321).
 
 For operator consumers use `prajna_core.factor.registry.resolve_factor`
 with resolved workspace roots, name and optional namespace, strategy_id,
 version and parameters, or `resume_study(roots, study_id, strategy_id=...)`.
 Only the trusted operator reads these definitions. Do not expose private
 archives or paths to research processes. No expression evaluation, Python
-execution, dependency traversal, cycle creation, data access, Validation,
+execution, cycle creation, data access, Validation,
 decision qualification or orders in this slice.
 
 No new packages. Reuse the V2 workspace and package guards, field catalog,
