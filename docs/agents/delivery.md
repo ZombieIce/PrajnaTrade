@@ -26,6 +26,30 @@ override generic templates**, including `implement-spec`, PR helpers and
   and a verifiable handoff of scope, SHA, evidence and remaining work before
   changing assignments; recheck authorization and conflicts.
 
+## Execution ownership
+
+Use the current division of work in the body of #350, even after closure.
+It covers product, engineering, CI, documentation and all reviews, from
+feature PRs through first release, stage and overall clearance. The special
+assignments for #346, #350 and #400 ended. Their records are evidence only.
+
+- **User:** decides business tradeoffs and manual acceptance. Only the user
+  can accept the exact candidate and authorize Ready and merge into main.
+  Publishing needs separate permission. Non-Dot execution requires the
+  user to open a separate session and explicitly specify the task and
+  boundaries. Record that scope at handoff to prevent overlap.
+- **Project lead (主 Agent):** sets architecture, priorities and scope.
+  Send execution goals only to Dot, never directly to workers. Read status
+  and evidence, consolidate findings and make the final technical decision.
+  Do not execute work, verify CI or conduct independent reviews. Request missing
+  evidence through Dot. Technical decisions do not grant permission.
+- **Dot:** sole execution coordinator. Assign subagents for research, PoCs,
+  implementation, reproduction, tests, evidence, trial preparation and
+  independent reviews. Manage PRs, track CI, verify the actual tested
+  candidate and post-merge regression, and return the evidence. Organize
+  rechecks for fixes, base drift, candidate changes and review disagreements
+  under the [delivery gates](#delivery-gates).
+
 ## Restore #218 before scheduling
 
 1. Read the current [product scope](https://github.com/ZombieIce/PrajnaTrade/issues/218),
@@ -68,25 +92,9 @@ trial. Do not require the user's later verdict to finish that capability.
 Independent preparation may run in parallel with CI. Honor the actual
 scope of the active batch. Planning does not assign work or transfer ownership.
 
-### Engineering and business assignments
-
-Follow the current assignment in #350. For this batch the primary agent
-coordinates #346, #350 and #400 through Astra 6.3 Low subagents in its own
-session. Dot retains #391, #392 and the associated work in progress.
-Keep checkouts, reviews and permissions separate. Apply the Dot dispatch
-and missing-receipt rules to business work, including the W1 exercise.
-
-- Prepare #400 in parallel. After #402 and the #391 precision fix have
-  integrated and passed regression, refresh #400 against the current target
-  for dual review and full CI. Merge #400 and verify the subsequent
-  #317 regression before #317 merges into main.
-- Reconcile T1, T2, T3, T4a, T4b and #400 including post-merge regression
-  before closing #350. Track the dual macOS trial in #346 independently.
-  It does not block #350, #400 or the ETF release.
-
 ### W1: 推进至 #247
 
-For an authorized W1 test only: give a fresh session in this checkout
+For an authorized W1 test only: Dot gives a fresh session in this checkout
 just that goal. Check the reported head and unresolved owners against GitHub.
 Without Dot, expect a pending queue and no dispatch or receipt. With Dot,
 test only an explicitly authorized, unclaimed task; match the actual
@@ -110,15 +118,17 @@ strategy, main-board history, purchase or main merge is required for #247.
   Target `codex/issue-218-v2` until #317 merges, then use short reviewed
   PRs to `main`. Never push directly. Integration-only permission ends at
   the switch. Use `Refs` and check historical closing directives.
-  Only Dot's authorized business batch may use the standing #218 merge
-  permission. Verify all gates on the current candidate and serialize
-  merges. Engineering tasks require their own authorization.
+  Verify current merge authority for the specific task. The original
+  #391/#392 batch grants no authority for other work. Verify all gates on
+  the current candidate and serialize merges.
 - Start independent review and [CI](ci.md) together after self-checks.
-  Ordinary PRs use one independent combined review. High risk, uncertain
-  impact and formal candidates require two independent reviewers on the
-  same SHA for Standards and Spec, full CI and focused evidence. Recheck
-  changed candidates and preserve all required approvals. Agent reviews
-  do not grant native approval.
+  Reviewers must be independent of implementers. Ordinary PRs use one
+  combined review. High risk, uncertain impact and formal candidates
+  require two reviewers in separate contexts on the same SHA (Standards
+  and Spec), full CI and focused evidence. Recheck affected changes
+  after fixes, widen review if scope grows and repeat both independent
+  reviews and full CI for every changed formal candidate. Preserve all
+  required approvals. Agent reviews do not grant native approval.
 - Verify the actual merge candidate, tree and target regression. Keep
   required checks intact. Record readiness or the precise blocked step.
   Only close a capability after all applicable checks and real-data
