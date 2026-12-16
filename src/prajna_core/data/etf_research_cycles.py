@@ -238,9 +238,12 @@ class NativeETFDiscovery:
         objects = self._access.eligible_objects(admitted)
         return narrowed, document, admitted, gaps, objects
 
-    def evidence_id(self, **selection):
-        _, _, admitted, gaps, _ = self._plan(**selection)
-        return digest({"admitted": admitted, "gaps": gaps})
+    def evidence(self, **selection):
+        _, document, admitted, gaps, _ = self._plan(**selection)
+        return {
+            "evidence_id": digest({"admitted": admitted, "gaps": gaps}),
+            "exploration_only": document["exploration_only"],
+        }
 
     def observations(self, **selection):
         narrowed, document, _, gaps, objects = self._plan(**selection)
@@ -259,9 +262,9 @@ class NativeETFDiscovery:
 
 
 @contextmanager
-def native_etf_discovery(roots, name, cycle_id, research_grant):
+def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None):
     _check_name(name)
-    access = authorize_research_access(roots, research_grant)
+    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.

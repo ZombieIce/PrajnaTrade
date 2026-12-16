@@ -81,7 +81,7 @@ def test_native_fit_has_independent_grant_and_leaves_missing_execution_evidence(
         mocked = factor("register-open-fixture", *req, "--grant", decision, "--fixture", "{}", code=2)
         assert "fixture" in mocked["error"]
         fit = factor(*fit_args, "--native")
-        assert fit["grant_id"] != decision and fit["decision_input"] is False
+        assert fit["grant_id"] != decision and fit["decision_input"] is False and fit["exploration_only"] is True
         result = factor("fit-fixed", *req, "--grant", fit["grant_id"])
         assert result["pending"] == [2] and result["clipped"] == [6]
         row, = result["rows"]
@@ -112,7 +112,8 @@ def test_native_basket_history_keeps_l3_and_late_status_as_a_gap(tmp_path, capsy
     assert {row["symbol"]: row["value"] for row in first["results"]} == pytest.approx(
         dict(zip(FUNDS, (.2, .1, -.1), strict=True))
     )
-    assert not first["decision_ready"] and not first["exploration_only"]
+    assert not first["decision_ready"] and first["exploration_only"]
+    assert not first["contains_l3_evidence"]
     assert first["version_id"] == release["etf_handoff_version"]
     exact = [row for row in first["evidence"] if row["symbol"] == "513300"
              and row["session"] == SESSIONS[3] and row["field"] == "etf_close"]
@@ -120,7 +121,7 @@ def test_native_basket_history_keeps_l3_and_late_status_as_a_gap(tmp_path, capsy
     assert exact[0]["system"]["received_at"] != exact[0]["release"]["upper"]
 
     later = evaluate(SESSIONS[5])
-    assert later["exploration_only"] and not later["decision_ready"]
+    assert later["exploration_only"] and later["contains_l3_evidence"] and not later["decision_ready"]
     l3, = [row for row in later["evidence"] if row["grade"] == "L3"]
     assert l3["symbol"] == "511260" and l3["restriction"] == "discovery_exploration_only"
     for row in later["results"]:
@@ -233,8 +234,13 @@ def test_native_rejects_adjusted_and_open_signals_before_payload(tmp_path, capsy
 
 @pytest.mark.isolation
 @MACOS
-def test_native_python_only_gets_minimal_window_and_no_workspace(tmp_path, capsys, factor):
+def test_native_python_only_gets_minimal_window_and_no_workspace(tmp_path, capsys, factor, monkeypatch):
+    from datetime import UTC, datetime
+
     from test_v2_python_factor import declaration
+
+    from prajna_core.data import etf_research_grants
+    from prajna_core.registry.worker_protocol import ReplayChannel
 
     strategy(tmp_path)
     release, _ = synthetic_release(tmp_path, capsys, closes={("513300", SESSIONS[3]): "9.9"})
@@ -264,15 +270,38 @@ def compute(window, params):
     lock = factor("prepare-python", "--factor", "scopedworker")["environment_lock"]
     req = fixed_args(factor, cycle, "scopedworker")
     key = factor("authorize-fixed", *req, "--research-grant", research, "--symbol", "513300",
-                 "--session", SESSIONS[3], "--environment-lock", lock, "--expires-at", EXPIRY)["grant_id"]
+                 "--session", SESSIONS[3], "--environment-lock", lock,
+                 "--expires-at", "2050-01-01T00:00:00Z")["grant_id"]
     result = factor("evaluate-fixed", *req, "--grant", key)
     assert result["value"] == pytest.approx(.9) and result["environment_lock"] == lock
+
+    class End:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 1, tzinfo=UTC).astimezone(zone)
+
+    exchange = ReplayChannel.exchange
+    loaded = []
+
+    def after_load(channel, request, *, day=None):
+        if "sessions" in request:
+            pytest.fail("Sent a protected sample to the worker after child expiry")
+        response = exchange(channel, request, day=day)
+        if request == {"operation": "load"}:
+            loaded.append(response["status"])
+            monkeypatch.setattr(etf_research_grants, "datetime", End)
+        return response
+
+    monkeypatch.setattr(ReplayChannel, "exchange", after_load)
+    blocked = factor("evaluate-fixed", *req, "--grant", key, code=2)
+    assert loaded == ["ok"] and "Expired" in blocked["error"] and "receipt_id" not in blocked
 
 
 def test_native_result_checks_expiry_after_serializing_and_before_archive(tmp_path, capsys, factor, monkeypatch):
     from datetime import UTC, datetime
 
-    from prajna_core.factor import fixed, storage
+    from prajna_core.data import etf_research_grants
+    from prajna_core.factor import storage
 
     strategy(tmp_path)
     release, _ = synthetic_release(tmp_path, capsys)
@@ -292,10 +321,72 @@ def test_native_result_checks_expiry_after_serializing_and_before_archive(tmp_pa
     def serializing(value):
         if value.get("schema") == "native-fixed-receipt-v1":
             saw_receipt.append(True)
-            monkeypatch.setattr(fixed, "datetime", End)
+            monkeypatch.setattr(etf_research_grants, "datetime", End)
         return write(value)
 
     monkeypatch.setattr(storage, "canonical_json", serializing)
     result = factor("evaluate-fixed", *req, "--grant", grant, code=2)
     assert saw_receipt == [True] and "Expired" in result["error"] and "receipt_id" not in result
     assert not list(watched.glob("[0-9a-f]*"))
+
+
+@pytest.mark.parametrize("trigger", ["before_cycle_cache", "second_physical_open"])
+def test_child_deadline_inside_projection_rejects_before_the_next_open(tmp_path, capsys, factor, monkeypatch, trigger):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_builds, etf_research_grants
+
+    strategy(tmp_path)
+    release, _ = synthetic_release(tmp_path, capsys)
+    research, cycle = native_cycle(lambda *cmd: data_report(tmp_path, capsys, *cmd), release)
+    req = fixed_args(factor, cycle)
+    expire = "2050-01-01T00:00:00Z"
+    grant = factor("authorize-fixed", *req, "--research-grant", research, "--symbol", "513300",
+                   "--session", SESSIONS[3], "--expires-at", expire)["grant_id"]
+    approved = factor("evaluate-fixed", *req, "--grant", grant)
+    assert approved["value"] == 0
+    seen = []
+    opens = []
+
+    class End:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 1, tzinfo=UTC).astimezone(zone)
+
+    real_glob = type(tmp_path).glob
+    real_open = type(tmp_path).open
+    read = etf_research_builds.read_native_etf_partition
+
+    def glob(path, pattern):
+        materialized = list(real_glob(path, pattern))
+        if trigger == "before_cycle_cache" and path.parent.name == "daily_cycles" and path.name == "native-etf":
+            seen.append(path)
+            monkeypatch.setattr(etf_research_grants, "datetime", End)
+        return iter(materialized)
+
+    def start_partition(*args):
+        if trigger == "second_physical_open":
+            seen.append(args[2])
+            if len(seen) == 2:
+                monkeypatch.setattr(etf_research_grants, "datetime", End)
+        return read(*args)
+
+    def guarded(path, *args, **kwargs):
+        if path.parent.name == "native-etf":
+            if trigger == "before_cycle_cache" and seen:
+                pytest.fail("Expired child authority opened a cached cycle reference")
+        if path.parent.parent.name == "daily_parquet":
+            if trigger == "before_cycle_cache" or len(seen) >= 2:
+                pytest.fail("Expired child authority opened a native position shard")
+            opens.append(path)
+        if path.parent.name == "receipts":
+            pytest.fail("Rejected child opened/wrote the result cache")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "glob", glob)
+    monkeypatch.setattr(type(tmp_path), "open", guarded)
+    monkeypatch.setattr(etf_research_builds, "read_native_etf_partition", start_partition)
+    denied = factor("evaluate-fixed", *req, "--grant", grant, code=2)
+    assert "Expired" in denied["error"] and "receipt_id" not in denied
+    assert len(seen) == (1 if trigger == "before_cycle_cache" else 2)
+    assert len(opens) == (0 if trigger == "before_cycle_cache" else 1)

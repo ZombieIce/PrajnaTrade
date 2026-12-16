@@ -94,12 +94,6 @@ def validate_fit_window(decision, days, fit_day, horizons):
 
 
 def authorize(roots, args):
-    decision = fixed.lookup(roots, "decisions", args.grant)
-    fixed.check_workspace(roots, decision)
-    if decision.get("schema") == fixed.NATIVE_GRANT_SCHEMA:
-        from prajna_core.factor.native_fit import authorize_native_fit
-
-        return authorize_native_fit(roots, args, decision)
     if args.native:
         raise ValueError("Native fit requires a same-version native decision grant")
     grant, *_ = _binding(roots, args, args.grant, args.fixture_version, args.fit_session,
@@ -169,13 +163,8 @@ def _fit_values(roots, grant, cycle, version, symbols, cutoff):
     return result
 
 
-def evaluate(roots, args):
-    saved = fixed.lookup(roots, "fits", args.grant)
+def evaluate(roots, args, saved):
     fixed.check_workspace(roots, saved)
-    if saved.get("schema") == NATIVE_FIT_SCHEMA:
-        from prajna_core.factor.native_fit import evaluate_native_fit
-
-        return evaluate_native_fit(roots, args, saved)
     grant, cycle, version, symbols, pins = _binding(
         roots, args, saved["decision_grant"], saved["fixture_version"],
         saved["fit_session"], saved["horizons"], saved["benchmark"],

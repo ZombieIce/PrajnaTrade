@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 
 from prajna_core.contracts.schema import digest
-from prajna_core.data.daily_package import daily_units
+from prajna_core.data.daily_package import daily_units, package_instant
 from prajna_core.data.etf_research_cycles import native_etf_discovery
 from prajna_core.factor import fixed
 from prajna_core.factor.registry import checked_strategy_package, resume_study
@@ -65,7 +65,7 @@ def _plan(roots, args, view, symbols, day, expiry, lock, parent):
         "version_id": meta["version_id"], "projection_id": meta["dev_snapshot_id"],
         "evidence_plan_id": meta["evidence_plan_id"], "calendar_sha256": meta["calendar_sha256"],
         "source_purpose": meta["purpose"], "clock": meta["clock"],
-        "evidence_id": view.evidence_id(**selection),
+        **view.evidence(**selection),
         "symbol": symbols[0] if len(symbols) == 1 else None, "symbols": symbols, "session": day,
         "sessions": sessions, "warmup": [d for d in warmup if d in sessions], "selection": selection,
         "inputs": inputs, "history": history, "version": resolution["version"], "parameters": resolution["parameters"],
@@ -76,18 +76,14 @@ def _plan(roots, args, view, symbols, day, expiry, lock, parent):
     }, study
 
 
-def checkpoint(view, grant):
-    view.checkpoint()
-    fixed.live(grant["expires_at"])
-
-
 def authorize_native(roots, args):
     fixed.live(args.expires_at)
-    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant) as view:
+    deadline = package_instant(args.expires_at, "expires_at")
+    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant, consumer_deadline=deadline) as view:
         symbols = view.metadata["selection"]["symbols"] if args.basket else [args.symbol]
         grant, _ = _plan(roots, args, view, symbols, args.session, args.expires_at, args.environment_lock,
                          args.research_grant)
-        key = fixed.record(roots, "decisions", grant, checkpoint=lambda: checkpoint(view, grant))
+        key = fixed.record(roots, "decisions", grant, checkpoint=view.checkpoint)
         return {**grant, "grant_id": key, "status": "authorized"}
 
 
@@ -96,12 +92,13 @@ def permitted_native(roots, args, key, saved):
     fixed.check_workspace(roots, saved)
     fixed.live(saved["expires_at"])
     _check_request(args, saved)
-    with native_etf_discovery(roots, args.name, args.cycle, saved["research_grant"]) as view:
+    deadline = package_instant(saved["expires_at"], "expires_at")
+    with native_etf_discovery(roots, args.name, args.cycle, saved["research_grant"], consumer_deadline=deadline) as view:
         grant, study = _plan(roots, args, view, saved["symbols"], saved["session"], saved["expires_at"],
                              saved["environment_lock"], saved["research_grant"])
         if digest(grant) != key:
             raise ValueError("Fixed authorization mismatch")
-        checkpoint(view, grant)
+        view.checkpoint()
         yield view, grant, study
 
 
@@ -114,13 +111,14 @@ def evaluate_native(roots, args, saved):
         ) for row in rows}
         results = []
         for symbol in grant["symbols"]:
-            checkpoint(view, grant)
-            results.append({"symbol": symbol, **fixed.calculate_window(roots, grant, study, values, symbol)})
+            view.checkpoint()
+            result = fixed.calculate_window(roots, grant, study, values, symbol, before_compute=view.checkpoint)
+            results.append({"symbol": symbol, **result})
         evidence = [{key: value for key, value in row.items() if key != "value"} for row in rows]
         body = {
             **grant, **(results[0] if len(results) == 1 else {"status": "evaluated", "results": results}),
             "schema": "native-fixed-receipt-v1", "grant_id": args.grant,
             "evidence": evidence, "gaps": projection["gaps"],
-            "exploration_only": any(row["grade"] == "L3" for row in evidence),
+            "contains_l3_evidence": any(row["grade"] == "L3" for row in evidence),
         }
-        return {**body, "receipt_id": fixed.record(roots, "receipts", body, checkpoint=lambda: checkpoint(view, grant))}
+        return {**body, "receipt_id": fixed.record(roots, "receipts", body, checkpoint=view.checkpoint)}

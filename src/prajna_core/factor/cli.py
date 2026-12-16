@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import fixed, fixed_fit
+from prajna_core.factor import fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -34,6 +34,27 @@ def _object(raw):
     return value
 
 
+def _fixed_calculation(roots, args):
+    if args.command == "authorize-fixed" and args.research_grant is not None:
+        return native_fixed.authorize_native(roots, args)
+    if args.command == "evaluate-fixed":
+        grant = fixed.lookup(roots, "decisions", args.grant)
+        if grant.get("schema") == fixed.NATIVE_GRANT_SCHEMA:
+            return native_fixed.evaluate_native(roots, args, grant)
+        return fixed.evaluate(roots, args, grant)
+    if args.command == "authorize-fit":
+        decision = fixed.lookup(roots, "decisions", args.grant)
+        fixed.check_workspace(roots, decision)
+        if decision.get("schema") == fixed.NATIVE_GRANT_SCHEMA:
+            return native_fit.authorize_native_fit(roots, args, decision)
+    if args.command == "fit-fixed":
+        grant = fixed.lookup(roots, "fits", args.grant)
+        if grant.get("schema") == fixed_fit.NATIVE_FIT_SCHEMA:
+            return native_fit.evaluate_native_fit(roots, args, grant)
+        return fixed_fit.evaluate(roots, args, grant)
+    return _FIXED[args.command](roots, args)
+
+
 def _run(args):
     if args.command == "coverage":
         return preview_coverage()
@@ -51,7 +72,7 @@ def _run(args):
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
     if args.command in _FIXED:
-        return _FIXED[args.command](roots, args)
+        return _fixed_calculation(roots, args)
     if args.command == "resume":
         return resume_study(roots, args.study, strategy_id=args.for_strategy)
     selection = {"strategy_id": args.for_strategy, "namespace": args.scope}

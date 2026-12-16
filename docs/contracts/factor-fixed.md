@@ -120,12 +120,18 @@ current owner/source rights, strategy, pinned factor definition/dependencies,
 environment lock, unadjusted after-close fields, and Discovery dates are
 checked before loading a price. The original Shanghai 15:31 cap, historical
 release interval and actual system received/queryable clocks stay separate.
-Evidence, source identity, missing reasons, and L3 restrictions travel with
-the receipt. Warmup only supplies history, never a decision session, and an
+Evidence, source identity, and missing reasons travel with the receipt.
+The frozen projection's L3 exploration restriction stays on narrower grants,
+results and fit authorizations even when `contains_l3_evidence=false` for the
+returned rows. Warmup only supplies history, never a decision session, and an
 authorized missing observation is not zero. Reuse rechecks current rights
-before accessing results or writing a receipt. The restricted Python worker
-receives only the declared history window and parameters, not market paths,
-workspace roots, dates beyond the window, or a fit receipt. No host fallback.
+before opening each authorized reference/shard and before opening or writing
+a result. A single current instant checks the owner grant, source terms and
+narrower consumer expiry. After the restricted Python worker loads its
+definition, that same check runs again before sending the declared history
+window. The worker receives only that window and parameters, not market paths,
+workspace roots, dates beyond the window, or a fit receipt. No host fallback
+and no claim of retracting previously authorized reads.
 
 To authorize a fit use the same strategy/study/cycle pins, the separately
 authorized single-Asset decision grant and

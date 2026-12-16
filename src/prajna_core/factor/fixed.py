@@ -164,10 +164,6 @@ def _binding(roots, args, symbol, day, expiry, lock, workspace_ref):
 
 
 def authorize(roots, args):
-    if args.research_grant is not None:
-        from prajna_core.factor.native_fixed import authorize_native
-
-        return authorize_native(roots, args)
     if args.symbol is None:
         raise ValueError("The independent synthetic cycle requires --symbol")
     grant = _binding(roots, args, args.symbol, args.session, args.expires_at, args.environment_lock,
@@ -231,7 +227,7 @@ def project(roots, grant, cycle, version):
     return result
 
 
-def _compute(roots, grant, study, sample, statuses):
+def _compute(roots, grant, study, sample, statuses, before_window):
     resolved = study["resolution"]
     if len(sample["sessions"]) < grant["history"]:
         return None, "warmup"
@@ -245,7 +241,7 @@ def _compute(roots, grant, study, sample, statuses):
     for key, column in sample["fields"].items():
         if None in column:
             return None, "missing_input:" + key
-    return run_python(roots, resolved, grant["environment_lock"], sample)["value"], None
+    return run_python(roots, resolved, grant["environment_lock"], sample, before_window=before_window)["value"], None
 
 
 def receipt(roots, grant, result):
@@ -254,7 +250,7 @@ def receipt(roots, grant, result):
     return {**body, "receipt_id": record(roots, "receipts", body)}
 
 
-def calculate_window(roots, grant, study, values, symbol):
+def calculate_window(roots, grant, study, values, symbol, *, before_compute=None):
     days = grant["sessions"]
 
     def column(field):
@@ -262,18 +258,16 @@ def calculate_window(roots, grant, study, values, symbol):
 
     statuses = [{None: "missing", True: "suspended", False: "observed"}[v] for v in column("suspended")]
     sample = {"scope": "synthetic", "sessions": days, "fields": {k: column(k) for k in grant["inputs"]}}
-    live(grant["expires_at"])
-    value, reason = _compute(roots, grant, study, sample, statuses)
+    if before_compute is None:
+        live(grant["expires_at"])
+    else:
+        before_compute()
+    value, reason = _compute(roots, grant, study, sample, statuses, before_compute)
     return {"status": "computed" if reason is None else "missing", "value": value, "reason": reason,
             "window_digest": digest({"sample": sample, "status": statuses})}
 
 
-def evaluate(roots, args):
-    grant = lookup(roots, "decisions", args.grant)
-    if grant.get("schema") == NATIVE_GRANT_SCHEMA:
-        from prajna_core.factor.native_fixed import evaluate_native
-
-        return evaluate_native(roots, args, grant)
+def evaluate(roots, args, grant):
     binding = permitted(roots, args, args.grant, saved=grant)
     values = project(roots, grant, binding.cycle, binding.version)
     return receipt(roots, grant, calculate_window(roots, grant, binding.study, values, grant["symbol"]))

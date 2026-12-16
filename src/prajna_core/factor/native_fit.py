@@ -57,11 +57,12 @@ def authorize_native_fit(roots, args, decision):
     with native_fixed.permitted_native(roots, args, args.grant, decision) as (view, parent, _):
         grant, *_ = _plan(roots, args, view, parent, args.grant, args.fit_session, json.loads(args.horizons),
                           args.benchmark)
-        key = fixed.record(roots, "fits", grant, checkpoint=lambda: native_fixed.checkpoint(view, grant))
+        key = fixed.record(roots, "fits", grant, checkpoint=view.checkpoint)
         return {**grant, "grant_id": key, "status": "authorized"}
 
 
 def evaluate_native_fit(roots, args, saved):
+    fixed.check_workspace(roots, saved)
     parent = fixed.lookup(roots, "decisions", saved["decision_grant"])
     with native_fixed.permitted_native(roots, args, saved["decision_grant"], parent) as (view, decision, _):
         grant, windows, pending, clipped = _plan(
@@ -78,5 +79,5 @@ def evaluate_native_fit(roots, args, saved):
         ]
         body = {**grant, "schema": "native-fixed-fit-receipt-v1", "grant_id": args.grant,
                 "status": "evaluated", "rows": rows, "pending": pending, "clipped": clipped}
-        key = fixed.record(roots, "receipts", body, checkpoint=lambda: native_fixed.checkpoint(view, grant))
+        key = fixed.record(roots, "receipts", body, checkpoint=view.checkpoint)
         return {**body, "receipt_id": key}
