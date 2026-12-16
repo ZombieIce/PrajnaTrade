@@ -12,7 +12,11 @@ from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.standard_selection import selected_etf_symbols
-from prajna_core.workspace.setup import owner_workspace_reference
+from prajna_core.workspace.setup import (
+    owner_workspace_reference,
+    previous_revocation_owner,
+    workspace_state_lock,
+)
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
@@ -157,9 +161,22 @@ def record_grant(roots, args, inspect):
 def revoke(roots, key):
     workspace = _workspace(roots)
     base = _directory(roots)
-    with legacy_v1.writer_lock(base):
+    with legacy_v1.writer_lock(base), workspace_state_lock(roots):
+        if _workspace(roots) != workspace:
+            raise ResearchBuildError("ETF research owner changed")
         record = _read(base, key)
-        _owner(record, workspace)
+        reference = record["grant"]["workspace_ref"]
+        if reference != workspace:
+            try:
+                previous_owner = previous_revocation_owner(roots, reference)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                raise ResearchBuildError(
+                    "Previous ETF research authority remains unusable; revocation was not confirmed. "
+                    "Keep the original setup snapshots. A missing binding from an older "
+                    "upgrade cannot be backfilled."
+                ) from None
+            if not previous_owner:
+                raise ResearchBuildError("ETF research grant belongs to another workspace")
         _save(base, key, {**record, "revoked": True})
     return {"status": "completed", "scope": "etf_research_grant_revocation",
             "data_kind": record["grant"]["data_kind"], "grant_id": key}
