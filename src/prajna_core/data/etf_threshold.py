@@ -8,6 +8,7 @@ from math import fsum
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, ObservedPanel, run_observed
 from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data import etf_threshold_reports
 from prajna_core.data.etf_research_cycles import native_etf_discovery
 from prajna_core.market.pit import available_by, observed_signal_clock, session_cutoff
 from prajna_core.registry import RestrictedRunner
@@ -152,8 +153,24 @@ def compare(roots, args, package):
         runner = RestrictedRunner(on_decision=lambda _: view.checkpoint())
         decisions = [PackageDecision(package, {"threshold_pct": pct, "max_retries": _MAX_RETRIES},
                                      runner=runner, observed_sparse_bars=True) for pct in THRESHOLDS]
+        research_identity = digest({"snapshot": meta["dev_snapshot_id"], "options": options,
+                                    "model": "native-etf-price-v1", "execution": OBSERVED_EXECUTION,
+                                    "decisions": [d.identity.to_json() for d in decisions]})
+        request = dict(symbols=list(SYMBOLS), fields=_FIELDS, start=days[0], end=days[-1])
+        if args.run:
+            evidence = view.evidence(**request)
+            path = etf_threshold_reports.report_path(roots, meta["cycle_id"], args.run)
+            binding = {"cycle_id": meta["cycle_id"], "grant_id": args.research_grant,
+                       "research_identity": research_identity, "evidence_id": evidence["evidence_id"]}
+            if args.resume or args.export:
+                saved = etf_threshold_reports.reopen(path, binding, view.checkpoint)
+                output = canonical_json(etf_threshold_reports.export_summary(saved) if args.export else saved)
+                view.checkpoint()
+                print(output)
+                return saved["status"]
+            etf_threshold_reports.require_fresh(path)
         runner.check_available()
-        projection = view.observations(symbols=list(SYMBOLS), fields=_FIELDS, start=days[0], end=days[-1])
+        projection = view.observations(**request)
         if projection["data_kind"] != "synthetic":
             raise ValueError("Only the synthetic ETF rehearsal is available")
         panel = _panel(projection)
@@ -168,21 +185,22 @@ def compare(roots, args, package):
             "limits": ["no_price_band_or_fill_proof", "raw_price_only_no_dividend_or_adjustment"],
             "opening_evidence": list(panel.evidence.values()),
             "gaps": [{k: row[k] for k in ("session", "symbol", "field", "reason")} for row in projection["gaps"]],
-            "options": options, "strategy_id": package.manifest.strategy_id,
-            "research_identity": digest({"snapshot": meta["dev_snapshot_id"], "options": options,
-                                         "model": "native-etf-price-v1", "execution": OBSERVED_EXECUTION,
-                                         "decisions": [d.identity.to_json() for d in decisions]}),
+            "options": options, "strategy_id": package.manifest.strategy_id, "research_identity": research_identity,
             "candidates": [],
         }
         for pct, decision in zip(THRESHOLDS, decisions, strict=True):
             view.checkpoint()
             with decision.replay() as worker:
                 result = _ledger(panel, options, decision=worker)
-                report["candidates"].append({"threshold_pct": pct, **result})
+                report["candidates"].append({"variant": f"threshold_{pct:02d}", "threshold_pct": pct, **result})
         view.checkpoint()
-        report["benchmark"] = _ledger(panel, options, benchmark=package.manifest.benchmark)
+        report["benchmark"] = {"variant": "monthly_equal_weight",
+                               **_ledger(panel, options, benchmark=package.manifest.benchmark)}
         ledgers = [*report["candidates"], report["benchmark"]]
         report["status"] = "completed" if all(r["settled"] for r in ledgers) else "partial"
+        if args.run:
+            report["run_name"] = args.run
+            etf_threshold_reports.seal(path, report, binding, view.checkpoint)
         output = canonical_json(report)
         view.checkpoint()
         print(output)
