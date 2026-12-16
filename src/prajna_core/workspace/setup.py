@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -138,7 +139,7 @@ def _physical_reference(root: Path, fingerprint: str) -> str:
 
 @contextmanager
 def workspace_state_lock(roots: WorkspaceRoots):
-    """Serialize state publication with revocation. Never acquire a grant lock inside."""
+    """Serialize activation, revocation and cycle declarations. Acquire grant locks first."""
     import fcntl
 
     fd = open_existing_directory(roots.state_path.parent)
@@ -201,6 +202,20 @@ def _grant_revocation_status(roots: WorkspaceRoots, state: dict) -> dict:
 
 def previous_revocation_owner(roots: WorkspaceRoots, reference: str) -> bool:
     """Match a prior grant for revocation only, via the exact prefix to its owner."""
+    return reference in _previous_owner_references(roots)
+
+
+def previous_overlap_owners(roots: WorkspaceRoots) -> frozenset[str] | None:
+    """Metadata-only attribution, never permission. None means incomplete history."""
+    try:
+        return frozenset(_previous_owner_references(roots))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        # A verified prefix can suffice for revocation, never for a total.
+        return None
+
+
+def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
+    """Yield one verified link at a time; revocation stops at the requested owner."""
     releases = release_directory(roots)
     state = _decode_generation(_generation_packet(roots.state_path))
     repository = state["repository"]
@@ -229,10 +244,10 @@ def previous_revocation_owner(roots: WorkspaceRoots, reference: str) -> bool:
                 raise ValueError("Invalid initial workspace generation")
         elif (generation.parent != releases or not generation.name.startswith(revision + "-")):
             raise ValueError("Invalid workspace generation path")
-        if current != roots and _physical_reference(roots.root, fingerprint) == reference:
-            return True
+        if current != roots:
+            yield _physical_reference(roots.root, fingerprint)
         if initial:
-            return False
+            return
         saved = generation / "previous.json"
         expected = _predecessor_digest(state)
         if state.get("previous_state") != str(saved) or expected is None:

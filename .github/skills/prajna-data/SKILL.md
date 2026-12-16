@@ -114,7 +114,10 @@ For a **named fixed daily cycle**, the trusted operator runs
 `prajna-data cycle-daily --name <name> --build <build_id>` with the
 narrowest required fields, symbols, bounds and warmup. Replay with the
 same name; a new name starts a separate cycle. Disclose Validation overlap
-privately, never move an existing cut. Use `prajna-data project-daily
+privately, never move an existing cut. For native ETF cycles, report the
+count only with `validation_overlap_status: "known"` and an integer count.
+Treat missing status, `unknown` or `null` as unverified history, never zero.
+Even a known zero does not establish sample independence. Use `prajna-data project-daily
 --name <name> --cycle <cycle_id>` for Discovery rows only. Never grant
 the cache or Build to research code. See the [cycle and isolated
 handoff](../../../docs/contracts/daily-cycle.md).

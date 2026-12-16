@@ -23,6 +23,7 @@ from prajna_core.data.market_versions import (
 )
 from prajna_core.data.research_cycles import append_cycle
 from prajna_core.market.pit import observed_signal_clock
+from prajna_core.workspace.setup import previous_overlap_owners, workspace_state_lock
 
 NATIVE_CYCLE = "native_etf_daily_cycle_v1"
 _PROJECTION = "native_etf_discovery_reference_v1"
@@ -138,6 +139,24 @@ def _current_projection(access, record):
     return document
 
 
+def _overlap(roots, records, auth, kind, validation):
+    previous = previous_overlap_owners(roots)
+    if previous is None:
+        return {"validation_overlap_status": "unknown", "validation_overlap_count": None}
+    owners = previous | {auth["workspace_ref"]}
+    # Personal research always targets the fixed basket. Synthetic scopes
+    # remain exact even when the owner renews a grant after an upgrade.
+    exact = set() if kind == "real" else auth.keys() - {"workspace_ref", "grant_id", "build_id"}
+    days = set(validation)
+    count = sum(
+        row["data_kind"] == kind and row["authorization"]["workspace_ref"] in owners
+        and all(row["authorization"][key] == auth[key] for key in exact)
+        and not days.isdisjoint(row["validation"])
+        for row in records
+    )
+    return {"validation_overlap_status": "known", "validation_overlap_count": count}
+
+
 def _cycle_report(record):
     # Never return internal chain IDs, other cycle IDs or protected dates.
     days = record["validation"]
@@ -148,6 +167,7 @@ def _cycle_report(record):
         "build_id": record["authorization"]["build_id"], "purpose": record["authorization"]["purpose"],
         "validation_boundary": {"start": days[0], "end": days[-1], "sessions": len(days)},
         "validation_overlap_count": record["validation_overlap_count"],
+        "validation_overlap_status": record["validation_overlap_status"],
     }
 
 
@@ -161,10 +181,9 @@ def freeze_native_etf_cycle(roots, args, selection):
     selected = access.selection(manifest["selection"], **selection)
     auth = _authorization(access, manifest, args.build, selected, warmup)
     lake = market_lake(roots.data)
-    # Fixed lock order: market then owner grant. Revocation/issuance hold
-    # only the owner lock. Under both locks one current double-deadline
-    # check immediately before the atomic write linearizes publication.
-    with legacy_v1.writer_lock(lake), research_grant_lock(roots):
+    # Market → grant → setup (same suffix as revocation). Pin the verified
+    # generation through publication, retaining the final deadline check.
+    with legacy_v1.writer_lock(lake), research_grant_lock(roots), workspace_state_lock(roots):
         access.checkpoint()
         directory = native_cycle_index(lake)
         records = native_daily_records(lake, before_read=access.checkpoint)
@@ -179,6 +198,13 @@ def freeze_native_etf_cycle(roots, args, selection):
             _protect(alias["warmup"] + alias["development"], protected)
             document = _current_projection(access, alias)
             if same_name is not None:
+                if "validation_overlap_status" not in same_name:
+                    # Legacy v1 totals used the grant generation. Correct the
+                    # operator view only, never the immutable packet or its ID.
+                    prior = records[:records.index(same_name)]
+                    summary = _overlap(roots, prior, auth, same_name["data_kind"], same_name["validation"])
+                    access.checkpoint()
+                    return _cycle_report(same_name | summary)
                 return _cycle_report(same_name)
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
             _protect_new(roots.data, schedule, records, legacy)
@@ -190,20 +216,14 @@ def freeze_native_etf_cycle(roots, args, selection):
             _protect_new(roots.data, schedule, records, legacy)
             document = _projection_plan(access, auth, schedule)
         snapshot = digest(document)
-        validation = schedule["validation"]
-        # Reauthorizing a different feature set against the same private
-        # history does not make its holdout new. Never disclose other owners.
-        kind = access.grant["data_kind"]
-        visible = {"workspace_ref"} if kind == "real" else auth.keys() - {"grant_id", "build_id"}
-        overlap_count = sum(r["data_kind"] == kind and all(r["authorization"][key] == auth[key] for key in visible)
-                            and bool(set(r["validation"]).intersection(validation)) for r in records)
+        overlap = _overlap(roots, records, auth, access.grant["data_kind"], schedule["validation"])
         record = append_cycle(directory, records, {
             **{key: schedule[key] for key in ("warmup", "development", "validation")},
             "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": access.grant["data_kind"],
             "authorization": auth, "dev_snapshot_id": snapshot, "frozen_id": document["frozen_id"],
             "projection_reference": document,
             "previous_cycle_id": records[-1]["cycle_id"] if records else None,
-            "validation_overlap_count": overlap_count, "exploration_only": document["exploration_only"],
+            **overlap, "exploration_only": document["exploration_only"],
             "formal_validation_eligible": False, "shadow_eligible": False,
         }, before_write=access.checkpoint)
         return _cycle_report(record)
