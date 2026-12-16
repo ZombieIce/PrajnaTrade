@@ -1,8 +1,7 @@
 # Review and acceptance record
 
-Keep one record per capability on its feature PR. Link it from the stage
-ticket and #317 when authorized. Reuse PR, review and run links instead
-of copying automatic fields. Add only decisions, gaps and missing facts.
+Keep the record on the PR and capability issue. Reference #218 for the
+overall audit and #317 for the first ETF candidate. Reuse evidence links.
 
 ```text
 Refs / capability / scope + data_kind / highest risk and why:
@@ -33,10 +32,10 @@ Integration, stage and overall reviews always require full coverage.
 
 | Risk | Impact | Review focus |
 |---|---|---|
-| R0 | Demonstrably inert prose only, not a Skill behavior change | Static checks |
-| R1 | Proven local behavior | Independent light review, fast and affected tests |
-| R2 | Cross-module or contract | Independent dual review, fast, integration and isolation tests; full for public contracts |
-| R3 | Permissions, isolation, timing, Validation, admission, CI or unknown | Full regression, independent dual review and targeted behavior checks |
+| R0 | Demonstrably inert prose only | Independent combined review and static checks |
+| R1 | Proven local behavior | Independent combined review, fast and affected tests |
+| R2 | Cross-module or contract | Independent combined review for bounded changes. Full tests for public contracts. Escalate high or uncertain impact to R3 |
+| R3 | Permissions, isolation, timing, execution semantics, Validation, admission, CI or unknown | Full regression, independent dual review and targeted behavior checks |
 
 - Check the actual checkout, not just the PR head. Reuse a successful
   [run](ci.md) only for identical tested SHA, base/head, workflow,
@@ -50,35 +49,45 @@ Integration, stage and overall reviews always require full coverage.
   delta, affected behavior and open findings; explain retained conclusions.
   On base drift, verify the actual merge and rerun affected tests. Reopen
   review for conflicts or changed behavior/evidence; widen it if risk grows.
-- At each stage and overall, freeze the integration SHA for full CI and
-  two fresh, independent non-implementers in parallel: Standards (engineering
-  and safety) and Spec (requirements and user path). Keep both verdicts
-  distinct. Missing, failed or stale axis: hold affected successors. After
-  a repair PR, repeat both on the same new SHA. Agent review is not GitHub
-  approval.
 
-## W4 · Can the user reach the result?
+High risk and formal candidates always require full CI and independent
+Standards and Spec reviews on the same SHA. After a fix both reviewers
+recheck the new candidate. Ordinary PRs use an independent combined review.
+Preserve required repository approvals and document both engineering and
+product findings.
 
-At #246 follow offline synthetic source-format inputs through the installed
-`prajna-data` production adapter, authorized version, fixed Build and
-`prajna-universe` pool/query. Reject a missing producer, preview, hand-made
-catalog or preselected answers. Check the guide and preparation plan;
-offline success says nothing about real availability.
+## W4 · Data required for acceptance
 
-At #247, require the complete licensed two-date B sample and organizer's
-real smoke through both entries on the reviewed isolated version. The user
-then initiates real acquisition through PrajnaData in a separate clean
-workspace and judges the result. Record reuse separately from fresh retrieval.
-A cache hit does not establish first acquisition; link separate evidence or
-mark that capability unverified.
-Classify feedback: repair defects and add regression tests; take new requests
-or changed semantics to the user. Recheck affected stages and experiences.
+[Product rules](https://github.com/ZombieIce/PrajnaTrade/issues/218)
+apply to every installed path. Record source, authorized purpose, kind,
+version, coverage, clock, gaps, entry, inputs, result, limitations and
+user verdict separately. The organizer first runs the real workflow.
+The user works independently in a clean workspace.
 
-Evidence owners, not new dependencies or completion claims: #228 must
-demonstrate Standard publication and recovery; #226 must consume exact
-references in Build; #229 must show authorized gap repair and revisions;
-#320 must trace point-in-time share capital through the historical pool
-and rank query. Never transfer a missing product step to the user.
+| Claim | Required evidence |
+|---|---|
+| Network retrieval | Actual provider response via the installed entry. Record the scope and summary of transfer. |
+| Storage, recovery and reuse | Authorized real private version. Check an offline read, zero-transfer hit and actual gap-only update. |
+| #247 data | Real 511260, 513300 and 518880 daily series, stable Build and one 70/30 split. Reveal only the held-out boundary. |
+| #297 strategy | Same real Discovery window for 5%, 10%, 15%, 20% and monthly equal weights. Explain orders, costs, partial fills and drawdowns. |
+| #273 factors | Real single-asset and multi-asset samples, aligned histories, independently mature labels and sample losses. |
+| #316 lifecycle | Separately authorized real held-out input, actual account records and receipts, real historical main-board universe and multi-day research. Distinguish replay from actual forward observations. |
+| Unit, integration, CI, exceptional cases and isolation | Synthetic fixtures and fault injection can prove behavior only. Never substitute them for any real claim. |
+
+Use public daily prices for private exploration within the source's
+allowed scope. For ordinary ETF price Discovery, record the close-based
+assumption, limitations and L3 status when precise publication evidence
+or full revision history is unavailable. Keep Shanghai D 15:31 signal
+and next trading day open execution distinct from the actual receipt
+clock. Preserve actual collection times, gaps and known late or invalid
+observations. Reject future leakage. Never backdate or silently fill
+missing real rows with synthetic data. L3 does not qualify a system
+replay, Validation or Shadow. Use #218 F9 for those decisions.
+
+Record unavailable inputs and missing permissions as pending for the
+affected result. Real acceptance requires real inputs even when a
+product entry currently accepts synthetic inputs only. Never relabel
+fixtures or bypass a guard. The requirement grants no access by itself.
 
 ## W5 · What was actually transferred?
 
@@ -104,12 +113,22 @@ hosted CI, issues, PRs, attachments and Agent conversations allow only
 redacted aggregates and opaque references for private evidence, never raw
 market data, rows, caches, paths, raw logs or credentials.
 
-## W7 · Who can release?
+## W7 · First integration and final clearance
 
-Stage reviews check cross-module behavior. #315 checks the entire
-`main`-to-final diff, each A–I result and continuing validity of #247,
-#273 and #297. Passing #315 opens **only** #316. A changed final SHA
-requires new overall dual review and final user experience. Keep #317
-Draft and #218 open pending explicit user clearance. Ready, merging to
-`main` and publishing each need separate authorization. No experience
-grants Formal Validation or simulation admission.
+Keep #317 in Draft until #247 and #297 pass, the user accepts the exact
+candidate and explicitly authorizes both Ready and merge.
+Independently check the entire diff against current
+main, regressions, isolation of unfinished work, rollback and historical
+closing directives including 9162af92c. Require both axes and full CI.
+For every changed candidate repeat both independent reviews and full CI,
+retest affected behavior and confirm the user's approval for that candidate.
+Verify the actual merge tree and main regression. Publishing requires
+separate explicit permission.
+
+For final clearance record an independent two-axis review on #218 covering
+the entire diff from pre-ETF main
+`4d9a6f36a144ab1498a11dca634980b1d1b4e756` through the final candidate,
+all A–I evidence and the continuing validity of #247, #297 and #273.
+Repeat the final review and #316 if the final candidate changes.
+Only the user can clear #316. Reconcile the actual deliveries to main
+before closing #218.

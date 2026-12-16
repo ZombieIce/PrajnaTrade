@@ -10,7 +10,9 @@ L0/L1/L2 goals are observations to measure, never timeout or test-count budgets.
 
 ## L0: before pushing
 
-Use a clean feature worktree based on current `origin/codex/issue-218-v2`.
+Use a clean feature worktree from the current remote target. The examples
+below apply before #317 merges. After it merges, diff against `origin/main`.
+The integration-only selection policy does not transfer to main.
 Install Python 3.12 and `.[test]`. Run the relevant public entry/consumer tests
 first, then Ruff and diff checks. For the selector itself:
 
@@ -88,10 +90,11 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 
 ## L2 and L3
 
-`pull_request` on #317 runs every integrated update in full, including Draft.
+Until #317 merges, every integrated update triggers its full PR checks,
+including in Draft. After that, check the reviewed PR and actual main run.
 No duplicate integration push trigger. Keep main push and other PRs full.
 Start the next eligible feature's baseline refresh, checks and independent
-review while #317 runs. Refresh one merge candidate at a time. Verify both
+review while the target regression runs. Refresh one merge candidate at a time. Verify both
 the integration result and the feature against that baseline before merging.
 Do not treat a cancelled or stale run as successful.
 
@@ -162,15 +165,20 @@ exit code. The first failing JUnit case carries the SHA-256 of
 `classname::name`. Match that digest to a local JUnit report on the same
 candidate. Keep detailed local failure diagnostics private.
 
-On failure, record the first failing job, step/test and affected paths in the
-#317 index and review ticket. Stop affected merges immediately; if impact is
-unclear, stop all merges relying on that baseline. Prioritize a reviewed repair
-PR; independent development can continue. Resume only after full regression of
-the repaired candidate. No stage unlock until cross-module acceptance and two
-independent Standards / Spec reviews agree on that same SHA. Keep #247, #273,
-#297 and #316 as human decisions. #317 remains Draft through #316.
+On failure record the first failing job, step/test and affected paths on
+the PR and capability issue. Mirror in #317 before first integration.
+Pause affected merges. For unknown impact pause all merges relying on
+that baseline. Prioritize a reviewed repair and a full regression.
+Independent development can continue.
+High risk and formal candidates require independent Standards and Spec
+reviews on the same SHA. Apply [W7](review-acceptance.md) for #317 after
+#247 and #297. The remaining user decisions are #273 and #316.
 
-## Activation and rollback
+## Integration rollout history and rollback
+
+The activation sequence below documents the integration pilot. It is not
+an extra gate on ETF delivery. Verify the actual workflows in the target
+branch before applying any recovery instructions.
 
 1. Leave all six existing jobs full during the #329 tool delivery. In approved
    isolated experiments compare low/high/unknown changes against actual full
