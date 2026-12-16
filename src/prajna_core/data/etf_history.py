@@ -222,6 +222,27 @@ def _missing(interval, versions, listings, absent, closed):
         yield from _parts(cursor, date.fromisoformat(interval.end), code)
 
 
+def _unverified_prefix(interval, versions, listings, closed):
+    """Listing evidence exempts bars, never the independent exchange calendar."""
+    if len(listings) < len(FUNDS):
+        return []
+    cursor = date.fromisoformat(interval.start)
+    stop = date.fromisoformat(min(listings.values()))
+    spans = {(start, end) for _, start, end in versions}
+    spans.update((span.start, span.end) for span in closed.values())
+    gaps = []
+    for first, last in sorted(spans):
+        if cursor >= stop:
+            break
+        edge = min(stop, date.fromisoformat(first))
+        if cursor < edge:
+            gaps.append({"start": cursor.isoformat(), "end": (edge - timedelta(days=1)).isoformat(), "symbols": []})
+        cursor = max(cursor, date.fromisoformat(last) + timedelta(days=1))
+    if cursor < stop:
+        gaps.append({"start": cursor.isoformat(), "end": (stop - timedelta(days=1)).isoformat(), "symbols": []})
+    return gaps
+
+
 def _sync(roots, args, interval):
     report = {
         "scope": "etf_history_v1", "data_kind": "real", "symbols": FUNDS,
@@ -231,14 +252,9 @@ def _sync(roots, args, interval):
     versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
     if not published and args.personal_research:
         versions, published, listings, absent, closed = _inventory(roots, interval, recover=args.mode == "execute")
-    if not published and len(listings) == len(FUNDS) and interval.start < min(listings.values()):
-        earliest = min(start for _, start, _ in versions)
-        if interval.start < earliest:
-            end = min(earliest, min(listings.values()))
-            return {**report, "status": "partial", "reason": "unverified_prelisting_calendar",
-                    "missing_intervals": [{"start": interval.start,
-                                           "end": (date.fromisoformat(end) - timedelta(days=1)).isoformat(),
-                                           "symbols": []}]}
+    if not published and (prefix := _unverified_prefix(interval, versions, listings, closed)):
+        return {**report, "status": "partial", "reason": "unverified_prelisting_calendar",
+                "missing_intervals": prefix}
     # Start with the latest period to learn actual listings from the approved
     # directory response. Do not fetch annual shards before a fund existed.
     missing = [] if published else sorted(_missing(interval, versions, listings, absent, closed), key=lambda part: part["end"], reverse=True)

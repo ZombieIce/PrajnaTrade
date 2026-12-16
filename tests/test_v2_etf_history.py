@@ -499,3 +499,26 @@ def test_incomplete_or_nonclosed_calendar_cannot_fill_missing_sessions(tmp_path,
     refused = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
     assert refused["reason"] == "normalization_rejected" and len(transfers) == 1
     assert not list((tmp_path / "PrajnaData" / "market_data" / "pack_receipts").glob("*/*"))
+
+
+def test_verified_closed_prefix_before_every_listing_is_part_of_the_calendar(tmp_path, capsys, transfers):
+    def prepare(packet):
+        if transfers[-1][1] == "2024-04-28":
+            packet.clear()
+            packet["calendar"] = {"error_code": "0", "fields": ["calendar_date", "is_trading_day"],
+                                  "rows": [["2024-04-27", "0"], ["2024-04-28", "0"]]}
+        else:
+            for directory in packet["directory"].values():
+                directory["rows"][0][2] = START
+
+    transfers.amend = prepare
+    closed = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-27", end="2024-04-28", code=3)
+    assert closed["reason"] == "no_open_session" and closed["requests"] == 1
+    source = history(tmp_path, capsys, "--execute", "--personal-research")
+    combined = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-27")
+    assert combined["requests"] == 0 and len(transfers) == 4
+    assert combined["exchange_sessions"] == [START, END] and combined["coverage_status"] == "complete"
+    assert combined["etf_handoff_version"] != source["etf_handoff_version"]
+    partial = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-26", code=3)
+    assert partial["missing_intervals"] == [{"start": "2024-04-26", "end": "2024-04-26", "symbols": []}]
+    assert partial["requests"] == 0 and len(transfers) == 4
