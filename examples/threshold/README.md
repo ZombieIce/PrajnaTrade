@@ -59,8 +59,10 @@ prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   to that opening, including already-satisfied legs. One attempt plus three
   retries can end paused without forced liquidation. The monthly account
   has the same cap and pause rule, but signals on each month's first frozen
-  session except the construction month. A new monthly signal supersedes
-  unresolved weights if their retry budget has not already been exhausted.
+  session except the construction month. Only completion of the initial
+  basket sets that month. Crossing a month boundary during construction
+  cannot reset its retry budget. After construction, a new monthly signal
+  supersedes unresolved weights if their budget has not already been exhausted.
   The legacy observed-union command keeps its existing behavior.
 - Check `opening_evidence` and `gaps`. Prior close may size another leg
   at the next opening, never stand in for a missing held close at NAV.

@@ -171,30 +171,32 @@ def test_expiry_during_report_never_discloses_results(tmp_path, capsys, monkeypa
     assert report["status"] == "blocked" and "candidates" not in report
 
 
-@pytest.mark.isolation
-@MACOS
-def test_first_monthly_signal_next_open_and_same_fees(tmp_path, capsys):
+def bind_across_month(root, capsys, *, late=(), price_move=False):
     from cli_helpers import data_report
     from test_v2_native_etf_cycles import cycle_args
 
-    from prajna_core.discovery import main
-
     def invoke(*args):
-        return data_report(tmp_path, capsys, *args)
+        return data_report(root, capsys, *args)
 
-    define(tmp_path)
-    config = tmp_path / "PrajnaStrategies/etf_daily/config/defaults.json"
-    config.write_text(json.dumps({"initial_cash": 30600, "transaction_cost_bps": 10, "slippage_bps": 0}))
+    define(root)
+    if price_move:
+        config = root / "PrajnaStrategies/etf_daily/config/defaults.json"
+        config.write_text(json.dumps({"initial_cash": 30600, "transaction_cost_bps": 10, "slippage_bps": 0}))
     dates = [d - timedelta(days=7) for d in DATES]
     days = [d.isoformat() for d in dates if d.weekday() < 5]
     assert days[5] == "2024-04-01"
     claims = {(s, d, f): {"lower": "09:30:00", "effective_at": d + "T09:30:00+08:00",
                            "kind": "exact", "upper": "09:30:00"}
               for s in FUNDS for d in days[:10] for f in ("etf_open", "suspended")}
+    for symbol, index in late:
+        claims[symbol, days[index], "etf_open"].update(lower="15:30:00", upper="15:30:00")
     closes = {(s, d): "10" for s in FUNDS for d in days}
-    closes[A, days[6]] = "8"
-    publication, _ = synthetic_release(tmp_path, capsys, fields=FIELDS, dates=dates, claim_overrides=claims,
-                                       opens={(A, days[6]): "8"}, closes=closes)
+    opens = {}
+    if price_move:
+        closes[A, days[6]] = "8"
+        opens[A, days[6]] = "8"
+    publication, _ = synthetic_release(root, capsys, fields=FIELDS, dates=dates, claim_overrides=claims,
+                                       opens=opens, closes=closes)
     scope = ("--symbols", *FUNDS, "--fields", *FIELDS, "--start", days[0], "--end", days[-1],
              "--as-of", days[-1] + "T15:31:00+08:00")
     grant = invoke("authorize-etf-research", "--etf-handoff-version", publication["etf_handoff_version"],
@@ -202,8 +204,17 @@ def test_first_monthly_signal_next_open_and_same_fees(tmp_path, capsys):
                    "--expires-at", "2099-12-31T00:00:00+08:00")["grant_id"]
     build = invoke("build-daily", "--cycle-reference", "--research-grant", grant, *scope)
     cycle = invoke(*cycle_args(build["build_id"], grant))
-    assert main(["etf-thresholds", "--workspace", str(tmp_path), "--strategy", "etf_daily",
-                 "--name", cycle["name"], "--cycle", cycle["cycle_id"], "--research-grant", grant]) == 0
+    return ["etf-thresholds", "--workspace", str(root), "--strategy", "etf_daily",
+            "--name", cycle["name"], "--cycle", cycle["cycle_id"], "--research-grant", grant], days
+
+
+@pytest.mark.isolation
+@MACOS
+def test_first_monthly_signal_next_open_and_same_fees(tmp_path, capsys):
+    from prajna_core.discovery import main
+
+    args, days = bind_across_month(tmp_path, capsys, price_move=True)
+    assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     baseline = report["benchmark"]
     assert [s["date"] for s in baseline["signals"]] == [days[3], days[5]]
@@ -312,3 +323,27 @@ def test_partial_openings_share_one_retry_budget(tmp_path, capsys, fourth_open_p
         assert ledger["execution_state"] == {"paused": not fourth_open_proven, "retry_limit": 3}
         assert attempts[-1]["batch_complete"] is fourth_open_proven
         assert attempts[-1]["shares"] == {A: 1000, B: 1000, C: 1000 if fourth_open_proven else 0}
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("partial_before_month", [False, True])
+def test_first_construction_keeps_its_retry_budget_at_month_boundary(tmp_path, capsys, partial_before_month):
+    from prajna_core.discovery import main
+
+    symbols = (C,) if partial_before_month else FUNDS
+    late = [(symbol, index) for symbol in symbols for index in range(4, 7 if partial_before_month else 8)]
+    args, days = bind_across_month(tmp_path, capsys, late=late)
+    assert main(args) == (0 if partial_before_month else 3)
+    report = json.loads(capsys.readouterr().out)
+    baseline = report["benchmark"]
+    # Apr 1 is not a fresh signal when the March construction is incomplete.
+    assert [(s["date"], s["purpose"]) for s in baseline["signals"]] == [(days[3], "initial")]
+    for ledger in [*report["candidates"], baseline]:
+        attempts = ledger["order_attempts"]
+        assert [a["date"] for a in attempts] == days[4:8]
+        assert attempts[-1]["batch_complete"] is partial_before_month
+        assert ledger["execution_state"]["paused"] is not partial_before_month
+        assert attempts[-1]["shares"] == dict.fromkeys(FUNDS, 1000 if partial_before_month else 0)
+    if partial_before_month:
+        assert baseline["order_attempts"][0]["shares"] == {A: 1000, B: 1000, C: 0}

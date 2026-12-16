@@ -385,7 +385,10 @@ class ObservedReplay:
             self.fills.extend(fills)
             if self.monthly_max_retries is not None:
                 self.monthly_failures = 0 if attempt["batch_complete"] else self.monthly_failures + 1
-            if self.construction_month is None and fills:
+                constructed = attempt["batch_complete"]
+            else:
+                constructed = bool(fills)  # Legacy construction month is unchanged.
+            if self.construction_month is None and constructed:
                 self.construction_month = day[:7]
             self.pending = None  # Every signal has exactly one opening attempt.
         point = self._value(day, starting, fills)
@@ -435,7 +438,10 @@ class ObservedReplay:
         if benchmark is not None:
             if self.monthly_max_retries is not None and self.monthly_failures > self.monthly_max_retries:
                 return  # Give up without liquidating, as for the fixed threshold policy.
-            emit = not self.signals or (monthly and self.months[month] == 1 and month != self.construction_month)
+            waiting_for_initial = self.monthly_max_retries is not None and self.construction_month is None
+            emit = not self.signals or (
+                monthly and not waiting_for_initial and self.months[month] == 1 and month != self.construction_month
+            )
             if not emit:
                 if self.monthly_max_retries is not None and self.monthly_failures:
                     self.pending = self.signals[-1], self.monthly_intent, {}, None
