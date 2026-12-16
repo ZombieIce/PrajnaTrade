@@ -66,7 +66,7 @@ def prepare_python(roots, resolved):
     return {**report, **_binding(resolved, report["environment_lock"])}
 
 
-def run_python(roots, resolved, environment_lock, sample):
+def run_python(roots, resolved, environment_lock, sample, *, before_window=None):
     environment = ComputeEnvironment(roots.root, sha256_text(environment_lock, "environment lock"), "factor_compute")
     source = _source(resolved, environment)
     definition = resolved["definition"]
@@ -80,7 +80,11 @@ def run_python(roots, resolved, environment_lock, sample):
         if None in values:
             raise ValueError(f"Missing declared history input: {name}")
     window = {"sessions": sample["sessions"][-history:], "fields": fields}
-    value = RestrictedRunner().factor(source, window, resolved["parameters"])
+    runner = RestrictedRunner()
+    if before_window is None:
+        value = runner.factor(source, window, resolved["parameters"])
+    else:
+        value = runner.factor(source, window, resolved["parameters"], before_window=before_window)
     check_scalar(definition["output"]["type"], value, "Python result")
     return {
         "status": "computed", "scope": "synthetic", "data_kind": "synthetic",

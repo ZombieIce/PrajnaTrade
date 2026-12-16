@@ -1,15 +1,17 @@
 # Fixed Discovery first evaluation (#321)
 
 **Synthetic only, 仅探索.** An operator may narrow an existing [named
-cycle](daily-cycle.md) for one fixed Asset, study and decision. This is not
-an authorization to obtain data. It accepts the independent
-`prajna-synthetic-fixture` / `fixture-v1` daily import, not an SDK capture,
-ETF handoff, revision, real or replay package. L3 is a ceiling on reuse,
-**not** a finding that a real source meets L3. All receipts exclude Formal
+cycle](daily-cycle.md) for a fixed Asset or the native three-ETF basket,
+study and decision. This is not an authorization to obtain data. Two lanes
+remain distinct: the original independent `prajna-synthetic-fixture` /
+`fixture-v1` daily import, and the same-version authorized synthetic native
+cycle described below. Neither accepts a real or replay package. An L3
+observation is only for Discovery exploration, not evidence of real historical
+availability or permission to promote a derivative result. All receipts exclude Formal
 Validation and Shadow. No dynamic ranking, account matching, decision
 qualification, total-return inference, downstream acceptance or #247 evidence.
 
-## Reproduce through installed commands
+## Independent synthetic fixture through installed commands
 
 Install a non-editable wheel with test dependencies. In a clean local shell
 without workspace or asset overrides, from the checkout, use the installed
@@ -55,7 +57,7 @@ An unavailable lock or OS boundary is a blocker. Only the declared trailing
 columns, sessions and parameters reach the restricted process. Expressions
 use the closed planner/interpreter, never a Python source import.
 
-## Separate fit-only permission
+## Independent fixture fit-only permission
 
 The operator may **register** invented opening eligibility, not prices.
 This separate version is private and bound to its decision grant; no
@@ -89,9 +91,73 @@ the other member's statuses in the same fixture to request
 or actual market reception time is inferred from this synthetic version.
 Fit receipts have `decision_input=false`; no label field is admitted.
 
+## Same-version native synthetic ETF lane
+
+Use the *same* #225 field-evidence receipt, #355 immutable handoff version,
+#226 owner research grant and metadata-only Build, and #227 frozen native
+cycle. The operator must already have current authority under the frozen
+source access (historical Discovery or system replay). A cycle ID, projection
+ID, receipt ID, Review grant, different workspace, or a later publication is
+not authority. No import, refreeze, source copy or permission escalation
+occurs in factor evaluation. The independent fixture path is not a fallback.
+
+With installed commands and a registered workspace that has the required
+declared ETF inputs, pin a study then issue a fresh decision grant:
+
+```bash
+prajna-factor authorize-fixed --workspace "$ws" --for-strategy demo_template \
+  --study "$study" --name "$cycle_name" --cycle "$cycle_id" \
+  --research-grant "$research_grant" --symbol 513300 --session "$decision_day" \
+  --expires-at "$expiry"
+prajna-factor evaluate-fixed --workspace "$ws" --for-strategy demo_template \
+  --study "$study" --name "$cycle_name" --cycle "$cycle_id" --grant "$decision_grant"
+```
+
+Replace `--symbol 513300` with `--basket` only for all three declared
+511260, 513300 and 518880. A basket returns ordered per-Asset results using
+the *same* evaluator, not ranking or portfolio construction. In both cases the
+current owner/source rights, strategy, pinned factor definition/dependencies,
+environment lock, unadjusted after-close fields, and Discovery dates are
+checked before loading a price. The original Shanghai 15:31 cap, historical
+release interval and actual system received/queryable clocks stay separate.
+Evidence, source identity, and missing reasons travel with the receipt.
+The frozen projection's L3 exploration restriction stays on narrower grants,
+results and fit authorizations even when `contains_l3_evidence=false` for the
+returned rows. Warmup only supplies history, never a decision session, and an
+authorized missing observation is not zero. Reuse rechecks current rights
+before opening each authorized reference/shard and before opening or writing
+a result. A single current instant checks the owner grant, source terms and
+narrower consumer expiry. After the restricted Python worker loads its
+definition, that same check runs again before sending the declared history
+window. The worker receives only that window and parameters, not market paths,
+workspace roots, dates beyond the window, or a fit receipt. No host fallback
+and no claim of retracting previously authorized reads.
+
+To authorize a fit use the same strategy/study/cycle pins, the separately
+authorized single-Asset decision grant and
+`authorize-fit --native --grant DECISION --fit-session DATE --horizons '[1,2]'`.
+Read it with `fit-fixed --grant FIT`, never `evaluate-fixed`. Native fit
+requires opening-field authority and only considers entry `i+1`, exit
+`i+1+h` within Discovery and with an authorized fit cutoff. A daily
+`suspended=false` is not evidence of execution eligibility at the open.
+The current native producer doesn't supply that independent timed status:
+leave candidate returns missing at otherwise in-bounds horizons; declare
+later horizons pending or clipped, without opening status/price shards to
+substitute a guess. A supplied opening fixture is rejected on the native
+lane. The separate legacy opening-status fixture still tests the timed
+maturity and benchmark rules in its own lane, not native acceptance.
+
+Non-editable wheel checks:
+`pytest -q tests/test_v2_native_etf_factor.py -m 'not isolation'` exercises
+the installed producer/publisher/Build/cycle/factor chain, scope and revision
+refusals, field clocks, missing fit status and a Python-level file-open
+canary. Use `-m isolation` on a supported macOS host for the restricted
+worker test. Neither test substitutes for real source evidence, stage
+review, #356 or the user's data acceptance.
+
 ## Chain of custody
 
-Operator-only metadata binds the current workspace reference, owner
+On the independent fixture lane, operator-only metadata binds the current workspace reference, owner
 manifest and pinned study graph, cycle
 index, Build, selection, source version, security/calendar/membership and
 Development snapshot digests. The decision or fit grant includes a separate

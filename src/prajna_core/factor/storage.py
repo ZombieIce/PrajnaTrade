@@ -97,10 +97,13 @@ def edit(base, definition, *, private):
         os.close(fd)
 
 
-def publish(base, definition):
+def publish(base, definition, *, before_archive=None):
     version = digest(definition)
+    raw = canonical_json(definition).encode("ascii")
     checked_file(base / version)
-    legacy_v1.archive_raw(base, canonical_json(definition).encode("ascii"), version)
+    if before_archive is not None:
+        before_archive()
+    legacy_v1.archive_raw(base, raw, version)
     return version
 
 

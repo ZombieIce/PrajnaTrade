@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
 from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest
@@ -162,9 +163,11 @@ class ETFResearchAccess:
     headers: dict
     receipts: dict
     deadline: object
+    consumer_deadline: datetime | None = None
 
     def checkpoint(self):
-        if permitted(self.roots, self.key, source_deadline=self.deadline) != self.grant:
+        if permitted(self.roots, self.key, source_deadline=self.deadline,
+                     consumer_deadline=self.consumer_deadline) != self.grant:
             raise ResearchBuildError("ETF research authorization changed")
 
     def selection(self, frozen, **requested):
@@ -200,17 +203,18 @@ class ETFResearchAccess:
         return values
 
 
-def authorize_research_access(roots, key):
-    grant = permitted(roots, key)
+def authorize_research_access(roots, key, *, consumer_deadline=None):
+    grant = permitted(roots, key, consumer_deadline=consumer_deadline)
 
     def authority():
-        if permitted(roots, key) != grant:
+        if permitted(roots, key, consumer_deadline=consumer_deadline) != grant:
             raise ResearchBuildError("ETF research authorization changed")
 
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
-    access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()))
+    access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()),
+                               consumer_deadline=consumer_deadline)
     access.checkpoint()
     return access
 

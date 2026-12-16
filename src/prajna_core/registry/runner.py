@@ -297,12 +297,14 @@ class RestrictedRunner:
 
             yield decide
 
-    def factor(self, package, window, parameters):
+    def factor(self, package, window, parameters, *, before_window=None):
         """One authorized window, one isolated process. Never retain state across cutoffs."""
         request = {"operation": "factor", "parameters": parameters}
         with self._replay_channel(package, request) as channel:
             if channel.exchange({"operation": "load"}) != {"status": "ok"}:
                 raise PluginExecutionError("factor_load_failed")
+            if before_window is not None:
+                before_window()
             result = channel.exchange(window, day=window["sessions"][-1])
             if result.keys() != {"status", "value"} or result["status"] != "ok":
                 raise PluginExecutionError("factor_execution_failed")

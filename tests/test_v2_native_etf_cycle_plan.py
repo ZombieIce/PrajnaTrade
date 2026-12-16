@@ -4,8 +4,8 @@ from datetime import date, timedelta
 
 import pytest
 from cli_helpers import data_report
-from test_v2_etf_evidence_handoff import acquire, reference
-from test_v2_etf_field_evidence import FUNDS, claim
+from test_v2_etf_evidence_handoff import reference
+from test_v2_etf_field_evidence import FUNDS, capture, claim
 
 START, END = "2024-04-01", "2024-04-17"
 DATES = [date.fromisoformat(START) + timedelta(days=i) for i in range(17)]
@@ -15,20 +15,26 @@ CELLS = {(symbol, field) for symbol in FUNDS for field in FIELDS}
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None):
+def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None,
+                      closes=None, fields=FIELDS, claim_overrides=None, invoke=None):
     """Produce actual independent single-ETF #225 captures and a recorded #355 release."""
+    if invoke is None:
+        def invoke(*args):
+            return data_report(root, capsys, *args)
+
     acquisitions = []
     for symbol in FUNDS:
         def amend(packet, selected=symbol):
             code = "sh." + selected
             packet["calendar"]["rows"] = [[d.isoformat(), "1" if d.weekday() < 5 else "0"] for d in DATES]
             packet["bars"][code]["rows"] = [
-                [day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"] for day in SESSIONS
+                [day, code, "10", "11", "8", (closes or {}).get((selected, day), "9"), "9",
+                 "100", "950", "3", "1"] for day in SESSIONS
             ]
 
         evidence = []
         for i, day in enumerate(SESSIONS):
-            for field in FIELDS:
+            for field in fields:
                 if not common and symbol == "518880" and field == "suspended":
                     continue
                 if i < anchor_delay and symbol == "518880" and field == "suspended":
@@ -44,16 +50,22 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, a
                     params = {"lower": "15:31:00.000001"}
                 elif (i, symbol, field) == (6, "518880", "suspended"):
                     params = {"kind": "contemporaneous_bound", "lower": "15:30:59", "upper": "15:31:00.000001"}
+                params.update((claim_overrides or {}).get((symbol, day, field), {}))
                 evidence.append(claim(symbol, field, day=day, revision=revision_tag, expires_at=source_expiry,
                                       **params))
-        acquisitions.append(acquire(root, capsys, evidence, start=START, end=END, funds=(symbol,), amend=amend))
+        args, path = capture(root, evidence, start=START, end=END, funds=(symbol,), amend=amend)
+        preview = invoke(*args, "--preview")
+        acquired = invoke(*args, "--archive-reference", "fixture-v1", "--confirm-private-archive",
+                          preview["plan_id"], "--execute", "--synthetic-sdk", path)
+        assert acquired["requests"] == 0 and acquired["data_kind"] == "synthetic"
+        acquisitions.append(acquired)
     publish = (
         "init-packs", "--publish-etf", *(a["version_id"] for a in acquisitions), "--etf-symbols", *FUNDS,
         "--expect-data-kind", "synthetic", "--archive-reference", "fixture-v1", "--start", START, "--end", END,
         "--etf-evidence-purpose", "field_evidence_review", "--etf-field-references", *map(reference, acquisitions),
     )
-    preview = data_report(root, capsys, *publish, "--preview")
-    release = data_report(root, capsys, *publish, "--execute", "--confirm-private-archive", preview["plan_id"])
+    preview = invoke(*publish, "--preview")
+    release = invoke(*publish, "--execute", "--confirm-private-archive", preview["plan_id"])
     return release, acquisitions
 
 

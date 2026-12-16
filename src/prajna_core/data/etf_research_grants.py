@@ -75,7 +75,8 @@ def _workspace(roots):
     return owner_workspace_reference(roots)
 
 
-def permitted(roots, key, *, source_deadline=None):
+def permitted(roots, key, *, source_deadline=None, consumer_deadline=None):
+    """Use one instant for owner, source, and any narrower delegated expiry."""
     workspace = _workspace(roots)
     record = _read(_directory(roots), key)
     _owner(record, workspace)
@@ -84,6 +85,8 @@ def permitted(roots, key, *, source_deadline=None):
     if record["revoked"] or now >= package_instant(grant["expires_at"], "grant expiry"):
         raise ResearchBuildError("ETF research grant expired or revoked")
     require_current_evidence(source_deadline, now)
+    if consumer_deadline is not None and now >= consumer_deadline:
+        raise ResearchBuildError("Expired dependent ETF grant")
     return grant
 
 
