@@ -21,9 +21,16 @@ def _open_field(grant, cycle):
     return field
 
 
+NATIVE_FIT_SCHEMA = "native-fixed-fit-grant-v1"
+
+
 def register(roots, args):
     """Operator-only fixture registration. No prices, cutoffs or unbound inputs in a fit request."""
-    binding = fixed.permitted(roots, args, args.grant)
+    parent = fixed.lookup(roots, "decisions", args.grant)
+    fixed.check_workspace(roots, parent)
+    if parent.get("schema") == fixed.NATIVE_GRANT_SCHEMA:
+        raise ValueError("An opening fixture cannot supply native ETF fit evidence")
+    binding = fixed.permitted(roots, args, args.grant, saved=parent)
     decision, cycle, members = binding.grant, binding.cycle, binding.members
     _open_field(decision, cycle)
     fixture = json.loads(args.fixture, object_pairs_hook=unique_sample_keys)
@@ -57,10 +64,7 @@ def _binding(roots, args, parent, fixture_id, fit_day, horizons, benchmark):
     decision, cycle, version, members = binding.grant, binding.cycle, binding.version, binding.members
     field = _open_field(decision, cycle)
     days = cycle["development"]
-    if (fit_day not in days or fit_day < decision["session"] or not isinstance(horizons, list)
-            or not 1 <= len(horizons) <= 64 or any(type(h) is not int or h < 1 for h in horizons)
-            or len(set(horizons)) != len(horizons)):
-        raise ValueError("Expected a Discovery fit session and distinct positive session horizons")
+    validate_fit_window(decision, days, fit_day, horizons)
     symbols = [decision["symbol"]]
     if benchmark is not None:
         if benchmark not in members or benchmark in symbols:
@@ -76,19 +80,34 @@ def _binding(roots, args, parent, fixture_id, fit_day, horizons, benchmark):
         "fixture_version": fixture_id, "opening_source": fixture["source"], "opening_field": field,
         "path": "next_open_open", "metrics": ["raw", "excess"] if benchmark else ["raw"],
     }
-    windows, _, _ = _windows(grant, days)
+    windows, _, _ = fit_windows(grant, days)
     endpoints = sorted({d for _, entry, end in windows for d in (entry, end)})
     grant.update(fit_sessions=endpoints, partition_index_id=digest(discovery_pins(version, endpoints)))
     return grant, cycle, version, symbols, fixture["pins"]
 
 
+def validate_fit_window(decision, days, fit_day, horizons):
+    if (fit_day not in days or fit_day < decision["session"] or not isinstance(horizons, list)
+            or not 1 <= len(horizons) <= 64 or any(type(h) is not int or h < 1 for h in horizons)
+            or len(set(horizons)) != len(horizons)):
+        raise ValueError("Expected a Discovery fit session and distinct positive session horizons")
+
+
 def authorize(roots, args):
+    decision = fixed.lookup(roots, "decisions", args.grant)
+    fixed.check_workspace(roots, decision)
+    if decision.get("schema") == fixed.NATIVE_GRANT_SCHEMA:
+        from prajna_core.factor.native_fit import authorize_native_fit
+
+        return authorize_native_fit(roots, args, decision)
+    if args.native:
+        raise ValueError("Native fit requires a same-version native decision grant")
     grant, *_ = _binding(roots, args, args.grant, args.fixture_version, args.fit_session,
                          json.loads(args.horizons), args.benchmark)
     return {**grant, "grant_id": fixed.record(roots, "fits", grant), "status": "authorized"}
 
 
-def _windows(grant, days):
+def fit_windows(grant, days):
     """One independent i+1 → i+1+h entry/exit pair. Never shift or read past the cut."""
     entry = days.index(grant["session"]) + 1
     windows, pending, clipped = [], [], []
@@ -153,6 +172,10 @@ def _fit_values(roots, grant, cycle, version, symbols, cutoff):
 def evaluate(roots, args):
     saved = fixed.lookup(roots, "fits", args.grant)
     fixed.check_workspace(roots, saved)
+    if saved.get("schema") == NATIVE_FIT_SCHEMA:
+        from prajna_core.factor.native_fit import evaluate_native_fit
+
+        return evaluate_native_fit(roots, args, saved)
     grant, cycle, version, symbols, pins = _binding(
         roots, args, saved["decision_grant"], saved["fixture_version"],
         saved["fit_session"], saved["horizons"], saved["benchmark"],
@@ -160,7 +183,7 @@ def evaluate(roots, args):
     if digest(grant) != args.grant:
         raise ValueError("Mismatched fit authorization")
     cutoff = min(package_instant(grant[key], key).astimezone(UTC) for key in ("fit_at", "discovery_end"))
-    windows, pending, clipped = _windows(grant, cycle["development"])
+    windows, pending, clipped = fit_windows(grant, cycle["development"])
     rows = []
     if windows:
         days = grant["fit_sessions"]

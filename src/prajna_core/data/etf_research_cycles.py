@@ -1,6 +1,8 @@
 """Native synthetic ETF cycles: frozen metadata first, protected dates never read."""
 
 import re
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest
@@ -204,18 +206,69 @@ def freeze_native_etf_cycle(roots, args, selection):
         return _cycle_report(record)
 
 
-def project_native_etf_cycle(roots, args, selection):
-    _check_name(args.name)
-    if args.label_from is not None or args.horizon is not None:
-        raise ResearchBuildError("Native ETF Discovery projections do not issue label windows")
-    access = authorize_research_access(roots, args.research_grant)
+@dataclass(frozen=True)
+class NativeETFDiscovery:
+    """Operator-held, current grant under the cycle and authorization locks."""
+
+    _access: object
+    _record: dict
+    _selection: dict
+
+    @property
+    def metadata(self):
+        record = self._record
+        auth = record["authorization"]
+        return {
+            "cycle_id": record["cycle_id"], "frozen_id": record["frozen_id"],
+            "purpose": auth["purpose"], "build_id": auth["build_id"], "version_id": auth["version_id"],
+            "clock": auth["clock"], "dev_calendar": record["development"], "warmup": record["warmup"],
+            "dev_snapshot_id": record["dev_snapshot_id"], "evidence_plan_id": auth["evidence_plan_id"],
+            "calendar_sha256": auth["calendar_sha256"], "selection": self._selection,
+        }
+
+    def checkpoint(self):
+        self._access.checkpoint()
+
+    def _plan(self, **selection):
+        record = self._record
+        days = record["warmup"] + record["development"]
+        narrowed = self._access.selection(self._selection, **selection)
+        document = _current_projection(self._access, record)
+        admitted, gaps = _assessment(self._access, narrowed, set(days))
+        objects = self._access.eligible_objects(admitted)
+        return narrowed, document, admitted, gaps, objects
+
+    def evidence_id(self, **selection):
+        _, _, admitted, gaps, _ = self._plan(**selection)
+        return digest({"admitted": admitted, "gaps": gaps})
+
+    def observations(self, **selection):
+        narrowed, document, _, gaps, objects = self._plan(**selection)
+        values = self._access.materialize(objects)
+        report = self.metadata
+        return {
+            "scope": "native_etf_discovery_projection_v1", "status": "completed", "data_kind": "synthetic",
+            **{key: report[key] for key in ("cycle_id", "frozen_id", "purpose", "build_id", "version_id", "clock")},
+            **{key: [day for day in report[key] if narrowed["start"] <= day <= narrowed["end"]]
+               for key in ("dev_calendar", "warmup")},
+            "exploration_only": document["exploration_only"], "selection": narrowed,
+            "formal_validation_eligible": False, "shadow_eligible": False,
+            "observations": sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"])),
+            "gaps": gaps,
+        }
+
+
+@contextmanager
+def native_etf_discovery(roots, name, cycle_id, research_grant):
+    _check_name(name)
+    access = authorize_research_access(roots, research_grant)
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
         access.checkpoint()
         records = native_daily_records(lake, before_read=access.checkpoint)
-        record = next((r for r in records if r["name"] == args.name and r["cycle_id"] == args.cycle
+        record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
                        and r["authorization"]["grant_id"] == access.key), None)
         if record is None or record["scope"] != NATIVE_CYCLE:
@@ -227,18 +280,12 @@ def project_native_etf_cycle(roots, args, selection):
             raise ResearchBuildError("ETF cycle authorization no longer matches its Build")
         days = record["warmup"] + record["development"]
         _protect(days, protected_sessions(records + daily_records(lake)))
-        narrowed = access.selection(_discovery_bounds(selected, days), **selection)
-        document = _current_projection(access, record)
-        admitted, gaps = _assessment(access, narrowed, set(days))
-        values = access.materialize(access.eligible_objects(admitted))
-        return {
-            "scope": "native_etf_discovery_projection_v1", "status": "completed", "data_kind": "synthetic",
-            "cycle_id": record["cycle_id"], "frozen_id": record["frozen_id"], "purpose": auth["purpose"],
-            "build_id": auth["build_id"], "version_id": auth["version_id"], "clock": auth["clock"],
-            "dev_calendar": [day for day in record["development"] if narrowed["start"] <= day <= narrowed["end"]],
-            "warmup": [day for day in record["warmup"] if narrowed["start"] <= day <= narrowed["end"]],
-            "exploration_only": document["exploration_only"], "selection": narrowed,
-            "formal_validation_eligible": False, "shadow_eligible": False,
-            "observations": sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"])),
-            "gaps": gaps,
-        }
+        yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days))
+
+
+def project_native_etf_cycle(roots, args, selection):
+    _check_name(args.name)
+    if args.label_from is not None or args.horizon is not None:
+        raise ResearchBuildError("Native ETF Discovery projections do not issue label windows")
+    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant) as view:
+        return view.observations(**selection)

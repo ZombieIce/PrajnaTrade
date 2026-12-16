@@ -25,6 +25,8 @@ from prajna_core.workspace.setup import owner_workspace_reference
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
+NATIVE_GRANT_SCHEMA = "native-fixed-grant-v1"
+
 _POLICY = {
     "scope": "fixed_discovery", "data_kind": "synthetic", "grade_cap": "L3", "restriction": "仅探索 · 合成样本，不证明真实历史可得性",
     "formal_validation_eligible": False, "shadow_eligible": False, "price_basis": "unadjusted",
@@ -52,12 +54,14 @@ def _directory(roots, group, *, create=False):
     return legacy_v1.store_root(path, create=create)
 
 
-def record(roots, group, body):
+def record(roots, group, body, *, checkpoint=None):
+    if checkpoint is not None:
+        checkpoint()
     # Separate namespaces: a result digest supplied as a grant never even opens a result.
     directory = _directory(roots, group, create=True)
     checked_file(directory / ".writer.lock")
     with legacy_v1.writer_lock(directory):
-        return publish(directory, body)
+        return publish(directory, body, before_archive=checkpoint)
 
 
 def lookup(roots, group, key):
@@ -94,7 +98,7 @@ def _cycle(data, args):
     return cycle, build, version
 
 
-def _plan(roots, study, lock):
+def calculation_plan(roots, study, lock):
     resolved = study["resolution"]
     definition = resolved["definition"]
     if definition["output"]["shape"] != "Asset":
@@ -129,7 +133,7 @@ def _binding(roots, args, symbol, day, expiry, lock, workspace_ref):
     members = sorted(set(selection["symbols"]) & {s for r in allowed for s in r.universe})
     kind = {"cn_etf": "etf", "cn_a_share_main_board": "stock"}.get(package.market)
     fields = selection["fields"]
-    inputs, history, execution = _plan(roots, study, lock)
+    inputs, history, execution = calculation_plan(roots, study, lock)
     if (not kind or symbol not in members or set(fields) != daily_fields(kind, fields)
             or {"open", "etf_open"} & inputs.keys()
             or not (inputs.keys() | {"suspended"}) <= set(fields)
@@ -160,13 +164,19 @@ def _binding(roots, args, symbol, day, expiry, lock, workspace_ref):
 
 
 def authorize(roots, args):
+    if args.research_grant is not None:
+        from prajna_core.factor.native_fixed import authorize_native
+
+        return authorize_native(roots, args)
+    if args.symbol is None:
+        raise ValueError("The independent synthetic cycle requires --symbol")
     grant = _binding(roots, args, args.symbol, args.session, args.expires_at, args.environment_lock,
                      owner_workspace_reference(roots)).grant
     return {**grant, "grant_id": record(roots, "decisions", grant), "status": "authorized"}
 
 
-def permitted(roots, args, key):
-    grant = lookup(roots, "decisions", key)
+def permitted(roots, args, key, *, saved=None):
+    grant = lookup(roots, "decisions", key) if saved is None else saved
     check_workspace(roots, grant)
     binding = _binding(roots, args, grant["symbol"], grant["session"], grant["expires_at"],
                        grant["environment_lock"], grant["workspace_ref"])
@@ -244,11 +254,8 @@ def receipt(roots, grant, result):
     return {**body, "receipt_id": record(roots, "receipts", body)}
 
 
-def evaluate(roots, args):
-    binding = permitted(roots, args, args.grant)
-    grant = binding.grant
-    symbol, days = grant["symbol"], grant["sessions"]
-    values = project(roots, grant, binding.cycle, binding.version)
+def calculate_window(roots, grant, study, values, symbol):
+    days = grant["sessions"]
 
     def column(field):
         return [values.get((symbol, day, field), (None,))[0] for day in days]
@@ -256,7 +263,17 @@ def evaluate(roots, args):
     statuses = [{None: "missing", True: "suspended", False: "observed"}[v] for v in column("suspended")]
     sample = {"scope": "synthetic", "sessions": days, "fields": {k: column(k) for k in grant["inputs"]}}
     live(grant["expires_at"])
-    value, reason = _compute(roots, grant, binding.study, sample, statuses)
-    return receipt(roots, grant, {"status": "computed" if reason is None else "missing",
-                                  "value": value, "reason": reason,
-                                  "window_digest": digest({"sample": sample, "status": statuses})})
+    value, reason = _compute(roots, grant, study, sample, statuses)
+    return {"status": "computed" if reason is None else "missing", "value": value, "reason": reason,
+            "window_digest": digest({"sample": sample, "status": statuses})}
+
+
+def evaluate(roots, args):
+    grant = lookup(roots, "decisions", args.grant)
+    if grant.get("schema") == NATIVE_GRANT_SCHEMA:
+        from prajna_core.factor.native_fixed import evaluate_native
+
+        return evaluate_native(roots, args, grant)
+    binding = permitted(roots, args, args.grant, saved=grant)
+    values = project(roots, grant, binding.cycle, binding.version)
+    return receipt(roots, grant, calculate_window(roots, grant, binding.study, values, grant["symbol"]))

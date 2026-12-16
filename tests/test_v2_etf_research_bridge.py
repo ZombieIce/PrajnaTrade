@@ -35,6 +35,11 @@ def audit_denial(event, args):
         if not isinstance(name, (str, bytes)):
             continue
         path = Path(os.fsdecode(name)).absolute()
+        if os.environ.get("PRAJNA_TEST_DENY_CYCLE_AND_RESULT") and event == "open" and (
+                path.parent == root / "daily_cycles" / "native-etf"
+                or path.parent == root.parent / "factor_studies" / "receipts"):
+            sys.stderr.write("Denied request attempted cycle or result open")
+            os._exit(87)
         if not path.is_relative_to(root) or path == root:
             continue
         key = path.relative_to(root)
@@ -65,10 +70,12 @@ def operator(tmp_path):
         script.write(DENIED_ACCESS_AUDIT)
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
-               blocked_group=None, program="prajna-data", workspace=ws):
+               blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False):
         entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
+        if forbid_cycle_and_result:
+            current["PRAJNA_TEST_DENY_CYCLE_AND_RESULT"] = "1"
         if code != 0 or allowed is not None:
             current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
         if allowed is not None:

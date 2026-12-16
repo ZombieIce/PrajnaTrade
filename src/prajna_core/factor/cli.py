@@ -91,7 +91,10 @@ def main(argv=None):
         for name in ("for-strategy", "study", "name", "cycle"):
             parser_fixed.add_argument("--" + name, required=True)
         if action == "authorize-fixed":
-            parser_fixed.add_argument("--symbol", required=True)
+            lane = parser_fixed.add_mutually_exclusive_group(required=True)
+            lane.add_argument("--symbol")
+            lane.add_argument("--basket", action="store_true", help="All three members of an authorized native ETF cycle")
+            parser_fixed.add_argument("--research-grant", action=SingleSourceOption)
             parser_fixed.add_argument("--session", required=True)
             parser_fixed.add_argument("--expires-at", required=True)
             parser_fixed.add_argument("--environment-lock")
@@ -100,7 +103,9 @@ def main(argv=None):
         if action == "register-open-fixture":
             parser_fixed.add_argument("--fixture", required=True, metavar="JSON")
         if action == "authorize-fit":
-            parser_fixed.add_argument("--fixture-version", required=True)
+            opening = parser_fixed.add_mutually_exclusive_group(required=True)
+            opening.add_argument("--fixture-version")
+            opening.add_argument("--native", action="store_true", help="Same-version fit authorization; no substitute fixture")
             parser_fixed.add_argument("--fit-session", required=True)
             parser_fixed.add_argument("--horizons", required=True, metavar="JSON")
             parser_fixed.add_argument("--benchmark")

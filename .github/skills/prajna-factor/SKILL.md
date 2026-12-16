@@ -59,6 +59,14 @@ report horizon-specific clipping, missing reasons, return basis, costs
 and maturity. Never treat a proxy as a fill, use labels in a decision,
 or extend the calendar into Validation.
 
+For the [same-version native fixed ETF lane](../../../docs/contracts/factor-fixed.md#same-version-native-synthetic-etf-lane),
+pin the study and pass the current #227 cycle's owner grant to
+`authorize-fixed --research-grant SHA --symbol CODE` (or `--basket` for the
+three declared ETFs). Report the actual calculation only after
+`evaluate-fixed`; retain field-evidence grades and explicit missing reasons.
+Native fit is separate, and missing timed opening eligibility cannot be
+filled by registering an auxiliary fixture.
+
 Report `definition_pinned` as **not computed / Untested**. Pinning does not
 open a data cycle, run a formula, verify runtime package availability, access
 Validation, authorize a decision or simulate an account. Do not expose the
