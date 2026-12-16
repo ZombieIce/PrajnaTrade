@@ -47,6 +47,11 @@ def _directory(path: Path, *, create: bool) -> int:
         raise
 
 
+def open_existing_directory(path: Path) -> int:
+    """Pin a direct directory without creating it. The caller must close the descriptor."""
+    return _directory(path.absolute(), create=False)
+
+
 def _inspect(path: Path, *, create: bool = False) -> bool:
     try:
         fd = _directory(path, create=create)
@@ -71,6 +76,12 @@ def _inspect(path: Path, *, create: bool = False) -> bool:
         return mode == 0o700
     finally:
         os.close(fd)
+
+
+def validate_private_directory(path: Path) -> None:
+    """Preflight an existing private directory without creating or repairing it."""
+    if path.exists() and not _inspect(path.absolute()):
+        raise ValueError(f"Expected a private owner-managed directory (mode 0700): {path}")
 
 
 def pending_storage(roots: WorkspaceRoots) -> list[Path]:

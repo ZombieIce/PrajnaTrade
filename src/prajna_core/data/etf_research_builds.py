@@ -1,0 +1,319 @@
+"""Scoped operator read lists over one published native ETF evidence release."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from functools import cached_property
+
+from prajna_core.contracts.schema import digest
+from prajna_core.data.daily_builds import daily_selection, read_build_manifest
+from prajna_core.data.daily_package import package_instant
+from prajna_core.data.etf_evidence_refs import evidence_deadline
+from prajna_core.data.etf_handoff import read_field_handoff_headers
+from prajna_core.data.etf_research_cycle_plan import checked_calendar, scoped_sessions
+from prajna_core.data.etf_research_grants import ResearchBuildError, permitted, record_grant, revoke
+from prajna_core.data.market_versions import (
+    ETF_RESEARCH_BUILD_SCHEMA,
+    archive_build,
+    read_native_etf_partition,
+)
+from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
+
+
+def manage_research_grants(roots, args):
+    if args.command == "revoke-etf-research":
+        return revoke(roots, args.research_grant)
+    return record_grant(roots, args, read_field_handoff_headers)
+
+
+def _bounds(selection):
+    return {
+        "universe": {"symbols": selection["symbols"]}, "fields": selection["fields"],
+        "interval": {key: selection[key] for key in ("start", "end")}, "as_of": selection["as_of"],
+    }
+
+
+def _manifest(grant, key, selected, stored):
+    return {
+        "schema": ETF_RESEARCH_BUILD_SCHEMA, "scope": "daily_build", "version_id": grant["version_id"],
+        "grant_id": key, "workspace_ref": grant["workspace_ref"], "purpose": grant["purpose"],
+        "data_kind": grant["data_kind"], "archive_reference": grant["archive_reference"], "price_basis": "unadjusted",
+        "selection": selected, "evidence_plan_id": stored["plan_id"], "calendar_sha256": stored["calendar_sha256"],
+        "allow_l3": grant["allow_l3"], "decision_ready": False,
+        "formal_validation_eligible": False, "shadow_eligible": False,
+    }
+
+
+def _price_assumption(fact, cutoff):
+    # An economic event time is not publication, receipt, or permission
+    # to use an end-of-day status at the opening auction.
+    day = fact["session"]
+    signal = observed_signal_cutoff(day, observed_signal_clock())
+    effect = session_cutoff(day, opening=True) if fact["field"] == "etf_open" else signal.replace(minute=0)
+    if (fact["historical"] != {"grade": "L3", "reason": "daily_price_exploration_assumption"}
+            or fact["release"] != {"kind": "exploratory_assumption", "lower": None, "upper": None,
+                                    "precision": "unknown", "basis": "daily_bar_after_close_for_exploration"}
+            or fact["state"] != "observed" or fact["revision"] is not None or fact["replaces"] is not None
+            or package_instant(fact["effective_at"], "economic effect") != effect):
+        raise ResearchBuildError("Unexpected personal ETF evidence or timing")
+    return "evidence_not_timely_for_requested_cutoff" if cutoff < signal else None
+
+
+def _eligibility(fact, system, grant, cutoff):
+    purpose, allow_l3 = grant["purpose"], grant["allow_l3"]
+    if not isinstance(fact["presence"], str) or not fact["presence"]:
+        raise ResearchBuildError("Missing ETF observation state")
+    if fact["presence"] not in ("present", "zero"):
+        return fact["presence"]
+    if purpose == "system_replay":
+        if package_instant(system["received_at"], "native receipt") > cutoff:
+            return "system_received_after_cutoff"
+        if package_instant(system["queryable_observed_by"], "readback bound") > cutoff:
+            return "system_queryability_not_proven_by_cutoff"
+    grade = fact["historical"]["grade"]
+    if grade not in ("L1", "L2", "L3"):
+        reason = fact["historical"]["reason"]
+        if not isinstance(reason, str) or not reason:
+            raise ResearchBuildError("Missing ETF evidence qualification")
+        return reason
+    if grant["data_kind"] == "real":
+        return _price_assumption(fact, cutoff)
+    if (package_instant(fact["effective_at"], "economic effect") > cutoff
+            or package_instant(fact["release"]["upper"], "release bound") > cutoff):
+        return "evidence_not_timely_for_requested_cutoff"
+    if grade == "L3" and (purpose != "historical_discovery" or not allow_l3):
+        return "exploration_permission_required"
+    return None
+
+
+def _assess(stored, receipts, selected, grant):
+    ceiling = package_instant(selected["as_of"], "Build availability cutoff")
+    references = {ref["version_id"]: ref for ref in stored["plan"]["field_references"]}
+    admitted, gaps = [], []
+    for version, receipt in receipts.items():
+        body = receipt["field_evidence"]
+        system = receipt["field_evidence_observation"]["system"]
+        for fact in body["cells"]:
+            symbol, day, field = (fact[k] for k in ("symbol", "session", "field"))
+            if (symbol not in selected["symbols"] or field not in selected["fields"]
+                    or not selected["start"] <= day <= selected["end"]):
+                continue
+            cutoff = min(ceiling, observed_signal_cutoff(day, body["clock"]))
+            reason = _eligibility(fact, system, grant, cutoff)
+            row = {**references[version], "symbol": symbol, "session": day, "field": field, "unit": fact["unit"],
+                   "cutoff": cutoff.isoformat(), "source": body["source"], "license": body["license"]}
+            if reason is not None:
+                gaps.append({**row, "reason": reason, "presence": fact["presence"]})
+            else:
+                row.update({k: fact[k] for k in ("record_id", "effective_at", "release", "revision", "state",
+                                                  "value_sha256", "replaces")})
+                exploratory = fact["historical"]["grade"] == "L3"
+                row.update(system=system, grade=fact["historical"]["grade"], reason=fact["historical"]["reason"],
+                           restriction="discovery_exploration_only" if exploratory else "synthetic_operator_evidence_only")
+                if exploratory:
+                    row["limitations"] = ["original_release_or_revision_chain_unverified"]
+                admitted.append(row)
+    if grant["data_kind"] == "real":
+        # A supplemental capture can fill an absent session. Do not issue
+        # a second missing-row gap alongside its authoritative observation.
+        supplied = {(r["symbol"], r["session"], r["field"]) for r in admitted + gaps
+                    if r.get("presence") != "missing_row"}
+        gaps = [r for r in gaps if not (r["presence"] == "missing_row"
+                and (r["symbol"], r["session"], r["field"]) in supplied)]
+    return admitted, gaps
+
+
+def _table(field):
+    return "status" if field == "suspended" else "daily"
+
+
+def _selected_objects(admitted, headers, receipts):
+    """Require authorization for every symbol and decoded column on a physical object."""
+    requests = defaultdict(lambda: defaultdict(dict))
+    for row in admitted:
+        field = row["field"]
+        key = row["version_id"], row["session"], _table(field)
+        fields = requests[key][row["symbol"]]
+        column = field.removeprefix("etf_")
+        if column in fields:
+            raise ResearchBuildError("Duplicate admitted ETF observation")
+        fields[column] = row
+
+    # Check every object up front. Count/presence are bound by the #355
+    # publication and #225 receipt, not a caller assertion or output filter.
+    presence = defaultdict(lambda: defaultdict(set))
+    for version, receipt in receipts.items():
+        for fact in receipt["field_evidence"]["cells"]:
+            key = version, fact["session"], _table(fact["field"])
+            if key in requests:
+                presence[key][fact["symbol"]].add(fact["presence"] != "missing_row")
+    partitions = defaultdict(list)
+    for version, header in headers.items():
+        for part in header["partitions"]:
+            if part["table"] in ("daily", "status"):
+                partitions[version, part["date"], part["table"]].append(part)
+    for (version, day, table), selected in requests.items():
+        header = headers[version]
+        symbols = presence[version, day, table]
+        physical = {symbol for symbol, states in symbols.items() if states == {True}}
+        parts = partitions[version, day, table]
+        if (any(len(states) != 1 for states in symbols.values()) or len(parts) != 1
+                or not physical <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}
+                or parts[0]["count"] != len(physical) or physical != set(selected)
+                or len({frozenset(columns) for columns in selected.values()}) != 1):
+            raise ResearchBuildError("ETF research request does not authorize the complete native partition")
+    return requests
+
+
+def _read_cells(root, requests, checkpoint, kind):
+    index = {}
+    values = []
+    for (version, day, table), fields in sorted(requests.items()):
+        symbols = sorted(fields)
+        columns = sorted(fields[symbols[0]])
+        # The entire object's bytes are authorized for checksum verification.
+        # Arrow decodes only eligible columns, with no post-read symbol filter.
+        data = read_native_etf_partition(root, version, day, table, symbols,
+                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index)
+        if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
+                or any(row["date"] != day for row in data)):
+            raise ResearchBuildError("Missing or mismatched native ETF observation")
+        for row in sorted(data, key=lambda item: item["symbol"]):
+            for column, fact in sorted(fields[row["symbol"]].items()):
+                value = row[column]
+                if (value is None
+                        or package_instant(row["available_at"], "native receipt") != package_instant(
+                            fact["system"]["received_at"], "recorded receipt")
+                        or digest({"value": value, "unit": fact["unit"]}) != fact["value_sha256"]):
+                    raise ResearchBuildError("Native ETF observation does not match its immutable evidence")
+                values.append({**fact, "value": value})
+    return values
+
+
+@dataclass(frozen=True)
+class ETFResearchAccess:
+    """Trusted authenticated operator context; never sent to a research worker."""
+
+    roots: object
+    key: str
+    grant: dict
+    stored: dict
+    headers: dict
+    receipts: dict
+    deadline: object
+    consumer_deadline: datetime | None = None
+
+    def checkpoint(self):
+        if permitted(self.roots, self.key, source_deadline=self.deadline,
+                     consumer_deadline=self.consumer_deadline) != self.grant:
+            raise ResearchBuildError("ETF research authorization changed")
+
+    def selection(self, frozen, **requested):
+        return daily_selection(_bounds(frozen), **requested)
+
+    @cached_property
+    def _by_session(self):
+        # Index metadata once, never a payload. A multi-year listing gap
+        # must not cause a full scan for every prefix date before the anchor.
+        daily = defaultdict(dict)
+        for version, receipt in self.receipts.items():
+            body = receipt["field_evidence"]
+            for fact in body["cells"]:
+                shards = daily[fact["session"]]
+                if version not in shards:
+                    shards[version] = {**receipt, "field_evidence": {**body, "cells": []}}
+                shards[version]["field_evidence"]["cells"].append(fact)
+        return daily
+
+    def assess(self, selected):
+        receipts = self.receipts
+        if selected["start"] == selected["end"]:
+            receipts = self._by_session.get(selected["start"], {})
+        return _assess(self.stored, receipts, selected, self.grant)
+
+    def manifest(self, selected, *, cycle_reference=False):
+        if self.grant["data_kind"] == "real" and not cycle_reference:
+            raise ResearchBuildError("Personal ETF prices require a frozen research cycle")
+        body = _manifest(self.grant, self.key, selected, self.stored)
+        return {**body, "cycle_reference_only": True} if cycle_reference else body
+
+    def read_build(self, build_id, *, cycle_reference=False):
+        self.checkpoint()
+        saved = read_build_manifest(self.roots.data, build_id)
+        if (saved["schema"] != ETF_RESEARCH_BUILD_SCHEMA or saved["grant_id"] != self.key
+                or saved["workspace_ref"] != self.grant["workspace_ref"] or saved["purpose"] != self.grant["purpose"]
+                or saved["version_id"] != self.grant["version_id"]):
+            raise ResearchBuildError("Build is not authorized by this exact research grant")
+        frozen = self.selection(self.grant["selection"], **saved["selection"])
+        manifest = self.manifest(frozen, cycle_reference=cycle_reference)
+        if saved != manifest or digest(manifest) != build_id:
+            raise ResearchBuildError("Research Build does not match the requested read type or pinned evidence")
+        return manifest
+
+    def eligible_objects(self, admitted):
+        return _selected_objects(admitted, self.headers, self.receipts)
+
+    def materialize(self, objects):
+        self.checkpoint()
+        values = _read_cells(self.roots.data, objects, self.checkpoint, self.grant["data_kind"])
+        self.checkpoint()
+        return values
+
+
+def authorize_research_access(roots, key, *, consumer_deadline=None):
+    grant = permitted(roots, key, consumer_deadline=consumer_deadline)
+
+    def authority():
+        if permitted(roots, key, consumer_deadline=consumer_deadline) != grant:
+            raise ResearchBuildError("ETF research authorization changed")
+
+    # Source rights are checked using ONLY the authenticated grant, before
+    # looking at any requested (possibly foreign/cached) Build metadata.
+    stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
+    if any(grant[key] != stored["plan"][key] for key in ("data_kind", "archive_reference")):
+        raise ResearchBuildError("ETF research grant no longer matches the source")
+    for version, receipt in receipts.items():
+        body = receipt["field_evidence"]
+        if (body["data_kind"] != grant["data_kind"] or body["license"]["reference"] != grant["archive_reference"]
+                or body["source"] != headers[version]["source"] or body["clock"] != observed_signal_clock()):
+            raise ResearchBuildError("ETF research evidence does not match the authorized source")
+    access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()),
+                               consumer_deadline=consumer_deadline)
+    access.checkpoint()
+    return access
+
+
+def _register_cycle_reference(access, selected):
+    manifest = access.manifest(selected, cycle_reference=True)
+    calendar = checked_calendar(access.stored, access.headers)
+    for day in scoped_sessions(calendar, selected):
+        admitted, _ = access.assess({**selected, "start": day, "end": day})
+        if admitted:
+            build_id = archive_build(access.roots.data, manifest, before_write=access.checkpoint)
+            return {**manifest, "status": "recorded", "build_id": build_id}
+    access.checkpoint()
+    return {**manifest, "status": "partial", "reason": "no_qualified_observation"}
+
+
+def operate_research_build(roots, args, selection):
+    access = authorize_research_access(roots, args.research_grant)
+    create = args.command == "build-daily"
+    if create:
+        selected = access.selection(access.grant["selection"], **selection)
+        if args.cycle_reference:
+            return _register_cycle_reference(access, selected)
+        manifest = access.manifest(selected)
+    else:
+        manifest = access.read_build(args.build)
+        selected = access.selection(manifest["selection"], **selection)
+    admitted, gaps = access.assess(selected)
+    access.checkpoint()
+    if not admitted:
+        return {**manifest, "status": "partial", "reason": "no_qualified_observation",
+                "selection": selected, "gaps": gaps}
+    values = access.materialize(access.eligible_objects(admitted))
+    if create:
+        build_id = archive_build(roots.data, manifest, before_write=access.checkpoint)
+        return {**manifest, "status": "recorded", "build_id": build_id, "gaps": gaps}
+    return {**manifest, "scope": "etf_research_build_read_v1", "status": "completed", "selection": selected,
+            "observations": values, "gaps": gaps}

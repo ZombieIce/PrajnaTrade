@@ -71,17 +71,25 @@ def main():
         set_limit(resource.RLIMIT_FSIZE, request["output_bytes"])
         set_limit(resource.RLIMIT_CORE, 0)
         set_limit(resource.RLIMIT_NOFILE, 64)
-        if not install_sandbox(request):
-            emit({"status": "isolation_unavailable"})
-            return
+        isolated = install_sandbox(request)
     except (OSError, ValueError, AttributeError):
+        isolated = False
+    if not isolated:
         emit({"status": "isolation_unavailable"})
+        if request["operation"] in ("replay", "factor"):
+            # The parent's PID accounting must still work until it observes
+            # this terminal refusal. No package code is reachable; the parent
+            # owns the existing deadline/kill and closing stdin also ends us.
+            try:
+                sys.stdin.buffer.read(1)
+            except OSError:
+                pass
         return
     if request["operation"] == "probe":
         emit({"status": "ok"})
         return
     try:
-        replay = request["operation"] == "replay"
+        replay = request["operation"] in ("replay", "factor")
         if replay:
             # Each independent replay starts from the same stdlib seed, regardless of scheduling.
             random.seed(0)
@@ -94,6 +102,12 @@ def main():
         sys.path.insert(0, request["bundle"])
         module = importlib.import_module(request["module"])
         canonical = json.dumps(request["parameters"], sort_keys=True, allow_nan=False)
+        if request["operation"] == "factor":
+            compute = getattr(module, request["attribute"])
+            emit({"status": "ok"})
+            for frame in sys.stdin.buffer:
+                emit({"status": "ok", "value": compute(json.loads(frame), json.loads(canonical))})
+            return
         normalize = getattr(module, "normalize_plugin_parameters", None)
         parameters = json.loads(canonical)
         if normalize is not None:

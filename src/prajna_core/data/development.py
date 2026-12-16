@@ -174,6 +174,14 @@ def materialize_dev_build(
     )
 
 
+def research_cut(calendar: Sequence[str]) -> int:
+    """One floor 70/30 cut of an eligible calendar, never a second split of Discovery."""
+    cut = len(calendar) * 70 // 100
+    if not 0 < cut < len(calendar):
+        raise ValueError("70/30 needs nonempty Development and Trailing segments")
+    return cut
+
+
 def materialize_dev_projection(
     content: Mapping[str, Sequence[Mapping]], *, dev_snapshots: Path,
     build_id: str, snapshot_id: str, history_range: DateRange, as_of: str,
@@ -199,9 +207,7 @@ def materialize_dev_projection(
         raise ValueError("Supply the full authorized history_range, not a legacy partition")
     if calendar[-1] > as_of:
         raise ValueError("authorized calendar cannot follow as_of")
-    cut = len(calendar) * 70 // 100
-    if not 0 < cut < len(calendar):
-        raise ValueError("70/30 needs nonempty Development and Trailing segments")
+    cut = research_cut(calendar)
     dev_calendar = calendar[:cut]
     dev_end = dev_calendar[-1]
     observed = observed_symbols is not None

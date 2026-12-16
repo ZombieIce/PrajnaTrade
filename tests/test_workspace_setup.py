@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -80,6 +81,8 @@ def platform(tmp_path, request):
         "[project.optional-dependencies]\nml4t = []\n"
     )
     if production_modules:
+        scripts = tomllib.loads((repo_root() / "pyproject.toml").read_text())["project"]["scripts"]
+        (root / "scripts.json").write_text(json.dumps(scripts))
         shutil.copytree(repo_root() / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
     (root / "backend.py").write_text("""
 import json
@@ -106,7 +109,9 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     if src.is_dir():
         for source in src.rglob("*.py"):
             files[source.relative_to(src).as_posix()] = source.read_text()
-        files[info + "entry_points.txt"] += "prajna-data = prajna_core.data.cli:main" + chr(10)
+        scripts = json.loads(src.with_name("scripts.json").read_text())
+        for command, target in scripts.items():
+            files[info + "entry_points.txt"] += command + " = " + target + chr(10)
     with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, "w") as wheel:
         for path, content in files.items():
             wheel.writestr(path, content)
@@ -472,11 +477,59 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
     verified = run(active, "-m", "prajna_core.workspace", "verify", "--require-isolation")
     assert verified.returncode == 0, verified.stdout or verified.stderr
     assert json.loads(verified.stdout)["checks"]["snapshots"]["verified"] == 1
-    replay = run(active.parent / "prajna-data", "discover", "--workspace", workspace,
+    replay = run(active.parent / "prajna-discovery", "run", "--workspace", workspace,
                  "--dev-snapshot", report["dev_snapshot_id"], "--run", "after-upgrade", "--script", script)
     assert replay.returncode == 0, replay.stdout or replay.stderr
     assert json.loads(replay.stdout)["stdout"] == json.loads(discovery.stdout)["stdout"]
     assert not calls
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_installed_discovery_recovers_archived_run_but_cannot_dispatch_operators(tmp_path, platform):
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    workspace = tmp_path / "research"
+    result = initialize(workspace, release)
+    assert result.returncode == 0, result.stdout or result.stderr
+    fixture = repo_root() / "tests/fixtures/issue202"
+    data = workspace / "PrajnaData"
+    receipt = data / "research_receipts/base.json"
+    comparison = data / "research_runs/base/comparison.json"
+    comparison.parent.mkdir()
+    for path in (receipt, comparison):
+        path.write_bytes((fixture / path.name).read_bytes())
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    def installed(*args):
+        return subprocess.run(
+            [workspace / ".venv/bin/prajna-discovery", *args], cwd=workspace,
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+
+    universe = subprocess.run(
+        [workspace / ".venv/bin/prajna-universe", "create", "--universe", "example", "--symbols", "000066"],
+        cwd=workspace, env={k: v for k, v in env.items() if not k.startswith("PRAJNA_")},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert universe.returncode == 0, universe.stdout or universe.stderr
+    assert json.loads(universe.stdout)["rule"] == {"type": "fixed", "symbols": ["000066"]}
+    factor = subprocess.run(
+        [workspace / ".venv/bin/prajna-factor", "start", "--factor", "momentum"],
+        cwd=workspace, env={k: v for k, v in env.items() if not k.startswith("PRAJNA_")},
+        text=True, capture_output=True, timeout=60,
+    )
+    assert factor.returncode == 0, factor.stdout or factor.stderr
+    assert json.loads(factor.stdout)["status"] == "definition_pinned"
+    found = installed("runs", "--strategy", "etf_daily", "--run", "base")
+    assert found.returncode == 0, found.stdout or found.stderr
+    archived, = json.loads(found.stdout)["runs"]
+    assert archived["research_run"] == "base" and "cycle_id" in archived["not_recorded"]
+    assert archived["research_identity"] == "ec0c8d1e8ec3b1a09d616531a5b2dafab53aad2051e2a267820c0d3f2f96190b"
+    for args in (("sync", "--help"), ("calendar", "--help"), ("validation", "--help"),
+                 ("shadow", "--help"), ("export", "--help"), ("bind", "--help"), ("cancel", "--task", "private")):
+        refused = installed(*args)
+        assert refused.returncode == 2 and "usage: prajna-discovery" in refused.stderr
+    for path in (receipt, comparison):
+        assert path.read_bytes() == (fixture / path.name).read_bytes()
 
 
 def test_existing_shared_storage_is_private_and_supports_first_synthetic_sync(
@@ -605,8 +658,14 @@ def test_repair_stops_before_touching_user_assets(tmp_path, platform, conflict):
     assert sentinel.read_text() == "user data"
 
 
-def publish_skills(platform, *names):
+def publish_skills(platform, *names, historical=False):
     repository, _, env = platform
+    if not historical and "prajna-validation" in names:
+        shutil.copytree(repo_root() / ".github/skills/prajna-discovery",
+                        repository / ".github/skills/prajna-discovery")
+    if not historical and ("prajna-validation" in names or "prajna-discovery" in names):
+        for skill in ("prajna-universe", "prajna-factor"):
+            shutil.copytree(repo_root() / ".github/skills" / skill, repository / ".github/skills" / skill)
     for name in names:
         target = repository / ".github/skills" / name
         target.mkdir()
@@ -623,7 +682,7 @@ def publish_skills(platform, *names):
 
 def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platform):
     release = publish_skills(platform, "prajna-validation", "prajna-shadow", "prajnatrade-research", "other")
-    expected = {"prajna-define", "prajna-research", "prajna-data", "prajna-validation", "prajna-shadow"}
+    expected = {"prajna-factor", "prajna-universe", "prajna-define", "prajna-discovery", "prajna-data", "prajna-validation", "prajna-shadow"}
     for name, flags in (("default", []), ("retro", ["--with-retro"])):
         workspace = tmp_path / name
         result = initialize(workspace, release, *flags)
@@ -632,10 +691,12 @@ def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platfo
         for client in (".agents", ".github"):
             registered = {p.name for p in (workspace / client / "skills").iterdir()}
             assert registered == (expected | {"prajna-retro"} if flags else expected)
+            skill = workspace / client / "skills/prajna-discovery/SKILL.md"
+            assert "name: prajna-discovery" in skill.read_text()
         assert (workspace / "PrajnaTrade/.github/skills/prajnatrade-research/SKILL.md").is_file()
 
 
-def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_v1(tmp_path, platform):
+def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_research_links(tmp_path, platform):
     old = publish_skills(platform, "prajnatrade-research")
     workspace = tmp_path / "research"
     assert initialize(workspace, old).returncode == 0
@@ -659,7 +720,14 @@ def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_v1(tm
     assert preview.returncode == 0, preview.stderr
     plan = json.loads(preview.stdout)
     assert plan["status"] == "preview" and plan["from_revision"] == old[1]
-    assert plan["to_revision"] == release[1] and plan["remove"] == [str(managed)]
+    old_links = [workspace / client / "skills/prajna-research" for client in (".agents", ".github")]
+    assert plan["to_revision"] == release[1]
+    assert set(plan["remove"]) == {str(managed), *map(str, old_links)}
+    assert plan["discovery"]["preserved_custom_links"] == [str(custom)]
+    assert plan["discovery"]["current"] == "prajna-research"
+    assert plan["discovery"]["target"] == "prajna-discovery"
+    assert "V1" in plan["discovery"]["guidance"]
+    assert all(link.is_symlink() for link in old_links)
     assert managed.is_symlink() and state.read_bytes() == before[state]
     assert not (workspace / ".prajna/releases").exists()
     result = command(*args, "--confirm", cwd=workspace, env=release[2])
@@ -668,6 +736,8 @@ def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_v1(tm
     assert Path(receipt["previous_state"]).read_bytes() == before[state]
     assert lock.read_bytes() == before[lock] and evidence.read_bytes() == before[evidence]
     assert not managed.is_symlink() and custom.readlink() == tmp_path / "private-v1"
+    assert all(not link.is_symlink() for link in old_links)
+    assert all((link.parent / "prajna-discovery/SKILL.md").is_file() for link in old_links)
     new = json.loads(state.read_text())
     assert new["revision"] == release[1]
     for name in ("platform", "environment"):
@@ -682,6 +752,27 @@ def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_v1(tm
     checked = command("verify", cwd=workspace, env=release[2])
     assert checked.returncode == 0, checked.stdout
     assert json.loads(checked.stdout)["checks"]["platform"]["actual_revision"] == release[1]
+
+
+def test_upgrade_from_pre_discovery_five_skill_pin_preserves_custom_research(tmp_path, platform):
+    old = publish_skills(platform, "prajna-validation", "prajna-shadow", historical=True)
+    workspace = tmp_path / "research"
+    assert initialize(workspace, old, "--with-retro").returncode == 0
+    custom = workspace / ".agents/skills/prajna-research"
+    custom.unlink()
+    custom.symlink_to(tmp_path / "owner-skill")
+    managed = workspace / ".github/skills/prajna-research"
+    target = publish_skills(old, "prajna-discovery")
+    result = command("upgrade", "--revision", target[1], "--confirm", cwd=workspace, env=target[2])
+    assert result.returncode == 0, result.stdout
+    receipt = json.loads(result.stdout)
+    assert receipt["remove"] == [str(managed)] and not managed.is_symlink()
+    assert receipt["discovery"]["preserved_custom_links"] == [str(custom)]
+    assert custom.readlink() == tmp_path / "owner-skill"
+    for client in (".agents", ".github"):
+        for skill in ("prajna-factor", "prajna-universe", "prajna-discovery", "prajna-validation", "prajna-shadow", "prajna-retro"):
+            assert (workspace / client / "skills" / skill / "SKILL.md").is_file()
+    assert command("verify", cwd=workspace, env=target[2]).returncode == 0
 
 
 def test_old_manifest_changes_only_on_named_migration_and_archived_code_replays(tmp_path, platform):

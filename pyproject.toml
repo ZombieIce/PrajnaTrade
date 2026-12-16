@@ -22,6 +22,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9", "uv>=0.9"]
+source = ["baostock==0.9.4"]
 ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
 
 [project.scripts]
@@ -30,6 +31,10 @@ prajnatrade-agent = "prajnatrade.cli:agent_main"
 prajna-validation = "prajna_core.governance.cli:main"
 prajna-shadow = "prajna_core.shadow.cli:main"
 prajna-data = "prajna_core.data.cli:main"
+prajna-universe = "prajna_core.universe.cli:main"
+prajna-factor = "prajna_core.factor.cli:main"
+prajna-define = "prajna_core.registry.define:main"
+prajna-discovery = "prajna_core.discovery:main"
 prajna-setup = "prajna_core.workspace.setup:main"
 
 [tool.setuptools.packages.find]

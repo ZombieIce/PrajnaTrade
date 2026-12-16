@@ -1,0 +1,26 @@
+{
+  "scope": "synthetic",
+  "discovery_end": "2026-04-02",
+  "decisions": [
+    "2026-03-30T15:31:00+08:00",
+    "2026-03-31T15:31:00+08:00",
+    "2026-04-01T15:31:00+08:00",
+    "2026-04-02T15:31:00+08:00"
+  ],
+  "opens": [
+    {"asset":"E", "field":"etf_open", "observations":[
+      {"economic_at":"2026-03-31T01:30:00Z","available_at":"2026-03-31T01:30:00Z","raw":10},
+      {"economic_at":"2026-04-01T01:30:00Z","available_at":"2026-04-01T01:30:00Z","raw":15},
+      {"economic_at":"2026-04-02T01:30:00Z","available_at":"2026-04-02T01:30:00Z","raw":12}
+    ]}
+  ],
+  "closes": [
+    {"asset":"E", "field":"etf_close", "observations":[
+      {"economic_at":"2026-03-30T07:00:00Z","available_at":"2026-03-30T07:20:00Z","raw":8},
+      {"economic_at":"2026-03-31T07:00:00Z","available_at":"2026-03-31T07:20:00Z","raw":12},
+      {"economic_at":"2026-04-01T07:00:00Z","available_at":"2026-04-01T07:20:00Z","raw":12},
+      {"economic_at":"2026-04-02T07:00:00Z","available_at":"2026-04-02T07:20:00Z","raw":18}
+    ]}
+  ],
+  "open_status": {"E":["unknown","tradable","tradable","tradable"]}
+}

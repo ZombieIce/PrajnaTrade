@@ -1,0 +1,16 @@
+{
+  "family": "momentum",
+  "source": "synthetic",
+  "display_name": "Synthetic short momentum",
+  "description": "Illustrative raw close ratio, not an empirical result",
+  "kind": "expression",
+  "formula": "close / lag(close, days) - 1",
+  "parameters": {"days": {"type": "integer", "minimum": 1, "maximum": 252, "default": 5}},
+  "inputs": {"close": {"type": "number", "unit": "CNY/share"}},
+  "output": {"shape": "Asset", "type": "number", "unit": "ratio"},
+  "price_basis": "raw",
+  "timing": "close",
+  "history": "infer",
+  "quality": "missing_with_reason",
+  "dependencies": {"upstream": {}, "compute": {"expression": "1"}}
+}

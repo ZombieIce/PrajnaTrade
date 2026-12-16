@@ -84,6 +84,16 @@ def cli_env(
     return env
 
 
+def data_report(root: Path, capsys, command: str, *args, code: int = 0) -> dict:
+    """Capture one operator invocation, retaining CLI diagnostics on failure."""
+    from prajna_core.data.cli import main
+
+    status = main([command, "--workspace", str(root), *map(str, args)])
+    result = capsys.readouterr()
+    assert status == code, result.out or result.err
+    return json.loads(result.out)
+
+
 def module_cli(
     module: str, *args: str, cwd: Path | None = None,
     env: dict[str, str] | None = None, timeout: float = DEFAULT_TIMEOUT_SECONDS,
@@ -352,3 +362,12 @@ def round_validate_argv(
         "--snapshot-store", str(snapshots), "--round-id", round_id,
         "--version-id",
     ]
+
+
+def offline_env(tmp_path: Path) -> dict[str, str]:
+    # A network attempt fails the process even if the CLI would catch the error.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os, sys\n"
+        "sys.addaudithook(lambda event, args: os._exit(86) if event.startswith('socket.') else None)\n"
+    )
+    return {"PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}

@@ -247,9 +247,12 @@ class RestrictedRunner:
                     target = bundle / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(content)
-                request["module"], request["attribute"] = entrypoint_parts(
-                    package.manifest.plugin_entrypoint,
-                )
+                if request["operation"] == "factor":
+                    request["module"], request["attribute"] = "python_factor", "compute"
+                else:
+                    request["module"], request["attribute"] = entrypoint_parts(
+                        package.manifest.plugin_entrypoint,
+                    )
             # Outside every allowlisted read root; verified before importing any plugin.
             with tempfile.NamedTemporaryFile(prefix="prajna-denied-") as canary:
                 canary.write(b"synthetic OS isolation canary")
@@ -258,7 +261,7 @@ class RestrictedRunner:
                 request.update({
                     "runtime": str(runtime.parent), "bundle": str(bundle),
                     "sandbox_library": library,
-                    "profile": _profile(stage, None if request["operation"] == "replay" else output, compute),
+                    "profile": _profile(stage, None if request["operation"] in ("replay", "factor") else output, compute),
                     "compute": str(compute) if compute else None,
                     "canary": str(Path(canary.name).resolve()),
                     "cpu_seconds": math.ceil(limits.cpu_seconds), "output_bytes": limits.output_bytes,
@@ -272,6 +275,43 @@ class RestrictedRunner:
             raise ValueError("StrategyCodeIdentity changed; prior approval cannot be reused")
         canonical = package.normalized_parameters(parameters)
         request = {"operation": "replay", "parameters": canonical}
+        with self._replay_channel(package, request) as channel:
+            response = channel.exchange({"operation": "load"})
+            if response.get("status") != "ok" or digest(response.get("parameters")) != digest(canonical):
+                raise PluginExecutionError("plugin_execution_failed")
+
+            def decide(context, state, *, history=None):
+                if self.on_decision is not None:
+                    self.on_decision(context.signal_date)
+                context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
+                state = json_value(freeze_json(state))
+                channel.check_state(state)
+                result = channel.exchange({"context": context.to_json(), "state": state},
+                                          day=context.signal_date)
+                if result.get("status") != "ok":
+                    raise PluginExecutionError("plugin_execution_failed")
+                intent, state = self._decision(package, result)
+                view = context.calendar_cursors.get("observed_inputs", {})
+                channel.check_state(state, group=view.get("decision_group"))
+                return intent, state
+
+            yield decide
+
+    def factor(self, package, window, parameters, *, before_window=None):
+        """One authorized window, one isolated process. Never retain state across cutoffs."""
+        request = {"operation": "factor", "parameters": parameters}
+        with self._replay_channel(package, request) as channel:
+            if channel.exchange({"operation": "load"}) != {"status": "ok"}:
+                raise PluginExecutionError("factor_load_failed")
+            if before_window is not None:
+                before_window()
+            result = channel.exchange(window, day=window["sessions"][-1])
+            if result.keys() != {"status", "value"} or result["status"] != "ok":
+                raise PluginExecutionError("factor_execution_failed")
+            return result["value"]
+
+    @contextmanager
+    def _replay_channel(self, package, request):
         self.preflight_passed = False
         self.stats = {}
         started = monotonic()
@@ -291,26 +331,7 @@ class RestrictedRunner:
                     if hello != {"status": "ready"}:
                         raise PluginExecutionError("plugin_worker_failed")
                     self.preflight_passed = True
-                    response = channel.exchange({"operation": "load"})
-                    if response.get("status") != "ok" or digest(response.get("parameters")) != digest(canonical):
-                        raise PluginExecutionError("plugin_execution_failed")
-
-                    def decide(context, state, *, history=None):
-                        if self.on_decision is not None:
-                            self.on_decision(context.signal_date)
-                        context = inject_history(package, context, history, observed_sparse_bars=observed_sparse_bars)
-                        state = json_value(freeze_json(state))
-                        channel.check_state(state)
-                        result = channel.exchange({"context": context.to_json(), "state": state},
-                                                  day=context.signal_date)
-                        if result.get("status") != "ok":
-                            raise PluginExecutionError("plugin_execution_failed")
-                        intent, state = self._decision(package, result)
-                        view = context.calendar_cursors.get("observed_inputs", {})
-                        channel.check_state(state, group=view.get("decision_group"))
-                        return intent, state
-
-                    yield decide
+                    yield channel
                     channel.check_usage()
                 finally:
                     process.kill()

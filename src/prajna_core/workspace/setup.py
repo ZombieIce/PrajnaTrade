@@ -5,21 +5,36 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from .migration import migration_plan
 from .preflight import isolation_precheck
-from .roots import WorkspaceRoots, read_workspace_state, resolve_workspace
-from .storage import pending_storage, private_storage
+from .roots import WorkspaceRoots, contains_root, read_workspace_state, resolve_workspace
+from .storage import (
+    open_existing_directory,
+    pending_storage,
+    private_storage,
+    validate_private_directory,
+)
 from .upgrade import (
-    BASE_SKILLS,
     CLIENTS,
-    LEGACY,
+    DISCOVERY,
+    FACTOR,
+    OLD_RESEARCH,
+    OPERATORS,
+    RETIRED_ROUTES,
     RETRO,
+    UNIVERSE,
     V2_SKILLS,
     activate,
+    atomic_write,
+    discovery_upgrade,
     registrations,
     release_directory,
     safe_directory,
@@ -51,21 +66,17 @@ def _roots_hash(roots: WorkspaceRoots) -> str:
     return hashlib.sha256(json.dumps(roots.to_json(), sort_keys=True).encode()).hexdigest()
 
 
-def _validate_roots(roots: WorkspaceRoots) -> None:
+def _validate_placement(roots: WorkspaceRoots) -> None:
     for path in (roots.root, roots.platform, roots.strategies, roots.data, roots.environment):
         safe_directory(path)
     if any((parent / ".git").exists() for parent in (roots.root, *roots.root.parents)):
         raise ValueError(f"Outer research workspace must be outside Git: {roots.root}")
     paths = (roots.platform, roots.strategies, roots.data, roots.environment)
     for index, first in enumerate(paths):
-        if first.resolve() == roots.root.resolve() or roots.root.resolve().is_relative_to(
-            first.resolve()
-        ):
+        if contains_root(first, roots.root):
             raise ValueError(f"Asset root cannot contain the outer workspace: {first}")
         for second in paths[index + 1 :]:
-            if first.resolve().is_relative_to(second.resolve()) or second.resolve().is_relative_to(
-                first.resolve()
-            ):
+            if contains_root(first, second) or contains_root(second, first):
                 raise ValueError(f"Workspace roots must not overlap: {first}, {second}")
     for path in (roots.strategies, roots.data):
         if any(
@@ -84,6 +95,10 @@ def _validate_roots(roots: WorkspaceRoots) -> None:
     )
     if not staged and roots.environment.resolve() != (roots.root / ".venv").resolve():
         raise ValueError(f"Workspace environment must be {roots.root / '.venv'}")
+
+
+def validate_workspace_roots(roots: WorkspaceRoots) -> None:
+    _validate_placement(roots)
     safe_directory(roots.state_path.parent)
     if roots.state_path.is_symlink() or (
         roots.state_path.exists() and not roots.state_path.is_file()
@@ -97,6 +112,152 @@ def _validate_roots(roots: WorkspaceRoots) -> None:
         installation = read_workspace_state(roots.root).get("installation", {})
         if "roots_sha256" in installation and installation["roots_sha256"] != _roots_hash(roots):
             raise ValueError(f"Managed roots changed; restore the recorded paths: {roots.state_path}")
+
+
+def owner_workspace_reference(roots: WorkspaceRoots) -> str:
+    """Local owner reference for grants, not a portable credential or setup install check."""
+    validate_private_directory(roots.state_path.parent)
+    validate_workspace_roots(roots)
+    state = read_workspace_state(roots.root)
+    fingerprint = _roots_hash(roots)
+    if state.get("roots") != roots.to_json() or state.get("installation", {}).get("roots_sha256") != fingerprint:
+        raise ValueError("Fixed grants require the current recorded workspace roots")
+    return _physical_reference(roots.root, fingerprint)
+
+
+def _physical_reference(root: Path, fingerprint: str) -> str:
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+            raise ValueError("Expected a direct owner-managed workspace")
+        anchor = (info.st_uid, info.st_dev, info.st_ino, fingerprint)
+        return hashlib.sha256(json.dumps(anchor).encode()).hexdigest()
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def workspace_state_lock(roots: WorkspaceRoots):
+    """Serialize activation, revocation and cycle declarations. Acquire grant locks first."""
+    import fcntl
+
+    fd = open_existing_directory(roots.state_path.parent)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _generation_packet(path: Path) -> bytes:
+    """Read only direct, owner-controlled setup metadata, never a supplied path."""
+    validate_private_directory(path.parent)
+    parent = open_existing_directory(path.parent)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or info.st_size > 1024 * 1024):
+                raise ValueError("Unsafe workspace generation metadata")
+            raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                raise ValueError("Workspace generation metadata changed")
+            return raw
+    finally:
+        os.close(parent)
+
+
+def _decode_generation(raw: bytes) -> dict:
+    def unique_keys(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Ambiguous workspace generation metadata")
+        return fields
+
+    return json.loads(raw, object_pairs_hook=unique_keys)
+
+
+def _predecessor_digest(state: dict) -> str | None:
+    digest = state.get("previous_state_sha256")
+    return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def _grant_revocation_status(roots: WorkspaceRoots, state: dict) -> dict:
+    direct = "initial" if roots.environment == roots.root / ".venv" else "unbound"
+    if _predecessor_digest(state) is not None:
+        direct = "recorded"
+    return {
+        "direct_predecessor": direct,
+        "guidance": (
+            "A supporting setup runner records the direct predecessor on confirmed upgrade. "
+            "An older runner, including one upgrading into this release, does not. "
+            "A later upgrade does not backfill earlier unbound links. "
+            "A recorded binding is checked when needed for revocation; it does not authorize research. "
+            "Revocation cannot cross an unbound link."
+        ),
+    }
+
+
+def previous_revocation_owner(roots: WorkspaceRoots, reference: str) -> bool:
+    """Match a prior grant for revocation only, via the exact prefix to its owner."""
+    return reference in _previous_owner_references(roots)
+
+
+def previous_overlap_owners(roots: WorkspaceRoots) -> frozenset[str] | None:
+    """Metadata-only attribution, never permission. None means incomplete history."""
+    try:
+        return frozenset(_previous_owner_references(roots))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        # A verified prefix can suffice for revocation, never for a total.
+        return None
+
+
+def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
+    """Yield one verified link at a time; revocation stops at the requested owner."""
+    releases = release_directory(roots)
+    state = _decode_generation(_generation_packet(roots.state_path))
+    repository = state["repository"]
+    seen = set()
+    current = roots
+    while True:
+        fingerprint = _roots_hash(current)
+        revision = state["revision"]
+        if (type(state["schema_version"]) is not int or state["schema_version"] != 1
+                or not repository or state["repository"] != repository
+                or not re.fullmatch(r"[0-9a-f]{40}", revision)
+                or state["roots"] != current.to_json()
+                or state["installation"]["roots_sha256"] != fingerprint
+                or fingerprint in seen):
+            raise ValueError("Invalid workspace generation")
+        seen.add(fingerprint)
+        if current != roots:
+            if any(not p.is_absolute() or ".." in p.parts for p in (current.platform, current.environment)):
+                raise ValueError("Invalid generation roots")
+            _validate_placement(current)
+        initial = current.environment == roots.root / ".venv"
+        generation = current.environment.parent
+        if initial:
+            if ("previous_state" in state or "previous_state_sha256" in state
+                    or current.platform.is_relative_to(releases)):
+                raise ValueError("Invalid initial workspace generation")
+        elif (generation.parent != releases or not generation.name.startswith(revision + "-")):
+            raise ValueError("Invalid workspace generation path")
+        if current != roots:
+            yield _physical_reference(roots.root, fingerprint)
+        if initial:
+            return
+        saved = generation / "previous.json"
+        expected = _predecessor_digest(state)
+        if state.get("previous_state") != str(saved) or expected is None:
+            raise ValueError("Missing bound workspace upgrade link")
+        raw = _generation_packet(saved)
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError("Workspace upgrade link mismatch")
+        state = _decode_generation(raw)
+        prior = state["roots"]
+        current = replace(roots, platform=Path(prior["platform"]), environment=Path(prior["environment"]))
 
 
 def _platform_check(roots: WorkspaceRoots, repository: str, revision: str) -> dict:
@@ -127,8 +288,15 @@ def _skill_names(roots: WorkspaceRoots, *, retro: bool = False) -> tuple[str, ..
     sources = roots.platform / ".github/skills"
     safe_directory(sources)
     saved = read_workspace_state(roots.root).get("installation", {}).get("skills", [])
-    # Historical pins may predate both new operator skills.
-    defaults = V2_SKILLS if any((sources / name).exists() for name in V2_SKILLS[3:]) else BASE_SKILLS
+    defaults = tuple(
+        name for name in V2_SKILLS
+        if name not in (UNIVERSE, FACTOR) or (sources / name).exists() or name in saved
+    )
+    # Repair and verification follow the pinned generation, never a new release by accident.
+    if not (sources / DISCOVERY).exists() and (sources / OLD_RESEARCH).exists():
+        defaults = ("prajna-data", OLD_RESEARCH, "prajna-define")
+        if any((sources / name).exists() for name in OPERATORS):
+            defaults += OPERATORS
     return (*defaults, RETRO) if retro or RETRO in saved else defaults
 
 
@@ -267,7 +435,7 @@ def initialize(args: argparse.Namespace) -> dict:
         strategies_root=args.strategies_root,
         data_root=args.data_root,
     )
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     if roots.environment.exists() and not (roots.environment / "pyvenv.cfg").is_file():
         raise ValueError(f"Path conflict: not a virtual environment: {roots.environment}")
     state = read_workspace_state(roots.root)
@@ -295,12 +463,15 @@ def initialize(args: argparse.Namespace) -> dict:
     strategies = _scan(roots)
     previous = state
     state, python = _install(roots, repository, revision, names, args.python)
-    for key in ("previous_state", "previous_strategies"):
+    for key in ("previous_state", "previous_state_sha256", "previous_strategies"):
         if key in previous:
             state[key] = previous[key]
     skills = _skill_links(roots, create=True, names=names)
     roots.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    roots.state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    with workspace_state_lock(roots):
+        if read_workspace_state(roots.root) != previous:
+            raise ValueError("Workspace state changed during installation")
+        atomic_write(roots.state_path, (json.dumps(state, indent=2, sort_keys=True) + "\n").encode())
     return {
         "status": "ready",
         "workspace": str(roots.root),
@@ -351,7 +522,7 @@ def _snapshots(roots: WorkspaceRoots) -> dict:
 
 def verify(args: argparse.Namespace) -> dict:
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state:
         raise ValueError(f"Workspace is not initialized: {roots.state_path}")
@@ -405,13 +576,14 @@ def verify(args: argparse.Namespace) -> dict:
         "workspace": str(roots.root),
         "roots": roots.to_json(),
         "checks": checks,
+        "grant_revocation": _grant_revocation_status(roots, state),
     }
 
 
 def repair(args: argparse.Namespace) -> dict:
     """Recover managed directories and links without reinstalling or rewriting state."""
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state:
         raise ValueError(f"Workspace is not initialized: {roots.state_path}; run init first")
@@ -429,11 +601,13 @@ def upgrade(args: argparse.Namespace) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
         raise ValueError("Upgrade requires a full lowercase 40-character commit SHA")
     roots = resolve_workspace(args.workspace)
-    _validate_roots(roots)
+    validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
     if not state or not state.get("installation"):
         raise ValueError(f"Missing installation evidence: {roots.state_path}")
-    before = roots.state_path.read_bytes()
+    before = _generation_packet(roots.state_path)
+    if _decode_generation(before) != state or state["roots"] != roots.to_json():
+        raise ValueError("Workspace state changed while preparing upgrade")
     repository = state["repository"]
     _platform_check(roots, repository, state["revision"])
     names, changes = registrations(roots, state, args.with_retro)
@@ -446,17 +620,19 @@ def upgrade(args: argparse.Namespace) -> dict:
         "from_revision": state["revision"],
         "to_revision": args.revision,
         "register": list(names),
-        "remove": [str(link) for link in changes if link.name == LEGACY],
+        "remove": [str(link) for link in changes if link.name in RETIRED_ROUTES],
+        "discovery": discovery_upgrade(roots, changes),
         "preserve": roots.to_json(),
         "new_generation_under": str(release_directory(roots)),
         "repair_storage": list(map(str, pending)),
         "strategies": strategies,
+        "grant_revocation": _grant_revocation_status(roots, state),
     }
     if not args.confirm:
         return receipt
     staged = stage(roots, args.revision)
     saved = staged.platform.parent / "previous.json"
-    saved.write_bytes(before)
+    atomic_write(saved, before)
     _run(["git", "clone", "--no-local", "--no-checkout", "--", repository, str(staged.platform)],
          cwd=roots.root)
     _git(staged.platform, "checkout", "--detach", args.revision)
@@ -464,6 +640,7 @@ def upgrade(args: argparse.Namespace) -> dict:
     _check_sources(staged.platform / ".github/skills", names)
     new, _ = _install(staged, repository, args.revision, names, args.python)
     new["previous_state"] = str(saved)
+    new["previous_state_sha256"] = hashlib.sha256(before).hexdigest()
     if edits:
         archive = saved.parent / "previous_strategies"
         for edit in edits:
@@ -473,10 +650,14 @@ def upgrade(args: argparse.Namespace) -> dict:
     private_storage(roots, repair=True)
     _snapshots(roots)
     after = (json.dumps(new, indent=2, sort_keys=True) + "\n").encode()
-    activate(roots, staged, changes, before, after, edits)
+    with workspace_state_lock(roots):
+        if _generation_packet(saved) != before:
+            raise ValueError("Previous setup snapshot changed before activation")
+        activate(roots, staged, changes, before, after, edits)
     return {
         **receipt, "status": "ready", "previous_state": str(saved),
         "roots": staged.to_json(), "python": str(staged.python),
+        "grant_revocation": _grant_revocation_status(staged, new),
     }
 
 

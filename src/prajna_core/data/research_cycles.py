@@ -22,13 +22,21 @@ def _directory(lake: Path, strategy_id: str) -> Path:
 
 def cycle_records(lake: Path, strategy_id: str) -> list[dict]:
     """Read the strategy's ordered operator index, not its market data or Validation ledger."""
+    return read_cycle_index(_directory(lake, strategy_id), strategy_id=strategy_id)
+
+
+def read_cycle_index(directory: Path, *, strategy_id: str | None = None, before_read=None) -> list[dict]:
+    """Check the sequence and content binding of a private cycle index."""
     records = []
-    for path in sorted(_directory(lake, strategy_id).glob("*.json")):
+    for path in sorted(directory.glob("*.json")):
         if path.is_symlink():
             raise ValueError("Unsafe research cycle link.")
+        if before_read is not None:
+            before_read()
         body = json.loads(path.read_bytes())
         identity = digest(body)
-        if (path.name != f"{len(records) + 1:08d}-{identity}.json" or body["strategy_id"] != strategy_id
+        if (path.name != f"{len(records) + 1:08d}-{identity}.json" or "cycle_id" in body
+                or (strategy_id is not None and body["strategy_id"] != strategy_id)
                 or body["previous_cycle_id"] != (records[-1]["cycle_id"] if records else None)):
             raise ValueError("Research cycle index differs from the original sequence.")
         records.append({"cycle_id": identity, **body})
@@ -44,8 +52,13 @@ def _partitions(data, record):
 
 def _overlap(data, records, projection):
     development, validation = _partitions(data, projection)
+    yield from validation_overlap(records, development, validation, lambda row: _partitions(data, row)[1])
+
+
+def validation_overlap(records, development, validation, previous_dates):
+    """Compare previous protected dates against both sides of the new cycle."""
     for previous in records:
-        _, prior = _partitions(data, previous)
+        prior = previous_dates(previous)
         if prior & (validation | development):
             yield {
                 "cycle_id": previous["cycle_id"], "dates": sorted(prior & validation),
@@ -85,10 +98,18 @@ def publish_cycle(lake, assembled, report, *, strategy_id, clock, cycle_request_
         "validation_overlap": list(_overlap(lake.parent, records, projection)),
         "build_id": build_id, "universe": universe, **projection,
     }
+    return {"cycle_action": "created", **append_cycle(_directory(lake, strategy_id), records, body)}
+
+
+def append_cycle(directory: Path, records: list[dict], body: dict, *, before_write=None) -> dict:
+    """Publish under the caller's market writer lock."""
     identity = digest(body)
-    path = _directory(lake, strategy_id) / f"{len(records) + 1:08d}-{identity}.json"
-    legacy_v1.write_text_atomic(path, canonical_json(body) + "\n", mode=0o600)
-    return {"cycle_id": identity, "cycle_action": "created", **body}
+    path = directory / f"{len(records) + 1:08d}-{identity}.json"
+    raw = canonical_json(body) + "\n"
+    if before_write is not None:
+        before_write()
+    legacy_v1.write_text_atomic(path, raw, mode=0o600)
+    return {"cycle_id": identity, **body}
 
 
 def resolve_projection(data, strategy_id, cycle_id, dev_snapshot):

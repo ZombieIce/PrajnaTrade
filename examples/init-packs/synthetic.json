@@ -1,0 +1,110 @@
+{
+  "schema": "pack-plan-v1",
+  "data_kind": "synthetic",
+  "packs": {
+    "daily": [
+      {
+        "scope_sha256": "b5aa7d3ce7592ad8a9443d182fd8b2b7f3cc2b20a70256db61304c0d52f65c20",
+        "sources": [
+          {
+            "source": "synthetic-daily",
+            "file": "daily.json",
+            "bytes": 1493,
+            "sha256": "544f3befccd2fd95ef419519f8dc788dd4b897cad2bf6d917696d069ca2a8abe"
+          }
+        ]
+      }
+    ],
+    "etf": [
+      {
+        "scope_sha256": "32d483a7948d939dd0af818bbef355b304037ee59d57d1322bc481403614bf49",
+        "sources": [
+          {
+            "source": "synthetic-etf",
+            "file": "etf.json",
+            "bytes": 1279,
+            "sha256": "e7fb9ded6558139da5b05f158fc7214a81dbf2a78c9ef914167e527898eb1d76"
+          }
+        ]
+      }
+    ],
+    "universe": [
+      {
+        "scope_sha256": "a27cf97242e8b8092964bb53878a48e2293bc5807715fc2991adb85bea4e8418",
+        "sources": [
+          {
+            "source": "synthetic-universe",
+            "file": "universe.json",
+            "bytes": 976,
+            "sha256": "2b50ccab6924a85218a20a2dab73aa4f7b4c406badd6430b5264b901543d195e"
+          }
+        ]
+      }
+    ],
+    "financial": [
+      {
+        "scope_sha256": "22d4cde22116c343ca530f11008ccc4734ed85efcf42829fe3a8130e521c15db",
+        "sources": [
+          {
+            "source": "synthetic-financial",
+            "file": "financial.json",
+            "bytes": 1118,
+            "sha256": "fb1646f3af764112972b429989f1b7efb7d2d07303077e30a54912e3f9e2bccb"
+          }
+        ]
+      }
+    ],
+    "industry": [
+      {
+        "scope_sha256": "2b9e48e4a5c45f83578218202b796a9789595bc73e735387694acc3883d9092e",
+        "sources": [
+          {
+            "source": "synthetic-industry",
+            "file": "industry.json",
+            "bytes": 837,
+            "sha256": "f38f5ca2deba76d480ab470dc23a3ccaa8b93b3bbb043d8694ed1bf707655703"
+          }
+        ]
+      }
+    ],
+    "index": [
+      {
+        "scope_sha256": "943aea2afabf9540d495738673f97796311e6af0df3a38f04aa40f8705fc2e64",
+        "sources": [
+          {
+            "source": "synthetic-index",
+            "file": "index.json",
+            "bytes": 842,
+            "sha256": "5150303b5d0f4ba597be517a5200c99ff3fcdc67d12f844aba209818dd45a764"
+          }
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "scope_sha256": "d458fa2c0acc9d713684a4d37a4f424b3b68266ab1ab91ed78204ab2d69b3234",
+        "sources": [
+          {
+            "source": "synthetic-actions",
+            "file": "actions.json",
+            "bytes": 821,
+            "sha256": "fe8942d95bc9eec7fb726116db66e5aa1305fbfcea3738f742dd5eebc371bf6a"
+          }
+        ]
+      }
+    ],
+    "nav": [
+      {
+        "scope_sha256": "8f0b868faa697779a4a5f071fbdd0867151c532d3731289e7912b2c41ae19a2c",
+        "sources": [
+          {
+            "source": "synthetic-nav",
+            "file": "nav.json",
+            "bytes": 800,
+            "sha256": "42014d7d2d229c599f63a58b731dd284e2df1c288a301f57dbbd03ee338671e1"
+          }
+        ]
+      }
+    ]
+  }
+}

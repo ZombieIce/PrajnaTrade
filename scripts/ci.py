@@ -1,0 +1,667 @@
+"""PrajnaTrade impact plan. No path, ref, or command is taken from PR text."""
+
+import argparse
+import ctypes
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# Fail closed on unknown event state. Roll back here after a full-CI review.
+ENABLE_L1 = True
+INTEGRATION = "codex/issue-218-v2"
+MAX_COLLECT_BYTES = 8 * 1024 * 1024
+COLLECTION_TIMEOUT_SECONDS = 120
+COLLECTION_TERM_GRACE_SECONDS = 0.2
+COLLECTION_REAP_SECONDS = 3
+
+# Closed map of leaves. Shared writers, engine, capabilities, installation,
+# contracts, policy, fixtures and everything unknown intentionally default full.
+GROUPS = {
+    "always": """
+        ci_plan import_boundaries discovery_workspace v2_data_contracts
+        v2_decision_contracts v2_strategy_contracts v2_shadow_contracts
+        ml4t_research ml4t_research_extra ml4t_decision_runtime_extra
+    """,
+    "acquisition": "v2_minimal_etf v2_acquire_daily v2_etf_handoff v2_standard_plan v2_standard_coordination",
+    "sources": """
+        v2_indicators v2_field_diagnostics v2_market_versions v2_historical_directory
+        v2_financials v2_capital v2_membership v2_daily_builds v2_sourced_packs v2_standard_selection
+        v2_standard_handoff
+        v2_action_publication v2_filing_publication v2_membership_publication v2_nav_publication
+        v2_universe v2_universe_plan v2_factor_market
+    """,
+    "universe": "v2_universe v2_universe_plan v2_membership v2_capital v2_factor_alignment",
+    "factors": """
+        v2_factor_alignment v2_factor_expression v2_factor_labels v2_factor_market
+        v2_factor_operator_coverage v2_factor_registry v2_factor_returns v2_factor_trend
+        v2_python_factor v2_decision_runtime
+    """,
+    "strategy": "v2_define_cli v2_strategy_registry v2_decision_runtime v2_discovery_scan",
+    "validation": """
+        v2_formal_validation v2_observed_validation v2_governance
+        v2_shadow_account v2_shadow_update v2_replay_worker
+    """,
+    "skills": "workspace_setup v2_define_cli v2_knowledge",
+    "docs": "v2_define_cli",
+}
+
+LEAVES = {
+    "README.md": "docs",
+    "README.zh-CN.md": "docs",
+    "src/prajna_core/data/indicators.py": "sources",
+    "tests/test_v2_indicators.py": "sources",
+    "tests/test_v2_universe.py": "universe",
+    "src/prajna_core/factor/trend.py": "factors",
+    "tests/test_v2_factor_trend.py": "factors",
+    "tests/test_v2_define_cli.py": "strategy",
+    "tests/test_v2_governance.py": "validation",
+}
+for skill, scope in {
+    "define": "strategy", "discovery": "strategy", "factor": "factors",
+    "universe": "universe", "data": "sources acquisition", "retro": "skills",
+    "validation": "validation", "shadow": "validation",
+}.items():
+    LEAVES[f".github/skills/prajna-{skill}/SKILL.md"] = f"skills {scope}"
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], encoding="utf-8")
+
+
+def plan():
+    base = os.getenv("CI_BASE", "")
+    head = os.getenv("CI_HEAD", "")
+    tested = os.getenv("GITHUB_SHA", "")
+    result = dict(base=base, head=head, tested=tested, eligible=False, execute="full",
+                  selected=["all"], omitted=[], changes={})
+    if os.getenv("CI_FORCE_FULL") != "false":
+        return dict(result, reason="full requested or ordinary PR not confirmed")
+    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != INTEGRATION:
+        return dict(result, reason="not an integration feature PR")
+    try:
+        if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
+            return dict(result, reason="missing candidate identity")
+        if git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
+            return dict(result, reason="checkout is not the exact merge pair")
+        git("merge-base", "--is-ancestor", base, head)
+        if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
+            return dict(result, reason="candidate differs from tested tree")
+        raw = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff",
+                  "--ignore-submodules=none", base, tested, "--")
+        parts = raw.split("\0")
+        if not raw or parts.pop() or len(parts) % 2:
+            return dict(result, reason="empty or incomplete diff")
+        changes = {}
+        for status, name in zip(parts[::2], parts[1::2], strict=True):
+            regular = status.startswith(":100644 100644 ") and status.endswith(" M")
+            changes[name] = LEAVES.get(name, "full") if regular else "full"
+        result["changes"] = changes
+        if "full" in changes.values():
+            return dict(result, reason="structural, high-risk or unknown change")
+        groups = {"always", *" ".join(changes.values()).split()}
+        selected = {f"tests/test_{name}.py" for group in groups for name in GROUPS[group].split()}
+        tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
+        inventory = {p for p in tests if Path(p).match("test_*.py")}
+        if not selected or not selected <= inventory:
+            return dict(result, reason="missing test mapping")
+        return dict(result, eligible=True, execute="selected" if ENABLE_L1 else "full",
+                    reason="mapped leaf" if ENABLE_L1 else "shadow only",
+                    selected=sorted(selected), omitted=sorted(inventory - selected))
+    except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
+        return dict(result, reason="incomplete baseline, graph, mapping or diff")
+
+
+def digest(values):
+    return hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()
+
+
+def verify_checkout(tested, *, after=False):
+    """Bind an exact receipt to actual source and index, not just a ref."""
+    root = Path.cwd().resolve()
+    try:
+        if (not re.fullmatch("[a-f0-9]{40}", tested)
+                or Path(git("rev-parse", "--show-toplevel").strip()).resolve() != root
+                or Path(__file__).resolve() != root / "scripts/ci.py"
+                or git("rev-parse", "HEAD").strip() != tested):
+            raise ValueError
+        git("diff-index", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none", tested, "--")
+        tracked = set()
+        for entry in git("ls-tree", "-rz", "--full-tree", tested).split("\0")[:-1]:
+            metadata, name = entry.split("\t", 1)
+            mode, kind, oid = metadata.split()
+            path = root / name
+            if path.parent.resolve() != path.parent or kind != "blob":
+                raise ValueError
+            actual = path.lstat().st_mode
+            if mode == "120000" and stat.S_ISLNK(actual):
+                raw = os.fsencode(path.readlink())
+            elif (mode in ("100644", "100755") and stat.S_ISREG(actual)
+                  and (mode == "100755") == bool(actual & stat.S_IXUSR)):
+                raw = path.read_bytes()
+            else:
+                raise ValueError
+            blob = b"blob " + str(len(raw)).encode() + b"\0" + raw
+            if hashlib.sha1(blob, usedforsecurity=False).hexdigest() != oid:
+                raise ValueError
+            tracked.add(name)
+        # Do not depend on repository, global or local ignore rules. These
+        # exact build/cache roots are outputs, never alternative source roots.
+        for name in git("ls-files", "--others", "-z", "--exclude=/.venv/", "--exclude=/build/",
+                        "--exclude=/.pytest_cache/", "--exclude=/.ruff_cache/").split("\0")[:-1]:
+            path = Path(name)
+            if (path.parent == Path("src/prajnatrade.egg-info") and path.name in {
+                "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt",
+                "requires.txt", "top_level.txt",
+            } and (root / path).is_file() and not (root / path).is_symlink()):
+                continue
+            if after and path.parent.name == "__pycache__" and path.suffix == ".pyc":
+                original = path.parent.parent / (path.name.partition(".")[0] + ".py")
+                if original.as_posix() in tracked and not (root / path).is_symlink():
+                    continue
+            raise ValueError
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        raise SystemExit("unverified checkout, index or test inputs; no exact CI evidence") from None
+
+
+def evidence(lane):
+    tested = os.getenv("GITHUB_SHA")
+    if tested:
+        if any(os.getenv(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH")):
+            raise SystemExit("overridden test inputs; no exact CI evidence")
+        verify_checkout(tested)
+    packages = [f"{d.name}=={d.version}" for d in importlib.metadata.distributions()]
+    return dict(
+        lane=lane, source_verified=bool(tested), run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+        workflow=os.getenv("GITHUB_WORKFLOW_SHA"), workflow_ref=os.getenv("GITHUB_WORKFLOW_REF"),
+        workflow_files=digest([hashlib.sha256(path.read_bytes()).hexdigest()
+                               for path in Path(".github/workflows").glob("*.yml")]),
+        os=os.getenv("RUNNER_OS"),
+        arch=os.getenv("RUNNER_ARCH"), image=os.getenv("ImageVersion"),
+        python=sys.version, packages_sha256=digest(packages),
+    )
+
+
+# A mixed module has obligations on BOTH lane families. Changes in marker
+# ownership require explicit review, not inference from a potentially empty run.
+MAC_ONLY = {"v2_observed_validation", "v2_replay_worker", "v2_shadow_update"}
+MIXED = {"discovery_workspace", "v2_acquire_daily", "v2_decision_runtime", "v2_discovery_scan",
+         "v2_formal_validation", "v2_python_factor", "v2_shadow_account",
+         "v2_strategy_registry", "workspace_setup"}
+EXTRAS = {"ml4t_research_extra", "ml4t_decision_runtime_extra"}
+LINUX_SKIPS = {
+    ("tests.test_v2_strategy_registry::test_sandbox_install_failure_never_imports_package",
+     "macOS bootstrap failure simulation"),
+    ("tests.test_v2_python_factor::test_wrong_dependency_closure_and_changed_payload_cannot_start_worker",
+     "macOS restricted Discovery required"),
+}
+
+
+MISSING_ML4T = "Skipped: could not import 'ml4t.backtest': No module named 'ml4t'"
+SKIP_REASONS = {
+    "could not import 'baostock': No module named 'baostock'": "missing_baostock",
+    "macOS restricted Discovery required": "macos_discovery",
+    "macOS bootstrap failure simulation": "macos_bootstrap",
+    "Set PRAJNATRADE_TEST_LEGACY_ETF_SRC to src/ from 2bd3dcf, bcf337f, or c5c0517.": "legacy_source",
+    "runner image 'prajnatrade-issue27-runner:local' is not built": "docker_image",
+    "docker CLI is not installed": "docker_cli",
+    "Docker/Colima daemon is unavailable": "docker_daemon",
+}
+
+
+def skip_detail(skip):
+    """Telemetry only. Never copy runner paths, free text or arbitrary types."""
+    kind = skip.get("type")
+    if kind == "pytest.skip":
+        return kind, SKIP_REASONS.get(skip.get("message"), "unknown")
+    if kind is None and skip.get("message") == "collection skipped":
+        missing = (skip.text or "").endswith(f', "{MISSING_ML4T}")')
+        return "untyped", "missing_ml4t" if missing else "unknown"
+    return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
+
+
+def stop_collection(process):
+    # This PID is the leader of our new session and has not been reaped.
+    # Keep it reserved until both group signals have been sent.
+    def signal_group(sig):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    try:
+        try:
+            signal_group(signal.SIGTERM)
+        except PermissionError:
+            pass  # Still attempt the hard stop and verify the outcome.
+        time.sleep(COLLECTION_TERM_GRACE_SECONDS)
+    finally:
+        kill_denied = False
+        try:
+            signal_group(signal.SIGKILL)
+        except PermissionError:
+            # Darwin can deny signaling a group containing only an unreaped
+            # exited leader. Treat the denial as benign only if it is gone.
+            kill_denied = True
+        finally:
+            try:
+                process.wait(timeout=COLLECTION_REAP_SECONDS)
+            except subprocess.TimeoutExpired:
+                raise SystemExit("could not reap mapped pytest collection; no coverage receipt") from None
+        if kill_denied:
+            error = "could not verify mapped pytest collection stopped; no coverage receipt"
+            try:
+                os.killpg(process.pid, 0)  # Existence check only; never signal after reaping.
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                raise SystemExit(error) from None
+            else:
+                raise SystemExit(error)
+
+
+def darwin_waitid():
+    # CPython on macOS does not expose waitid(). Use Apple's public
+    # siginfo_t ABI (sys/signal.h) so WNOWAIT leaves our child PID reserved.
+    class Siginfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int) for name in ("signo", "error", "code", "pid")] + [
+            ("uid", ctypes.c_uint), ("status", ctypes.c_int), ("addr", ctypes.c_void_p),
+            ("value", ctypes.c_void_p), ("band", ctypes.c_long), ("reserved", ctypes.c_ulong * 7),
+        ]
+
+    libc_waitid = ctypes.CDLL(None, use_errno=True).waitid
+    libc_waitid.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.POINTER(Siginfo), ctypes.c_int)
+    libc_waitid.restype = ctypes.c_int
+
+    def observe(pid, options):
+        info = Siginfo()
+        if libc_waitid(os.P_PID, pid, ctypes.byref(info), options) != 0:
+            raise OSError(ctypes.get_errno(), "unavailable Darwin waitid")
+        return info.pid
+
+    return observe
+
+
+def wait_for_unreaped_leader(pid, remaining):
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    mac_observe = darwin_waitid() if sys.platform == "darwin" else None
+    while True:
+        remaining()
+        if mac_observe is not None:
+            observed = mac_observe(pid, flags)
+        else:
+            info = os.waitid(os.P_PID, pid, flags)
+            observed = info.si_pid if info else 0
+        if observed == pid:
+            return
+        if observed != 0:
+            raise ChildProcessError("unexpected mapped pytest collection leader")
+        time.sleep(min(0.02, remaining()))
+
+
+def verify_collection_group(pid, remaining):
+    # The exited leader is still unreaped, so this PGID cannot be reassigned.
+    # Query only its group; never expose or operate on returned foreign PIDs.
+    error = "could not verify mapped pytest collection group; no coverage receipt"
+    survivor = "mapped pytest collection left a process in its group; no coverage receipt"
+    if sys.platform == "darwin":
+        group = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpgrppids
+        group.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        group.restype = ctypes.c_int
+        pids = (ctypes.c_int * 2)()  # At most two IDs needed to reject any extra.
+        remaining()
+        count = group(pid, pids, ctypes.sizeof(pids))
+        if count > 1:
+            raise SystemExit(survivor)
+        if count != 1 or pids[0] != pid:
+            raise SystemExit(error)
+        return
+
+    def pgrep(option):
+        # procps includes the unreaped leader. Limit output to a count or
+        # one known member, not a table or arbitrary process text.
+        try:
+            result = subprocess.run(["/usr/bin/pgrep", option, "-g", str(pid), ".*"],
+                                    check=False, env={"LC_ALL": "C"}, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=min(2, remaining()))
+        except subprocess.TimeoutExpired:
+            raise SystemExit(error) from None
+        value = result.stdout.strip()
+        if result.returncode or not re.fullmatch(rb"[0-9]{1,10}", value):
+            raise SystemExit(error)
+        return int(value)
+
+    count = pgrep("-c")
+    if count > 1:
+        raise SystemExit(survivor)
+    if count != 1 or pgrep("-n") != pid:
+        raise SystemExit(error)
+
+
+def collect_stdout(argv, env):
+    # A default SIGCHLD handler keeps the unreaped leader's PID from being
+    # reused before cleanup. Never fall back to signaling our own group.
+    if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
+    deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
+    payload = bytearray()
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+        return seconds
+
+    process = subprocess.Popen(argv, env=env, start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with selectors.DefaultSelector() as selector:
+            fd = process.stdout.fileno()
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                if not selector.select(remaining()):
+                    raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+                block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
+                if not block:
+                    break
+                if len(payload) + len(block) > MAX_COLLECT_BYTES:
+                    raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
+                payload.extend(block)
+        wait_for_unreaped_leader(process.pid, remaining)
+        verify_collection_group(process.pid, remaining)
+    except ChildProcessError:
+        # Lost wait ownership; do not signal a PID that may have been reaped.
+        raise SystemExit("lost mapped pytest collection ownership; no coverage receipt") from None
+    except BaseException:
+        stop_collection(process)
+        raise
+    finally:
+        process.stdout.close()
+    # The exited child's group has been checked. No cleanup signals are
+    # possible past this point, including even an interrupted final reap.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        return process.wait(timeout=COLLECTION_REAP_SECONDS), payload
+    except subprocess.TimeoutExpired:
+        raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def pytest_probe(argv, env, *, phase, report=None):
+    # The child transcript is not evidence. It can contain item names,
+    # parameter values, arbitrary warnings/tracebacks, and duration rows.
+    # Only collect stdout privately because it carries the expected IDs.
+    ordered = [("--junitxml=<temporary>" if report is not None and arg == f"--junitxml={report}" else arg)
+               for arg in argv]
+    command = json.dumps({"argv": ordered, "python": sys.executable}, separators=(",", ":"))
+    print(json.dumps({"pytest_phase": phase, "argv_sha256": hashlib.sha256(command.encode()).hexdigest()}),
+          flush=True)
+    started = time.monotonic()
+    collected = None
+    try:
+        if phase == "collect":
+            code, collected = collect_stdout(argv, env)
+        else:
+            code = subprocess.run(argv, env=env, check=False,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except (AttributeError, OSError):
+        raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
+    except KeyboardInterrupt:
+        print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)
+        raise SystemExit(130) from None
+    print(json.dumps({"pytest_phase": phase, "pytest_exit": code,
+                      "elapsed_ms": round((time.monotonic() - started) * 1000)}), flush=True)
+    if collected is not None and code == 0:
+        if not collected.endswith(b"\n"):
+            raise SystemExit("incomplete mapped pytest collection; no coverage receipt")
+        try:
+            return code, collected.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SystemExit("unreadable mapped pytest collection; no coverage receipt") from None
+    return code, ""
+
+
+def expected_cases(lane, marker, selected):
+    """Collect separately, so the execution cannot certify its own omissions."""
+    names = {Path(path).stem.removeprefix("test_") for path in selected}
+    required = names & (MAC_ONLY | MIXED) if lane == "mac" else names - MAC_ONLY
+    optional = set()
+    if lane != "ml4t" and importlib.util.find_spec("ml4t") is None:
+        optional = names & EXTRAS
+        required -= optional
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    if lane == "ml4t":
+        env.update(PYTHONPATH="src", PYTHONDONTWRITEBYTECODE="1")
+    code, expected_output = pytest_probe([sys.executable, "-m", "pytest", "--collect-only", "--color=no",
+                                          "-q", "-m", marker, *selected], env, phase="collect")
+    if code:
+        raise SystemExit("mapped pytest collection failed; no coverage receipt")
+    modules = {f"tests/test_{name}.py": f"tests.test_{name}" for name in names}
+    ids = []
+    for line in expected_output.splitlines():
+        path, _, test = line.partition("::")
+        if path in modules and test:
+            ids.append(f"{modules[path]}::{test}")
+    counts = re.findall(
+        r"^(\d+)(?:/\d+)? tests? collected(?: \([^\r\n]*\))? in \d+(?:\.\d+)?s(?: \(\d+:[0-5]\d:[0-5]\d\))?\r?$",
+        expected_output, flags=re.MULTILINE,
+    )
+    if len(counts) != 1 or counts[0] != str(len(ids)):
+        raise SystemExit("incomplete or inconsistent mapped pytest collection; no coverage receipt")
+    collected = {name.partition("::")[0] for name in ids}
+    missing = {f"tests.test_{name}" for name in required} - collected
+    if missing or not ids or len(ids) != len(set(ids)):
+        raise SystemExit(f"empty, missing or duplicate mapped tests: {sorted(missing)}")
+    return set(modules.values()), ids, {f"::tests.test_{name}" for name in optional}
+
+
+def verify_mapped_cases(lane, scope, cases, *, subset):
+    modules, expected, optional = scope
+    actual = []
+    exempt = []
+    passed_modules = set()
+    for case in cases:
+        module = case.get("classname", "")
+        name = module + "::" + case.get("name", "")
+        if not subset and (module or case.get("name")) not in modules:
+            continue  # A shadow full run also executes the unselected files.
+        skip = case.find("skipped")
+        if skip is not None:
+            if (name in optional and skip.get("message") == "collection skipped"
+                    and (skip.text or "").endswith(f', "{MISSING_ML4T}")')):
+                exempt.append(name)
+                continue
+            if not (lane in {"fast", "ml4t"} and sys.platform == "linux"
+                    and skip.get("type") == "pytest.skip"
+                    and (name, skip.get("message")) in LINUX_SKIPS):
+                raise SystemExit("unexpected mapped skip")
+        else:
+            passed_modules.add(module)
+        actual.append(name)
+    if sorted(actual) != sorted(expected) or sorted(exempt) != sorted(optional):
+        raise SystemExit("missing, extra or duplicated mapped case evidence "
+                         f"(expected {len(expected)} items and {len(optional)} collection skips; "
+                         f"observed {len(actual)} items and {len(exempt)} collection skips)")
+    untested = {name.partition("::")[0] for name in expected} - passed_modules
+    if untested:
+        raise SystemExit(f"entirely skipped mapped modules: {sorted(untested)}")
+    print(json.dumps(dict(mapped_ids_sha256=digest(expected), mapped=len(expected),
+                          optional_collection_skips=exempt)), flush=True)
+
+
+# Only audited public fixtures may expose a skipped ID in a receipt. This is
+# independent of the observed reason and does not authorize a mapped skip.
+PUBLIC_SKIPS = {name for name, _ in LINUX_SKIPS} | {
+    "tests.test_container_executor::test_schema_v2_protected_and_shadow_stages_run_frozen_python_in_the_container",
+    "tests.test_container_executor::test_real_container_strategy_runs_discovery_and_records_boundary",
+    "tests.test_container_executor::test_container_cannot_read_a_host_sentinel_or_open_a_network_socket",
+    "tests.test_container_executor::test_trusted_side_rejects_invalid_container_weights",
+} | {
+    "tests.test_legacy_etf_artifacts_cli::test_historical_etf_artifacts_continue_on_current_cli"
+    f"[{policy}-{stage}]"
+    for policy in ("carry-forward", "strict-close")
+    for stage in ("discovery-replay", "formal-and-shadow")
+}
+
+
+# Non-isolation cases use pytest.importorskip inside the test, not at collection.
+# A missing optional extra must account for every case but cannot pass any of them.
+SDK_MODULE = "tests.test_v2_shared_pinned_sdk"
+SDK_CASES = {
+    f"{SDK_MODULE}::test_pinned_sdk_actual_operations_use_governed_transport_without_network[{params}]"
+    for params in (
+        "login-socket_timeout-0-login",
+        "query_trade_dates-socket_timeout-1-query_trade_dates",
+        "query_stock_basic-socket_timeout-2-query_stock_basic",
+        "continuation-socket_timeout-3-query_stock_basic",
+        "query_daily_history_k_AStock-socket_timeout-3-query_daily_history_k_AStock",
+        "logout-socket_timeout-4-logout",
+        "deadline_at_receive-timeout-1-query_trade_dates",
+        "extra_send-source_query_bound-1-query_trade_dates",
+        "login_policy-source_policy_stop-0-login",
+        "logout_policy-source_policy_stop-4-logout",
+        "None-None-4-logout",
+    )
+}
+
+
+def sdk_expectation(lane, paths):
+    path = "tests/test_v2_shared_pinned_sdk.py"
+    in_scope = path in paths if paths else Path(path).is_file()
+    if lane not in {"fast", "ml4t"} or not in_scope:
+        return None
+    present = importlib.util.find_spec("baostock") is not None
+    try:
+        version = importlib.metadata.version("baostock")
+    except importlib.metadata.PackageNotFoundError:
+        if not present:
+            return "missing"
+    else:
+        if present and version == "0.9.4":
+            return "installed"
+    raise SystemExit("inconsistent or unpinned optional SDK installation")
+
+
+def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
+    allowed = set(PUBLIC_SKIPS) if lane in {"fast", "ml4t"} else set()
+    sdk_passed = {name for name in passing if name.startswith(SDK_MODULE + "::")}
+    if sdk_passed != (SDK_CASES if sdk == "installed" else set()):
+        raise SystemExit("unexpected or incomplete SDK pass evidence")
+    if sdk == "missing" and lane in {"fast", "ml4t"}:
+        if (not SDK_CASES.issubset(skipped) or len(details) != len(skipped)
+                or any(detail != ("pytest.skip", "missing_baostock")
+                       for name, detail in zip(skipped, details, strict=True) if name in SDK_CASES)):
+            raise SystemExit("unexpected or incomplete SDK skip evidence")
+        allowed.update(SDK_CASES)
+    if lane in {"fast", "mac"}:
+        allowed.update(f"::tests.test_{name}" for name in EXTRAS)
+    if len(skipped) != len(set(skipped)) or not set(skipped) <= allowed:
+        raise SystemExit("unsafe skip evidence for mapped or full run")
+    if (len(passing) != len(set(passing)) or not set(passing).isdisjoint(skipped)
+            or any(not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*::test_\w+(?:\[.*\])?", name)
+                   for name in passing)):
+        raise SystemExit("unsafe passed test identities")
+
+
+def checked_cases(report, code, lane, sdk=None):
+    if not report.is_file():
+        print("missing pytest report; no coverage receipt", file=sys.stderr)
+        raise SystemExit(code or 1)
+    try:
+        cases = ET.parse(report).findall(".//testcase")
+    except (OSError, ET.ParseError, LookupError, ValueError):
+        print("unreadable pytest report; no coverage receipt", file=sys.stderr)
+        raise SystemExit(code or 1) from None
+    passing = []
+    skipped = []
+    details = []
+    for case in cases:
+        name = case.get("classname", "") + "::" + case.get("name", "")
+        if case.find("failure") is not None or case.find("error") is not None:
+            failed = hashlib.sha256(name.encode()).hexdigest()
+            print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
+                  "no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1)
+        skip = case.find("skipped")
+        if skip is None:
+            passing.append(name)
+        else:
+            skipped.append(name)
+            details.append(skip_detail(skip))
+    if code:
+        raise SystemExit(code)
+    if not passing:
+        raise SystemExit("no passing tests")
+    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
+    return cases, passing, skipped, details
+
+
+def run_tests(lane, decision):
+    paths = decision["selected"] if decision["execute"] == "selected" else []
+    marker = "isolation" if lane == "mac" else "not isolation"
+    sdk = sdk_expectation(lane, paths)
+    audit = paths or (decision["selected"] if decision.get("eligible") else [])
+    if audit:
+        scope = expected_cases(lane, marker, audit)
+    if lane == "ml4t":
+        # Keep the deployed fast entry byte-identical. The explicit probe uses
+        # the existing pytest passthrough so JUnit and paths are not discarded.
+        workers = os.getenv("PYTEST_WORKERS", "auto")
+        command = ["scripts/test.sh", "-q", "-m", marker]
+        if workers != "0":
+            command.extend(("-n", workers, "--dist", "worksteal"))
+    else:
+        command = [sys.executable, "-m", "pytest", "-m", marker, "-n", "auto",
+                   "--dist", "worksteal", "-q", "--durations=25"]
+        if lane == "mac":
+            command.append("--maxprocesses=4")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    if lane == "ml4t":
+        env["PYTHON"] = sys.executable
+    with tempfile.TemporaryDirectory() as directory:
+        report = Path(directory) / "report.xml"
+        code, _ = pytest_probe([*command, f"--junitxml={report}", *paths], env, phase="run", report=report)
+        cases, passing, skipped, details = checked_cases(report, code, lane, sdk)
+    if audit:
+        verify_mapped_cases(lane, scope, cases, subset=bool(paths))
+    # A green job must exercise its distinguishing boundary, even on small PRs.
+    required = {"fast": {"test_import_boundaries"}, "mac": {"test_discovery_workspace"},
+                "ml4t": {"test_ml4t_research_extra", "test_ml4t_decision_runtime_extra"}}[lane]
+    modules = {name.split("::")[0].split(".")[-1] for name in passing}
+    if not required <= modules or any(name.split("::")[0].split(".")[-1] in required
+                                      for name in skipped):
+        raise SystemExit("missing or skipped required lane probes")
+    if tested := os.getenv("GITHUB_SHA"):
+        verify_checkout(tested, after=True)
+    print(json.dumps(dict(passed=len(passing), passed_ids_sha256=digest(passing),
+                          skipped=skipped, skip_details=details)), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("lane", choices=["plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    lane = parser.parse_args().lane
+    decision = plan()
+    if lane == "plan":
+        print(json.dumps(decision, sort_keys=True))
+        return
+    print(json.dumps({**decision, **evidence(lane)}, sort_keys=True), flush=True)
+    if lane in ("fast", "mac", "ml4t"):
+        run_tests(lane, decision)
+
+
+if __name__ == "__main__":
+    main()

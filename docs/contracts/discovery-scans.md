@@ -5,15 +5,15 @@ Use the external workspace. Select **one** verified Discovery projection with
 [threshold example](../../examples/threshold/decision.py):
 
 ```bash
-prajna-data discover --strategy etf_daily --run levels --cycle "$CYCLE" \
+prajna-discovery run --strategy etf_daily --run levels --cycle "$CYCLE" \
   --grid '{"threshold_pct":[5,10,15,20]}' \
   --names pct5_rebalance pct10_rebalance pct15_rebalance pct20_rebalance --preview
-prajna-data discover --strategy etf_daily --run levels --cycle "$CYCLE" \
+prajna-discovery run --strategy etf_daily --run levels --cycle "$CYCLE" \
   --grid '{"threshold_pct":[5,10,15,20]}' \
   --names pct5_rebalance pct10_rebalance pct15_rebalance pct20_rebalance
-prajna-data discover --strategy etf_daily --run sweep --cycle "$CYCLE" \
+prajna-discovery run --strategy etf_daily --run sweep --cycle "$CYCLE" \
   --grid '{"threshold_pct":{"start":2,"stop":20,"step":2}}'
-prajna-data runs --strategy etf_daily --variant pct15_rebalance
+prajna-discovery runs --strategy etf_daily --variant pct15_rebalance
 ```
 
 Each axis is a list of distinct JSON values or an inclusive integer range
@@ -72,15 +72,15 @@ For a synthetic 100-combination launch in the external workspace:
 
 ```bash
 GRID='{"threshold_pct":{"start":1,"stop":100,"step":1}}'
-prajna-data discover --strategy etf_daily --run hundred --cycle "$CYCLE" \
+prajna-discovery run --strategy etf_daily --run hundred --cycle "$CYCLE" \
   --grid "$GRID" --jobs 2 --max-variants 70
 # From a separate session, locate the batch or inspect it in flight.
-prajna-data progress --batches
-prajna-data progress --batch hundred
+prajna-discovery progress --batches
+prajna-discovery progress --batch hundred
 # Optional while running only:
-prajna-data cancel --batch hundred
+prajna-discovery cancel --batch hundred
 # Restore the original strategy, locked environment, grid, names, cycle and policy.
-prajna-data discover --strategy etf_daily --run hundred --cycle "$CYCLE" \
+prajna-discovery run --strategy etf_daily --run hundred --cycle "$CYCLE" \
   --grid "$GRID" --resume --jobs 2
 ```
 

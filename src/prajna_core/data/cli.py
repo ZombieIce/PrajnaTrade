@@ -25,6 +25,16 @@ EXIT_CODES = {
 }
 
 
+class _SingleSourceOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "specify only once; multiple sources cannot be combined")
+        setattr(namespace, self.dest, values)
+
+
+SingleSourceOption = _SingleSourceOption
+
+
 def _package(roots, strategy_id: str):
     from prajna_core.registry.packages import load_package, strategies_root
 
@@ -302,10 +312,66 @@ def _discover(roots, args) -> dict:
         }
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
+def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
+    if discovery_only:
+        parser = argparse.ArgumentParser(
+            prog="prajna-discovery", description="Compare strategies on Discovery data or resume an existing scan."
+        )
+    else:
+        parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, text in (("plan", "Preview automatic history; no writes or fetches"),
+    if discovery_only:
+        comparison = commands.add_parser("etf-thresholds", allow_abbrev=False,
+                                         help="Compare fixed thresholds on an authorized synthetic ETF cycle")
+        comparison.add_argument("--workspace", action=SingleSourceOption)
+        for key in ("strategy", "name", "cycle", "research-grant"):
+            comparison.add_argument("--" + key, required=True, action=SingleSourceOption)
+        comparison.add_argument("--l3-price-replay", action="store_true",
+                                help="Opt into authorized BaoStock L3 paper pricing; never confirmed fills")
+        comparison.add_argument("--run", action=SingleSourceOption, help="Store a named trial privately")
+        restore = comparison.add_mutually_exclusive_group()
+        restore.add_argument("--resume", action="store_true", help="Reopen the exact named, authorized trial")
+        restore.add_argument("--export", action="store_true", help="Print only the authorized aggregate report")
+    if not discovery_only:
+        from prajna_core.data.field_catalog import PACKAGES, PURPOSES
+
+        financials = commands.add_parser("financials", help="Check licensed ordinary-company filings offline")
+        financials.add_argument("--sample", required=True, type=Path)
+        financials.add_argument("--sha256", help="Independent sample digest (required outside synthetic)")
+        financials.add_argument("--period", required=True, help="Exact report end, YYYY-MM-DD")
+        financials.add_argument("--as-of", required=True, help="ISO timestamp with timezone")
+        financials.add_argument("--symbols", nargs="+")
+        financials.add_argument("--company", choices=("consolidated", "parent"), default="consolidated")
+        financials.add_argument("--flow", choices=("ytd", "quarter"), default="ytd")
+        financials.add_argument("--fields", nargs="+")
+        financials.add_argument("--purpose", choices=("decision", "forward", "review"), default="decision")
+        financials.add_argument("--delay-sessions", type=int, default=0)
+        calendar = commands.add_parser("calendar", help="Preview synthetic exchange sessions offline")
+        calendar.add_argument("--sample", type=Path, required=True, help="Local synthetic calendar JSON")
+        calendar.add_argument("--as-of", required=True, help="Settlement clock: ISO timestamp with timezone")
+    for name, text in (("diagnose", "Inspect daily market fields offline"),
+                       ("acquire-daily", "Plan or collect a bounded free daily source shard"),
+                       ("init-packs", "Initialize licensed Standard, Full or selected market packages"),
+                       ("update-jobs", "Inspect, cancel or wake shared market updates"),
+                       ("update-packs", "Catch up and audit one pinned package with a licensed catalog"),
+                       ("import-daily", "Validate and publish a licensed local daily JSON package"),
+                       ("directory", "Inspect historical main-board membership and status on one open day"),
+                       ("import-membership", "Pin licensed whole-roster and industry snapshots"),
+                       ("membership", "Intersect a historical index or classification with the main board"),
+                       ("build-daily", "Pin an operator read list over a daily version or an ETF handoff"),
+                       ("read-build", "Read an operator daily Build or a narrower selection"),
+                       ("cycle-daily", "Freeze a named research cycle over a daily Build"),
+                       ("project-daily", "Issue only the frozen Discovery rows of a named cycle"),
+                       ("recalculate-daily", "Compare a revision against frozen Discovery inputs"),
+                       ("revision-impact", "Trace a completed market update to pinned Builds and daily cycles"),
+                       ("indicators", "Explain public indicator formulas and dated inputs (operator only)"),
+                       ("capital", "Reconstruct market cap from known share events and unadjusted closes"),
+                       ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
+                       ("version", "Verify one pinned market data version offline"),
+                       ("etf-history", "Sync or inspect the three private daily ETF histories"),
+                       ("minimal-etf", "Acquire selected ETFs by date, import one package or inspect a pinned version"),
+                       ("storage", "Inspect and maintain private daily market storage offline"),
+                       ("plan", "Preview automatic history; no writes or fetches"),
                        ("prepare", "Prepare a locked, offline strategy compute environment"),
                        ("sync", "Acquire, grade and slice automatic history"),
                        ("runs", "Find completed research by strategy, variant, cycle or run"),
@@ -314,11 +380,234 @@ def main(argv: list[str] | None = None) -> int:
                        ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
+                       ("authorize-etf-research", "Issue a workspace-local ETF research grant"),
+                       ("revoke-etf-research", "Revoke a workspace-local ETF research grant"),
                        ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
-        command = commands.add_parser(name, help=text)
-        command.add_argument("--workspace", help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
-        command.add_argument("--strategies-root", help="External Strategy Workspace override")
-        command.add_argument("--data-root", help="Trusted data root override (outside Git)")
+        if discovery_only:
+            if name not in {"discover", "runs", "progress", "cancel"}:
+                continue
+            if name == "progress":
+                text = "List or inspect Discovery batches"
+            elif name == "cancel":
+                text = "Request a Discovery batch stop"
+        route = "run" if discovery_only and name == "discover" else name
+        command = commands.add_parser(route, help=text)
+        command.set_defaults(command=name)
+        protected_options = {"etf-history", "acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
+                             "revision-impact", "recalculate-daily", "storage", "init-packs", "update-packs", "update-jobs",
+                             "actions-daily", "directory", "capital", "indicators", "authorize-etf-research",
+                             "revoke-etf-research"}
+        root_option = _SingleSourceOption if name in protected_options else "store"
+        command.add_argument("--workspace", action=root_option,
+                             help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
+        command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
+        command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "etf-history":
+            from prajna_core.data.etf_history import add_options
+
+            add_options(command, root_option)
+            continue
+        if name == "acquire-daily":
+            from prajna_core.data.acquisition import add_options
+
+            add_options(command, root_option)
+            continue
+        if name == "diagnose":
+            command.allow_abbrev = False
+            evidence = command.add_mutually_exclusive_group()
+            evidence.add_argument("--sample", type=Path, action=root_option, help="Synthetic field evidence JSON")
+            evidence.add_argument("--action-version", action=root_option, help="Single action response review only")
+            evidence.add_argument("--nav-version", action=root_option, help="Reported unit NAV review only")
+            evidence.add_argument("--filing-version", action=root_option, help="Original filing history review only")
+            evidence.add_argument("--membership-version", action=root_option, help="Whole snapshot review only")
+            evidence.add_argument("--event-version", action=root_option, help="Pinned original share events, review only")
+            evidence.add_argument("--version", action=root_option, help="Pinned Market Data Version (requires --symbols)")
+            command.add_argument("--fields", nargs="+", action=root_option, help="Specific field names")
+            command.add_argument("--package", choices=tuple(PACKAGES), action=root_option)
+            command.add_argument("--symbols", nargs="+", action=root_option)
+            command.add_argument("--purpose", choices=PURPOSES, action=root_option)
+            command.add_argument("--start", action=root_option, help="First date, YYYY-MM-DD (requires --end)")
+            command.add_argument("--end", action=root_option, help="Last date, YYYY-MM-DD (requires --start)")
+            continue
+        if name == "import-membership":
+            command.allow_abbrev = False
+            command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
+            command.add_argument("--sha256", required=True, action=_SingleSourceOption)
+            continue
+        if name in {"directory", "membership", "capital", "indicators"}:
+            if name == "membership":
+                command.add_argument("--snapshots", required=True, action=_SingleSourceOption)
+                command.add_argument("--series", required=True, action=_SingleSourceOption)
+                command.add_argument("--purpose", choices=("decision", "review"), action=_SingleSourceOption)
+                command.add_argument("--max-age-days", type=int, action=_SingleSourceOption)
+            command.allow_abbrev = False
+            for option in ("--version", "--date", "--as-of"):
+                command.add_argument(option, required=True, action=_SingleSourceOption)
+            if name == "indicators":
+                command.add_argument("--assess-use", choices=("decision", "forward"), action=_SingleSourceOption)
+                command.add_argument("--fields", nargs="+", action=_SingleSourceOption,
+                                     help="Distinct public formulas; default all")
+                command.add_argument("--filings", type=Path, action=_SingleSourceOption)
+                command.add_argument("--filings-sha256", action=_SingleSourceOption)
+                command.add_argument("--period", action=_SingleSourceOption, help="Exact filing period end")
+                command.add_argument("--delay-sessions", type=int, action=_SingleSourceOption)
+            if name in {"capital", "indicators"}:
+                command.add_argument("--reported-version", action=_SingleSourceOption,
+                                     help="Review only: compare a reported universe snapshot, never fill gaps")
+                command.add_argument("--file", type=Path, required=True, action=_SingleSourceOption)
+                command.add_argument("--sha256", required=True, action=_SingleSourceOption)
+            continue
+        if name == "update-jobs":
+            command.allow_abbrev = False
+            command.add_argument("operation", choices=("wake", "status", "cancel", "resume", "list"))
+            command.add_argument("--subscription", action=_SingleSourceOption)
+            command.add_argument("--limit", type=int, action=_SingleSourceOption, help="Jobs per wake (1 to 8)")
+            continue
+        if name == "storage":
+            command.allow_abbrev = False
+            command.add_argument("operation", choices=("space", "backup", "restore", "migrate", "cleanup"))
+            command.add_argument("--to", action=_SingleSourceOption, type=Path, help="New private data root")
+            command.add_argument("--from", dest="archive", action=_SingleSourceOption, type=Path, help="Backup root")
+            command.add_argument("--sha256", action=_SingleSourceOption, help="Independent backup snapshot digest")
+            continue
+        if name in {"init-packs", "update-packs"}:
+            from prajna_core.data.init_packs import FULL
+
+            command.allow_abbrev = False
+            if name == "init-packs":
+                from prajna_core.data.sourced_packs import add_options
+
+                add_options(command, _SingleSourceOption)
+            else:
+                from prajna_core.data.etf_increment import add_options
+
+                add_options(command, _SingleSourceOption)
+            command.add_argument("--collector-port", type=int, action=_SingleSourceOption,
+                                 help="Opt in to an independent collector on 127.0.0.1")
+            command.add_argument("--timeout", type=float, action=_SingleSourceOption,
+                                 help="Seconds per collector transfer (0.1 to 30; default 5)")
+            if name == "update-packs":
+                command.add_argument("--base", required=True, action=_SingleSourceOption, help="Pinned version ID")
+                command.add_argument("--as-of", required=True, action=_SingleSourceOption, help="ISO with timezone")
+                command.add_argument("--pack", required=True, choices=FULL, action=_SingleSourceOption)
+                audit = command.add_mutually_exclusive_group()
+                audit.add_argument("--monthly", action="store_true", help="Expand prior sample to 20 sessions")
+                audit.add_argument("--recheck", nargs=2, action=_SingleSourceOption, metavar=("START", "END"),
+                                   help="Audit an inclusive historical interval only")
+                trigger = command.add_mutually_exclusive_group()
+                trigger.add_argument("--trigger", action=_SingleSourceOption, choices=("manual", "on-demand"))
+                trigger.add_argument("--schedule-at", action=_SingleSourceOption, help="One-shot ISO timestamp with zone")
+                command.add_argument("--enqueue", action="store_true", help="Submit only; dispatch with update-jobs wake")
+                command.set_defaults(preview=False, profile=None)
+                continue
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument("--profile", choices=("standard", "full"), action=_SingleSourceOption,
+                                   help="Default: standard")
+            selection.add_argument("--pack", action="append", choices=FULL, help="Repeat for additional packages")
+            continue
+        if name in {"revision-impact", "recalculate-daily"}:
+            command.allow_abbrev = False
+            if name == "recalculate-daily":
+                command.add_argument("--name", required=True, action=_SingleSourceOption)
+                command.add_argument("--cycle", required=True, action=_SingleSourceOption)
+            command.add_argument("--receipt", action=_SingleSourceOption, required=True, help="Completed update ID")
+            continue
+        if name in {"import-daily", "minimal-etf", "version"}:
+            command.allow_abbrev = False
+        if name in {"import-daily", "minimal-etf"}:
+            command.add_argument("--source", action=_SingleSourceOption,
+                                 help="Independent source ID (required with real/replay --file)")
+            command.add_argument("--license-reference", action=_SingleSourceOption,
+                                 help="Independent archival license ID (required with real/replay --file)")
+            command.add_argument("--expect-data-kind", choices=("synthetic", "replay", "real"), action=_SingleSourceOption,
+                                 help="Expected label from the operator record (required with real/replay --file)")
+        if name == "import-daily":
+            command.add_argument("--file", type=Path, required=True, action=root_option)
+            command.add_argument("--sha256", required=True, action=root_option, help="Independent package SHA-256")
+            continue
+        if name in {"cycle-daily", "project-daily"}:
+            command.allow_abbrev = False
+            command.add_argument("--name", action=_SingleSourceOption, required=True)
+            command.add_argument("--research-grant", action=_SingleSourceOption)
+            if name == "project-daily":
+                for field in ("start", "end"):
+                    command.add_argument("--" + field, action=_SingleSourceOption)
+                for field in ("symbols", "fields"):
+                    command.add_argument("--" + field, nargs="+", action=_SingleSourceOption)
+                command.add_argument("--cycle", action=_SingleSourceOption, required=True)
+                command.add_argument("--label-from", action=_SingleSourceOption, help="First Discovery session")
+                command.add_argument("--horizon", type=int, action=_SingleSourceOption, help="Forward sessions")
+                continue
+        if name in {"authorize-etf-research", "revoke-etf-research"}:
+            from prajna_core.data.etf_research_grants import PURPOSES as RESEARCH_PURPOSES
+
+            if name == "revoke-etf-research":
+                command.add_argument("--research-grant", action=_SingleSourceOption, required=True)
+            else:
+                for key in ("etf-handoff-version", "start", "end", "as-of", "expires-at"):
+                    command.add_argument("--" + key, action=_SingleSourceOption, required=True)
+                for key in ("symbols", "fields"):
+                    command.add_argument("--" + key, nargs="+", action=_SingleSourceOption, required=True)
+                command.add_argument("--research-purpose", choices=RESEARCH_PURPOSES, required=True)
+                command.add_argument("--allow-l3", action="store_true")
+            continue
+        if name in {"build-daily", "read-build", "cycle-daily"}:
+            create = name == "build-daily"
+            command.allow_abbrev = False
+            if create:
+                origin = command.add_mutually_exclusive_group(required=True)
+                origin.add_argument("--version", action=_SingleSourceOption)
+                command.add_argument("--cycle-reference", action="store_true",
+                                     help="Register a synthetic research-cycle reference without market reads")
+            else:
+                command.add_argument("--build", action=_SingleSourceOption, required=True)
+            if name != "cycle-daily":
+                (origin if create else command).add_argument("--etf-handoff-version", action=_SingleSourceOption)
+                (origin if create else command).add_argument("--research-grant", action=_SingleSourceOption)
+                command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption)
+                command.add_argument("--expect-data-kind", choices=("real", "synthetic"), action=_SingleSourceOption)
+                for key in ("archive-reference", "grant-start", "grant-end", "grant-as-of"):
+                    command.add_argument("--" + key, action=_SingleSourceOption)
+                for key in ("grant-symbols", "grant-fields"):
+                    command.add_argument("--" + key, nargs="+", action=_SingleSourceOption)
+            if name == "cycle-daily":
+                command.add_argument("--warmup", type=int, action=_SingleSourceOption, help="Prior complete sessions")
+                command.add_argument("--signal-cutoff", action=_SingleSourceOption, help="Shanghai HH:MM (15:31)")
+            for selector in ("--symbols", "--fields"):
+                command.add_argument(selector, action=_SingleSourceOption, nargs="+", required=create)
+            for bound in ("--start", "--end"):
+                command.add_argument(bound, action=_SingleSourceOption, required=create)
+            command.add_argument("--as-of", action=_SingleSourceOption, required=create,
+                                 help="Availability cutoff with timezone")
+            continue
+        if name == "actions-daily":
+            from prajna_core.data.field_catalog import ACTION_BASES
+
+            command.allow_abbrev = False
+            for flag in ("--build", "--sha256"):
+                command.add_argument(flag, action=_SingleSourceOption, required=True)
+            command.add_argument("--file", type=Path, action=_SingleSourceOption, required=True)
+            command.add_argument("--basis", choices=ACTION_BASES,
+                                 action=_SingleSourceOption, required=True)
+            command.add_argument("--reported-version", action=_SingleSourceOption,
+                                 help="Corroborate per-share dividend in a reported actions version (review only)")
+            command.add_argument("--separate-cash", action="store_true", help="Show a separate cash leg (raw only)")
+            command.add_argument("--purpose", choices=PURPOSES, action=_SingleSourceOption, required=True)
+            command.add_argument("--assess-use", choices=PURPOSES, action=_SingleSourceOption)
+            continue
+        if name == "version":
+            command.add_argument("--version", required=True, action=root_option, help="Exact Market Data Version ID")
+            continue
+        if name == "minimal-etf":
+            from prajna_core.data.acquisition import add_options
+
+            source = add_options(command, root_option, selected_etfs_only=True)
+            source.add_argument("--file", type=Path, action=_SingleSourceOption,
+                                help="Licensed daily package containing exactly these ETFs")
+            source.add_argument("--version", action=_SingleSourceOption, help="Exact Market Data Version ID")
+            command.add_argument("--sha256", action=_SingleSourceOption,
+                                 help="Supplier SHA-256, required with --file only")
+            continue
         if name == "prepare":
             command.add_argument("--strategy", required=True)
             command.add_argument("--environment-lock")
@@ -336,7 +625,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if name in {"progress", "cancel"}:
             target = command.add_mutually_exclusive_group(required=name == "cancel")
-            target.add_argument("--task", help="Observed acquisition task ID")
+            if not discovery_only:
+                target.add_argument("--task", help="Observed acquisition task ID")
             target.add_argument("--batch", help="Discovery --run batch name")
             if name == "progress":
                 target.add_argument("--batches", action="store_true", help="Discovery batch history")
@@ -382,9 +672,303 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--end", help="Inclusive target end, YYYY-MM-DD (requires --start)")
         command.add_argument("--collected-at", help="Archived or isolated-test collection instant; default now")
     args = parser.parse_args(argv)
+    if args.command == "project-daily" and args.research_grant is None:
+        unsupported = [
+            word
+            for key in ("symbols", "fields", "start", "end")
+            if (value := getattr(args, key)) is not None
+            for word in ("--" + key, *(value if isinstance(value, list) else (value,)))
+        ]
+        if unsupported:
+            parser.error("unrecognized arguments: " + " ".join(unsupported))
+    if args.command == "etf-thresholds":
+        from prajna_core.data.etf_threshold import HistoryScopeError, compare
+
+        try:
+            if (args.resume or args.export) and not args.run:
+                raise ValueError("--resume and --export require --run")
+            roots = resolve_workspace(args.workspace)
+            return EXIT_CODES[compare(roots, args, _package(roots, args.strategy))]
+        except HistoryScopeError as error:
+            print(json.dumps({"status": "blocked", "stage": args.command, "error": str(error)}))
+            return 2
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, OverflowError):
+            print(json.dumps({"status": "blocked", "stage": args.command,
+                              "error": "Check the fixed example, frozen ETF authority, evidence and worker isolation"}))
+            return 2
+    acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
-        roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
-        if args.command == "prepare":
+        if args.command == "update-packs":
+            from prajna_core.data.etf_increment import check_options
+
+            check_options(args)
+        if args.command not in {"calendar", "diagnose", "financials"}:
+            roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
+        if args.command == "diagnose":
+            selection = args.fields, args.package, args.symbols, args.purpose, args.start, args.end
+            if any(v is not None for v in (
+                args.version, args.event_version, args.membership_version, args.filing_version, args.action_version,
+                args.nav_version,
+            )):
+                from prajna_core.data.market_storage import validate_market_roots
+                from prajna_core.data.published_fields import diagnose_events, diagnose_published
+
+                roots = resolve_workspace(args.workspace, strategies_root=args.strategies_root, data_root=args.data_root)
+                validate_market_roots(roots)
+                if args.action_version is not None:
+                    from prajna_core.data.action_publication import diagnose_action
+
+                    report = diagnose_action(roots.data, args.action_version, *selection)
+                elif args.nav_version is not None:
+                    from prajna_core.data.nav_publication import diagnose_nav
+
+                    report = diagnose_nav(roots, args.nav_version, *selection)
+                elif args.filing_version is not None:
+                    from prajna_core.data.filing_publication import diagnose_filings
+
+                    report = diagnose_filings(roots.data, args.filing_version, *selection)
+                elif args.membership_version is not None:
+                    from prajna_core.data.membership_publication import diagnose_membership
+
+                    report = diagnose_membership(roots.data, args.membership_version, *selection)
+                elif args.event_version is not None:
+                    report = diagnose_events(roots.data, args.event_version, *selection)
+                else:
+                    report = diagnose_published(roots.data, args.version, *selection)
+            else:
+                from prajna_core.data.field_diagnostics import diagnose_fields
+
+                report = diagnose_fields(args.sample, *selection)
+        elif args.command == "etf-history":
+            from prajna_core.data.etf_history import history
+
+            report = history(roots, args)
+        elif args.command in {"import-membership", "membership"}:
+            from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.data.membership import import_membership, read_membership
+
+            validate_market_roots(roots)
+            if args.command == "import-membership":
+                report = import_membership(roots.data, args.file, args.sha256)
+            else:
+                report = read_membership(roots.data, args)
+        elif args.command == "directory":
+            from prajna_core.data.historical_directory import read_directory
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            report = read_directory(roots.data, args.version, day=args.date, as_of=args.as_of)
+        elif args.command in {"capital", "indicators"}:
+            from prajna_core.data.capital import capital_snapshot
+            from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.workspace.roots import contains_root
+
+            validate_market_roots(roots)
+            protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+            if any(contains_root(root, args.file) for root in protected):
+                raise ValueError("Supply event evidence outside managed assets")
+            report, identities, calendar = capital_snapshot(
+                roots.data, args.version, args.file, args.sha256, day=args.date,
+                as_of=args.as_of, reported_version=args.reported_version,
+            )
+            if args.command == "indicators":
+                from prajna_core.data.indicators import explain_indicators
+
+                if args.filings and any(contains_root(root, args.filings) for root in (*protected, roots.data)):
+                    raise ValueError("Supply filings outside managed assets")
+                report = explain_indicators(report, identities, calendar, args, data_root=roots.data)
+                if args.assess_use:
+                    from prajna_core.data.use_evidence import assess_indicators
+
+                    report = assess_indicators(report, args.assess_use)
+        elif args.command == "actions-daily":
+            from prajna_core.data.daily_actions import explain_actions
+            from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.workspace.roots import contains_root
+
+            validate_market_roots(roots)
+            protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+            if any(contains_root(root, args.file) for root in protected):
+                raise ValueError("Supply action evidence outside managed assets")
+            if args.assess_use and args.assess_use not in (args.purpose, "decision"):
+                raise ValueError("Use assessment cannot widen the requested action purpose")
+            report = explain_actions(roots.data, args.build, args.file, args.sha256, args.basis, args.purpose,
+                                     separate_cash=args.separate_cash, reported_version=args.reported_version)
+            if args.assess_use:
+                from prajna_core.data.use_evidence import assess_action
+
+                report = assess_action(report, args.assess_use, separate_cash=args.separate_cash)
+        elif args.command == "storage":
+            from prajna_core.data.market_storage import market_storage
+
+            report = market_storage(roots, args.operation, args.to, args.archive, args.sha256)
+        elif args.command in {"revision-impact", "recalculate-daily"}:
+            from prajna_core.data.daily_revisions import recalculate_daily, revision_impact
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            if args.command == "revision-impact":
+                report = revision_impact(roots.data, args.receipt)
+            else:
+                report = recalculate_daily(roots.data, args.receipt, args.name, args.cycle)
+        elif args.command == "financials":
+            from prajna_core.data.financials import query_financials
+
+            report = query_financials(args)
+        elif args.command == "calendar":
+            from prajna_core.data.calendar_preview import preview_calendar
+
+            report = preview_calendar(args.sample, args.as_of)
+        elif args.command in {"authorize-etf-research", "revoke-etf-research"}:
+            from prajna_core.data.etf_research_builds import manage_research_grants
+            from prajna_core.data.market_storage import validate_market_roots
+
+            validate_market_roots(roots)
+            report = manage_research_grants(roots, args)
+        elif args.command in {"acquire-daily", "import-daily", "version", "minimal-etf", "build-daily", "read-build",
+                              "cycle-daily", "project-daily", "init-packs", "update-packs", "update-jobs"}:
+            from prajna_core.data.market_storage import validate_market_roots
+            from prajna_core.data.market_versions import (
+                import_daily,
+                source_assurance,
+                version_report,
+            )
+
+            validate_market_roots(roots)
+
+            if args.command in {"import-daily", "minimal-etf"} and args.file is not None:
+                from prajna_core.workspace.roots import contains_root
+
+                protected = (roots.strategies, roots.environment, roots.state_path.parent, roots.root / "PrajnaUniverse")
+                if any(contains_root(root, args.file) for root in protected):
+                    raise ValueError("Supply a daily package outside managed assets")
+
+            if acquisition:
+                from prajna_core.data.acquisition import acquire_daily, acquire_selected_etfs
+
+                acquire = acquire_selected_etfs if args.command == "minimal-etf" else acquire_daily
+                report = acquire(roots, args)
+            elif (args.command == "update-packs" and args.etf_handoff
+                  and (args.preview or args.etf_job_until is None)):
+                from prajna_core.data.etf_increment import update_etf
+
+                report = update_etf(roots, args)
+            elif args.command in {"update-packs", "update-jobs"}:
+                from prajna_core.data.update_jobs import manage_updates
+
+                report = manage_updates(roots, args)
+            elif args.command == "init-packs":
+                from prajna_core.data.sourced_packs import initialize_packs
+                from prajna_core.data.standard_references import compose_references
+
+                compose = any(v is not None for v in (
+                    args.daily_collection, args.standard_version, args.share_event_versions, args.share_report_versions,
+                ))
+                initialize = compose_references if compose else initialize_packs
+                selection = args.stock_reference is not None or args.selected_standard_version is not None
+                if ((args.etf_evidence_purpose is not None or args.etf_field_references is not None)
+                        and args.publish_etf is None and args.etf_handoff_version is None):
+                    raise ValueError("ETF field references require the ETF-only handoff")
+                if args.standard_source is not None:
+                    from prajna_core.data.standard_plan import initialize_standard_plan
+
+                    initialize = initialize_standard_plan
+                elif any(getattr(args, key) is not None for key in (
+                    "stock_archive_reference", "etf_archive_reference", "stock_collection", "etf_price_version",
+                    "query_budget", "source_time_budget", "standard_transport",
+                )):
+                    raise ValueError("Standard source options require --standard-source")
+                elif args.publish_standard is not None or args.standard_handoff_version is not None:
+                    from prajna_core.data.standard_handoff import initialize_standard_handoff
+
+                    initialize = initialize_standard_handoff
+                elif args.publish_etf is not None or args.etf_handoff_version is not None:
+                    from prajna_core.data.etf_handoff import initialize_etf_handoff
+
+                    initialize = initialize_etf_handoff
+                elif selection:
+                    from prajna_core.data.standard_selection import initialize_selection
+
+                    initialize = initialize_selection
+                elif args.etf_symbols is not None or args.etf_price_versions is not None:
+                    raise ValueError("ETF price options require a Selected Standard inventory")
+                elif any(v is not None for v in (args.standard_windows, args.history_version, args.resume_history)):
+                    from prajna_core.data.standard_history import initialize_history
+
+                    initialize = initialize_history
+                report = initialize(roots, args, lambda event: print(json.dumps(event), file=sys.stderr, flush=True))
+            elif args.command == "project-daily":
+                options = {key: getattr(args, key) for key in ("symbols", "fields", "start", "end")}
+                if args.research_grant is not None:
+                    from prajna_core.data.etf_research_cycles import project_native_etf_cycle
+
+                    report = project_native_etf_cycle(roots, args, options)
+                else:
+                    from prajna_core.data.daily_cycles import read_daily_projection
+
+                    report = read_daily_projection(
+                        roots.data, args.name, args.cycle, label_from=args.label_from, horizon=args.horizon,
+                    )
+            elif args.command in {"build-daily", "read-build", "cycle-daily"}:
+                from prajna_core.data.daily_builds import build_daily, read_daily_build
+
+                selection = dict(symbols=args.symbols, fields=args.fields, start=args.start, end=args.end,
+                                 as_of=args.as_of)
+                review = args.command != "cycle-daily" and any(getattr(args, key) is not None for key in (
+                    "etf_handoff_version", "purpose", "expect_data_kind", "archive_reference", "grant_start",
+                    "grant_end", "grant_as_of", "grant_symbols", "grant_fields",
+                ))
+                if args.command == "build-daily" and args.cycle_reference and args.research_grant is None:
+                    raise ValueError("Cycle reference requires a synthetic ETF research grant")
+                if args.command != "cycle-daily" and args.research_grant is not None:
+                    from prajna_core.data.etf_research_builds import operate_research_build
+
+                    if review:
+                        raise ValueError("Research grants cannot be combined with Review authority options")
+                    report = operate_research_build(roots, args, selection)
+                elif review:
+                    from prajna_core.data.etf_builds import operate_etf_build
+
+                    report = operate_etf_build(roots, args, selection)
+                elif args.command == "build-daily":
+                    report = build_daily(roots.data, args.version, **selection)
+                elif args.command == "cycle-daily":
+                    if args.research_grant is not None:
+                        from prajna_core.data.etf_research_cycles import freeze_native_etf_cycle
+
+                        report = freeze_native_etf_cycle(roots, args, selection)
+                    else:
+                        from prajna_core.data.daily_cycles import freeze_daily_cycle
+
+                        report = freeze_daily_cycle(
+                            roots.data, args.name, args.build, warmup=args.warmup or 0,
+                            signal_cutoff=args.signal_cutoff, **selection,
+                        )
+                else:
+                    # A short-lived operator process must exit after projecting the report.
+                    # Leave the default reader policy unchanged for research workers.
+                    report = read_daily_build(roots.data, args.build, use_threads=False, **selection)
+            elif args.command == "minimal-etf":
+                from prajna_core.data.minimal_etf import minimal_etf
+
+                if args.no_retry or any(v is not None for v in (
+                    args.start, args.end, args.synthetic_sdk, args.synthetic_sha256,
+                    args.archive_reference, args.confirm_private_archive,
+                )):
+                    raise ValueError("Do not combine acquisition options with --file or --version")
+                report = minimal_etf(roots.data, args.symbols, args.file, args.sha256, args.version,
+                                     source=args.source, license_reference=args.license_reference,
+                                     expected_data_kind=args.expect_data_kind)
+            elif args.command == "import-daily":
+                report = import_daily(roots.data, args.file, args.sha256, source=args.source,
+                                      license_reference=args.license_reference, expected_data_kind=args.expect_data_kind)
+            else:
+                report = version_report(roots.data, args.version)
+
+            # Presentation only: never change a pack's persisted receipt or its digest.
+            if args.command in {"import-daily", "version"} and report["status"] == "recorded":
+                report["source_assurance"] = source_assurance(report)
+        elif args.command == "prepare":
             from prajna_core.registry.compute import prepare_environment
 
             _, report = prepare_environment(
@@ -394,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command in {"progress", "cancel"}:
             from prajna_core.data.acquisition_progress import acquisition_progress
 
-            if args.batch is not None or getattr(args, "batches", False):
+            if discovery_only or args.batch is not None or getattr(args, "batches", False):
                 from prajna_core.data.scan_schedule import batch_progress
 
                 report = batch_progress(roots.data, args.batch, cancel=args.command == "cancel")
@@ -505,8 +1089,50 @@ def main(argv: list[str] | None = None) -> int:
             })
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+        if (args.command not in {"etf-history", "authorize-etf-research", "revoke-etf-research"}
+                and (args.command not in {"build-daily", "read-build", "cycle-daily", "project-daily"} or args.research_grant is None)):
+            raise
+        report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
     except (ValueError, OSError, RuntimeError) as error:
-        report = {"status": "error", "stage": args.command, "error": str(error)}
+        sourced_run = args.command == "init-packs" and (args.source or (
+            args.standard_source and args.standard_transport and args.execute
+        ))
+        if args.command == "etf-history":
+            from prajna_core.contracts.acquisition import AcquisitionRejected
+            from prajna_core.data.etf_history import HistoryError
+
+            reason = (error.issue.value if isinstance(error, AcquisitionRejected)
+                      else str(error) if isinstance(error, HistoryError) else "Invalid ETF history scope, storage or evidence")
+        elif acquisition or sourced_run:
+            from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
+
+            reason = AcquisitionIssue.UNKNOWN
+            if type(error) is AcquisitionRejected and type(error.issue) is AcquisitionIssue:
+                reason = error.issue
+        elif args.command == "update-packs" and args.etf_handoff:
+            from prajna_core.data.etf_handoff import ETFHandoffError
+
+            reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF update scope, clock or evidence"
+        elif (args.command in {"authorize-etf-research", "revoke-etf-research"}
+              or (args.command in {"build-daily", "read-build", "cycle-daily", "project-daily"} and args.research_grant is not None)):
+            from prajna_core.data.etf_research_grants import ResearchBuildError
+
+            reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"
+        elif args.command == "cycle-daily":
+            from prajna_core.data.daily_cycles import CycleProtectionError
+
+            # Do not distinguish shared protection from an ordinary scope refusal.
+            reason = "Selection outside daily Build" if isinstance(error, CycleProtectionError) else str(error)
+        elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
+            reason = "Invalid ETF Build scope, grant, cutoff or evidence"
+        elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
+            from prajna_core.data.etf_handoff import ETFHandoffError
+
+            reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF scope, permission or evidence"
+        else:
+            reason = str(error)
+        report = {"status": "error", "stage": args.command, "error": reason}
     print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii="display_labels" not in report))
     return EXIT_CODES.get(report["status"], 2)
 

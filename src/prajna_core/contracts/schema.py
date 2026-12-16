@@ -30,8 +30,12 @@ def sha256_text(value: object, name: str) -> str:
 
 def session(value: object, name: str) -> str:
     value = text(value, name)
-    if date.fromisoformat(value).isoformat() != value:
-        raise ValueError(f"{name} must be an ISO trading-session date")
+    try:
+        if date.fromisoformat(value).isoformat() != value:
+            raise ValueError
+    except ValueError:
+        # fromisoformat can echo arbitrary source text into a durable rejection.
+        raise ValueError(f"{name} must be an ISO trading-session date") from None
     return value
 
 

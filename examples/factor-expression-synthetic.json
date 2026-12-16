@@ -1,0 +1,14 @@
+{
+  "family": "synthetic",
+  "source": "synthetic",
+  "kind": "expression",
+  "formula": "where(close > rolling_mean(lag(close, days), 2) and not st, close / rolling_mean(lag(close, days), 2) - 1, 0)",
+  "parameters": {"days": {"type": "integer", "minimum": 1, "default": 1}},
+  "inputs": {"close": {"type": "number", "unit": "CNY/share"}, "st": {"type": "boolean", "unit": "flag"}},
+  "output": {"shape": "Asset", "type": "number", "unit": "ratio"},
+  "price_basis": "raw",
+  "timing": "close",
+  "history": "infer",
+  "quality": "missing_with_reason",
+  "dependencies": {"upstream": {}, "compute": {"expression": "1"}}
+}

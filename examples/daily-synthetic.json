@@ -1,0 +1,37 @@
+{
+  "schema": "cn-daily-v1",
+  "data_kind": "synthetic",
+  "source": "prajna-synthetic-fixture",
+  "license": {"reference":"fixture-v1","scope":"private_research_and_archive"},
+  "collected_at": "2026-11-28T09:00:00+08:00",
+  "price_basis": "unadjusted",
+  "frequency": "1d",
+  "timezone": "Asia/Shanghai",
+  "units": {
+    "calendar":"open_flag", "security":"symbol",
+    "open":"CNY/share", "high":"CNY/share", "low":"CNY/share", "close":"CNY/share",
+    "previous_close":"CNY/share", "volume":"shares", "amount":"CNY", "turnover":"ratio",
+    "etf_open":"CNY/unit", "etf_high":"CNY/unit", "etf_low":"CNY/unit", "etf_close":"CNY/unit",
+    "etf_previous_close":"CNY/unit", "etf_volume":"units", "etf_amount":"CNY",
+    "st":"flag", "suspended":"flag"
+  },
+  "calendar": {
+    "2026-11-25":["SSE","SZSE"], "2026-11-26":["SSE","SZSE"],
+    "2026-11-27":["SSE","SZSE"], "2026-11-28":[]
+  },
+  "securities": {
+    "000066":{"exchange":"SZSE","security_type":"stock","board":"main","listing":"2026-11-25","delisting":null,"delisting_announced_at":null},
+    "513300":{"exchange":"SSE","security_type":"etf","board":"etf","listing":"2026-11-25","delisting":null,"delisting_announced_at":null}
+  },
+  "daily": [
+    {"date":"2026-11-25","symbol":"000066","open":"11.01","high":"12.00","low":"10.00","close":"11.99","previous_close":null,"volume":100,"amount":"1101.00","turnover":"0.001","available_at":"2026-11-25T15:31:00+08:00"},
+    {"date":"2026-11-25","symbol":"513300","open":"1.001","high":"1.001","low":"1.001","close":"1.001","previous_close":null,"volume":1000,"amount":"1001.00","turnover":null,"available_at":"2026-11-25T15:31:00+08:00"},
+    {"date":"2026-11-26","symbol":"000066","open":"11.99","high":"11.99","low":"11.99","close":"11.99","previous_close":"11.99","volume":0,"amount":"0","turnover":"0","available_at":"2026-11-26T15:31:00+08:00"}
+  ],
+  "status": [
+    {"date":"2026-11-25","symbol":"000066","st":false,"suspended":false,"available_at":"2026-11-25T09:00:00+08:00"},
+    {"date":"2026-11-25","symbol":"513300","st":null,"suspended":false,"available_at":"2026-11-25T09:00:00+08:00"},
+    {"date":"2026-11-26","symbol":"000066","st":true,"suspended":false,"available_at":"2026-11-26T09:00:00+08:00"},
+    {"date":"2026-11-26","symbol":"513300","st":null,"suspended":true,"available_at":"2026-11-26T09:00:00+08:00"}
+  ]
+}
