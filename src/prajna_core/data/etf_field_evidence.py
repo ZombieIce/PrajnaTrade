@@ -1,4 +1,4 @@
-"""Field-time rehearsal for the existing native synthetic SDK capture, not a research grant."""
+"""Native research evidence: distinguish invented clocks from explicitly exploratory daily history."""
 
 import re
 from datetime import time
@@ -7,6 +7,7 @@ from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import daily_decimal, package_instant, require_columns
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
+PERSONAL_ARCHIVE = "baostock-personal-daily-v1"
 _SCOPE = "synthetic-etf-field-records-v1"
 _FUNDS = frozenset({"sh.511260", "sh.513300", "sh.518880"})
 _FIELDS = {
@@ -31,6 +32,71 @@ def synthetic_field_scope(plan):
         and plan["asset"] == "etf" and 1 <= len(codes) <= len(_FUNDS)
         and set(codes) <= _FUNDS and list(codes) == sorted(set(codes))
     )
+
+
+def personal_field_scope(plan, reference):
+    """Only verified, unadjusted, native result tables. A local import never qualifies."""
+    return (
+        reference == PERSONAL_ARCHIVE and plan["data_kind"] == "real" and plan["source"] == "baostock-public-daily"
+        and plan["fixture_sha256"] is None and plan["profile"] == "minimal"
+        and plan["asset"] == "etf" and plan["price_basis"] == "unadjusted"
+        and bool(plan["codes"]) and set(plan["codes"]) <= _FUNDS
+    )
+
+
+def _daily_fact(cell, value, capture):
+    field = cell["field"]
+    # Market definition, not a claim about delivery, publication or executability.
+    when = "09:30" if field == "etf_open" else "15:00"
+    body = {
+        **cell, "value_sha256": digest({"value": value, "unit": cell["unit"]}),
+        "channel": "baostock_personal_daily", "effective_at": f"{cell['session']}T{when}:00+08:00",
+        "release": {"kind": "exploratory_assumption", "lower": None, "upper": None,
+                    "precision": "unknown", "basis": "daily_bar_after_close_for_exploration"},
+        "revision": None, "replaces": None, "state": "observed", "expires_at": None, "revoked_at": None,
+        "historical": {"grade": "L3", "reason": "daily_price_exploration_assumption"},
+    }
+    return {**body, "record_id": digest({"capture": capture, "fact": body})}
+
+
+def personal_field_cells(rows, candidate, capture):
+    """Pin only the price-strategy columns. Missing values cannot acquire a clock."""
+    by_table = {t: {(r["symbol"], r["date"]): r for r in rows[t]} for t in ("status", "daily")}
+    facts = []
+    for symbol, security in sorted(candidate["securities"].items()):
+        for day, venues in sorted(candidate["calendar"].items()):
+            if (security["exchange"] not in venues or day < security["listing"]
+                    or (security["delisting"] is not None and day >= security["delisting"])):
+                continue
+            cutoff = observed_signal_cutoff(day, _CLOCK).isoformat()
+            for field in ("etf_open", "etf_close", "suspended"):
+                table = "status" if field == "suspended" else "daily"
+                row = by_table[table].get((symbol, day))
+                value = row.get(_FIELDS[field]) if row is not None else None
+                cell = {
+                    "symbol": symbol, "session": day, "field": field, "unit": candidate["units"][field],
+                    "cutoff": cutoff, "presence": "missing_row" if row is None else "missing_field" if value is None else "present",
+                }
+                if table == "daily" and row is not None and not row["volume"]:
+                    # Data-quality exclusion, not a claim of opening-time knowledge.
+                    cell["presence"] = "untraded_placeholder"
+                    cell["historical"] = {"grade": None, "reason": cell["presence"]}
+                elif value is not None:
+                    cell = _daily_fact(cell, value, capture)
+                else:
+                    cell["historical"] = {"grade": None, "reason": cell["presence"]}
+                facts.append(cell)
+    return facts
+
+
+def personal_metadata(candidate, cells):
+    # Native version binds eligibility, identity and calendar even when the
+    # research reader may not open the full source or held-out partitions.
+    return {
+        "listings": {code: item["listing"] for code, item in candidate["securities"].items()},
+        "exchange_sessions": sorted(day for day, markets in candidate["calendar"].items() if markets),
+        "cell_digest": digest(cells),
+    }
 
 
 def _tag(value):
@@ -182,9 +248,11 @@ def synthetic_field_cells(annotation, rows, candidate):
 
 
 def field_contract(report, cells):
+    real = report["data_kind"] == "real"
     return {
-        "scope": "native_synthetic_etf_field_evidence_v1", "data_kind": "synthetic",
-        "rule": "three_etf_f9_rehearsal_v1", "clock": dict(_CLOCK),
+        "scope": "native_personal_etf_field_evidence_v1" if real else "native_synthetic_etf_field_evidence_v1",
+        "data_kind": report["data_kind"],
+        "rule": "personal_daily_l3_v1" if real else "three_etf_f9_rehearsal_v1", "clock": dict(_CLOCK),
         "version_id": report["version_id"], "capture_sha256": report["capture_sha256"],
         "package_sha256": report["package_sha256"], "plan_id": report["plan_id"],
         "source": report["plan"]["source"], "price_basis": report["plan"]["price_basis"],
@@ -217,7 +285,8 @@ def readback_observation(contract, collected_at, observed_at):
             "diagnosis_only" if grade == "L4" else "unavailable",
         })
     return {
-        "scope": "native_synthetic_etf_readback_v1", "data_kind": "synthetic",
+        "scope": "native_personal_etf_readback_v1" if contract["data_kind"] == "real" else "native_synthetic_etf_readback_v1",
+        "data_kind": contract["data_kind"],
         "field_evidence_id": digest(contract), "version_id": contract["version_id"],
         "system": {
             "collected_at": collected_at, "received_at": collected_at,

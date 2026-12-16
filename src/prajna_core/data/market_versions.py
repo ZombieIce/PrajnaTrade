@@ -390,6 +390,19 @@ def _pack_receipts(data_root, *, strict):
             yield receipt
 
 
+def personal_etf_inventory(data_root, reference):
+    """Find only native custody receipts, not packages, user files or editable pointers."""
+    for receipt in _pack_receipts(data_root, strict=True):
+        if not isinstance(receipt, dict) or receipt.get("data_kind") != "real":
+            continue
+        if is_acquisition_receipt(receipt) and receipt["retention"]["reference"] == reference:
+            if "field_evidence_id" in receipt:
+                yield digest(receipt), receipt
+        elif (receipt.get("scope") == "etf_field_evidence_handoff_v1"
+              and receipt["plan"]["archive_reference"] == reference):
+            yield digest(receipt), receipt
+
+
 def require_independent_filing(data_root, source_id):
     """Exclude typed filing evidence from legacy independent-file evaluation."""
     _require_independent_original(data_root, source_id, family="filing")
@@ -899,14 +912,22 @@ def read_discovery_open_pins(data_root: Path, pins: dict, symbols, before_read) 
     return rows
 
 
-def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read):
-    """Verify a single pinned native ETF partition without opening its source capture or sibling days."""
+def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read, kind, index):
+    """Pin a header once per operator read; recheck authority and bytes for every eligible partition."""
     before_read()
-    header = read_daily_version_header(data_root, version_id)
-    if (header["data_kind"] != "synthetic" or header["acquisition"]["plan"]["asset"] != "etf"
+    if version_id not in index:
+        header = read_daily_version_header(data_root, version_id)
+        partitions = {}
+        for part in header["partitions"]:
+            if part["table"] in ("daily", "status"):
+                partitions.setdefault((part["table"], part["date"]), []).append(part)
+        index[version_id] = (header, partitions)
+    header, partitions = index[version_id]
+    if (kind not in ("synthetic", "real") or header["data_kind"] != kind
+            or header["acquisition"]["plan"]["asset"] != "etf"
             or header["acquisition"]["plan"]["profile"] != "minimal" or table not in ("daily", "status")):
-        raise ValueError("Expected one native synthetic ETF daily partition")
-    parts = [part for part in header["partitions"] if part["table"] == table and part["date"] == day]
+        raise ValueError("Expected one authorized native ETF daily partition")
+    parts = partitions.get((table, day), [])
     if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
             or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):
         raise ValueError("Missing fully authorized native ETF partition")

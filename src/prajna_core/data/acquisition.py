@@ -16,8 +16,14 @@ from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
-from prajna_core.data.daily_package import check_local_origin, daily_units
-from prajna_core.data.etf_field_evidence import field_contract, readback_observation
+from prajna_core.data.daily_package import check_local_origin, daily_units, transient_daily_rows
+from prajna_core.data.etf_field_evidence import (
+    field_contract,
+    personal_field_cells,
+    personal_field_scope,
+    personal_metadata,
+    readback_observation,
+)
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
@@ -295,6 +301,9 @@ def _normalized_input(report, license_info, request_id, raw, candidate, coverage
         "coverage": coverage,
         "normalized_bytes": len(normalized),
     }
+    if personal_field_scope(plan, license_info["reference"]):
+        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"])
+        binding["coverage"] = {**coverage, "personal_daily": personal_metadata(candidate, cells)}
     return normalized, fingerprint, binding
 
 
@@ -310,6 +319,8 @@ def verify_minimal_capture(data_root, manifest):
     )
     if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    if personal_field_scope(bound["plan"], manifest["license"]["reference"]):
+        return personal_field_cells(transient_daily_rows(candidate), candidate, bound["capture_sha256"])
     return cells
 
 
@@ -415,6 +426,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         version_id=version["version_id"],
         **binding,
     )
+    if write_receipt and personal_field_scope(plan, license_info["reference"]):
+        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"])
     if cells is not None and write_receipt:
         read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False)
         contract = field_contract(report, cells)

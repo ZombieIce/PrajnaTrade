@@ -1,0 +1,242 @@
+"""Offline fault injection at the SDK boundary. Not evidence of real transfers or rights."""
+
+import json
+
+import pytest
+from cli_helpers import data_report, repo_root
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+START, END = "2024-04-29", "2024-04-30"
+FUNDS = ["511260", "513300", "518880"]
+
+
+def history(root, capsys, *args, start=START, end=END, code=0):
+    return data_report(root, capsys, "etf-history", "--start", start, "--end", end, *args, code=code)
+
+
+def test_preview_and_offline_cold_start_are_read_only(tmp_path, capsys):
+    plan = history(tmp_path, capsys, "--preview")
+    assert plan["status"] == "planned" and plan["requests"] == 0
+    assert plan["symbols"] == FUNDS and plan["source"] == "baostock-public-daily"
+    assert plan["price_basis"] == "unadjusted"
+    assert plan["missing_intervals"] == [{"start": START, "end": END, "symbols": [s]} for s in FUNDS]
+    miss = history(tmp_path, capsys, "--offline", "--personal-research", code=3)
+    assert miss["reason"] == "missing_history" and miss["requests"] == 0
+    history(tmp_path, capsys, "--execute", code=2)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def transfers(monkeypatch):
+    # Only this test double supplies invented rows. No live SDK or market data.
+    from prajna_core.data import acquisition
+
+    class Transfers(list):
+        amend = None
+
+    calls = Transfers()
+
+    def local_sdk(roots, report):
+        plan = report["plan"]
+        start, end = plan["interval"].values()
+        calls.append((start, end, plan["codes"]))
+        packet = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+        for key in ("directory", "bars"):
+            packet[key] = {k: v for k, v in packet[key].items() if k in plan["codes"]}
+        for table in (packet["calendar"], *packet["bars"].values()):
+            table["rows"] = [r for r in table["rows"] if start <= r[0] <= end]
+        if calls.amend:
+            calls.amend(packet)
+        report.update(requests=1 + len(plan["codes"]) * 2, attempts=1)
+        return json.dumps(packet).encode(), report["requests"], None
+
+    monkeypatch.setattr(acquisition, "collect_sdk", local_sdk)
+    return calls
+
+
+def test_local_sdk_double_records_one_exploratory_version(tmp_path, capsys, transfers):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    first = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert first["requests"] == 9 and len(transfers) == 3
+    assert first["securities"]["511260"]["first_quote"] == START
+    assert first["securities"]["518880"]["last_quote"] == END
+    assert first["securities"]["513300"]["missing_dates"] == []
+    assert first["units"]["etf_volume"] == "units"
+    lake = tmp_path / "PrajnaData"
+    release = read_pack_receipt(lake, first["etf_handoff_version"])
+    ref = release["plan"]["field_references"][0]
+    evidence = read_pack_receipt(lake, ref["receipt_id"])
+    assert evidence["requests"] == 3
+    field = next(x for x in evidence["field_evidence"]["cells"] if x["field"] == "etf_open")
+    assert field["release"]["upper"] is None and field["historical"]["grade"] == "L3"
+    assert field["effective_at"].endswith("T09:30:00+08:00")
+    assert evidence["collected_at"] > field["cutoff"]
+    assert first["formal_validation_eligible"] is False and first["shadow_eligible"] is False
+
+
+def test_repeat_and_pin_are_zero_transfer_extension_only_fetches_difference(tmp_path, capsys, transfers):
+    first = history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    old = first["etf_handoff_version"]
+    size = len(transfers)
+    hit = history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    assert len(transfers) == size and hit["requests"] == 0 and hit["etf_handoff_version"] == old
+    plan = history(tmp_path, capsys, "--preview", "--personal-research")
+    assert all(i["start"] == END and i["end"] == END for i in plan["missing_intervals"])
+    updated = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert updated["etf_handoff_version"] != old
+    assert [q[:2] for q in transfers[size:]] == [(END, END)] * 3
+    replay = history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, end=START)
+    assert replay == {**first, "requests": 0, "transfers": []}
+    history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=2)
+    current = history(tmp_path, capsys, "--offline", "--personal-research")
+    assert current["etf_handoff_version"] == updated["etf_handoff_version"]
+
+
+def test_known_zero_volume_placeholder_is_not_a_price(tmp_path, capsys, transfers):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    def zero(packet):
+        if item := packet["bars"].get("sh.511260"):
+            item["rows"][0][7:9] = ["0", "0"]
+
+    transfers.amend = zero
+    history_result = history(tmp_path, capsys, "--execute", "--personal-research")
+    root = tmp_path / "PrajnaData"
+    release = read_pack_receipt(root, history_result["etf_handoff_version"])
+    assert release["exchange_sessions"] == [START, END]
+    facts = [f for ref in release["plan"]["field_references"]
+             for f in read_pack_receipt(root, ref["receipt_id"])["field_evidence"]["cells"]
+             if f["symbol"] == "511260" and f["session"] == START and f["field"] != "suspended"]
+    assert len(facts) == 2
+    assert all(f["presence"] == "untraded_placeholder" and f["historical"]["grade"] is None for f in facts)
+
+
+def test_shards_before_listing_are_not_downloaded_or_counted_as_missing(tmp_path, capsys, transfers):
+    from datetime import date, timedelta
+
+    def amend(packet):
+        code, = packet["bars"]
+        listing = "2023-12-29" if code == "sh.518880" else START
+        packet["directory"][code]["rows"][0][2] = listing
+        first, last = (date.fromisoformat(day) for day in transfers[-1][:2])
+        calendar, rows = [], []
+        for i in range((last - first).days + 1):
+            day = (first + timedelta(days=i)).isoformat()
+            opened = day in ("2023-12-29", START, END)
+            calendar.append([day, str(int(opened))])
+            if opened and day >= listing:
+                rows.append([day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"])
+        packet["calendar"]["rows"] = calendar
+        packet["bars"][code]["rows"] = rows
+
+    transfers.amend = amend
+    first = history(tmp_path, capsys, "--execute", "--personal-research", start="2023-12-29")
+    assert len(transfers) == 4 and first["requests"] == 12
+    assert first["securities"]["511260"]["first_quote"] == START
+    assert first["securities"]["518880"]["first_quote"] == "2023-12-29"
+    assert not first["gaps"]
+    again = history(tmp_path, capsys, "--offline", "--personal-research", start="2023-12-29")
+    assert again["etf_handoff_version"] == first["etf_handoff_version"]
+    assert again["requests"] == 0
+
+
+def test_native_owner_build_reaches_only_discovery_and_revocation_stops_it(tmp_path, capsys, transfers):
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    first = history(tmp_path, capsys, "--execute", "--personal-research")
+    scope = ("--symbols", *FUNDS, "--fields", "etf_close", "etf_open", "suspended",
+             "--start", START, "--end", END, "--as-of", END + "T15:31:00+08:00")
+    grant = data_report(tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", first["etf_handoff_version"],
+                        "--research-purpose", "historical_discovery", "--allow-l3", *scope,
+                        "--expires-at", "2099-01-01T00:00:00+08:00")["grant_id"]
+    permission = ("--research-grant", grant)
+    build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *scope)
+    assert build["version_id"] == first["etf_handoff_version"]
+    cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", "etfs", "--build", build["build_id"], *permission)
+    assert cycle["validation_boundary"] == {"start": END, "end": END, "sessions": 1}
+    select = ("project-daily", "--name", "etfs", "--cycle", cycle["cycle_id"], *permission)
+    project = data_report(tmp_path, capsys, *select)
+    assert project["exploration_only"] and project["dev_calendar"] == [START]
+    assert len(project["observations"]) == 9
+    assert all(row["session"] == START and row["grade"] == "L3" for row in project["observations"])
+    data_report(tmp_path, capsys, *select, "--end", END, code=2)
+    data_report(tmp_path, capsys, "revoke-etf-research", *permission)
+    data_report(tmp_path, capsys, *select, code=2)
+
+
+def test_lost_capture_prevents_transfer_on_date_extension(tmp_path, capsys, transfers):
+    history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    files = tmp_path / "PrajnaData" / "market_data" / "daily_sources"
+    next(files.glob("*/*")).unlink()
+    history(tmp_path, capsys, "--execute", "--personal-research", code=2)
+    assert len(transfers) == 3
+
+
+def test_private_move_and_restore_preserve_immutable_publication(tmp_path, capsys, transfers):
+    source = history(tmp_path, capsys, "--execute", "--personal-research")
+    backup, restored, copy = (tmp_path / key for key in ("backup", "restored", "new_workspace"))
+    backup_report = data_report(tmp_path, capsys, "storage", "backup", "--to", backup)
+    copy.mkdir()
+    data_report(copy, capsys, "storage", "restore", "--data-root", restored, "--from", backup,
+                "--sha256", backup_report["snapshot_sha256"])
+    offline = history(copy, capsys, "--offline", "--personal-research", "--data-root", restored)
+    assert offline == {**source, "requests": 0, "transfers": []}
+    assert len(transfers) == 3
+
+
+def test_cancel_mid_sync_keeps_verified_shards_and_resumes_only_missing(tmp_path, capsys, transfers):
+    def interrupt(_packet):
+        if len(transfers) == 2:
+            raise KeyboardInterrupt
+
+    transfers.amend = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        history(tmp_path, capsys, "--execute", "--personal-research")
+    cold = history(tmp_path, capsys, "--offline", "--personal-research", code=3)
+    assert cold["requests"] == 0 and len(cold["missing_intervals"]) == 2
+    transfers.amend = None
+    resumed = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert resumed["requests"] == 6 and len(transfers) == 4
+    assert resumed["exchange_sessions"] == [START, END]
+    assert sum(r["source_requests"] for r in resumed["receipts"]) == 9
+
+
+def test_concurrent_sync_from_distinct_workspaces_does_not_download_twice(tmp_path, transfers):
+    from argparse import Namespace
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from prajna_core.data.etf_history import history as sync
+    from prajna_core.workspace.roots import resolve_workspace
+
+    barrier = Barrier(2)
+
+    def run(workspace):
+        outer = tmp_path / workspace
+        outer.mkdir()
+        roots = resolve_workspace(outer, data_root=tmp_path / "shared")
+        barrier.wait(timeout=10)
+        return sync(roots, Namespace(mode="execute", version=None, start=START, end=END, personal_research=True))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(run, ("first", "second")))
+    assert sorted(x["requests"] for x in results) == [0, 9]
+    assert len({x["etf_handoff_version"] for x in results}) == 1
+    assert len(transfers) == 3
+
+
+def test_listing_revision_is_not_spliced_into_published_history(tmp_path, capsys, transfers):
+    first = history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+
+    def revised(packet):
+        if table := packet["directory"].get("sh.511260"):
+            table["rows"][0][2] = "2008-01-01"
+
+    transfers.amend = revised
+    history(tmp_path, capsys, "--execute", "--personal-research", code=2)
+    pinned = history(tmp_path, capsys, "--offline", "--personal-research",
+                     "--version", first["etf_handoff_version"], end=START)
+    assert pinned == {**first, "requests": 0, "transfers": []}
+    assert len(transfers) == 4

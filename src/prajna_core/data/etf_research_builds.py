@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cached_property
 
 from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest
@@ -16,7 +17,7 @@ from prajna_core.data.market_versions import (
     archive_build,
     read_native_etf_partition,
 )
-from prajna_core.market.pit import observed_signal_cutoff
+from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
 
 
 def manage_research_grants(roots, args):
@@ -36,14 +37,32 @@ def _manifest(grant, key, selected, stored):
     return {
         "schema": ETF_RESEARCH_BUILD_SCHEMA, "scope": "daily_build", "version_id": grant["version_id"],
         "grant_id": key, "workspace_ref": grant["workspace_ref"], "purpose": grant["purpose"],
-        "data_kind": "synthetic", "archive_reference": "fixture-v1", "price_basis": "unadjusted",
+        "data_kind": grant["data_kind"], "archive_reference": grant["archive_reference"], "price_basis": "unadjusted",
         "selection": selected, "evidence_plan_id": stored["plan_id"], "calendar_sha256": stored["calendar_sha256"],
         "allow_l3": grant["allow_l3"], "decision_ready": False,
         "formal_validation_eligible": False, "shadow_eligible": False,
     }
 
 
-def _eligibility(fact, system, purpose, allow_l3, cutoff):
+def _price_assumption(fact, cutoff):
+    # An economic event time is not publication, receipt, or permission
+    # to use an end-of-day status at the opening auction.
+    day = fact["session"]
+    signal = observed_signal_cutoff(day, observed_signal_clock())
+    effect = session_cutoff(day, opening=True) if fact["field"] == "etf_open" else signal.replace(minute=0)
+    if (fact["historical"] != {"grade": "L3", "reason": "daily_price_exploration_assumption"}
+            or fact["release"] != {"kind": "exploratory_assumption", "lower": None, "upper": None,
+                                    "precision": "unknown", "basis": "daily_bar_after_close_for_exploration"}
+            or fact["state"] != "observed" or fact["revision"] is not None or fact["replaces"] is not None
+            or package_instant(fact["effective_at"], "economic effect") != effect):
+        raise ResearchBuildError("Unexpected personal ETF evidence or timing")
+    return "evidence_not_timely_for_requested_cutoff" if cutoff < signal else None
+
+
+def _eligibility(fact, system, grant, cutoff):
+    purpose, allow_l3 = grant["purpose"], grant["allow_l3"]
+    if not isinstance(fact["presence"], str) or not fact["presence"]:
+        raise ResearchBuildError("Missing ETF observation state")
     if fact["presence"] not in ("present", "zero"):
         return fact["presence"]
     if purpose == "system_replay":
@@ -53,7 +72,12 @@ def _eligibility(fact, system, purpose, allow_l3, cutoff):
             return "system_queryability_not_proven_by_cutoff"
     grade = fact["historical"]["grade"]
     if grade not in ("L1", "L2", "L3"):
-        return fact["historical"]["reason"]
+        reason = fact["historical"]["reason"]
+        if not isinstance(reason, str) or not reason:
+            raise ResearchBuildError("Missing ETF evidence qualification")
+        return reason
+    if grant["data_kind"] == "real":
+        return _price_assumption(fact, cutoff)
     if (package_instant(fact["effective_at"], "economic effect") > cutoff
             or package_instant(fact["release"]["upper"], "release bound") > cutoff):
         return "evidence_not_timely_for_requested_cutoff"
@@ -75,7 +99,7 @@ def _assess(stored, receipts, selected, grant):
                     or not selected["start"] <= day <= selected["end"]):
                 continue
             cutoff = min(ceiling, observed_signal_cutoff(day, body["clock"]))
-            reason = _eligibility(fact, system, grant["purpose"], grant["allow_l3"], cutoff)
+            reason = _eligibility(fact, system, grant, cutoff)
             row = {**references[version], "symbol": symbol, "session": day, "field": field, "unit": fact["unit"],
                    "cutoff": cutoff.isoformat(), "source": body["source"], "license": body["license"]}
             if reason is not None:
@@ -116,11 +140,16 @@ def _selected_objects(admitted, headers, receipts):
             key = version, fact["session"], _table(fact["field"])
             if key in requests:
                 presence[key][fact["symbol"]].add(fact["presence"] != "missing_row")
+    partitions = defaultdict(list)
+    for version, header in headers.items():
+        for part in header["partitions"]:
+            if part["table"] in ("daily", "status"):
+                partitions[version, part["date"], part["table"]].append(part)
     for (version, day, table), selected in requests.items():
         header = headers[version]
         symbols = presence[version, day, table]
         physical = {symbol for symbol, states in symbols.items() if states == {True}}
-        parts = [part for part in header["partitions"] if part["table"] == table and part["date"] == day]
+        parts = partitions[version, day, table]
         if (any(len(states) != 1 for states in symbols.values()) or len(parts) != 1
                 or not physical <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}
                 or parts[0]["count"] != len(physical) or physical != set(selected)
@@ -129,7 +158,8 @@ def _selected_objects(admitted, headers, receipts):
     return requests
 
 
-def _read_cells(root, requests, checkpoint):
+def _read_cells(root, requests, checkpoint, kind):
+    index = {}
     values = []
     for (version, day, table), fields in sorted(requests.items()):
         symbols = sorted(fields)
@@ -137,7 +167,7 @@ def _read_cells(root, requests, checkpoint):
         # The entire object's bytes are authorized for checksum verification.
         # Arrow decodes only eligible columns, with no post-read symbol filter.
         data = read_native_etf_partition(root, version, day, table, symbols,
-                                         ["date", "symbol", "available_at", *columns], checkpoint)
+                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index)
         if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
                 or any(row["date"] != day for row in data)):
             raise ResearchBuildError("Missing or mismatched native ETF observation")
@@ -151,6 +181,7 @@ def _read_cells(root, requests, checkpoint):
                     raise ResearchBuildError("Native ETF observation does not match its immutable evidence")
                 values.append({**fact, "value": value})
     return values
+
 
 @dataclass(frozen=True)
 class ETFResearchAccess:
@@ -173,10 +204,29 @@ class ETFResearchAccess:
     def selection(self, frozen, **requested):
         return daily_selection(_bounds(frozen), **requested)
 
+    @cached_property
+    def _by_session(self):
+        # Index metadata once, never a payload. A multi-year listing gap
+        # must not cause a full scan for every prefix date before the anchor.
+        daily = defaultdict(dict)
+        for version, receipt in self.receipts.items():
+            body = receipt["field_evidence"]
+            for fact in body["cells"]:
+                shards = daily[fact["session"]]
+                if version not in shards:
+                    shards[version] = {**receipt, "field_evidence": {**body, "cells": []}}
+                shards[version]["field_evidence"]["cells"].append(fact)
+        return daily
+
     def assess(self, selected):
-        return _assess(self.stored, self.receipts, selected, self.grant)
+        receipts = self.receipts
+        if selected["start"] == selected["end"]:
+            receipts = self._by_session.get(selected["start"], {})
+        return _assess(self.stored, receipts, selected, self.grant)
 
     def manifest(self, selected, *, cycle_reference=False):
+        if self.grant["data_kind"] == "real" and not cycle_reference:
+            raise ResearchBuildError("Personal ETF prices require a frozen research cycle")
         body = _manifest(self.grant, self.key, selected, self.stored)
         return {**body, "cycle_reference_only": True} if cycle_reference else body
 
@@ -198,7 +248,7 @@ class ETFResearchAccess:
 
     def materialize(self, objects):
         self.checkpoint()
-        values = _read_cells(self.roots.data, objects, self.checkpoint)
+        values = _read_cells(self.roots.data, objects, self.checkpoint, self.grant["data_kind"])
         self.checkpoint()
         return values
 
@@ -213,6 +263,13 @@ def authorize_research_access(roots, key, *, consumer_deadline=None):
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
+    if any(grant[key] != stored["plan"][key] for key in ("data_kind", "archive_reference")):
+        raise ResearchBuildError("ETF research grant no longer matches the source")
+    for version, receipt in receipts.items():
+        body = receipt["field_evidence"]
+        if (body["data_kind"] != grant["data_kind"] or body["license"]["reference"] != grant["archive_reference"]
+                or body["source"] != headers[version]["source"] or body["clock"] != observed_signal_clock()):
+            raise ResearchBuildError("ETF research evidence does not match the authorized source")
     access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()),
                                consumer_deadline=consumer_deadline)
     access.checkpoint()
