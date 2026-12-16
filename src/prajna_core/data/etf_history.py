@@ -195,7 +195,7 @@ def _inventory(roots, interval, *, recover):
             continue
         pending = read_daily_version_header(roots.data, version)["acquisition"]
         if "precision_replay_of" in pending:
-            raise HistoryError("Interrupted precision publication; replay the exact original ETF history offline")
+            raise HistoryError("Restore the exact committed precision receipt before continuing")
         if not recover or not interval.start <= bounds["start"] <= bounds["end"] <= interval.end:
             raise HistoryError("Interrupted private publication; execute the original interval to recover offline")
         result = _capture(roots, {**bounds, "symbols": [plan["codes"][0][3:]]}, offline=True)
@@ -296,9 +296,12 @@ def _replay_precision(roots, interval, predecessor):
     plan = prior["plan"]
     if not prior["quarantined"]:
         return _summary(_history_report(interval), prior)
+    # Check the entire request while holding the history lock, before a
+    # later conflicting receipt could strand earlier unpublished shards.
+    sources = [(ref, replay_etf_precision(roots, ref, preflight_only=True)) for ref in plan["field_references"]]
     refs, changed = [], False
-    for ref in plan["field_references"]:
-        result = replay_etf_precision(roots, ref)
+    for ref, existing in sources:
+        result = existing if existing is not None else replay_etf_precision(roots, ref)
         if result is not None:
             changed = True
             ref = {k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")}

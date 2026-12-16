@@ -95,8 +95,10 @@ successor and exact old pins still replay unchanged. If the original custody
 link or receipt is lost, restore it exactly before reading or backing up the
 precision result. Replaying a different receipt for the same shard cannot
 reuse or replace the first successor; use its original publication or an
-explicit existing pin. If a published successor receipt is damaged, restore
-it exactly; replay does not create a new receipt for that publication.
+explicit existing pin. A committed precision shard without its exact
+receipt requires custody reconciliation; replay never stamps a replacement,
+even if the original write was interrupted before publishing the receipt.
+The whole replay checks its receipt lineage before any shard is written.
 No user grants, Builds or research cycles are replaced.
 A new reference Build needs its own explicitly authorized research grant.
 Do not use this exploratory precision evidence in broader Standard/NAV

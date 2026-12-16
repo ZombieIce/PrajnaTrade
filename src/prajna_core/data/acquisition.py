@@ -349,8 +349,8 @@ def verify_minimal_capture(data_root, manifest):
     return _personal_cells(candidate, coverage, bound["capture_sha256"]) if personal else cells
 
 
-def replay_etf_precision(roots, origin):
-    """Re-normalize one preverified personal shard, using only its captured SDK result."""
+def replay_etf_precision(roots, origin, *, preflight_only=False):
+    """Check exact existing custody; only the write pass may re-normalize a new shard."""
     predecessor = origin["version_id"]
     source = read_daily_version_header(roots.data, predecessor)
     binding = source["acquisition"]
@@ -373,16 +373,18 @@ def replay_etf_precision(roots, origin):
                     expected = ref["field_evidence_id"]
                     if required.setdefault(ref["receipt_id"], expected) != expected:
                         raise ValueError("Conflicting ETF precision publication receipts")
-        if any(matched.get(key, {}).get("field_evidence_id") != value for key, value in required.items()):
-            raise ValueError("Restore the exact published precision receipt before replay")
-        if matched:
-            key = min(matched)
-            receipt = matched[key]
-            published = acquired_version(roots.data, request_id, allow_personal_precision=True,
-                                         expected_precision_receipt=origin["receipt_id"])
-            if not published or published["version_id"] != receipt["version_id"]:
-                raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-            return {**receipt, "receipt_id": key}
+        if not matched or any(matched.get(key, {}).get("field_evidence_id") != value for key, value in required.items()):
+            raise ValueError("Restore the exact committed precision receipt before replay")
+        key = min(matched)
+        receipt = matched[key]
+        published = acquired_version(roots.data, request_id, allow_personal_precision=True,
+                                     expected_precision_receipt=origin["receipt_id"])
+        if not published or published["version_id"] != receipt["version_id"]:
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+        return {**receipt, "receipt_id": key}
+    if preflight_only:
+        return None
+
     args = Namespace(
         asset="etf", profile="minimal", market=None, mode="offline", synthetic_sdk=None,
         symbols=[plan["codes"][0][3:]], **plan["interval"], synthetic_sha256=None,
@@ -437,6 +439,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
                           allow_personal_precision=private_precision,
                           expected_precision_receipt=precision_origin["receipt_id"] if precision_origin else None)
     if cached:
+        if precision_origin is not None:
+            raise ValueError("Restore the exact committed precision receipt before replay")
         collected = cached["collected_at"]
         raw = _checked(
             AcquisitionIssue.ARCHIVE_REJECTED, archived_pack, roots.data,
