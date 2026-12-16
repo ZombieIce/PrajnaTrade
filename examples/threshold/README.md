@@ -46,18 +46,20 @@ prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   exercise is not real-data evidence, a #247/#297 verdict, or a release.
   Rehearse with `pytest -q tests/test_v2_native_threshold.py` in the
   installed test environment, not a user data directory.
-- Add `--run first_comparison` to save one immutable private trial. The
+- Add `--run first_comparison` to save one immutable private trial in the
+  operator's workspace metadata, separate from generic Discovery runs. The
   strategy ID is its main name; the small names are `threshold_05`,
   `threshold_10`, `threshold_15`, `threshold_20` and
   `monthly_equal_weight`. Nothing is selected or promoted. After changing
   session, repeat the same command with `--resume` for a verified complete
   or partial report. This rechecks the original owner, grant, source evidence,
-  strategy parameters and frozen identity without reading market partitions;
+  strategy parameters, content pin and frozen identity without reading market partitions;
   it never restarts execution or opens protected data. If an interruption
   prevented publication, run the original command again with the same name
   and inputs. Change the name for a different trial. Add `--export` instead of
-  `--resume` for aggregate JSON on stdout only. It omits per-session prices,
-  orders, receipts and private paths. Compare each version using its own
+  `--resume` for aggregate JSON on stdout only. It includes the known
+  provider identifier, strategy label and comparable fee/slippage rates.
+  It omits session dates, prices, orders, receipts and private paths. Compare each version using its own
   current grant and names; never use an expired or revoked grant to show an
   earlier report.
 - Define pins the reviewed decision and manifest fields in an external
