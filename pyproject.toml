@@ -33,6 +33,7 @@ prajna-shadow = "prajna_core.shadow.cli:main"
 prajna-data = "prajna_core.data.cli:main"
 prajna-universe = "prajna_core.universe.cli:main"
 prajna-factor = "prajna_core.factor.cli:main"
+prajna-define = "prajna_core.registry.define:main"
 prajna-discovery = "prajna_core.discovery:main"
 prajna-setup = "prajna_core.workspace.setup:main"
 

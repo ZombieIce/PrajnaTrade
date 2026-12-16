@@ -226,11 +226,18 @@ A normal sub-lot remainder can be complete. Missing quotes cannot reset
 reference prices. A hold may see the same attempt again. Compare both
 accounts in `comparison.json`; only the strategy can decide to resubmit.
 
-For a frozen #227 synthetic cycle, use the [native fixed price path](../../../examples/threshold/README.md):
-`prajna-discovery etf-thresholds` compares all four thresholds against
-monthly equal weight. Keep the same historical authorization and split.
+Use the [native fixed price path](../../../examples/threshold/README.md) to
+compare all four thresholds with monthly equal weight on one frozen cycle.
+For a #227 synthetic cycle, run `prajna-discovery etf-thresholds` without a
+real-data option. For a licensed real #391 historical Discovery cycle, opt in
+with `--l3-price-replay`. Keep the original grant and split. Model only the
+identified daily open; never infer opening tradability from the day-end
+status or claim actual fills. L3 is exploration only. No Validation or Shadow.
 Do not use an observed-union sync, run, grid or scan archive for this path.
-Report gaps, partial ledgers and proxy-only limitations.
+Report gaps, partial ledgers and proxy-only limitations. A named `--run` is
+operator-private, not a generic Discovery run. Under the same current grant,
+`--resume` opens that report, while `--export` returns only checked aggregates,
+provider label and costs. Neither rereads market payload nor promotes a trial.
 
 For the legacy observed-union [three-ETF threshold exercise](../../../examples/threshold/README.md),
 use a fresh external Define package. Set `threshold_pct` to 5, 10, 15 or 20

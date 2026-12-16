@@ -326,6 +326,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         comparison.add_argument("--workspace", action=SingleSourceOption)
         for key in ("strategy", "name", "cycle", "research-grant"):
             comparison.add_argument("--" + key, required=True, action=SingleSourceOption)
+        comparison.add_argument("--l3-price-replay", action="store_true",
+                                help="Opt into authorized BaoStock L3 paper pricing; never confirmed fills")
+        comparison.add_argument("--run", action=SingleSourceOption, help="Store a named trial privately")
+        restore = comparison.add_mutually_exclusive_group()
+        restore.add_argument("--resume", action="store_true", help="Reopen the exact named, authorized trial")
+        restore.add_argument("--export", action="store_true", help="Print only the authorized aggregate report")
     if not discovery_only:
         from prajna_core.data.field_catalog import PACKAGES, PURPOSES
 
@@ -679,6 +685,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         from prajna_core.data.etf_threshold import HistoryScopeError, compare
 
         try:
+            if (args.resume or args.export) and not args.run:
+                raise ValueError("--resume and --export require --run")
             roots = resolve_workspace(args.workspace)
             return EXIT_CODES[compare(roots, args, _package(roots, args.strategy))]
         except HistoryScopeError as error:

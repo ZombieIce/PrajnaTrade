@@ -8,8 +8,15 @@ from math import fsum
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, ObservedPanel, run_observed
 from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data import etf_threshold_reports
 from prajna_core.data.etf_research_cycles import native_etf_discovery
-from prajna_core.market.pit import available_by, observed_signal_clock, session_cutoff
+from prajna_core.data.etf_threshold_model import L3_OPEN, assumed_daily_cell, modeled_open
+from prajna_core.market.pit import (
+    available_by,
+    observed_signal_clock,
+    observed_signal_cutoff,
+    session_cutoff,
+)
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.defaults import CASH_SETTINGS, package_defaults
 from prajna_core.registry.threshold import SYMBOLS, THRESHOLDS, check_package
@@ -42,6 +49,7 @@ class _FixedPanel(ObservedPanel):
     """Supply only current closes to the example; openings never depend on future bars."""
 
     evidence: dict
+    modeled: bool = False
 
     def openings(self, day):
         prices, blocked = {}, {}
@@ -77,29 +85,52 @@ def _proof(row):
             "release_upper": row["release"]["upper"]}
 
 
-def _panel(projection):
+def _modeled_close(row, cutoff):
+    return (assumed_daily_cell(row)
+            and datetime.fromisoformat(row["effective_at"]) == cutoff.replace(hour=15, minute=0))
+
+
+def _modeled_price(row):
+    try:
+        return _price(row) if row else None
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+
+
+def _panel(projection, *, modeled=False):
     cells = {(r["session"], r["symbol"], r["field"]): r for r in projection["observations"]}
     bars, evidence = {}, {}
     for day in projection["dev_calendar"]:
         cutoff = session_cutoff(day, opening=True)
+        signal_cutoff = observed_signal_cutoff(day, projection["clock"]) if modeled else None
         for symbol in SYMBOLS:
             close, opening, status = (cells.get((day, symbol, f)) for f in _FIELDS)
             reason = None
-            if not _timely(status, cutoff):
+            if modeled:
+                reason = modeled_open(opening, status, day)
+            elif not _timely(status, cutoff):
                 reason = "opening_status_unproven"
             elif status["value"] is not False:
                 reason = "suspended"
             elif not _timely(opening, cutoff) or datetime.fromisoformat(opening["effective_at"]) != cutoff:
                 reason = "opening_price_unproven"
-            evidence[day, symbol] = {
-                "date": day, "symbol": symbol, "reason": reason,
-                "open": _proof(opening), "status": _proof(status),
-            }
-            bars[day, symbol] = {
-                "open": _price(opening) if not reason else None, "close": _price(close) if close else None,
-                "signal_eligible": bool(close and status and status["value"] is False),
-            }
-    return _FixedPanel(projection["dev_calendar"], SYMBOLS, bars, {}, evidence=evidence)
+            if modeled:
+                price = _modeled_price(opening) if reason is None else None
+                if price is None and reason is None:
+                    reason = "reported_open_invalid"
+                nav_close = (_modeled_price(close) if _modeled_close(close, signal_cutoff)
+                             and close["unit"] == "CNY/unit" else None)
+                active = _modeled_close(status, signal_cutoff) and status["unit"] == "flag" and status["value"] is False
+                proof = {"status_at_open": "unknown", "daily_status": _proof(status)}
+            else:
+                price = _price(opening) if reason is None else None
+                nav_close = _price(close) if close else None
+                active = status is not None and status["value"] is False
+                proof = {"status": _proof(status)}
+            evidence[day, symbol] = {"date": day, "symbol": symbol, "reason": reason,
+                                      "open": _proof(opening), **proof}
+            bars[day, symbol] = {"open": price, "close": nav_close, "signal_eligible": bool(nav_close and active)}
+    return _FixedPanel(projection["dev_calendar"], SYMBOLS, bars, {}, evidence=evidence, modeled=modeled)
 
 
 def _ledger(panel, options, *, decision=None, benchmark=None):
@@ -119,7 +150,16 @@ def _ledger(panel, options, *, decision=None, benchmark=None):
     state = report["strategy_state"]
     last = report["order_attempts"][-1] if report["order_attempts"] else {}
     paused = report["monthly_paused"] if benchmark is not None else bool(state and state["phase"] == "paused")
+    fills = report["fills"]
+    if panel.modeled:
+        # Independent explicit evidence class carried by every proxy fill.
+        for attempt in report["order_attempts"]:
+            attempt.update(execution_basis=L3_OPEN, status_at_open="unknown")
+            for fill in attempt["fills"]:
+                fill.update(execution_basis=L3_OPEN, status_at_open="unknown")
+    count = len(fills) if panel.modeled else 0
     return {
+        "proxy_fills": {"l3_count": count, "fill_count": len(fills), "l3_share": count / len(fills) if fills else None},
         "settled": complete and bool(last.get("batch_complete")) and not paused,
         "execution_state": {"paused": paused, "retry_limit": options["max_retries"]},
         "equity_curve": curve, "metrics": {
@@ -140,7 +180,9 @@ def compare(roots, args, package):
     options = {key: config[key] for key in CASH_SETTINGS}
     options.update(trading_cost_policy=None, schedule=package.manifest.to_json()["schedule_policy"],
                    max_retries=_MAX_RETRIES)
-    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant) as view:
+    l3_mode = args.l3_price_replay
+    real_options = {"allow_real_prices": True} if l3_mode else {}
+    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant, **real_options) as view:
         meta = view.metadata
         days = meta["dev_calendar"]
         if (meta["purpose"] != "historical_discovery" or meta["clock"] != observed_signal_clock()
@@ -152,37 +194,63 @@ def compare(roots, args, package):
         runner = RestrictedRunner(on_decision=lambda _: view.checkpoint())
         decisions = [PackageDecision(package, {"threshold_pct": pct, "max_retries": _MAX_RETRIES},
                                      runner=runner, observed_sparse_bars=True) for pct in THRESHOLDS]
+        if l3_mode and meta.get("data_kind") != "real":
+            raise ValueError("L3 price replay requires an authorized real ETF price cycle")
+        basis = L3_OPEN if l3_mode else "observed_open_proxy"
+        research_identity = digest({"snapshot": meta["dev_snapshot_id"], "options": options,
+                                    "model": "native-etf-real-l3-price-v1" if l3_mode else "native-etf-price-v1",
+                                    "execution": OBSERVED_EXECUTION,
+                                    "decisions": [d.identity.to_json() for d in decisions]})
+        request = dict(symbols=list(SYMBOLS), fields=_FIELDS, start=days[0], end=days[-1])
+        if args.run:
+            evidence = view.evidence(**request)
+            path = etf_threshold_reports.report_path(roots, meta["cycle_id"], args.run)
+            binding = {"cycle_id": meta["cycle_id"], "grant_id": args.research_grant,
+                       "research_identity": research_identity, "evidence_id": evidence["evidence_id"]}
+            if args.resume or args.export:
+                saved = etf_threshold_reports.reopen(path, binding, view.checkpoint)
+                output = canonical_json(etf_threshold_reports.export_summary(saved) if args.export else saved)
+                view.checkpoint()
+                print(output)
+                return saved["status"]
+            etf_threshold_reports.require_fresh(path)
         runner.check_available()
-        projection = view.observations(symbols=list(SYMBOLS), fields=_FIELDS, start=days[0], end=days[-1])
-        if projection["data_kind"] != "synthetic":
-            raise ValueError("Only the synthetic ETF rehearsal is available")
-        panel = _panel(projection)
+        projection = view.observations(**request)
+        if projection["data_kind"] != ("real" if l3_mode else "synthetic"):
+            raise ValueError("ETF projection must match the explicitly requested price model")
+        panel = _panel(projection, modeled=l3_mode)
+        limits = ["no_price_band_or_fill_proof", "raw_price_only_no_dividend_or_adjustment"]
+        if l3_mode:
+            limits += ["historical_daily_close_availability_assumed_at_1531", "historical_open_status_unknown",
+                       "published_at_and_revision_lineage_unknown"]
         report = {
             "scope": "development", "data_kind": projection["data_kind"],
             **{k: meta[k] for k in ("frozen_id", "cycle_id", "dev_snapshot_id", "version_id", "clock", "dev_calendar")},
             "purpose": meta["purpose"], "same_session_system_replay": False,
+            "source": sorted({row["source"] for row in projection["observations"]}),
             "system_receipts": {row["version_id"]: row["system"] for row in projection["observations"]},
-            "exploration_only": projection["exploration_only"], "formal_validation_eligible": False,
+            "exploration_only": l3_mode or projection["exploration_only"], "formal_validation_eligible": False,
             "shadow_eligible": False, "strict_execution_eligible": False,
-            "execution_basis": "observed_open_proxy", "opening_eligibility": "unverified",
-            "limits": ["no_price_band_or_fill_proof", "raw_price_only_no_dividend_or_adjustment"],
+            "execution_basis": basis, "opening_eligibility": "unverified",
+            "limits": limits,
             "opening_evidence": list(panel.evidence.values()),
             "gaps": [{k: row[k] for k in ("session", "symbol", "field", "reason")} for row in projection["gaps"]],
-            "options": options, "strategy_id": package.manifest.strategy_id,
-            "research_identity": digest({"snapshot": meta["dev_snapshot_id"], "options": options,
-                                         "model": "native-etf-price-v1", "execution": OBSERVED_EXECUTION,
-                                         "decisions": [d.identity.to_json() for d in decisions]}),
+            "options": options, "strategy_id": package.manifest.strategy_id, "research_identity": research_identity,
             "candidates": [],
         }
         for pct, decision in zip(THRESHOLDS, decisions, strict=True):
             view.checkpoint()
             with decision.replay() as worker:
                 result = _ledger(panel, options, decision=worker)
-                report["candidates"].append({"threshold_pct": pct, **result})
+                report["candidates"].append({"variant": f"threshold_{pct:02d}", "threshold_pct": pct, **result})
         view.checkpoint()
-        report["benchmark"] = _ledger(panel, options, benchmark=package.manifest.benchmark)
+        report["benchmark"] = {"variant": "monthly_equal_weight",
+                               **_ledger(panel, options, benchmark=package.manifest.benchmark)}
         ledgers = [*report["candidates"], report["benchmark"]]
         report["status"] = "completed" if all(r["settled"] for r in ledgers) else "partial"
+        if args.run:
+            report["run_name"] = args.run
+            etf_threshold_reports.seal(path, report, binding, view.checkpoint)
         output = canonical_json(report)
         view.checkpoint()
         print(output)
