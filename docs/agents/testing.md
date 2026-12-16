@@ -21,6 +21,12 @@ when installed (set `PYTEST_WORKERS=0` for serial runs), and prints the mode
 and command. Point it at a specific interpreter with
 `PYTHON=/path/to/python scripts/test.sh fast`.
 
+`tests/test_v2_etf_momentum.py` exercises the installed standalone
+[ETF study](../contracts/factor-fixed.md#standalone-etf-momentum-393),
+including the native partition allowlist, independent fit authority,
+calendar clipping, replay and a simulated L3 provider boundary. No real
+personal data or separate strategy package is needed.
+
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,
 legacy `discovery_split` cross-check, Parquet/metadata invariance and A-share

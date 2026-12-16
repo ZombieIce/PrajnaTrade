@@ -185,3 +185,62 @@ native macOS isolation available, `pytest -q tests/test_v2_factor_fixed.py
 -m isolation`. These include archive and I/O guards, purpose separation,
 late benchmark/asset status and version replay. Downstream dynamic
 composition and engineering handoff remain separate (#256, #356).
+
+## Standalone ETF momentum (#393)
+
+Separate from the synthetic-only, strategy-bound commands above. This
+operator study requires **no Strategy Package**. Use the installed
+`prajna-factor` in the private workspace that owns an already authorized,
+frozen historical Discovery cycle. Do not start a new cycle to obtain a
+longer window. No network or data acquisition. Obtain separate permission
+for private personal research before using the real lane.
+
+Example (Bash): set `ws`, `name`, `cycle`, `research_grant`, `symbol` (one
+authorized ETF), `fit_session` (an actual Development date), and `expiry`
+(a future offset timestamp) from the private operator context. For synthetic
+engineering fixtures only, **omit** `--personal-research`. Neither mode
+accepts the other kind of data.
+
+```bash
+set -eu -o pipefail
+get() { python -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+factor() { local cmd=$1; shift; prajna-factor "$cmd" --workspace "$ws" "$@"; }
+study=$(factor start --scope builtin --factor etf_momentum --parameters '{"days":20}' | get study_id)
+pin=(--study "$study" --name "$name" --cycle "$cycle")
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" --personal-research | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+- `start` pins the built-in definition and positive trading-session lag
+  `days` only. A new parameter requires a new pin and independent fit
+  grant. `authorize-etf-fit` binds the owner, source authority, version,
+  Build, cycle, Development projection, signal plan, selection and cutoff
+  using metadata only. The owner grant alone cannot run a fit.
+- `study-etf` checks current authority before reading the selected ETF's
+  unadjusted close and suspension status. Use only the required tail of
+  frozen warmup and Development through the fit session. Keep gaps on
+  the original exchange calendar. Momentum at D is close(D) / close(D−days)
+  − 1, using only observations admitted at each day's Shanghai 15:31
+  cutoff. A personal L3 daily assumption is **not** an original release
+  time, actual system receipt or opening tradeability proof.
+- For h = 1, 5, 20, compare **statistical** raw close(D+h) / close(D) − 1
+  over the same matched event windows. Report positive and nonpositive
+  signal counts and means. `hold_mean` always holds in those windows;
+  `timing_mean` counts zero cash return only on matched nonpositive
+  signals. Empty means are null; no matched horizons is
+  `insufficient_sample`. No dividends or costs, no executable fills,
+  continuous account returns, significance claim or strategy selection.
+  Next-open execution evidence is unavailable, never filled from closes.
+- Per horizon, `matched + pending + clipped + sum(losses)` equals observed
+  Development session count. First exclude exits outside Development
+  (clipped), then beyond fit (pending), unavailable signals and missing
+  exits. `overlapping` counts matched starts before the preceding matched
+  exit. Do not treat the observations as independent. Overall signal and
+  field-gap counts are separate diagnostics, not additional deductions.
+- Keep IDs and output private. Only aggregate diagnostics and identity
+  fingerprints are archived, not source rows. `--verify` rechecks the same
+  grant, recomputes and compares the sealed receipt; no repair, refresh
+  or cached grant. Revocation, expiry, changed evidence and mismatches
+  block reuse. No Formal Validation, Shadow or #273 acceptance implied.

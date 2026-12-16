@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import etf_study, fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -71,6 +71,10 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command == "authorize-etf-fit":
+        return etf_study.authorize(roots, args)
+    if args.command == "study-etf":
+        return etf_study.evaluate(roots, args)
     if args.command in _FIXED:
         return _fixed_calculation(roots, args)
     if args.command == "resume":
@@ -105,6 +109,20 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("authorize-etf-fit", "study-etf"):
+        etf = commands.add_parser(action, allow_abbrev=False)
+        etf.register("action", None, SingleSourceOption)
+        etf.add_argument("--workspace")
+        for name in ("study", "name", "cycle"):
+            etf.add_argument("--" + name, required=True)
+        if action == "authorize-etf-fit":
+            for name in ("research-grant", "symbol", "fit-session", "expires-at"):
+                etf.add_argument("--" + name, required=True)
+            etf.add_argument("--personal-research", action="store_true",
+                             help="Only for real, private L3 price exploration")
+        else:
+            etf.add_argument("--grant", required=True, help="Independent ETF fit authorization")
+            etf.add_argument("--verify", metavar="RECEIPT", help="Recompute and verify a private receipt")
     for action in _FIXED:
         parser_fixed = commands.add_parser(action, allow_abbrev=False)
         parser_fixed.register("action", None, SingleSourceOption)
