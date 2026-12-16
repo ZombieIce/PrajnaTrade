@@ -320,6 +320,7 @@ class ObservedReplay:
         self, panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
         transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None, legacy=False,
         score_start: str | None = None, open_ended: bool = False, prior_authorized: bool = True,
+        retry_monthly: bool = False,
     ):
         if not panel.dates or list(panel.dates) != sorted(set(panel.dates)):
             raise ValueError("Observed sessions must be nonempty and strictly increasing")
@@ -327,6 +328,7 @@ class ObservedReplay:
             raise ValueError("Choose one candidate or benchmark per observed account")
         self.panel = panel
         self.open_ended = open_ended
+        self.retry_monthly = retry_monthly
         self.initial_cash = initial_cash
         self.account = _Account(
             initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
@@ -425,10 +427,14 @@ class ObservedReplay:
         if benchmark is not None:
             emit = not self.signals or (monthly and self.months[month] == 1 and month != self.construction_month)
             if not emit:
+                if (monthly and self.retry_monthly and self.attempts and self.attempts[-1]["date"] == day
+                        and not self.attempts[-1]["batch_complete"]):
+                    self.pending = self.signals[-1], self.monthly_intent, {}, None
                 return
             members = benchmark.constituents if monthly else (benchmark,)
             intent = TargetAllocationIntent(weights=dict.fromkeys(members, 1 / len(members)),
                                             purpose="monthly" if self.signals else "initial", cycle=month)
+            self.monthly_intent = intent
             missing = {}
         else:
             history, inputs = panel.decision_inputs(index, cutoff, self.count)

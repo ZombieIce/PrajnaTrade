@@ -3,9 +3,69 @@
 Public example code, not a private Strategy Package, recommendation or real
 performance result. The tests use **synthetic** bars for 511260, 513300 and
 518880. The strategy uses the three symbols in the account, not a hard-coded
-list. It needs the daily `observed_union` inputs, not an authority replay.
+list. Select one path; never copy native prices into the legacy path.
 
-## Try it in a fresh external workspace
+## Frozen native three-ETF Discovery (#218 B, synthetic only)
+
+Use the matching checkout's example and installed environment on a Mac
+with working isolation. Start from **one** [native #227 cycle](../../docs/contracts/daily-cycle.md#native-synthetic-fixed-etf-cycle-227)
+in the recorded external workspace. It needs a current owner-local
+`historical_discovery` grant covering `etf_open etf_close suspended` for
+511260, 513300 and 518880. Use the original cycle name, ID and grant ID.
+A Build, Review, snapshot or imported file is not a substitute. If the
+fields aren't covered, stop; don't widen the grant or change the split.
+
+```bash
+# Use the workspace Python. Preview first; add --confirm only after checking.
+python -m prajna_core.registry.define --workspace "$ws" --strategy-id etf_step \
+  --pool 511260 513300 518880 --threshold-example "$checkout/examples/threshold"
+# After confirmation, run on the same authorized Development sessions:
+prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
+  --name "$name" --cycle "$cycle" --research-grant "$grant"
+```
+
+- This is the price-only part of #287. No acquisition, second import,
+  split, scan archive, factor computation, Validation or Shadow. JSON goes
+  to the operator's stdout; do not publish private reports. An offline
+  exercise is not real-data evidence, a #247/#297 verdict, or a release.
+  Rehearse with `pytest -q tests/test_v2_native_threshold.py` in the
+  installed test environment, not a user data directory.
+- Define pins the reviewed decision and manifest fields in an external
+  package. The restricted runner executes that same example separately
+  for 5/10/15/20 percent. The monthly benchmark and all four candidates
+  start at the first Development close, without warmup positions. They
+  use the same 100-unit lots, next-open matcher, raw prices, cash, fees
+  and slippage. For an explicit cost model supply `--initial-cash`,
+  `--transaction-cost-bps` and `--slippage-bps` to both Define calls.
+  Keep the defaults fixed for replay. `research_identity` binds the
+  snapshot, sealed strategies, parameters and options.
+- The adapter supplies the example's current-close input from the frozen
+  calendar, **not** a union of available bars. The 15:31 Shanghai decision
+  uses only eligible closes with known active status. L3 remains exploration
+  only. System receipt and readback clocks are retained separately, not
+  backdated. At 09:30 both the open and an active status need independent
+  L1/L2 evidence effective and released by then. Neither later status nor a
+  missing quote authorizes a fill. This is a **proxy**: no assertion of
+  price-band eligibility, queue priority, actual fill or strict outcome.
+- In `candidates`, inspect `signals` (purpose, cycle, trigger),
+  `order_attempts` (fills and expired legs), `strategy_state` and
+  `equity_curve`. Absolute moves must **exceed** the threshold. A partial
+  attempt retains the earlier anchors; even after reversal, resubmit
+  weights from the current account. Only complete baskets reset all anchors
+  to that opening, including already-satisfied legs. One attempt plus three
+  retries can end paused. The monthly account signals on each month's
+  first frozen session except the construction month; unresolved weights
+  retry on later openings until superseded, without a threshold retry cap.
+- Check `opening_evidence` and `gaps`. Prior close may size another leg
+  at the next opening, never stand in for a missing held close at NAV.
+  Reported raw price return excludes dividends and adjustments. Drawdown is
+  the worst NAV/peak minus one, starting at initial cash. Turnover sums
+  absolute opening notional over initial cash, including construction.
+  Incomplete valuation or no fills suppress return and drawdown. Exit 3
+  (`partial`) also covers unsettled accounts; exit 2 (`blocked`) discloses
+  no comparison. Restore authority or isolation rather than falling back.
+
+## Legacy observed-union exercise in a fresh external workspace
 
 1. Preview `python -m prajna_core.registry.define --strategy-id etf_daily --pool 511260 513300 518880 --frequency 1d`.
    Check the pool, observed axis, and monthly equal-weight benchmark, then

@@ -12,6 +12,11 @@ monthly equal weight across the entire declared pool. Daily frequency defaults t
 `1d`; other markets and frequencies are not supported by this first workflow.
 Do not ask for historical dates, a warmup period, a hypothesis or a brief.
 
+For the [native fixed three-ETF exercise](../../../examples/threshold/README.md)
+only, pass `--threshold-example "$checkout/examples/threshold"` in preview
+and confirmation. This pins the reviewed price strategy and monthly benchmark,
+not arbitrary code, a new data grant or a new calendar.
+
 ## Preview, then confirm
 
 预览时分开说明基准规则与策略代码。创建策略包不代表已经取得 Discovery 数据，
