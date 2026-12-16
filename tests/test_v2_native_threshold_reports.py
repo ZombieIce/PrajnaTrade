@@ -55,12 +55,18 @@ def test_partial_report_can_resume_but_corruption_cannot(tmp_path, capsys, opera
     from test_v2_etf_field_evidence import FUNDS
     from test_v2_native_etf_cycle_plan import SESSIONS
 
+    from prajna_core.data.market_versions import read_daily_version_header
     from prajna_core.discovery import main
 
     late = {(s, day, "etf_open"): {"lower": "15:30:00"} for s in FUNDS for day in SESSIONS[:10]}
-    args, cycle, _ = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a), overrides=late)
+    args, cycle, acquisitions = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a), overrides=late)
+    allowed = {
+        p["sha256"] for source in acquisitions
+        for p in read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])["partitions"]
+        if p["table"] in {"daily", "status"} and p["date"] in cycle["development"]
+    }
     request = (*args, "--run", "partial_report")
-    report = operator(*request, program="prajna-discovery", code=3)
+    report = operator(*request, program="prajna-discovery", allowed=allowed, code=3)
     assert report["status"] == "partial"
     reopened = operator(*request, "--resume", program="prajna-discovery", allowed=set(), code=3)
     assert reopened == report
@@ -74,3 +80,9 @@ def test_partial_report_can_resume_but_corruption_cannot(tmp_path, capsys, opera
     assert main([*request, "--workspace", str(tmp_path), "--resume"]) == 2
     response = json.loads(capsys.readouterr().out)
     assert "candidates" not in response
+
+
+def test_synthetic_cannot_be_reported_as_real_l3(tmp_path, capsys, operator):  # noqa: F811
+    args, _, _ = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
+    report = operator(*args, "--l3-price-replay", "--run", "cannot_relabel", program="prajna-discovery", code=2)
+    assert report["status"] == "blocked" and "candidates" not in report

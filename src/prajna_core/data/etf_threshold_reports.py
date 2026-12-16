@@ -71,6 +71,7 @@ def export_summary(report):
         "portfolios": [
             {"variant": account["variant"], "metrics": account["metrics"],
              "settled": account["settled"], "execution_state": account["execution_state"],
+             "proxy_fills": account["proxy_fills"],
              "signal_count": len(account["signals"]), "order_attempt_count": len(account["order_attempts"]),
              "failed_attempt_count": sum(not a["batch_complete"] for a in account["order_attempts"])}
             for account in [*report["candidates"], report["benchmark"]]

@@ -5,7 +5,7 @@ performance result. The tests use **synthetic** bars for 511260, 513300 and
 518880. The strategy uses the three symbols in the account, not a hard-coded
 list. Select one path; never copy native prices into the legacy path.
 
-## Frozen native three-ETF Discovery (#218 B, synthetic only)
+## Frozen native three-ETF Discovery (#392)
 
 Use the matching checkout's example and installed environment on a Mac
 with working isolation. Start from **one** [native #227 cycle](../../docs/contracts/daily-cycle.md#native-synthetic-fixed-etf-cycle-227)
@@ -19,14 +19,28 @@ The command refuses narrower declarations before loading market rows.
 
 ```bash
 # Use the workspace Python. Preview first; add --confirm only after checking.
-python -m prajna_core.registry.define --workspace "$ws" --strategy-id etf_step \
+prajna-define --workspace "$ws" --strategy-id etf_step \
   --pool 511260 513300 518880 --threshold-example "$checkout/examples/threshold"
 # After confirmation, run on the same authorized Development sessions:
 prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   --name "$name" --cycle "$cycle" --research-grant "$grant"
 ```
 
-- This is the price-only part of #287. No acquisition, second import,
+- For a real licensed #391 native ETF cycle only, request
+  `--l3-price-replay` explicitly, including when reopening a trial.
+  This mode uses only the same authorized Discovery version. Verified
+  source provenance does not establish the historical first publication
+  or a 09:30 tradability record. The 15:31 close input is a disclosed L3
+  daily-price assumption; the following session's admitted raw reported
+  open is only a paper-accounting price. At the open the trading status is
+  unknown. A later active status does not backfill it; absent or invalid
+  opens, no-trade/placeholder rows and contradictions produce no fill.
+  `proxy_fills` counts these assumptions separately from
+  any claim of actual fills. Separate actual receipt and queryability
+  timestamps are retained; they are not backdated. Neither strict
+  historical outcomes, eligibility for validation, mature training labels,
+  nor Shadow Live are implied.
+- This is the price-only part of #392. No acquisition, second import,
   split, scan archive, factor computation, Validation or Shadow. JSON goes
   to the operator's stdout by default; do not publish private reports. An offline
   exercise is not real-data evidence, a #247/#297 verdict, or a release.
@@ -59,7 +73,7 @@ prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   calendar, **not** a union of available bars. The 15:31 Shanghai decision
   uses only eligible closes with known active status. L3 remains exploration
   only. System receipt and readback clocks are retained separately, not
-  backdated. At 09:30 both the open and an active status need independent
+  backdated. In the synthetic rehearsal at 09:30 both the open and an active status need independent
   L1/L2 proof released by then. The open quote must be effective at that
   opening instant, whereas the status may be effective earlier that session.
   Neither later status nor a

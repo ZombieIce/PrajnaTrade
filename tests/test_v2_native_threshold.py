@@ -4,10 +4,10 @@ import json
 import subprocess
 import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from cli_helpers import repo_root
-from test_v2_auto_history_cli import DEFINE
 from test_v2_etf_field_evidence import FUNDS
 from test_v2_etf_research_bridge import operator  # noqa: F401
 from test_v2_factor_fixed import record_workspace
@@ -26,7 +26,7 @@ def define(root):
     args = ("--workspace", root, "--pool", *FUNDS, "--threshold-example", repo_root() / "examples/threshold",
             "--initial-cash", "30000", "--transaction-cost-bps", "0", "--slippage-bps", "0")
     def installed(*extra):
-        return subprocess.run([sys.executable, "-I", "-m", DEFINE, *args, *extra], cwd=root,
+        return subprocess.run([Path(sys.executable).with_name("prajna-define"), *args, *extra], cwd=root,
                               text=True, capture_output=True, timeout=30)
 
     preview = installed()
