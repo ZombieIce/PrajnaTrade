@@ -144,11 +144,30 @@ versions, the Build archive and any caches. It binds the physical recorded
 workspace, exact field release, intended use, expiry, date/field/symbol scope
 and cutoff. Copying a grant, market store or Build to another workspace does
 not transfer authority. The owner can revoke its local grant without changing
-any data or history, even after source permission expires. Current source
-rights are resolved from the authenticated grant before opening a Build, not
-from a caller-provided Build. Grant issuance checks both owner/expiry and
-source deadline under the grant writer lock before publication. The Build
-rechecks current rights before protected reads and persistence.
+any data or history, even after source permission expires. After a setup
+upgrade, a supporting `prajna-setup` runner binds the exact saved copy of
+the direct predecessor during activation. Keep the original setup snapshots.
+Only revocation can follow these bindings, in the same physical workspace
+with unchanged private roots. The chain must be intact from the active
+setup to the grant's generation. Older edges beyond that generation are
+irrelevant. A missing or inconsistent binding before that generation
+leaves the old grant unusable and revocation unconfirmed. Current grants
+do not need the chain.
+
+The runner performing the upgrade determines whether it records a binding.
+The first upgrade **into** a supporting release can still be unbound if
+it runs from an older installation. Check `grant_revocation.direct_predecessor`
+in the preview (current state), completed upgrade (new state), or
+`prajna-setup verify`. `recorded` reports the presence of a binding, not
+proof of the full path. Later upgrades cannot backfill legacy unbound
+links. Do not edit setup metadata or move old grants to work around this.
+An old grant never authorizes reads or research in the new setup.
+
+Current source rights are resolved from the authenticated grant before
+opening a Build, not from a caller-provided Build. Grant issuance checks
+both owner/expiry and source deadline under the grant writer lock before
+publication. The Build rechecks current rights before protected reads and
+persistence.
 Market backups preserve the Build-to-release reference but not the grant.
 A different purpose, narrower grant or new field release requires an
 independent approval; the old receipt does not inherit it.
