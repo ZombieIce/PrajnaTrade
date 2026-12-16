@@ -12,12 +12,23 @@ from prajna_core.adapters.baostock_collector import (
     MAIN_BOARD_COMMAND_SECONDS,
     collect_sdk,
 )
-from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
+from prajna_core.adapters.baostock_daily import COLUMNS, confirmed_closure, normalize_sdk
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
-from prajna_core.data.daily_package import check_local_origin, daily_units
-from prajna_core.data.etf_field_evidence import field_contract, readback_observation
+from prajna_core.data.daily_package import (
+    DailyValidationError,
+    check_local_origin,
+    daily_units,
+    transient_daily_rows,
+)
+from prajna_core.data.etf_field_evidence import (
+    field_contract,
+    personal_field_cells,
+    personal_field_scope,
+    personal_metadata,
+    readback_observation,
+)
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
@@ -225,12 +236,15 @@ def _checked(issue, check, *args):
         raise AcquisitionRejected(issue) from None
 
 
-def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None):
+def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None, personal=False):
     try:
-        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
+        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests, board_range=board_range,
+                             **({"personal": True} if personal else {}))
     except AcquisitionRejected:
         raise
-    except ValueError:
+    except ValueError as error:
+        if personal and isinstance(error, DailyValidationError):
+            raise AcquisitionRejected(error.issue) from None
         raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
     except Exception as error:
         if plan["asset"] == "stock":
@@ -295,6 +309,10 @@ def _normalized_input(report, license_info, request_id, raw, candidate, coverage
         "coverage": coverage,
         "normalized_bytes": len(normalized),
     }
+    if personal_field_scope(plan, license_info["reference"]):
+        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"],
+                                     coverage.get("quarantined", ()))
+        binding["coverage"] = {**coverage, "personal_daily": personal_metadata(candidate, cells)}
     return normalized, fingerprint, binding
 
 
@@ -304,12 +322,16 @@ def verify_minimal_capture(data_root, manifest):
     raw = archived_pack(data_root, bound["capture_sha256"])
     if not raw or len(raw) != bound["capture_bytes"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    candidate, coverage, _, cells = _inspect(bound["plan"], raw, manifest["collected_at"])
+    personal = personal_field_scope(bound["plan"], manifest["license"]["reference"])
+    candidate, coverage, _, cells = _inspect(bound["plan"], raw, manifest["collected_at"], personal=personal)
     _, fingerprint, expected = _normalized_input(
         bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
     )
     if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    if personal_field_scope(bound["plan"], manifest["license"]["reference"]):
+        return personal_field_cells(transient_daily_rows(candidate), candidate, bound["capture_sha256"],
+                                    coverage.get("quarantined", ()))
     return cells
 
 
@@ -350,6 +372,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
         else:
             if shared_budget is None:
+                if getattr(args, "closed_calendar", False) and license_info and personal_field_scope(plan, license_info["reference"]):
+                    report["closed_calendar"] = True
                 transfer = collect_sdk(roots, report)
             else:
                 def verify_capture(raw, requests):
@@ -364,7 +388,27 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         if collected is None:
             collected = datetime.now(legacy_v1.CN_TZ).isoformat()
     if inspected is None:
-        inspected = _inspect(plan, raw, collected, successful_requests=successful_requests, board_range=board_range)
+        personal = bool(license_info and personal_field_scope(plan, license_info["reference"]))
+        if personal and successful_requests == 1 and report.pop("closed_calendar", False) and write_receipt:
+            try:
+                table = confirmed_closure(raw, plan["interval"])
+            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                return {**report, "status": "partial", "reason": "normalization_rejected"}
+            proof = {"scope": "etf_calendar_closed_v1", "data_kind": "real", "plan": plan,
+                     "retention": license_info, "plan_id": report["plan_id"], "calendar": table,
+                     "collected_at": collected, "verified_calendar_requests": 1}
+            return {**report, "status": "partial", "reason": "no_open_session",
+                    "calendar_receipt": archive_pack_receipt(roots.data, proof),
+                    "coverage": {"upstream_daily_rows": 0}}
+        report.pop("closed_calendar", None)
+        try:
+            inspected = _inspect(plan, raw, collected, successful_requests=successful_requests,
+                                 board_range=board_range, personal=personal)
+        except AcquisitionRejected as error:
+            if not personal or cached:
+                raise
+            # Preserve aggregate transport evidence, not an invalid capture.
+            return {**report, "status": "partial", "reason": error.issue.value}
     candidate, coverage, directory_depth, cells = inspected
     # Given the verified total, a stock directory depth fixes the exact
     # calendar/directory/all-A schedule. ETF has only one planned schedule.
@@ -415,6 +459,9 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         version_id=version["version_id"],
         **binding,
     )
+    if write_receipt and personal_field_scope(plan, license_info["reference"]):
+        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"],
+                                     coverage.get("quarantined", ()))
     if cells is not None and write_receipt:
         read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False)
         contract = field_contract(report, cells)

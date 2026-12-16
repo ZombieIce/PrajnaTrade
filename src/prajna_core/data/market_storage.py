@@ -208,6 +208,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 if (digest(plan) != receipt["plan_id"]
                         or evidence_plan(plan, plan["evidence_purpose"], refs) != plan):
                     raise ValueError("Invalid synthetic ETF field handoff reference plan")
+                for calendar in plan.get("closed_calendar_refs", []):
+                    require("pack_receipts", calendar)
                 for ref in refs:
                     require("pack_receipts", ref["receipt_id"])
                     upstream = read_pack_receipt(root, ref["receipt_id"])

@@ -1,5 +1,7 @@
 """Pure calendar/first-anchor split from already authenticated native metadata."""
 
+from bisect import bisect_left, bisect_right
+from collections import Counter
 from datetime import date, timedelta
 
 from prajna_core.contracts.data import DateRange
@@ -9,12 +11,39 @@ from prajna_core.data.development import research_cut
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
 
+def _exchange_sessions(stored, headers):
+    # The authenticated exchange calendar can predate all three listings.
+    # A quote or status union alone cannot prove that open-day prefix.
+    sessions = stored["exchange_sessions"]
+    if not isinstance(sessions, list) or sessions != sorted(set(sessions)):
+        raise ValueError("Expected unique ordered ETF exchange sessions")
+    shards = {item["version_id"]: item["securities"] for item in stored["shards"]}
+    if shards.keys() != headers.keys() or len(shards) != len(stored["shards"]):
+        raise ValueError("Missing ETF calendar shard")
+    for version, header in headers.items():
+        bounds = header["interval"]
+        expected = Counter()
+        for security in shards[version].values():
+            start = bisect_left(sessions, max(bounds["start"], security["listing"]))
+            stop = bisect_right(sessions, bounds["end"])
+            if security["delisting"] is not None:
+                stop = min(stop, bisect_left(sessions, security["delisting"]))
+            absent = set(security.get("missing_dates", [])) - set(security.get("suspended_dates", []))
+            isolated = header.get("acquisition", {}).get("coverage", {}).get("quarantined", [])
+            absent.difference_update(row["session"] for row in isolated)
+            expected.update(day for day in sessions[start:stop] if day not in absent)
+        status = {p["date"]: p["count"] for p in header["partitions"] if p["table"] == "status"}
+        if status != dict(expected):
+            raise ValueError("ETF status coverage differs from the exchange calendar")
+    return set(sessions)
+
+
 def checked_calendar(stored, headers):
     """Derive the shared native ETF calendar only if its published digest proves it."""
     interval = DateRange(**stored["plan"]["interval"])
     if sorted(headers) != stored["plan"]["versions"]:
         raise ValueError("Missing native ETF calendar references")
-    observed = {
+    observed = _exchange_sessions(stored, headers) if stored["plan"]["data_kind"] == "real" else {
         part["date"]
         for manifest in headers.values() for part in manifest["partitions"]
         if part["table"] == "status"

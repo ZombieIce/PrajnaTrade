@@ -1,4 +1,4 @@
-"""Read-only F9 synthetic references, never a research grant or a source adapter."""
+"""Read-only native ETF references, never a research grant or a source adapter."""
 
 from collections import Counter
 from datetime import UTC, datetime
@@ -6,7 +6,9 @@ from datetime import UTC, datetime
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_field_evidence import (
+    PERSONAL_ARCHIVE,
     field_contract,
+    personal_field_scope,
     readback_observation,
     synthetic_field_scope,
 )
@@ -22,10 +24,10 @@ class FieldEvidencePermissionError(ValueError):
 
 
 def require_evidence_scope(purpose, selection):
-    if (purpose != PURPOSE or selection["data_kind"] != "synthetic"
-            or selection["archive_reference"] != "fixture-v1"
+    if (purpose != PURPOSE or (selection["data_kind"], selection["archive_reference"]) not in (
+            ("synthetic", "fixture-v1"), ("real", PERSONAL_ARCHIVE))
             or selection["etf_symbols"] != ["511260", "513300", "518880"]):
-        raise ValueError("Field evidence requires synthetic three-ETF review authority")
+        raise ValueError("Field evidence requires three-ETF review authority")
 
 
 def evidence_plan(base, purpose, refs):
@@ -48,8 +50,9 @@ def evidence_plan(base, purpose, refs):
 def _source_report(meta, ref):
     binding = meta["acquisition"]
     kind, license_info = meta["data_kind"], meta["license"]
-    if kind != "synthetic" or license_info["reference"] != "fixture-v1" or not synthetic_field_scope(binding["plan"]):
-        raise ValueError("Expected native synthetic ETF evidence; no import fallback")
+    if not ((kind == "synthetic" and license_info["reference"] == "fixture-v1" and synthetic_field_scope(binding["plan"]))
+            or (kind == "real" and personal_field_scope(binding["plan"], license_info["reference"]))):
+        raise ValueError("Expected native ETF evidence; no import fallback")
     return {
         **binding, "scope": "daily_acquisition", "status": "recorded", "data_kind": kind, "retention": license_info,
         "collected_at": meta["collected_at"], "package_sha256": meta["package_sha256"], "version_id": ref["version_id"],
@@ -60,7 +63,8 @@ def checked_evidence_receipt(meta, ref, receipt, instant):
     """Check trusted operator receipt pins, independently of research or payload access."""
     expected = _source_report(meta, ref)
     if (not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items())
-            or type(receipt.get("requests")) is not int or receipt["requests"] != 0
+            or type(receipt.get("requests")) is not int or receipt["requests"] < 0
+            or (expected["data_kind"] == "synthetic" and receipt["requests"] != 0)
             or receipt.get("formal_validation_eligible") is not False):
         raise ValueError("Field receipt does not bind the exact native source version and permission")
     body = receipt["field_evidence"]
@@ -68,6 +72,9 @@ def checked_evidence_receipt(meta, ref, receipt, instant):
     if (receipt["field_evidence_id"] != key or digest(body) != key
             or digest(field_contract(expected, body["cells"])) != key):
         raise ValueError("Invalid field evidence digest or source envelope")
+    if expected["data_kind"] == "real":
+        if digest(body["cells"]) != expected["coverage"]["personal_daily"]["cell_digest"]:
+            raise ValueError("Personal price assumptions differ from the native source binding")
     observed = receipt["field_evidence_observation"]
     stamp = observed["system"]["queryable_observed_by"]
     if (package_instant(stamp, "readback observation") > instant
@@ -114,7 +121,12 @@ def evidence_summary(meta, ref, receipt, cells):
     if cells is None or digest(field_contract(expected, cells)) != ref["field_evidence_id"]:
         raise ValueError("Field evidence no longer matches the exact native capture")
     observation = receipt["field_evidence_observation"]
+    telemetry = {}
+    if expected["data_kind"] == "real":
+        telemetry = {"source_requests": receipt["requests"], "source_rows": receipt["coverage"]["upstream_daily_rows"],
+                     "reused": receipt["reused"]}
     return {
+        **telemetry,
         **ref, "source": meta["source"], "license": meta["license"],
         "rule": receipt["field_evidence"]["rule"], "clock": receipt["field_evidence"]["clock"],
         "system": observation["system"], "same_session_system_replay": False,
