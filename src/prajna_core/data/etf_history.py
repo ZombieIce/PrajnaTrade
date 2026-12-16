@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import sha256_text
-from prajna_core.data.acquisition import acquire_daily
+from prajna_core.data.acquisition import acquire_daily, replay_etf_precision
 from prajna_core.data.etf_evidence_refs import PURPOSE
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.etf_handoff import (
@@ -21,6 +21,7 @@ from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     market_lake,
     personal_etf_inventory,
+    read_daily_version_header,
     unreceipted_personal_acquisitions,
 )
 from prajna_core.workspace.storage import open_existing_directory
@@ -42,6 +43,8 @@ def add_options(command, once):
     command.add_argument("--personal-research", action="store_true",
                          help="Confirm permitted local private use of BaoStock result tables for this request")
     command.add_argument("--version", action=once, help="Exact published ETF history (offline only)")
+    command.add_argument("--replay-precision", action=once, metavar="ORIGINAL_VERSION",
+                         help="Offline: publish a precision successor from retained SDK results only")
 
 
 def _capture(roots, part, *, offline=False):
@@ -79,6 +82,7 @@ def _summary(report, release):
     return {
         **report, "status": release["status"], "securities": funds, "gaps": release["gaps"],
         "coverage_status": release["coverage_status"], "quarantined": release["quarantined"],
+        **({"precision_warnings": release["precision_warnings"]} if "precision_warnings" in release else {}),
         **({"status": "partial", "reason": "amount_volume_inconsistent"} if release["quarantined"] else {}),
         "units": release["shards"][0]["units"], "etf_handoff_version": release.get("etf_handoff_version"),
         "calendar_sha256": release.get("calendar_sha256"), "missing_intervals": missing,
@@ -93,6 +97,11 @@ def _summary(report, release):
 
 
 def history(roots, args):
+    replay = getattr(args, "replay_precision", None)
+    if replay is not None:
+        if args.mode != "offline" or args.version is not None:
+            raise HistoryError("Precision replay requires --offline and one original version")
+        sha256_text(replay, "original ETF version")
     if args.version is not None:
         if args.mode != "offline":
             raise HistoryError("Select a pinned release only with --offline")
@@ -103,20 +112,22 @@ def history(roots, args):
         raise HistoryError("Only settled history through yesterday is supported")
     if args.mode != "preview" and not args.personal_research:
         raise HistoryError("Confirm permission for personal local research before acquiring or reading history")
-    if args.mode != "execute":
+    if args.mode != "execute" and replay is None:
         return _sync(roots, args, interval)
     # Serialize diff + transfer on the same private lake across workspaces.
     # The ordinary writer lock is acquired independently by each publication.
-    lock = open_existing_directory(market_lake(roots.data, create=True))
+    lock = open_existing_directory(market_lake(roots.data, create=args.mode == "execute"))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if replay is not None:
+            return _replay_precision(roots, interval, replay)
         return _sync(roots, args, interval)
     finally:
         os.close(lock)
 
 
 def _inventory(roots, interval, *, recover):
-    versions, releases, listings = {}, set(), {}
+    versions, releases, listings, windows = {}, {}, {}, {}
     required, observed = {}, {}
     required_closed, closed = set(), {}
     expected, actual = set(), set()
@@ -130,7 +141,7 @@ def _inventory(roots, interval, *, recover):
         if receipt["scope"] != "daily_acquisition":
             span = plan["interval"]
             if span == interval.to_json():
-                releases.add(key)
+                releases[key] = set(plan["versions"])
             if span["end"] >= interval.start and span["start"] <= interval.end:
                 if interval.start <= span["start"] <= span["end"] <= interval.end:
                     required_closed.update(plan.get("closed_calendar_refs", []))
@@ -152,20 +163,24 @@ def _inventory(roots, interval, *, recover):
         if listings.setdefault(symbol, listing) != listing:
             raise HistoryError("Conflicting listing dates in ETF custody")
         window = (symbol, bounds["start"], bounds["end"])
-        previous = versions.get(window)
-        if previous and previous["version_id"] != ref["version_id"]:
-            raise HistoryError("Conflicting ETF versions; inspect the exact publication")
-        if previous is None:
-            for cell in receipt["field_evidence"]["cells"]:
-                if cell["field"] == "suspended":
-                    point = symbol, cell["session"]
-                    expected.add(point)
-                    if cell["presence"] == "present":
-                        if point in actual:
-                            raise HistoryError("Conflicting observations in ETF custody")
-                        actual.add(point)
-        if previous is None or key < previous["receipt_id"]:
-            versions[window] = ref
+        alternatives = windows.setdefault(window, {})
+        previous = alternatives.get(ref["version_id"])
+        if previous is None or key < previous[0]["receipt_id"]:
+            alternatives[ref["version_id"]] = ref, receipt
+    successors = {}
+    for window, alternatives in windows.items():
+        ref, receipt = _select_native_window(alternatives)
+        versions[window] = ref
+        if parent := receipt.get("precision_replay_of"):
+            successors[parent] = ref["version_id"]
+        for cell in receipt["field_evidence"]["cells"]:
+            if cell["field"] == "suspended":
+                point = window[0], cell["session"]
+                expected.add(point)
+                if cell["presence"] == "present":
+                    if point in actual:
+                        raise HistoryError("Conflicting observations in ETF custody")
+                    actual.add(point)
     # A lost receipt is not a date gap. Never replace published lineage by
     # fetching a differently shaped shard from the same provider.
     if not required_closed <= closed.keys() or any(observed.get(key) != ref for key, ref in required.items()):
@@ -178,6 +193,9 @@ def _inventory(roots, interval, *, recover):
         bounds = plan["interval"]
         if bounds["end"] < interval.start or bounds["start"] > interval.end:
             continue
+        pending = read_daily_version_header(roots.data, version)["acquisition"]
+        if "precision_replay_of" in pending:
+            raise HistoryError("Interrupted precision publication; replay the exact original ETF history offline")
         if not recover or not interval.start <= bounds["start"] <= bounds["end"] <= interval.end:
             raise HistoryError("Interrupted private publication; execute the original interval to recover offline")
         result = _capture(roots, {**bounds, "symbols": [plan["codes"][0][3:]]}, offline=True)
@@ -186,9 +204,31 @@ def _inventory(roots, interval, *, recover):
         recovered = True
     if recovered:
         return _inventory(roots, interval, recover=False)
-    if len(releases) > 1:
-        raise HistoryError("Multiple ETF releases; use an explicit version offline")
-    return versions, next(iter(releases), None), listings, expected - actual, closed
+    selected = {ref["version_id"] for ref in versions.values()}
+    current = [key for key, refs in releases.items() if refs == selected]
+    if len(current) > 1 or any({successors.get(v, v) for v in refs} != selected for refs in releases.values()):
+        raise HistoryError("Conflicting ETF releases; use an explicit version offline")
+    return versions, next(iter(current), None), listings, expected - actual, closed
+
+
+def _select_native_window(alternatives):
+    if len(alternatives) == 1:
+        ref, receipt = next(iter(alternatives.values()))
+        if "precision_replay_of" not in receipt:
+            return ref, receipt
+        raise HistoryError("Restore original ETF acquisition receipt before using a precision successor")
+    if len(alternatives) == 2:
+        for ref, receipt in alternatives.values():
+            parent = receipt.get("precision_replay_of")
+            if parent != ref["version_id"] and parent in alternatives:
+                _, original = alternatives[parent]
+                keys = ("plan", "retention", "capture_sha256", "capture_bytes", "collected_at")
+                if (not original.get("precision_replay_of")
+                        and original["coverage"].get("quarantined") and receipt["coverage"].get("precision_warnings")
+                        and all(original[k] == receipt[k] for k in keys)):
+                    return ref, receipt
+    raise HistoryError("Conflicting ETF versions; inspect the exact publication")
+
 
 
 def _parts(first, last, code):
@@ -243,12 +283,41 @@ def _unverified_prefix(interval, versions, listings, closed):
     return gaps
 
 
-def _sync(roots, args, interval):
-    report = {
+def _history_report(interval):
+    return {
         "scope": "etf_history_v1", "data_kind": "real", "symbols": FUNDS,
         "interval": interval.to_json(), "requests": 0, "transfers": [], "source": "baostock-public-daily",
         "price_basis": "unadjusted", "formal_validation_eligible": False, "shadow_eligible": False,
     }
+
+
+def _replay_precision(roots, interval, predecessor):
+    prior = _read_release(roots, interval, predecessor)
+    plan = prior["plan"]
+    if not prior["quarantined"]:
+        return _summary(_history_report(interval), prior)
+    refs, changed = [], False
+    for ref in plan["field_references"]:
+        result = replay_etf_precision(roots, ref["version_id"])
+        if result is not None:
+            changed = True
+            ref = {k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")}
+        refs.append(ref)
+    if not changed:
+        return _summary(_history_report(interval), prior)
+    new = publish_personal_history(roots, refs, interval.start, interval.end, plan.get("closed_calendar_refs", ()))
+    return _summary(_history_report(interval), new)
+
+
+def _read_release(roots, interval, version):
+    return read_etf_handoff(
+        roots, version, symbols=FUNDS, start=interval.start, end=interval.end, expected_data_kind="real",
+        archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE,
+    )
+
+
+def _sync(roots, args, interval):
+    report = _history_report(interval)
     versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
     if not published and args.personal_research:
         versions, published, listings, absent, closed = _inventory(roots, interval, recover=args.mode == "execute")
@@ -262,11 +331,7 @@ def _sync(roots, args, interval):
     if args.mode == "preview":
         return {**report, "status": "planned", "etf_handoff_version": published}
     if published:
-        release = read_etf_handoff(
-            roots, published, symbols=FUNDS, start=interval.start, end=interval.end, expected_data_kind="real",
-            archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE,
-        )
-        return _summary(report, release)
+        return _summary(report, _read_release(roots, interval, published))
     if not missing and not versions and closed:
         return {**report, "status": "partial", "reason": "no_open_session"}
     if args.mode == "offline":

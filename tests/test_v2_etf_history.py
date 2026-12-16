@@ -522,3 +522,164 @@ def test_verified_closed_prefix_before_every_listing_is_part_of_the_calendar(tmp
     partial = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-26", code=3)
     assert partial["missing_intervals"] == [{"start": "2024-04-26", "end": "2024-04-26", "symbols": []}]
     assert partial["requests"] == 0 and len(transfers) == 4
+
+
+@pytest.mark.parametrize(('amount', 'admitted'), [
+    ('1000.00', False),  # ordinary large mismatch retains quarantine
+    ('2000.10', False),  # noninteger amount isn't whole-yuan rounding
+    ('1999', False),     # 0.501 yuan below lower bound
+    ('2000', True),      # exactly 0.50 yuan below lower bound
+    ('2001', True),      # exactly 0.50 yuan above upper bound
+    ('2002', False),     # 0.501 yuan above upper bound
+])
+def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, transfers, amount, admitted):
+    from prajna_core.data.market_versions import read_market_version, read_pack_receipt
+
+    def precision(packet):
+        if table := packet['bars'].get('sh.511260'):
+            row = table['rows'][0]
+            # An artificial flat OHLC puts turnover at 2000.50 for both admit cases.
+            p = {'1999': '1.999501', '2002': '2.001499'}.get(amount, '2.0005')
+            row[2:6] = [p] * 4
+            row[7:9] = ['1000', amount]
+
+    transfers.amend = precision
+    result = history(tmp_path, capsys, '--execute', '--personal-research', code=0 if admitted else 3)
+    expected = [{'symbol': '511260', 'session': START, 'fields': ['amount', 'volume', 'low', 'high'],
+                 'reason': 'baostock_etf_whole_yuan_rounding'}] if admitted else []
+    assert result.get('precision_warnings', []) == expected
+    if admitted:
+        assert result['coverage_status'] == 'complete' and result['quarantined'] == []
+        assert result['securities']['511260']['missing_dates'] == []
+        root = tmp_path / 'PrajnaData'
+        handoff = read_pack_receipt(root, result['etf_handoff_version'])
+        for ref in handoff['plan']['field_references']:
+            meta, rows = read_market_version(root, ref['version_id'], use_threads=False)
+            if meta['acquisition']['plan']['codes'] != ['sh.511260']:
+                continue
+            raw = next(r for r in rows['daily'] if r['date'] == START)
+            assert (raw['open'], raw['low'], raw['high'], raw['close'], raw['volume'], raw['amount']) == (
+                '2.0005', '2.0005', '2.0005', '2.0005', 1000, amount)
+            break
+        else:
+            pytest.fail('missing source shard')
+    else:
+        assert result['quarantined'][0]['reason'] == 'amount_volume_inconsistent'
+
+
+def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+
+    def strict(plan, raw, collected, **kwargs):
+        return normalize(plan, raw, collected, **(kwargs | {"precision": False}))
+
+    with monkeypatch.context() as before:
+        before.setattr(acquisition, "normalize_sdk", strict)
+        first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    old = first["etf_handoff_version"]
+    root = tmp_path / "PrajnaData"
+    old_release = read_pack_receipt(root, old)
+
+    def no_provider(*args, **kwargs):
+        pytest.fail("A revision or a pinned read must not call the provider")
+
+    monkeypatch.setattr(acquisition, "collect_sdk", no_provider)
+    old_again = history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3)
+    assert old_again == {**first, "requests": 0, "transfers": []}
+    args = ("--offline", "--personal-research", "--replay-precision", old)
+    new = history(tmp_path, capsys, *args)
+    new_id = new["etf_handoff_version"]
+    assert new_id != old and new["requests"] == 0 and new["transfers"] == []
+    assert new["coverage_status"] == "complete" and not new["quarantined"]
+    assert len(new["precision_warnings"]) == 1
+    assert len(transfers) == 3
+    assert read_pack_receipt(root, old) == old_release
+    old_refs = old_release["plan"]["field_references"]
+    new_refs = read_pack_receipt(root, new_id)["plan"]["field_references"]
+    old_ref, = [ref for ref in old_refs if ref not in new_refs]
+    new_ref, = [ref for ref in new_refs if ref not in old_refs]
+    old_source = read_pack_receipt(root, old_ref["receipt_id"])
+    new_source = read_pack_receipt(root, new_ref["receipt_id"])
+    assert new_source["precision_replay_of"] == old_ref["version_id"]
+    assert new_source["capture_sha256"] == old_source["capture_sha256"]
+    assert new_source["collected_at"] == old_source["collected_at"]
+    assert new_source["requests"] == 0 and new_source["reused"] is True
+    from prajna_core.workspace.roots import resolve_workspace
+
+    with pytest.raises(ValueError, match="historical Discovery only"):
+        acquisition.read_minimal_etf_handoff(resolve_workspace(tmp_path), new_ref["version_id"])
+    assert new_source["field_evidence_observation"]["system"]["received_at"] == (
+        old_source["field_evidence_observation"]["system"]["received_at"]
+    )
+    assert history(tmp_path, capsys, *args) == new
+    assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", new_id) == new
+    assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3) == old_again
+    assert history(tmp_path, capsys, "--execute", "--personal-research") == new
+    history(tmp_path, capsys, "--execute", "--personal-research", "--replay-precision", old, code=2)
+    history(tmp_path, capsys, "--offline", "--replay-precision", old, code=2)
+    history(tmp_path, capsys, *args, end=START, code=2)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    ("manual", "amount, volume and OHLC"),
+    ("different_source", "amount, volume and OHLC"),
+    ("different_fund", "amount, volume and OHLC"),
+    ("wrong_units", "exact catalog units"),
+    ("adjusted", "unadjusted daily"),
+    ("zero_volume", "amount, volume and OHLC"),
+    ("wrong_ohlc", "Inconsistent OHLC"),
+])
+def test_precision_does_not_widen_source_scope_or_other_validation(tmp_path, capsys, fault, error):
+    from prajna_core.adapters.baostock_daily import normalize_sdk
+    from prajna_core.data.daily_package import transient_daily_rows
+
+    code = "sh.515080" if fault == "different_fund" else "sh.511260"
+    plan = data_report(
+        tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+        "--symbols", code[3:], "--start", START, "--end", END, "--preview",
+    )["plan"]
+    packet = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+    for key, column in (("directory", 0), ("bars", 1)):
+        table = packet[key]["sh.511260"]
+        packet[key] = {code: table}
+        for row in table["rows"]:
+            row[column] = code
+    source_row = packet["bars"][code]["rows"][0]
+    source_row[2:6] = ["2.0005"] * 4
+    source_row[7:9] = ["1000", "2000"]
+    if fault == "different_source":
+        plan["source"] = "other-public-daily"
+    if fault == "wrong_units":
+        plan["units"]["etf_volume"] = "lots"
+    if fault == "adjusted":
+        source_row[9] = "2"
+    if fault == "zero_volume":
+        source_row[7:9] = ["0", "1"]
+    if fault == "wrong_ohlc":
+        source_row[2] = "1.99"
+    collected = "2024-05-01T18:30:00+08:00"
+
+    with pytest.raises(ValueError, match=error):
+        if fault == "manual":
+            # The same allowed native values cannot bypass an ordinary file validator.
+            candidate, coverage, _, _ = normalize_sdk(plan, json.dumps(packet).encode(), collected,
+                                                      personal=True, precision=True)
+            assert len(coverage["precision_warnings"]) == 1
+            transient_daily_rows(candidate)
+        else:
+            normalize_sdk(plan, json.dumps(packet).encode(), collected, personal=False, precision=True)
+    if fault in ("different_source", "different_fund"):
+        # Even an internal caller requesting quarantine processing cannot expand the rule.
+        _, coverage, _, _ = normalize_sdk(plan, json.dumps(packet).encode(), collected,
+                                           personal=True, precision=True)
+        assert "precision_warnings" not in coverage and len(coverage["quarantined"]) == 1

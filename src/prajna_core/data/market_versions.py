@@ -489,6 +489,13 @@ def acquired_version_id(data_root: Path, request_id: str) -> str | None:
     return next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
 
 
+def acquisition_request(plan, license_info, precision_replay_of=None):
+    identity = {"plan": plan, "license": license_info}
+    if precision_replay_of is not None:
+        identity["precision_replay_of"] = sha256_text(precision_replay_of, "precision source version")
+    return digest(identity)
+
+
 def acquired_version(data_root: Path, request_id: str) -> dict | None:
     """Verify the exact published handoff, not the latest or a new fetch."""
     version_id = acquired_version_id(data_root, request_id)
@@ -504,7 +511,7 @@ def acquired_version(data_root: Path, request_id: str) -> dict | None:
     plan, license_info = handoff.get("plan"), manifest.get("license")
     if (not isinstance(plan, dict) or not isinstance(license_info, dict)
             or digest(plan) != handoff.get("plan_id")
-            or digest({"plan": plan, "license": license_info}) != request_id):
+            or acquisition_request(plan, license_info, handoff.get("precision_replay_of")) != request_id):
         raise ValueError("Acquisition binding does not match its plan and grant")
     _verify_payload(lake, manifest)
     return _report(manifest, version_id)
@@ -647,7 +654,8 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
         raise PackRejected("Snapshot integrity mismatch")
     try:
-        manifest, rows, summary = decode_pack(raw, name, source, data_kind, scope_sha256)
+        warnings = acquisition["coverage"].get("precision_warnings", ()) if acquisition is not None else ()
+        manifest, rows, summary = decode_pack(raw, name, source, data_kind, scope_sha256, precision_warnings=warnings)
     except (RecursionError, OverflowError, UnicodeError) as error:
         raise PackRejected("Malformed response") from error
     except ValueError as error:

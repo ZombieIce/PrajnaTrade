@@ -65,6 +65,7 @@ def checked_evidence_receipt(meta, ref, receipt, instant):
     if (not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items())
             or type(receipt.get("requests")) is not int or receipt["requests"] < 0
             or (expected["data_kind"] == "synthetic" and receipt["requests"] != 0)
+            or ("precision_replay_of" in expected and (receipt["requests"] != 0 or receipt.get("reused") is not True))
             or receipt.get("formal_validation_eligible") is not False):
         raise ValueError("Field receipt does not bind the exact native source version and permission")
     body = receipt["field_evidence"]

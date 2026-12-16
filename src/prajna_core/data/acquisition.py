@@ -23,6 +23,7 @@ from prajna_core.data.daily_package import (
     transient_daily_rows,
 )
 from prajna_core.data.etf_field_evidence import (
+    PERSONAL_ARCHIVE,
     field_contract,
     personal_field_cells,
     personal_field_scope,
@@ -32,9 +33,11 @@ from prajna_core.data.etf_field_evidence import (
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
+    acquisition_request,
     archive_pack_receipt,
     archived_pack,
     import_pack,
+    personal_etf_inventory,
     read_daily_version_header,
     read_market_version,
     source_assurance,
@@ -236,10 +239,10 @@ def _checked(issue, check, *args):
         raise AcquisitionRejected(issue) from None
 
 
-def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None, personal=False):
+def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None, personal=False, precision=False):
     try:
         return normalize_sdk(plan, raw, collected, successful_requests=successful_requests, board_range=board_range,
-                             **({"personal": True} if personal else {}))
+                             **({"personal": True} if personal else {}), **({"precision": True} if precision else {}))
     except AcquisitionRejected:
         raise
     except ValueError as error:
@@ -272,6 +275,8 @@ def read_minimal_etf_handoff(roots, version, *, expected_plan_id=None, expected_
     try:
         handoff = manifest["acquisition"]
         plan = handoff["plan"]
+        if handoff["coverage"].get("precision_warnings"):
+            raise ValueError("Personal ETF precision evidence is for historical Discovery only")
         if (manifest["schema"] != "cn-daily-v1" or manifest["units"] != daily_units({"etf"})
                 or plan["asset"] != "etf" or plan["profile"] != "minimal"
                 or plan["upstream"] != "exact_etfs" or plan["market"] is not None):
@@ -294,7 +299,12 @@ def read_minimal_etf_handoff(roots, version, *, expected_plan_id=None, expected_
         raise ValueError("Expected an approved Minimal ETF acquisition") from exc
 
 
-def _normalized_input(report, license_info, request_id, raw, candidate, coverage):
+def _personal_cells(candidate, coverage, capture):
+    rows = transient_daily_rows(candidate, precision_warnings=coverage.get("precision_warnings", ()))
+    return personal_field_cells(rows, candidate, capture, coverage.get("quarantined", ()))
+
+
+def _normalized_input(report, license_info, request_id, raw, candidate, coverage, *, precision_replay_of=None):
     plan = report["plan"]
     candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
     check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
@@ -309,9 +319,10 @@ def _normalized_input(report, license_info, request_id, raw, candidate, coverage
         "coverage": coverage,
         "normalized_bytes": len(normalized),
     }
+    if precision_replay_of is not None:
+        binding["precision_replay_of"] = precision_replay_of
     if personal_field_scope(plan, license_info["reference"]):
-        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"],
-                                     coverage.get("quarantined", ()))
+        cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
         binding["coverage"] = {**coverage, "personal_daily": personal_metadata(candidate, cells)}
     return normalized, fingerprint, binding
 
@@ -323,19 +334,55 @@ def verify_minimal_capture(data_root, manifest):
     if not raw or len(raw) != bound["capture_bytes"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
     personal = personal_field_scope(bound["plan"], manifest["license"]["reference"])
-    candidate, coverage, _, cells = _inspect(bound["plan"], raw, manifest["collected_at"], personal=personal)
+    candidate, coverage, _, cells = _inspect(bound["plan"], raw, manifest["collected_at"], personal=personal,
+                                             precision=bool(bound["coverage"].get("precision_warnings")))
     _, fingerprint, expected = _normalized_input(
         bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
+        precision_replay_of=bound.get("precision_replay_of"),
     )
     if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
         raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    if personal_field_scope(bound["plan"], manifest["license"]["reference"]):
-        return personal_field_cells(transient_daily_rows(candidate), candidate, bound["capture_sha256"],
-                                    coverage.get("quarantined", ()))
-    return cells
+    return _personal_cells(candidate, coverage, bound["capture_sha256"]) if personal else cells
 
 
-def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None):
+def replay_etf_precision(roots, predecessor):
+    """Re-normalize one preverified personal shard, using only its captured SDK result."""
+    source = read_daily_version_header(roots.data, predecessor)
+    binding = source["acquisition"]
+    plan, license_info = binding["plan"], source["license"]
+    if (not personal_field_scope(plan, license_info["reference"]) or len(plan["codes"]) != 1
+            or "precision_replay_of" in binding or not binding["coverage"].get("quarantined")):
+        return None
+    request_id = acquisition_request(plan, license_info, predecessor)
+    for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
+        if receipt.get("request_id") == request_id:
+            published = acquired_version(roots.data, request_id)
+            if (not published or published["version_id"] != receipt["version_id"]
+                    or published["acquisition"].get("precision_replay_of") != predecessor):
+                raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+            return {**receipt, "receipt_id": key}
+    args = Namespace(
+        asset="etf", profile="minimal", market=None, mode="offline", synthetic_sdk=None,
+        symbols=[plan["codes"][0][3:]], **plan["interval"], synthetic_sha256=None,
+        archive_reference=PERSONAL_ARCHIVE, confirm_private_archive=binding["plan_id"],
+    )
+    return _acquire_daily(roots, args, write_receipt=True, board_range=None, precision_base=source)
+
+
+def _check_precision_replay(original, revised):
+    def points(items):
+        return {(item["symbol"], item["session"]) for item in items}
+
+    before = points(original.get("precision_warnings", ()))
+    after = points(revised.get("precision_warnings", ()))
+    excluded = points(original["quarantined"])
+    remaining = points(revised.get("quarantined", ()))
+    if not before <= after or not remaining <= excluded or after - before != excluded - remaining:
+        raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    return bool(after - before)
+
+
+def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=None, precision_base=None):
     report = _checked(AcquisitionIssue.PLAN_REJECTED, _plan, args)
     plan = report["plan"]
     license_info = _checked(AcquisitionIssue.PERMISSION_REJECTED, plan_archive_permission, report, args)
@@ -347,7 +394,13 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         return collect_sdk(roots, report, probe=True)
     if shared_budget is not None and args.mode == "execute" and not license_info:
         return {**report, "status": "partial", "reason": "archive_permission_required"}
-    request_id = digest({"plan": plan, "license": license_info})
+    precision_replay_of = None
+    if precision_base is not None:
+        if (args.mode != "offline" or not license_info or not personal_field_scope(plan, license_info["reference"])
+                or plan != precision_base["acquisition"]["plan"] or license_info != precision_base["license"]):
+            raise AcquisitionRejected(AcquisitionIssue.PERMISSION_REJECTED)
+        precision_replay_of = digest(precision_base)
+    request_id = acquisition_request(plan, license_info, precision_replay_of)
     successful_requests = None
     compatible_directory_depths = None
     cached = None
@@ -364,6 +417,12 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         if not raw or (
             plan["fixture_sha256"] and sha256(raw).hexdigest() != plan["fixture_sha256"]
         ):
+            raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
+    elif precision_base is not None:
+        original = precision_base["acquisition"]
+        collected = precision_base["collected_at"]
+        raw = _checked(AcquisitionIssue.ARCHIVE_REJECTED, archived_pack, roots.data, original["capture_sha256"])
+        if not raw or len(raw) != original["capture_bytes"]:
             raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
     elif args.mode == "offline":
         return {**report, "status": "partial", "reason": "no_authorized_exact_handoff"}
@@ -401,11 +460,13 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
                     "calendar_receipt": archive_pack_receipt(roots.data, proof),
                     "coverage": {"upstream_daily_rows": 0}}
         report.pop("closed_calendar", None)
+        existing_warnings = cached["acquisition"]["coverage"].get("precision_warnings") if cached else None
         try:
             inspected = _inspect(plan, raw, collected, successful_requests=successful_requests,
-                                 board_range=board_range, personal=personal)
+                                 board_range=board_range, personal=personal,
+                                 precision=personal and (cached is None or bool(existing_warnings)))
         except AcquisitionRejected as error:
-            if not personal or cached:
+            if not personal or cached or precision_base is not None:
                 raise
             # Preserve aggregate transport evidence, not an invalid capture.
             return {**report, "status": "partial", "reason": error.issue.value}
@@ -418,13 +479,18 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         report["source_progress"][-1] = {
             "attempt": report["attempts"], "outcome": "transferred", "last_observation": None,
         }
-    report.update(coverage=coverage, collected_at=collected, reused=bool(cached))
+    report.update(coverage=coverage, collected_at=collected, reused=bool(cached or precision_base))
+    if precision_base is not None:
+        if not _check_precision_replay(precision_base["acquisition"]["coverage"], coverage):
+            return None
     if not license_info or not candidate["daily"]:
         if getattr(args, "include_etf_gaps", False) and plan["asset"] == "etf":
             report.update(securities=transient_etf_gaps(candidate), units=plan["units"])
         reason = "archive_permission_required" if not license_info else "no_publishable_daily_rows"
         return {**report, "status": "partial", "reason": reason}
-    normalized, fingerprint, binding = _normalized_input(report, license_info, request_id, raw, candidate, coverage)
+    normalized, fingerprint, binding = _normalized_input(
+        report, license_info, request_id, raw, candidate, coverage, precision_replay_of=precision_replay_of,
+    )
     if cached:
         if (
             binding != cached["acquisition"]
@@ -460,8 +526,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         **binding,
     )
     if write_receipt and personal_field_scope(plan, license_info["reference"]):
-        cells = personal_field_cells(transient_daily_rows(candidate), candidate, binding["capture_sha256"],
-                                     coverage.get("quarantined", ()))
+        cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
     if cells is not None and write_receipt:
         read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False)
         contract = field_contract(report, cells)

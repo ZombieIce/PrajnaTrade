@@ -68,9 +68,14 @@ non-duplicated native observations. An unverified calendar before all listings
 is not inferred from quotes. Updates are not an automatic scan for vendor
 restatements. A shard with no publishable observations remains incomplete.
 
-A security/day with an amount outside unadjusted low/high times volume is
-quarantined as `amount_volume_inconsistent`. No unit multiplier or tolerance
-is inferred. Keep the original local source evidence and trading calendar,
+The three authorized funds use the native BaoStock daily contract only.
+For a positive volume and positive whole-yuan amount, an absolute excess
+below low × volume or above high × volume of at most 0.50 CNY is admitted
+with a `baostock_etf_whole_yuan_rounding` precision warning. No value, unit,
+clock or reported provenance is changed; a warning is not a missing row.
+The exception does not apply to other products, sources, adjusted bars,
+invalid units or any other validation failure. Other contradictions are
+quarantined as `amount_volume_inconsistent`. Keep the original local source evidence and trading calendar,
 but exclude both suspect prices from valuation, order simulation and research.
 A reusable reference may be issued **with partial coverage** (CLI exit 3,
 `status: partial`, `coverage_status: partial`, `quarantined` and a version).
@@ -78,6 +83,18 @@ This is distinct from a failed or incomplete transfer **without** a version.
 Report affected dates, fields, reason and study impact privately. Do not
 relabel an excluded date as a suspension, change a boundary to avoid it, or
 call the record a complete sample. Publication is not user acceptance.
+
+For an already retained three-ETF version, run
+`prajna-data etf-history --start "$S" --end "$E" --personal-research --offline --replay-precision "$VERSION"`
+with the original inclusive interval and authorization. This uses only the
+original SDK result tables, reports zero requests and creates a distinct
+version only if a quarantined row can be admitted under the rule above.
+Warnings and unchanged source receipt times are bound to the new version;
+normal queries prefer the verified successor and exact old pins still replay
+unchanged. No user grants, previous Builds or research cycles are replaced.
+A new reference Build needs its own explicitly authorized research grant.
+Do not use this exploratory precision evidence in broader Standard/NAV
+admission, formal Validation, Shadow or trading.
 
 ## Reference Build and fixed cycle
 
