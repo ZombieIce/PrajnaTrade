@@ -522,3 +522,441 @@ def test_verified_closed_prefix_before_every_listing_is_part_of_the_calendar(tmp
     partial = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-26", code=3)
     assert partial["missing_intervals"] == [{"start": "2024-04-26", "end": "2024-04-26", "symbols": []}]
     assert partial["requests"] == 0 and len(transfers) == 4
+
+
+@pytest.mark.parametrize(('amount', 'admitted'), [
+    ('1000.00', False),  # ordinary large mismatch retains quarantine
+    ('2000.10', False),  # noninteger amount isn't whole-yuan rounding
+    ('1999', False),     # 0.501 yuan below lower bound
+    ('2000', True),      # exactly 0.50 yuan below lower bound
+    ('2001', True),      # exactly 0.50 yuan above upper bound
+    ('2002', False),     # 0.501 yuan above upper bound
+])
+def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, transfers, amount, admitted):
+    from prajna_core.data.market_versions import read_market_version, read_pack_receipt
+
+    def precision(packet):
+        if table := packet['bars'].get('sh.511260'):
+            row = table['rows'][0]
+            # An artificial flat OHLC puts turnover at 2000.50 for both admit cases.
+            p = {'1999': '1.999501', '2002': '2.001499'}.get(amount, '2.0005')
+            row[2:6] = [p] * 4
+            row[7:9] = ['1000', amount]
+
+    transfers.amend = precision
+    result = history(tmp_path, capsys, '--execute', '--personal-research', code=0 if admitted else 3)
+    expected = [{'symbol': '511260', 'session': START, 'fields': ['amount', 'volume', 'low', 'high'],
+                 'reason': 'baostock_etf_whole_yuan_rounding'}] if admitted else []
+    assert result.get('precision_warnings', []) == expected
+    if admitted:
+        assert result['coverage_status'] == 'complete' and result['quarantined'] == []
+        assert result['securities']['511260']['missing_dates'] == []
+        root = tmp_path / 'PrajnaData'
+        handoff = read_pack_receipt(root, result['etf_handoff_version'])
+        for ref in handoff['plan']['field_references']:
+            meta, rows = read_market_version(root, ref['version_id'], use_threads=False, allow_personal_precision=True)
+            if meta['acquisition']['plan']['codes'] != ['sh.511260']:
+                continue
+            raw = next(r for r in rows['daily'] if r['date'] == START)
+            assert (raw['open'], raw['low'], raw['high'], raw['close'], raw['volume'], raw['amount']) == (
+                '2.0005', '2.0005', '2.0005', '2.0005', 1000, amount)
+            break
+        else:
+            pytest.fail('missing source shard')
+    else:
+        assert result['quarantined'][0]['reason'] == 'amount_volume_inconsistent'
+
+
+def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+
+    def strict(plan, raw, collected, **kwargs):
+        return normalize(plan, raw, collected, **(kwargs | {"precision": False}))
+
+    with monkeypatch.context() as before:
+        before.setattr(acquisition, "normalize_sdk", strict)
+        first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    old = first["etf_handoff_version"]
+    root = tmp_path / "PrajnaData"
+    old_release = read_pack_receipt(root, old)
+
+    def no_provider(*args, **kwargs):
+        pytest.fail("A revision or a pinned read must not call the provider")
+
+    monkeypatch.setattr(acquisition, "collect_sdk", no_provider)
+    old_again = history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3)
+    assert old_again == {**first, "requests": 0, "transfers": []}
+    args = ("--offline", "--personal-research", "--replay-precision", old)
+    new = history(tmp_path, capsys, *args)
+    new_id = new["etf_handoff_version"]
+    assert new_id != old and new["requests"] == 0 and new["transfers"] == []
+    assert new["coverage_status"] == "complete" and not new["quarantined"]
+    assert len(new["precision_warnings"]) == 1
+    assert len(transfers) == 3
+    assert read_pack_receipt(root, old) == old_release
+    old_refs = old_release["plan"]["field_references"]
+    new_refs = read_pack_receipt(root, new_id)["plan"]["field_references"]
+    old_ref, = [ref for ref in old_refs if ref not in new_refs]
+    new_ref, = [ref for ref in new_refs if ref not in old_refs]
+    old_source = read_pack_receipt(root, old_ref["receipt_id"])
+    new_source = read_pack_receipt(root, new_ref["receipt_id"])
+    assert new_source["precision_replay_of"] == old_ref["version_id"]
+    assert new_source["precision_parent_receipt"] == old_ref["receipt_id"]
+    assert new_source["capture_sha256"] == old_source["capture_sha256"]
+    assert new_source["collected_at"] == old_source["collected_at"]
+    assert new_source["requests"] == 0 and new_source["reused"] is True
+    from prajna_core.workspace.roots import resolve_workspace
+
+    with pytest.raises(ValueError, match="historical Discovery only"):
+        acquisition.read_minimal_etf_handoff(resolve_workspace(tmp_path), new_ref["version_id"])
+    assert new_source["field_evidence_observation"]["system"]["received_at"] == (
+        old_source["field_evidence_observation"]["system"]["received_at"]
+    )
+    assert history(tmp_path, capsys, *args) == new
+    assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", new_id) == new
+    assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3) == old_again
+    assert history(tmp_path, capsys, "--execute", "--personal-research") == new
+    history(tmp_path, capsys, "--execute", "--personal-research", "--replay-precision", old, code=2)
+    history(tmp_path, capsys, "--offline", "--replay-precision", old, code=2)
+    history(tmp_path, capsys, *args, end=START, code=2)
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    ("manual", "amount, volume and OHLC"),
+    ("different_source", "amount, volume and OHLC"),
+    ("different_fund", "amount, volume and OHLC"),
+    ("wrong_units", "exact catalog units"),
+    ("adjusted", "unadjusted daily"),
+    ("zero_volume", "amount, volume and OHLC"),
+    ("wrong_ohlc", "Inconsistent OHLC"),
+])
+def test_precision_does_not_widen_source_scope_or_other_validation(tmp_path, capsys, fault, error):
+    from prajna_core.adapters.baostock_daily import normalize_sdk
+    from prajna_core.data.daily_package import transient_daily_rows
+
+    code = "sh.515080" if fault == "different_fund" else "sh.511260"
+    plan = data_report(
+        tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+        "--symbols", code[3:], "--start", START, "--end", END, "--preview",
+    )["plan"]
+    packet = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+    for key, column in (("directory", 0), ("bars", 1)):
+        table = packet[key]["sh.511260"]
+        packet[key] = {code: table}
+        for row in table["rows"]:
+            row[column] = code
+    source_row = packet["bars"][code]["rows"][0]
+    source_row[2:6] = ["2.0005"] * 4
+    source_row[7:9] = ["1000", "2000"]
+    if fault == "different_source":
+        plan["source"] = "other-public-daily"
+    if fault == "wrong_units":
+        plan["units"]["etf_volume"] = "lots"
+    if fault == "adjusted":
+        source_row[9] = "2"
+    if fault == "zero_volume":
+        source_row[7:9] = ["0", "1"]
+    if fault == "wrong_ohlc":
+        source_row[2] = "1.99"
+    collected = "2024-05-01T18:30:00+08:00"
+
+    with pytest.raises(ValueError, match=error):
+        if fault == "manual":
+            # The same allowed native values cannot bypass an ordinary file validator.
+            candidate, coverage, _, _ = normalize_sdk(plan, json.dumps(packet).encode(), collected,
+                                                      personal=True, precision=True)
+            assert len(coverage["precision_warnings"]) == 1
+            transient_daily_rows(candidate)
+        else:
+            normalize_sdk(plan, json.dumps(packet).encode(), collected, personal=False, precision=True)
+    if fault in ("different_source", "different_fund"):
+        # Even an internal caller requesting quarantine processing cannot expand the rule.
+        _, coverage, _, _ = normalize_sdk(plan, json.dumps(packet).encode(), collected,
+                                           personal=True, precision=True)
+        assert "precision_warnings" not in coverage and len(coverage["quarantined"]) == 1
+
+
+@pytest.mark.parametrize("replayed", [False, True])
+def test_precision_shards_cannot_bypass_historical_discovery_authority(tmp_path, capsys, transfers, monkeypatch, replayed):
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data import acquisition, market_versions
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    options = ("--execute", "--personal-research")
+    if replayed:
+        normalize = acquisition.normalize_sdk
+        with monkeypatch.context() as legacy:
+            legacy.setattr(acquisition, "normalize_sdk",
+                           lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+            original = history(tmp_path, capsys, *options, code=3)["etf_handoff_version"]
+        options = ("--offline", "--personal-research", "--replay-precision", original)
+    release = history(tmp_path, capsys, *options)
+    assert len(release["precision_warnings"]) == 1
+    root = tmp_path / "PrajnaData"
+    plan = market_versions.read_pack_receipt(root, release["etf_handoff_version"])["plan"]
+    ref, = [r for r in plan["field_references"] if market_versions.read_pack_receipt(
+        root, r["receipt_id"])["coverage"].get("precision_warnings")]
+    internal_verify = market_versions._verify
+    internal_checked = market_versions._checked
+
+    def verify(lake, group, *args, **kwargs):
+        assert group not in {"daily_sources", "daily_parquet"}
+        return internal_verify(lake, group, *args, **kwargs)
+
+    def checked(lake, group, *args, **kwargs):
+        assert group not in {"daily_sources", "daily_parquet"}
+        return internal_checked(lake, group, *args, **kwargs)
+
+    monkeypatch.setattr(market_versions, "_verify", verify)
+    monkeypatch.setattr(market_versions, "_checked", checked)
+    monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
+
+    data_report(tmp_path, capsys, "build-daily", "--version", ref["version_id"], "--symbols", "511260",
+                "--fields", "etf_close", "--start", START, "--end", END,
+                "--as-of", END + "T15:31:00+08:00", code=2)
+    daily = ("--start", START, "--end", END, "--archive-reference", "baostock-personal-daily-v1")
+    legacy = ("init-packs", "--publish-etf", *plan["versions"], *daily,
+              "--etf-symbols", *FUNDS, "--expect-data-kind", "real")
+    ordinary_plan = {"scope": "etf_input_handoff_v1", "etf_symbols": FUNDS, "interval": release["interval"],
+                     "data_kind": "real", "archive_reference": "baostock-personal-daily-v1",
+                     "versions": plan["versions"], "approval_scope": "verified_observation_references_only"}
+    for how in (("--preview",), ("--execute", "--confirm-private-archive", digest(ordinary_plan))):
+        result = data_report(tmp_path, capsys, *legacy, *how, code=2)
+        assert "etf_handoff_version" not in result and result["error"] == "Invalid ETF scope, permission or evidence"
+    data_report(tmp_path, capsys, "minimal-etf", "--symbol", "511260", "--version", ref["version_id"], code=2)
+    args = ("acquire-daily", "--asset", "etf", "--profile", "minimal", "--symbols", "511260")
+    if not replayed:
+        receipt = market_versions.read_pack_receipt(root, ref["receipt_id"])
+        data_report(tmp_path, capsys, *args, *daily, "--offline", "--confirm-private-archive", receipt["plan_id"], code=2)
+    assert not (root / "market_data" / "daily_builds").exists()
+
+
+@pytest.mark.parametrize("lost", ["receipt", "parent-and-links"])
+def test_precision_storage_backup_requires_original_acquisition_lineage(tmp_path, capsys, transfers, monkeypatch, lost):
+    from prajna_core.data import acquisition, market_versions
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as old:
+        old.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        original = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    root = tmp_path / "PrajnaData"
+    base = market_versions.read_pack_receipt(root, original["etf_handoff_version"])
+    ref, = [r for r in base["plan"]["field_references"] if market_versions.read_pack_receipt(
+        root, r["receipt_id"])["coverage"].get("quarantined")]
+    parent = market_versions.read_pack_receipt(root, ref["receipt_id"])
+    fixed = history(tmp_path, capsys, "--offline", "--personal-research", "--replay-precision",
+                    original["etf_handoff_version"])
+    healthy = tmp_path / "healthy-backup"
+    healthy_receipt = data_report(tmp_path, capsys, "storage", "backup", "--to", healthy)
+    workspace = tmp_path / "other-workspace"
+    workspace.mkdir()
+    restored = tmp_path / "restored"
+    healthy_pin = ("--sha256", healthy_receipt["snapshot_sha256"])
+    data_report(workspace, capsys, "storage", "restore", "--data-root", restored, "--from", healthy, *healthy_pin)
+
+    def absent(group, key):
+        (root / "market_data" / group / key[:2] / key).unlink()
+
+    # Remove the old top-level release so an unrelated old-release check
+    # cannot accidentally protect the successor's direct predecessor.
+    absent("pack_receipts", original["etf_handoff_version"])
+    absent("pack_receipts", ref["receipt_id"])
+    if lost == "parent-and-links":
+        absent("daily_versions", ref["version_id"])
+        for group in market_versions.ACQUISITION_BINDINGS:
+            absent(group, parent["request_id"])
+    history(tmp_path, capsys, "--offline", "--personal-research", "--version", fixed["etf_handoff_version"], code=2)
+    target = tmp_path / "orphan-backup"
+    data_report(tmp_path, capsys, "storage", "backup", "--to", target, code=2)
+    assert not target.exists()
+    refused = data_report(workspace, capsys, "storage", "restore", "--data-root", target,
+                          "--from", root, *healthy_pin, code=2)
+    assert "Backup snapshot SHA-256 mismatch" not in refused["error"] and not target.exists()
+
+
+def test_precision_replay_cannot_substitute_a_different_receipt_for_same_shard(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition, market_versions
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as old:
+        old.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    root = tmp_path / "PrajnaData"
+    old_id = first["etf_handoff_version"]
+    plan = market_versions.read_pack_receipt(root, old_id)["plan"]
+    ref, = [r for r in plan["field_references"] if market_versions.read_pack_receipt(
+        root, r["receipt_id"])["coverage"].get("quarantined")]
+    original = market_versions.read_pack_receipt(root, ref["receipt_id"])
+    monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
+    scope = ("--start", START, "--end", END, "--archive-reference", "baostock-personal-daily-v1")
+    repro = data_report(tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+                        "--symbols", "511260", *scope, "--offline", "--confirm-private-archive", original["plan_id"])
+    assert repro["version_id"] == ref["version_id"] and repro["field_evidence_id"] == ref["field_evidence_id"]
+    assert repro["receipt_id"] != ref["receipt_id"] and repro["requests"] == 0
+    refs = [r if r != ref else repro for r in plan["field_references"]]
+    reference_tokens = [":".join(r[k] for k in ("version_id", "receipt_id", "field_evidence_id")) for r in refs]
+    handoff = ("init-packs", "--publish-etf", *plan["versions"], *scope, "--etf-symbols", *FUNDS,
+               "--expect-data-kind", "real", "--etf-evidence-purpose", "field_evidence_review",
+               "--etf-field-references", *reference_tokens)
+    preview = data_report(tmp_path, capsys, *handoff, "--preview")
+    second = data_report(tmp_path, capsys, *handoff, "--execute", "--confirm-private-archive", preview["plan_id"])
+    other_id = second["etf_handoff_version"]
+    assert other_id != old_id and second["plan"]["versions"] == plan["versions"]
+    exact = ("--offline", "--personal-research")
+    a = history(tmp_path, capsys, *exact, "--replay-precision", old_id)
+    assert a["etf_handoff_version"] not in (old_id, other_id) and a["requests"] == 0
+    def stored_files():
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = stored_files()
+    history(tmp_path, capsys, *exact, "--replay-precision", other_id, code=2)
+    assert stored_files() == before
+    assert history(tmp_path, capsys, *exact, "--version", old_id, code=3)["etf_handoff_version"] == old_id
+    assert history(tmp_path, capsys, *exact, "--version", other_id, code=3)["etf_handoff_version"] == other_id
+    assert history(tmp_path, capsys, *exact, "--replay-precision", old_id) == a
+
+
+
+@pytest.mark.parametrize("loss", ["receipt", "receipt-and-handoff", "manifest-only", "interrupted"])
+def test_committed_precision_without_receipt_fails_closed_instead_of_restamping(
+    tmp_path, capsys, transfers, monkeypatch, loss,
+):
+    from prajna_core.data import acquisition, market_versions
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as strict:
+        strict.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        original = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    old = original["etf_handoff_version"]
+    data = tmp_path / "PrajnaData"
+    root = data / "market_data"
+    original_pin = market_versions.read_pack_receipt(data, old)
+    monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
+    args = ("--offline", "--personal-research", "--replay-precision", old)
+
+    def remove(group, key):
+        (root / group / key[:2] / key).unlink()
+
+    if loss == "interrupted":
+        receipts = acquisition.archive_pack_receipt
+        attempted = []
+
+        def interrupt(path, receipt):
+            if "precision_replay_of" in receipt:
+                attempted.append(receipt["version_id"])
+                raise ValueError("synthetic interruption after committing precision version")
+            return receipts(path, receipt)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(acquisition, "archive_pack_receipt", interrupt)
+            history(tmp_path, capsys, *args, code=2)
+        committed, = attempted
+    else:
+        updated = history(tmp_path, capsys, *args)
+        new = updated["etf_handoff_version"]
+        updated_pin = market_versions.read_pack_receipt(data, new)
+        ref, = [ref for ref in updated_pin["plan"]["field_references"]
+                if ref["version_id"] not in original_pin["plan"]["versions"]]
+        committed = ref["version_id"]
+        child = market_versions.read_pack_receipt(data, ref["receipt_id"])
+        remove("pack_receipts", ref["receipt_id"])
+        if loss != "receipt":
+            remove("pack_receipts", new)
+        if loss == "manifest-only":
+            for group in market_versions.ACQUISITION_BINDINGS:
+                remove(group, child["request_id"])
+    assert (root / "daily_versions" / committed[:2] / committed).is_file()
+    before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    history(tmp_path, capsys, *args, code=2)
+    if loss != "manifest-only":
+        history(tmp_path, capsys, "--execute", "--personal-research", code=2)
+    assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3) == {
+        **original, "requests": 0, "transfers": [],
+    }
+
+
+def test_precision_body_preflights_later_receipt_before_writing_any_earlier_shard(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition, market_versions
+    from prajna_core.workspace.roots import resolve_workspace
+
+    def rounding(packet):
+        for table in packet["bars"].values():
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as strict:
+        strict.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        original = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    data = tmp_path / "PrajnaData"
+    plan = market_versions.read_pack_receipt(data, original["etf_handoff_version"])["plan"]
+    refs = plan["field_references"]
+    assert len(refs) == 3  # The verified native ordering is the real processing order.
+    first, last = refs[0], refs[-1]
+    upstream = market_versions.read_pack_receipt(data, last["receipt_id"])
+    symbol, = [code[3:] for code in upstream["plan"]["codes"]]
+    monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
+    native = ("--start", START, "--end", END, "--archive-reference", "baostock-personal-daily-v1")
+    alternate = data_report(tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+                            "--symbols", symbol, *native, "--offline", "--confirm-private-archive", upstream["plan_id"])
+    assert alternate["version_id"] == last["version_id"] and alternate["receipt_id"] != last["receipt_id"]
+
+    # Establish one verified prior replacement for the last physical shard,
+    # equivalent to a previous repair of a narrower history that uses it.
+    acquisition.replay_etf_precision(resolve_workspace(tmp_path), last)
+    selection = [r if r != last else alternate for r in refs]
+    tokens = [":".join(r[k] for k in ("version_id", "receipt_id", "field_evidence_id")) for r in selection]
+    options = ("init-packs", "--publish-etf", *plan["versions"], *native, "--etf-symbols", *FUNDS,
+               "--expect-data-kind", "real", "--etf-evidence-purpose", "field_evidence_review",
+               "--etf-field-references", *tokens)
+    preview = data_report(tmp_path, capsys, *options, "--preview")
+    competitor = data_report(tmp_path, capsys, *options, "--execute", "--confirm-private-archive", preview["plan_id"])
+    assert competitor["plan"]["field_references"][0] == first
+    assert competitor["plan"]["field_references"][-1]["receipt_id"] == alternate["receipt_id"]
+
+    def state():
+        return {p.relative_to(data): (p.read_bytes() if p.is_file() else None) for p in data.rglob("*")}
+    before = state()
+    history(tmp_path, capsys, "--offline", "--personal-research", "--replay-precision",
+            competitor["etf_handoff_version"], code=2)
+    assert state() == before

@@ -13,7 +13,7 @@ from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.etf_build_refs import check_etf_build_link, check_etf_handoff_links
 from prajna_core.data.etf_evidence_refs import SCOPE as FIELD_HANDOFF_SCOPE
-from prajna_core.data.etf_evidence_refs import evidence_plan
+from prajna_core.data.etf_evidence_refs import evidence_plan, verify_precision_parent
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
@@ -23,6 +23,7 @@ from prajna_core.data.market_versions import (
     is_acquisition_receipt,
     market_lake,
     read_pack_receipt,
+    read_version_header,
     read_version_manifest,
     validate_market_file,
     validate_market_path,
@@ -58,6 +59,18 @@ def _archive_files(group: Path):
         if not re.fullmatch("[0-9a-f]{2}", shard.name):
             raise ValueError("Unexpected daily archive shard")
         yield from shard.iterdir()
+
+
+def _preflight_precision_lineage(root: Path, lake: Path) -> None:
+    group = lake / "daily_versions"
+    if not os.path.lexists(group):
+        return
+    for path in _archive_files(group):
+        if not re.fullmatch("[0-9a-f]{64}", path.name) or path.parent.name != path.name[:2]:
+            continue  # Inventory performs filesystem and object-integrity checks.
+        meta = read_version_header(root, path.name)
+        if "precision_replay_of" in meta.get("acquisition", {}):
+            verify_precision_parent(root, meta)
 
 
 def _preflight_etf_builds(root: Path, lake: Path) -> None:
@@ -372,6 +385,7 @@ def market_storage(roots: WorkspaceRoots, operation: str, target: Path | None = 
         try:
             # Authenticate composite Build links and their time bounds before
             # opening raw captures or parquet to compute the snapshot hashes.
+            _preflight_precision_lineage(source, lake)
             _preflight_etf_builds(source, lake)
         except (MarketObjectPathError, OSError, KeyError, TypeError, IndexError,
                 AttributeError, RecursionError, OverflowError) as error:

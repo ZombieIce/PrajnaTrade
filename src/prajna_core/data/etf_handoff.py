@@ -25,6 +25,7 @@ from prajna_core.data.etf_evidence_refs import (
     evidence_summary,
     require_current_evidence,
     require_evidence_scope,
+    verify_precision_parent,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.market_storage import validate_market_roots
@@ -33,10 +34,12 @@ from prajna_core.data.market_versions import (
     acquired_version,
     acquired_version_id,
     acquisition_link,
+    acquisition_request,
     archive_pack_receipt,
     archived_pack,
     read_daily_version_header,
     read_pack_receipt,
+    reject_etf_precision_outside_history,
     source_assurance,
     verify_native_partitions,
 )
@@ -67,12 +70,24 @@ class _Pin(NamedTuple):
     meta: dict
 
 
+def _personal_acquisition(meta):
+    return personal_field_scope(meta["acquisition"]["plan"], meta["license"]["reference"])
+
+
 def _check_inventory(meta):
     bound = meta["acquisition"]
     capture = sha256_text(bound["capture_sha256"], "SDK capture")
     package = sha256_text(meta["package_sha256"], "normalized package")
-    if (bound.keys() != {"plan", "plan_id", "request_id", "capture_bytes", "capture_sha256",
-                         "coverage", "normalized_bytes"}
+    keys = {"plan", "plan_id", "request_id", "capture_bytes", "capture_sha256", "coverage", "normalized_bytes"}
+    if "precision_replay_of" in bound:
+        keys.update(("precision_replay_of", "precision_parent_receipt"))
+        sha256_text(bound["precision_replay_of"], "precision predecessor")
+        sha256_text(bound.get("precision_parent_receipt"), "precision predecessor receipt")
+    if ("precision_replay_of" in bound or bound["coverage"].get("precision_warnings")) and not (
+        _personal_acquisition(meta) and bound["coverage"].get("precision_warnings")
+    ):
+        raise ETFHandoffError("ETF precision evidence requires native personal custody")
+    if (bound.keys() != keys
             or capture == package or meta["source_sha256s"] != sorted([capture, package])
             or (meta["data_kind"] == "synthetic" and capture != bound["plan"]["fixture_sha256"])
             or any(type(bound[k]) is not int or not 0 < bound[k] <= 32 * 1024 * 1024
@@ -105,6 +120,8 @@ def _check_inventory(meta):
 def _preflight(roots, version, selection, *, direct_binding=False):
     meta = read_daily_version_header(roots.data, version)
     check_publication_origin(meta, selection["data_kind"])
+    if not _personal(selection):
+        reject_etf_precision_outside_history(meta)
     _check_inventory(meta)
     bound = meta["acquisition"]
     plan = bound["plan"]
@@ -122,10 +139,11 @@ def _preflight(roots, version, selection, *, direct_binding=False):
     grant = plan_archive_permission(native, Namespace(
         mode="offline", archive_reference=selection["archive_reference"], confirm_private_archive=native["plan_id"],
     ))
+    parent = bound.get("precision_replay_of")
     if (digest(meta) != version or plan != native["plan"] or native["plan_id"] != bound["plan_id"]
             or meta["license"] != grant
             or any(meta[key] != plan[key] for key in ("source", "data_kind", "price_basis", "units", "frequency", "timezone"))
-            or digest({"plan": plan, "license": grant}) != bound["request_id"]):
+            or acquisition_request(plan, grant, parent) != bound["request_id"]):
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if direct_binding:
         # The narrow Build route must not fall back to scanning unrelated receipts.
@@ -136,6 +154,8 @@ def _preflight(roots, version, selection, *, direct_binding=False):
         binding_matches = acquired_version_id(roots.data, bound["request_id"]) == version
     if not binding_matches:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
+    if parent is not None:
+        _preflight(roots, verify_precision_parent(roots.data, meta), selection, direct_binding=direct_binding)
     return _Pin(interval.start, interval.end, version, symbols, meta)
 
 
@@ -204,6 +224,10 @@ def _personal_sessions(pins):
 
 def _quarantined(pins):
     return [q for pin in pins for q in pin.meta["acquisition"]["coverage"].get("quarantined", [])]
+
+
+def _precision_warnings(pins):
+    return [w for pin in pins for w in pin.meta["acquisition"]["coverage"].get("precision_warnings", [])]
 
 
 def _personal_holes(selection, pins, closed):
@@ -277,7 +301,8 @@ def _verified_rows(root, meta, before_read):
     normalized = archived_pack(root, meta["package_sha256"])
     if not normalized:
         raise ETFHandoffError("Missing normalized Minimal ETF input")
-    expected, records = decode_daily(normalized)
+    warnings = meta["acquisition"]["coverage"].get("precision_warnings", ())
+    expected, records = decode_daily(normalized, precision_warnings=warnings)
     if digest({k: meta[k] for k in expected}) != digest(expected):
         raise ETFHandoffError("ETF version does not match the authorized SDK evidence")
     verify_native_partitions(root, meta, records, before_read=before_read)
@@ -341,6 +366,8 @@ def _compose(roots, plan, before_read):
     if _personal(plan):
         context["exchange_sessions"] = _personal_sessions(pins)
         context["quarantined"] = _quarantined(pins)
+        if warnings := _precision_warnings(pins):
+            context["precision_warnings"] = warnings
         context["coverage_status"] = "partial" if gaps or context["quarantined"] else "complete"
         if context["exchange_sessions"] != sorted(d for d, opened in calendar.items() if opened):
             raise ETFHandoffError("ETF calendar differs from native custody")
@@ -503,6 +530,7 @@ def read_field_handoff_headers(roots, version, before_read):
     pins.sort()
     if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins)
                             or stored["quarantined"] != _quarantined(pins)
+                            or stored.get("precision_warnings", []) != _precision_warnings(pins)
                             or stored["coverage_status"] != ("partial" if _quarantined(pins) else "complete")):
         raise ETFHandoffError("ETF calendar differs from native custody")
     bare = {pin.version: pin.meta for pin in pins}
@@ -583,7 +611,7 @@ def preflight_personal_shards(roots, refs, start, end):
     pins = [_preflight(roots, v, plan, direct_binding=True) for v in plan["versions"]]
     evidence_receipts(roots.data, plan, {pin.version: pin.meta for pin in pins})
     for pin in pins:
-        bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"])
+        bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"], allow_personal_precision=True)
         if not bound or bound["version_id"] != pin.version:
             raise ETFHandoffError("Restore the previously approved ETF acquisition")
 

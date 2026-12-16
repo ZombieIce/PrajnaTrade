@@ -232,9 +232,14 @@ def _version_header(lake: Path, version_id: str) -> dict:
     return manifest
 
 
+def read_version_header(data_root: Path, version_id: str) -> dict:
+    """Read the immutable manifest without dereferencing any of its objects."""
+    return _version_header(market_lake(data_root), version_id)
+
+
 def read_daily_version_header(data_root: Path, version_id: str) -> dict:
     """Read only daily metadata for authorization; never read a bound payload."""
-    manifest = _version_header(market_lake(data_root), version_id)
+    manifest = read_version_header(data_root, version_id)
     if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
         raise ValueError("Expected a daily market data version")
     return manifest
@@ -280,19 +285,28 @@ def _partition_rows(lake, part, columns, symbols=None, *, use_threads=False):
     return table.to_pylist()
 
 
+def reject_etf_precision_outside_history(manifest):
+    binding = manifest.get("acquisition", {})
+    if "precision_replay_of" in binding or binding.get("coverage", {}).get("precision_warnings"):
+        raise ValueError("Personal ETF precision evidence is for historical Discovery only")
+
+
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
     with_clocks: bool = False, use_threads: bool = True,
-    before_read: Callable[[], None] | None = None,
+    before_read: Callable[[], None] | None = None, allow_personal_precision=False,
 ) -> tuple[dict, dict]:
-    """Trusted reads; guard each new payload object when the operator supplies a checkpoint."""
+    """Trusted reads; warned ETF prices require explicit private-history custody."""
+
     lake = market_lake(data_root)
     # The guarded daily path cannot follow implicit report-directory bindings.
     header = read_version_manifest if before_read is None else read_daily_version_header
     manifest = header(data_root, version_id)
     if manifest["schema"] != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
+    if not allow_personal_precision:
+        reject_etf_precision_outside_history(manifest)
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         if before_read is not None:
             before_read()
@@ -388,6 +402,30 @@ def _pack_receipts(data_root, *, strict):
                     raise ValueError("Cannot verify receipt inventory; inspect storage") from None
                 continue
             yield receipt
+
+
+def precision_successor_manifests(data_root, predecessors):
+    """Find relevant immutable successors even when every lookup record is missing."""
+    lake = market_lake(data_root)
+    versions = lake / "daily_versions"
+    safe_directory(versions)
+    if not versions.exists():
+        return {}
+    found = {}
+    for prefix in versions.iterdir():
+        safe_directory(prefix)
+        if not re.fullmatch(r"[0-9a-f]{2}", prefix.name):
+            raise ValueError("Unexpected market version shard; inspect storage")
+        for path in prefix.iterdir():
+            if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                continue
+            if not re.fullmatch(prefix.name + r"[0-9a-f]{62}", path.name):
+                raise ValueError("Unexpected market version; inspect storage")
+            header = _version_header(lake, path.name)
+            if parent := header.get("acquisition", {}).get("precision_replay_of"):
+                if parent in predecessors and found.setdefault(parent, path.name) != path.name:
+                    raise ValueError("Conflicting precision successors; restore exact custody")
+    return found
 
 
 def unreceipted_personal_acquisitions(data_root, reference, known_versions):
@@ -489,7 +527,15 @@ def acquired_version_id(data_root: Path, request_id: str) -> str | None:
     return next(iter(version_ids), None) or _receipt_binding(data_root, request_id)
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
+def acquisition_request(plan, license_info, precision_replay_of=None):
+    identity = {"plan": plan, "license": license_info}
+    if precision_replay_of is not None:
+        identity["precision_replay_of"] = sha256_text(precision_replay_of, "precision source version")
+    return digest(identity)
+
+
+def acquired_version(data_root: Path, request_id: str, *, allow_personal_precision=False,
+                     expected_precision_receipt=None) -> dict | None:
     """Verify the exact published handoff, not the latest or a new fetch."""
     version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
@@ -504,8 +550,12 @@ def acquired_version(data_root: Path, request_id: str) -> dict | None:
     plan, license_info = handoff.get("plan"), manifest.get("license")
     if (not isinstance(plan, dict) or not isinstance(license_info, dict)
             or digest(plan) != handoff.get("plan_id")
-            or digest({"plan": plan, "license": license_info}) != request_id):
+            or acquisition_request(plan, license_info, handoff.get("precision_replay_of")) != request_id):
         raise ValueError("Acquisition binding does not match its plan and grant")
+    if not allow_personal_precision:
+        reject_etf_precision_outside_history(manifest)
+    if expected_precision_receipt is not None and handoff.get("precision_parent_receipt") != expected_precision_receipt:
+        raise ValueError("Precision successor is tied to a different original receipt")
     _verify_payload(lake, manifest)
     return _report(manifest, version_id)
 
@@ -647,7 +697,8 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
         raise PackRejected("Snapshot integrity mismatch")
     try:
-        manifest, rows, summary = decode_pack(raw, name, source, data_kind, scope_sha256)
+        warnings = acquisition["coverage"].get("precision_warnings", ()) if acquisition is not None else ()
+        manifest, rows, summary = decode_pack(raw, name, source, data_kind, scope_sha256, precision_warnings=warnings)
     except (RecursionError, OverflowError, UnicodeError) as error:
         raise PackRejected("Malformed response") from error
     except ValueError as error:
@@ -683,7 +734,7 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
         if capture is not None:
             handoff = manifest["acquisition"]
             request_id = handoff["request_id"]
-            if existing := acquired_version(data_root, request_id):
+            if existing := acquired_version(data_root, request_id, allow_personal_precision=True):
                 if existing["version_id"] != version_id:
                     raise ConcurrentMarketAcquisition(
                         "Concurrent acquisition published; rerun to verify the existing handoff"
