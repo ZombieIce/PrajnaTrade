@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches-ignore: [pilot/346-paired-macos-base-v3]
 
 # Only supersede ordinary first attempts on the same integration feature PR.
 concurrency:

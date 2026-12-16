@@ -1,0 +1,596 @@
+name: 346 paired round
+on:
+  workflow_call:
+    inputs:
+      round: {required: true, type: string}
+permissions: {}
+jobs:
+  pre_collect:
+    runs-on: ubuntu-latest
+    permissions: {contents: read, actions: read}
+    timeout-minutes: 5
+    steps:
+      - name: Mask paths
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - name: Check repository Mac contention
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/ci_346_gate.py
+  collect:
+    needs: [pre_collect]
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 10
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Prepare frozen history
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/ci346"
+          cp .github/ci/346-history.json "$RUNNER_TEMP/ci346/history.json"
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  qualify_peer:
+    if: ${{ inputs.round == '1' }}
+    needs: [pre_collect]
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 10
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+  pre_first:
+    needs: [collect, qualify_peer]
+    if: ${{ !cancelled() && needs.collect.result == 'success' && ((inputs.round == '1' && needs.qualify_peer.result == 'success') || (inputs.round != '1' && needs.qualify_peer.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    permissions: {contents: read, actions: read}
+    timeout-minutes: 5
+    steps:
+      - name: Mask paths
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - name: Check repository Mac contention
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/ci_346_gate.py
+  first_full:
+    needs: [pre_first]
+    if: ${{ !cancelled() && needs.pre_first.result == 'success' && (inputs.round == '1' || inputs.round == '3') }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 35
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  first_zero:
+    needs: [pre_first]
+    if: ${{ !cancelled() && needs.pre_first.result == 'success' && inputs.round == '2' }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 30
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  first_one:
+    needs: [pre_first]
+    if: ${{ !cancelled() && needs.pre_first.result == 'success' && inputs.round == '2' }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 30
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  pre_second:
+    needs: [pre_first, first_full, first_zero, first_one]
+    if: ${{ always() && !cancelled() && needs.pre_first.result == 'success' && ((inputs.round == '2' && needs.first_zero.result == 'success' && needs.first_one.result == 'success' && needs.first_full.result == 'skipped') || ((inputs.round == '1' || inputs.round == '3') && needs.first_full.result == 'success' && needs.first_zero.result == 'skipped' && needs.first_one.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    permissions: {contents: read, actions: read}
+    timeout-minutes: 5
+    steps:
+      - name: Mask paths
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - name: Check repository Mac contention
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/ci_346_gate.py
+  second_full:
+    needs: [pre_second]
+    if: ${{ !cancelled() && needs.pre_second.result == 'success' && inputs.round == '2' }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 35
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  second_zero:
+    needs: [pre_second]
+    if: ${{ !cancelled() && needs.pre_second.result == 'success' && (inputs.round == '1' || inputs.round == '3') }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 30
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  second_one:
+    needs: [pre_second]
+    if: ${{ !cancelled() && needs.pre_second.result == 'success' && (inputs.round == '1' || inputs.round == '3') }}
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 30
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
+  aggregate:
+    needs: [collect, pre_second, first_full, first_zero, first_one, second_full, second_zero, second_one]
+    if: ${{ always() && !cancelled() && needs.collect.result == 'success' && needs.pre_second.result == 'success' && ((inputs.round == '2' && needs.first_zero.result == 'success' && needs.first_one.result == 'success' && needs.second_full.result == 'success' && needs.first_full.result == 'skipped' && needs.second_zero.result == 'skipped' && needs.second_one.result == 'skipped') || ((inputs.round == '1' || inputs.round == '3') && needs.first_full.result == 'success' && needs.second_zero.result == 'success' && needs.second_one.result == 'success' && needs.first_zero.result == 'skipped' && needs.first_one.result == 'skipped' && needs.second_full.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read}
+    steps:
+      - name: Mask paths
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {persist-credentials: false}
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Download receipts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: r${{ inputs.round }}-*-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/receipts
+      - name: Compare
+        env:
+          ROUND: ${{ inputs.round }}
+        shell: bash
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/receipts"
+          name() { printf '%s/r%s-%s-a%s/%s.json' "$root" "$ROUND" "$1" "$GITHUB_RUN_ATTEMPT" "$1"; }
+          if [ "$ROUND" = 2 ]; then full=second_full; zero=first_zero; one=first_one; else full=first_full; zero=second_zero; one=second_one; fi
+          log="$RUNNER_TEMP/compare-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -I scripts/ci_isolation.py compare "$(name collect)" "$(name "$full")" "$(name "$zero")" "$(name "$one")" "$RUNNER_TEMP/aggregate.json" --expected-run "$GITHUB_RUN_ID" --expected-attempt "$GITHUB_RUN_ATTEMPT" --expected-round "$ROUND" >"$log" 2>&1; then
+            echo 'Coverage comparison rejected; raw output discarded.'; exit 1
+          fi
+      - name: Upload redacted summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-aggregate-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/aggregate.json
+          if-no-files-found: error
+          retention-days: 7
