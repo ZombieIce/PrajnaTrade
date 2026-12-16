@@ -1,4 +1,4 @@
-"""Opt-in isolation experiment CLI; not a deployed CI check."""
+"""Native collection and phase checks shared with CI. The comparison CLI is experimental."""
 import argparse
 import hashlib
 import json
@@ -196,7 +196,9 @@ def probe(args, *, assignment=None):
             command.append(f"--isolation-assignment={selection}")
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         start = time.monotonic()
-        outcome = subprocess.run(command, env=env, check=False)
+        # Hosted subprocess transcripts may contain private paths or parameters.
+        sink = subprocess.DEVNULL if os.getenv("GITHUB_ACTIONS") == "true" else None
+        outcome = subprocess.run(command, env=env, check=False, stdout=sink, stderr=sink)
         elapsed_us = round((time.monotonic() - start) * 1_000_000)
         require(report.is_file(), "missing pytest process receipt")
         result = read(report)
@@ -314,11 +316,16 @@ def validate_run(manifest, receipt, arm):
     validate_identity(receipt["identity"])
     validate_origin(receipt["identity"]["scope"], receipt["origin"])
     report = receipt["report"]
-    exact_keys(report, REPORT_KEYS, "unexpected pytest observer fields")
     require(receipt["schema"] == SCHEMA and receipt["arm"] == arm
             and receipt["identity"] == manifest["identity"]
             and receipt["plan_sha256"] == hashlib.sha256(encoded(manifest).encode()).hexdigest(),
             "different scope, tested identity, environment or arm")
+    return validate_execution(manifest, report, expected)
+
+
+def validate_execution(manifest, report, expected):
+    """Check the assigned worker inventory and every executed phase."""
+    exact_keys(report, REPORT_KEYS, "unexpected pytest observer fields")
     require(report["exit"] == 0 and report["errors"] == 0, "pytest process or worker did not pass")
     require(report["collection_skips"] == manifest["collection_skips"], "collection skips differ")
     workers = report["worker_collections"]

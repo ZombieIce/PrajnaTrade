@@ -195,7 +195,7 @@ def test_protected_checks_and_no_event_path_filter():
             "cancel-in-progress": True,
         }
         assert workflow["permissions"] == {"contents": "read"}
-        for job_id, lane in (("test-fast", "fast"), ("test-isolation", "mac"), ("ml4t-fast", "ml4t")):
+        for job_id, lane in (("test-fast", "fast"), ("ml4t-fast", "ml4t")):
             if job_id not in workflow["jobs"]:
                 continue
             steps = workflow["jobs"][job_id]["steps"]
@@ -210,11 +210,20 @@ def test_protected_checks_and_no_event_path_filter():
                 "!github.event.pull_request.labels || github.run_attempt != '1' || "
                 "contains(github.event.pull_request.labels.*.name, 'ci:full') }}"
             )
-        for job in workflow["jobs"].values():
-            assert "if" not in job
-            names[job["name"]] = job["runs-on"]
+        for key, job in workflow["jobs"].items():
+            if key in {"mac_plan", "mac_a", "mac_b", "test-isolation"}:
+                assert filename == "tests.yml"
+                for name, expression in workflow["jobs"]["test-fast"]["steps"][-1]["env"].items():
+                    assert job["env"][name] == expression
+                checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+                assert checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+            if key not in {"mac_a", "mac_b", "test-isolation"}:
+                assert "if" not in job
+            names[job.get("name", key)] = job["runs-on"]
     assert names == {
-        "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "macos-latest",
+        "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "ubuntu-latest",
+        "macOS isolation plan or single run": "macos-latest",
+        "mac_a": "macos-latest", "mac_b": "macos-latest",
         "fast suite with ML4T research dependencies": "ubuntu-latest",
         "Python imports (${{ matrix.install }})": "ubuntu-latest", "ruff": "ubuntu-latest",
     }
