@@ -320,7 +320,7 @@ class ObservedReplay:
         self, panel: ObservedPanel, *, decision, benchmark, history_counts, schedule, initial_cash,
         transaction_cost_bps, slippage_bps, trading_cost_policy, decision_groups=None, legacy=False,
         score_start: str | None = None, open_ended: bool = False, prior_authorized: bool = True,
-        retry_monthly: bool = False,
+        monthly_max_retries: int | None = None,
     ):
         if not panel.dates or list(panel.dates) != sorted(set(panel.dates)):
             raise ValueError("Observed sessions must be nonempty and strictly increasing")
@@ -328,7 +328,13 @@ class ObservedReplay:
             raise ValueError("Choose one candidate or benchmark per observed account")
         self.panel = panel
         self.open_ended = open_ended
-        self.retry_monthly = retry_monthly
+        if monthly_max_retries is not None and (
+            type(monthly_max_retries) is not int or monthly_max_retries < 0
+            or not isinstance(benchmark, MonthlyEqualWeightBenchmark)
+        ):
+            raise ValueError("Monthly retries require a monthly benchmark and a nonnegative cap")
+        self.monthly_max_retries = monthly_max_retries
+        self.monthly_failures = 0
         self.initial_cash = initial_cash
         self.account = _Account(
             initial_cash, dict.fromkeys(panel.symbols, 0.0), legacy_v1.StockLots(panel.symbols),
@@ -377,6 +383,8 @@ class ObservedReplay:
             attempt, fills = self.account.match(self.panel, self.index, *self.pending)
             self.attempts.append(attempt)
             self.fills.extend(fills)
+            if self.monthly_max_retries is not None:
+                self.monthly_failures = 0 if attempt["batch_complete"] else self.monthly_failures + 1
             if self.construction_month is None and fills:
                 self.construction_month = day[:7]
             self.pending = None  # Every signal has exactly one opening attempt.
@@ -425,16 +433,18 @@ class ObservedReplay:
             raise ValueError("Observed signals must precede the next proxy opening")
         decision_targets = None
         if benchmark is not None:
+            if self.monthly_max_retries is not None and self.monthly_failures > self.monthly_max_retries:
+                return  # Give up without liquidating, as for the fixed threshold policy.
             emit = not self.signals or (monthly and self.months[month] == 1 and month != self.construction_month)
             if not emit:
-                if (monthly and self.retry_monthly and self.attempts and self.attempts[-1]["date"] == day
-                        and not self.attempts[-1]["batch_complete"]):
+                if self.monthly_max_retries is not None and self.monthly_failures:
                     self.pending = self.signals[-1], self.monthly_intent, {}, None
                 return
             members = benchmark.constituents if monthly else (benchmark,)
             intent = TargetAllocationIntent(weights=dict.fromkeys(members, 1 / len(members)),
                                             purpose="monthly" if self.signals else "initial", cycle=month)
             self.monthly_intent = intent
+            self.monthly_failures = 0
             missing = {}
         else:
             history, inputs = panel.decision_inputs(index, cutoff, self.count)
@@ -506,8 +516,11 @@ class ObservedReplay:
         versions = {} if self.account.legacy else {
             "execution_version": OBSERVED_EXECUTION, "valuation_version": OBSERVED_VALUATION,
         }
+        retry = {} if self.monthly_max_retries is None else {
+            "monthly_paused": self.monthly_failures > self.monthly_max_retries,
+        }
         return {
-            **versions,
+            **versions, **retry,
             "signals": self.signals, "order_attempts": self.attempts, "fills": self.fills,
             "equity_curve": self.series, "skipped_decisions": self.skipped,
             "evaluated_decisions": self.evaluated, "strategy_state": self.state,

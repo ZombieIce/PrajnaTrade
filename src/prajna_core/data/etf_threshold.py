@@ -1,6 +1,7 @@
 """One authorized fixed calendar, five isolated accounts, no new snapshot or split."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from math import fsum
 
@@ -14,6 +15,11 @@ from prajna_core.registry.defaults import CASH_SETTINGS, package_defaults
 from prajna_core.registry.threshold import SYMBOLS, THRESHOLDS, check_package
 
 _FIELDS = ["etf_close", "etf_open", "suspended"]
+_MAX_RETRIES = 3
+
+
+class HistoryScopeError(ValueError):
+    """The frozen Development calendar is not inside the Strategy Package request."""
 
 
 def _price(row):
@@ -83,7 +89,7 @@ def _panel(projection):
                 reason = "opening_status_unproven"
             elif status["value"] is not False:
                 reason = "suspended"
-            elif not _timely(opening, cutoff):
+            elif not _timely(opening, cutoff) or datetime.fromisoformat(opening["effective_at"]) != cutoff:
                 reason = "opening_price_unproven"
             evidence[day, symbol] = {
                 "date": day, "symbol": symbol, "reason": reason,
@@ -97,8 +103,10 @@ def _panel(projection):
 
 
 def _ledger(panel, options, *, decision=None, benchmark=None):
+    replay_options = {key: value for key, value in options.items() if key != "max_retries"}
     report = run_observed(panel, decision=decision, benchmark=benchmark, history_counts={},
-                          retry_monthly=True, **options)
+                          monthly_max_retries=options["max_retries"] if benchmark is not None else None,
+                          **replay_options)
     curve = [{k: point[k] for k in ("date", "nav", "shares", "cash", "valuation_gaps")}
              for point in report["equity_curve"]]
     initial = options["initial_cash"]
@@ -110,8 +118,10 @@ def _ledger(panel, options, *, decision=None, benchmark=None):
             drawdown = min(drawdown, point["nav"] / peak - 1)
     state = report["strategy_state"]
     last = report["order_attempts"][-1] if report["order_attempts"] else {}
+    paused = report["monthly_paused"] if benchmark is not None else bool(state and state["phase"] == "paused")
     return {
-        "settled": complete and bool(last.get("batch_complete")) and (not state or state["phase"] != "paused"),
+        "settled": complete and bool(last.get("batch_complete")) and not paused,
+        "execution_state": {"paused": paused, "retry_limit": options["max_retries"]},
         "equity_curve": curve, "metrics": {
             "raw_price_return": report["metrics"]["raw_price_return"] if complete else None,
             "max_drawdown": drawdown if complete else None,
@@ -128,15 +138,19 @@ def compare(roots, args, package):
     check_package(package)
     config, _ = package_defaults(roots.root, package, {})
     options = {key: config[key] for key in CASH_SETTINGS}
-    options.update(trading_cost_policy=None, schedule=package.manifest.to_json()["schedule_policy"])
+    options.update(trading_cost_policy=None, schedule=package.manifest.to_json()["schedule_policy"],
+                   max_retries=_MAX_RETRIES)
     with native_etf_discovery(roots, args.name, args.cycle, args.research_grant) as view:
         meta = view.metadata
         days = meta["dev_calendar"]
         if (meta["purpose"] != "historical_discovery" or meta["clock"] != observed_signal_clock()
                 or len(days) < 2):
             raise ValueError("Expected a historical three-ETF Development cycle")
+        bounds = package.manifest.data_requirements[0].history_range
+        if bounds != "auto" and (days[0] < bounds.start or days[-1] > bounds.end):
+            raise HistoryScopeError("Declared history_range must cover all frozen Development sessions")
         runner = RestrictedRunner(on_decision=lambda _: view.checkpoint())
-        decisions = [PackageDecision(package, {"threshold_pct": pct, "max_retries": 3},
+        decisions = [PackageDecision(package, {"threshold_pct": pct, "max_retries": _MAX_RETRIES},
                                      runner=runner, observed_sparse_bars=True) for pct in THRESHOLDS]
         runner.check_available()
         projection = view.observations(symbols=list(SYMBOLS), fields=_FIELDS, start=days[0], end=days[-1])

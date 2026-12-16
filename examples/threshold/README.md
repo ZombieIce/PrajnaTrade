@@ -14,6 +14,8 @@ in the recorded external workspace. It needs a current owner-local
 511260, 513300 and 518880. Use the original cycle name, ID and grant ID.
 A Build, Review, snapshot or imported file is not a substitute. If the
 fields aren't covered, stop; don't widen the grant or change the split.
+A declared history range must cover every frozen Development session.
+The command refuses narrower declarations before loading market rows.
 
 ```bash
 # Use the workspace Python. Preview first; add --confirm only after checking.
@@ -44,7 +46,9 @@ prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   uses only eligible closes with known active status. L3 remains exploration
   only. System receipt and readback clocks are retained separately, not
   backdated. At 09:30 both the open and an active status need independent
-  L1/L2 evidence effective and released by then. Neither later status nor a
+  L1/L2 proof released by then. The open quote must be effective at that
+  opening instant, whereas the status may be effective earlier that session.
+  Neither later status nor a
   missing quote authorizes a fill. This is a **proxy**: no assertion of
   price-band eligibility, queue priority, actual fill or strict outcome.
 - In `candidates`, inspect `signals` (purpose, cycle, trigger),
@@ -53,9 +57,11 @@ prajna-discovery etf-thresholds --workspace "$ws" --strategy etf_step \
   attempt retains the earlier anchors; even after reversal, resubmit
   weights from the current account. Only complete baskets reset all anchors
   to that opening, including already-satisfied legs. One attempt plus three
-  retries can end paused. The monthly account signals on each month's
-  first frozen session except the construction month; unresolved weights
-  retry on later openings until superseded, without a threshold retry cap.
+  retries can end paused without forced liquidation. The monthly account
+  has the same cap and pause rule, but signals on each month's first frozen
+  session except the construction month. A new monthly signal supersedes
+  unresolved weights if their retry budget has not already been exhausted.
+  The legacy observed-union command keeps its existing behavior.
 - Check `opening_evidence` and `gaps`. Prior close may size another leg
   at the next opening, never stand in for a missing held close at NAV.
   Reported raw price return excludes dividends and adjustments. Drawdown is

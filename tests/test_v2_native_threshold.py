@@ -66,7 +66,12 @@ def bind(root, capsys, invoke, *, overrides=None):
 def test_installed_threshold_prices_and_protected_boundary(tmp_path, capsys, operator):  # noqa: F811
     from prajna_core.data.market_versions import read_daily_version_header
 
-    args, cycle, acquired = bind(tmp_path, capsys, operator)
+    # UTC offset representations may differ but the instant is Shanghai 09:30.
+    day = SESSIONS[4]
+    args, cycle, acquired = bind(tmp_path, capsys, operator, overrides={
+        (A, day, "etf_open"): {"lower": "09:30:00", "effective_at": day + "T01:30:00Z"},
+        (A, day, "suspended"): {"lower": "09:00:00", "effective_at": day + "T09:00:00+08:00"},
+    })
     allowed = {
         p["sha256"] for source in acquired
         for p in read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])["partitions"]
@@ -230,7 +235,80 @@ def test_end_of_day_status_and_l3_never_prove_an_open(tmp_path, capsys):
     for ledger in [*report["candidates"], report["benchmark"]]:
         assert all(not a["fills"] and set(a["expired"]) == set(FUNDS) for a in ledger["order_attempts"])
         assert ledger["metrics"]["raw_price_return"] is None
-    assert len(report["benchmark"]["order_attempts"]) == 6
+    assert len(report["benchmark"]["order_attempts"]) == 4
+    assert report["benchmark"]["execution_state"]["paused"]
+    assert report["benchmark"]["execution_state"]["retry_limit"] == 3
     first = report["candidates"][0]
     assert len(first["order_attempts"]) == 4
     assert first["strategy_state"]["phase"] == "paused" and first["strategy_state"]["reference_date"] is None
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("bounds, code", [((4, 9), 2), ((3, 8), 2), ((3, 9), 0)])
+def test_declared_history_matches_frozen_development(tmp_path, capsys, operator, bounds, code):  # noqa: F811
+    import yaml
+    from cli_helpers import data_report
+
+    args, _, _ = bind(tmp_path, capsys, lambda *cmd: data_report(tmp_path, capsys, *cmd))
+    manifest = tmp_path / "PrajnaStrategies/etf_daily/manifest.yaml"
+    body = yaml.safe_load(manifest.read_bytes())
+    requirement, = body["data_requirements"]
+    # Narrow only the Strategy Package, not the grant or frozen cycle.
+    start, end = (SESSIONS[i] for i in bounds)
+    requirement["history_range"] = {"start": start, "end": end}
+    manifest.write_text(yaml.safe_dump(body), encoding="utf-8")
+    report = operator(*args, program="prajna-discovery", code=code)
+    if code == 0:
+        assert report["dev_calendar"] == SESSIONS[3:10]
+
+
+@pytest.mark.parametrize("effective", ["2024-04-29T09:30:00+09:00", "2024-04-29T00:30:00+09:00"])
+def test_same_session_open_time_refuses_early_and_prior_day(tmp_path, capsys, effective):
+    from cli_helpers import data_report
+    from test_v2_etf_field_evidence import authorized, claim
+
+    record = claim(A, "etf_open", lower="09:30:00", effective_at=effective)
+    args, path = authorized(tmp_path, capsys, [record], funds=(A,))
+    result = data_report(tmp_path, capsys, *args, "--execute", "--synthetic-sdk", path, code=2)
+    assert "version_id" not in result
+
+
+def test_opt_in_retry_does_not_change_legacy_monthly():
+    from prajna_core.adapters.observed_replay import ObservedPanel, run_observed
+    from prajna_core.contracts import MonthlyEqualWeightBenchmark
+
+    panel = ObservedPanel(SESSIONS[:7], FUNDS, {}, {})
+    options = dict(decision=None, benchmark=MonthlyEqualWeightBenchmark(constituents=FUNDS), history_counts={},
+                   schedule=None, initial_cash=30000, transaction_cost_bps=0, slippage_bps=0,
+                   trading_cost_policy=None)
+    legacy = run_observed(panel, **options)
+    capped = run_observed(panel, monthly_max_retries=3, **options)
+    assert [r["date"] for r in legacy["order_attempts"]] == SESSIONS[1:2]
+    assert [r["date"] for r in capped["order_attempts"]] == SESSIONS[1:5]
+    assert "monthly_paused" not in legacy and capped["monthly_paused"]
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("fourth_open_proven", [True, False])
+def test_partial_openings_share_one_retry_budget(tmp_path, capsys, fourth_open_proven):
+    from cli_helpers import data_report
+
+    from prajna_core.discovery import main
+
+    # Only one missing leg. Both ledgers retain their other fills and either
+    # finish at the fourth opening or stop before the now-available fifth.
+    missing = SESSIONS[4:(7 if fourth_open_proven else 8)]
+    overrides = {(C, day, "etf_open"): {"lower": "15:30:00"} for day in missing}
+    args, _, _ = bind(tmp_path, capsys, lambda *cmd: data_report(tmp_path, capsys, *cmd), overrides=overrides)
+    assert main([*args, "--workspace", str(tmp_path)]) == (0 if fourth_open_proven else 3)
+    report = json.loads(capsys.readouterr().out)
+    assert report["options"]["max_retries"] == 3
+    for ledger in [*report["candidates"], report["benchmark"]]:
+        attempts = ledger["order_attempts"]
+        assert [a["date"] for a in attempts] == SESSIONS[4:8]
+        assert attempts[0]["shares"] == {A: 1000, B: 1000, C: 0}
+        assert ledger["execution_state"] == {"paused": not fourth_open_proven, "retry_limit": 3}
+        assert attempts[-1]["batch_complete"] is fourth_open_proven
+        assert attempts[-1]["shares"] == {A: 1000, B: 1000, C: 1000 if fourth_open_proven else 0}
