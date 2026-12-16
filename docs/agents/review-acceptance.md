@@ -115,12 +115,15 @@ market data, rows, caches, paths, raw logs or credentials.
 
 ## W7 · First integration and final clearance
 
-Keep #317 Draft until #247 and #297 pass, the user accepts the candidate
-and authorizes Ready. Independently check the entire diff against current
+Keep #317 in Draft until #247 and #297 pass, the user accepts the exact
+candidate and explicitly authorizes both Ready and merge.
+Independently check the entire diff against current
 main, regressions, isolation of unfinished work, rollback and historical
 closing directives including 9162af92c. Require both axes and full CI.
-Recheck changed candidates. Merging and publishing require explicit
-permission. Verify the actual merge tree and main regression.
+For every changed candidate repeat both independent reviews and full CI,
+retest affected behavior and confirm the user's approval for that candidate.
+Verify the actual merge tree and main regression. Publishing requires
+separate explicit permission.
 
 For final clearance record an independent two-axis review on #218 covering
 the entire diff from pre-ETF main
