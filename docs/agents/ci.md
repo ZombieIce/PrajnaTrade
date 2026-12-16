@@ -1,8 +1,8 @@
 # #218 CI scheduling and review
 
-The three pytest jobs call `python -I scripts/ci.py` with `fast`, `mac` or
-`ml4t`. They keep the original markers, workers, optional stack and real
-macOS probes. Ordinary first attempts on eligible integration feature PRs
+The Linux lanes use `scripts/ci.py`. The macOS lane uses the same planner
+through `python -I scripts/ci_mac.py`. All keep the original markers, worker
+limits, optional stack and real macOS probes. Ordinary first attempts on eligible integration feature PRs
 run the mapped tests. Integration, main, reruns and all other changes run
 full. Lint and both installation checks always run unchanged. See the
 [observed baseline and pilot matrix](ci-baseline.md). The 1 / 2–5 / 10–20 minute
@@ -87,6 +87,41 @@ Check `execute`, not just `eligible`. The three non-pytest checks never narrow.
 * Independent feature review, public entry validation, these six successes and
   any further actual required checks must hold for the candidate and current
   baseline. Failure, cancellation, skip, neutral or absent evidence is not green.
+
+## Native isolation (#346)
+
+The stable `pytest (isolation, macos)` result is an always-run Linux
+evidence check. All isolation test execution stays on macOS. Check the
+native producers as well as the six stable results. Internal shard jobs
+are intentionally skipped only when the planner itself ran the tests.
+
+* On an eligible L1 change, `mac_plan` runs the original selected suite
+  with its mapped-ID audit. It does not start shards.
+* For full first attempts, including `ci:full`, `mac_plan` independently
+  collects every isolation ID. The pinned calibration in
+  `.github/ci/mac-weights.json` is the same 303 timing hints as the
+  [paired trial](https://github.com/ZombieIce/PrajnaTrade/pull/407).
+  New IDs get the median known weight. Only scheduling uses these hints.
+  Two fresh standard Macs (`mac_a` and `mac_b`) each run one disjoint part.
+  No duplicate full run is needed. Compare actual assigned IDs on every
+  worker, JUnit results, collection skips, all three phases, the native
+  sentinel and the union against the original inventory. Both job receipts
+  carry the same attempt, plan and candidate binding. Job outputs pin file
+  digests independently of the three-day artifacts. Read per-shard JUnit
+  pass digests and the combined digest of hashed pytest node IDs separately.
+  Keep CPU counts in the evidence. Standard Macs can expose different counts.
+  Exact coverage is still required. Performance comparisons still require
+  identical hardware and overlapping execution.
+* A missing, failed, expired, stale, corrupt or cancelled producer cannot
+  give a successful aggregate. An independent sibling may finish. Never
+  replace a red shard with a passing test subset. Recover by rerunning
+  **all jobs** on the fixed candidate. A new attempt runs the original
+  full suite on one Mac. A failed-jobs-only attempt cannot reuse old shards.
+* For operational rollback, set the Actions variable `PRAJNA_MAC_MODE` to
+  `single` before starting a new run. Any nonempty value forces the original
+  full Mac lane. Unset it to restore the default plan for future first
+  attempts. Do not change a running candidate or its required checks.
+  Revert the workflow change through a reviewed PR for a permanent rollback.
 
 ## L2 and L3
 

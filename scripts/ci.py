@@ -576,6 +576,39 @@ def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
         raise SystemExit("unsafe passed test identities")
 
 
+def checked_cases(report, code, lane, sdk=None):
+    if not report.is_file():
+        print("missing pytest report; no coverage receipt", file=sys.stderr)
+        raise SystemExit(code or 1)
+    try:
+        cases = ET.parse(report).findall(".//testcase")
+    except (OSError, ET.ParseError, LookupError, ValueError):
+        print("unreadable pytest report; no coverage receipt", file=sys.stderr)
+        raise SystemExit(code or 1) from None
+    passing = []
+    skipped = []
+    details = []
+    for case in cases:
+        name = case.get("classname", "") + "::" + case.get("name", "")
+        if case.find("failure") is not None or case.find("error") is not None:
+            failed = hashlib.sha256(name.encode()).hexdigest()
+            print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
+                  "no coverage receipt", file=sys.stderr)
+            raise SystemExit(code or 1)
+        skip = case.find("skipped")
+        if skip is None:
+            passing.append(name)
+        else:
+            skipped.append(name)
+            details.append(skip_detail(skip))
+    if code:
+        raise SystemExit(code)
+    if not passing:
+        raise SystemExit("no passing tests")
+    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
+    return cases, passing, skipped, details
+
+
 def run_tests(lane, decision):
     paths = decision["selected"] if decision["execute"] == "selected" else []
     marker = "isolation" if lane == "mac" else "not isolation"
@@ -601,35 +634,7 @@ def run_tests(lane, decision):
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "report.xml"
         code, _ = pytest_probe([*command, f"--junitxml={report}", *paths], env, phase="run", report=report)
-        if not report.is_file():
-            print("missing pytest report; no coverage receipt", file=sys.stderr)
-            raise SystemExit(code or 1)
-        try:
-            cases = ET.parse(report).findall(".//testcase")
-        except (OSError, ET.ParseError, LookupError, ValueError):
-            print("unreadable pytest report; no coverage receipt", file=sys.stderr)
-            raise SystemExit(code or 1) from None
-    passing = []
-    skipped = []
-    details = []
-    for case in cases:
-        name = case.get("classname", "") + "::" + case.get("name", "")
-        if case.find("failure") is not None or case.find("error") is not None:
-            failed = hashlib.sha256(name.encode()).hexdigest()
-            print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
-                  "no coverage receipt", file=sys.stderr)
-            raise SystemExit(code or 1)
-        skip = case.find("skipped")
-        if skip is None:
-            passing.append(name)
-        else:
-            skipped.append(name)
-            details.append(skip_detail(skip))
-    if code:
-        raise SystemExit(code)
-    if not passing:
-        raise SystemExit("no passing tests")
-    verify_case_ids(lane, passing, skipped, sdk=sdk, details=details)
+        cases, passing, skipped, details = checked_cases(report, code, lane, sdk)
     if audit:
         verify_mapped_cases(lane, scope, cases, subset=bool(paths))
     # A green job must exercise its distinguishing boundary, even on small PRs.

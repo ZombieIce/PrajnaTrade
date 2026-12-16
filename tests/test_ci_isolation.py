@@ -252,3 +252,26 @@ def test_all_arms_with_matching_unapproved_skips_still_fail(suite):
     output = suite.parent / "all-skip-verdict.json"
     invoke(suite, "compare", plan, *receipts, output, expected=1)
     assert not output.exists()
+
+
+def test_two_shards_prove_full_execution_without_a_third_run(suite):
+    from scripts import ci_isolation, ci_mac
+
+    path = suite.parent / "plan.json"
+    invoke(suite, "collect", path)
+    plan = ci_isolation.read(path)
+    reports = {}
+    for arm in ("0", "1"):
+        dest = suite.parent / (arm + ".json")
+        invoke(suite, "run", path, arm, dest)
+        reports[arm] = ci_isolation.read(dest)["report"]
+    result = ci_mac.coverage(plan, reports)
+    assert result["passed"] == 4 and result["skipped"] == []
+    with pytest.raises(ValueError):
+        ci_mac.coverage(plan, {"0": reports["0"]})
+    with pytest.raises(ValueError):
+        ci_mac.coverage(plan, {"0": reports["0"], "1": reports["0"]})
+    records = next(iter(reports["1"]["phases"].values()))
+    records[-1][1] = "failed"
+    with pytest.raises(ValueError):
+        ci_mac.coverage(plan, reports)
