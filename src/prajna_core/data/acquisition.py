@@ -33,6 +33,7 @@ from prajna_core.data.etf_field_evidence import (
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
+    acquired_version_id,
     acquisition_request,
     archive_pack_receipt,
     archived_pack,
@@ -358,11 +359,28 @@ def replay_etf_precision(roots, origin):
             or "precision_replay_of" in binding or not binding["coverage"].get("quarantined")):
         return None
     request_id = acquisition_request(plan, license_info, predecessor)
-    for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
-        if receipt.get("request_id") == request_id:
-            published = acquired_version(roots.data, request_id, allow_personal_precision=True)
-            if (not published or published["version_id"] != receipt["version_id"]
-                    or published["acquisition"].get("precision_replay_of") != predecessor):
+    version_id = acquired_version_id(roots.data, request_id)
+    if version_id is not None:
+        matched, required = {}, {}
+        for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
+            if receipt.get("request_id") == request_id:
+                if (receipt.get("precision_replay_of") != predecessor
+                        or receipt.get("precision_parent_receipt") != origin["receipt_id"]):
+                    raise ValueError("Precision successor is tied to a different original receipt")
+                matched[key] = receipt
+            for ref in receipt["plan"].get("field_references", ()):
+                if ref["version_id"] == version_id:
+                    expected = ref["field_evidence_id"]
+                    if required.setdefault(ref["receipt_id"], expected) != expected:
+                        raise ValueError("Conflicting ETF precision publication receipts")
+        if any(matched.get(key, {}).get("field_evidence_id") != value for key, value in required.items()):
+            raise ValueError("Restore the exact published precision receipt before replay")
+        if matched:
+            key = min(matched)
+            receipt = matched[key]
+            published = acquired_version(roots.data, request_id, allow_personal_precision=True,
+                                         expected_precision_receipt=origin["receipt_id"])
+            if not published or published["version_id"] != receipt["version_id"]:
                 raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
             return {**receipt, "receipt_id": key}
     args = Namespace(
@@ -416,7 +434,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
                              and personal_field_scope(plan, license_info["reference"]))
     if license_info:
         cached = _checked(AcquisitionIssue.ARCHIVE_REJECTED, acquired_version, roots.data, request_id,
-                          allow_personal_precision=private_precision)
+                          allow_personal_precision=private_precision,
+                          expected_precision_receipt=precision_origin["receipt_id"] if precision_origin else None)
     if cached:
         collected = cached["collected_at"]
         raw = _checked(

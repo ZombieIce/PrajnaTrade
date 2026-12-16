@@ -510,7 +510,8 @@ def acquisition_request(plan, license_info, precision_replay_of=None):
     return digest(identity)
 
 
-def acquired_version(data_root: Path, request_id: str, *, allow_personal_precision=False) -> dict | None:
+def acquired_version(data_root: Path, request_id: str, *, allow_personal_precision=False,
+                     expected_precision_receipt=None) -> dict | None:
     """Verify the exact published handoff, not the latest or a new fetch."""
     version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
@@ -529,6 +530,8 @@ def acquired_version(data_root: Path, request_id: str, *, allow_personal_precisi
         raise ValueError("Acquisition binding does not match its plan and grant")
     if not allow_personal_precision:
         reject_etf_precision_outside_history(manifest)
+    if expected_precision_receipt is not None and handoff.get("precision_parent_receipt") != expected_precision_receipt:
+        raise ValueError("Precision successor is tied to a different original receipt")
     _verify_payload(lake, manifest)
     return _report(manifest, version_id)
 

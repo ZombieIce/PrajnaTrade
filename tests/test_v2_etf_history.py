@@ -795,3 +795,65 @@ def test_precision_storage_backup_requires_original_acquisition_lineage(tmp_path
     refused = data_report(workspace, capsys, "storage", "restore", "--data-root", target,
                           "--from", root, *healthy_pin, code=2)
     assert "Backup snapshot SHA-256 mismatch" not in refused["error"] and not target.exists()
+
+
+def test_precision_replay_cannot_substitute_a_different_receipt_for_same_shard(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition, market_versions
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6] = ["2.0005"] * 4
+            row[7:9] = ["1000", "2000"]
+
+    transfers.amend = rounding
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as old:
+        old.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    root = tmp_path / "PrajnaData"
+    old_id = first["etf_handoff_version"]
+    plan = market_versions.read_pack_receipt(root, old_id)["plan"]
+    ref, = [r for r in plan["field_references"] if market_versions.read_pack_receipt(
+        root, r["receipt_id"])["coverage"].get("quarantined")]
+    original = market_versions.read_pack_receipt(root, ref["receipt_id"])
+    monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
+    scope = ("--start", START, "--end", END, "--archive-reference", "baostock-personal-daily-v1")
+    repro = data_report(tmp_path, capsys, "acquire-daily", "--asset", "etf", "--profile", "minimal",
+                        "--symbols", "511260", *scope, "--offline", "--confirm-private-archive", original["plan_id"])
+    assert repro["version_id"] == ref["version_id"] and repro["field_evidence_id"] == ref["field_evidence_id"]
+    assert repro["receipt_id"] != ref["receipt_id"] and repro["requests"] == 0
+    refs = [r if r != ref else repro for r in plan["field_references"]]
+    reference_tokens = [":".join(r[k] for k in ("version_id", "receipt_id", "field_evidence_id")) for r in refs]
+    handoff = ("init-packs", "--publish-etf", *plan["versions"], *scope, "--etf-symbols", *FUNDS,
+               "--expect-data-kind", "real", "--etf-evidence-purpose", "field_evidence_review",
+               "--etf-field-references", *reference_tokens)
+    preview = data_report(tmp_path, capsys, *handoff, "--preview")
+    second = data_report(tmp_path, capsys, *handoff, "--execute", "--confirm-private-archive", preview["plan_id"])
+    other_id = second["etf_handoff_version"]
+    assert other_id != old_id and second["plan"]["versions"] == plan["versions"]
+    exact = ("--offline", "--personal-research")
+    a = history(tmp_path, capsys, *exact, "--replay-precision", old_id)
+    assert a["etf_handoff_version"] not in (old_id, other_id) and a["requests"] == 0
+    def stored_files():
+        return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = stored_files()
+    history(tmp_path, capsys, *exact, "--replay-precision", other_id, code=2)
+    assert stored_files() == before
+    assert history(tmp_path, capsys, *exact, "--version", old_id, code=3)["etf_handoff_version"] == old_id
+    assert history(tmp_path, capsys, *exact, "--version", other_id, code=3)["etf_handoff_version"] == other_id
+    assert history(tmp_path, capsys, *exact, "--replay-precision", old_id) == a
+
+    # A surviving immutable acquisition must still enforce the original
+    # receipt, even when its own field receipt has not been completed.
+    fixed = market_versions.read_pack_receipt(root, a["etf_handoff_version"])
+    successor, = [r for r in fixed["plan"]["field_references"] if r["version_id"] not in plan["versions"]]
+    key = successor["receipt_id"]
+    (root / "market_data" / "pack_receipts" / key[:2] / key).unlink()
+    before = stored_files()
+    history(tmp_path, capsys, *exact, "--replay-precision", other_id, code=2)
+    # An already published exact successor needs its original receipt restored,
+    # not a newly stamped one written into another publication by replay.
+    history(tmp_path, capsys, *exact, "--replay-precision", old_id, code=2)
+    assert stored_files() == before
