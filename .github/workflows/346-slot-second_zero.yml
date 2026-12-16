@@ -1,0 +1,107 @@
+name: 346 isolated hardware reservation
+on:
+  workflow_call:
+    inputs:
+      round: {required: true, type: string}
+      reservation: {required: true, type: string}
+    outputs:
+      eligibility:
+        value: ${{ jobs.second_zero.outputs.eligibility }}
+permissions: {}
+jobs:
+  second_zero:
+    runs-on: macos-latest
+    permissions: {contents: read}
+    timeout-minutes: 30
+    env:
+      PINNED_SHA: ${{ github.sha }}
+      CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+      CI_ISOLATION_ROUND: ${{ inputs.round }}
+      HISTORY_SHA256: a04d837c758dc42b611db4a22af220b08c698e42cb08e521bd0f1cca2532ee70
+    outputs:
+      eligibility: ${{ steps.cpu.outputs.class }}
+    steps:
+      - name: Mask paths
+        shell: bash
+        run: |
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+      - name: Check CPU class
+        id: cpu
+        shell: bash
+        env:
+          RESERVATION: ${{ inputs.reservation }}
+        run: |
+          set -eu
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ARCH" = ARM64
+          test "$ImageOS" = macos26
+          test "$ImageVersion" = 20261207.0551.1
+          test "$(sw_vers -buildVersion)" = 25G342
+          count=$(python3 -I -c 'import os; print(os.cpu_count())')
+          [[ "$count" =~ ^[1-9][0-9]*$ ]] || exit 1
+          if [[ "$count" != 3 ]]; then
+            echo 'CPU class ineligible before install'
+            test "$RESERVATION" -lt 3 || exit 1
+            echo 'class=ineligible' >> "$GITHUB_OUTPUT"
+          else
+            echo 'CPU class eligible'
+            echo 'class=eligible' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Setup Python
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Install
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        shell: bash
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/install-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! python -m pip install --no-cache-dir -e '.[test]' -c .github/ci/346-constraints.txt >"$log" 2>&1; then
+            echo 'Cold installation failed; raw output discarded.'; exit 1
+          fi
+      - name: Verify cold runner class
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        shell: bash
+        run: |
+          python -I scripts/ci_346_class.py
+      - name: Download plan
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: r${{ inputs.round }}-collect-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346
+      - name: Measure
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        shell: bash
+        run: |
+          set -eu
+          export CI_346_DIAG="$RUNNER_TEMP/ci346/diagnostic.json"
+          log="$RUNNER_TEMP/measure-private.log"
+          trap 'rm -f "$log"' EXIT
+          if ! bash scripts/ci_346_arm.sh "$RUNNER_TEMP/ci346" >"$log" 2>&1; then
+            echo 'Isolation operation failed; raw output discarded.'; exit 1
+          fi
+      - name: Upload failure diagnostic
+        if: ${{ failure() && !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-diagnostic-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/diagnostic.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload redacted receipt
+        if: ${{ steps.cpu.outputs.class == 'eligible' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r${{ inputs.round }}-${{ github.job }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci346/${{ github.job }}.json
+          if-no-files-found: error
+          retention-days: 7
