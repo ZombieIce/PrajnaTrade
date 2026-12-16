@@ -156,18 +156,47 @@ def _personal_sessions(pins):
     return sorted(key for key, active in statuses.items() if active)
 
 
+def _quarantined(pins):
+    return [q for pin in pins for q in pin.meta["acquisition"]["coverage"].get("quarantined", [])]
+
+
+def _personal_holes(selection, pins):
+    """Allow complementary observations only, never two statuses for the same ETF/day."""
+    interval = selection["interval"]
+    calendar = set()
+    sessions = _personal_sessions(pins)
+    observed, listings = set(), {}
+    for pin in pins:
+        symbol, = pin.symbols
+        info = pin.meta["acquisition"]["coverage"]["personal_daily"]
+        listing = info["listings"][symbol]
+        if listings.setdefault(symbol, listing) != listing:
+            raise ETFHandoffError("Inconsistent ETF listing")
+        first, last = date.fromisoformat(pin.start), date.fromisoformat(pin.end)
+        calendar.update(first + timedelta(days=i) for i in range((last - first).days + 1))
+        for partition in pin.meta["partitions"]:
+            if partition["table"] == "status":
+                point = symbol, partition["date"]
+                if point in observed:
+                    raise ETFHandoffError("Conflicting ETF observations")
+                observed.add(point)
+    span = date.fromisoformat(interval["end"]) - date.fromisoformat(interval["start"])
+    if len(calendar) != span.days + 1 or set(selection["etf_symbols"]) != listings.keys():
+        return [{"code": "unverified_exchange_calendar_or_listings"}]
+    return [{"code": "uncovered_interval", "symbol": code, "start": day, "end": day}
+            for code in selection["etf_symbols"] for day in sessions
+            if day >= listings[code] and (code, day) not in observed]
+
+
 def _holes(selection, pins):
     # Calendar dates, not a union of quote dates: a missing calendar cannot
     # be interpreted as a holiday. Different funds may share a date range.
     interval = selection["interval"]
+    if _personal(selection):
+        return _personal_holes(selection, pins)
     gaps = []
     for code in selection["etf_symbols"]:
         cursor = date.fromisoformat(interval["start"])
-        if _personal(selection):
-            first_pin = next((pin for pin in pins if code in pin.symbols), None)
-            if first_pin is not None:
-                listing = first_pin.meta["acquisition"]["coverage"]["personal_daily"]["listings"][code]
-                cursor = max(cursor, min(date.fromisoformat(first_pin.start), date.fromisoformat(listing)))
         for pin in pins:
             if code not in pin.symbols:
                 continue
@@ -232,7 +261,21 @@ def _compose(roots, plan, before_read):
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
         rows = _verified_rows(roots.data, meta, checkpoint)
-        proof, days, _ = audit_daily_rows(meta, rows, version, "etf", gaps)
+        local = []
+        proof, days, active = audit_daily_rows(meta, rows, version, "etf", local)
+        if _personal(plan):
+            # The release checks the union of authenticated status partitions
+            # above. Only ignore precisely the empty slots already accounted for.
+            absent = sum(map(len, active.values())) - len(rows["status"])
+            quarantined = meta["acquisition"]["coverage"].get("quarantined", [])
+            if absent or quarantined:
+                fields = {"daily": absent + len(quarantined)}
+                if absent:
+                    fields["suspended"] = absent
+                local = [item for item in local if item != {
+                    "code": "missing_daily_fields", "version_id": version, "fields": fields,
+                }]
+        gaps.extend(local)
         for day, markets in days.items():
             if calendar.setdefault(day, markets) != markets:
                 raise ETFHandoffError("Inconsistent ETF calendar")
@@ -248,6 +291,8 @@ def _compose(roots, plan, before_read):
                "formal_validation_eligible": False, "historical_coverage_verified": False, "gaps": gaps}
     if _personal(plan):
         context["exchange_sessions"] = _personal_sessions(pins)
+        context["quarantined"] = _quarantined(pins)
+        context["coverage_status"] = "partial" if gaps or context["quarantined"] else "complete"
         if context["exchange_sessions"] != sorted(d for d, opened in calendar.items() if opened):
             raise ETFHandoffError("ETF calendar differs from native custody")
     if refs:
@@ -297,8 +342,13 @@ def _check_shard_header(pin, shard, identities):
         # The Minimal adapter uses one calendar for both exchanges. A complete
         # handoff has one status per active fund and one price unless halted.
         active = sorted(d for d in status if listing <= d and (end is None or d < end))
+        absent = []
+        if "personal_daily" in coverage:
+            absent = [d for d in coverage["personal_daily"]["exchange_sessions"]
+                      if listing <= d and (end is None or d < end) and d not in status]
         halted = sorted(set(summary["suspended_dates"]))
-        quoted = sorted(set(active) - set(halted))
+        isolated = {r["session"] for r in coverage.get("quarantined", []) if r["symbol"] == symbol}
+        quoted = sorted(set(active) - set(halted) - isolated)
         zero = sorted(set(summary["zero_volume_dates"]))
         if not quoted or not set(halted) <= set(active) or not set(zero) <= set(quoted):
             raise ETFHandoffError("Invalid ETF observation coverage")
@@ -309,12 +359,12 @@ def _check_shard_header(pin, shard, identities):
             "exchange": "SSE" if code.startswith("sh.") else "SZSE", "listing": listing, "delisting": end,
             "calendar_starts_after_listing": pin.start > listing, "latest_settled_session": coverage["latest_settled"],
             "first_quote": quoted[0], "last_quote": quoted[-1], "first_settled_quote": quoted[0],
-            "last_settled_quote": quoted[-1], "missing_dates": halted, "suspended_dates": halted,
+            "last_settled_quote": quoted[-1], "missing_dates": sorted(halted + absent + list(isolated)), "suspended_dates": halted,
             "zero_volume_dates": zero,
         }
-        counts[symbol] = {"in_scope_sessions": len(active), "settled_quotes": len(quoted),
+        counts[symbol] = {"in_scope_sessions": len(active) + len(absent), "settled_quotes": len(quoted),
                           "status_only_halts": len(halted)}
-    halts = expected_status.total() - expected_daily.total()
+    halts = expected_status.total() - expected_daily.total() - len(coverage.get("quarantined", []))
     proof = {
         **{k: meta[k] for k in ("interval", "data_kind", "source", "license", "price_basis", "collected_at",
                                 "units", "package_sha256")},
@@ -400,7 +450,9 @@ def read_field_handoff_headers(roots, version, before_read):
         before_read()
         pins.append(_preflight(roots, v, plan, direct_binding=True))
     pins.sort()
-    if _personal(plan) and stored["exchange_sessions"] != _personal_sessions(pins):
+    if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins)
+                            or stored["quarantined"] != _quarantined(pins)
+                            or stored["coverage_status"] != ("partial" if _quarantined(pins) else "complete")):
         raise ETFHandoffError("ETF calendar differs from native custody")
     bare = {pin.version: pin.meta for pin in pins}
     if _holes(plan, pins) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:

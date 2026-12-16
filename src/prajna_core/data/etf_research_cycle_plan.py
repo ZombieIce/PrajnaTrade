@@ -28,7 +28,10 @@ def _exchange_sessions(stored, headers):
             stop = bisect_right(sessions, bounds["end"])
             if security["delisting"] is not None:
                 stop = min(stop, bisect_left(sessions, security["delisting"]))
-            expected.update(sessions[start:stop])
+            absent = set(security.get("missing_dates", [])) - set(security.get("suspended_dates", []))
+            isolated = header.get("acquisition", {}).get("coverage", {}).get("quarantined", [])
+            absent.difference_update(row["session"] for row in isolated)
+            expected.update(day for day in sessions[start:stop] if day not in absent)
         status = {p["date"]: p["count"] for p in header["partitions"] if p["table"] == "status"}
         if status != dict(expected):
             raise ValueError("ETF status coverage differs from the exchange calendar")

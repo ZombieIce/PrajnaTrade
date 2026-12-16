@@ -244,6 +244,25 @@ def _bar(row, etf, available):
             raise DailyValidationError(AcquisitionIssue.TURNOVER_INVALID, "Inconsistent turnover")
 
 
+def isolate_etf_amount_conflicts(candidate):
+    """Keep the source intact. Exclude contradictory prices, never guess units or tolerances."""
+    good, isolated = [], []
+    for row in candidate["daily"]:
+        try:
+            _bar(row, True, package_instant(row["available_at"], "available_at"))
+        except DailyValidationError as error:
+            if error.issue != AcquisitionIssue.AMOUNT_VOLUME_INCONSISTENT:
+                raise
+            isolated.append({"symbol": row["symbol"], "session": row["date"],
+                             "fields": ["amount", "volume", "low", "high"], "reason": error.issue.value})
+        else:
+            good.append(row)
+    # The full status stream still goes through date/identity/duplicate
+    # validation. A missing price does not convert a day into a suspension.
+    candidate["daily"] = good
+    return isolated
+
+
 def _records(package, name, collected, *, allow_empty=False):
     records = package.pop(name)
     if not isinstance(records, list) or (not records and not allow_empty):

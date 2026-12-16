@@ -11,6 +11,7 @@ from prajna_core.data.calendar_preview import check_calendar, unique_sample_keys
 from prajna_core.data.daily_package import (
     DailyValidationError,
     daily_decimal,
+    isolate_etf_amount_conflicts,
     require_columns,
     transient_daily_rows,
 )
@@ -256,7 +257,7 @@ class BoardRange:
         }
 
 
-def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None):
+def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None, personal=False):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     has_evidence = isinstance(tables, dict) and "field_evidence" in tables
     if has_evidence and not synthetic_field_scope(plan):
@@ -276,10 +277,12 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "daily": [],
         "status": [],
     }
-    empty_halts = {}
+    empty_halts, isolated = {}, []
     try:
         if plan["asset"] == "etf":
             upstream = _funds(plan, tables, candidate)
+            if personal:
+                isolated = isolate_etf_amount_conflicts(candidate)
         else:
             upstream = _board(plan, tables, candidate, empty_halts)
         directory_calls = (
@@ -304,6 +307,8 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "upstream_daily_rows": upstream,
         "historical_membership_verified": False,
     }
+    if isolated:
+        coverage["quarantined"] = isolated
     if empty_halts:  # Preserve the exact coverage binding of existing archives.
         coverage["missing_volume_halt_rows"] = len(empty_halts)
     cells = synthetic_field_cells(evidence, rows, candidate) if has_evidence else None

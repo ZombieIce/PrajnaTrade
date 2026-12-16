@@ -113,6 +113,15 @@ def _assess(stored, receipts, selected, grant):
                 if exploratory:
                     row["limitations"] = ["original_release_or_revision_chain_unverified"]
                 admitted.append(row)
+    if grant["data_kind"] == "real":
+        # A supplemental capture can fill an absent session. Do not issue
+        # a second missing-row gap alongside its authoritative observation.
+        supplied = {(r["symbol"], r["session"]) for r in admitted + gaps
+                    if r["field"] == "suspended" and r.get("presence") != "missing_row"}
+        gaps = [r for r in gaps if not (r["presence"] == "missing_row"
+                and r["field"] == "suspended" and (r["symbol"], r["session"]) in supplied)]
+        seen = {(r["symbol"], r["session"], r["field"]) for r in admitted}
+        gaps = [r for r in gaps if (r["symbol"], r["session"], r["field"]) not in seen]
     return admitted, gaps
 
 

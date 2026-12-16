@@ -117,13 +117,13 @@ def test_shards_before_listing_are_not_downloaded_or_counted_as_missing(tmp_path
 
     def amend(packet):
         code, = packet["bars"]
-        listing = "2023-12-29" if code == "sh.518880" else START
+        listing = "2022-12-29" if code == "sh.518880" else START
         packet["directory"][code]["rows"][0][2] = listing
         first, last = (date.fromisoformat(day) for day in transfers[-1][:2])
         calendar, rows = [], []
         for i in range((last - first).days + 1):
             day = (first + timedelta(days=i)).isoformat()
-            opened = day in ("2023-12-29", START, END)
+            opened = day in ("2022-12-29", START, END)
             calendar.append([day, str(int(opened))])
             if opened and day >= listing:
                 rows.append([day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"])
@@ -131,12 +131,12 @@ def test_shards_before_listing_are_not_downloaded_or_counted_as_missing(tmp_path
         packet["bars"][code]["rows"] = rows
 
     transfers.amend = amend
-    first = history(tmp_path, capsys, "--execute", "--personal-research", start="2023-12-29")
+    first = history(tmp_path, capsys, "--execute", "--personal-research", start="2022-12-29")
     assert len(transfers) == 4 and first["requests"] == 12
     assert first["securities"]["511260"]["first_quote"] == START
-    assert first["securities"]["518880"]["first_quote"] == "2023-12-29"
+    assert first["securities"]["518880"]["first_quote"] == "2022-12-29"
     assert not first["gaps"]
-    again = history(tmp_path, capsys, "--offline", "--personal-research", start="2023-12-29")
+    again = history(tmp_path, capsys, "--offline", "--personal-research", start="2022-12-29")
     assert again["etf_handoff_version"] == first["etf_handoff_version"]
     assert again["requests"] == 0
 
@@ -240,3 +240,159 @@ def test_listing_revision_is_not_spliced_into_published_history(tmp_path, capsys
                      "--version", first["etf_handoff_version"], end=START)
     assert pinned == {**first, "requests": 0, "transfers": []}
     assert len(transfers) == 4
+
+
+def test_personal_history_reports_closed_daily_quality_failure_and_transfer_counts(tmp_path, capsys, transfers):
+    def conflict(packet):
+        if bar := packet["bars"].get("sh.513300"):
+            bar["rows"][0][9] = "1"
+
+    transfers.amend = conflict
+    rejected = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert rejected["reason"] == "daily_basis_invalid"
+    assert rejected["requests"] == 6 and len(transfers) == 2
+    assert rejected["missing_intervals"][0]["symbols"] == ["513300"]
+    assert "etf_handoff_version" not in rejected
+
+
+def test_extension_requires_every_overlapping_publication_input_before_transport(tmp_path, capsys, transfers):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    first = history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    root = tmp_path / "PrajnaData"
+    stored = read_pack_receipt(root, first["etf_handoff_version"])
+    directory = root / "market_data" / "pack_receipts"
+    victim = stored["plan"]["field_references"][0]["receipt_id"]
+    source = directory / victim[:2] / victim
+    receipt = source.read_bytes()
+    source.unlink()
+    existing = set(directory.glob("*/*"))
+    history(tmp_path, capsys, "--execute", "--personal-research", code=2)
+    assert len(transfers) == 3 and existing == set(directory.glob("*/*"))
+    source.write_bytes(receipt)
+    recovered = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert len(transfers) == 6 and recovered["requests"] == 9
+    assert all(start == END for start, _, _ in transfers[3:])
+
+
+@pytest.mark.parametrize("mode", ["--execute", "--offline"])
+def test_empty_version_fails_closed_before_transfer_or_fallback(tmp_path, capsys, transfers, mode):
+    if mode == "--offline":
+        history(tmp_path, capsys, "--execute", "--personal-research")
+    before = len(transfers)
+    history(tmp_path, capsys, mode, "--personal-research", "--version", "", code=2)
+    assert len(transfers) == before
+
+
+def test_unverified_prelisting_extension_is_not_a_closed_exchange_calendar(tmp_path, capsys, transfers):
+    def recent_listing(packet):
+        for entry in packet["directory"].values():
+            entry["rows"][0][2] = START
+
+    transfers.amend = recent_listing
+    first = history(tmp_path, capsys, "--execute", "--personal-research")
+    before = len(transfers)
+    refused = history(tmp_path, capsys, "--execute", "--personal-research", start="2024-04-26", code=3)
+    assert refused["reason"] == "unverified_prelisting_calendar" and refused["missing_intervals"]
+    assert len(transfers) == before and not refused.get("etf_handoff_version")
+    assert history(tmp_path, capsys, "--offline", "--personal-research")["etf_handoff_version"] == first["etf_handoff_version"]
+
+
+@pytest.mark.parametrize("day", [START, END])
+def test_missing_open_session_is_planned_and_recovered_by_exact_date(tmp_path, capsys, transfers, day):
+    def omit(packet):
+        if table := packet["bars"].get("sh.511260"):
+            table["rows"] = [r for r in table["rows"] if r[0] != day]
+
+    transfers.amend = omit
+    first = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert not first.get("etf_handoff_version") and first["securities"]["511260"]["missing_dates"] == [day]
+    expected = [{"start": day, "end": day, "symbols": ["511260"]}]
+    assert first["missing_intervals"] == expected
+    plan = history(tmp_path, capsys, "--preview", "--personal-research")
+    assert plan["missing_intervals"] == expected
+    assert len(transfers) == 3
+    transfers.amend = None
+    repaired = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert len(transfers) == 4 and transfers[-1] == (day, day, ["sh.511260"])
+    assert repaired["securities"]["511260"]["first_quote"] == START
+    assert repaired["securities"]["511260"]["last_quote"] == END
+    assert repaired["securities"]["511260"]["missing_dates"] == []
+    offline = history(tmp_path, capsys, "--offline", "--personal-research")
+    assert offline["requests"] == 0 and offline["etf_handoff_version"] == repaired["etf_handoff_version"]
+
+
+def test_amount_conflict_is_quarantined_not_traded_or_silently_corrected(tmp_path, capsys, transfers):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    def conflict(packet):
+        if bar := packet["bars"].get("sh.511260"):
+            bar["rows"][0][8] = "0"
+
+    transfers.amend = conflict
+    result = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert result["coverage_status"] == "partial" and result["reason"] == "amount_volume_inconsistent"
+    assert result["quarantined"] == [{"symbol": "511260", "session": START,
+                                     "fields": ["amount", "volume", "low", "high"],
+                                     "reason": "amount_volume_inconsistent"}]
+    assert result["securities"]["511260"]["missing_dates"] == [START]
+    root = tmp_path / "PrajnaData"
+    stored = read_pack_receipt(root, result["etf_handoff_version"])
+    assert stored["quarantined"] == result["quarantined"] and stored["coverage_status"] == "partial"
+    affected = [cell for ref in stored["plan"]["field_references"]
+                for cell in read_pack_receipt(root, ref["receipt_id"])["field_evidence"]["cells"]
+                if cell["symbol"] == "511260" and cell["session"] == START and cell["field"] != "suspended"]
+    assert len(affected) == 2 and all(cell["historical"]["grade"] is None for cell in affected)
+    assert all(cell["historical"]["reason"] == "amount_volume_inconsistent" for cell in affected)
+    replay = history(tmp_path, capsys, "--offline", "--personal-research", code=3)
+    assert replay == {**result, "requests": 0, "transfers": []} and len(transfers) == 3
+
+
+def test_short_cross_year_interval_does_not_strand_a_closed_shard(tmp_path, capsys):
+    result = history(tmp_path, capsys, "--preview", start="2022-12-31", end="2023-01-03")
+    assert result["missing_intervals"] == [{"symbols": [fund], "start": "2022-12-31", "end": "2023-01-03"}
+                                           for fund in FUNDS]
+
+
+@pytest.mark.parametrize("fault", ["gap", "quarantine"])
+def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap(tmp_path, capsys, transfers, fault):
+    from test_v2_factor_fixed import record_workspace
+
+    def populate(packet):
+        sessions = [f"2024-04-{day}" for day in range(22, 31)]
+        packet["calendar"]["rows"] = [[day, "0" if day in sessions[5:7] else "1"] for day in sessions]
+        for code, table in packet["bars"].items():
+            rows = [[day, *table["rows"][0][1:]] for day in sessions if day not in sessions[5:7]]
+            if code == "sh.511260":
+                if fault == "gap":
+                    rows.pop(1)
+                else:
+                    rows[1][8] = "0"
+            table["rows"] = rows
+
+    record_workspace(tmp_path)
+    transfers.amend = populate
+    start = "2024-04-22"
+    source = history(tmp_path, capsys, "--execute", "--personal-research", start=start, code=3)
+    if fault == "gap":
+        def restore(packet):
+            packet["calendar"]["rows"] = [["2024-04-23", "1"]]
+            packet["bars"]["sh.511260"]["rows"] = [["2024-04-23", "sh.511260", "10", "11", "8", "9", "9", "100", "950", "3", "1"]]
+        transfers.amend = restore
+        source = history(tmp_path, capsys, "--execute", "--personal-research", start=start)
+    for i, (name, fields) in enumerate([("all", ["etf_close", "etf_open", "suspended"]), ("close", ["etf_close"])]):
+        scope = ("--symbols", *FUNDS, "--fields", *fields, "--start", start, "--end", END,
+                 "--as-of", END + "T15:31:00+08:00")
+        grant = data_report(tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", source["etf_handoff_version"],
+                            "--research-purpose", "historical_discovery", "--allow-l3", *scope,
+                            "--expires-at", "2099-01-01T00:00:00+08:00")["grant_id"]
+        permission = ("--research-grant", grant)
+        build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *scope)
+        cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", name, "--build", build["build_id"], *permission)
+        assert cycle["validation_overlap_count"] == i
+        assert cycle["validation_boundary"] == {"start": "2024-04-26", "end": END, "sessions": 3}
+        project = data_report(tmp_path, capsys, "project-daily", "--name", name, "--cycle", cycle["cycle_id"], *permission)
+        marked = [row for row in project["observations"] if row["symbol"] == "511260"
+                  and row["session"] == "2024-04-23" and row["field"] == "etf_close"]
+        assert len(marked) == int(fault == "gap")
+        assert len(project["gaps"]) == (0 if fault == "gap" else (2 if i == 0 else 1))

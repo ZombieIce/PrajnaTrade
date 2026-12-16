@@ -191,7 +191,9 @@ def freeze_native_etf_cycle(roots, args, selection):
             document = _projection_plan(access, auth, schedule)
         snapshot = digest(document)
         validation = schedule["validation"]
-        visible = auth.keys() - {"grant_id", "build_id"}
+        # Reauthorizing a different feature set against the same private
+        # history does not make its holdout new. Never disclose other owners.
+        visible = {"workspace_ref", "version_id"}
         overlap_count = sum(all(r["authorization"][key] == auth[key] for key in visible)
                             and bool(set(r["validation"]).intersection(validation)) for r in records)
         record = append_cycle(directory, records, {

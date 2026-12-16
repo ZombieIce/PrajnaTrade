@@ -59,9 +59,10 @@ def _daily_fact(cell, value, capture):
     return {**body, "record_id": digest({"capture": capture, "fact": body})}
 
 
-def personal_field_cells(rows, candidate, capture):
+def personal_field_cells(rows, candidate, capture, isolated=()):
     """Pin only the price-strategy columns. Missing values cannot acquire a clock."""
     by_table = {t: {(r["symbol"], r["date"]): r for r in rows[t]} for t in ("status", "daily")}
+    reasons = {(r["symbol"], r["session"]): r["reason"] for r in isolated}
     facts = []
     for symbol, security in sorted(candidate["securities"].items()):
         for day, venues in sorted(candidate["calendar"].items()):
@@ -77,7 +78,10 @@ def personal_field_cells(rows, candidate, capture):
                     "symbol": symbol, "session": day, "field": field, "unit": candidate["units"][field],
                     "cutoff": cutoff, "presence": "missing_row" if row is None else "missing_field" if value is None else "present",
                 }
-                if table == "daily" and row is not None and not row["volume"]:
+                if table == "daily" and (symbol, day) in reasons:
+                    cell["historical"] = {"grade": None, "reason": reasons[symbol, day]}
+                    cell["presence"] = reasons[symbol, day]
+                elif table == "daily" and row is not None and not row["volume"]:
                     # Data-quality exclusion, not a claim of opening-time knowledge.
                     cell["presence"] = "untraded_placeholder"
                     cell["historical"] = {"grade": None, "reason": cell["presence"]}

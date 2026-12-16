@@ -33,7 +33,7 @@ No public upload, shared service, paid fallback or unapproved symbol.
 
 The plan without consent never inspects private history. With consent it
 uses existing native receipts. New history uses serial Minimal ETF queries,
-one symbol and at most a calendar year per shard, newest first to learn
+one symbol and at most 366 calendar days per balanced window, newest first to learn
 listings. Pre-listing years are omitted after the directory confirms the
 listing. Each request applies the pinned worker's isolation, rate, retry and
 origin controls. Do not change networking or weaken those controls to
@@ -56,9 +56,22 @@ a grant. Re-authorize a new workspace separately.
 Extend the exact interval outwards; do not shorten it across an existing
 physical shard. A conflicting listing, revision or damaged reference must
 be investigated and the original evidence restored, never silently replaced.
-Updates fill absent date intervals, not an automatic scan for vendor
+An absent status and bar on an open day is an actual gap, not a holiday.
+Repeat the original request to fill just those sessions with complementary,
+non-duplicated native observations. An unverified calendar before all listings
+is not inferred from quotes. Updates are not an automatic scan for vendor
 restatements. A shard with no publishable observations remains incomplete.
-Do not treat partial history as a published study.
+
+A security/day with an amount outside unadjusted low/high times volume is
+quarantined as `amount_volume_inconsistent`. No unit multiplier or tolerance
+is inferred. Keep the original local source evidence and trading calendar,
+but exclude both suspect prices from valuation, order simulation and research.
+A reusable reference may be issued **with partial coverage** (CLI exit 3,
+`status: partial`, `coverage_status: partial`, `quarantined` and a version).
+This is distinct from a failed or incomplete transfer **without** a version.
+Report affected dates, fields, reason and study impact privately. Do not
+relabel an excluded date as a suspension, change a boundary to avoid it, or
+call the record a complete sample. Publication is not user acceptance.
 
 ## Reference Build and fixed cycle
 
