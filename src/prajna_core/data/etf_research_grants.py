@@ -40,6 +40,20 @@ def research_grant_lock(roots):
         yield
 
 
+def _check_use(grant):
+    kind, archive = grant["data_kind"], grant["archive_reference"]
+    if (grant["purpose"] not in PURPOSES or type(grant["allow_l3"]) is not bool
+            or (grant["allow_l3"] and grant["purpose"] != "historical_discovery")):
+        raise ResearchBuildError("Invalid ETF research grant")
+    if kind == "synthetic" and archive == "fixture-v1":
+        return
+    # The authenticated producer checks the specific source and archive.
+    # A personal price grant cannot turn into system replay or fixture use.
+    if (kind != "real" or not isinstance(archive, str) or not archive.strip()
+            or archive == "fixture-v1" or not grant["allow_l3"]):
+        raise ResearchBuildError("Expected authorized historical ETF price exploration")
+
+
 def _read(base, key):
     path = base / sha256_text(key, "ETF research grant")
     raw = read_local_packet(path, "ETF research grant", limit=16384)
@@ -48,11 +62,9 @@ def _read(base, key):
     if (record.keys() != {"grant", "revoked"} or type(record["revoked"]) is not bool or digest(grant) != key
             or grant.keys() != {"scope", "data_kind", "purpose", "allow_l3", "archive_reference", "version_id",
                                 "workspace_ref", "issued_at", "expires_at", "selection"}
-            or grant["scope"] != "etf_research_grant_v1" or grant["data_kind"] != "synthetic"
-            or grant["archive_reference"] != "fixture-v1" or grant["purpose"] not in PURPOSES
-            or type(grant["allow_l3"]) is not bool
-            or (grant["allow_l3"] and grant["purpose"] != "historical_discovery")):
+            or grant["scope"] != "etf_research_grant_v1"):
         raise ResearchBuildError("Invalid ETF research grant")
+    _check_use(grant)
     sha256_text(grant["version_id"], "ETF handoff")
     sha256_text(grant["workspace_ref"], "workspace owner")
     issued = package_instant(grant["issued_at"], "grant issuance")
@@ -126,10 +138,11 @@ def record_grant(roots, args, inspect):
                                  "interval": plan["interval"], "as_of": ceiling.isoformat()},
                                 symbols=requested["universe"]["symbols"], **requested["interval"], fields=fields)
     grant = {
-        "scope": "etf_research_grant_v1", "data_kind": "synthetic", "purpose": aim, "allow_l3": args.allow_l3,
-        "archive_reference": "fixture-v1", "version_id": version, "workspace_ref": workspace,
+        "scope": "etf_research_grant_v1", "data_kind": plan["data_kind"], "purpose": aim, "allow_l3": args.allow_l3,
+        "archive_reference": plan["archive_reference"], "version_id": version, "workspace_ref": workspace,
         "issued_at": now.isoformat(), "expires_at": expiry.isoformat(), "selection": selection,
     }
+    _check_use(grant)
     key = digest(grant)
     base = _directory(roots, create=True)
     with legacy_v1.writer_lock(base):
@@ -148,4 +161,5 @@ def revoke(roots, key):
         record = _read(base, key)
         _owner(record, workspace)
         _save(base, key, {**record, "revoked": True})
-    return {"status": "completed", "scope": "etf_research_grant_revocation", "data_kind": "synthetic", "grant_id": key}
+    return {"status": "completed", "scope": "etf_research_grant_revocation",
+            "data_kind": record["grant"]["data_kind"], "grant_id": key}

@@ -320,6 +320,18 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     else:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    if discovery_only:
+        comparison = commands.add_parser("etf-thresholds", allow_abbrev=False,
+                                         help="Compare fixed thresholds on an authorized synthetic ETF cycle")
+        comparison.add_argument("--workspace", action=SingleSourceOption)
+        for key in ("strategy", "name", "cycle", "research-grant"):
+            comparison.add_argument("--" + key, required=True, action=SingleSourceOption)
+        comparison.add_argument("--l3-price-replay", action="store_true",
+                                help="Opt into authorized BaoStock L3 paper pricing; never confirmed fills")
+        comparison.add_argument("--run", action=SingleSourceOption, help="Store a named trial privately")
+        restore = comparison.add_mutually_exclusive_group()
+        restore.add_argument("--resume", action="store_true", help="Reopen the exact named, authorized trial")
+        restore.add_argument("--export", action="store_true", help="Print only the authorized aggregate report")
     if not discovery_only:
         from prajna_core.data.field_catalog import PACKAGES, PURPOSES
 
@@ -356,6 +368,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("capital", "Reconstruct market cap from known share events and unadjusted closes"),
                        ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
+                       ("etf-history", "Sync or inspect the three private daily ETF histories"),
                        ("minimal-etf", "Acquire selected ETFs by date, import one package or inspect a pinned version"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
@@ -367,8 +380,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
-                       ("authorize-etf-research", "Issue a workspace-local synthetic ETF research grant"),
-                       ("revoke-etf-research", "Revoke a workspace-local synthetic ETF research grant"),
+                       ("authorize-etf-research", "Issue a workspace-local ETF research grant"),
+                       ("revoke-etf-research", "Revoke a workspace-local ETF research grant"),
                        ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
         if discovery_only:
             if name not in {"discover", "runs", "progress", "cancel"}:
@@ -380,7 +393,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
+        protected_options = {"etf-history", "acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
                              "revision-impact", "recalculate-daily", "storage", "init-packs", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators", "authorize-etf-research",
                              "revoke-etf-research"}
@@ -389,6 +402,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                              help="Outer workspace; default PRAJNA_WORKSPACE_DIR, metadata or cwd")
         command.add_argument("--strategies-root", action=root_option, help="External Strategy Workspace override")
         command.add_argument("--data-root", action=root_option, help="Trusted data root override (outside Git)")
+        if name == "etf-history":
+            from prajna_core.data.etf_history import add_options
+
+            add_options(command, root_option)
+            continue
         if name == "acquire-daily":
             from prajna_core.data.acquisition import add_options
 
@@ -663,6 +681,21 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         ]
         if unsupported:
             parser.error("unrecognized arguments: " + " ".join(unsupported))
+    if args.command == "etf-thresholds":
+        from prajna_core.data.etf_threshold import HistoryScopeError, compare
+
+        try:
+            if (args.resume or args.export) and not args.run:
+                raise ValueError("--resume and --export require --run")
+            roots = resolve_workspace(args.workspace)
+            return EXIT_CODES[compare(roots, args, _package(roots, args.strategy))]
+        except HistoryScopeError as error:
+            print(json.dumps({"status": "blocked", "stage": args.command, "error": str(error)}))
+            return 2
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, OverflowError):
+            print(json.dumps({"status": "blocked", "stage": args.command,
+                              "error": "Check the fixed example, frozen ETF authority, evidence and worker isolation"}))
+            return 2
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command == "update-packs":
@@ -706,6 +739,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 from prajna_core.data.field_diagnostics import diagnose_fields
 
                 report = diagnose_fields(args.sample, *selection)
+        elif args.command == "etf-history":
+            from prajna_core.data.etf_history import history
+
+            report = history(roots, args)
         elif args.command in {"import-membership", "membership"}:
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.membership import import_membership, read_membership
@@ -1053,7 +1090,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
-        if (args.command not in {"authorize-etf-research", "revoke-etf-research"}
+        if (args.command not in {"etf-history", "authorize-etf-research", "revoke-etf-research"}
                 and (args.command not in {"build-daily", "read-build", "cycle-daily", "project-daily"} or args.research_grant is None)):
             raise
         report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
@@ -1061,7 +1098,13 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         sourced_run = args.command == "init-packs" and (args.source or (
             args.standard_source and args.standard_transport and args.execute
         ))
-        if acquisition or sourced_run:
+        if args.command == "etf-history":
+            from prajna_core.contracts.acquisition import AcquisitionRejected
+            from prajna_core.data.etf_history import HistoryError
+
+            reason = (error.issue.value if isinstance(error, AcquisitionRejected)
+                      else str(error) if isinstance(error, HistoryError) else "Invalid ETF history scope, storage or evidence")
+        elif acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
             reason = AcquisitionIssue.UNKNOWN

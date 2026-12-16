@@ -16,6 +16,9 @@ _HEADER = {"schema": "cn-daily-v1", "frequency": "1d", "timezone": "Asia/Shangha
 _PRICES = {"open", "high", "low", "close", "previous_close"}
 _BAR = _PRICES | {"volume", "amount", "turnover"}
 _FLAGS = {"st", "suspended"}
+_PRECISION_FIELDS = ["amount", "volume", "low", "high"]
+_PRECISION_REASON = "baostock_etf_whole_yuan_rounding"
+_PRECISION_SYMBOLS = frozenset({"511260", "513300", "518880"})
 
 
 class DailyValidationError(ValueError):
@@ -221,7 +224,7 @@ def daily_close(day: str) -> datetime:
     return datetime.combine(date.fromisoformat(day), time(15), legacy_v1.CN_TZ)
 
 
-def _bar(row, etf, available):
+def _bar(row, etf, available, *, precision=False):
     if available < daily_close(row["date"]):
         raise ValueError("Daily bar unavailable before close")
     price = {key: daily_decimal(row[key], key) for key in sorted(_PRICES) if key != "previous_close" or row[key] is not None}
@@ -230,25 +233,51 @@ def _bar(row, etf, available):
     volume = row["volume"]
     if type(volume) is not int or not 0 <= volume < 2**63:
         raise DailyValidationError(AcquisitionIssue.DAILY_VOLUME_INVALID, "Invalid volume")
-    # The package declares exact CNY and the same execution universe as the
-    # high/low. Never guess an implicit lots multiplier or rounding tolerance.
     amount = daily_decimal(row["amount"], "amount")
     with localcontext() as context:
         context.prec = 50  # 30 price digits x up to 19 integer volume digits
-        if not price["low"] * volume <= amount <= price["high"] * volume:
+        outside = max(price["low"] * volume - amount, amount - price["high"] * volume)
+        if outside > 0 and not (
+            precision and etf and row["symbol"] in _PRECISION_SYMBOLS and volume > 0 and amount > 0
+            and amount == amount.to_integral_value() and outside <= Decimal("0.50")
+        ):
             raise DailyValidationError(
                 AcquisitionIssue.AMOUNT_VOLUME_INCONSISTENT, "Inconsistent amount, volume and OHLC units"
             )
     if row["turnover"] is not None:
         if etf or (daily_decimal(row["turnover"], "turnover") and not volume):
             raise DailyValidationError(AcquisitionIssue.TURNOVER_INVALID, "Inconsistent turnover")
+    return outside > 0
 
 
-def _records(package, name, collected, *, allow_empty=False):
+def _precision_fact(row, reason):
+    return {"symbol": row["symbol"], "session": row["date"], "fields": _PRECISION_FIELDS, "reason": reason}
+
+
+def isolate_etf_amount_conflicts(candidate, *, precision=False):
+    """Keep values intact; distinguish admitted source precision from excluded conflicts."""
+    good, isolated, warnings = [], [], []
+    for row in candidate["daily"]:
+        try:
+            rounded = _bar(row, True, package_instant(row["available_at"], "available_at"), precision=precision)
+        except DailyValidationError as error:
+            if error.issue != AcquisitionIssue.AMOUNT_VOLUME_INCONSISTENT:
+                raise
+            isolated.append(_precision_fact(row, error.issue.value))
+        else:
+            good.append(row)
+            if rounded:
+                warnings.append(_precision_fact(row, _PRECISION_REASON))
+    # Status remains independent of suspect prices.
+    candidate["daily"] = good
+    return isolated, sorted(warnings, key=lambda w: (w["symbol"], w["session"]))
+
+
+def _records(package, name, collected, *, allow_empty=False, precision_warnings=()):
     records = package.pop(name)
     if not isinstance(records, list) or (not records and not allow_empty):
         raise ValueError(f"Expected nonempty {name} records")
-    seen = {}
+    seen, matched = {}, []
     fields = _BAR if name == "daily" else _FLAGS
     if name == "status" and "directory_basis" in package:
         fields = fields | {"delisting_period"}
@@ -272,12 +301,16 @@ def _records(package, name, collected, *, allow_empty=False):
             raise ValueError("Availability later than collected_at")
         etf = item["security_type"] == "etf"
         if name == "daily":
-            _bar(row, etf, available)
+            rounded = _bar(row, etf, available, precision=bool(precision_warnings))
+            if rounded:
+                matched.append(_precision_fact(row, _PRECISION_REASON))
         else:
             for flag in sorted(fields):
                 if row[flag] is not None and (type(row[flag]) is not bool or (etf and flag == "st")):
                     raise ValueError(f"Invalid {flag} flag")
         seen[key] = row
+    if sorted(matched, key=lambda w: (w["symbol"], w["session"])) != list(precision_warnings):
+        raise ValueError("ETF rounding warnings do not match the exact daily observations")
     return seen
 
 
@@ -291,10 +324,16 @@ def snapshot_header(raw: bytes, *, fields: bool) -> tuple[dict, datetime, dict]:
     return package, collected, interval.to_json()
 
 
-def decode_daily(raw: bytes) -> tuple[dict, dict]:
+def decode_daily(raw: bytes, *, precision_warnings=()) -> tuple[dict, dict]:
     """Validate before archiving anything; preserve missing rows, exact decimals and receipt clocks."""
     package, collected, interval = snapshot_header(raw, fields=False)
-    rows = _daily_rows(package, collected)
+    if precision_warnings and (
+        package["source"] != "baostock-public-daily" or package["data_kind"] != "real"
+        or package["license"]["reference"] != "baostock-personal-daily-v1"
+        or not set(package["securities"]) <= _PRECISION_SYMBOLS
+    ):
+        raise ValueError("ETF rounding is restricted to native personal BaoStock history")
+    rows = _daily_rows(package, collected, precision_warnings=precision_warnings)
     del package["calendar"], package["securities"]
     return {
         **package, "scope": "market_data_version", "package_sha256": sha256(raw).hexdigest(),
@@ -302,20 +341,20 @@ def decode_daily(raw: bytes) -> tuple[dict, dict]:
     }, rows
 
 
-def transient_daily_rows(candidate: dict) -> dict:
+def transient_daily_rows(candidate: dict, *, precision_warnings=()) -> dict:
     """Inspect a source in memory, without manufacturing any license or publication."""
     collected = package_instant(candidate["collected_at"], "collected_at")
     check_calendar(candidate["calendar"])
     _identities(candidate["securities"], candidate["calendar"], collected, False)
-    return _daily_rows(candidate.copy(), collected, allow_empty=True)
+    return _daily_rows(candidate.copy(), collected, allow_empty=True, precision_warnings=precision_warnings)
 
 
-def _daily_rows(package, collected, *, allow_empty=False):
+def _daily_rows(package, collected, *, allow_empty=False, precision_warnings=()):
     calendar, securities = package["calendar"], package["securities"]
     kinds = {item["security_type"] for item in securities.values()}
     if package["units"] != daily_units(kinds, historical="directory_basis" in package):
         raise ValueError("Expected exact catalog units for the included security types")
-    daily = _records(package, "daily", collected, allow_empty=allow_empty)
+    daily = _records(package, "daily", collected, allow_empty=allow_empty, precision_warnings=precision_warnings)
     status = _records(package, "status", collected, allow_empty=allow_empty)
     if "directory_basis" in package:
         _trade_evidence(securities, daily, status)

@@ -1,4 +1,4 @@
-"""Native synthetic ETF cycles: frozen metadata first, protected dates never read."""
+"""Native ETF cycles: frozen metadata first, protected dates never read."""
 
 import re
 from contextlib import contextmanager
@@ -114,7 +114,7 @@ def _projection_plan(access, authorization, schedule):
     admitted, gaps = _assessment(access, selected, set(days))
     access.eligible_objects(admitted)  # Prove physical closure without opening any object.
     return {
-        "scope": _PROJECTION, "data_kind": "synthetic", "authorization": authorization,
+        "scope": _PROJECTION, "data_kind": access.grant["data_kind"], "authorization": authorization,
         "frozen_id": digest({key: schedule[key] for key in ("warmup", "development", "validation")}
                             | {key: authorization[key] for key in ("calendar_sha256", "version_id")}),
         "dev_calendar": dev, "warmup": warmup, "selection": selected,
@@ -186,17 +186,20 @@ def freeze_native_etf_cycle(roots, args, selection):
             schedule = _schedule(access, auth, records, protected)
             if schedule["status"] != "planned":
                 access.checkpoint()
-                return {"scope": NATIVE_CYCLE, "data_kind": "synthetic", **schedule}
+                return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}
             _protect_new(roots.data, schedule, records, legacy)
             document = _projection_plan(access, auth, schedule)
         snapshot = digest(document)
         validation = schedule["validation"]
-        visible = auth.keys() - {"grant_id", "build_id"}
-        overlap_count = sum(all(r["authorization"][key] == auth[key] for key in visible)
+        # Reauthorizing a different feature set against the same private
+        # history does not make its holdout new. Never disclose other owners.
+        kind = access.grant["data_kind"]
+        visible = {"workspace_ref"} if kind == "real" else auth.keys() - {"grant_id", "build_id"}
+        overlap_count = sum(r["data_kind"] == kind and all(r["authorization"][key] == auth[key] for key in visible)
                             and bool(set(r["validation"]).intersection(validation)) for r in records)
         record = append_cycle(directory, records, {
             **{key: schedule[key] for key in ("warmup", "development", "validation")},
-            "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": "synthetic",
+            "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": access.grant["data_kind"],
             "authorization": auth, "dev_snapshot_id": snapshot, "frozen_id": document["frozen_id"],
             "projection_reference": document,
             "previous_cycle_id": records[-1]["cycle_id"] if records else None,
@@ -219,7 +222,7 @@ class NativeETFDiscovery:
         record = self._record
         auth = record["authorization"]
         return {
-            "cycle_id": record["cycle_id"], "frozen_id": record["frozen_id"],
+            "cycle_id": record["cycle_id"], "frozen_id": record["frozen_id"], "data_kind": record["data_kind"],
             "purpose": auth["purpose"], "build_id": auth["build_id"], "version_id": auth["version_id"],
             "clock": auth["clock"], "dev_calendar": record["development"], "warmup": record["warmup"],
             "dev_snapshot_id": record["dev_snapshot_id"], "evidence_plan_id": auth["evidence_plan_id"],
@@ -250,7 +253,8 @@ class NativeETFDiscovery:
         values = self._access.materialize(objects)
         report = self.metadata
         return {
-            "scope": "native_etf_discovery_projection_v1", "status": "completed", "data_kind": "synthetic",
+            "scope": "native_etf_discovery_projection_v1", "status": "completed",
+            "data_kind": report["data_kind"],
             **{key: report[key] for key in ("cycle_id", "frozen_id", "purpose", "build_id", "version_id", "clock")},
             **{key: [day for day in report[key] if narrowed["start"] <= day <= narrowed["end"]]
                for key in ("dev_calendar", "warmup")},
@@ -262,9 +266,11 @@ class NativeETFDiscovery:
 
 
 @contextmanager
-def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None):
+def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False):
     _check_name(name)
     access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
+    if access.grant["data_kind"] == "real" and allow_real_prices is not True:
+        raise ResearchBuildError("This consumer does not support personal ETF price exploration")
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
@@ -274,7 +280,7 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
                        and r["authorization"]["grant_id"] == access.key), None)
-        if record is None or record["scope"] != NATIVE_CYCLE:
+        if record is None or record["scope"] != NATIVE_CYCLE or record["data_kind"] != access.grant["data_kind"]:
             raise ResearchBuildError("No ETF cycle with this exact current authority")
         auth = record["authorization"]
         manifest = access.read_build(auth["build_id"], cycle_reference=True)
@@ -290,5 +296,5 @@ def project_native_etf_cycle(roots, args, selection):
     _check_name(args.name)
     if args.label_from is not None or args.horizon is not None:
         raise ResearchBuildError("Native ETF Discovery projections do not issue label windows")
-    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant) as view:
+    with native_etf_discovery(roots, args.name, args.cycle, args.research_grant, allow_real_prices=True) as view:
         return view.observations(**selection)

@@ -11,10 +11,16 @@ from prajna_core.data.calendar_preview import check_calendar, unique_sample_keys
 from prajna_core.data.daily_package import (
     DailyValidationError,
     daily_decimal,
+    isolate_etf_amount_conflicts,
     require_columns,
     transient_daily_rows,
 )
-from prajna_core.data.etf_field_evidence import synthetic_field_cells, synthetic_field_scope
+from prajna_core.data.etf_field_evidence import (
+    PERSONAL_ARCHIVE,
+    personal_field_scope,
+    synthetic_field_cells,
+    synthetic_field_scope,
+)
 from prajna_core.data.pack_snapshot import snapshot_summary
 
 COLUMNS = {
@@ -63,6 +69,15 @@ def _calendar(table, interval):
     if check_calendar(calendar).to_json() != interval:
         raise ValueError("Provider calendar does not match request")
     return calendar
+
+
+def confirmed_closure(capture, interval):
+    """One bounded SDK result covering each requested day, no directory or bars."""
+    data = json.loads(capture, object_pairs_hook=unique_sample_keys)
+    require_columns(data, {"calendar"}, "closed session calendar")
+    if any(_calendar(data["calendar"], interval).values()):
+        raise ValueError("Calendar-only evidence contains a trading day")
+    return data["calendar"]
 
 
 def _security(row, *, etf=True):
@@ -256,7 +271,8 @@ class BoardRange:
         }
 
 
-def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None):
+def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | None = None, board_range=None,
+                  personal=False, precision=False):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     has_evidence = isinstance(tables, dict) and "field_evidence" in tables
     if has_evidence and not synthetic_field_scope(plan):
@@ -276,17 +292,21 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "daily": [],
         "status": [],
     }
-    empty_halts = {}
+    empty_halts, isolated, warnings = {}, [], []
     try:
         if plan["asset"] == "etf":
             upstream = _funds(plan, tables, candidate)
+            if personal:
+                isolated, warnings = isolate_etf_amount_conflicts(
+                    candidate, precision=precision and personal_field_scope(plan, PERSONAL_ARCHIVE),
+                )
         else:
             upstream = _board(plan, tables, candidate, empty_halts)
         directory_calls = (
             _check_successful_requests(plan, tables, calendar, successful_requests)
             if successful_requests is not None else None
         )
-        rows = transient_daily_rows(candidate)
+        rows = transient_daily_rows(candidate, precision_warnings=warnings)
         if board_range is not None:
             board_range.observe(tables["directory"], candidate, rows, empty_halts)
         halt_prices, unverified_halts = _without_halt_prices(candidate, rows, empty_halts)
@@ -304,6 +324,10 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         "upstream_daily_rows": upstream,
         "historical_membership_verified": False,
     }
+    if isolated:
+        coverage["quarantined"] = isolated
+    if warnings:
+        coverage["precision_warnings"] = warnings
     if empty_halts:  # Preserve the exact coverage binding of existing archives.
         coverage["missing_volume_halt_rows"] = len(empty_halts)
     cells = synthetic_field_cells(evidence, rows, candidate) if has_evidence else None

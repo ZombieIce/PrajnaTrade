@@ -152,9 +152,12 @@ def snapshot_summary(meta, rows, *, allow_empty=False):
     }
 
 
-def inspect_pack(raw, name, source, kind):
+def inspect_pack(raw, name, source, kind, *, precision_warnings=()):
     """Derive declared scope from validated bytes; this by itself never authorizes publication."""
-    meta, rows = decode_daily(raw) if name in {"daily", "etf"} else _decode_fields(raw, name)
+    if name in {"daily", "etf"}:
+        meta, rows = decode_daily(raw, precision_warnings=precision_warnings)
+    else:
+        meta, rows = _decode_fields(raw, name)
     if source == "eastmoney-dividend" and name != "actions":
         raise ValueError("Eastmoney dividend capture is for actions only")
     scope = {key: meta[key] for key in ("schema", "data_kind", "units")}
@@ -170,8 +173,8 @@ def inspect_pack(raw, name, source, kind):
     return meta, rows, snapshot_summary(meta, rows), digest(scope)
 
 
-def decode_pack(raw, name, source, kind, scope_sha256):
-    meta, rows, summary, observed = inspect_pack(raw, name, source, kind)
+def decode_pack(raw, name, source, kind, scope_sha256, *, precision_warnings=()):
+    meta, rows, summary, observed = inspect_pack(raw, name, source, kind, precision_warnings=precision_warnings)
     if observed != scope_sha256:
         raise ValueError("Snapshot scope mismatch")
     return meta, rows, summary

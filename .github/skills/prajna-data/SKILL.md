@@ -5,6 +5,16 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
+For **private daily history of 511260, 513300 and 518880** use the installed
+`prajna-data etf-history --start <date> --end <settled-date> --preview`.
+Only with current personal research and local archival permission use
+`--personal-research` and switch to `--execute`; repeat or extend against the
+same private data root. Reopen with `--offline --version <etf_handoff_version>`.
+Follow the [operator and Discovery steps](../../../docs/contracts/etf-history.md)
+to bind one authorized exploratory Build and cut. Keep handles, calendars,
+rows and timestamps private. Distinguish actual transfers, reuse, assumptions,
+missing periods and rejected fields. Never infer a Validation grant.
+
 For **local daily packages**, confirm the source, archival permission and
 independent SHA-256 first. Run `prajna-data import-daily --workspace <outer>
 --file <package.json> --sha256 <digest>` as operator. For manual real/replay
