@@ -845,27 +845,13 @@ def test_precision_replay_cannot_substitute_a_different_receipt_for_same_shard(t
     assert history(tmp_path, capsys, *exact, "--version", other_id, code=3)["etf_handoff_version"] == other_id
     assert history(tmp_path, capsys, *exact, "--replay-precision", old_id) == a
 
-    # A surviving immutable acquisition must still enforce the original
-    # receipt, even when its own field receipt has not been completed.
-    fixed = market_versions.read_pack_receipt(root, a["etf_handoff_version"])
-    successor, = [r for r in fixed["plan"]["field_references"] if r["version_id"] not in plan["versions"]]
-    key = successor["receipt_id"]
-    (root / "market_data" / "pack_receipts" / key[:2] / key).unlink()
-    before = stored_files()
-    history(tmp_path, capsys, *exact, "--replay-precision", other_id, code=2)
-    # An already published exact successor needs its original receipt restored,
-    # not a newly stamped one written into another publication by replay.
-    history(tmp_path, capsys, *exact, "--replay-precision", old_id, code=2)
-    assert stored_files() == before
-    release_key = a["etf_handoff_version"]
-    (root / "market_data" / "pack_receipts" / release_key[:2] / release_key).unlink()
-    before = stored_files()
-    history(tmp_path, capsys, *exact, "--replay-precision", old_id, code=2)
-    assert stored_files() == before
 
 
-def test_committed_precision_without_receipt_fails_closed_instead_of_restamping(tmp_path, capsys, transfers, monkeypatch):
-    from prajna_core.data import acquisition
+@pytest.mark.parametrize("loss", ["receipt", "receipt-and-handoff", "manifest-only", "interrupted"])
+def test_committed_precision_without_receipt_fails_closed_instead_of_restamping(
+    tmp_path, capsys, transfers, monkeypatch, loss,
+):
+    from prajna_core.data import acquisition, market_versions
 
     def rounding(packet):
         if table := packet["bars"].get("sh.511260"):
@@ -879,26 +865,48 @@ def test_committed_precision_without_receipt_fails_closed_instead_of_restamping(
         strict.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
         original = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
     old = original["etf_handoff_version"]
-    receipts = acquisition.archive_pack_receipt
-    attempted = []
-
-    def interrupt(root, receipt):
-        if "precision_replay_of" in receipt:
-            attempted.append(receipt["version_id"])
-            raise ValueError("synthetic interruption after committing precision version")
-        return receipts(root, receipt)
-
+    data = tmp_path / "PrajnaData"
+    root = data / "market_data"
+    original_pin = market_versions.read_pack_receipt(data, old)
     monkeypatch.setattr(acquisition, "collect_sdk", lambda *a, **k: pytest.fail("unexpected provider request"))
     args = ("--offline", "--personal-research", "--replay-precision", old)
-    with monkeypatch.context() as interrupted:
-        interrupted.setattr(acquisition, "archive_pack_receipt", interrupt)
-        history(tmp_path, capsys, *args, code=2)
-    committed, = attempted
-    root = tmp_path / "PrajnaData" / "market_data"
+
+    def remove(group, key):
+        (root / group / key[:2] / key).unlink()
+
+    if loss == "interrupted":
+        receipts = acquisition.archive_pack_receipt
+        attempted = []
+
+        def interrupt(path, receipt):
+            if "precision_replay_of" in receipt:
+                attempted.append(receipt["version_id"])
+                raise ValueError("synthetic interruption after committing precision version")
+            return receipts(path, receipt)
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(acquisition, "archive_pack_receipt", interrupt)
+            history(tmp_path, capsys, *args, code=2)
+        committed, = attempted
+    else:
+        updated = history(tmp_path, capsys, *args)
+        new = updated["etf_handoff_version"]
+        updated_pin = market_versions.read_pack_receipt(data, new)
+        ref, = [ref for ref in updated_pin["plan"]["field_references"]
+                if ref["version_id"] not in original_pin["plan"]["versions"]]
+        committed = ref["version_id"]
+        child = market_versions.read_pack_receipt(data, ref["receipt_id"])
+        remove("pack_receipts", ref["receipt_id"])
+        if loss != "receipt":
+            remove("pack_receipts", new)
+        if loss == "manifest-only":
+            for group in market_versions.ACQUISITION_BINDINGS:
+                remove(group, child["request_id"])
     assert (root / "daily_versions" / committed[:2] / committed).is_file()
     before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
     history(tmp_path, capsys, *args, code=2)
-    history(tmp_path, capsys, "--execute", "--personal-research", code=2)
+    if loss != "manifest-only":
+        history(tmp_path, capsys, "--execute", "--personal-research", code=2)
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
     assert history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3) == {
         **original, "requests": 0, "transfers": [],

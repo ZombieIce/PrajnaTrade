@@ -21,6 +21,7 @@ from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     market_lake,
     personal_etf_inventory,
+    precision_successor_manifests,
     read_daily_version_header,
     unreceipted_personal_acquisitions,
 )
@@ -298,10 +299,13 @@ def _replay_precision(roots, interval, predecessor):
         return _summary(_history_report(interval), prior)
     # Check the entire request while holding the history lock, before a
     # later conflicting receipt could strand earlier unpublished shards.
-    sources = [(ref, replay_etf_precision(roots, ref, preflight_only=True)) for ref in plan["field_references"]]
+    originals = plan["field_references"]
+    manifests = precision_successor_manifests(roots.data, {ref["version_id"] for ref in originals})
+    sources = [(ref, replay_etf_precision(roots, ref, preflight_only=True, successor_manifests=manifests))
+               for ref in originals]
     refs, changed = [], False
     for ref, existing in sources:
-        result = existing if existing is not None else replay_etf_precision(roots, ref)
+        result = existing if existing is not None else replay_etf_precision(roots, ref, successor_manifests=manifests)
         if result is not None:
             changed = True
             ref = {k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")}

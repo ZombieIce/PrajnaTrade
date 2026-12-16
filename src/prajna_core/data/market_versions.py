@@ -404,6 +404,30 @@ def _pack_receipts(data_root, *, strict):
             yield receipt
 
 
+def precision_successor_manifests(data_root, predecessors):
+    """Find relevant immutable successors even when every lookup record is missing."""
+    lake = market_lake(data_root)
+    versions = lake / "daily_versions"
+    safe_directory(versions)
+    if not versions.exists():
+        return {}
+    found = {}
+    for prefix in versions.iterdir():
+        safe_directory(prefix)
+        if not re.fullmatch(r"[0-9a-f]{2}", prefix.name):
+            raise ValueError("Unexpected market version shard; inspect storage")
+        for path in prefix.iterdir():
+            if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
+                continue
+            if not re.fullmatch(prefix.name + r"[0-9a-f]{62}", path.name):
+                raise ValueError("Unexpected market version; inspect storage")
+            header = _version_header(lake, path.name)
+            if parent := header.get("acquisition", {}).get("precision_replay_of"):
+                if parent in predecessors and found.setdefault(parent, path.name) != path.name:
+                    raise ValueError("Conflicting precision successors; restore exact custody")
+    return found
+
+
 def unreceipted_personal_acquisitions(data_root, reference, known_versions):
     """Detect a crash after immutable publication, before the separate receipt."""
     if not (data_root / "market_data").exists():

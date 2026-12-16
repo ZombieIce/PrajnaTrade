@@ -98,7 +98,9 @@ reuse or replace the first successor; use its original publication or an
 explicit existing pin. A committed precision shard without its exact
 receipt requires custody reconciliation; replay never stamps a replacement,
 even if the original write was interrupted before publishing the receipt.
-The whole replay checks its receipt lineage before any shard is written.
+The whole replay checks its receipt lineage and committed manifests before
+any shard is written; a missing lookup index cannot turn an existing
+manifest into a fresh acquisition.
 No user grants, Builds or research cycles are replaced.
 A new reference Build needs its own explicitly authorized research grant.
 Do not use this exploratory precision evidence in broader Standard/NAV

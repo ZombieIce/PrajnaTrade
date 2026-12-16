@@ -39,6 +39,7 @@ from prajna_core.data.market_versions import (
     archived_pack,
     import_pack,
     personal_etf_inventory,
+    precision_successor_manifests,
     read_daily_version_header,
     read_market_version,
     reject_etf_precision_outside_history,
@@ -349,7 +350,7 @@ def verify_minimal_capture(data_root, manifest):
     return _personal_cells(candidate, coverage, bound["capture_sha256"]) if personal else cells
 
 
-def replay_etf_precision(roots, origin, *, preflight_only=False):
+def replay_etf_precision(roots, origin, *, preflight_only=False, successor_manifests=None):
     """Check exact existing custody; only the write pass may re-normalize a new shard."""
     predecessor = origin["version_id"]
     source = read_daily_version_header(roots.data, predecessor)
@@ -360,6 +361,10 @@ def replay_etf_precision(roots, origin, *, preflight_only=False):
         return None
     request_id = acquisition_request(plan, license_info, predecessor)
     version_id = acquired_version_id(roots.data, request_id)
+    if successor_manifests is None:
+        successor_manifests = precision_successor_manifests(roots.data, {predecessor})
+    if successor_manifests.get(predecessor) != version_id:
+        raise ValueError("Restore the exact precision acquisition binding before replay")
     if version_id is not None:
         matched, required = {}, {}
         for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
