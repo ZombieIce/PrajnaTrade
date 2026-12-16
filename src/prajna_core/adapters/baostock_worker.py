@@ -430,7 +430,7 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
     return capture
 
 
-def _collect(bs, plan, counter, progress, transport, *, permit=None):
+def _collect(bs, plan, counter, progress, transport, *, permit=None, closed_calendar=False):
     query = _query if permit is None else partial(_query, permit=permit, governed_stream=transport)
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
@@ -457,6 +457,8 @@ def _collect(bs, plan, counter, progress, transport, *, permit=None):
     if cursor != date.fromisoformat(end) + timedelta(days=1):
         raise _Blocked("invalid_calendar")
     if not days:
+        if closed_calendar and plan["asset"] == "etf" and permit is None:
+            return {"calendar": calendar}
         raise _Blocked("no_open_session")
     directory, bars = {}, {}
     if plan["asset"] == "etf":
@@ -544,7 +546,9 @@ def _main(transfer, progress):
                 raise _Blocked(reason, broken_stream=transport.failure == "disconnected")
             stop = False
             try:
-                if permit is None:
+                if permit is None and request.get("closed_calendar") is True:
+                    capture = _collect(bs, plan, header, progress, transport, closed_calendar=True)
+                elif permit is None:
                     capture = _collect(bs, plan, header, progress, transport)
                 else:
                     capture = _collect(bs, plan, header, progress, transport, permit=permit)

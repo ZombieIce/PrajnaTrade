@@ -154,9 +154,12 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
   crosses native protection. A new native boundary likewise cannot prevent
   a previously authorized legacy whole-source verification. A revision
   is a distinct source identity; it never moves an existing split.
-  Overlap is reported as a count only among prior records for the current
-  owner and exact authorized scope. Renewal of the same scope does not
-  reset it. No other owner's dates, IDs or counts are disclosed.
+  Synthetic overlap counts only prior records for the current owner and
+  exact authorized scope. For personal real price research, the subject is
+  the same fixed three-ETF basket: count prior real cycles of this physical
+  workspace whose protected sessions actually overlap, even after a field
+  change, grant renewal or version extension. Never mix synthetic and real
+  histories or disclose another owner's dates, IDs or counts.
 - Build registration and cycle creation are metadata-only. The cycle and
   reusable projection cache bind the original evidence, exact grant,
   physical workspace, date boundary and current source restrictions, but

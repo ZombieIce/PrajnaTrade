@@ -47,7 +47,7 @@ def transfers(monkeypatch):
             table["rows"] = [r for r in table["rows"] if start <= r[0] <= end]
         if calls.amend:
             calls.amend(packet)
-        report.update(requests=1 + len(plan["codes"]) * 2, attempts=1)
+        report.update(requests=1 if set(packet) == {"calendar"} else 1 + len(plan["codes"]) * 2, attempts=1)
         return json.dumps(packet).encode(), report["requests"], None
 
     monkeypatch.setattr(acquisition, "collect_sdk", local_sdk)
@@ -354,7 +354,7 @@ def test_short_cross_year_interval_does_not_strand_a_closed_shard(tmp_path, caps
                                            for fund in FUNDS]
 
 
-@pytest.mark.parametrize("fault", ["gap", "quarantine"])
+@pytest.mark.parametrize("fault", ["gap", "quarantine", "zero_repair"])
 def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap(tmp_path, capsys, transfers, fault):
     from test_v2_factor_fixed import record_workspace
 
@@ -364,7 +364,7 @@ def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap
         for code, table in packet["bars"].items():
             rows = [[day, *table["rows"][0][1:]] for day in sessions if day not in sessions[5:7]]
             if code == "sh.511260":
-                if fault == "gap":
+                if fault != "quarantine":
                     rows.pop(1)
                 else:
                     rows[1][8] = "0"
@@ -374,10 +374,12 @@ def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap
     transfers.amend = populate
     start = "2024-04-22"
     source = history(tmp_path, capsys, "--execute", "--personal-research", start=start, code=3)
-    if fault == "gap":
+    if fault != "quarantine":
         def restore(packet):
             packet["calendar"]["rows"] = [["2024-04-23", "1"]]
             packet["bars"]["sh.511260"]["rows"] = [["2024-04-23", "sh.511260", "10", "11", "8", "9", "9", "100", "950", "3", "1"]]
+            if fault == "zero_repair":
+                packet["bars"]["sh.511260"]["rows"][0][7:9] = ["0", "0"]
         transfers.amend = restore
         source = history(tmp_path, capsys, "--execute", "--personal-research", start=start)
     for i, (name, fields) in enumerate([("all", ["etf_close", "etf_open", "suspended"]), ("close", ["etf_close"])]):
@@ -396,3 +398,104 @@ def test_authorized_cycle_repaired_and_quarantined_inputs_and_same_owner_overlap
                   and row["session"] == "2024-04-23" and row["field"] == "etf_close"]
         assert len(marked) == int(fault == "gap")
         assert len(project["gaps"]) == (0 if fault == "gap" else (2 if i == 0 else 1))
+        if fault == "zero_repair":
+            assert {gap["reason"] for gap in project["gaps"]} == {"untraded_placeholder"}
+
+
+def test_interrupted_receipt_with_durable_witness_never_redownloads_original_dates(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition
+
+    def lost_receipt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as broken:
+        broken.setattr(acquisition, "archive_pack_receipt", lost_receipt)
+        with pytest.raises(KeyboardInterrupt):
+            history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    assert len(transfers) == 1
+    continued = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert continued["status"] == "recorded" and continued["requests"] == 9
+    assert any(r["reused"] and r["source_requests"] == 0 for r in continued["receipts"])
+    assert [(start, end) for start, end, codes in transfers if codes == ["sh.511260"]] == [(START, START), (END, END)]
+
+
+def test_missing_release_and_input_receipts_do_not_erase_source_history(tmp_path, capsys, transfers):
+    from prajna_core.data.market_versions import read_pack_receipt
+
+    first = history(tmp_path, capsys, "--execute", "--personal-research", end=START)
+    root = tmp_path / "PrajnaData"
+    key = first["etf_handoff_version"]
+    release = read_pack_receipt(root, key)
+    ref = release["plan"]["field_references"][0]["receipt_id"]
+    for item in (key, ref):
+        (root / "market_data" / "pack_receipts" / item[:2] / item).unlink()
+    later = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert later["status"] == "recorded" and later["requests"] == 9
+    assert [start for start, _, _ in transfers[3:]] == [END] * 3
+    assert all(x["first_quote"] == START for x in later["securities"].values())
+
+
+def test_supplemental_untraded_status_replaces_the_original_gap(tmp_path, capsys, transfers):
+    from test_v2_factor_fixed import record_workspace
+
+    def absent(packet):
+        if item := packet["bars"].get("sh.511260"):
+            item["rows"].pop()
+
+    record_workspace(tmp_path)
+    transfers.amend = absent
+    history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+
+    def zero(packet):
+        packet["bars"]["sh.511260"]["rows"][0][7:9] = ["0", "0"]
+
+    transfers.amend = zero
+    repaired = history(tmp_path, capsys, "--execute", "--personal-research")
+    assert repaired["securities"]["511260"]["missing_dates"] == []
+    assert repaired["securities"]["511260"]["zero_volume_dates"] == [END]
+
+
+def test_authenticated_closed_delta_replays_without_another_calendar_or_bar_query(tmp_path, capsys, transfers):
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    original = history(tmp_path, capsys, "--execute", "--personal-research")
+
+    def closed(packet):
+        packet.clear()
+        packet["calendar"] = {"error_code": "0", "fields": ["calendar_date", "is_trading_day"],
+                              "rows": [["2024-05-01", "0"], ["2024-05-02", "0"]]}
+
+    transfers.amend = closed
+    update = history(tmp_path, capsys, "--execute", "--personal-research", end="2024-05-02")
+    assert update["exchange_sessions"] == original["exchange_sessions"]
+    assert update["etf_handoff_version"] != original["etf_handoff_version"]
+    assert len(transfers) == 4 and update["requests"] == 1 and update["transfers"][0]["rows"] == 0
+    for mode in ("--execute", "--offline"):
+        hit = history(tmp_path, capsys, mode, "--personal-research", end="2024-05-02")
+        assert len(transfers) == 4 and hit == {**update, "transfers": [], "requests": 0}
+    scope = ("--symbols", *FUNDS, "--fields", "etf_close", "--start", START, "--end", "2024-05-02",
+             "--as-of", "2024-05-02T15:31:00+08:00")
+    for index, source in enumerate([original, update]):
+        selected = list(scope)
+        selected[selected.index("--end") + 1] = END
+        key = data_report(tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", source["etf_handoff_version"],
+                          "--research-purpose", "historical_discovery", "--allow-l3", *selected,
+                          "--expires-at", "2099-01-01T00:00:00+08:00")["grant_id"]
+        permission = ("--research-grant", key)
+        build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *selected)
+        cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", f"study{index}", "--build", build["build_id"], *permission)
+        assert cycle["validation_overlap_count"] == index
+
+
+@pytest.mark.parametrize("flags", [["0"], ["0", "1"], ["0", "2"]])
+def test_incomplete_or_nonclosed_calendar_cannot_fill_missing_sessions(tmp_path, capsys, transfers, flags):
+    def invalid(packet):
+        packet.clear()
+        packet["calendar"] = {"error_code": "0", "fields": ["calendar_date", "is_trading_day"],
+                              "rows": [[day, flag] for day, flag in zip((START, END), flags, strict=False)]}
+
+    transfers.amend = invalid
+    refused = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert refused["reason"] == "normalization_rejected" and len(transfers) == 1
+    assert not list((tmp_path / "PrajnaData" / "market_data" / "pack_receipts").glob("*/*"))

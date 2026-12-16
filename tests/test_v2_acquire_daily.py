@@ -2658,3 +2658,23 @@ def test_minimal_by_code_only_uses_selected_etf_worker_and_fails_closed(
         assert result == {"stage": "minimal-etf", "status": "error", "error": "normalization_rejected"}
     assert "private worker detail" not in json.dumps(result)
     assert not (tmp_path / "PrajnaData").exists()
+
+
+def test_worker_positive_closure_needs_plan_bound_response_and_reuses_it(tmp_path, capsys, monkeypatch):
+    import subprocess
+
+    attempts = []
+
+    def respond(argv, *, input, **kwargs):
+        request = json.loads(input)
+        assert request["closed_calendar"] is True
+        attempts.append(request["plan"]["interval"])
+        packet = {"calendar": {"error_code": "0", "fields": ["calendar_date", "is_trading_day"],
+                               "rows": [[WINDOW[1], "0"], [WINDOW[3], "0"]]}}
+        return subprocess.CompletedProcess(argv, 0, _worker_output(input, json.dumps(packet).encode(), requests=1))
+
+    _controlled_worker(monkeypatch, respond)
+    for expected in (1, 0):
+        result = data_report(tmp_path, capsys, "etf-history", *WINDOW, "--execute", "--personal-research", code=3)
+        assert result["reason"] == "no_open_session" and result["requests"] == expected
+        assert len(attempts) == 1 and "etf_handoff_version" not in result

@@ -5,8 +5,9 @@ from collections import Counter
 from datetime import date, timedelta
 from typing import NamedTuple
 
+from prajna_core.adapters.baostock_daily import confirmed_closure
 from prajna_core.contracts.data import DateRange
-from prajna_core.contracts.schema import digest, session, sha256_text
+from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text
 from prajna_core.data.acquisition import (
     acquire_daily,
     plan_archive_permission,
@@ -25,7 +26,7 @@ from prajna_core.data.etf_evidence_refs import (
     require_current_evidence,
     require_evidence_scope,
 )
-from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
+from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
@@ -143,6 +144,51 @@ def _personal(selection):
             and selection["archive_reference"] == PERSONAL_ARCHIVE)
 
 
+def verified_closed_interval(roots, key):
+    """Verify a content-addressed, positive all-closed SDK calendar response."""
+    proof = read_pack_receipt(roots.data, sha256_text(key, "closed calendar"))
+    plan = proof["plan"]
+    bounds = DateRange(**plan["interval"])
+    if not personal_field_scope(plan, PERSONAL_ARCHIVE) or len(plan["codes"]) != 1:
+        raise ETFHandoffError("Invalid closed-calendar source")
+    preview = acquire_daily(roots, Namespace(
+        mode="preview", asset="etf", profile="minimal", market=None, symbols=[plan["codes"][0][3:]],
+        start=bounds.start, end=bounds.end, synthetic_sha256=None, synthetic_sdk=None,
+        archive_reference=None, confirm_private_archive=None,
+    ))
+    grant = plan_archive_permission(preview, Namespace(
+        mode="offline", archive_reference=PERSONAL_ARCHIVE, confirm_private_archive=preview["plan_id"],
+    ))
+    raw = canonical_json({"calendar": proof["calendar"]})
+    if (settlement_bound(proof["collected_at"])[1] < bounds.end
+            or digest({"scope": "etf_calendar_closed_v1", "data_kind": "real", "plan": preview["plan"],
+                       "retention": grant, "plan_id": preview["plan_id"], "verified_calendar_requests": 1,
+                       "calendar": confirmed_closure(raw, bounds.to_json()), "collected_at": proof["collected_at"]}) != key):
+        raise ETFHandoffError("Invalid closed-calendar proof")
+    return bounds
+
+
+def _with_closures(plan, refs):
+    if not refs:
+        return plan
+    if not _personal(plan) or not isinstance(refs, list) or refs != sorted(set(refs)):
+        raise ETFHandoffError("Invalid closed calendar references")
+    return {**plan, "closed_calendar_refs": refs}
+
+
+def _closed_days(roots, plan, before_read=None):
+    closed = set()
+    for key in plan.get("closed_calendar_refs", []):
+        if before_read:
+            before_read()
+        interval = verified_closed_interval(roots, key)
+        if not plan["interval"]["start"] <= interval.start <= interval.end <= plan["interval"]["end"]:
+            raise ETFHandoffError("Closed calendar outside authorized dates")
+        first, last = date.fromisoformat(interval.start), date.fromisoformat(interval.end)
+        closed.update(first + timedelta(days=i) for i in range((last - first).days + 1))
+    return closed
+
+
 def _personal_sessions(pins):
     statuses = {}
     for pin in pins:
@@ -160,11 +206,13 @@ def _quarantined(pins):
     return [q for pin in pins for q in pin.meta["acquisition"]["coverage"].get("quarantined", [])]
 
 
-def _personal_holes(selection, pins):
+def _personal_holes(selection, pins, closed):
     """Allow complementary observations only, never two statuses for the same ETF/day."""
     interval = selection["interval"]
-    calendar = set()
+    calendar = set(closed)
     sessions = _personal_sessions(pins)
+    if any(date.fromisoformat(day) in closed for day in sessions):
+        raise ETFHandoffError("Inconsistent exchange closure")
     observed, listings = set(), {}
     for pin in pins:
         symbol, = pin.symbols
@@ -188,12 +236,12 @@ def _personal_holes(selection, pins):
             if day >= listings[code] and (code, day) not in observed]
 
 
-def _holes(selection, pins):
+def _holes(selection, pins, closed=()):
     # Calendar dates, not a union of quote dates: a missing calendar cannot
     # be interpreted as a holiday. Different funds may share a date range.
     interval = selection["interval"]
     if _personal(selection):
-        return _personal_holes(selection, pins)
+        return _personal_holes(selection, pins, closed)
     gaps = []
     for code in selection["etf_symbols"]:
         cursor = date.fromisoformat(interval["start"])
@@ -238,11 +286,12 @@ def _verified_rows(root, meta, before_read):
 
 def _compose(roots, plan, before_read):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
-    gaps = _holes(plan, pins)
+    closed = _closed_days(roots, plan, before_read)
+    gaps = _holes(plan, pins, closed)
     headers = {pin.version: pin.meta for pin in pins}
     evidence = evidence_receipts(roots.data, plan, headers, before_read)
     refs = {ref["version_id"]: ref for ref in plan.get("field_references", [])}
-    shards, calendar, identities, field_summaries = [], {}, {}, []
+    shards, calendar, identities, field_summaries = [], {d.isoformat(): [] for d in closed}, {}, []
     deadline = evidence_deadline(evidence.values())
 
     def checkpoint():
@@ -312,6 +361,7 @@ def _stored_plan(roots, version, selection, evidence_purpose=None):
     plan = _plan(stored["plan"]["versions"], selection)
     if evidence_purpose is not None:
         plan = evidence_plan(plan, evidence_purpose, stored["plan"].get("field_references"))
+        plan = _with_closures(plan, stored["plan"].get("closed_calendar_refs"))
     if stored["scope"] != plan["scope"] or stored["plan"] != plan or stored["plan_id"] != digest(plan):
         raise ETFHandoffError("ETF grant or scope does not match the requested handoff")
     return plan, stored
@@ -437,6 +487,7 @@ def read_field_handoff_headers(roots, version, before_read):
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                           archive_reference=plan["archive_reference"])
     expected = evidence_plan(_plan(plan["versions"], selected), FIELD_EVIDENCE_PURPOSE, plan.get("field_references"))
+    expected = _with_closures(expected, plan.get("closed_calendar_refs"))
     if (stored["scope"] != FIELD_HANDOFF_SCOPE or stored["data_kind"] != plan["data_kind"] or plan != expected
             or stored["status"] != "recorded" or stored["gaps"] != []
             or digest(plan) != stored["plan_id"] or stored["decision_ready"] is not False
@@ -455,7 +506,7 @@ def read_field_handoff_headers(roots, version, before_read):
                             or stored["coverage_status"] != ("partial" if _quarantined(pins) else "complete")):
         raise ETFHandoffError("ETF calendar differs from native custody")
     bare = {pin.version: pin.meta for pin in pins}
-    if _holes(plan, pins) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:
+    if _holes(plan, pins, _closed_days(roots, plan, before_read)) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:
         raise ETFHandoffError("Incomplete native ETF field handoff")
     identities = {}
     for pin, shard in zip(pins, stored["shards"], strict=True):
@@ -537,11 +588,11 @@ def preflight_personal_shards(roots, refs, start, end):
             raise ETFHandoffError("Restore the previously approved ETF acquisition")
 
 
-def publish_personal_history(roots, refs, start, end):
+def publish_personal_history(roots, refs, start, end, closed=()):
     """Run the same physical and evidence checks as an approved manual handoff."""
     selected = _selection(["511260", "513300", "518880"], start, end, "real", PERSONAL_ARCHIVE)
     plan = evidence_plan(_plan([r["version_id"] for r in refs], selected), FIELD_EVIDENCE_PURPOSE, refs)
-    report = _compose(roots, plan, None)
+    report = _compose(roots, _with_closures(plan, sorted(closed)), None)
     if report["status"] == "recorded":
         report["etf_handoff_version"] = archive_pack_receipt(roots.data, report)
     return report

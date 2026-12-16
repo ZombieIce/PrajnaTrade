@@ -15,9 +15,14 @@ from prajna_core.data.etf_handoff import (
     preflight_personal_shards,
     publish_personal_history,
     read_etf_handoff,
+    verified_closed_interval,
 )
 from prajna_core.data.market_storage import validate_market_roots
-from prajna_core.data.market_versions import market_lake, personal_etf_inventory
+from prajna_core.data.market_versions import (
+    market_lake,
+    personal_etf_inventory,
+    unreceipted_personal_acquisitions,
+)
 from prajna_core.workspace.storage import open_existing_directory
 
 FUNDS = ["511260", "513300", "518880"]
@@ -39,12 +44,12 @@ def add_options(command, once):
     command.add_argument("--version", action=once, help="Exact published ETF history (offline only)")
 
 
-def _capture(roots, part):
+def _capture(roots, part, *, offline=False):
     args = Namespace(mode="preview", asset="etf", profile="minimal", market=None,
                      synthetic_sdk=None, synthetic_sha256=None, archive_reference=None,
-                     confirm_private_archive=None, **part)
+                     confirm_private_archive=None, closed_calendar=True, **part)
     preview = acquire_daily(roots, args)
-    args.mode = "execute"
+    args.mode = "offline" if offline else "execute"
     args.archive_reference = PERSONAL_ARCHIVE
     args.confirm_private_archive = preview["plan_id"]
     return acquire_daily(roots, args)
@@ -110,17 +115,25 @@ def history(roots, args):
         os.close(lock)
 
 
-def _inventory(roots, interval):
+def _inventory(roots, interval, *, recover):
     versions, releases, listings = {}, set(), {}
     required, observed = {}, {}
+    required_closed, closed = set(), {}
     expected, actual = set(), set()
     for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
         plan = receipt["plan"]
+        if receipt["scope"] == "etf_calendar_closed_v1":
+            span = plan["interval"]
+            if interval.start <= span["start"] <= span["end"] <= interval.end:
+                closed[key] = verified_closed_interval(roots, key)
+            continue
         if receipt["scope"] != "daily_acquisition":
             span = plan["interval"]
             if span == interval.to_json():
                 releases.add(key)
             if span["end"] >= interval.start and span["start"] <= interval.end:
+                if interval.start <= span["start"] <= span["end"] <= interval.end:
+                    required_closed.update(plan.get("closed_calendar_refs", []))
                 for ref in plan["field_references"]:
                     if required.setdefault(ref["receipt_id"], ref) != ref:
                         raise HistoryError("Conflicting ETF publication references")
@@ -155,11 +168,27 @@ def _inventory(roots, interval):
             versions[window] = ref
     # A lost receipt is not a date gap. Never replace published lineage by
     # fetching a differently shaped shard from the same provider.
-    if any(observed.get(key) != ref for key, ref in required.items()):
+    if not required_closed <= closed.keys() or any(observed.get(key) != ref for key, ref in required.items()):
         raise HistoryError("Restore the original ETF publication receipts before extending history")
+    recovered = False
+    known = {ref["version_id"] for ref in observed.values()}
+    for version, plan in unreceipted_personal_acquisitions(roots.data, PERSONAL_ARCHIVE, known):
+        if not personal_field_scope(plan, PERSONAL_ARCHIVE) or len(plan["codes"]) != 1:
+            continue
+        bounds = plan["interval"]
+        if bounds["end"] < interval.start or bounds["start"] > interval.end:
+            continue
+        if not recover or not interval.start <= bounds["start"] <= bounds["end"] <= interval.end:
+            raise HistoryError("Interrupted private publication; execute the original interval to recover offline")
+        result = _capture(roots, {**bounds, "symbols": [plan["codes"][0][3:]]}, offline=True)
+        if not result.get("reused") or result["requests"] != 0 or result.get("version_id") != version:
+            raise HistoryError("Restore the previous private ETF acquisition before continuing")
+        recovered = True
+    if recovered:
+        return _inventory(roots, interval, recover=False)
     if len(releases) > 1:
         raise HistoryError("Multiple ETF releases; use an explicit version offline")
-    return versions, next(iter(releases), None), listings, expected - actual
+    return versions, next(iter(releases), None), listings, expected - actual, closed
 
 
 def _parts(first, last, code):
@@ -175,7 +204,7 @@ def _parts(first, last, code):
         first = end + timedelta(days=1)
 
 
-def _missing(interval, versions, listings, absent):
+def _missing(interval, versions, listings, absent, closed):
     for code, day in sorted(absent):
         yield {"start": day, "end": day, "symbols": [code]}
     for code in FUNDS:
@@ -183,7 +212,8 @@ def _missing(interval, versions, listings, absent):
         if code in listings:
             earliest = min((start for s, start, _ in versions if s == code), default=listings[code])
             cursor = max(cursor, date.fromisoformat(min(earliest, listings[code])))
-        for symbol, start, end in sorted(versions):
+        covered = set(versions) | {(code, span.start, span.end) for span in closed.values()}
+        for symbol, start, end in sorted(covered):
             if symbol != code:
                 continue
             first = date.fromisoformat(start)
@@ -198,9 +228,9 @@ def _sync(roots, args, interval):
         "interval": interval.to_json(), "requests": 0, "transfers": [], "source": "baostock-public-daily",
         "price_basis": "unadjusted", "formal_validation_eligible": False, "shadow_eligible": False,
     }
-    versions, published, listings, absent = {}, args.version, {}, set()
+    versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
     if not published and args.personal_research:
-        versions, published, listings, absent = _inventory(roots, interval)
+        versions, published, listings, absent, closed = _inventory(roots, interval, recover=args.mode == "execute")
     if not published and len(listings) == len(FUNDS) and interval.start < min(listings.values()):
         earliest = min(start for _, start, _ in versions)
         if interval.start < earliest:
@@ -211,7 +241,7 @@ def _sync(roots, args, interval):
                                            "symbols": []}]}
     # Start with the latest period to learn actual listings from the approved
     # directory response. Do not fetch annual shards before a fund existed.
-    missing = [] if published else sorted(_missing(interval, versions, listings, absent), key=lambda part: part["end"], reverse=True)
+    missing = [] if published else sorted(_missing(interval, versions, listings, absent, closed), key=lambda part: part["end"], reverse=True)
     report["missing_intervals"] = missing
     if args.mode == "preview":
         return {**report, "status": "planned", "etf_handoff_version": published}
@@ -221,6 +251,8 @@ def _sync(roots, args, interval):
             archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE,
         )
         return _summary(report, release)
+    if not missing and not versions and closed:
+        return {**report, "status": "partial", "reason": "no_open_session"}
     if args.mode == "offline":
         return {**report, "status": "partial", "reason": "missing_history" if missing else "pending_publication"}
     refs = list(versions.values())
@@ -232,12 +264,18 @@ def _sync(roots, args, interval):
             continue
         if code in listings:
             part = {**part, "start": max(part["start"], listings[code])}
+        if any(span.start <= part["start"] and span.end >= part["end"] for span in closed.values()):
+            continue
         result = _capture(roots, part)
         counts = (report["requests"], result["requests"])
         report["requests"] = None if None in counts else sum(counts)
         if result["requests"] != 0:
             report["transfers"].append({**part, "requests": result["requests"], "attempts": result.get("attempts"),
                                         "rows": result.get("coverage", {}).get("upstream_daily_rows")})
+        if "calendar_receipt" in result:
+            key = result["calendar_receipt"]
+            closed[key] = verified_closed_interval(roots, key)
+            continue
         if result["status"] != "recorded":
             isolated = result.get("coverage", {}).get("quarantined", [])
             reason = "amount_volume_inconsistent" if isolated else result.get("reason", "incomplete_provider_response")
@@ -247,4 +285,6 @@ def _sync(roots, args, interval):
         if listings.setdefault(code, listing) != listing:
             raise HistoryError("Provider changed ETF listing dates; retain original history")
         refs.append({k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")})
-    return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end))
+    if not refs:
+        return {**report, "status": "partial", "reason": "no_open_session", "missing_intervals": []}
+    return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end, closed))

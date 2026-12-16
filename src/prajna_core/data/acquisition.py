@@ -12,7 +12,7 @@ from prajna_core.adapters.baostock_collector import (
     MAIN_BOARD_COMMAND_SECONDS,
     collect_sdk,
 )
-from prajna_core.adapters.baostock_daily import COLUMNS, normalize_sdk
+from prajna_core.adapters.baostock_daily import COLUMNS, confirmed_closure, normalize_sdk
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
@@ -372,6 +372,8 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             raw = _checked(AcquisitionIssue.FIXTURE_REJECTED, _fixture, roots, args, plan)
         else:
             if shared_budget is None:
+                if getattr(args, "closed_calendar", False) and license_info and personal_field_scope(plan, license_info["reference"]):
+                    report["closed_calendar"] = True
                 transfer = collect_sdk(roots, report)
             else:
                 def verify_capture(raw, requests):
@@ -387,6 +389,18 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
             collected = datetime.now(legacy_v1.CN_TZ).isoformat()
     if inspected is None:
         personal = bool(license_info and personal_field_scope(plan, license_info["reference"]))
+        if personal and successful_requests == 1 and report.pop("closed_calendar", False) and write_receipt:
+            try:
+                table = confirmed_closure(raw, plan["interval"])
+            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                return {**report, "status": "partial", "reason": "normalization_rejected"}
+            proof = {"scope": "etf_calendar_closed_v1", "data_kind": "real", "plan": plan,
+                     "retention": license_info, "plan_id": report["plan_id"], "calendar": table,
+                     "collected_at": collected, "verified_calendar_requests": 1}
+            return {**report, "status": "partial", "reason": "no_open_session",
+                    "calendar_receipt": archive_pack_receipt(roots.data, proof),
+                    "coverage": {"upstream_daily_rows": 0}}
+        report.pop("closed_calendar", None)
         try:
             inspected = _inspect(plan, raw, collected, successful_requests=successful_requests,
                                  board_range=board_range, personal=personal)

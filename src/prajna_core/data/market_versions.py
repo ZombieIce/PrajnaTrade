@@ -390,6 +390,38 @@ def _pack_receipts(data_root, *, strict):
             yield receipt
 
 
+def unreceipted_personal_acquisitions(data_root, reference, known_versions):
+    """Detect a crash after immutable publication, before the separate receipt."""
+    if not (data_root / "market_data").exists():
+        return
+    lake = market_lake(data_root)
+    links = {}
+    for group in ACQUISITION_BINDINGS:
+        path = lake / group
+        safe_directory(path)
+        if not path.exists():
+            continue
+        for prefix in path.iterdir():
+            safe_directory(prefix)
+            if not re.fullmatch("[0-9a-f]{2}", prefix.name):
+                raise ValueError("Invalid acquisition binding shard")
+            for entry in prefix.iterdir():
+                if re.fullmatch(r"tmp[a-z0-9_]{8}", entry.name):
+                    continue
+                key = sha256_text(entry.name, "acquisition request")
+                pin = acquisition_link(data_root, group, key)
+                if not pin or not key.startswith(prefix.name) or links.setdefault(key, pin) != pin:
+                    raise ValueError("Incomplete acquisition link; restore custody before updating")
+    for request, version in links.items():
+        if version not in known_versions:
+            header = _version_header(lake, version)
+            if header["data_kind"] == "real" and header["license"]["reference"] == reference:
+                binding = header["acquisition"]
+                if binding["request_id"] != request:
+                    raise ValueError("Acquisition witness belongs to a different request")
+                yield version, binding["plan"]
+
+
 def personal_etf_inventory(data_root, reference):
     """Find only native custody receipts, not packages, user files or editable pointers."""
     for receipt in _pack_receipts(data_root, strict=True):
@@ -398,6 +430,8 @@ def personal_etf_inventory(data_root, reference):
         if is_acquisition_receipt(receipt) and receipt["retention"]["reference"] == reference:
             if "field_evidence_id" in receipt:
                 yield digest(receipt), receipt
+        elif receipt.get("scope") == "etf_calendar_closed_v1" and receipt["retention"]["reference"] == reference:
+            yield digest(receipt), receipt
         elif (receipt.get("scope") == "etf_field_evidence_handoff_v1"
               and receipt["plan"]["archive_reference"] == reference):
             yield digest(receipt), receipt

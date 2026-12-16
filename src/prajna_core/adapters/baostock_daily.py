@@ -66,6 +66,15 @@ def _calendar(table, interval):
     return calendar
 
 
+def confirmed_closure(capture, interval):
+    """One bounded SDK result covering each requested day, no directory or bars."""
+    data = json.loads(capture, object_pairs_hook=unique_sample_keys)
+    require_columns(data, {"calendar"}, "closed session calendar")
+    if any(_calendar(data["calendar"], interval).values()):
+        raise ValueError("Calendar-only evidence contains a trading day")
+    return data["calendar"]
+
+
 def _security(row, *, etf=True):
     code = row["code"]
     if row["type"] != ("5" if etf else "1") or _flag(row["status"]) == bool(row["outDate"]):

@@ -452,6 +452,8 @@ def _collect_sdk(roots, report, *, probe, shared_budget):
             "plan": report["plan"],
             "plan_id": report["plan_id"],
         }
+        if report.get("closed_calendar") is True and shared_budget is None:
+            request["closed_calendar"] = True
         if probe:
             try:
                 return _probe(request)

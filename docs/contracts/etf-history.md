@@ -39,7 +39,13 @@ listing. Each request applies the pinned worker's isolation, rate, retry and
 origin controls. Do not change networking or weaken those controls to
 force success. Inspect `status`, `reason`, `missing_intervals` and `gaps`.
 On interruption, repeat the same command: verified complete shards remain
-reusable. A concurrent writer waits and recomputes the difference.
+reusable. A durable acquisition witness can repair an interrupted receipt
+offline before computing the next difference. A missing receipt referenced
+by a published version must be restored exactly. A concurrent writer waits
+and recomputes the difference. When the worker verifies every requested day
+closed, it returns the original SDK calendar only. Pin that evidence once,
+not three invented symbol bars. The diagnostic string alone, a weekend,
+an incomplete response or an empty quote set is not proof of closure.
 
 On success take VERSION directly from `etf_handoff_version`, not a daily
 shard. Inspect `securities`, `exchange_sessions`, `units`, `price_basis`
