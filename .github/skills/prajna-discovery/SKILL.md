@@ -226,7 +226,13 @@ A normal sub-lot remainder can be complete. Missing quotes cannot reset
 reference prices. A hold may see the same attempt again. Compare both
 accounts in `comparison.json`; only the strategy can decide to resubmit.
 
-For the [three-ETF threshold exercise](../../../examples/threshold/README.md),
+For a frozen #227 synthetic cycle, use the [native fixed price path](../../../examples/threshold/README.md):
+`prajna-discovery etf-thresholds` compares all four thresholds against
+monthly equal weight. Keep the same historical authorization and split.
+Do not use an observed-union sync, run, grid or scan archive for this path.
+Report gaps, partial ledgers and proxy-only limitations.
+
+For the legacy observed-union [three-ETF threshold exercise](../../../examples/threshold/README.md),
 use a fresh external Define package. Set `threshold_pct` to 5, 10, 15 or 20
 (not a fraction); keep the same cycle and costs, and label each run separately.
 Group candidate signals by `cycle` to distinguish triggers from retries.

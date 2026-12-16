@@ -320,6 +320,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     else:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    if discovery_only:
+        comparison = commands.add_parser("etf-thresholds", allow_abbrev=False,
+                                         help="Compare fixed thresholds on an authorized synthetic ETF cycle")
+        comparison.add_argument("--workspace", action=SingleSourceOption)
+        for key in ("strategy", "name", "cycle", "research-grant"):
+            comparison.add_argument("--" + key, required=True, action=SingleSourceOption)
     if not discovery_only:
         from prajna_core.data.field_catalog import PACKAGES, PURPOSES
 
@@ -663,6 +669,19 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         ]
         if unsupported:
             parser.error("unrecognized arguments: " + " ".join(unsupported))
+    if args.command == "etf-thresholds":
+        from prajna_core.data.etf_threshold import HistoryScopeError, compare
+
+        try:
+            roots = resolve_workspace(args.workspace)
+            return EXIT_CODES[compare(roots, args, _package(roots, args.strategy))]
+        except HistoryScopeError as error:
+            print(json.dumps({"status": "blocked", "stage": args.command, "error": str(error)}))
+            return 2
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, OverflowError):
+            print(json.dumps({"status": "blocked", "stage": args.command,
+                              "error": "Check the fixed example, frozen ETF authority, evidence and worker isolation"}))
+            return 2
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command == "update-packs":

@@ -14,6 +14,7 @@ from prajna_core.contracts import DataRequirement, MonthlyEqualWeightBenchmark, 
 from prajna_core.display import daily_report_json
 from prajna_core.workspace import resolve_workspace
 
+from . import threshold
 from .defaults import (
     CASH_SETTINGS,
     PLATFORM,
@@ -83,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--" + key.replace("_", "-"), type=float)
     parser.add_argument("--strategy-id", default="etf_daily")
     parser.add_argument("--benchmark", nargs="+", help="One benchmark symbol, or multiple for monthly equal weight")
+    parser.add_argument("--threshold-example", type=Path, help="Reviewed examples/threshold directory for fixed ETF Discovery")
     parser.add_argument("--brief", help="Optional editable research brief text")
     parser.add_argument("--confirm", action="store_true", help="Create the previewed package")
     args = parser.parse_args(argv)
@@ -93,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         root = strategies_root(workspace.strategies)
         request = {key: vars(args)[key] for key in (*CASH_SETTINGS, "frequency", "date_axis")
                    if vars(args)[key] is not None}
+        if args.threshold_example and args.date_axis is None:
+            request["date_axis"] = "authority"
         if args.benchmark is not None:
             request["benchmark"] = args.benchmark[0] if len(args.benchmark) == 1 else args.benchmark
         strategy = json.loads(args.strategy_config.read_text(encoding="utf-8")) if args.strategy_config else {}
@@ -105,6 +109,12 @@ def main(argv: list[str] | None = None) -> int:
         # Keep the historical authority wire digest on contracts, not in new editable packages.
         declaration = manifest.to_json()
         declaration["data_requirements"][0]["date_axis"] = config["date_axis"]
+        decision = STARTER_DECISION
+        strategy_note = {"strategy": "strategy_code (cash-only starter)"}
+        if example := args.threshold_example:
+            decision, fields = threshold.example_files(example, manifest)
+            declaration.update(fields)
+            strategy_note = {"strategy": "fixed_etf_thresholds", "thresholds_pct": threshold.THRESHOLDS}
         destination = root / manifest.strategy_id
         if (
             destination.exists()
@@ -117,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Strategy Package already exists: {manifest.strategy_id}")
         files = {
             "manifest.yaml": yaml.safe_dump(declaration, sort_keys=False),
-            "strategy/decision.py": STARTER_DECISION,
+            "strategy/decision.py": decision,
         }
         overrides = {key: config[key] for key in CASH_SETTINGS if sources[key] in {"request", "strategy"}}
         if overrides:
@@ -144,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
                 "config_sources": sources,
                 "files": sorted(files),
                 "rebalance": {
-                    "strategy": "strategy_code (cash-only starter)",
+                    **strategy_note,
                     "benchmark": ("buy_and_hold" if isinstance(manifest.benchmark, str)
                                   else manifest.benchmark.schedule_version),
                 },
@@ -153,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
                     "coverage": "unknown",
                     "available_history": "unknown",
                     "reason": (
+                        "No market evidence was read. Use an authorized frozen native ETF cycle."
+                        if args.threshold_example else
                         "No market evidence was read. Available dates and coverage require "
                         "evidence-based automatic history resolution by prajna-data."
                     ),
