@@ -89,9 +89,11 @@ For an already retained three-ETF version, run
 with the original inclusive interval and authorization. This uses only the
 original SDK result tables, reports zero requests and creates a distinct
 version only if a quarantined row can be admitted under the rule above.
-Warnings and unchanged source receipt times are bound to the new version;
-normal queries prefer the verified successor and exact old pins still replay
-unchanged. No user grants, previous Builds or research cycles are replaced.
+Warnings, the exact original acquisition receipt and unchanged source receipt
+times are bound to the new version. Normal queries prefer the verified
+successor and exact old pins still replay unchanged. If the original custody
+link or receipt is lost, restore it exactly before reading or backing up the
+precision result. No user grants, previous Builds or research cycles are replaced.
 A new reference Build needs its own explicitly authorized research grant.
 Do not use this exploratory precision evidence in broader Standard/NAV
 admission, formal Validation, Shadow or trading.

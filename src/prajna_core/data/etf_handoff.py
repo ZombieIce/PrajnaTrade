@@ -25,6 +25,7 @@ from prajna_core.data.etf_evidence_refs import (
     evidence_summary,
     require_current_evidence,
     require_evidence_scope,
+    verify_precision_parent,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.market_storage import validate_market_roots
@@ -38,6 +39,7 @@ from prajna_core.data.market_versions import (
     archived_pack,
     read_daily_version_header,
     read_pack_receipt,
+    reject_etf_precision_outside_history,
     source_assurance,
     verify_native_partitions,
 )
@@ -78,8 +80,9 @@ def _check_inventory(meta):
     package = sha256_text(meta["package_sha256"], "normalized package")
     keys = {"plan", "plan_id", "request_id", "capture_bytes", "capture_sha256", "coverage", "normalized_bytes"}
     if "precision_replay_of" in bound:
-        keys.add("precision_replay_of")
+        keys.update(("precision_replay_of", "precision_parent_receipt"))
         sha256_text(bound["precision_replay_of"], "precision predecessor")
+        sha256_text(bound.get("precision_parent_receipt"), "precision predecessor receipt")
     if ("precision_replay_of" in bound or bound["coverage"].get("precision_warnings")) and not (
         _personal_acquisition(meta) and bound["coverage"].get("precision_warnings")
     ):
@@ -117,6 +120,8 @@ def _check_inventory(meta):
 def _preflight(roots, version, selection, *, direct_binding=False):
     meta = read_daily_version_header(roots.data, version)
     check_publication_origin(meta, selection["data_kind"])
+    if not _personal(selection):
+        reject_etf_precision_outside_history(meta)
     _check_inventory(meta)
     bound = meta["acquisition"]
     plan = bound["plan"]
@@ -150,14 +155,7 @@ def _preflight(roots, version, selection, *, direct_binding=False):
     if not binding_matches:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if parent is not None:
-        prior = read_daily_version_header(roots.data, parent)
-        original = prior["acquisition"]
-        if ("precision_replay_of" in original or not original["coverage"].get("quarantined")
-                or original["plan"] != plan or prior["license"] != meta["license"]
-                or prior["collected_at"] != meta["collected_at"]
-                or any(bound[k] != original[k] for k in ("capture_sha256", "capture_bytes"))):
-            raise ETFHandoffError("ETF precision replay does not match its original captured result")
-        _preflight(roots, parent, selection, direct_binding=direct_binding)
+        _preflight(roots, verify_precision_parent(roots.data, meta), selection, direct_binding=direct_binding)
     return _Pin(interval.start, interval.end, version, symbols, meta)
 
 
@@ -613,7 +611,7 @@ def preflight_personal_shards(roots, refs, start, end):
     pins = [_preflight(roots, v, plan, direct_binding=True) for v in plan["versions"]]
     evidence_receipts(roots.data, plan, {pin.version: pin.meta for pin in pins})
     for pin in pins:
-        bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"])
+        bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"], allow_personal_precision=True)
         if not bound or bound["version_id"] != pin.version:
             raise ETFHandoffError("Restore the previously approved ETF acquisition")
 

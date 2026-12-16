@@ -16,6 +16,7 @@ from prajna_core.data.market_versions import (
     load_build,
     read_daily_version_header,
     read_market_version,
+    reject_etf_precision_outside_history,
 )
 from prajna_core.market.pit import observed_signal_cutoff
 
@@ -56,6 +57,7 @@ def daily_columns(fields, *, verify_only=False):
 def _check_single_version(data_root, version_id):
     """Validate every native pin before reading it, regardless of claimed profile."""
     meta = read_daily_version_header(data_root, version_id)
+    reject_etf_precision_outside_history(meta)
     if "acquisition" not in meta:
         return
     try:

@@ -12,7 +12,12 @@ from prajna_core.data.etf_field_evidence import (
     readback_observation,
     synthetic_field_scope,
 )
-from prajna_core.data.market_versions import read_pack_receipt
+from prajna_core.data.market_versions import (
+    ACQUISITION_BINDINGS,
+    acquisition_link,
+    read_daily_version_header,
+    read_pack_receipt,
+)
 
 SCOPE = "etf_field_evidence_handoff_v1"
 PURPOSE = "field_evidence_review"
@@ -83,6 +88,29 @@ def checked_evidence_receipt(meta, ref, receipt, instant):
         raise ValueError("Inconsistent actual field evidence receipt clocks")
     require_current_evidence(evidence_deadline((receipt,)), instant)
     return receipt
+
+
+def verify_precision_parent(root, meta):
+    """A precision successor is only valid while its exact original custody is recoverable."""
+    bound = meta["acquisition"]
+    parent = sha256_text(bound["precision_replay_of"], "precision predecessor")
+    receipt_id = sha256_text(bound["precision_parent_receipt"], "precision predecessor receipt")
+    prior = read_daily_version_header(root, parent)
+    original = prior["acquisition"]
+    identity = ("schema", "data_kind", "source", "license", "collected_at", "units", "interval", "price_basis")
+    if ("precision_replay_of" in original or not original["coverage"].get("quarantined")
+            or original["plan"] != bound["plan"] or not bound["coverage"].get("precision_warnings")
+            or any(prior[k] != meta[k] for k in identity)
+            or any(bound[k] != original[k] for k in ("capture_sha256", "capture_bytes"))):
+        raise ValueError("ETF precision replay does not match its original captured result")
+    links = {version for group in ACQUISITION_BINDINGS
+             if (version := acquisition_link(root, group, original["request_id"])) is not None}
+    if links != {parent}:
+        raise ValueError("Restore the original ETF precision acquisition binding")
+    receipt = read_pack_receipt(root, receipt_id)
+    ref = {"version_id": parent, "receipt_id": receipt_id, "field_evidence_id": receipt["field_evidence_id"]}
+    checked_evidence_receipt(prior, ref, receipt, datetime.now(UTC))
+    return parent
 
 
 def evidence_deadline(receipts):

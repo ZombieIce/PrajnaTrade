@@ -232,9 +232,14 @@ def _version_header(lake: Path, version_id: str) -> dict:
     return manifest
 
 
+def read_version_header(data_root: Path, version_id: str) -> dict:
+    """Read the immutable manifest without dereferencing any of its objects."""
+    return _version_header(market_lake(data_root), version_id)
+
+
 def read_daily_version_header(data_root: Path, version_id: str) -> dict:
     """Read only daily metadata for authorization; never read a bound payload."""
-    manifest = _version_header(market_lake(data_root), version_id)
+    manifest = read_version_header(data_root, version_id)
     if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
         raise ValueError("Expected a daily market data version")
     return manifest
@@ -280,19 +285,28 @@ def _partition_rows(lake, part, columns, symbols=None, *, use_threads=False):
     return table.to_pylist()
 
 
+def reject_etf_precision_outside_history(manifest):
+    binding = manifest.get("acquisition", {})
+    if "precision_replay_of" in binding or binding.get("coverage", {}).get("precision_warnings"):
+        raise ValueError("Personal ETF precision evidence is for historical Discovery only")
+
+
 def read_market_version(
     data_root: Path, version_id: str, *, interval: DateRange | None = None,
     columns: dict[str, list[str] | None] | None = None, symbols: list[str] | None = None,
     with_clocks: bool = False, use_threads: bool = True,
-    before_read: Callable[[], None] | None = None,
+    before_read: Callable[[], None] | None = None, allow_personal_precision=False,
 ) -> tuple[dict, dict]:
-    """Trusted reads; guard each new payload object when the operator supplies a checkpoint."""
+    """Trusted reads; warned ETF prices require explicit private-history custody."""
+
     lake = market_lake(data_root)
     # The guarded daily path cannot follow implicit report-directory bindings.
     header = read_version_manifest if before_read is None else read_daily_version_header
     manifest = header(data_root, version_id)
     if manifest["schema"] != "cn-daily-v1":
         raise ValueError("Expected a daily market data version")
+    if not allow_personal_precision:
+        reject_etf_precision_outside_history(manifest)
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         if before_read is not None:
             before_read()
@@ -496,7 +510,7 @@ def acquisition_request(plan, license_info, precision_replay_of=None):
     return digest(identity)
 
 
-def acquired_version(data_root: Path, request_id: str) -> dict | None:
+def acquired_version(data_root: Path, request_id: str, *, allow_personal_precision=False) -> dict | None:
     """Verify the exact published handoff, not the latest or a new fetch."""
     version_id = acquired_version_id(data_root, request_id)
     if version_id is None:
@@ -513,6 +527,8 @@ def acquired_version(data_root: Path, request_id: str) -> dict | None:
             or digest(plan) != handoff.get("plan_id")
             or acquisition_request(plan, license_info, handoff.get("precision_replay_of")) != request_id):
         raise ValueError("Acquisition binding does not match its plan and grant")
+    if not allow_personal_precision:
+        reject_etf_precision_outside_history(manifest)
     _verify_payload(lake, manifest)
     return _report(manifest, version_id)
 
@@ -691,7 +707,7 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
         if capture is not None:
             handoff = manifest["acquisition"]
             request_id = handoff["request_id"]
-            if existing := acquired_version(data_root, request_id):
+            if existing := acquired_version(data_root, request_id, allow_personal_precision=True):
                 if existing["version_id"] != version_id:
                     raise ConcurrentMarketAcquisition(
                         "Concurrent acquisition published; rerun to verify the existing handoff"

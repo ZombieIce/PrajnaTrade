@@ -55,7 +55,7 @@ def _capture(roots, part, *, offline=False):
     args.mode = "offline" if offline else "execute"
     args.archive_reference = PERSONAL_ARCHIVE
     args.confirm_private_archive = preview["plan_id"]
-    return acquire_daily(roots, args)
+    return acquire_daily(roots, args, personal_history=True)
 
 
 def _summary(report, release):
@@ -298,7 +298,7 @@ def _replay_precision(roots, interval, predecessor):
         return _summary(_history_report(interval), prior)
     refs, changed = [], False
     for ref in plan["field_references"]:
-        result = replay_etf_precision(roots, ref["version_id"])
+        result = replay_etf_precision(roots, ref)
         if result is not None:
             changed = True
             ref = {k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")}
