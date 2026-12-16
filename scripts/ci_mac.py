@@ -102,6 +102,27 @@ def plan_or_run(directory, decision, route, binding):
     output("route", route)
 
 
+def junit_node_ids(passing, assigned):
+    """Match JUnit module/class dots to the exact pytest paths, including parameters."""
+    expected = set(assigned)
+    matched = []
+    for name in passing:
+        owner, _, test = name.partition("::")
+        parts = owner.split(".")
+        # JUnit flattens package and class components into a single classname.
+        # Only the independently collected hashes may disambiguate them.
+        candidates = set()
+        for i in range(1, len(parts) + 1):
+            path = "/".join(parts[:i]) + ".py"
+            node = "::".join([path, *parts[i:], test])
+            candidates.add(hashlib.sha256(node.encode()).hexdigest())
+        hits = candidates & expected
+        require(len(hits) == 1, "missing or ambiguous JUnit case")
+        matched.append(hits.pop())
+    require(sorted(matched) == sorted(assigned), "JUnit coverage differs")
+    return sorted(matched)
+
+
 def shard(directory, tested, job, binding):
     expected = os.environ["MAC_PLAN_SHA"]
     plan = verified_plan(directory / "mac_plan.json", expected, tested)
@@ -116,11 +137,13 @@ def shard(directory, tested, job, binding):
         _, passed, skipped, details = ci.checked_cases(xml, report["exit"], "mac")
     isolation.validate_execution(plan, report, assigned)
     expected_skips = collection_skips(plan)
-    require(len(passed) == len(assigned) and sorted(skipped) == expected_skips
+    junit_ids = junit_node_ids(passed, assigned)
+    require(sorted(skipped) == expected_skips
             and all(detail == ("untyped", "missing_ml4t") for detail in details),
             "JUnit and observer disagree")
     ci.verify_checkout(tested, after=True)
-    payload = dict(job=job, binding=binding, plan=expected, identity=context, report=report)
+    payload = dict(job=job, binding=binding, plan=expected, identity=context, report=report,
+                   junit_ids=junit_ids, junit_digest=ci.digest(passed))
     isolation.write(directory / (job + ".json"), payload)
     output("checksum", digest(payload))
     print(json.dumps(dict(passed=len(passed), passed_ids_sha256=ci.digest(passed),
@@ -136,6 +159,8 @@ def reconcile(directory, needs, tested, binding):
         require(item["job"] == job and item["binding"] == binding and item["plan"] == expected,
                 "foreign shard")
         check_runtime(plan["identity"], item["identity"])
+        require(item["junit_ids"] == sorted(plan["shards"][int(arm)])
+                and isolation.matches(isolation.HEX, item["junit_digest"]), "wrong JUnit shard")
         reports[arm] = item["report"]
     print(json.dumps(coverage(plan, reports)), flush=True)
 

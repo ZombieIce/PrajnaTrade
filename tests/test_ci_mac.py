@@ -119,16 +119,31 @@ def test_complete_gate_checks_native_origin_shards_and_attempt(tmp_path, runtime
         ids = plan["shards"][index]
         report = dict(exit=0, errors=0, inventory=[], collection_skips={}, worker_collections=[ids],
                       phases={ids[0]: [[p, "passed", 5, None] for p in engine.PHASES]})
-        receipt = dict(job=job, binding="current", identity=runtime, report=report, plan=mac.digest(plan))
+        receipt = dict(job=job, binding="current", identity=runtime, report=report, plan=mac.digest(plan),
+                       junit_ids=ids, junit_digest="1"*64)
         path = tmp_path / (job + ".json")
         engine.write(path, receipt)
         needs[job] = {"outputs": {"checksum": mac.digest(receipt)}}
     mac.reconcile(tmp_path, needs, runtime["tested"], "current")
     assert json.loads(capsys.readouterr().out)["passed"] == 2
-    for change in ({"binding": "prior"}, {"job": "mac_a"}, {"plan": "foreign"}):
+    for change in ({"binding": "prior"}, {"job": "mac_a"}, {"plan": "foreign"}, {"junit_ids": []}):
         wrong = dict(receipt, **change)
         path.write_text(engine.encoded(wrong))
         needs["mac_b"]["outputs"]["checksum"] = mac.digest(wrong)
         with pytest.raises(ValueError):
             mac.reconcile(tmp_path, needs, runtime["tested"], "current")
     assert not capsys.readouterr().out
+
+
+def test_equal_length_junit_substitution_cannot_prove_assignment():
+    from hashlib import sha256
+
+    from scripts.ci_mac import junit_node_ids
+
+    assigned = [sha256(b"tests/test_price.py::TestFoo::test_one[1.2]").hexdigest(),
+                sha256(b"tests/extras/test_price.py::test_two").hexdigest()]
+    cases = ["tests.test_price.TestFoo::test_one[1.2]", "tests.extras.test_price::test_two"]
+    assert junit_node_ids(cases, assigned) == sorted(assigned)
+    for wrong in (cases[:1] * 2, [cases[0], "tests.extras.test_price::test_three"]):
+        with pytest.raises(ValueError):
+            junit_node_ids(wrong, assigned)
