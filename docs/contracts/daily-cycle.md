@@ -160,13 +160,28 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
   workspace whose protected sessions actually overlap, even after a field
   change, grant renewal or version extension. Never mix synthetic and real
   histories or disclose another owner's dates, IDs or counts.
+- Native `cycle-daily` reports `validation_overlap_status: "known"` and an
+  integer `validation_overlap_count` for the current generation and its
+  verified predecessors. Each prior cycle counts once, not once per day.
+  Only the active setup chain back to initial setup is in scope. Earlier
+  branches, restored copies and unrelated workspaces are not inferred
+  from paths or shared storage. An unbound legacy upgrade, missing or
+  invalid snapshot, or partially verified chain means `"unknown"` and
+  `null`, not a partial total or zero. A later upgrade cannot backfill a
+  missing binding. Neither zero nor unknown proves an independent sample
+  or a completed Validation.
+  Retrying a name with the same current grant returns its recorded result.
+  For older records without status, only the operator display is corrected
+  from the original index prefix; the stored record, ID and cut never change.
+  Upgrade history authorizes no grant, Build, projection or report access.
 - Build registration and cycle creation are metadata-only. The cycle and
   reusable projection cache bind the original evidence, exact grant,
   physical workspace, date boundary and current source restrictions, but
   contain no market values. The native reference is inline in one atomic
   cycle record, so a refused declaration cannot leave a separate orphan
   reference. Native operations hold the market lock and then the owner
-  grant lock. Revocation holds only the owner lock. Current grant and
+  grant lock. Cycle declarations then hold the setup state lock through
+  publication. Revocation takes the owner then setup locks. Current grant and
   source deadlines are checked at the same observed time immediately
   before cache-file opens and the atomic publication. An admitted open or
   atomic write linearizes at its current check, not at process startup.
