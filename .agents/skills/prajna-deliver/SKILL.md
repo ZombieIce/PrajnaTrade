@@ -9,6 +9,16 @@ description: "Coordinate PrajnaTrade engineering delivery or resume it from a mi
 排期、技术裁决和最终证据。接单的子 Agent 只做任务单内的工作，不继承主 Agent 权限。
 先读[项目交付规则](../../../docs/agents/delivery.md)，再按需使用本机 Matt Pocock Skills。
 
+## #218 按功能交付
+
+- 只按 #218 当前八张功能票和四次用户裁决调度。历史票保留证据，不再沿用旧依赖。
+  依次为 #247 数据、#297 策略、#273 因子、#316 全周期与主板。
+- #391、#392 优先。内部步骤进清单，普通 PR 独立综合审核，高风险和正式候选独立双轴。
+  #317 首版须前两次用户体验通过并获明确授权。合入后常规短分支经 PR 进入 main。
+- 四次用户体验和实际产品结论必须用真实数据。合成样例只证明工程行为。遵循
+  [验收证据](../../../docs/agents/review-acceptance.md)，分别核实首取、私有复用、回放和前向。
+  仅工程通过不能放行真实路径。验收要求本身不授予联网、留存或账户操作权限。
+
 ## 1. 恢复，不接管
 
 - 区分只读进度、计划和用户在 Dot 明确启动的执行。提取目标、允许的操作与停止点。
@@ -31,10 +41,10 @@ description: "Coordinate PrajnaTrade engineering delivery or resume it from a mi
 | 未知技术或依赖 | `research` → 必要时 `prototype`；只有架构取舍才用 `codebase-design` |
 | 已知缺陷或小改动 | 缺陷先 `diagnosing-bugs`，明确后 `implement` |
 | 大型能力 | `to-spec` → `to-tickets` → `implement-spec`；复用已确认的 Spec、图和分支 |
-| 审核、交接、复盘 | `code-review` 保留原版 Standards / Spec 两轴；换班用 `handoff`，重大瓶颈或收尾用 `retro` |
+| 审核、交接、复盘 | `code-review` 按项目风险选择独立综合审核或 Standards / Spec 双轴；换班用 `handoff`，重大瓶颈或收尾用 `retro` |
 
 Roadmap 管长期方向。每份交付 Spec 写清一个可独立操作的业务行为、约束、排除项和
-验收场景。只细化近一到两批，通常 3–12 张功能票，小改动 0–1 张，不凑数。
+验收场景。只细化近一到两批，复用现有功能票。一般每项功能 1–3 个 PR，按风险调整。
 先评估现有契约和成熟库，记录版本、许可、兼容性、对照及失败样例；自研说明缺口。
 所有实现都按 `tdd`，先在已确认的入口验证失败，再逐项实现。
 授权内可合拆技术工作、排障、安排低风险 PoC，汇报重要技术变动。重复失败先查根因；

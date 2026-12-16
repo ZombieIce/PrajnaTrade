@@ -1,5 +1,14 @@
 # V2 Unified Contracts (`src/prajna_core/contracts/`)
 
+## Delivery evidence for #218
+
+The contracts below describe implemented interfaces, including synthetic-only
+rehearsals. A historical issue number identifies the implementation that
+introduced a contract. Follow [#218](https://github.com/ZombieIce/PrajnaTrade/issues/218)
+for the current delivery plan and the [acceptance matrix](../agents/review-acceptance.md)
+for required evidence. A synthetic-only entry leaves real acceptance pending.
+Do not change input labels, invent timestamps or weaken existing checks.
+
 Contracts define pure data boundaries between modules so new strategies, data providers, knowledge tooling, and Shadow engines evolve independently without creating a third competing internal standard. Wherever possible, V2 contracts wrap or project existing verified schemas from `local_data.py`, `plugins.py`, `research_loop.py`, `shadow.py`, and ML4T.
 
 For independent declarations and pinned study requests without execution, see

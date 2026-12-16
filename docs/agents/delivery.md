@@ -28,29 +28,45 @@ override generic templates**, including `implement-spec`, PR helpers and
 
 ## Restore #218 before scheduling
 
-1. Read the current [#218 roadmap and A–I](https://github.com/ZombieIce/PrajnaTrade/issues/218),
-   responsibility tickets, [#317 integration index](https://github.com/ZombieIce/PrajnaTrade/pull/317)
-   and #350. Compare open PRs, merged commits, actual reviews, required
-   checks, private handoff references and explicit human decisions. Pin the
-   current remote head of `codex/issue-218-v2`; verify #317 is its sole Draft
-   to `main`. Reconcile discrepancies instead of trusting a historical table.
-   #331 and #335 are **do not merge** experiments. Leave them untouched.
-   #349 has a separate owner and lifecycle; read its own record.
-2. With [GitHub](issue-tracker.md), paginate #218's `subIssues` and include
-   the independent #319, #320, #321 and #342. Follow `blockedBy` and `blocking`
-   recursively in both directions, including all pages. Check reciprocity,
-   missing nodes and cycles. Compare to the current approved graph (#350
-   migration: 98 + 4 nodes, 155 direct edges). #327, #346 and #350 are
-   outside it. M/F/S/C units are planning groups, not new dependencies.
-   If the graph or evidence cannot be verified, provide a provisional plan
-   for uncertain work and withhold its dispatch. Do not infer readiness from
-   numbers, labels, issue state, cached counts or the absence of an open PR.
-3. Read each ticket's latest evidence and human verdicts. Check
-   prerequisites against current acceptance criteria and open defects:
-   implementation needs integration **and** verified behavior;
-   review needs both applicable axes on the same candidate; human approval
-   needs the user's explicit verdict for that version and scope. Separate
-   eligibility from authorization. Preserve unconfirmed work as pending.
+1. Read the current [product scope](https://github.com/ZombieIce/PrajnaTrade/issues/218),
+   [delivery rules](https://github.com/ZombieIce/PrajnaTrade/issues/350) and
+   [first ETF PR](https://github.com/ZombieIce/PrajnaTrade/pull/317).
+   Check remote heads, actual merges, pending owners and user decisions.
+   Leave the #331 and #335 experiments untouched.
+2. Read the direct sub-issues of #218 and both directions of their native
+   dependencies using [GitHub](issue-tracker.md). Check all pages, reciprocity,
+   missing edges and cycles. The 2026-12-16 plan has eight capabilities
+   and four human decisions. Check the current plan on GitHub before dispatch.
+   Old tickets retain evidence. Superseded closures, old edges and approvals
+   cannot establish readiness. Keep #350 and CI experiments outside this graph.
+3. Track each capability once. Separate implementation, installed tests,
+   private real checks, network acquisition, blockers and user decisions.
+   Check actual permission and scope before work. Preserve unknowns.
+
+| Capability | Required before delivery |
+|---|---|
+| #391 ETF data, updates and reuse | Start here |
+| #392 Price threshold strategy | #391 |
+| #393 Single-asset factors | #391 |
+| #394 Cross-asset research and portfolios | #393 |
+| #395 Out-of-sample validation | #297 |
+| #396 Shadow accounts | #395 |
+| #397 Main-board history and any necessary purchase | #396 |
+| #398 Historical stock selection and small caps | #394 and #397 |
+
+Only the user decides the four experiences, in this order.
+
+| Experience | Required before the user trial |
+|---|---|
+| #247 Real ETF download and reuse | #391 |
+| #297 Threshold strategy vs monthly equal weights | #247 and #392 |
+| #273 Single-asset and cross-asset research | #297 and #394 |
+| #316 Full lifecycle and historical main-board research | #273 and #398, plus final checks recorded on #218 |
+
+The capability owner proves the product behavior before the associated
+trial. Do not require the user's later verdict to finish that capability.
+Independent preparation may run in parallel with CI. Honor the actual
+scope of the active batch. Planning does not assign work or transfer ownership.
 
 ### W1: 推进至 #247
 
@@ -62,56 +78,31 @@ acknowledgment to that task and environment.
 If no such task is available, report that path untested.
 Neither run may affect existing sessions. This exercise grants no permission.
 
-Recompute from the graph, not this example. Reconcile #224 and #319 first,
-then #228 and, in parallel, #225. Verify #228's installed Standard producer,
-immutable version, consumer contract and recovery without waiting for
-downstream work; a preview or #347 alone cannot release it. Once eligible,
-parallelize #226, #229 and #342, reusing prior Full PRs.
-Follow #226 into #227 and #232; #230 needs #227 and #229, #231
-needs #225 and #229. Join #230, #231, #232 and #342 at a **new** #233 review.
-Reconcile P2 identities, fields and ranking including #239 + #242 → #320;
-all of #243–245 must clear before a **new** #246 review.
+Verify #391's installed real path for 511260, 513300 and 518880. Check
+authorized first acquisition, storage, a fixed version, one split, offline
+reuse and a real incremental extension. Use a separate clean user workspace.
+Follow [the data evidence rules](review-acceptance.md). No factor library,
+strategy, main-board history, purchase or main merge is required for #247.
 
-[#246](https://github.com/ZombieIce/PrajnaTrade/issues/246) checks the offline
-installed path, negative cases and preparation plan, not real-data readiness.
-For [#247](https://github.com/ZombieIce/PrajnaTrade/issues/247), require the
-complete licensed two-date B sample, reviewed isolated version, guide and
-organizer's real `prajna-data` / `prajna-universe` smoke before inviting the
-user. The user initiates real acquisition via PrajnaData in another clean
-workspace. No hand-built catalog or preloaded answers. Report authorized
-reuse separately from actual transfer. Escalate baseline differences rather
-than fitting the result. #247 gates #259, not #250; independent technical
-work still needs its own prerequisites, scope and authorization.
+## Delivery gates
 
-## #218 delivery gates
-
-Use the [review and acceptance record](review-acceptance.md) for each capability.
-
-- One independently testable behavior per PR. Combine related tickets
-  only when all prerequisites hold; split for rollback, concurrency or
-  review risk. Start an isolated branch and `.worktrees/<unique>` from the
-  verified integration SHA. Target `codex/issue-218-v2` by PR only, never
-  push directly to integration or main. Use `Refs` for #218 and actual
-  responsibility tickets. Record base/head, producer, public Skill or CLI,
-  consumer, positive/negative reproduction, regressions, risks and gaps.
-- After self-checks, independent review and existing [CI](ci.md) can run
-  concurrently. Keep current required checks and approvals. Use a fresh
-  reviewer independent of implementation to check the diff and user path. Recheck
-  changed heads, findings and affected behavior; expand if risk grows.
-  Reconcile a moving target against the actual merge result. No integration
-  with unresolved blockers, stale evidence or failed checks. Record merge
-  SHA and integration regression. An Agent report is not repository approval.
-- Stage and overall reviews require two fresh independent non-implementers
-  on the same fixed SHA, Standards and Spec in parallel. After fixes via PR,
-  reconfirm both on the new SHA. Track both conclusions in the review ticket
-  and #317 within write authority. Feature review cannot replace them.
-- Only the user decides #247, #273, #297 and #316. The first three hold
-  #259, #286 and #306 respectively and affected successors, not every
-  independent task. Before #297, lifecycle testing uses only independently
-  authorized isolated examples, never user Validation data or real admission.
-  #315 covers the entire main-to-candidate diff and A–I; it opens only
-  #316. A changed final SHA requires overall review and final experience
-  again. Keep #317 Draft and #218 incomplete until explicit #316 clearance.
-  Ready, merge to main and release each still need actual authorization.
-  Never auto-close human tickets; reconcile historical closing references
-  and the technical-ticket allowlist before final integration.
+- Group implementation, tests and guidance by independently useful behavior.
+  Usually one to three PRs per capability. Split for review, rollback or
+  conflict risk. Track internal tasks on the capability. Keep independent
+  reviews on the PR and the capability. No extra review issues.
+- Use an isolated branch and worktree from the verified remote target.
+  Target `codex/issue-218-v2` until #317 merges, then use short reviewed
+  PRs to `main`. Never push directly. Integration-only permission ends at
+  the switch. Use `Refs` and check historical closing directives.
+- Start independent review and [CI](ci.md) together after self-checks.
+  Ordinary PRs use one independent combined review. High risk, uncertain
+  impact and formal candidates require two independent reviewers on the
+  same SHA for Standards and Spec, full CI and focused evidence. Recheck
+  changed candidates and preserve all required approvals. Agent reviews
+  do not grant native approval.
+- Verify the actual merge candidate, tree and target regression. Keep
+  required checks intact. Record readiness or the precise blocked step.
+  Only close a capability after all applicable checks and real-data
+  requirements pass. Never close a human decision automatically.
+- Apply [W7](review-acceptance.md) for first integration and final project
+  clearance. Preserve permission boundaries for Validation and Shadow.
