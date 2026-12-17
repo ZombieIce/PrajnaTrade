@@ -1,6 +1,6 @@
 """Editable portfolio example. Only target weights leave this private strategy."""
 
-from decimal import Decimal
+from fractions import Fraction
 from math import fsum, isclose
 
 from prajna_core.contracts import TargetAllocationIntent
@@ -66,9 +66,17 @@ def decide(context, strategy_state, params):
     else:
         weights = params["weights"]
     if not initial and frequency == "band":
+        local = context.calendar_cursors.get("observed_inputs", {}).get("marked_notionals")
+        if local is None:
+            # Standalone decisions may already be supplied canonical weights.
+            notionals = {s: Fraction(str(value)) for s, value in context.prior_close_weights.items()}
+            nav = 1
+        else:
+            notionals = {s: Fraction(value) for s, value in local.items()}
+            nav = sum(notionals.values())
         crossed = sorted(s for s, target in weights.items()
-                         if abs(Decimal(str(context.prior_close_weights.get(s, 0))) - Decimal(str(target)))
-                         > Decimal(str(params["band"])))
+                         if abs(notionals.get(s, 0) - Fraction(str(target)) * nav)
+                         > Fraction(str(params["band"])) * nav)
         if not crossed:
             return TargetAllocationIntent(), strategy_state
         note["crossed"] = crossed

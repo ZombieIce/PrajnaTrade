@@ -322,3 +322,51 @@ def decide(context, strategy_state, params):
     path.write_text(path.read_text().replace("511260", "510500"))
     with pytest.raises(PluginExecutionError, match="decision_outside_universe"):
         execute(projection(), load_package(directory))
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("closes", "crossed"), [
+    (("2.023", "0.867", "1.445"), []),
+    (("2.024", "0.867", "1.444"), [FUNDS[0]]),
+    (("2.023", "0.866", "1.446"), [FUNDS[1]]),
+])
+def test_native_portfolio_weight_edges_use_exact_marked_notionals(closes, crossed):
+    # Synthetic settlement with 1,000 units in each ETF and 1,445 cash.
+    # The equal NAV stays 5,780 in all three cases. The first row is exactly
+    # 35%/15%/25%/25%; subsequent rows differ by one price tick in one bound.
+    data = projection()
+    for fund, close in zip(FUNDS, closes, strict=True):
+        cell(data, fund, DAYS[1], "etf_open")["value"] = "1.445"
+        cell(data, fund, DAYS[1], "etf_close")["value"] = close
+    ledger = execute(data, preview_portfolio_package("bands", FUNDS), options={
+        **ZERO_COST, "initial_cash": 5780,
+    })["candidate"]
+    mark = ledger["equity_curve"][1]
+    assert mark["shares"] == dict.fromkeys(FUNDS, 1000)
+    assert mark["cash"] == pytest.approx(1445)
+    assert mark["nav"] == pytest.approx(5780)
+    later_signals = [s for s in ledger["signals"] if s["date"] == DAYS[1]]
+    if not crossed:
+        assert later_signals == []
+    else:
+        signal, = later_signals
+        assert signal["execution_date"] == DAYS[2]
+        assert signal["strategy_note"]["crossed"] == crossed
+        assert signal["target_weights"] == dict.fromkeys((*FUNDS, "CASH"), 0.25)
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("missing", [False, True])
+def test_native_weight_band_never_replaces_close_with_later_price(missing):
+    data = projection()
+    cell(data, FUNDS[0], DAYS[2], "etf_close")["value"] = "40"
+    if missing:
+        data["observations"].remove(cell(data, FUNDS[0], DAYS[1], "etf_close"))
+    ledger = execute(data, preview_portfolio_package("bands", FUNDS))["candidate"]
+    previous = ledger["equity_curve"][1]
+    assert previous["nav"] == (None if missing else 40_000)
+    assert previous["valuation_gaps"] == ([FUNDS[0]] if missing else [])
+    assert [s["date"] for s in ledger["signals"]][:2] == [DAYS[0], DAYS[2]]
+    assert ledger["signals"][1]["execution_date"] == DAYS[3]

@@ -1,6 +1,7 @@
 """Stable ETF Discovery on the native frozen projection and observed whole-lot executor."""
 
 from dataclasses import replace
+from fractions import Fraction
 from math import fsum, sqrt
 from statistics import stdev
 
@@ -10,7 +11,7 @@ from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
 from prajna_core.data.etf_threshold import daily_panel
 from prajna_core.data.etf_threshold_model import L3_OPEN
-from prajna_core.market.pit import observed_signal_clock
+from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.defaults import default_benchmark
 from prajna_core.registry.portfolio import PORTFOLIO_DEFAULTS, validate_allocation
@@ -62,10 +63,13 @@ def _prepare(projection, package, params, score_start):
 
 
 class _Orders:
-    """Enforce the same bounded retry of the original weight vector in each account."""
+    """Apply shared retry policy and supply authoritative notionals for weight bands."""
 
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, panel, *, marked_bands):
         self.checkpoint = checkpoint
+        self.panel = panel
+        self.marked_bands = marked_bands
+        self.indices = {day: i for i, day in enumerate(panel.dates)} if marked_bands else {}
         self.pending = None
         self.retries = 0
         self.paused = False
@@ -91,6 +95,20 @@ class _Orders:
                     raise ValueError("Incomplete ETF attempt lacks a retryable leg")
                 return True, self.pending, state, remaining
             self.retries = 0
+        if self.marked_bands and context.prior_close_weights is not None:
+            # Reuse the native ledger's same cutoff and same marks. Convert the
+            # sealed decimal quotes and recorded account cash before any division.
+            day = context.signal_date
+            cutoff = observed_signal_cutoff(day, observed_signal_clock())
+            marked = {"CASH": str(Fraction(str(context.cash)))}
+            for symbol in sorted(context.prior_close_weights.keys() - {"CASH"}):
+                price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
+                if price is None:
+                    raise ValueError("ETF weight-band mark is unavailable")
+                marked[symbol] = str(Fraction(str(context.shares[symbol])) * Fraction(str(price)))
+            context = replace(context, calendar_cursors={
+                "observed_inputs": {**view, "marked_notionals": marked},
+            })
         intent, state = decision(context, state, history=history)
         if isinstance(state, dict) and "allocation_error" in state:
             code = state["allocation_error"]
@@ -138,8 +156,8 @@ def _metrics(curve, fills, initial):
     }
 
 
-def _ledger(variant, panel, options, decide, checkpoint, count=0):
-    orders = _Orders(checkpoint)
+def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_bands=False):
+    orders = _Orders(checkpoint, panel, marked_bands=marked_bands)
     result = run_observed(
         panel, decision=decide, decision_groups=orders, benchmark=None, history_counts={"bars": count} if count else {},
         schedule={"signal_note_key": "note"}, trading_cost_policy=None, **options,
@@ -183,13 +201,14 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
     identity = digest({
-        "model": "native-etf-portfolio-v1", "execution": OBSERVED_EXECUTION,
+        "model": "native-etf-portfolio-v2", "execution": OBSERVED_EXECUTION,
         "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })
     runner.check_available()
     with decision.replay() as worker:
-        candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count)
+        candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count,
+                            marked_bands=params.get("frequency") == "band")
     monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
     hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
     checkpoint()
