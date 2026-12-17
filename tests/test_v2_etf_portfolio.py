@@ -294,7 +294,8 @@ def test_real_sandbox_synthetic_erc_and_missing_warmup_bar(tmp_path):
     blocked = execute(flat, pkg, parameters={"window": 4})["candidate"]
     _, missed = blocked["risk_windows"]
     assert missed == {"session": dates[9], "window": 4, "skipped_rebalance": "held_valuation_unavailable"}
-    assert blocked["equity_curve"][9]["nav"] is None and blocked["equity_curve"][10]["nav"] == 40_000
+    curve = {row["date"]: row for row in blocked["equity_curve"]}
+    assert curve[dates[9]]["nav"] is None and curve[dates[10]]["nav"] == 40_000
     assert blocked["equity_curve"][-1]["shares"] == result["equity_curve"][5]["shares"]
     assert len(blocked["signals"]) == 1 and "allocation_error" not in blocked["strategy_state"]
 
