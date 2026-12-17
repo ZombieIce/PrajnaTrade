@@ -52,4 +52,3 @@ def validation_runtime_pin(roots, data_kind):
         "runtime_sha256": _installed_runtime_digest(),
         "revision": state["revision"], "workspace_ref": owner_workspace_reference(roots),
     }
-

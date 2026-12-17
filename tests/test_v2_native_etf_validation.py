@@ -25,7 +25,7 @@ def _partitions(root, acquisitions, days):
     }
 
 
-_LEASE_AND_RUNTIME_AUDIT = """
+_LEASE_AND_RUNTIME_AUDIT = r"""
 from fcntl import LOCK_EX, LOCK_NB, flock
 from prajna_core.governance.observed_store import ObservedStore
 from prajna_core.governance import cli
