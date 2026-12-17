@@ -662,15 +662,14 @@ def upgrade(args: argparse.Namespace) -> dict:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, locate_etf=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    from .etf_locator import locate_etf
-
-    locate = commands.add_parser("locate-etf", help="Locate a registered, pinned ETF Discovery installation")
-    selection = locate.add_mutually_exclusive_group()
-    selection.add_argument("--symbols", nargs="+", help="Exact authorized ETF basket")
-    selection.add_argument("--asset-count", type=int, choices=range(1, 17), help="ETF count, excluding cash")
+    if locate_etf is not None:
+        locate = commands.add_parser("locate-etf", help="Locate a registered, pinned ETF Discovery installation")
+        selection = locate.add_mutually_exclusive_group()
+        selection.add_argument("--symbols", nargs="+", help="Exact authorized ETF basket")
+        selection.add_argument("--asset-count", type=int, choices=range(1, 17), help="ETF count, excluding cash")
     init = commands.add_parser("init", help="Initialize or repair a compatible pinned workspace")
     init.add_argument(
         "--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata, or cwd"

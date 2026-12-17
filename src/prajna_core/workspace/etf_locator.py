@@ -30,6 +30,8 @@ def _locations():
     collection = Path(configured if configured is not None else Path.home() / ".prajna-etf").expanduser()
     if not collection.is_absolute():
         raise ValueError("ETF workspace collection must be an absolute owner-managed directory")
+    if collection in (Path.home(), Path(collection.anchor)):
+        raise ValueError("Use a dedicated ETF workspace collection, not the home or filesystem root")
     safe_directory(collection)
     if not collection.exists():
         return []

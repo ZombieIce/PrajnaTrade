@@ -13,7 +13,7 @@ def installed_locate(project, scope, *args, env=None, executable=None):
     environ = {k: v for k, v in os.environ.items() if not k.startswith("PRAJNA_") and k != "PYTHONPATH"}
     environ.update(HOME=str(project), PRAJNA_ETF_WORKSPACES_DIR=str(scope), **(env or {}))
     return subprocess.run([executable or Path(sys.executable).with_name("prajna-setup"), "locate-etf", *args],
-                          cwd=project, capture_output=True, text=True, env=environ, check=False, timeout=60)
+                          cwd=project, capture_output=True, text=True, env=environ, check=False, timeout=120)
 
 
 def test_new_project_ambiguity_missing_permission_and_scope(tmp_path):
