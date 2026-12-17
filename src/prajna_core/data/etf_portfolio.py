@@ -69,13 +69,20 @@ class _BandCash:
         self.commission = Fraction(str(options["transaction_cost_bps"])) / 10_000
         self.slippage = Fraction(str(options["slippage_bps"])) / 10_000
         self.booked = None
+        self.paid = Fraction(0)
+
+    def sync_income(self, total):
+        # Sync to a cumulative checkpoint, not an additive callback: stale/duplicate
+        # observations of an already credited payment cannot create spending power.
+        self.cash += total - self.paid
+        self.paid = total
 
     def settle(self, attempt):
         day = attempt["date"]
         if self.booked == day:
             return
-        # The ETF proxy has neither price bands nor additional fees or cash
-        # movements. Use the existing flat rates and actual native executions,
+        # The ETF proxy has neither price bands nor additional fees. The caller
+        # synchronizes dividend cash around this opening. Use actual native executions,
         # never the rounded receipts, requested quantities or an inferred fill.
         for fill in attempt["fills"]:
             if fill["date"] != day or fill["side"] not in ("buy", "sell"):
@@ -103,11 +110,21 @@ class _Orders:
         self.windows = []
         self.reason = None
 
+    def settled_income_session(self, attempt, income):
+        # Must also observe fills on a day when no strategy decision is possible.
+        if self.band_cash is not None:
+            self.band_cash.sync_income(income.paid_before_close)
+            if attempt:
+                self.band_cash.settle(attempt)
+            self.band_cash.sync_income(income.paid_through_close)
+
     def decide(self, decision, context, state, history, view, skipped):
         self.checkpoint()
         attempt = context.previous_order_attempted
         current_attempt = attempt and attempt["date"] == context.signal_date
-        if current_attempt and self.band_cash is not None:
+        income = self.panel.income
+        included = income is not None and self.panel.income_proof["complete"]
+        if current_attempt and self.band_cash is not None and not included:
             # Native replay offers an attempt to this close even when the
             # batch is partial or valuation/decision input is unavailable.
             self.band_cash.settle(attempt)
@@ -134,9 +151,8 @@ class _Orders:
             # sealed decimal quotes before any division.
             day = context.signal_date
             cutoff = observed_signal_cutoff(day, observed_signal_clock())
-            income = self.panel.income
-            accounted = income.state if income and self.panel.income_proof["complete"] else {}
-            marked = {"CASH": str(self.band_cash.cash + Fraction(str(accounted.get("paid", 0))))}
+            accounted = income.state if included else {}
+            marked = {"CASH": str(self.band_cash.cash)}
             for symbol in sorted(s for s, units in context.shares.items() if units > 0):
                 price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
                 if price is None:
@@ -234,13 +250,10 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
     settled = complete and metrics["raw_price_return"] is not None
     if panel.income_proof:
         valued = metrics["raw_price_return"] is not None
-        if panel.income_proof["complete"]:
-            metrics["total_return"] = metrics["raw_price_return"]
-            metrics["raw_price_return"] = (
-                (curve[-1]["nav"] - curve[-1]["dividends"]["entitled"]) / options["initial_cash"] - 1 if valued else None
-            )
-        else:
-            metrics["total_return"] = None
+        # The native account owns the return arithmetic. The portfolio's
+        # own fill/valuation gates still decide if either figure can be shown.
+        for label in ("raw_price_return", "total_return"):
+            metrics[label] = result["metrics"][label] if valued else None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
         "risk_windows": orders.windows, **({"reason": orders.reason} if orders.reason else {}),

@@ -1,7 +1,6 @@
 """Reviewed on-exchange cash distributions; holdings and cash use the native dividend ledger."""
 
 from fractions import Fraction
-from math import fsum
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest
@@ -53,6 +52,7 @@ class DividendLedger:
         self.positions = {}
         self.booked = []
         self.state = {}
+        self.paid_before_close = self.paid_through_close = Fraction(0)
 
     def _settle(self, day, opening=False):
         cutoff = day + ("T09:30:00+08:00" if opening else "T15:31:00+08:00")
@@ -62,20 +62,30 @@ class DividendLedger:
             opening_assumes_no_entitlements=True, security_classes=("ETF",),
         )
 
-    def opening_value(self, day):
-        # The settlement helper projects a day-close cash movement; at the opening it is
-        # still a receivable, never buying power (including on the investor payment date).
-        payment, book = self._settle(day, opening=True)
-        return payment + fsum(row["amount"] for row in book["receivables"])
+    @staticmethod
+    def _amounts(rows):
+        totals = {}
+        for row in rows:
+            symbol = row["symbol"]
+            totals[symbol] = (totals.get(symbol, Fraction(0))
+                              + Fraction(str(row["quantity"])) * Fraction(str(row["cash_per_share"])))
+        return totals
+
+    def opening_claims(self, day):
+        # Project today's book, without committing any movement or changing purchasing power.
+        # Rows first paid by today's close are still attributed to their ETF at this opening.
+        _, book = self._settle(day, opening=True)
+        return self._amounts([*book["receivables"], *book["payments"]])
 
     def close(self, day, shares):
         if day in self.record_days:
             self.positions[day] = dict(shares)
         payment, book = self._settle(day)
         self.booked = book["booked"]
-        due = {}
-        for row in book["receivables"]:
-            due[row["symbol"]] = due.get(row["symbol"], Fraction(0)) + Fraction(str(row["amount"]))
+        due = self._amounts(book["receivables"])
+        self.paid_before_close = self.paid_through_close
+        self.paid_through_close = sum(self._amounts([r for r in self.booked if r["status"] == "paid"]).values(),
+                                      Fraction(0))
         self.state = {"receivable": float(sum(due.values())), "receivable_by_symbol": {s: float(v) for s, v in due.items()},
                       "entitled": book["entitled_total"], "paid": book["cash_total"],
                       "events": {k: book[k] for k in ("record_entitlements", "entitlements", "payments", "evidence_gaps")

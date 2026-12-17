@@ -29,7 +29,7 @@ def test_evidence_and_nonspendable_entitlement():
     for day in DAYS[:2]:
         ledger.close(day, {SYMBOL: 1000})
     for day in DAYS[2:]:
-        assert ledger.opening_value(day) == pytest.approx(1360)
+        assert sum(ledger.opening_claims(day).values()) == pytest.approx(1360)
         # No ex-day position, but the record-date holder remains the owner.
         payment, state = ledger.close(day, {SYMBOL: 0})
         assert state["receivable"] == (0 if day == DAYS[-1] else 1360)
@@ -223,3 +223,62 @@ def test_uncovered_money_fund_keeps_price_only_and_known_claim_separate():
         assert [p["nav"] for p in variant["equity_curve"]] == [p["nav"] for p in price[key]["equity_curve"]]
         assert variant["equity_curve"][-1]["dividends"]["paid"] > 0
         assert variant["equity_curve"][-1]["dividends"]["accounting"] == "known_events_only_not_in_equity"
+
+
+@pytest.mark.isolation
+@MACOS
+def test_cash_band_after_dividend_reinvestment_never_double_counts_distribution():
+    from test_v2_etf_portfolio import ZERO_COST, execute, projection
+
+    from prajna_core.data.etf_income import reviewed_income
+    from prajna_core.registry.portfolio import preview_portfolio_package
+
+    days = [*DAYS, "2025-09-29", "2025-09-30", "2025-10-08", "2025-10-09"]
+    data = projection((SYMBOL,), days)
+    data["dividend_evidence"] = reviewed_income([SYMBOL], days)
+    for cell in data["observations"]:
+        if cell["session"] >= DAYS[2] and cell["field"] != "suspended":
+            cell["value"] = "8.64"
+    package = preview_portfolio_package("band", (SYMBOL,), parameters={
+        "weights": {SYMBOL: 1.0, "CASH": 0.0}, "frequency": "band", "band": 0.1,
+    })
+    report = execute(data, package, options={**ZERO_COST, "initial_cash": 10_000})
+    candidate = report["candidate"]
+    assert [row["cash"] for row in candidate["equity_curve"]][-5:] == pytest.approx([1360, 496, 496, 496, 496])
+    # 13.60% cash genuinely crosses at payment close. After acquiring one 864-yuan
+    # lot, 4.96% is in-band; adding the payout twice repeatedly emits spurious orders.
+    assert [s["date"] for s in candidate["signals"]] == [days[0], DAYS[-1]]
+    assert [(f["date"], f["quantity"]) for f in candidate["fills"]] == [(DAYS[1], 1000), (days[6], 100)]
+    for name in ("benchmark", "buy_hold"):
+        # The single-fund buy-and-hold controls book the cash, but never rebalance it.
+        account = report[name]
+        assert [p["cash"] for p in account["equity_curve"]][-5:] == [1360] * 5
+        assert not [s for s in account["signals"] if s["date"] >= DAYS[-1]]
+
+
+def test_opening_target_deducts_nonspendable_benefit_of_that_leg_before_sizing():
+    from test_v2_etf_portfolio import ZERO_COST, projection
+
+    from prajna_core.adapters.observed_replay import run_observed
+    from prajna_core.contracts import TargetAllocationIntent
+    from prajna_core.data.etf_income import reviewed_income
+    from prajna_core.data.etf_valuation import portfolio_panel
+
+    days = [*DAYS, "2025-09-29"]
+    data = projection((SYMBOL,), days)
+    data["dividend_evidence"] = reviewed_income([SYMBOL], days)
+    for cell in data["observations"]:
+        if cell["session"] >= DAYS[2] and cell["field"] != "suspended":
+            cell["value"] = "8.64"
+    panel = portfolio_panel(data, symbols=(SYMBOL,), prehistory=[]).for_ledger()
+
+    def fifty_fifty(context, state, *, history):
+        return TargetAllocationIntent(weights={SYMBOL: .5, "CASH": .5}, purpose="rebalance"), state
+
+    result = run_observed(panel, decision=fifty_fifty, benchmark=None, history_counts={}, schedule={},
+                          trading_cost_policy=None, **{**ZERO_COST, "initial_cash": 100_000})
+    # There was always at least 50,000 cash available. Receiving the ex-date benefit
+    # must not cause an extra lot to be bought merely to preserve the same 50% target.
+    assert [(r["date"], r["quantity"]) for r in result["fills"]] == [(DAYS[1], 5000), (days[-1], 700)]
+    assert [p["cash"] for p in result["equity_curve"]] == pytest.approx(
+        [100000, 50000, 50000, 50000, 50000, 56800, 50752])

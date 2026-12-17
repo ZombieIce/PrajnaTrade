@@ -122,12 +122,12 @@ class _Account:
     legacy: bool = False
     transition: dict = field(default_factory=initial_transition_state)
 
-    receivable: float = 0.0
+    claims: dict = field(default_factory=dict)
 
     def equity(self, marks):
         if any(marks[symbol] is None for symbol, amount in self.shares.items() if amount > _EPSILON):
             return None
-        return self.cash + self.receivable + fsum(
+        return self.cash + fsum(self.claims.values()) + fsum(
             amount * marks[symbol] for symbol, amount in self.shares.items() if amount > _EPSILON
         )
 
@@ -190,7 +190,12 @@ class _Account:
                 blocked[symbol] = "opening_equity_unavailable"
                 continue
             else:
-                target = opening_equity * weights[symbol] / price
+                # Registered cash claims still belong to the ETF sleeve through payment-day open.
+                # They are not tradeable units and must not become a buy budget.
+                amount = opening_equity * weights[symbol]
+                if symbol in self.claims:
+                    amount = max(0.0, amount - self.claims[symbol])
+                target = amount / price
                 if not self.legacy and held % _LOT_SIZE:
                     # A conversion can leave odd units. Round the difference, not the
                     # positive target: only an actual exit may clear a residual lot.
@@ -398,7 +403,7 @@ class ObservedReplay:
         income = getattr(self.panel, "income", None)
         dividend_accounting = income is not None and self.panel.income_proof["complete"]
         if dividend_accounting:
-            self.account.receivable = income.opening_value(day)
+            self.account.claims = {s: float(v) for s, v in income.opening_claims(day).items()}
         starting = self.account.shares.copy()
         if self.pending is not None:
             attempt, fills = self.account.match(self.panel, self.index, *self.pending)
@@ -415,8 +420,11 @@ class ObservedReplay:
         if income is not None:
             payment, dividend_state = income.close(day, self.account.shares)
             if dividend_accounting:
-                self.account.receivable = dividend_state["receivable"]
+                self.account.claims = dividend_state["receivable_by_symbol"]
                 self.account.cash += payment  # Payment-day open already settled.
+                observe = getattr(self.groups, "settled_income_session", None)
+                if observe:
+                    observe(attempt, income)
         point = self._value(day, starting, fills)
         if income is not None:
             point["dividends"] = {**dividend_state, "accounting": (
