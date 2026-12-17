@@ -46,10 +46,11 @@ def _timely(row, cutoff):
 
 @dataclass(frozen=True, kw_only=True)
 class _FixedPanel(ObservedPanel):
-    """Supply only current closes to the example; openings never depend on future bars."""
+    """Admit raw closes only; openings never depend on future bars."""
 
     evidence: dict
     modeled: bool = False
+    prehistory: tuple[str, ...] = ()
 
     def openings(self, day):
         prices, blocked = {}, {}
@@ -74,7 +75,17 @@ class _FixedPanel(ObservedPanel):
         day = self.dates[index]
         current = {s: {"close": self.bars[day, s]["close"]} for s in self.symbols
                    if self.bars[day, s]["signal_eligible"]}
-        return {}, {"date_axis": "native_etf", "same_session_bars": current,
+        history = {}
+        if count:
+            # Keep holes on their native sessions; never splice older observations
+            # into an N-session risk window. The fixed threshold path requests zero.
+            prior = (*self.prehistory[-count:], *self.dates[max(0, index-count):index])[-count:]
+            history["bars"] = [
+                {"session": d, "rows": [{"symbol": s, "close": self.bars[d, s]["close"]}
+                                       for s in self.symbols if self.bars[d, s]["signal_eligible"]]}
+                for d in prior
+            ]
+        return history, {"date_axis": "native_etf", "same_session_bars": current,
                     "missing_same_session": sorted(set(self.symbols) - current.keys()), "missing_history_bars": {}}
 
 
@@ -97,13 +108,14 @@ def _modeled_price(row):
         return None
 
 
-def _panel(projection, *, modeled=False):
+def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=()):
+    """Assemble authorized sessions. Prehistory is decision input, never an execution day."""
     cells = {(r["session"], r["symbol"], r["field"]): r for r in projection["observations"]}
     bars, evidence = {}, {}
-    for day in projection["dev_calendar"]:
+    for day in (*prehistory, *projection["dev_calendar"]):
         cutoff = session_cutoff(day, opening=True)
         signal_cutoff = observed_signal_cutoff(day, projection["clock"]) if modeled else None
-        for symbol in SYMBOLS:
+        for symbol in symbols:
             close, opening, status = (cells.get((day, symbol, f)) for f in _FIELDS)
             reason = None
             if modeled:
@@ -130,7 +142,8 @@ def _panel(projection, *, modeled=False):
             evidence[day, symbol] = {"date": day, "symbol": symbol, "reason": reason,
                                       "open": _proof(opening), **proof}
             bars[day, symbol] = {"open": price, "close": nav_close, "signal_eligible": bool(nav_close and active)}
-    return _FixedPanel(projection["dev_calendar"], SYMBOLS, bars, {}, evidence=evidence, modeled=modeled)
+    return _FixedPanel(projection["dev_calendar"], symbols, bars, {}, evidence=evidence,
+                       modeled=modeled, prehistory=tuple(prehistory))
 
 
 def _ledger(panel, options, *, decision=None, benchmark=None):
@@ -218,7 +231,7 @@ def compare(roots, args, package):
         projection = view.observations(**request)
         if projection["data_kind"] != ("real" if l3_mode else "synthetic"):
             raise ValueError("ETF projection must match the explicitly requested price model")
-        panel = _panel(projection, modeled=l3_mode)
+        panel = daily_panel(projection, modeled=l3_mode)
         limits = ["no_price_band_or_fill_proof", "raw_price_only_no_dividend_or_adjustment"]
         if l3_mode:
             limits += ["historical_daily_close_availability_assumed_at_1531", "historical_open_status_unknown",
