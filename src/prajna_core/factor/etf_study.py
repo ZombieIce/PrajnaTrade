@@ -70,7 +70,7 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, thresho
     fields = sorted(inputs.keys() | set(_FIELDS))
     if not set(fields) <= set(selected["fields"]):
         raise ValueError("Required ETF study fields are not authorized in this cycle")
-    warmup = meta["warmup"][-(history - 1):]
+    warmup = meta["warmup"][-(history - 1):] if history > 1 else []
     selection = {"symbols": [symbol], "fields": fields, "start": warmup[0] if warmup else days[0], "end": end}
     return {
         "scope": "fixed_etf_discovery", "schema": schema, "purpose": "descriptive_close_fit",
@@ -226,17 +226,41 @@ def _prefix_fit(roots, view, grant, args):
     return old
 
 
+def _scope_labels(grant):
+    return {key: grant.get(key) for key in ("scope", "data_kind")}
+
+
+def _signal_cache(fit, grant, decisions):
+    return {"schema": "etf-stat-signal-cache-v1", **_scope_labels(grant), "fit_grant": fit,
+            "evidence_id": grant["evidence_id"], "decisions": decisions}
+
+
+def _cache_row(row, session):
+    if not isinstance(row, dict) or row.keys() != {"session", "reason", "value"} or row["session"] != session:
+        return False
+    value, reason = row["value"], row["reason"]
+    return (value is None and isinstance(reason, str) and bool(reason)) or (
+        reason is None and (type(value) is bool or (type(value) is float and isfinite(value)))
+    )
+
+
 def _cached_prefix(roots, args, old, sessions, checkpoint):
     checkpoint()
+    scope = _scope_labels(old)
     previous = fixed.lookup(roots, _report_group(args.extend_from, True), args.prior_receipt)
-    if previous["schema"] not in ("etf-stat-report-v1", "etf-stat-report-v2") or previous["grant_id"] != args.extend_from:
+    if (not isinstance(previous, dict) or previous.get("schema") not in ("etf-stat-report-v1", "etf-stat-report-v2")
+            or previous.get("grant_id") != args.extend_from or _scope_labels(previous) != scope
+            or previous.get("evidence_id") != old["evidence_id"]
+            or scope != {"scope": "fixed_etf_discovery", "data_kind": "synthetic"}):
         raise ValueError("Earlier ETF report does not match this grant")
     checkpoint()
-    packet = fixed.lookup(roots, _cache_group(args.extend_from), previous["signal_cache_id"])
-    rows = packet["decisions"]
-    if (packet["schema"] != "etf-stat-signal-cache-v1" or packet["fit_grant"] != args.extend_from
-            or packet["evidence_id"] != old["evidence_id"] or digest(rows) != previous["decision_series_id"]
-            or [row["session"] for row in rows] != [day for day in sessions if day <= old["fit_session"]]):
+    packet = fixed.lookup(roots, _cache_group(args.extend_from), previous.get("signal_cache_id"))
+    expected = [day for day in sessions if day <= old["fit_session"]]
+    rows = packet.get("decisions") if isinstance(packet, dict) else None
+    if (not isinstance(rows, list) or len(rows) != len(expected)
+            or any(not _cache_row(row, day) for row, day in zip(rows, expected, strict=True))
+            or packet != _signal_cache(args.extend_from, old, rows)
+            or digest(rows) != previous.get("decision_series_id")):
         raise ValueError("Earlier ETF signal cache does not match this fit scope")
     return rows
 
@@ -310,8 +334,7 @@ def evaluate(roots, args):
         }
         group = _report_group(args.grant, bool(rule))
         if rule:
-            packet = {"schema": "etf-stat-signal-cache-v1", "fit_grant": args.grant,
-                      "evidence_id": grant["evidence_id"], "decisions": decisions}
+            packet = _signal_cache(args.grant, grant, decisions)
             result["signal_cache_id"] = digest(packet)
             if args.verify is None:
                 fixed.record(roots, _cache_group(args.grant), packet, checkpoint=checkpoint)

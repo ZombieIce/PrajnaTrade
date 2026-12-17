@@ -393,9 +393,10 @@ Without `--extend-from`, `study-etf` does a full calculation. The
 incremental result and receipt are identical to that full result. Earlier
 fit/evidence expiry, parent revocation, wrong scope, or a missing or
 damaged receipt/cache blocks extension rather than silently falling back.
-The predictable cache identity binds purpose, scope, exact projection and fit
-authority; authenticated earlier derived signals are kept private alongside
-scoped receipts. Reuse only avoids recalculating the causal signal prefix.
+Cache identity binds purpose, scope, exact projection and fit authority.
+The private cache explicitly inherits the synthetic Discovery scope labels;
+missing or conflicting labels are rejected before opening quote payloads.
+Authenticated earlier derived signals stay alongside scoped receipts. Reuse only avoids recalculating the causal signal prefix.
 Authorized payloads are still integrity-checked and read locally, and all
 label windows are independently rematched at the later cutoff. New versions
 and changed authorizations require a full calculation; there is no reuse

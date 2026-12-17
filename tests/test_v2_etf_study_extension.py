@@ -370,3 +370,70 @@ def test_stationarity_missing_optional_dependency_denies_fit_before_payload(tmp_
         rejected = authorize(factor, (*req, "--stationarity"), research, code=2)
         assert "factor-diagnostics" in rejected["error"] and "grant_id" not in rejected
         assert authorize(factor, req, research)["status"] == "authorized"
+
+
+def test_installed_one_day_trend_never_opens_unused_warmup_and_replays(tmp_path, capsys, operator):  # noqa: F811
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    record_workspace(tmp_path)
+    release, captures = synthetic_release(tmp_path, capsys)
+    research, cycle = native_cycle(lambda *args: data_report(tmp_path, capsys, *args), release)
+
+    def factor(*args, **opts):
+        return operator(*args, program="prajna-factor", **opts)
+
+    req = request(factor, cycle, days=1, name="etf_trend")
+    end = SESSIONS[5]
+    fit = authorize(factor, req, research, end=end, allowed=set())
+    pinned = read_daily_version_header(tmp_path / "PrajnaData", captures[1]["version_id"])
+    reads = {p["sha256"] for p in pinned["partitions"]
+             if p["date"] in SESSIONS[3:6] and p["table"] in {"daily", "status"}}
+    assert len(reads) == 6
+    run = ("study-etf", *req, "--grant", fit["grant_id"])
+    report = factor(*run, allowed=reads)
+    assert len(cycle["warmup"]) == 2 and report["warmup_used"] == 0
+    assert report["selection"]["start"] == SESSIONS[3]
+    resumed = factor("resume", "--study", req[1], allowed=set())
+    assert resumed["resolution"]["parameters"] == {"days": 1}
+    assert factor(*run, "--verify", report["receipt_id"], allowed=reads) == report
+    older = authorize(factor, req, research, end=SESSIONS[4], allowed=set())
+    earlier_reads = {p["sha256"] for p in pinned["partitions"]
+                     if p["date"] in SESSIONS[3:5] and p["table"] in {"daily", "status"}}
+    prior = factor("study-etf", *req, "--grant", older["grant_id"], allowed=earlier_reads)
+    assert factor(*run, "--extend-from", older["grant_id"], "--prior-receipt", prior["receipt_id"],
+                  allowed=reads) == report
+
+
+@pytest.mark.parametrize(("field", "invalid"), [("scope", None), ("scope", "shadow"), ("data_kind", "real")])
+def test_installed_cache_requires_inherited_scope_even_with_intact_hash(tmp_path, capsys, operator, field, invalid):  # noqa: F811
+    from prajna_core.factor import fixed
+    from prajna_core.workspace import resolve_workspace
+
+    research, cycle = bind(tmp_path, capsys)
+
+    def factor(*args, **opts):
+        return operator(*args, program="prajna-factor", **opts)
+
+    req = request(factor, cycle, days=2, name="etf_trend")
+    old = authorize(factor, req, research, end=SESSIONS[5], allowed=set())
+    new = authorize(factor, req, research, allowed=set())
+    prior = factor("study-etf", *req, "--grant", old["grant_id"])
+    roots = resolve_workspace(tmp_path)
+    cache_group = f"etf_stat_signals-{old['grant_id']}"
+    report_group = f"etf_stat_receipts-{old['grant_id']}"
+    packet = fixed.lookup(roots, cache_group, prior["signal_cache_id"])
+    # Re-seal the invented malformed content under a correct content hash.
+    # A checksum failure cannot stand in for a policy failure.
+    malformed = {**packet, "scope": old["scope"], "data_kind": old["data_kind"]}
+    if invalid is None:
+        del malformed[field]
+    else:
+        malformed[field] = invalid
+    forged = fixed.record(roots, cache_group, malformed)
+    rebound = {**fixed.lookup(roots, report_group, prior["receipt_id"]), "signal_cache_id": forged}
+    rebound_id = fixed.record(roots, report_group, rebound)
+    blocked = factor("study-etf", *req, "--grant", new["grant_id"], "--extend-from", old["grant_id"],
+                     "--prior-receipt", rebound_id, allowed=set(), code=2)
+    assert "fit scope" in blocked["error"]
+    assert packet["scope"] == old["scope"] == "fixed_etf_discovery"
+    assert packet["data_kind"] == old["data_kind"] == "synthetic"
