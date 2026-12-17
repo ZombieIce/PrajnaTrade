@@ -339,8 +339,10 @@ skip isolation or change a frozen lock to fix a timeout. See the
 在外部工作区核对 `prajna-setup verify --require-isolation` 和 `prajna-discovery etf --help`。
 命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
 
-1. **先恢复。** 有周期和研究许可时先用下方 `resume`，不执行策略或重取行情。
-   找不到精确引用时核对本机操作者记录；有歧义只问选哪个研究，不猜最新。
+1. **先恢复。** “用之前下载的三 ETF 行情继续研究永久组合”：要查旧结果先用下方 `resume`；
+   要继续试验则用 `preview`。唯一匹配时无需预填授权、版本、周期或名称，也不重新下载。
+   有歧义只问研究名称、标的或区间，用 `--symbols` 或 `--name` 缩小范围，不猜最新。
+   原许可自然到期后，只有同范围现权和可核实的原切分才能续研。旧报告不改绑。
    不要把旧的 `etf-thresholds` 价格涨跌阈值替代权重偏离。
 2. **核实数据。** 按用户声明或 [Universe](../prajna-universe/SKILL.md) 固定版本核对代码。
    交 [Data](../prajna-data/SKILL.md) 优先复用本机固定版本，仅在明确许可内补缺。
@@ -357,13 +359,13 @@ skip isolation or change a frozen lock to fix a timeout. See the
    改变关键假设先询问。重复命名不覆盖；代码或参数改变先重新预览。只在用户要求时自主优化，每批最多 20 项。
 
 例如三 ETF 与 CASH 各 25%，任一权重严格越出 15%–35% 全组恢复等权。下面是操作者在已激活工作区的 Bash 示例；
-`GRANT` 来自独立授权，`PREVIEW`、`NAME`、`CYCLE` 来自对应输出。不要向公开对话、Git 或策略代码传递本机引用。
+由操作者取本次预览返回值作 `PREVIEW`。不要向公开对话、Git 或策略代码传递本机引用。
 
 ```bash
-spec=(--name etf_m1 --research-grant "$GRANT" --strategy mix --template permanent --label 永久组合 --warmup 120)
+saved=(--symbols 513300 511260 518880)
+spec=("${saved[@]}" --strategy mix --template permanent --label 永久组合 --warmup 120)
 prajna-discovery etf preview "${spec[@]}"
 prajna-discovery etf run "${spec[@]}" --preview-id "$PREVIEW" --run band
-saved=(--name "$NAME" --research-grant "$GRANT" --cycle "$CYCLE")
 prajna-discovery etf resume "${saved[@]}"
 prajna-discovery etf resume "${saved[@]}" --run band
 ```
@@ -372,7 +374,8 @@ prajna-discovery etf resume "${saved[@]}" --run band
   再用同一包时省略 `--template`。要改 Python，只改外部包的 `strategy/decision.py`，不要直接导入执行。
   在工作区默认值或包的 `config/defaults.json` 配置资金和费率，以预览为准。
   多资产默认月度等权，单资产买持；另列买持。对照默认不含 CASH，明确要求时统一加 `--include-cash`。
-- 扩篮子先核实新增代码和独立授权。加国内权益和债券 ETF 时，在新篮子预览和执行中加入
+- 全新研究仍由操作者带入 `--name` 和独立授权的 `--research-grant`，不能把续研失败当作重切理由。
+- 扩篮子先核实新增代码和独立授权。带入新名称、新许可，在预览和执行中引用原周期输出：
   `--inherit-cycle "$CYCLE"`，仅沿用可核实的原留出边界，不继承读取权。若不兼容就停，不重切。
   在同一个新五 ETF 周期内分别用新包运行 60 日逆波动、ERC，以及原三只和 CASH 各 25%、新增两只权重 0 的
   永久组合（`--parameters` 的 `weights` 显式列全）。所有对照使用同一组五只；不直接比较新旧周期。

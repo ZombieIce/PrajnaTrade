@@ -13,6 +13,9 @@ permitted, preview `prajna-data etf-history --symbols <codes...> --start
 <date> --end <settled-date> --preview`; keep the same symbols for execution
 or offline reuse. A new basket needs its own current grant. Neither a
 boundary reference nor a previous download grants new access.
+Use the existing frozen study for offline continuation. Natural expiry does
+not move its cut or confer read rights. Check the [grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle)
+before issuing a new grant; never extend one on the user's behalf.
 
 For **the default private daily history of 511260, 513300 and 518880** use the installed
 `prajna-data etf-history --start <date> --end <settled-date> --preview`.

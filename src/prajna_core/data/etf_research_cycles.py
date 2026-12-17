@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.daily_cycles import (
     CycleProtectionError,
     check_shared_cycle_schedule,
@@ -15,10 +16,14 @@ from prajna_core.data.daily_cycles import (
     protect_legacy_replay,
     protected_sessions,
 )
-from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
-from prajna_core.data.etf_research_grants import ResearchBuildError, research_grant_lock
+from prajna_core.data.etf_research_grants import (
+    ResearchBuildError,
+    grant_expiry,
+    research_grant_lock,
+    verify_prior_grant,
+)
 from prajna_core.data.market_versions import (
     market_lake,
 )
@@ -97,9 +102,9 @@ def _require_boundary_source(access, auth, records):
 def _with_boundary_authority(access, source):
     # Both independently issued grants must remain current through read/write,
     # including consumer checkpoints after the cycle context has been opened.
-    expiry = package_instant(source.grant["expires_at"], "original ETF grant expiry")
+    expiry = grant_expiry(source.grant)
     deadlines = (access.consumer_deadline, source.consumer_deadline, source.deadline, expiry)
-    return replace(access, consumer_deadline=min(d for d in deadlines if d is not None),
+    return replace(access, consumer_deadline=min((d for d in deadlines if d is not None), default=None),
                    boundary_authority=source)
 
 
@@ -146,11 +151,18 @@ def _verify_inheritance(access, record, records, protected):
     return access
 
 
-def _exact_renewal(access, auth, records, protected):
+def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
     if "inherit_cycle" in auth:
         return None
-    exact = auth.keys() - {"build_id", "grant_id", "warmup_sessions"}
+    owners = {auth["workspace_ref"]}
+    if allow_upgrade and records and auth["purpose"] == "historical_discovery":
+        lineage = previous_overlap_owners(access.roots)
+        if lineage is None:
+            raise CycleProtectionError("Cannot prove original ETF workspace lineage")
+        owners.update(lineage)
+    exact = auth.keys() - {"build_id", "grant_id", "warmup_sessions", "workspace_ref"}
     previous = next((r for r in reversed(records) if r["data_kind"] == access.grant["data_kind"]
+                     and r["authorization"]["workspace_ref"] in owners
                      and r["authorization"]["grant_id"] != access.key
                      and set(r["authorization"]) == set(auth)
                      and all(r["authorization"][k] == auth[k] for k in exact)), None)
@@ -158,6 +170,19 @@ def _exact_renewal(access, auth, records, protected):
         return None
     prior = previous["authorization"]
     _require_boundary_source(access, prior, records[:records.index(previous)])
+    if auth["purpose"] == "historical_discovery":
+        # Only the current grant authorizes evidence checks. A former grant's
+        # expiry doesn't move the cut or entitle anyone to use its old Build.
+        verify_prior_grant(access.roots, prior["grant_id"], prior["workspace_ref"], access.grant)
+        reference = access.manifest(auth["selection"], cycle_reference=True)
+        reference.update(grant_id=prior["grant_id"], workspace_ref=prior["workspace_ref"])
+        if (digest(reference) != prior["build_id"]
+                or read_build_manifest(access.roots.data, prior["build_id"]) != reference
+                or prior["warmup_sessions"] != len(previous["warmup"]) or previous["scope"] != NATIVE_CYCLE):
+            raise ResearchBuildError("Inconsistent frozen ETF renewal source")
+        _protect(previous["warmup"] + previous["development"], protected)
+        _current_projection(access, previous)
+        return previous, access
     source = authorize_research_access(access.roots, prior["grant_id"])
     lifetime = {"issued_at", "expires_at"}
     if any(source.grant[k] != access.grant[k] for k in access.grant.keys() - lifetime):
@@ -171,7 +196,7 @@ def _exact_renewal(access, auth, records, protected):
 
 
 def _new_cycle_plan(access, auth, records, protected, *, allow_renewal):
-    renewed = _exact_renewal(access, auth, records, protected)
+    renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal)
     if renewed is not None:
         previous, access = renewed
         original_warmup = len(previous["warmup"])

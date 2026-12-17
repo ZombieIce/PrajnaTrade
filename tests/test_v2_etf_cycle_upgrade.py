@@ -8,6 +8,7 @@ from test_v2_etf_builds import no_payload
 from test_v2_etf_grant_upgrade import upgrade
 from test_v2_etf_history import END, FUNDS, START, history
 from test_v2_etf_history import transfers as transfers
+from test_v2_etf_research_bridge import operator as operator
 from test_workspace_setup import initialize, publish_skills
 from test_workspace_setup import platform as platform
 
@@ -161,3 +162,57 @@ def test_synthetic_overlap_keeps_exact_scope_and_pins_activation(tmp_path, capsy
         assert declare("beta", FIELDS)["validation_overlap_count"] == 1
         assert declare("gamma", ("etf_close",))["validation_overlap_count"] == 0
         assert len(publications) == 2
+
+
+def test_verified_upgrade_continues_same_cut_after_ordinary_expiry(tmp_path, capsys, platform, monkeypatch, operator):
+    from datetime import UTC, datetime, timedelta
+
+    from test_v2_etf_prepare import PRICES
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    from prajna_core.data import etf_research_grants
+    from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
+    from prajna_core.workspace.roots import resolve_workspace
+
+    ws = tmp_path
+    assert initialize(ws, platform).returncode == 0
+    publication, _ = synthetic_release(ws, capsys, fields=PRICES)
+
+    class LastWeek:
+        @staticmethod
+        def now(zone):
+            return datetime.now(zone) - timedelta(days=7)
+
+    with monkeypatch.context() as clock:
+        clock.setattr(etf_research_grants, "datetime", LastWeek)
+        yesterday = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        old = data_report(ws, capsys, *grant_args(publication, fields=PRICES, expires=yesterday))["grant_id"]
+        build = data_report(ws, capsys, *registration(old, PRICES))["build_id"]
+        original = data_report(ws, capsys, *cycle_args(build, old, name="original", warmup=0))
+    previous = upgrade(ws, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    preview = ("etf", "preview", "--strategy", "mix", "--template", "permanent", "--warmup", "2")
+    options = dict(program="prajna-discovery", allowed=set())
+    operator(*preview, **options, forbid_cycle_and_result=True, code=2)
+    current = data_report(ws, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
+    automatic = operator(*preview, **options)
+    assert automatic["boundary_source"] == "frozen" and automatic["development"] == original["development"][2:]
+    assert old not in str(automatic) and current not in str(automatic)
+
+    roots = resolve_workspace(ws)
+    request = dict(name=automatic["name"], research_grant=current, warmup=2)
+    with no_payload(monkeypatch):
+        plan = preview_etf_discovery(roots, **request)
+        assert plan["boundary_source"] == "frozen"
+        assert plan["development"] == original["development"][2:]
+        saved = previous.read_bytes()
+        previous.write_bytes(saved + b" ")
+        operator(*preview, **options, code=2)
+        with pytest.raises(ValueError):
+            prepare_etf_discovery(roots, **request)
+        previous.write_bytes(saved)
+        result = prepare_etf_discovery(roots, **request)
+        assert result["cycle_id"] != original["cycle_id"]
+        assert result["frozen_id"] == original["frozen_id"]
+        assert result["development"] == plan["development"]
+        assert result["validation_overlap_count"] == 1

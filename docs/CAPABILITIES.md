@@ -36,7 +36,7 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 1. **获取与复用。** 安装可选 `source` 依赖。按个人使用与归档许可执行。使用 BaoStock 日线，查询截至上海昨日。先确认目录和上市信息，按标的、日期分片。相同授权下复用已核实的分片，延长区间只补缺口；中断后重复原请求可继续。用 `--offline --version` 精确复读。参见 [入口实现](../src/prajna_core/data/etf_history.py)。
 2. **质量与时点。** 保留未复权价格、单位、缺报、零成交和隔离原因。整元成交额的有限精度偏差可保留原值并提示；真实冲突及占位价不能冒充有效成交。经济生效、历史可见证据、实际收件和可查询时间分开。精确证据、可信同期上界和 L3 探索假设需要区分。今天下载不能证明当日系统已收到。
 3. **授权与切分。** 从同一发布版本经 `authorize-etf-research` → `build-daily --cycle-reference` → `cycle-daily` → `project-daily`。Build 固定读哪些版本、字段和区间，周期固定共同起点、预热及一次 70/30 切分。按交易日取前 70% 向下取整为 Discovery，其余为 Validation。各策略不因参数变化重新切分，后续缺口仍留在日历上。研究代码只得到允许的投影。[Build 契约](contracts/daily-build.md) · [周期契约](contracts/daily-cycle.md)
-4. **使用和撤权。** 审阅、研究、拟合权限分开。读取和缓存复用都核对现权。可用 `revoke-etf-research` 撤销。升级后旧授权不继承，只有可核验的历史链能跨代撤销。重叠计数只计可证明属于同一物理工作区的历史；链不完整时显示未知，不能据此宣称样本独立。[撤权](https://github.com/ZombieIce/PrajnaTrade/pull/409) · [重叠披露](https://github.com/ZombieIce/PrajnaTrade/pull/410)
+4. **使用和撤权。** 新许可按明确期限签发；只有来源明确允许的个人归档探索研究才可显式选择持续到撤销，来源限制仍生效。 审阅、研究、拟合权限分开。读取和缓存复用都核对现权。可用 `revoke-etf-research` 撤销。升级后旧授权不继承，只有可核验的历史链能跨代撤销。重叠计数只计可证明属于同一物理工作区的历史；链不完整时显示未知，不能据此宣称样本独立。[撤权](https://github.com/ZombieIce/PrajnaTrade/pull/409) · [重叠披露](https://github.com/ZombieIce/PrajnaTrade/pull/410)
 
 证明范围见 [真实获取与更新](https://github.com/ZombieIce/PrajnaTrade/issues/391)、[首次体验](https://github.com/ZombieIce/PrajnaTrade/issues/247)。原有真实迁移证据只覆盖精度修正前版本；后继版本的部分故障恢复由合成样例验证。
 
@@ -93,6 +93,7 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 | 操作 | 入口与边界 |
 |---|---|
+| 接着原研究做 | 直接用 `etf preview`；唯一匹配时自动找当前许可、固定版本与已证明的原切分。有歧义时按标的或研究名称区分。原许可自然到期后只证明旧边界，不可读数；必须另有同范围现权。撤销、断链或范围不符不得继承或重切 |
 | 看覆盖和研究口径 | `prajna-discovery etf preview` 在已有研究许可内只读核对每只 ETF 覆盖、共同日期、预热、成本、代码及基准。新增标的需另有许可；`--inherit-cycle` 只核对原留出边界，不能继承权限 |
 | 建包或改策略 | 首次任选固定权重、永久组合、全天候分组、逆波动、基础 ERC；再用外部 Python 包。权重严格越界才调仓与旧价格涨跌阈值不是同一规则。零息 CASH 不等同于短债或货币 ETF |
 | 运行 | `etf run` 校验预览后自动准备或复用冻结周期。初始 100 万、单边佣金万一最低零、滑点万二、零印花税；资金、佣金和滑点以生效配置为准。多资产月度等权、单资产买持，另列买持对照，明示是否含 CASH |
@@ -144,3 +145,4 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | [#317](https://github.com/ZombieIce/PrajnaTrade/pull/317) | 首版三 ETF 数据、固定周期、阈值研究和相关工程能力 |
 | [#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) | 增加独立单 ETF 动量及时间序列诊断 |
 | [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |
+| [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 离线续研 | 自动定位并复用原切分；新许可可在来源明确允许时长期使用。安装版合成验收与真实 M1 分开 |

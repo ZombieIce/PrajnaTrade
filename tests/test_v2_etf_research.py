@@ -58,6 +58,45 @@ def test_preview_requires_no_new_authority_or_history(tmp_path, capsys, operator
     assert not (tmp_path / "PrajnaStrategies" / "permanent").exists()
 
 
+def test_installed_automatic_continuation_never_replaces_missing_or_ambiguous_history(tmp_path, capsys, operator):  # noqa: F811
+    from cli_helpers import data_report
+    from test_v2_etf_prepare import PRICES
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    record_workspace(tmp_path)
+    (tmp_path / "PrajnaStrategies").mkdir()
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+    issue = grant_args(publication, fields=PRICES)
+    key = data_report(tmp_path, capsys, *issue)["grant_id"]
+    options = dict(program="prajna-discovery", allowed=set())
+    preview = ("etf", "preview", "--strategy", "study", "--template", "permanent", "--warmup", "2")
+    operator(*preview, **options, code=2)
+    build = data_report(tmp_path, capsys, *registration(key, PRICES))["build_id"]
+    old = data_report(tmp_path, capsys, *cycle_args(build, key, name="pilot", warmup=0))
+    selection = ("--symbols", "518880", "513300", "511260")
+    plan = operator(*preview, *selection, **options)
+    assert plan["name"] == "pilot" and plan["boundary_source"] == "frozen"
+    assert plan["development"] == old["development"][2:]
+    assert key not in str(plan)
+    assert operator("etf", "resume", **options)["cycle_id"] == old["cycle_id"]
+    operator(*preview, "--symbols", "511260", **options, code=2)
+    second = data_report(tmp_path, capsys, *issue)["grant_id"]
+    other = data_report(tmp_path, capsys, *registration(second, PRICES))["build_id"]
+    data_report(tmp_path, capsys, *cycle_args(other, second, name="second", warmup=0))
+    assert "Multiple" in operator(*preview, **options, code=2)["error"]
+    assert "Multiple" in operator("etf", "resume", **options, code=2)["error"]
+    assert operator("etf", "resume", "--name", "pilot", **options)["cycle_id"] == old["cycle_id"]
+    assert operator(*preview, "--name", "pilot", **options) == plan
+    operator("revoke-etf-research", "--research-grant", key)
+    operator("etf", "resume", "--name", "pilot", **options, code=2)
+    operator(*preview, "--name", "pilot", **options, code=2)
+    assert operator(*preview, **options)["name"] == "second"
+    operator("revoke-etf-research", "--research-grant", second)
+    operator(*preview, **options, forbid_cycle_and_result=True, code=2)
+
+
 def test_quarterly_research_keeps_failures_and_refuses_mixed_costs():
     from prajna_core.data.etf_research_reports import compare_trials
 
@@ -143,7 +182,7 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     }
 
     def invoke(verb, *args, **kwargs):
-        return operator("etf", verb, "--name", cycle["name"], "--research-grant", grant, *args,
+        return operator("etf", verb, "--symbols", "513300", "511260", "518880", *args,
                         allowed=granted if verb == "run" else set(), program="prajna-discovery", **kwargs)
 
     common = ("--strategy", "permanent", "--warmup", "2", "--label", "永久组合")
@@ -166,14 +205,16 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     other = invoke("run", *quarterly, "--preview-id", next_plan["preview_id"], "--run", "quarter")
     assert other["research_identity"] != report["research_identity"]
     key = ("--cycle", cycle["cycle_id"])
-    comparison = invoke("compare", *key, "--run", "band", "quarter")
+    comparison = invoke("compare", "--run", "band", "quarter")
     assert [t["run_name"] for t in comparison["trials"]] == ["band", "quarter"]
     assert comparison["trials"][0]["candidate"]["metrics"] == account["metrics"]
     assert comparison["trials"][0]["validation_overlap_count"] == plan["validation_overlap_count"]
     assert comparison["trials"][1]["benchmark"]["metrics"] == report["benchmark"]["metrics"]
-    assert invoke("resume", *key)["runs"] == ["band", "quarter"]
+    assert invoke("resume")["runs"] == ["band", "quarter"]
     (tmp_path / "PrajnaStrategies/permanent/strategy/decision.py").write_text("raise AssertionError()")
-    assert invoke("resume", *key, "--run", "band") == report
+    assert invoke("resume", "--run", "band") == report
+    assert operator("etf", "resume", "--name", cycle["name"], "--research-grant", grant, *key,
+                    "--run", "band", allowed=set(), program="prajna-discovery") == report
     operator("revoke-etf-research", "--research-grant", grant)
     invoke("resume", *key, "--run", "band", code=2)
 

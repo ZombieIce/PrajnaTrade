@@ -547,7 +547,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if name == "revoke-etf-research":
                 command.add_argument("--research-grant", action=_SingleSourceOption, required=True)
             else:
-                for key in ("etf-handoff-version", "start", "end", "as-of", "expires-at"):
+                command.allow_abbrev = False
+                lifetime = command.add_mutually_exclusive_group(required=True)
+                lifetime.add_argument("--expires-at", action=_SingleSourceOption)
+                lifetime.add_argument("--confirm-source-until-revoked", action="store_true",
+                                      help="Explicitly confirm source rights for ongoing personal local Discovery")
+                for key in ("etf-handoff-version", "start", "end", "as-of"):
                     command.add_argument("--" + key, action=_SingleSourceOption, required=True)
                 for key in ("symbols", "fields"):
                     command.add_argument("--" + key, nargs="+", action=_SingleSourceOption, required=True)
