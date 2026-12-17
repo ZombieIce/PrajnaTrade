@@ -17,7 +17,7 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None,
                       closes=None, opens=None, fields=FIELDS, claim_overrides=None, invoke=None, dates=DATES,
-                      evidence_sessions=10):
+                      evidence_sessions=10, halted=frozenset()):
     """Produce actual independent single-ETF #225 captures and a recorded #355 release."""
     if invoke is None:
         def invoke(*args):
@@ -35,9 +35,15 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, a
                  "100", "950", "3", "1"] for day in sessions
             ]
 
+            for row in packet["bars"][code]["rows"]:
+                if (selected, row[0]) in halted:
+                    row[2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+
         evidence = []
         for i, day in enumerate(sessions):
             for field in fields:
+                if (symbol, day) in halted and field != "suspended":
+                    continue
                 if not common and symbol == "518880" and field == "suspended":
                     continue
                 if i < anchor_delay and symbol == "518880" and field == "suspended":
