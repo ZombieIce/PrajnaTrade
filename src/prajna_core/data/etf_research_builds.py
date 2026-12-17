@@ -202,11 +202,14 @@ class ETFResearchAccess:
     receipts: dict
     deadline: object
     consumer_deadline: datetime | None = None
+    boundary_authority: "ETFResearchAccess | None" = None
 
     def checkpoint(self):
         if permitted(self.roots, self.key, source_deadline=self.deadline,
                      consumer_deadline=self.consumer_deadline) != self.grant:
             raise ResearchBuildError("ETF research authorization changed")
+        if self.boundary_authority is not None:
+            self.boundary_authority.checkpoint()
 
     def selection(self, frozen, **requested):
         return daily_selection(_bounds(frozen), **requested)

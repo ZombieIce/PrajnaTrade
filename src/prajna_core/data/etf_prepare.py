@@ -33,7 +33,7 @@ def _prepare(roots, name, key, warmup, inherit_cycle, *, publish):
     if grant["purpose"] != "historical_discovery":
         raise ResearchBuildError("Expected historical ETF Discovery authority")
     selected = access.selection(grant["selection"], fields=_FIELDS)
-    plan = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle)
+    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle)
     report = {
         "scope": "etf_discovery_preparation_v1", "data_kind": grant["data_kind"],
         "version_id": grant["version_id"], "formal_validation_eligible": False, "shadow_eligible": False,
@@ -52,8 +52,9 @@ def _prepare(roots, name, key, warmup, inherit_cycle, *, publish):
         name=plan["name"], status="planned", reused_cycle=reused, score_start=days[count],
         warmup=days[:count], development=days[count:],
         selection={**selected, "start": days[0], "end": days[-1]},
-        boundary_source="inherited" if inherit_cycle else "frozen" if reused else "new",
+        boundary_source="inherited" if inherit_cycle else "frozen" if reused or plan.get("reuses_boundary") else "new",
         inherited_cycle_id=inherit_cycle, coverage=plan["coverage"],
+        **{k: plan[k] for k in ("validation_overlap_status", "validation_overlap_count")},
     )
     if not publish:
         return report
@@ -61,13 +62,14 @@ def _prepare(roots, name, key, warmup, inherit_cycle, *, publish):
         # This exact read list has passed the common-anchor and physical
         # closure preflight. The native writer rechecks protection under lock.
         manifest = access.manifest(selected, cycle_reference=True)
-        build = archive_build(roots.data, manifest, before_write=access.checkpoint)
-        args = Namespace(name=name, research_grant=key, build=build, warmup=warmup, signal_cutoff=None)
+        build = archive_build(roots.data, manifest, before_write=checkpoint)
+        args = Namespace(name=name, research_grant=key, build=build, warmup=len(original), signal_cutoff=None)
         result = freeze_native_etf_cycle(roots, args, {}, reuse_alias=True, inherit_cycle=inherit_cycle)
         if result["status"] != "recorded" or any(result[k] != plan[k] for k in ("warmup", "development")):
             raise ResearchBuildError("ETF cycle changed during preparation; preview again")
-        report.update(name=result["name"], reused_cycle=result["name"] != name)
+        report.update(name=result["name"], reused_cycle=result["name"] != name,
+                      **{k: result[k] for k in ("validation_overlap_status", "validation_overlap_count")})
         plan = result
-    access.checkpoint()
+    checkpoint()
     return {**report, "status": "recorded",
             **{k: plan[k] for k in ("build_id", "cycle_id", "frozen_id", "dev_snapshot_id")}}

@@ -3,6 +3,7 @@
 import pytest
 from cli_helpers import data_report
 from test_v2_etf_builds import no_payload
+from test_v2_etf_field_evidence import FUNDS
 from test_v2_factor_fixed import record_workspace
 from test_v2_native_etf_cycle_plan import SESSIONS, synthetic_release
 from test_v2_native_etf_cycles import cycle_args, grant_args, project_args, registration
@@ -70,6 +71,84 @@ def test_existing_cut_adds_compute_only_prefix_without_new_freeze(tmp_path, caps
         short = prepare_etf_discovery(roots, **{**request, "warmup": 120})
         assert short["status"] == "partial" and "cycle_id" not in short
         assert set(roots.data.rglob("*")) == before
+
+
+@pytest.mark.parametrize("revoked", [False, True], ids=["live-original", "revoked-original"])
+def test_new_exact_grant_keeps_frozen_cut_without_rebinding_old_receipt(tmp_path, capsys, monkeypatch, revoked):
+    from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
+
+    record_workspace(tmp_path)
+    roots = resolve_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+    def grant():
+        return data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
+
+    first, renewed = grant(), grant()
+    build = data_report(tmp_path, capsys, *registration(first, fields=PRICES))
+    old = data_report(tmp_path, capsys, *cycle_args(build["build_id"], first, name="original", warmup=0))
+    if revoked:
+        data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", first)
+    records = roots.data / "market_data/daily_cycles/native-etf"
+    before = {f: f.read_bytes() for f in records.glob("*.json")}
+    request = {"name": "renewed", "research_grant": renewed, "warmup": 2}
+    with no_payload(monkeypatch):
+        if revoked:
+            with pytest.raises(ValueError, match="expired or revoked"):
+                prepare_etf_discovery(roots, **request)
+            renewed_build = data_report(tmp_path, capsys, *registration(renewed, fields=PRICES))
+            data_report(tmp_path, capsys, *cycle_args(renewed_build["build_id"], renewed, name="manual", warmup=0),
+                        code=2)
+            assert len(list(records.glob("*.json"))) == 1
+            return
+        preview = preview_etf_discovery(roots, **request)
+        assert preview["warmup"] == old["development"][:2]
+        assert preview["development"] == old["development"][2:]
+        assert len(list(records.glob("*.json"))) == 1
+        result = prepare_etf_discovery(roots, **request)
+        assert result["boundary_source"] == "frozen"
+        assert result["frozen_id"] == old["frozen_id"]
+        assert result["cycle_id"] != old["cycle_id"] and result["dev_snapshot_id"] != old["dev_snapshot_id"]
+        assert result["score_start"] == old["development"][2]
+        assert all(f.read_bytes() == raw for f, raw in before.items())
+        assert len(list(records.glob("*.json"))) == 2
+        assert prepare_etf_discovery(roots, **request)["cycle_id"] == result["cycle_id"]
+        data_report(tmp_path, capsys, *project_args(old, renewed), code=2)
+        data_report(tmp_path, capsys, *project_args(result, first), code=2)
+    projection = data_report(tmp_path, capsys, *project_args(result, renewed))
+    assert projection["dev_calendar"] == old["development"]
+
+
+def test_exact_renewal_old_zero_warmup_can_use_120_sessions_without_recut(tmp_path, capsys, monkeypatch):
+    from datetime import date, timedelta
+
+    from prajna_core.data.etf_prepare import prepare_etf_discovery
+
+    record_workspace(tmp_path)
+    roots = resolve_workspace(tmp_path)
+    calendar = [date(2024, 1, 1) + timedelta(days=i) for i in range(252)]
+    start, end = calendar[0].isoformat(), calendar[-1].isoformat()
+    release, _ = synthetic_release(tmp_path, capsys, fields=PRICES, dates=calendar)
+    selection = ("--symbols", *FUNDS, "--fields", *PRICES, "--start", start, "--end", end,
+                 "--as-of", f"{end}T15:31:00+08:00")
+
+    def grant():
+        return data_report(
+            tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+            "--research-purpose", "historical_discovery", "--allow-l3",
+            "--expires-at", "2099-12-31T00:00:00+08:00", *selection,
+        )["grant_id"]
+
+    initial, renewed = grant(), grant()
+    with no_payload(monkeypatch):
+        build = data_report(tmp_path, capsys, "build-daily", "--research-grant", initial, "--cycle-reference",
+                            *selection)
+        old = data_report(tmp_path, capsys, *cycle_args(build["build_id"], initial, name="original", warmup=0))
+        report = prepare_etf_discovery(roots, name="renewal", research_grant=renewed)
+        assert report["frozen_id"] == old["frozen_id"] and report["cycle_id"] != old["cycle_id"]
+        assert report["warmup"] == old["development"][:120]
+        assert report["development"] == old["development"][120:]
+        assert report["score_start"] == old["development"][120]
+        assert report["validation_overlap_status"] == "known" and report["validation_overlap_count"] == 1
 
 
 def test_incomplete_or_revoked_grant_cannot_prepare(tmp_path, capsys, monkeypatch):

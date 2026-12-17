@@ -142,15 +142,24 @@ can supply additional computation-only warmup from its Discovery prefix;
 never trade or score before `score_start`. Freeze the longest common warmup
 before comparing 20/60/120-day runs. The calendar is immutable; later evidence
 gaps remain gaps, not a reason to drop calendar days or move the cut.
+When an independently issued grant matches the exact original scope and both
+authorities are current, use a new name and grant-bound reference to the
+same cut. The old grant, Build, cycle and reports are not rebound. An expired
+or revoked original is not accepted as a source for this preparation.
+The operator reports the existing native overlap status and count; unknown
+overlap has no numeric count. It never exposes protected dates or other IDs.
 
 To add assets in the same study, pass the original `inherit_cycle` explicitly
 alongside a separate current grant for the expanded version. Both grants
-must verify under the same workspace, with complete lineage, the original
-shards intact, identical calendar and ending session. The new cycle keeps
+must remain current through publication, Discovery and receipt checks under
+the same workspace, with complete lineage, the original shards intact,
+identical calendar and ending session. The new cycle keeps
 the original protected boundary. Later listings shorten the jointly usable
 Discovery prefix; rerun controls on the same scoring dates. A broken chain,
 incompatible dates, insufficient common warmup or another protected interval
 blocking Discovery means **stop**. Do not silently fall back to a fresh cut.
+A coincidentally matching cut in an older expanded-basket record is not
+proof of declared inheritance; it cannot be adopted by the portfolio entry.
 No raw prices or protected dates belong in the preview.
 
 The following are the underlying operator commands for the original three-
