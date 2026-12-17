@@ -45,6 +45,11 @@ if os.environ.get("PRAJNA_TEST_DENY_ISOLATION"):
         raise IsolationUnavailable("synthetic probe refusal")
     RestrictedRunner.check_available = no_probe
 
+if os.environ.get("PRAJNA_TEST_DENY_FULL_REPORT"):
+    def no_report(self, receipt):
+        os._exit(89)
+    ObservedStore.report = no_report
+
 if changed := os.environ.get("PRAJNA_TEST_RUNTIME_CHANGE"):
     original_bytes = Path.read_bytes
     def changed_bytes(path):
@@ -108,7 +113,8 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 
 
 def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
-                program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None):
+                program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None,
+                deny_full_report=False):
     entry = Path(sys.executable).with_name(program)
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
@@ -118,6 +124,8 @@ def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, 
         env["PRAJNA_TEST_UNPROVEN_DISCOVERY_RUNTIME"] = "1"
     if deny_isolation:
         env["PRAJNA_TEST_DENY_ISOLATION"] = "1"
+    if deny_full_report:
+        env["PRAJNA_TEST_DENY_FULL_REPORT"] = "1"
     if changed:
         env["PRAJNA_TEST_RUNTIME_CHANGE"] = changed
     if dependency_changed:
@@ -313,6 +321,10 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
     admitted = _validation(tmp_path, "admit", *admission, "--confirm")
     assert admitted["candidate_digest"] == identity and admitted["data_kind"] == "synthetic"
     assert _validation(tmp_path, "release", "--release", admitted["release_id"]) == admitted
+    shadow = _validation(tmp_path, "report", "--release", admitted["release_id"], "--mode", "replay",
+                         program="prajna-shadow", deny_full_report=True, code=2)
+    assert "not supported by Shadow" in shadow["error"]
+    assert not (tmp_path / "PrajnaData/shadow_ledgers").exists()
 
     another = ("--candidate", identity, "--authorization-id", "repeat-use")
     _validation(tmp_path, "authorize", *another, "--confirm")
@@ -438,3 +450,14 @@ def test_installed_freeze_locked_risk_and_external_etf_and_batch(tmp_path, capsy
     assert _validation(tmp_path, "run", *pairs) == result
     history = _validation(tmp_path, "history", "--candidate", candidates[0]["candidate_digest"])
     assert history["recorded_local_candidate_count"] == history["use_count"] == 2
+    selected = result["results"][0]
+    admitted = _validation(tmp_path, "admit", "--candidate", selected["candidate_digest"],
+                           "--receipt", selected["validation_receipt_id"], "--admission-id", "native-release",
+                           "--approved-by", "synthetic-operator", "--confirm")
+    operator("revoke-etf-research", "--research-grant", grant, allowed=set())
+    denied = _validation(tmp_path, "report", "--receipt", selected["validation_receipt_id"], code=2)
+    assert "grant expired or revoked" in denied["error"]
+    shadow = _validation(tmp_path, "report", "--release", admitted["release_id"], "--mode", "replay",
+                         program="prajna-shadow", deny_full_report=True, code=2)
+    assert "not supported by Shadow" in shadow["error"]
+    assert not (tmp_path / "PrajnaData/shadow_ledgers").exists()
