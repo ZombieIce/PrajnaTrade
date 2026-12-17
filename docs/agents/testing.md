@@ -30,6 +30,10 @@ personal data or separate strategy package is needed.
 grant, legacy report replay, matched time-series association with ties and
 constant values, rolling maturity, fixed non-overlap phase, reproducible
 block intervals and bounded sample refusal.
+`tests/test_v2_etf_study_extension.py` covers the extended synthetic
+families, Volume permission and late observations, predeclared volatility
+splits, same-source signal extension versus full computation, and refusal
+before payload or cache reuse on authorization/evidence failures.
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,

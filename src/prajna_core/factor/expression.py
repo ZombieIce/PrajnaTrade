@@ -122,18 +122,20 @@ def _parse(definition):
     return tree.body
 
 
-def _evaluate(plan, sample, status):
+def _evaluate(plan, sample, status, *, offset=0):
     columns = []
     size = len(sample["sessions"])
     work = sum(max(0, size + 1 - n["history"]) * n["window"]
                for n in plan["nodes"] if n["op"] in ROLLING)
     if work > 5_000_000:
         raise ValueError("Synthetic rolling preview budget exceeded; use a smaller sample")
+    sessions = sample["sessions"][offset:]
+    size = len(sessions)
     for node in plan["nodes"]:
         op = node["op"]
         if op == "field":
             name = node["name"]
-            column = expression_column(name, sample["fields"][name], status)
+            column = expression_column(name, sample["fields"][name][offset:], status[offset:])
         elif op in ("literal", "parameter"):
             column = [(node["value"], None)] * size
         else:
@@ -141,13 +143,15 @@ def _evaluate(plan, sample, status):
             column = [apply_row(node, inputs, i) for i in range(size)]
         columns.append(column)
     return [{"session": day, "value": value, "reason": reason}
-            for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
+            for day, (value, reason) in zip(sessions, columns[plan["root"]], strict=True)]
 
 
-def evaluate_projected_closes(resolution, sessions, closes, status):
+def evaluate_projected_asset(resolution, sessions, fields, status, *, offset=0):
     """Use the same causal evaluator on authorized native columns, not a synthetic sample."""
     plan = expression_preview(resolution)["plan"]
-    return _evaluate(plan, {"sessions": sessions, "fields": {"etf_close": closes}}, status)
+    if fields.keys() != resolution["definition"]["inputs"].keys():
+        raise ValueError("Expected exact projected expression inputs")
+    return _evaluate(plan, {"sessions": sessions, "fields": fields}, status, offset=offset)
 
 
 def _compile(resolution, nodes, indices, roots, inputs):

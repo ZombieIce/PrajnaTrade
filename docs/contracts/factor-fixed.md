@@ -294,3 +294,55 @@ not a significance or trading decision. Reproducibility uses the stored
 policy and the same installed, locked toolchain and frozen projection.
 `study-etf --verify` independently recomputes before comparing the sealed
 receipt. Neither diagnostics nor verification grants additional data rights.
+
+### Extended single-ETF studies (engineering fixtures)
+
+These extensions report matched close windows only, not momentum's
+opt-in time-series diagnostics. The same installed commands also support
+the pinned ETF built-ins below on
+an authorized **synthetic** native Discovery cycle. The real personal
+research lane above remains momentum-only. A real run of these additional
+families, including checks of source permissions and Volume evidence, is
+not implied by this engineering entry point.
+
+| Built-in | Signal selected for the conditional comparison |
+|---|---|
+| `etf_returns` | Positive raw close change over `days` sessions |
+| `etf_trend` | Close above its `days`-session moving average |
+| `etf_volatility` | Population standard deviation of daily raw-price returns strictly greater than a predeclared `--split-threshold` ratio (e.g. `0.01`); `days` sets the lookback |
+| `etf_price_volume` | Positive `days`-session, ETF-volume-weighted daily raw-price return; missing or late volume remains unavailable |
+| `etf_breakout` | Current close strictly above the preceding `days` closes; a price-trigger event only, not an issuer announcement, distribution or other corporate event |
+
+For volatility, set the threshold when authorizing the fit, before any
+calculation, not by screening the observed sample. It forms part of the
+immutable authorization and is not an evaluation argument. No other family
+accepts that option. All families count `selected` and `other` with
+separate means on the same matched windows as the hold and timing controls.
+Maintain the same statistical vs execution-label distinction. The
+price-volume operator requires `etf_volume` in the existing frozen scope;
+a fit does not add a missing field permission.
+
+For a later cutoff within the **same frozen Development** using the same
+workspace, parent authority, version and study, obtain a separate fit grant.
+The earlier extended fit and receipt can seed only the earlier prefix
+signals:
+
+```bash
+factor study-etf "${pin[@]}" --grant "$later_fit" \
+  --extend-from "$earlier_fit" --prior-receipt "$earlier_receipt"
+factor study-etf "${pin[@]}" --grant "$later_fit" --verify "$later_receipt"
+```
+
+Without `--extend-from`, `study-etf` does a full calculation. The
+incremental result and receipt are identical to that full result. Earlier
+fit/evidence expiry, parent revocation, wrong scope, or a missing or
+damaged receipt/cache blocks extension rather than silently falling back.
+The predictable cache identity binds purpose, scope, exact projection and fit
+authority; authenticated earlier derived signals are kept private alongside
+scoped receipts. Reuse only avoids recalculating the causal signal prefix.
+Authorized payloads are still integrity-checked and read locally, and all
+label windows are independently rematched at the later cutoff. New versions
+and changed authorizations require a full calculation; there is no reuse
+across a changed split or data version. `--verify` recomputes from the
+pinned data without any signal cache. No source downloads or upgrades are
+part of these commands.

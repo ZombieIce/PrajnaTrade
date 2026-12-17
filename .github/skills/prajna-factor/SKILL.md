@@ -65,6 +65,13 @@ authorize separately with `--diagnostics` and a fixed rolling policy.
 Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;
 do not call this cross-sectional ICIR or treat nulls as zero.
 
+For [extended study fixtures](../../../docs/contracts/factor-fixed.md#extended-single-etf-studies-engineering-fixtures)
+reuse the same entry with an allowed ETF built-in on a synthetic frozen
+cycle only. Require already scoped Volume evidence and declare the
+volatility split threshold before fitting. Price breakout is not a
+corporate event. An earlier authorized receipt can extend the causal
+signal prefix only; verify the later result by independent full replay.
+
 For a [synthetic Discovery label comparison](../../../docs/contracts/factor-labels.md)
 use `labels --request JSON` with a Discovery-only calendar and explicit
 `discovery_end`. Compare the T+1 open proxy with statistical controls,
