@@ -30,11 +30,11 @@ def _locations():
     collection = Path(configured if configured is not None else Path.home() / ".prajna-etf").expanduser()
     if not collection.is_absolute():
         raise ValueError("ETF workspace collection must be an absolute owner-managed directory")
-    if collection in (Path.home(), Path(collection.anchor)):
-        raise ValueError("Use a dedicated ETF workspace collection, not the home or filesystem root")
     safe_directory(collection)
     if not collection.exists():
         return []
+    if any(path.exists() and collection.samefile(path) for path in (Path.home(), Path(collection.anchor))):
+        raise ValueError("Use a dedicated ETF workspace collection, not the home or filesystem root")
     info = collection.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError("ETF workspace collection is not owner-managed")
@@ -45,15 +45,18 @@ def _locations():
 
 
 def _baskets(roots, args):
-    from prajna_core.data.etf_research import _FIELDS
-    from prajna_core.data.etf_research_grants import discovery_grants, permitted
+    from prajna_core.data.etf_research_grants import (
+        PORTFOLIO_DISCOVERY_FIELDS,
+        discovery_grants,
+        permitted,
+    )
 
     if args.symbols is None and args.asset_count is None:
         return [()]
     if not (roots.state_path.parent / "etf-research").exists():
         return []
     baskets = set()
-    for key in discovery_grants(roots, _FIELDS, symbols=args.symbols):
+    for key in discovery_grants(roots, PORTFOLIO_DISCOVERY_FIELDS, symbols=args.symbols):
         basket = tuple(permitted(roots, key)["selection"]["symbols"])
         if args.asset_count is None or len(basket) == args.asset_count:
             baskets.add(basket)
@@ -62,7 +65,7 @@ def _baskets(roots, args):
 
 def locate_etf(args):
     """Local operator metadata. Reopening the receipt still requires the original grant and cut."""
-    from .setup import _platform_check, _python_check, check_installation, owner_workspace_reference
+    from .setup import owner_workspace_reference, verified_discovery_entry
 
     choices = []
     for path in _locations():
@@ -79,11 +82,7 @@ def locate_etf(args):
     choice, = choices
     roots = resolve_workspace(choice["workspace"])
     state = read_workspace_state(roots.root)
-    _platform_check(roots, state["repository"], state["revision"])
-    check_installation(roots, state, _python_check(roots))
-    entry = roots.environment / "bin/prajna-discovery"
-    if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
-        raise ValueError("Missing recorded Discovery executable; no fallback installation selected")
+    entry = verified_discovery_entry(roots, state)
     argv = [str(entry), "etf", "--workspace", str(roots.root), "resume"]
     if choice["symbols"]:
         argv.extend(["--symbols", *choice["symbols"]])

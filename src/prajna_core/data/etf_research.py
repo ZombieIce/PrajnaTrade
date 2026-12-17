@@ -6,6 +6,7 @@ from contextlib import contextmanager
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import etf_research_reports as reports
+from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
 from prajna_core.workspace.roots import resolve_workspace
 
 _TEMPLATES = ("permanent", "fixed", "all_weather", "inverse_volatility", "erc")
@@ -47,7 +48,7 @@ def register(commands, single):
             command.add_argument("--run", required=True, nargs="+", action=single)
 
 
-_FIELDS = ["etf_close", "etf_open", "suspended"]
+_FIELDS = list(PORTFOLIO_DISCOVERY_FIELDS)
 _OVERLAP = ("validation_overlap_status", "validation_overlap_count")
 
 

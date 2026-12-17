@@ -520,7 +520,7 @@ def _snapshots(roots: WorkspaceRoots) -> dict:
     return {"verified": len(expected)}
 
 
-def check_installation(roots, state, python):
+def _check_installation(roots, state, python):
     installation = state.get("installation", {})
     for filename, key in (("uv.lock", "lock_sha256"), ("pyproject.toml", "project_sha256")):
         if _hash(roots.platform / filename) != installation.get(key):
@@ -536,6 +536,16 @@ def check_installation(roots, state, python):
         "installer": "uv sync --locked",
         "extras": installation.get("extras", []),
     }
+
+
+def verified_discovery_entry(roots: WorkspaceRoots, state: dict) -> Path:
+    """Verify the recorded checkout and packages before returning its installed Discovery entry."""
+    _platform_check(roots, state["repository"], state["revision"])
+    _check_installation(roots, state, _python_check(roots))
+    entry = roots.environment / "bin/prajna-discovery"
+    if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
+        raise ValueError("Missing recorded Discovery executable; no fallback installation selected")
+    return entry
 
 
 def verify(args: argparse.Namespace) -> dict:
@@ -555,7 +565,7 @@ def verify(args: argparse.Namespace) -> dict:
     check("platform", lambda: _platform_check(roots, state["repository"], state["revision"]))
     check("python", lambda: _python_check(roots))
 
-    check("dependencies", lambda: check_installation(roots, state, checks["python"]))
+    check("dependencies", lambda: _check_installation(roots, state, checks["python"]))
     check("storage", lambda: private_storage(roots, repair=False))
     if checks["storage"]["status"] == "passed":
         check("snapshots", lambda: _snapshots(roots))

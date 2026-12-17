@@ -63,3 +63,25 @@ def check_registered_basket(workspace, project, collection, capsys):
     assert history["cycle_id"] == frozen["cycle_id"] and history["history_status"] == "no_recorded_trials"
     data_report(workspace, capsys, "revoke-etf-research", "--research-grant", key)
     assert installed_locate(project, collection, "--asset-count", "3").returncode != 0
+
+
+def test_paths_aliasing_forbidden_collection_are_rejected_before_candidates(tmp_path):
+    home = tmp_path / "ordinary-project"
+    home.mkdir()
+    child = home / "child"
+    child.mkdir()
+    private = home / "private"
+    private.mkdir(mode=0o700)
+    record_workspace(private)
+    other = tmp_path / "alias-to-home"
+    other.symlink_to(home, target_is_directory=True)
+    alias = home.with_name(home.name.upper())
+    aliases = [child / "..", other]
+    if alias.exists() and alias.samefile(home):
+        aliases.append(alias)
+    for scope in aliases:
+        refused = installed_locate(home, scope)
+        state = json.loads(refused.stdout)
+        assert refused.returncode == 1 and state["status"] == "failed"
+        assert "candidates" not in state and "resume_argv" not in state
+        assert "dedicated" in state["error"] or "symlinks" in state["error"]
