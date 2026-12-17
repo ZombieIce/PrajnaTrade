@@ -37,7 +37,8 @@ def audit_denial(event, args):
         path = Path(os.fsdecode(name)).absolute()
         if os.environ.get("PRAJNA_TEST_DENY_CYCLE_AND_RESULT") and event == "open" and (
                 path.parent == root / "daily_cycles" / "native-etf"
-                or path.parent == root.parent / "factor_studies" / "receipts"):
+                or path.parent == root.parent / "factor_studies" / "receipts"
+                or path.is_relative_to(Path(os.environ["PRAJNA_TEST_DENIAL_PORTFOLIO_REPORTS"]))):
             sys.stderr.write("Denied request attempted cycle or result open")
             os._exit(87)
         if not path.is_relative_to(root) or path == root:
@@ -77,6 +78,7 @@ def operator(tmp_path):
         current = dict(env)
         if forbid_cycle_and_result:
             current["PRAJNA_TEST_DENY_CYCLE_AND_RESULT"] = "1"
+            current["PRAJNA_TEST_DENIAL_PORTFOLIO_REPORTS"] = str(workspace / ".prajna/etf-portfolio-reports")
         if code != 0 or allowed is not None:
             current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
         if allowed is not None:
