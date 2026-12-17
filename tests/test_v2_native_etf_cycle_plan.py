@@ -16,7 +16,8 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
 def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None,
-                      closes=None, opens=None, fields=FIELDS, claim_overrides=None, invoke=None, dates=DATES):
+                      closes=None, opens=None, fields=FIELDS, claim_overrides=None, invoke=None, dates=DATES,
+                      evidence_sessions=10):
     """Produce actual independent single-ETF #225 captures and a recorded #355 release."""
     if invoke is None:
         def invoke(*args):
@@ -41,7 +42,7 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, a
                     continue
                 if i < anchor_delay and symbol == "518880" and field == "suspended":
                     continue
-                if i >= 10:
+                if i >= evidence_sessions:
                     continue  # A verified market calendar, not proof for protected decisions.
                 params = {}
                 if (i, symbol, field) == (3, "513300", "etf_close"):

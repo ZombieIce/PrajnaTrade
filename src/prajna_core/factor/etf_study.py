@@ -1,0 +1,196 @@
+"""Private descriptive fit from a frozen Development projection, without a strategy."""
+
+from collections import Counter
+from statistics import fmean
+
+from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.daily_package import package_instant
+from prajna_core.data.etf_research_cycles import native_etf_discovery
+from prajna_core.factor import fixed
+from prajna_core.factor.alignment import Cell
+from prajna_core.factor.definitions import BUILTINS
+from prajna_core.factor.etf_diagnostics import describe, diagnostic_policy
+from prajna_core.factor.expression import evaluate_projected_closes
+from prajna_core.factor.label_returns import LabelWindow
+from prajna_core.factor.registry import resume_study
+from prajna_core.market.pit import available_by, observed_signal_clock, observed_signal_cutoff
+from prajna_core.workspace.setup import owner_workspace_reference
+
+_HORIZONS = (1, 5, 20)
+_FIELDS = ["etf_close", "suspended"]
+
+
+def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnostics=None):
+    meta = view.metadata
+    selected, days = meta["selection"], meta["dev_calendar"]
+    if (meta["purpose"] != "historical_discovery" or meta["clock"] != observed_signal_clock()
+            or meta["data_kind"] != ("real" if personal else "synthetic")
+            or symbol not in selected["symbols"] or not set(_FIELDS) <= set(selected["fields"])
+            or end not in days):
+        raise ValueError("Expected a single authorized ETF and a historical Development fit session")
+    study = resume_study(roots, args.study)
+    resolved = study["resolution"]
+    if (resolved["namespace"] != "builtin" or resolved["factor"] != "etf_momentum"
+            or resolved["version"] != digest(BUILTINS["etf_momentum"])):
+        raise ValueError("Expected the pinned built-in etf_momentum study")
+    _, history, execution = fixed.calculation_plan(roots, study, None)
+    warmup = meta["warmup"][-(history - 1):]
+    selection = {"symbols": [symbol], "fields": _FIELDS, "start": warmup[0] if warmup else days[0], "end": end}
+    versioned = {} if diagnostics is None else {"diagnostics_policy": diagnostics}
+    return {
+        "scope": "fixed_etf_discovery", "schema": "etf-momentum-fit-v2" if diagnostics else "etf-momentum-fit-v1",
+        "purpose": "descriptive_close_fit", **versioned,
+        "decision_input": False, "decision_ready": False,
+        "formal_validation_eligible": False, "shadow_eligible": False, "price_basis": "unadjusted",
+        "workspace_ref": owner_workspace_reference(roots), "research_grant": research, "expires_at": expiry,
+        "name": args.name, "study_id": args.study, "factor": resolved["factor"], "version": resolved["version"],
+        "parameters": resolved["parameters"], "calculation_id": resolved["calculation_id"], "execution_id": execution,
+        **{k: meta[k] for k in ("data_kind", "cycle_id", "frozen_id", "build_id", "version_id", "dev_snapshot_id",
+                                "evidence_plan_id", "calendar_sha256", "clock")},
+        "selection": selection, "symbol": symbol, "warmup_used": len(warmup), "development_start": days[0],
+        "fit_at": observed_signal_cutoff(end, meta["clock"]).isoformat(), "fit_session": end,
+        "windows": list(_HORIZONS), **view.evidence(**selection),
+    }, resolved
+
+
+def _access(roots, args, research, expiry, personal):
+    fixed.live(expiry)
+    return native_etf_discovery(roots, args.name, args.cycle, research, allow_real_prices=personal,
+                                consumer_deadline=package_instant(expiry, "expires_at"))
+
+
+def authorize(roots, args):
+    if not args.diagnostics and (args.rolling_sessions is not None or args.rolling_min_pairs is not None):
+        raise ValueError("Rolling settings need explicit ETF diagnostics authorization")
+    diagnostics = diagnostic_policy(args.rolling_sessions, args.rolling_min_pairs) if args.diagnostics else None
+    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research) as view:
+        grant, _ = _plan(roots, args, view, research=args.research_grant, symbol=args.symbol,
+                         end=args.fit_session, expiry=args.expires_at, personal=args.personal_research,
+                         diagnostics=diagnostics)
+        key = fixed.record(roots, "etf_fits", grant, checkpoint=view.checkpoint)
+        return {**grant, "grant_id": key, "status": "authorized"}
+
+
+def _series(projection, resolved):
+    # #227 already admits each field at that session's own cutoff. Never compact gaps.
+    sessions = projection["warmup"] + projection["dev_calendar"]
+    rows = {(row["session"], row["field"]): row for row in projection["observations"]}
+    cells, status = [], []
+    for day in sessions:
+        halted = rows.get((day, "suspended"), {}).get("value")
+        row = rows.get((day, "etf_close"))
+        price = float(row["value"]) if row else None
+        state = "observed" if halted is False else "suspended" if halted else "missing"
+        if price is None or not 0 < price < float("inf"):
+            state = "missing"
+        status.append(state)
+        # The modeled cutoff admits the pair of price and status together.
+        # It never substitutes an L3 assumption for a publication timestamp.
+        cells.append(Cell(
+            asset=row["symbol"], field=row["field"], unit=row["unit"], basis="raw",
+            economic_at=row["effective_at"], available_at=row["release"]["upper"], usable_at=row["cutoff"],
+            lag_seconds=None, value=price, reason=None,
+        ) if state == "observed" else None)
+    closes = [c.value if c else None for c in cells]
+    decisions = evaluate_projected_closes(resolved, sessions, closes, status)
+    start = len(projection["warmup"])
+    return decisions[start:], cells[start:], status[start:]
+
+
+def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback):
+    """Matched event windows. No same-close fill, compounding or portfolio inference."""
+    positive, nonpositive, pairs = [], [], []
+    losses = Counter()
+    last = None
+    overlapping = 0
+    for index, row in enumerate(decisions):
+        exit_index = index + horizon
+        if exit_index >= total:
+            losses["clipped"] += 1
+        elif exit_index >= len(decisions):
+            losses["pending"] += 1
+        elif row["reason"]:
+            losses["signal:" + row["reason"]] += 1
+        elif status[exit_index] != "observed":
+            losses["exit:" + status[exit_index]] += 1
+        else:
+            # Same statistical close path as labels: no opening-status inference.
+            window = LabelWindow(cells[index], cells[exit_index], "tradable", "tradable")
+            outcome = window.measure({"metrics": ["raw"]}, [], None, None)["raw"]
+            if outcome["reason"]:
+                losses[outcome["reason"]] += 1
+                continue
+            if not available_by(outcome["mature_at"], fit_at):
+                losses["pending"] += 1
+                continue
+            sample = positive if row["value"] > 0 else nonpositive
+            sample.append(outcome["value"])
+            if diagnostics is not None:
+                pairs.append((index, row["value"], outcome["value"]))
+            overlapping += int(last is not None and index < last)
+            last = exit_index
+    matched = len(positive) + len(nonpositive)
+    study = {} if diagnostics is None else {
+        "diagnostics": describe(pairs, [row["session"] for row in decisions], horizon, lookback, diagnostics),
+    }
+    return {
+        **study,
+        "kind": "statistical", "path": "close_close",
+        "sessions": horizon, "matched": matched, "positive": len(positive), "nonpositive": len(nonpositive),
+        "positive_mean": fmean(positive) if positive else None,
+        "nonpositive_mean": fmean(nonpositive) if nonpositive else None,
+        "hold_mean": fmean(positive + nonpositive) if matched else None,
+        "timing_mean": fmean(positive + [0.0] * len(nonpositive)) if matched else None,
+        "overlapping": overlapping, "pending": losses.pop("pending", 0), "clipped": losses.pop("clipped", 0),
+        "losses": dict(losses),
+    }
+
+
+def evaluate(roots, args):
+    if args.verify is not None:
+        sha256_text(args.verify, "ETF fit receipt")
+    saved = fixed.lookup(roots, "etf_fits", args.grant)
+    fixed.check_workspace(roots, saved)
+    if (args.study, args.name, args.cycle) != (saved["study_id"], saved["name"], saved["cycle_id"]):
+        raise ValueError("ETF fit authorization mismatch")
+    research, expiry, personal = saved["research_grant"], saved["expires_at"], saved["data_kind"] == "real"
+    diagnostics = None
+    if saved["schema"] == "etf-momentum-fit-v2":
+        policy = saved["diagnostics_policy"]
+        diagnostics = diagnostic_policy(policy["rolling_sessions"], policy["rolling_min_pairs"])
+    with _access(roots, args, research, expiry, personal) as view:
+        grant, resolved = _plan(roots, args, view, research=research, symbol=saved["symbol"],
+                                end=saved["fit_session"], expiry=expiry, personal=personal, diagnostics=diagnostics)
+        if digest(grant) != args.grant:
+            raise ValueError("ETF fit authorization no longer matches this projection")
+        projection = view.observations(**grant["selection"])
+        decisions, cells, status = _series(projection, resolved)
+        total = len(view.metadata["dev_calendar"])
+        fit_at = package_instant(grant["fit_at"], "fit_at")
+        lookback = grant["parameters"]["days"]
+        horizons = [_window(h, decisions, cells, status, total, fit_at, diagnostics, lookback) for h in _HORIZONS]
+        result = {
+            **grant, "schema": "etf-momentum-report-v2" if diagnostics is not None else "etf-momentum-report-v1",
+            "grant_id": args.grant,
+            "status": "computed" if any(w["matched"] for w in horizons) else "insufficient_sample",
+            "development_sessions": len(decisions), "decision_series_id": digest(decisions),
+            "signal_losses": dict(Counter(r["reason"] for r in decisions if r["reason"])),
+            "evidence_gaps": dict(Counter(g["reason"] for g in projection["gaps"])),
+            "contains_l3_evidence": any(r["grade"] == "L3" for r in projection["observations"]),
+            "executable_open": {"value": None, "reason": "opening_execution_evidence_unavailable"},
+            "comparison": "matched_close_windows: positive_momentum_else_cash_zero_vs_always_hold",
+            "limitations": ["descriptive_only", "overlapping_windows_not_independent", "not_executable",
+                            "no_costs_or_dividends", "not_proof_of_original_release_or_significance"],
+            "horizons": horizons,
+        }
+        if args.verify is None:
+            key = fixed.record(roots, "receipts", result, checkpoint=view.checkpoint)
+        else:
+            # Recompute first; never open a receipt from a different scope or
+            # repair a missing/damaged archive as a side effect of verification.
+            key = digest(result)
+            view.checkpoint()
+            if key != args.verify or fixed.lookup(roots, "receipts", key) != result:
+                raise ValueError("ETF study receipt mismatch")
+        view.checkpoint()
+        return {**result, "receipt_id": key}

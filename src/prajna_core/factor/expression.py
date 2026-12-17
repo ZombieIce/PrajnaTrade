@@ -144,6 +144,12 @@ def _evaluate(plan, sample, status):
             for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
 
 
+def evaluate_projected_closes(resolution, sessions, closes, status):
+    """Use the same causal evaluator on authorized native columns, not a synthetic sample."""
+    plan = expression_preview(resolution)["plan"]
+    return _evaluate(plan, {"sessions": sessions, "fields": {"etf_close": closes}}, status)
+
+
 def _compile(resolution, nodes, indices, roots, inputs):
     definition = resolution["definition"]
     for field, spec in definition["inputs"].items():

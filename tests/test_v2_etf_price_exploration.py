@@ -21,13 +21,13 @@ PUBLICATION = {"etf_handoff_version": "a" * 64}
 
 
 @pytest.fixture
-def operator_source(tmp_path, monkeypatch):
+def operator_source(tmp_path, monkeypatch, request):
     """Simulate ONLY the operator source boundary. No SDK, production lake or signed packet."""
     record_workspace(tmp_path)
     market_lake(tmp_path / "PrajnaData", create=True)
     plan = {
         "data_kind": "real", "archive_reference": "mock-personal-research",
-        "interval": {"start": START, "end": END}, "etf_symbols": list(FUNDS),
+        "interval": {"start": START, "end": END}, "etf_symbols": list(getattr(request, "param", FUNDS)),
         "versions": ["b" * 64], "field_references": [
             {"version_id": "b" * 64, "receipt_id": "c" * 64, "field_evidence_id": "d" * 64},
         ],
@@ -77,6 +77,7 @@ def daily_headers(operator_source, tmp_path, monkeypatch):
     from prajna_core.data.daily_package import daily_units
 
     stored, headers, receipts = operator_source
+    symbols = stored["plan"]["etf_symbols"]
     version, = stored["plan"]["versions"]
     parts, cells = [], []
     received = "2025-01-07T10:05:00+08:00"
@@ -84,7 +85,7 @@ def daily_headers(operator_source, tmp_path, monkeypatch):
     units = daily_units({"etf"})
     for day in SESSIONS:
         for table, values in (("daily", {"open": "10", "close": "12"}), ("status", {"suspended": False})):
-            rows = [{"symbol": s, "date": day, "available_at": received, **values} for s in FUNDS]
+            rows = [{"symbol": s, "date": day, "available_at": received, **values} for s in symbols]
             buffer = pa.BufferOutputStream()
             pq.write_table(pa.Table.from_pylist(rows), buffer)
             data = buffer.getvalue().to_pybytes()
@@ -95,8 +96,8 @@ def daily_headers(operator_source, tmp_path, monkeypatch):
                 path = root / fingerprint
                 path.write_bytes(data)
                 path.chmod(0o600)
-            parts.append({"table": table, "date": day, "count": 3, "sha256": fingerprint})
-            for symbol in FUNDS:
+            parts.append({"table": table, "date": day, "count": len(symbols), "sha256": fingerprint})
+            for symbol in symbols:
                 for col, value in values.items():
                     field = f"etf_{col}" if table == "daily" else col
                     clock = "09:30" if col == "open" else "15:00"
@@ -112,11 +113,11 @@ def daily_headers(operator_source, tmp_path, monkeypatch):
     source = {"data_kind": "real", "source": "baostock-public-daily", "license": license_info}
     headers[version] = {
         **source, "partitions": parts, "interval": stored["plan"]["interval"],
-        "acquisition": {"plan": {"asset": "etf", "profile": "minimal", "codes": ["sh." + s for s in FUNDS]}},
+        "acquisition": {"plan": {"asset": "etf", "profile": "minimal", "codes": ["sh." + s for s in symbols]}},
     }
     stored["exchange_sessions"] = SESSIONS
     stored["shards"] = [{"version_id": version, "securities": {
-        symbol: {"listing": START, "delisting": None} for symbol in FUNDS
+        symbol: {"listing": START, "delisting": None} for symbol in symbols
     }}]
     receipts[version] = {
         "field_evidence": {**source, "clock": observed_signal_clock(), "cells": cells},

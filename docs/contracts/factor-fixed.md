@@ -185,3 +185,112 @@ native macOS isolation available, `pytest -q tests/test_v2_factor_fixed.py
 -m isolation`. These include archive and I/O guards, purpose separation,
 late benchmark/asset status and version replay. Downstream dynamic
 composition and engineering handoff remain separate (#256, #356).
+
+## Standalone ETF momentum (#393)
+
+Separate from the synthetic-only, strategy-bound commands above. This
+operator study requires **no Strategy Package**. Use the installed
+`prajna-factor` in the private workspace that owns an already authorized,
+frozen historical Discovery cycle. Do not start a new cycle to obtain a
+longer window. No network or data acquisition. Obtain separate permission
+for private personal research before using the real lane.
+
+Example (Bash): set `ws`, `name`, `cycle`, `research_grant`, `symbol` (one
+authorized ETF), `fit_session` (an actual Development date), and `expiry`
+(a future offset timestamp) from the private operator context. For synthetic
+engineering fixtures only, **omit** `--personal-research`. Neither mode
+accepts the other kind of data.
+
+```bash
+set -eu -o pipefail
+get() { python -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+factor() { local cmd=$1; shift; prajna-factor "$cmd" --workspace "$ws" "$@"; }
+study=$(factor start --scope builtin --factor etf_momentum --parameters '{"days":20}' | get study_id)
+pin=(--study "$study" --name "$name" --cycle "$cycle")
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" --personal-research | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+- `start` pins the built-in definition and positive trading-session lag
+  `days` only. A new parameter requires a new pin and independent fit
+  grant. `authorize-etf-fit` binds the owner, source authority, version,
+  Build, cycle, Development projection, signal plan, selection and cutoff
+  using metadata only. The owner grant alone cannot run a fit.
+- `study-etf` checks current authority before reading the selected ETF's
+  unadjusted close and suspension status. Use only the required tail of
+  frozen warmup and Development through the fit session. Keep gaps on
+  the original exchange calendar. Momentum at D is close(D) / close(D−days)
+  − 1, using only observations admitted at each day's Shanghai 15:31
+  cutoff. A personal L3 daily assumption is **not** an original release
+  time, actual system receipt or opening tradeability proof.
+- For h = 1, 5, 20, compare **statistical** raw close(D+h) / close(D) − 1
+  over the same matched event windows. Report positive and nonpositive
+  signal counts and means. `hold_mean` always holds in those windows;
+  `timing_mean` counts zero cash return only on matched nonpositive
+  signals. Empty means are null; no matched horizons is
+  `insufficient_sample`. No dividends or costs, no executable fills,
+  continuous account returns, significance claim or strategy selection.
+  Next-open execution evidence is unavailable, never filled from closes.
+- Per horizon, `matched + pending + clipped + sum(losses)` equals observed
+  Development session count. First exclude exits outside Development
+  (clipped), then beyond fit (pending), unavailable signals and missing
+  exits. `overlapping` counts matched starts before the preceding matched
+  exit. Do not treat the observations as independent. Overall signal and
+  field-gap counts are separate diagnostics, not additional deductions.
+- Keep IDs and output private. Only aggregate diagnostics and identity
+  fingerprints are archived, not source rows. `--verify` rechecks the same
+  grant, recomputes and compares the sealed receipt; no repair, refresh
+  or cached grant. Revocation, expiry, changed evidence and mismatches
+  block reuse. No Formal Validation, Shadow or #273 acceptance implied.
+
+### Single-ETF time-series diagnostics
+
+To add diagnostics, explicitly request `--diagnostics` on
+`authorize-etf-fit` (not on evaluation). The fit pins
+`--rolling-sessions` (default 60) and `--rolling-min-pairs` (default
+20), with 3 ≤ minimum ≤ window ≤ 252. Changing either value needs a
+separate fit. Without that flag the version-1 authorization and receipt
+are unchanged, and existing version-1 receipts still verify.
+
+Each horizon's diagnostics uses exactly the existing matched statistical
+pairs: continuous momentum at D and raw close(D+h)/close(D) − 1. Pearson
+is ordinary correlation; Spearman correlates average ranks, including
+ties. Report the number of actual usable pairs (`effective_pairs`), not
+an estimate of independent sample size. Fewer than three pairs, constant
+signal or constant return yields null and a reason. These are **time-series
+associations of one ETF**, not cross-sectional IC/ICIR, predictive proof
+or an execution label. Neither timings nor returns are changed.
+
+A separate non-overlap contrast starts at the **first frozen Development
+session** and keeps every h-th candidate decision slot. An unavailable
+pair stays omitted; do not slide the anchor or pick a better phase. Its
+return intervals do not overlap, but momentum windows can still overlap,
+and returns may be serially dependent. Report the smaller paired count
+and the same two associations rather than claiming independent draws.
+
+Rolling windows advance one exchange session at a time, across a fixed
+number of slots including gaps, with observations indexed by their
+**label exit session**. Only outcomes matured by that window's end can
+contribute. Report per-window count, associations and null reasons;
+positive fraction means strictly positive coefficients divided by defined
+coefficients separately for Pearson and Spearman. It is null when there
+are no defined windows. No prices or row-level matched returns are printed;
+a pair identity binds the dates, signals and labels for private replay.
+
+Uncertainty uses moving-block percentile bootstrap, not an IID confidence
+formula. At horizon h the block length is max(5, 2h, lookback+h) sessions
+to cover the dependence induced by the momentum and label windows. Sample
+overlapping, contiguous blocks from the original candidate decision axis,
+with replacement and without wrapping, truncating back to that axis's
+length. Missing slots remain in the blocks. Use seed 741935+h and 399
+replicates. Require at least 32 usable pairs and eight aligned full
+blocks that each have at least half their pairs present (round up).
+The 95% percentile interval needs at least 360 defined replicates with
+at least 32 pairs each, or is null with the reason recorded. Finite blocks
+cannot account for every dependence, and this is a descriptive interval,
+not a significance or trading decision. Reproducibility uses the stored
+policy and the same installed, locked toolchain and frozen projection.
+`study-etf --verify` independently recomputes before comparing the sealed
+receipt. Neither diagnostics nor verification grants additional data rights.
