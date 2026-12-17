@@ -59,10 +59,13 @@ def test_installed_external_python_preview_run_and_restore(  # noqa: F811
         ready = data_report(tmp_path, capsys, "prepare", "--strategy", "external_mix")
         assert ready["status"] == "ready"
     grant = synthetic_grant
+    # Opt-in manual reproduction may run on a busy Mac. CI/default CLI
+    # timeouts and production worker limits are not changed.
+    deadline = 180 if prepared else 60
 
     def invoke(verb, *args):
         return operator("etf", verb, "--name", "custom", "--research-grant", grant,
-                        *args, program="prajna-discovery")
+                        *args, program="prajna-discovery", timeout_seconds=deadline)
 
     args = ("--strategy", "external_mix", "--warmup", "6")
     plan = invoke("preview", *args)
@@ -81,7 +84,8 @@ def test_installed_external_python_preview_run_and_restore(  # noqa: F811
     active.write_text(json.dumps(state))
 
     def continued(verb, *values, code=0):
-        return operator("etf", verb, "--symbols", *THREE, *values, program="prajna-discovery", code=code)
+        return operator("etf", verb, "--symbols", *THREE, *values, program="prajna-discovery", code=code,
+                        timeout_seconds=deadline)
 
     parameters = ("--parameters", '{"window":6,"frequency":"quarterly"}')
     assert continued("resume", "--run", "mixed") == report

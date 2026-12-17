@@ -119,7 +119,8 @@ def _plan(roots, args):
     if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
         raise TrialError("Use a lower-case strategy ID")
     schedule = preview_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
-                                     warmup=args.warmup, inherit_cycle=args.inherit_cycle)
+                                     warmup=args.warmup, inherit_cycle=args.inherit_cycle,
+                                     renew_from=getattr(args, "renew_from", None))
     if schedule["status"] == "partial":
         return schedule, None
     if schedule["status"] != "planned":
@@ -171,8 +172,10 @@ def _plan(roots, args):
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
                                    "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
+    renewal = getattr(args, "renew_from", None)
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
-                                 "requested_warmup": args.warmup})
+                                 "requested_warmup": args.warmup,
+                                 **({"renew_from": renewal} if renewal is not None else {})})
     return plan, package
 
 
@@ -285,26 +288,25 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
 def _study_choice(roots, row, record):
     from prajna_core.data.etf_trial_identity import recorded_identity
 
-    key, name, cycle, _, bound = row
+    key, name, cycle, _, _ = row
     strategies = set()
-    if bound:
-        # Strategy labels are read only from grant-bound original receipts,
-        # not guessed from a folder name, newest result, or local Python.
-        try:
-            with _portfolio_view(roots, name, cycle, key) as (view, _meta, _selection, binding):
-                for trial in _trial_names(roots, cycle):
-                    try:
-                        identity = recorded_identity(
-                            reports.restore(reports.trial_path(roots, cycle, trial), binding, view.checkpoint)
-                        )
-                        if not isinstance(identity["strategy_id"], str) or not isinstance(identity["label"], str):
-                            continue
-                        strategies.add((identity["strategy_id"], identity["label"], *identity["scored"]))
-                    except (ValueError, OSError, KeyError, TypeError):
+    # Strategy labels are read only from grant-bound original receipts,
+    # not guessed from a folder name, newest result, or local Python.
+    try:
+        with _portfolio_view(roots, name, cycle, key) as (view, _meta, _selection, binding):
+            for trial in _trial_names(roots, cycle):
+                try:
+                    identity = recorded_identity(
+                        reports.restore(reports.trial_path(roots, cycle, trial), binding, view.checkpoint)
+                    )
+                    if not isinstance(identity["strategy_id"], str) or not isinstance(identity["label"], str):
                         continue
-                view.checkpoint()
-        except (ValueError, OSError, KeyError, TypeError):
-            return None
+                    strategies.add((identity["strategy_id"], identity["label"], *identity["scored"]))
+                except (ValueError, OSError, KeyError, TypeError):
+                    continue
+            view.checkpoint()
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
     days = record["development"]
     return {
         "study": record["name"],
@@ -370,11 +372,13 @@ def _recover(roots, args):
                 bound, renewals = candidates.setdefault(record["frozen_id"], (set(), {}))
                 if prior["grant_id"] == key:
                     bound.add((key, record["name"], cycle, prior.get("inherit_cycle"), True))
-                elif not restoring and owner == current_owner and "inherit_cycle" not in prior:
-                    if args.name is not None:
-                        # An explicit name cannot be redirected from a revoked
-                        # study to another binding of the same basket.
+                elif not restoring and args.cycle is None and owner == current_owner and "inherit_cycle" not in prior:
+                    try:
                         verify_prior_grant(roots, prior["grant_id"], prior["workspace_ref"], access.grant)
+                    except (ValueError, OSError, KeyError, TypeError):
+                        # A revoked or damaged historical grant is not a
+                        # renewal candidate and cannot displace a live binding.
+                        continue
                     proposed = (key, "portfolio_" + digest(key)[:16], cycle, None, False)
                     # Several independently valid grants with the same exact
                     # scope and prior cut are not separate studies.
@@ -382,6 +386,9 @@ def _recover(roots, args):
     # Never substitute a different grant for restoring a saved result.
     matches = [row for bound, renewals in candidates.values() for row in bound or renewals.values()]
     if len(matches) > 1:
+        if any(not row[4] for row in matches):
+            raise TrialError("Multiple historical ETF cuts could match the current scope but are not bound "
+                             "to its grant. Narrow by study name or basket; no cut was selected.")
         verified = [(row, _study_choice(roots, row, cycles[row[2]])) for row in sorted(matches, key=lambda r: (r[1], r[2]))]
         choices = [choice for _, choice in verified if choice is not None]
         if len(choices) > 1:
@@ -395,7 +402,9 @@ def _recover(roots, args):
                              "The original cut must be verified; no new split was created.")
         raise TrialError("No current matching local ETF permission. Verify the original owner's grant, "
                          "its expiry and revocation status.")
-    args.research_grant, args.name, args.cycle, original, _ = matches[0]
+    args.research_grant, args.name, args.cycle, original, bound = matches[0]
+    if not bound:
+        args.renew_from = args.cycle
     if not restoring:
         # Pass only an existing binding's proof through the ordinary
         # inheritance checks. Automatic recovery never creates the binding.
@@ -427,7 +436,8 @@ def dispatch(args):
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", args.run):
             raise TrialError("Use a distinct lower-case trial name")
         prepared = prepare_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
-                                         warmup=args.warmup, inherit_cycle=args.inherit_cycle)
+                                         warmup=args.warmup, inherit_cycle=args.inherit_cycle,
+                                         renew_from=getattr(args, "renew_from", None))
         if prepared["status"] == "partial":
             print(canonical_json(prepared))
             return 3

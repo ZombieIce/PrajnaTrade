@@ -301,3 +301,54 @@ def test_legacy_upgrade_recovers_original_grant_without_backfill(tmp_path, capsy
     operator("revoke-etf-research", "--research-grant", original)
     operator("etf", "resume", **options, code=2)
     operator(*preview, **options, code=2)
+
+
+def test_named_renewal_pins_older_original_instead_of_newest_alias(tmp_path, capsys, platform, monkeypatch, operator):
+    from datetime import UTC, datetime, timedelta
+
+    from test_v2_etf_prepare import PRICES
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    from prajna_core.data import etf_research_grants
+
+    assert initialize(tmp_path, platform).returncode == 0
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+
+    class LastWeek:
+        @staticmethod
+        def now(zone):
+            return datetime.now(zone) - timedelta(days=7)
+
+    expired = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    with monkeypatch.context() as clock:
+        clock.setattr(etf_research_grants, "datetime", LastWeek)
+        keyed = []
+        for name in ("older", "newer"):
+            key = data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES, expires=expired))["grant_id"]
+            build = data_report(tmp_path, capsys, *registration(key, PRICES))["build_id"]
+            cut = data_report(tmp_path, capsys, *cycle_args(build, key, name=name, warmup=0))
+            keyed.append((cut, key))
+    (older, _), (newer, revoked) = keyed
+    assert older["cycle_id"] != newer["cycle_id"] and older["frozen_id"] == newer["frozen_id"]
+    data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", revoked)
+    data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))
+    options = dict(program="prajna-discovery", allowed=set())
+    preview = ("etf", "preview", "--strategy", "mix", "--template", "permanent", "--warmup", "2")
+    plan = operator(*preview, "--name", "older", **options)
+    assert plan["development"] == older["development"][2:]
+    operator(*preview, "--name", "newer", **options, code=2)
+    operator(*preview, "--cycle", older["cycle_id"], **options, code=2)
+
+    from prajna_core.data.etf_prepare import prepare_etf_discovery
+    from prajna_core.workspace.roots import resolve_workspace
+
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    active = data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
+    # This independently proven new-generation binding intentionally uses
+    # the same study name as the revoked older-generation alias.
+    continued = prepare_etf_discovery(resolve_workspace(tmp_path), name="newer", research_grant=active,
+                                      warmup=2, renew_from=older["cycle_id"])
+    assert continued["frozen_id"] == older["frozen_id"]
+    assert operator(*preview, "--name", "newer", **options)["name"] == "newer"
+    assert operator("etf", "resume", "--name", "newer", **options)["cycle_id"] == continued["cycle_id"]

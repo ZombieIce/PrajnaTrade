@@ -165,8 +165,10 @@ def _verify_inheritance(access, record, records, protected):
     return access
 
 
-def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
+def _exact_renewal(access, auth, records, protected, *, allow_upgrade, renew_from=None):
     if "inherit_cycle" in auth:
+        if renew_from is not None:
+            raise CycleProtectionError("An inherited ETF cut requires its exact original binding")
         return None
     owners = {auth["workspace_ref"]}
     if allow_upgrade and records and auth["purpose"] == "historical_discovery":
@@ -178,11 +180,14 @@ def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
         owners.update(lineage)
     exact = auth.keys() - {"build_id", "grant_id", "warmup_sessions", "workspace_ref"}
     previous = next((r for r in reversed(records) if r["data_kind"] == access.grant["data_kind"]
+                     and (renew_from is None or r["cycle_id"] == renew_from)
                      and r["authorization"]["workspace_ref"] in owners
                      and r["authorization"]["grant_id"] != access.key
                      and set(r["authorization"]) == set(auth)
                      and all(r["authorization"][k] == auth[k] for k in exact)), None)
     if previous is None:
+        if renew_from is not None:
+            raise CycleProtectionError("The selected ETF renewal source could not be verified")
         # Don't use an unverified match as evidence that the cut is new.
         if access.portfolio and previous_overlap_owners(access.roots) is None and any(
             r["data_kind"] == access.grant["data_kind"] and set(r["authorization"]) == set(auth)
@@ -218,10 +223,10 @@ def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
     return previous, _with_boundary_authority(access, source)
 
 
-def _new_cycle_plan(access, auth, records, protected, *, allow_renewal):
+def _new_cycle_plan(access, auth, records, protected, *, allow_renewal, renew_from=None):
     if access.portfolio and auth["workspace_ref"] != owner_workspace_reference(access.roots):
         raise CycleProtectionError("A prior ETF grant can only reopen its original frozen study")
-    renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal)
+    renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal, renew_from=renew_from)
     if renewed is not None:
         previous, access = renewed
         original_warmup = len(previous["warmup"])
@@ -417,7 +422,7 @@ def _cycle_report(record):
     }
 
 
-def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None):
+def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None):
     """Authenticate a proposed reference without publishing a Build or opening price objects."""
     _check_name(name)
     selected = access.selection(access.grant["selection"], **selected)
@@ -437,6 +442,11 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
         existing = same or next((r for r in records if r["authorization"]["build_id"] == auth["build_id"]
                                  and r["authorization"]["selection"] == selected), None)
         if existing is not None:
+            if renew_from is not None:
+                source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
+                                                renew_from=renew_from)
+                if source["frozen_id"] != existing["frozen_id"]:
+                    raise CycleProtectionError("The existing reference differs from the selected ETF cut")
             if existing["authorization"] != {**auth, "warmup_sessions": len(existing["warmup"])}:
                 raise ResearchBuildError("ETF cycle name is already frozen")
             _protect(existing["warmup"] + existing["development"], protected)
@@ -449,7 +459,9 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
                 **_overlap_summary(access.roots, records, existing, portfolio=access.portfolio),
                 "build_id": auth["build_id"], "status": "planned", "coverage": coverage,
             }, access.checkpoint)
-        access, auth, schedule, renewal = _new_cycle_plan(access, auth, records, protected, allow_renewal=True)
+        access, auth, schedule, renewal = _new_cycle_plan(
+            access, auth, records, protected, allow_renewal=True, renew_from=renew_from,
+        )
         if schedule["status"] != "planned":
             access.checkpoint()
             return schedule, access.checkpoint
@@ -463,7 +475,8 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
         }, access.checkpoint)
 
 
-def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None, portfolio=False):
+def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None, portfolio=False,
+                            renew_from=None):
     _check_name(args.name)
     warmup = 0 if args.warmup is None else args.warmup
     if warmup < 0 or args.signal_cutoff not in (None, "15:31"):
@@ -487,6 +500,11 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             raise ResearchBuildError("ETF cycle name is already frozen")
         alias = same_name or next((r for r in records if r["authorization"] == auth), None)
         if alias is not None:
+            if renew_from is not None:
+                source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
+                                                renew_from=renew_from)
+                if source["frozen_id"] != alias["frozen_id"]:
+                    raise CycleProtectionError("The existing reference differs from the selected ETF cut")
             _protect(alias["warmup"] + alias["development"], protected)
             if reuse_alias or same_name is None:
                 _require_boundary_source(access, auth, records[:records.index(alias)], reopening=access.portfolio)
@@ -499,7 +517,9 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
             _protect_new(roots.data, schedule, records, legacy)
         else:
-            access, auth, schedule, _ = _new_cycle_plan(access, auth, records, protected, allow_renewal=reuse_alias)
+            access, auth, schedule, _ = _new_cycle_plan(
+                access, auth, records, protected, allow_renewal=reuse_alias, renew_from=renew_from,
+            )
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}

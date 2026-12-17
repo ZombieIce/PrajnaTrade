@@ -91,4 +91,5 @@ modules in the isolated worker. On an already prepared synthetic environment,
 the same candidate completed, produced simulated fills, and restored an
 identical report even after moving its external source; a new preview then
 refused to run. Cold timing remains an open performance observation; this is
-not a new CI gate and no timeout/permission/production code was changed.
+not a new CI gate. The prepared diagnostic allows a longer outer process
+deadline on busy Macs without changing the default test or worker timeout.
