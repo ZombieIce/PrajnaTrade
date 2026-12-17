@@ -1154,17 +1154,21 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(t
                 with pytest.raises(ValueError, match="(?i)expired|revoked"):
                     view.observations()
         with monkeypatch.context() as timing:
+            reached = []
+
             def private_report_after_source_expiry(path, binding, checkpoint):
                 checkpoint()
+                reached.append(path.name)
                 timing.setattr(etf_research_grants, "datetime", LateClock)
                 return {"status": "completed", "marker": "private-test-report"}
 
             timing.setattr(etf_research_reports, "restore", private_report_after_source_expiry)
             assert discovery_main([
-                "etf", "resume", "--workspace", str(tmp_path), "--name", result["name"],
+                "etf", "--workspace", str(tmp_path), "resume", "--name", result["name"],
                 "--cycle", result["cycle_id"], "--research-grant", key, "--run", "closed",
             ]) == 2
             captured = json.loads(capsys.readouterr().out)
+            assert reached == ["closed"]
             assert captured["status"] == "blocked" and set(captured) == {"status", "stage", "error"}
     projected = data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
                             "--research-grant", key, "--start", sessions[133], "--end", sessions[133])
