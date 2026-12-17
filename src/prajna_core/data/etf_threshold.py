@@ -45,7 +45,7 @@ def _timely(row, cutoff):
 
 
 @dataclass(frozen=True, kw_only=True)
-class _FixedPanel(ObservedPanel):
+class FixedPanel(ObservedPanel):
     """Admit raw closes only; openings never depend on future bars."""
 
     evidence: dict
@@ -142,7 +142,7 @@ def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=()):
             evidence[day, symbol] = {"date": day, "symbol": symbol, "reason": reason,
                                       "open": _proof(opening), **proof}
             bars[day, symbol] = {"open": price, "close": nav_close, "signal_eligible": bool(nav_close and active)}
-    return _FixedPanel(projection["dev_calendar"], symbols, bars, {}, evidence=evidence,
+    return FixedPanel(projection["dev_calendar"], symbols, bars, {}, evidence=evidence,
                        modeled=modeled, prehistory=tuple(prehistory))
 
 

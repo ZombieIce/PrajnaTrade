@@ -474,3 +474,27 @@ def test_exact_band_cash_books_each_actual_retry_fill_once():
     assert ledger["equity_curve"][2]["cash"] == pytest.approx(1005)
     assert ledger["equity_curve"][2]["shares"] == dict.fromkeys(FUNDS, 1000)
     assert not [s for s in ledger["signals"] if s["date"] == DAYS[2]]
+
+
+def halt(data, symbol, day):
+    cell(data, symbol, day, "suspended")["value"] = True
+    for field in ("etf_open", "etf_close"):
+        data["observations"].remove(cell(data, symbol, day, field))
+
+
+@pytest.mark.isolation
+@MACOS
+def test_halted_held_fund_retains_value_but_cannot_fund_other_legs():
+    data = projection()
+    symbol = FUNDS[0]
+    halt(data, symbol, DAYS[2])
+    halt(data, symbol, DAYS[3])
+    report = execute(data, preview_portfolio_package("held", FUNDS))
+    for variant in ("candidate", "benchmark", "buy_hold"):
+        ledger = report[variant]
+        for day in ledger["equity_curve"][2:4]:
+            assert day["nav"] == 40_000
+            assert day["valuation_flags"] == {symbol: "confirmed_halt"}
+        assert ledger["equity_curve"][4]["valuation_flags"] == {}
+        assert [f for f in ledger["fills"] if f["date"] in DAYS[2:4]] == []
+        assert ledger["settled"]

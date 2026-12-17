@@ -9,8 +9,8 @@ from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
 from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
-from prajna_core.data.etf_threshold import daily_panel
 from prajna_core.data.etf_threshold_model import L3_OPEN
+from prajna_core.data.etf_valuation import portfolio_panel
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.defaults import default_benchmark
@@ -57,8 +57,8 @@ def _prepare(projection, package, params, score_start):
                                                     history_requirements={"bars": count}))
     if count > len(history):
         raise ValueError("Insufficient fixed warmup for this window; do not move the split")
-    panel = daily_panel({**projection, "dev_calendar": days[start:]}, prehistory=history,
-                        symbols=symbols, modeled=projection["data_kind"] == "real")
+    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history,
+                        symbols=symbols)
     return package, panel, count
 
 
@@ -201,6 +201,12 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
             row.update(execution_basis=L3_OPEN, status_at_open="unknown")
     curve = [{k: p[k] for k in ("date", "nav", "cash", "shares", "valuation_gaps")}
              for p in result["equity_curve"]]
+    issues = []
+    for day in curve:
+        day["valuation_flags"] = panel.flags.get(day["date"], {})
+        for symbol, reason in day["valuation_flags"].items():
+            issues.append({"session": day["date"], "symbol": symbol, "reason": reason,
+                           "held": bool(day["shares"][symbol])})
     metrics = _metrics(curve, fills, options["initial_cash"])
     complete = bool(attempts and attempts[-1]["batch_complete"])
     if not fills and not complete:
@@ -209,7 +215,7 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
     settled = complete and metrics["raw_price_return"] is not None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
-        "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
+        "valuation_issues": issues, "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
         "execution_state": {"paused": exhausted, "retry_limit": _MAX_RETRIES},
         **{k: result[k] for k in ("signals", "order_attempts", "fills", "strategy_state")},
     }
@@ -234,7 +240,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
     identity = digest({
-        "model": "native-etf-portfolio-v3", "execution": OBSERVED_EXECUTION,
+        "model": "native-etf-portfolio-v4", "execution": OBSERVED_EXECUTION,
         "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })
