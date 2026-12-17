@@ -2,6 +2,8 @@
 
 [English](README.md) | 简体中文
 
+**[先查现有功能与使用边界](docs/CAPABILITIES.md)** · 按研究任务找入口、真实验收范围和剩余缺口。个人 ETF 历史与通用策略包的取数方式分别见清单第 2 节。
+
 **面向个人投资的多策略量化研究与模拟管理平台**
 
 基于 **ML4T + a-stock-data + Prajna Core** 构建——将 Agent 自主研究转化为可验证、可积累的策略与知识资产。只做研究与模拟跟踪，不向券商下单。
@@ -37,10 +39,18 @@
 ### 定义日频策略
 
 按 [prajna-define](.github/skills/prajna-define/SKILL.md#configuration) 预览资产池、生效配置及来源，确认后才创建外部策略包。
-新策略默认使用 `observed_union`，自动获取历史；单标的默认买入持有，多标的默认全池月度等权。基准不约束策略代码的调仓时机，起始策略只持现金。
+通用策略包的新策略默认使用 `observed_union`，自动获取历史；单标的默认买入持有，多标的默认全池月度等权。基准不约束策略代码的调仓时机，起始策略只持现金。
 初始资金 100 万元，单边手续费和滑点各 5 bps。逐项采用本次请求、策略、工作区、平台中最先设置的值，显式零费率有效。
 
-## 演进路线
+### ETF 组合研究预览（P0）
+
+进入[固定版本的研究工作区](docs/workspace-setup.md)，用 `prajna-setup verify --require-isolation`
+核对环境。从 [Discovery 的组合流程](.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)
+开始，使用 `prajna-discovery etf --help`。与上面的通用初始包不同：组合预览默认 100 万元，
+单边佣金万一、最低零，滑点万二，印花税零。未复权价格代理不含分红，不代表真实成交。
+[#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 记录新版 M1/M2，工程测试不等于用户验收。
+
+## 历史演进路线（非当前排期）
 
 - **Phase 0：** `src/prajna_core/` 骨架与依赖墙守卫、ML4T 合成对账验收、`a-stock-data` 与 Shadow 评估、知识库开源调研
 - **Phase 1：** Batch-1 契约、`a-stock-data` 确定性同步、单次 70/30 隔离切片、外部策略包加载与可信 `E3/E4` 脱敏闸门

@@ -1,6 +1,6 @@
 ---
 name: prajna-discovery
-description: Run V2 Discovery on materialized Discovery data, route research to native ML4T skills, and prepare a frozen submission for Formal trailing Validation.
+description: Preview, run, compare or resume ETF portfolio research (永久组合、全天候、风险平价、季度调仓), run V2 Discovery, or prepare an eligible frozen submission.
 ---
 
 # V2 Discovery
@@ -12,7 +12,8 @@ description: Run V2 Discovery on materialized Discovery data, route research to 
 Use the [V2 contracts](../../../docs/contracts/README.md). This skill owns V2
 Discovery only. Never route V2 to V1 Campaigns, partitions or `round detail`.
 Use the [active workspace environment](../../../docs/workspace-setup.md#explicit-release-upgrade-215).
-To resume work, first locate completed variants with `prajna-discovery runs --strategy etf_daily`
+For ETF portfolios follow [ETF portfolio preview](#etf-portfolio-preview).
+For other strategies, first locate completed variants with `prajna-discovery runs --strategy etf_daily`
 and pending scans with `prajna-discovery progress --batches`. Replace the example
 strategy ID with the user's. Do not resync, open a new cycle or run Validation
 just to locate prior results. If the command is missing, check the active pin
@@ -330,3 +331,55 @@ the workload or set the relevant operator budget, for example
 from the authorized start with the same lock. Never broaden data access,
 skip isolation or change a frozen lock to fix a timeout. See the
 [worker budget fields](../../../docs/contracts/strategy-compute.md#one-restricted-process-per-independent-replay).
+
+
+## ETF portfolio preview
+
+当用户说“研究永久组合”“加两只 ETF 比较风险平价”或“接着上次调参”时，优先走这一条。
+在外部工作区核对 `prajna-setup verify --require-isolation` 和 `prajna-discovery etf --help`。
+命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
+
+1. **先恢复。** 有周期和研究许可时先用下方 `resume`，不执行策略或重取行情。
+   找不到精确引用时核对本机操作者记录；有歧义只问选哪个研究，不猜最新。
+   不要把旧的 `etf-thresholds` 价格涨跌阈值替代权重偏离。
+2. **核实数据。** 按用户声明或 [Universe](../prajna-universe/SKILL.md) 固定版本核对代码。
+   交 [Data](../prajna-data/SKILL.md) 优先复用本机固定版本，仅在明确许可内补缺。
+   需要同一篮子下 `etf_close`、`etf_open`、`suspended` 的有效历史研究许可。
+   核对[数据契约](../../../docs/contracts/etf-history.md)，缺权就停；周期、报告和工作区不授予许可。
+3. **预览。** 在 [Define](../prajna-define/SKILL.md) 核对研究意图后，由下面的入口生成或读取外部
+   Python 包，不再另建通用空仓示例。报告中文名、短名、真实或合成、代码、覆盖缺口、共同预热和计分区间、
+   固定版本、基准是否含 CASH、费用与假设。留出重叠只展示已核实的总数，未知不当作零，不显示留出日期。
+   默认零息 CASH，初始 100 万，佣金万一最低零、
+   滑点万二、印花税零、100 份整手，实际用预览里的生效值。**未复权价格收益不含分红，不是总收益。**
+   上海 D 日 15:31 决策，下一交易日开盘价仅作代理；开盘状态未知不是可成交证明。
+4. **执行。** 仅在明确的研究指令和已有许可内继续。用同一组参数和刚才的 `preview_id`，
+   入口会准备或复用一个冻结周期。沿用返回的 `name`（可能是原名）、`cycle_id` 和唯一运行短名。
+   改变关键假设先询问。重复命名不覆盖；代码或参数改变先重新预览。只在用户要求时自主优化，每批最多 20 项。
+
+例如三 ETF 与 CASH 各 25%，任一权重严格越出 15%–35% 全组恢复等权。下面是操作者在已激活工作区的 Bash 示例；
+`GRANT` 来自独立授权，`PREVIEW`、`NAME`、`CYCLE` 来自对应输出。不要向公开对话、Git 或策略代码传递本机引用。
+
+```bash
+spec=(--name etf_m1 --research-grant "$GRANT" --strategy mix --template permanent --label 永久组合 --warmup 120)
+prajna-discovery etf preview "${spec[@]}"
+prajna-discovery etf run "${spec[@]}" --preview-id "$PREVIEW" --run band
+saved=(--name "$NAME" --research-grant "$GRANT" --cycle "$CYCLE")
+prajna-discovery etf resume "${saved[@]}"
+prajna-discovery etf resume "${saved[@]}" --run band
+```
+
+- 首次 `--template` 可选 `permanent`、`fixed`、`all_weather`（传分组和预算）、`inverse_volatility`、`erc`。
+  再用同一包时省略 `--template`。要改 Python，只改外部包的 `strategy/decision.py`，不要直接导入执行。
+  在工作区默认值或包的 `config/defaults.json` 配置资金和费率，以预览为准。
+  多资产默认月度等权，单资产买持；另列买持。对照默认不含 CASH，明确要求时统一加 `--include-cash`。
+- 扩篮子先核实新增代码和独立授权。加国内权益和债券 ETF 时，在新篮子预览和执行中加入
+  `--inherit-cycle "$CYCLE"`，仅沿用可核实的原留出边界，不继承读取权。若不兼容就停，不重切。
+  在同一个新五 ETF 周期内分别用新包运行 60 日逆波动、ERC，以及原三只和 CASH 各 25%、新增两只权重 0 的
+  永久组合（`--parameters` 的 `weights` 显式列全）。所有对照使用同一组五只；不直接比较新旧周期。
+- 换会话恢复后，依次预览、运行同一风险包，分别用
+  `--parameters '{"window":20,"frequency":"quarterly"}'`、60、120 同结构，命名 `q20`、`q60`、`q120`。
+  固定共同最长预热和起点；原预热不足仅可将原 Discovery 开头用作计算，不改变切分、不跨入留出。
+  `prajna-discovery etf compare "${saved[@]}" --run q20 q60 q120` 仅读取同周期、同成本和同对照的结果。
+- 从私有报告的 `equity_curve`、`metrics`、`fills`、`signals`、`order_attempts` 给出净值、价格收益、
+  回撤、波动、成本、成交和未完成原因，说明相对基准和买持的差异。退出码 3 的缺口、失败和部分结果一并展示，
+  不只选赢家；退出码 2 表示受阻。缺数不补零。仅 Discovery，不转正式 Validation、Shadow 或交易。

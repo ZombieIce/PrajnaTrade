@@ -3,6 +3,7 @@
 import re
 from datetime import time
 
+from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import daily_decimal, package_instant, require_columns
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -34,13 +35,27 @@ def synthetic_field_scope(plan):
     )
 
 
+def _personal_codes(codes):
+    # Native custody is one physical security per shard. The SDK directory
+    # must independently verify instrument type before publication.
+    if len(codes) != 1 or not isinstance(codes[0], str) or not codes[0].isascii():
+        return False
+    code = codes[0]
+    try:
+        venue = "SSE" if code.startswith("sh.") else "SZSE"
+        native = legacy_v1.stock_code(venue, code[3:], etf=True)
+    except ValueError:
+        return False
+    return code == native[:2] + "." + native[2:]
+
+
 def personal_field_scope(plan, reference):
     """Only verified, unadjusted, native result tables. A local import never qualifies."""
     return (
         reference == PERSONAL_ARCHIVE and plan["data_kind"] == "real" and plan["source"] == "baostock-public-daily"
         and plan["fixture_sha256"] is None and plan["profile"] == "minimal"
         and plan["asset"] == "etf" and plan["price_basis"] == "unadjusted"
-        and bool(plan["codes"]) and set(plan["codes"]) <= _FUNDS
+        and (bool(plan["codes"]) and set(plan["codes"]) <= _FUNDS or _personal_codes(plan["codes"]))
     )
 
 

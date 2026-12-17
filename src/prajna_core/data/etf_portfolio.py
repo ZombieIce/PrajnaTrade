@@ -1,0 +1,267 @@
+"""Stable ETF Discovery on the native frozen projection and observed whole-lot executor."""
+
+from dataclasses import replace
+from fractions import Fraction
+from math import fsum, sqrt
+from statistics import stdev
+
+from prajna_core.adapters.decision_runtime import PackageDecision
+from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
+from prajna_core.contracts import TargetAllocationIntent
+from prajna_core.contracts.schema import digest, number
+from prajna_core.data.etf_threshold import daily_panel
+from prajna_core.data.etf_threshold_model import L3_OPEN
+from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
+from prajna_core.registry import RestrictedRunner
+from prajna_core.registry.defaults import default_benchmark
+from prajna_core.registry.portfolio import PORTFOLIO_DEFAULTS, validate_allocation
+
+_FIELDS = {"etf_close", "etf_open", "suspended"}
+_MAX_RETRIES = 3
+
+
+def _prepare(projection, package, params, score_start):
+    manifest = package.manifest
+    requirement, = manifest.data_requirements
+    symbols = tuple(sorted(requirement.universe))
+    if (projection["scope"] != "native_etf_discovery_projection_v1"
+            or projection["purpose"] != "historical_discovery" or projection["status"] != "completed"
+            or projection["data_kind"] not in ("synthetic", "real")
+            or projection["formal_validation_eligible"] is not False or projection["shadow_eligible"] is not False
+            or projection["clock"] != observed_signal_clock()
+            or observed_signal_clock(manifest.schedule_policy) != projection["clock"]):
+        raise ValueError("Expected a frozen Shanghai 15:31 ETF Discovery projection")
+    if (requirement.market != "cn_etf" or requirement.frequency != "1d"
+            or requirement.price_basis != "unadjusted" or requirement.date_axis != "authority"
+            or manifest.execution_policy != "actual-open-lot-v1" or manifest.benchmark != default_benchmark(symbols)
+            or set(manifest.history_requirements) - {"bars"}
+            or tuple(sorted(projection["selection"]["symbols"])) != symbols
+            or set(projection["selection"]["fields"]) != _FIELDS):
+        raise ValueError("Expected the declared ETF universe, benchmark and native daily fields")
+    validate_allocation(symbols, params)
+    days = projection["dev_calendar"]
+    start = days.index(score_start) if score_start is not None else 0
+    history = [*projection["warmup"], *days[:start]]
+    dates = [*history, *days[start:]]
+    if len(days[start:]) < 2 or dates != sorted(set(dates)):
+        raise ValueError("Expected a sorted calendar with at least two scoring sessions")
+    bounds = requirement.history_range
+    if bounds != "auto" and (dates[0] < bounds.start or dates[-1] > bounds.end):
+        raise ValueError("The strategy history range must cover the frozen calendar")
+    count = max(manifest.warmup_sessions, manifest.history_requirements.get("bars", 0))
+    if params.get("template") in ("erc", "inverse_volatility"):
+        count = params["window"]
+        # A parameterized rolling window may vary within one *fixed* warmup.
+        # The sealed sources and bound parameter digest still identify it.
+        package = replace(package, manifest=replace(manifest, warmup_sessions=count,
+                                                    history_requirements={"bars": count}))
+    if count > len(history):
+        raise ValueError("Insufficient fixed warmup for this window; do not move the split")
+    panel = daily_panel({**projection, "dev_calendar": days[start:]}, prehistory=history,
+                        symbols=symbols, modeled=projection["data_kind"] == "real")
+    return package, panel, count
+
+
+class _BandCash:
+    """Exact view of native fills for signals, not a source of buying power."""
+
+    def __init__(self, options):
+        self.cash = Fraction(str(options["initial_cash"]))
+        self.commission = Fraction(str(options["transaction_cost_bps"])) / 10_000
+        self.slippage = Fraction(str(options["slippage_bps"])) / 10_000
+        self.booked = None
+
+    def settle(self, attempt):
+        day = attempt["date"]
+        if self.booked == day:
+            return
+        # The ETF proxy has neither price bands nor additional fees or cash
+        # movements. Use the existing flat rates and actual native executions,
+        # never the rounded receipts, requested quantities or an inferred fill.
+        for fill in attempt["fills"]:
+            if fill["date"] != day or fill["side"] not in ("buy", "sell"):
+                raise ValueError("Inconsistent native ETF settlement")
+            sign = 1 if fill["side"] == "buy" else -1
+            raw = Fraction(str(fill["quantity"])) * Fraction(str(fill["raw_open"]))
+            self.cash -= sign * raw * (1 + sign * self.slippage) * (1 + sign * self.commission)
+        # No overdraft, consistent with the native matcher. Its budget/rounding
+        # rules and its recorded settlement are not changed by this view.
+        self.cash = max(Fraction(0), self.cash)
+        self.booked = day
+
+
+class _Orders:
+    """Apply shared retry policy and supply authoritative notionals for weight bands."""
+
+    def __init__(self, checkpoint, panel, options, *, marked_bands):
+        self.checkpoint = checkpoint
+        self.panel = panel
+        self.band_cash = _BandCash(options) if marked_bands else None
+        self.indices = {day: i for i, day in enumerate(panel.dates)} if marked_bands else {}
+        self.pending = None
+        self.retries = 0
+        self.paused = False
+
+    def decide(self, decision, context, state, history, view, skipped):
+        self.checkpoint()
+        attempt = context.previous_order_attempted
+        current_attempt = attempt and attempt["date"] == context.signal_date
+        if current_attempt and self.band_cash is not None:
+            # Native replay offers an attempt to this close even when the
+            # batch is partial or valuation/decision input is unavailable.
+            self.band_cash.settle(attempt)
+        if self.paused:
+            return False, TargetAllocationIntent(), state, None
+        if current_attempt:
+            if not attempt["batch_complete"]:
+                if self.retries == _MAX_RETRIES:
+                    self.paused = True
+                    return False, TargetAllocationIntent(), state, None
+                self.retries += 1
+                # The matcher can scope a retry to outstanding legs. Do not sell
+                # a completed lot just because fees reduced the next day's NAV.
+                remaining = set(attempt["expired"])
+                remaining.update(row["symbol"] for row in attempt["lot_orders"]
+                                 if row.get("remaining_buy_quantity") or row.get("shortfall_lots")
+                                 or row.get("reason") not in (None, "lot_rounding_residual"))
+                if not remaining:
+                    raise ValueError("Incomplete ETF attempt lacks a retryable leg")
+                return True, self.pending, state, remaining
+            self.retries = 0
+        if self.band_cash is not None and context.prior_close_weights is not None:
+            # Reuse the native ledger's same cutoff and same marks. Convert the
+            # sealed decimal quotes before any division.
+            day = context.signal_date
+            cutoff = observed_signal_cutoff(day, observed_signal_clock())
+            marked = {"CASH": str(self.band_cash.cash)}
+            for symbol in sorted(context.prior_close_weights.keys() - {"CASH"}):
+                price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
+                if price is None:
+                    raise ValueError("ETF weight-band mark is unavailable")
+                marked[symbol] = str(Fraction(str(context.shares[symbol])) * Fraction(str(price)))
+            context = replace(context, calendar_cursors={
+                "observed_inputs": {**view, "marked_notionals": marked},
+            })
+        intent, state = decision(context, state, history=history)
+        if isinstance(state, dict) and "allocation_error" in state:
+            code = state["allocation_error"]
+            if code not in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
+                            "zero_volatility", "erc_failed"):
+                code = "invalid_model"
+            raise ValueError(f"ETF allocation failed: {code}")
+        if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
+            raise ValueError("ETF strategy must emit only target weights or hold")
+        self.pending = intent
+        return True, intent, state, None
+
+
+def _equal(members, monthly):
+    weights = dict.fromkeys(members, 1 / len(members))
+
+    def decide(context, state, *, history):
+        if context.last_filled_target is None:
+            return TargetAllocationIntent(weights=weights, purpose="initial"), state
+        attempt = context.previous_order_attempted
+        constructed = attempt and attempt["date"] == context.signal_date and attempt["purpose"] == "initial"
+        if monthly and context.month_session == 1 and not constructed:
+            return TargetAllocationIntent(weights=weights, purpose="monthly"), state
+        return TargetAllocationIntent(), state
+    return decide
+
+
+def _metrics(curve, fills, initial):
+    nav = [initial, *(row["nav"] for row in curve)]
+    returns = []
+    drawdown = None
+    if None not in nav:
+        peak, drawdown = initial, 0.0
+        for last, current in zip(nav[:-1], nav[1:], strict=True):
+            peak = max(peak, current)
+            drawdown = min(drawdown, current / peak - 1)
+            if last > 0:
+                returns.append(current / last - 1)
+    return {
+        "raw_price_return": nav[-1] / initial - 1 if drawdown is not None else None,
+        "max_drawdown": drawdown,
+        "annualized_volatility": stdev(returns) * sqrt(252) if len(returns) == len(curve) else None,
+        "turnover": fsum(f["notional"] for f in fills) / initial,
+        "fees": fsum(f["fee"] for f in fills), "slippage": fsum(f["slippage"] for f in fills),
+    }
+
+
+def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_bands=False):
+    orders = _Orders(checkpoint, panel, options, marked_bands=marked_bands)
+    result = run_observed(
+        panel, decision=decide, decision_groups=orders, benchmark=None, history_counts={"bars": count} if count else {},
+        schedule={"signal_note_key": "note"}, trading_cost_policy=None, **options,
+    )
+    attempts, fills = result["order_attempts"], result["fills"]
+    if panel.modeled:
+        for row in (*attempts, *fills):
+            row.update(execution_basis=L3_OPEN, status_at_open="unknown")
+    curve = [{k: p[k] for k in ("date", "nav", "cash", "shares", "valuation_gaps")}
+             for p in result["equity_curve"]]
+    metrics = _metrics(curve, fills, options["initial_cash"])
+    complete = bool(attempts and attempts[-1]["batch_complete"])
+    if not fills and not complete:
+        # A position never built is not evidence for a flat full-period return.
+        metrics.update(raw_price_return=None, max_drawdown=None, annualized_volatility=None)
+    settled = complete and metrics["raw_price_return"] is not None
+    exhausted = not complete and orders.retries == _MAX_RETRIES
+    return {
+        "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
+        "execution_state": {"paused": exhausted, "retry_limit": _MAX_RETRIES},
+        **{k: result[k] for k in ("signals", "order_attempts", "fills", "strategy_state")},
+    }
+
+
+def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
+                  include_cash=False):
+    """Caller must hold the active native_etf_discovery view through report delivery."""
+    checkpoint()
+    if (type(include_cash) is not bool or options is not None
+            and (not isinstance(options, dict) or options.keys() - PORTFOLIO_DEFAULTS.keys())):
+        raise ValueError("Invalid benchmark CASH flag or unsupported ETF cost option")
+    options = {**PORTFOLIO_DEFAULTS, **(options or {})}
+    if number(options["initial_cash"], "initial_cash") <= 0 or any(
+        not 0 <= number(options[k], k) < 10_000 for k in ("transaction_cost_bps", "slippage_bps")
+    ):
+        raise ValueError("Invalid ETF cash settings")
+    params = package.normalized_parameters(parameters)
+    package, panel, count = _prepare(projection, package, params, score_start)
+    runner = RestrictedRunner()
+    decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
+    members = [*panel.symbols, *(["CASH"] if include_cash else [])]
+    benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
+    identity = digest({
+        "model": "native-etf-portfolio-v3", "execution": OBSERVED_EXECUTION,
+        "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
+        "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
+    })
+    runner.check_available()
+    with decision.replay() as worker:
+        candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count,
+                            marked_bands=params.get("frequency") == "band")
+    monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
+    hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
+    checkpoint()
+    return {
+        "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
+        "status": "completed" if all(item["settled"] for item in (candidate, monthly, hold)) else "partial",
+        "candidate": candidate, "benchmark": monthly, "buy_hold": hold, "benchmark_includes_cash": include_cash,
+        "benchmark_members": members, "options": options, "score_start": panel.dates[0],
+        "execution_basis": L3_OPEN if panel.modeled else "observed_open_proxy",
+        "execution_policy": {
+            "clock": projection["clock"], "fill": "next_session_raw_open_proxy",
+            "lot_size": 100, "minimum_commission": 0, "stamp_duty_bps": 0,
+            "cash_interest_rate": 0, "volatility_sessions_per_year": 252,
+            "return_basis": "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
+        },
+        "opening_evidence": list(panel.evidence.values()),
+        "limits": ["raw_price_only_no_dividend_or_adjustment", "no_price_band_or_fill_proof",
+                   "cash_zero_interest", *(["historical_open_status_unknown",
+                   "historical_daily_close_availability_assumed_at_1531",
+                   "published_at_and_revision_lineage_unknown"] if panel.modeled else [])],
+        "formal_validation_eligible": False, "shadow_eligible": False,
+        "strict_execution_eligible": False, "exploration_only": True,
+    }

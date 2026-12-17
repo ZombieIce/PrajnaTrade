@@ -5,7 +5,16 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
-For **private daily history of 511260, 513300 and 518880** use the installed
+For **ETF portfolio Discovery** (永久组合、全天候、逆波动、风险平价), first check
+the user's authorized codes, existing private version, research grant and
+[Discovery preview](../prajna-discovery/SKILL.md#etf-portfolio-preview).
+An existing authorized run needs no market sync. Only if needed and
+permitted, preview `prajna-data etf-history --symbols <codes...> --start
+<date> --end <settled-date> --preview`; keep the same symbols for execution
+or offline reuse. A new basket needs its own current grant. Neither a
+boundary reference nor a previous download grants new access.
+
+For **the default private daily history of 511260, 513300 and 518880** use the installed
 `prajna-data etf-history --start <date> --end <settled-date> --preview`.
 Only with current personal research and local archival permission use
 `--personal-research` and switch to `--execute`; repeat or extend against the

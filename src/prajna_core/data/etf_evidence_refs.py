@@ -31,8 +31,8 @@ class FieldEvidencePermissionError(ValueError):
 def require_evidence_scope(purpose, selection):
     if (purpose != PURPOSE or (selection["data_kind"], selection["archive_reference"]) not in (
             ("synthetic", "fixture-v1"), ("real", PERSONAL_ARCHIVE))
-            or selection["etf_symbols"] != ["511260", "513300", "518880"]):
-        raise ValueError("Field evidence requires three-ETF review authority")
+            or (selection["data_kind"] == "synthetic" and selection["etf_symbols"] != ["511260", "513300", "518880"])):
+        raise ValueError("Field evidence requires native ETF review authority")
 
 
 def evidence_plan(base, purpose, refs):

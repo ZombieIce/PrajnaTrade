@@ -2,10 +2,10 @@
 
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from prajna_core.adapters import legacy_v1
-from prajna_core.contracts.schema import digest
+from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_cycles import (
     CycleProtectionError,
     check_shared_cycle_schedule,
@@ -15,6 +15,7 @@ from prajna_core.data.daily_cycles import (
     protect_legacy_replay,
     protected_sessions,
 )
+from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
 from prajna_core.data.etf_research_grants import ResearchBuildError, research_grant_lock
@@ -34,15 +35,16 @@ def _check_name(name):
         raise ResearchBuildError("Expected a lower-case ETF cycle name")
 
 
-def _authorization(access, manifest, build_id, selection, warmup):
+def _authorization(access, manifest, build_id, selection, warmup, inherit_cycle=None):
     if selection["symbols"] != access.stored["plan"]["etf_symbols"]:
-        raise ResearchBuildError("A native ETF cycle requires all three fixed basket symbols")
+        raise ResearchBuildError("A native ETF cycle requires all authorized basket symbols")
     return {
         "build_id": build_id, "version_id": manifest["version_id"], "grant_id": access.key,
         "workspace_ref": access.grant["workspace_ref"], "purpose": manifest["purpose"],
         "calendar_sha256": manifest["calendar_sha256"], "evidence_plan_id": manifest["evidence_plan_id"],
         "selection": selection, "warmup_sessions": warmup, "clock": observed_signal_clock(),
         "allow_l3": manifest["allow_l3"],
+        **({"inherit_cycle": sha256_text(inherit_cycle, "original cycle")} if inherit_cycle is not None else {}),
     }
 
 
@@ -70,7 +72,123 @@ def _admitted_for_day(access, selection, day, protected):
     return {(row["symbol"], row["field"]) for row in admitted}
 
 
-def _schedule(access, auth, records, protected):
+def _require_boundary_source(access, auth, records):
+    """A coincident cut cannot substitute for verified provenance after upgrade."""
+    if "inherit_cycle" in auth or not records:
+        return
+    selected = auth["selection"]
+    previous = previous_overlap_owners(access.roots)
+    owners = {auth["workspace_ref"]} | (previous or set())
+    for record in records:
+        prior = record["authorization"]
+        other = prior["selection"]
+        if (record["data_kind"] != access.grant["data_kind"]
+                or (previous is not None and prior["workspace_ref"] not in owners)
+                or selected["start"] > other["end"] or other["start"] > selected["end"]):
+            continue
+        if selected == other and prior["workspace_ref"] in owners:
+            # This exact basket was valid before later extensions. An
+            # independently issued grant may still use it after an upgrade.
+            return
+        if other["symbols"] != selected["symbols"] and not set(other["symbols"]).isdisjoint(selected["symbols"]):
+            raise CycleProtectionError("An overlapping ETF basket needs an explicit source cycle")
+
+
+def _with_boundary_authority(access, source):
+    # Both independently issued grants must remain current through read/write,
+    # including consumer checkpoints after the cycle context has been opened.
+    expiry = package_instant(source.grant["expires_at"], "original ETF grant expiry")
+    deadlines = (access.consumer_deadline, source.consumer_deadline, source.deadline, expiry)
+    return replace(access, consumer_deadline=min(d for d in deadlines if d is not None),
+                   boundary_authority=source)
+
+
+def _boundary(access, auth, records, protected):
+    """Verify original custody, not a transfer of the original grant to the expanded basket."""
+    original = next((r for r in records if r["cycle_id"] == auth["inherit_cycle"]), None)
+    if original is None or previous_overlap_owners(access.roots) is None:
+        raise CycleProtectionError("Cannot verify the requested ETF boundary")
+    prior = original["authorization"]
+    old, new = prior["selection"], auth["selection"]
+    if (original["scope"] != NATIVE_CYCLE or original["data_kind"] != access.grant["data_kind"]
+            or prior["workspace_ref"] != auth["workspace_ref"] or prior["purpose"] != auth["purpose"]
+            or prior["calendar_sha256"] != auth["calendar_sha256"] or old["end"] != new["end"]
+            or prior["grant_id"] == auth["grant_id"] or not set(old["symbols"]) < set(new["symbols"])
+            or auth["warmup_sessions"] < len(original["warmup"]) or "inherit_cycle" in prior):
+        raise CycleProtectionError("Incompatible ETF boundary source")
+    source = authorize_research_access(access.roots, prior["grant_id"])
+    manifest = source.read_build(prior["build_id"], cycle_reference=True)
+    selected = source.selection(manifest["selection"], **old)
+    if (prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]))
+            or not set(source.stored["plan"]["versions"]) <= set(access.stored["plan"]["versions"])):
+        raise CycleProtectionError("Inconsistent original ETF history")
+    approved = original["warmup"] + original["development"]
+    _protect(approved, protected)
+    _current_projection(source, original)
+    calendar = checked_calendar(access.stored, access.headers)
+    authorized = scoped_sessions(calendar, new)
+    reserved = original["validation"]
+    if not reserved or authorized[-len(reserved):] != reserved:
+        raise CycleProtectionError("Incompatible ETF calendar end")
+    source.checkpoint()
+    return [day for day in approved if day >= new["start"]], reserved, _with_boundary_authority(access, source)
+
+
+def _verify_inheritance(access, record, records, protected):
+    auth = record["authorization"]
+    if "inherit_cycle" not in auth:
+        return access
+    allowed, reserved, access = _boundary(access, auth, records, protected)
+    days = record["warmup"] + record["development"]
+    if (not days or days != allowed[-len(days):] or record["validation"] != reserved):
+        raise CycleProtectionError("Inherited ETF boundary differs from its source")
+    access.checkpoint()
+    return access
+
+
+def _exact_renewal(access, auth, records, protected):
+    if "inherit_cycle" in auth:
+        return None
+    exact = auth.keys() - {"build_id", "grant_id", "warmup_sessions"}
+    previous = next((r for r in reversed(records) if r["data_kind"] == access.grant["data_kind"]
+                     and r["authorization"]["grant_id"] != access.key
+                     and set(r["authorization"]) == set(auth)
+                     and all(r["authorization"][k] == auth[k] for k in exact)), None)
+    if previous is None:
+        return None
+    prior = previous["authorization"]
+    _require_boundary_source(access, prior, records[:records.index(previous)])
+    source = authorize_research_access(access.roots, prior["grant_id"])
+    lifetime = {"issued_at", "expires_at"}
+    if any(source.grant[k] != access.grant[k] for k in access.grant.keys() - lifetime):
+        raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
+    reference = source.read_build(prior["build_id"], cycle_reference=True)
+    if prior != _authorization(source, reference, prior["build_id"], auth["selection"], len(previous["warmup"])):
+        raise ResearchBuildError("Inconsistent frozen ETF renewal source")
+    _protect(previous["warmup"] + previous["development"], protected)
+    _current_projection(source, previous)
+    return previous, _with_boundary_authority(access, source)
+
+
+def _new_cycle_plan(access, auth, records, protected, *, allow_renewal):
+    renewed = _exact_renewal(access, auth, records, protected)
+    if renewed is not None:
+        previous, access = renewed
+        original_warmup = len(previous["warmup"])
+        if not allow_renewal and auth["warmup_sessions"] != original_warmup:
+            raise ResearchBuildError("ETF cycle dates and warmup are already frozen")
+        auth = {**auth, "warmup_sessions": original_warmup}
+        schedule = {k: previous[k] for k in ("warmup", "development", "validation")}
+        return access, auth, {**schedule, "status": "planned"}, True
+    _require_boundary_source(access, auth, records)
+    boundary = None
+    if "inherit_cycle" in auth:
+        days, reserved, access = _boundary(access, auth, records, protected)
+        boundary = (days, reserved)
+    return access, auth, _schedule(access, auth, records, protected, boundary=boundary), False
+
+
+def _schedule(access, auth, records, protected, *, boundary=None):
     selected = auth["selection"]
     warmup = auth["warmup_sessions"]
     required = {(symbol, field) for symbol in selected["symbols"] for field in selected["fields"]}
@@ -79,7 +197,12 @@ def _schedule(access, auth, records, protected):
     def eligible(day):
         return _admitted_for_day(access, selected, day, protected)
 
+    if boundary is not None and previous is None:
+        days, reserved = boundary
+        return plan_split(days, required, warmup=warmup, eligible=eligible, inherited_validation=reserved)
     if previous is not None:
+        if previous["authorization"].get("inherit_cycle") != auth.get("inherit_cycle"):
+            raise CycleProtectionError("ETF boundary source already pinned")
         # Changed fields/purpose may reuse a known split under their own
         # current grant, but may not choose a new anchor or move a boundary.
         if warmup != len(previous["warmup"]):
@@ -108,12 +231,31 @@ def _assessment(access, selected, allowed):
     return admitted, gaps
 
 
-def _projection_plan(access, authorization, schedule):
+def _coverage(selected, admitted, days):
+    """Only count already admitted fields. This is not a claim of tradability."""
+    present = {s: {f: set() for f in selected["fields"]} for s in selected["symbols"]}
+    for row in admitted:
+        present[row["symbol"]][row["field"]].add(row["session"])
+    totals = {}
+    for symbol, fields in present.items():
+        complete = set.intersection(*fields.values())
+        totals[symbol] = {
+            "first_session": min(complete, default=None), "last_session": max(complete, default=None),
+            "sessions": len(days), "complete_sessions": len(complete),
+            "missing_fields": {field: len(days) - len(found) for field, found in fields.items()},
+        }
+    return totals
+
+
+def _projection_plan(access, authorization, schedule, *, coverage=None):
     warmup, dev = schedule["warmup"], schedule["development"]
     days = warmup + dev
     selected = _discovery_bounds(authorization["selection"], days)
     admitted, gaps = _assessment(access, selected, set(days))
     access.eligible_objects(admitted)  # Prove physical closure without opening any object.
+    if coverage is not None:
+        # Operator-only summary; do not change any prior frozen identity.
+        coverage.update(_coverage(selected, admitted, days))
     return {
         "scope": _PROJECTION, "data_kind": access.grant["data_kind"], "authorization": authorization,
         "frozen_id": digest({key: schedule[key] for key in ("warmup", "development", "validation")}
@@ -125,9 +267,14 @@ def _projection_plan(access, authorization, schedule):
     }
 
 
-def _current_projection(access, record):
+def _current_projection(access, record, *, coverage=None):
     access.checkpoint()
-    expected = _projection_plan(access, record["authorization"], record)
+    # Coverage is an opt-in operator summary; ordinary lease-bound reads
+    # retain the original three-argument planning contract.
+    if coverage is None:
+        expected = _projection_plan(access, record["authorization"], record)
+    else:
+        expected = _projection_plan(access, record["authorization"], record, coverage=coverage)
     if record["frozen_id"] != expected["frozen_id"] or record["dev_snapshot_id"] != digest(expected):
         raise ResearchBuildError("ETF cycle projection differs from its frozen reference")
     # The reference is immutable metadata in the single atomic cycle record,
@@ -144,7 +291,7 @@ def _overlap(roots, records, auth, kind, validation):
     if previous is None:
         return {"validation_overlap_status": "unknown", "validation_overlap_count": None}
     owners = previous | {auth["workspace_ref"]}
-    # Personal research always targets the fixed basket. Synthetic scopes
+    # Personal research counts shared dates across baskets. Synthetic scopes
     # remain exact even when the owner renews a grant after an upgrade.
     exact = set() if kind == "real" else auth.keys() - {"workspace_ref", "grant_id", "build_id"}
     days = set(validation)
@@ -155,6 +302,14 @@ def _overlap(roots, records, auth, kind, validation):
         for row in records
     )
     return {"validation_overlap_status": "known", "validation_overlap_count": count}
+
+
+def _overlap_summary(roots, records, record):
+    keys = ("validation_overlap_status", "validation_overlap_count")
+    if all(k in record for k in keys):
+        return {k: record[k] for k in keys}
+    return _overlap(roots, records[:records.index(record)], record["authorization"], record["data_kind"],
+                    record["validation"])
 
 
 def _cycle_report(record):
@@ -171,7 +326,53 @@ def _cycle_report(record):
     }
 
 
-def freeze_native_etf_cycle(roots, args, selection):
+def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None):
+    """Authenticate a proposed reference without publishing a Build or opening price objects."""
+    _check_name(name)
+    selected = access.selection(access.grant["selection"], **selected)
+    coverage = {}
+    manifest = access.manifest(selected, cycle_reference=True)
+    auth = _authorization(access, manifest, digest(manifest), selected, warmup, inherit_cycle)
+    lake = market_lake(access.roots.data)
+    with legacy_v1.writer_lock(lake), research_grant_lock(access.roots):
+        access.checkpoint()
+        records = native_daily_records(lake, before_read=access.checkpoint)
+        legacy = daily_records(lake)
+        protected = protected_sessions(records + legacy)
+        # A different run name must not manufacture an alias or another split.
+        # Reuse only a Build on this exact grant, selection and source.
+        same = next((r for r in records if r["name"] == name
+                     and r["authorization"]["workspace_ref"] == auth["workspace_ref"]), None)
+        existing = same or next((r for r in records if r["authorization"]["build_id"] == auth["build_id"]
+                                 and r["authorization"]["selection"] == selected), None)
+        if existing is not None:
+            if existing["authorization"] != {**auth, "warmup_sessions": len(existing["warmup"])}:
+                raise ResearchBuildError("ETF cycle name is already frozen")
+            _protect(existing["warmup"] + existing["development"], protected)
+            access.read_build(auth["build_id"], cycle_reference=True)
+            _require_boundary_source(access, auth, records[:records.index(existing)])
+            access = _verify_inheritance(access, existing, records, protected)
+            _current_projection(access, existing, coverage=coverage)
+            return ({
+                **{k: existing[k] for k in ("name", "cycle_id", "frozen_id", "dev_snapshot_id", "warmup", "development")},
+                **_overlap_summary(access.roots, records, existing),
+                "build_id": auth["build_id"], "status": "planned", "coverage": coverage,
+            }, access.checkpoint)
+        access, auth, schedule, renewal = _new_cycle_plan(access, auth, records, protected, allow_renewal=True)
+        if schedule["status"] != "planned":
+            access.checkpoint()
+            return schedule, access.checkpoint
+        _protect_new(access.roots.data, schedule, records, legacy)
+        _projection_plan(access, auth, schedule, coverage=coverage)
+        summary = _overlap(access.roots, records, auth, access.grant["data_kind"], schedule["validation"])
+        access.checkpoint()
+        return ({
+            "status": "planned", "name": name, "warmup": schedule["warmup"], "coverage": coverage,
+            "development": schedule["development"], "reuses_boundary": renewal, **summary,
+        }, access.checkpoint)
+
+
+def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None):
     _check_name(args.name)
     warmup = 0 if args.warmup is None else args.warmup
     if warmup < 0 or args.signal_cutoff not in (None, "15:31"):
@@ -179,7 +380,7 @@ def freeze_native_etf_cycle(roots, args, selection):
     access = authorize_research_access(roots, args.research_grant)
     manifest = access.read_build(args.build, cycle_reference=True)
     selected = access.selection(manifest["selection"], **selection)
-    auth = _authorization(access, manifest, args.build, selected, warmup)
+    auth = _authorization(access, manifest, args.build, selected, warmup, inherit_cycle)
     lake = market_lake(roots.data)
     # Market → grant → setup (same suffix as revocation). Pin the verified
     # generation through publication, retaining the final deadline check.
@@ -196,20 +397,18 @@ def freeze_native_etf_cycle(roots, args, selection):
         alias = same_name or next((r for r in records if r["authorization"] == auth), None)
         if alias is not None:
             _protect(alias["warmup"] + alias["development"], protected)
+            if reuse_alias or same_name is None:
+                _require_boundary_source(access, auth, records[:records.index(alias)])
+            access = _verify_inheritance(access, alias, records, protected)
             document = _current_projection(access, alias)
-            if same_name is not None:
-                if "validation_overlap_status" not in same_name:
-                    # Legacy v1 totals used the grant generation. Correct the
-                    # operator view only, never the immutable packet or its ID.
-                    prior = records[:records.index(same_name)]
-                    summary = _overlap(roots, prior, auth, same_name["data_kind"], same_name["validation"])
-                    access.checkpoint()
-                    return _cycle_report(same_name | summary)
-                return _cycle_report(same_name)
+            if same_name is not None or reuse_alias:
+                summary = _overlap_summary(roots, records, alias)
+                access.checkpoint()
+                return _cycle_report(alias | summary)
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
             _protect_new(roots.data, schedule, records, legacy)
         else:
-            schedule = _schedule(access, auth, records, protected)
+            access, auth, schedule, _ = _new_cycle_plan(access, auth, records, protected, allow_renewal=reuse_alias)
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}
@@ -305,10 +504,13 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         auth = record["authorization"]
         manifest = access.read_build(auth["build_id"], cycle_reference=True)
         selected = access.selection(manifest["selection"], **auth["selection"])
-        if auth != _authorization(access, manifest, auth["build_id"], selected, len(record["warmup"])):
+        if auth != _authorization(access, manifest, auth["build_id"], selected, len(record["warmup"]),
+                                  auth.get("inherit_cycle")):
             raise ResearchBuildError("ETF cycle authorization no longer matches its Build")
         days = record["warmup"] + record["development"]
-        _protect(days, protected_sessions(records + daily_records(lake)))
+        protected = protected_sessions(records + daily_records(lake))
+        _protect(days, protected)
+        access = _verify_inheritance(access, record, records, protected)
         yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days))
 
 

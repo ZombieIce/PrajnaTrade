@@ -321,6 +321,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         parser = argparse.ArgumentParser(prog="prajna-data", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     if discovery_only:
+        from prajna_core.data import etf_research
+
+        etf_research.register(commands, SingleSourceOption)
         comparison = commands.add_parser("etf-thresholds", allow_abbrev=False,
                                          help="Compare fixed thresholds on an authorized synthetic ETF cycle")
         comparison.add_argument("--workspace", action=SingleSourceOption)
@@ -368,7 +371,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("capital", "Reconstruct market cap from known share events and unadjusted closes"),
                        ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
-                       ("etf-history", "Sync or inspect the three private daily ETF histories"),
+                       ("etf-history", "Sync or inspect private daily histories for 1–16 authorized ETFs"),
                        ("minimal-etf", "Acquire selected ETFs by date, import one package or inspect a pinned version"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
@@ -681,6 +684,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         ]
         if unsupported:
             parser.error("unrecognized arguments: " + " ".join(unsupported))
+    if discovery_only and args.command == "etf":
+        return etf_research.dispatch(args)
     if args.command == "etf-thresholds":
         from prajna_core.data.etf_threshold import HistoryScopeError, compare
 

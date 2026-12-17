@@ -4,6 +4,7 @@ import json
 
 import pytest
 from cli_helpers import data_report, repo_root
+from test_workspace_setup import platform  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 START, END = "2024-04-29", "2024-04-30"
@@ -960,3 +961,265 @@ def test_precision_body_preflights_later_receipt_before_writing_any_earlier_shar
     history(tmp_path, capsys, "--offline", "--personal-research", "--replay-precision",
             competitor["etf_handoff_version"], code=2)
     assert state() == before
+
+
+def test_personal_selection_reuses_only_matching_shards_across_shanghai_and_shenzhen(tmp_path, capsys, transfers):
+    """Invented SDK packets, never a real quote, transfer or permission."""
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    original = history(tmp_path, capsys, "--execute", "--personal-research")
+    extra = ["159612", "515080"]
+    options = ("--personal-research", "--symbols", *extra, *FUNDS)
+    plan = history(tmp_path, capsys, "--preview", *options)
+    assert plan["symbols"] == sorted(extra + FUNDS)
+    assert plan["missing_intervals"] == [{"symbols": [s], "start": START, "end": END} for s in extra]
+    assert len(transfers) == 3
+
+    def add_fund(packet):
+        code, = transfers[-1][-1]
+        for table, column in (("directory", 0), ("bars", 1)):
+            rows = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())[table]["sh.511260"]
+            for row in rows["rows"]:
+                row[column] = code
+            packet[table][code] = rows
+
+    transfers.amend = add_fund
+    expanded = history(tmp_path, capsys, "--execute", *options)
+    assert [q[2] for q in transfers[3:]] == [["sz.159612"], ["sh.515080"]]
+    assert expanded["requests"] == 6
+    assert sorted(expanded["securities"]) == sorted(extra + FUNDS)
+    assert expanded["etf_handoff_version"] != original["etf_handoff_version"]
+    replay = history(tmp_path, capsys, "--offline", *options)
+    assert replay["etf_handoff_version"] == expanded["etf_handoff_version"]
+    assert history(tmp_path, capsys, "--execute", *options)["requests"] == 0
+    assert history(tmp_path, capsys, "--offline", "--personal-research")["etf_handoff_version"] == original["etf_handoff_version"]
+    history(tmp_path, capsys, "--offline", *options, "--version", original["etf_handoff_version"], code=2)
+    assert len(transfers) == 5
+    scope = ("--symbols", *expanded["symbols"], "--fields", "etf_close", "etf_open", "suspended",
+             "--start", START, "--end", END, "--as-of", END + "T15:31:00+08:00")
+    grant = data_report(tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", expanded["etf_handoff_version"],
+                        "--research-purpose", "historical_discovery", "--allow-l3", *scope,
+                        "--expires-at", "2099-01-01T00:00:00+08:00")["grant_id"]
+    permission = ("--research-grant", grant)
+    build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *scope)
+    cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", "five", "--build", build["build_id"], *permission)
+    projection = data_report(tmp_path, capsys, "project-daily", "--name", "five", "--cycle", cycle["cycle_id"], *permission)
+    assert projection["dev_calendar"] == [START]
+    assert len(projection["observations"]) == 15
+    assert {o["symbol"] for o in projection["observations"]} == set(FUNDS + extra)
+
+
+@pytest.mark.parametrize("symbols", [("159612", "159612"), ("600000",), ("CASH",), ("sh.511260",)])
+def test_invalid_personal_basket_is_refused_before_transfer(tmp_path, capsys, transfers, symbols):
+    history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols, code=2)
+    assert not transfers
+
+
+def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
+        tmp_path, capsys, transfers, monkeypatch, platform):  # noqa: F811
+    """Synthetic SDK double: a later IPO consumes days before scoring, never after the old cut."""
+    from datetime import UTC, date, datetime, timedelta
+
+    from test_v2_etf_builds import no_payload
+    from test_v2_etf_grant_upgrade import upgrade
+    from test_v2_factor_fixed import record_workspace
+    from test_workspace_setup import initialize, publish_skills
+
+    from prajna_core.data import etf_research_cycles, etf_research_grants, etf_research_reports
+    from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
+    from prajna_core.discovery import main as discovery_main
+    from prajna_core.workspace.roots import resolve_workspace
+
+    assert initialize(tmp_path, platform).returncode == 0
+    roots = resolve_workspace(tmp_path)
+    dates = [date(2024, 1, 1) + timedelta(days=i) for i in range(196)]
+    sessions = [d.isoformat() for d in dates if d.weekday() < 5]
+    first, last = dates[0].isoformat(), dates[-1].isoformat()
+
+    def populate(packet):
+        code, = transfers[-1][-1]
+        listing = sessions[3] if code == "sz.159612" else sessions[0]
+        sample = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+        packet["calendar"]["rows"] = [[d.isoformat(), str(int(d.weekday() < 5))] for d in dates]
+        for table in ("directory", "bars"):
+            packet[table] = {code: sample[table]["sh.511260"]}
+        packet["directory"][code]["rows"] = [[code, "invented", listing, "", "5", "1"]]
+        packet["bars"][code]["rows"] = [
+            [day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"] for day in sessions if day >= listing
+        ]
+
+    releases = {}
+
+    def grant(symbols, *, workspace=tmp_path, grant_end=last, expires="2099-01-01T00:00:00+08:00"):
+        basket = tuple(symbols)
+        if basket not in releases:
+            release = history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols,
+                              start=first, end=last)
+            releases[basket] = release["etf_handoff_version"]
+        return data_report(
+            workspace, capsys, "authorize-etf-research", "--etf-handoff-version", releases[basket],
+            "--data-root", roots.data, "--research-purpose", "historical_discovery", "--allow-l3",
+            "--symbols", *symbols, "--fields", "etf_close", "etf_open", "suspended",
+            "--start", first, "--end", grant_end, "--as-of", grant_end + "T15:31:00+08:00",
+            "--expires-at", expires,
+        )["grant_id"]
+
+    transfers.amend = populate
+    original_grant = grant(FUNDS, expires="2098-01-01T00:00:00+00:00")
+    original = prepare_etf_discovery(roots, name="base", research_grant=original_grant)
+    assert original["development"] == sessions[120:134]
+    expanded = [*FUNDS, "159612", "515080"]
+    key = grant(expanded)
+    earlier = grant(expanded, grant_end=sessions[-2])
+    other = tmp_path / "other-owner"
+    other.mkdir(mode=0o700)
+    record_workspace(other, data=roots.data)
+    foreign = grant(expanded, workspace=other)
+    assert len(transfers) == 5
+    request = dict(name="expanded", research_grant=key, inherit_cycle=original["cycle_id"])
+    with no_payload(monkeypatch):
+        with pytest.raises(ValueError):
+            preview_etf_discovery(roots, **{**request, "research_grant": earlier})
+        with pytest.raises(ValueError):
+            preview_etf_discovery(resolve_workspace(other, data_root=roots.data),
+                                  **{**request, "research_grant": foreign})
+        with pytest.raises(ValueError):
+            prepare_etf_discovery(roots, name="guess", research_grant=key)
+        with pytest.raises(ValueError):
+            prepare_etf_discovery(roots, **{**request, "inherit_cycle": "a" * 64})
+        with pytest.raises(ValueError):
+            prepare_etf_discovery(roots, **{**request, "research_grant": original_grant})
+        with pytest.raises(ValueError):
+            # No expanding Discovery into the original compute-only prefix.
+            preview_etf_discovery(roots, **request, warmup=20)
+        with monkeypatch.context() as missing_lineage:
+            missing_lineage.setattr("prajna_core.data.etf_research_cycles.previous_overlap_owners", lambda _: None)
+            with pytest.raises(ValueError):
+                preview_etf_discovery(roots, **request)
+        short = preview_etf_discovery(roots, **request, warmup=135)
+        assert short["status"] == "partial" and "cycle_id" not in short
+        plan = preview_etf_discovery(roots, **request)
+        assert plan["inherited_cycle_id"] == original["cycle_id"] and plan["boundary_source"] == "inherited"
+        assert plan["warmup"] == sessions[3:123] and plan["development"] == sessions[123:134]
+        # The independent split would coincidentally also end Discovery on
+        # sessions[133]; the lower-level writer must still require provenance.
+        build = data_report(
+            tmp_path, capsys, "build-daily", "--research-grant", key, "--cycle-reference",
+            "--symbols", *expanded, "--fields", "etf_close", "etf_open", "suspended",
+            "--start", first, "--end", last, "--as-of", last + "T15:31:00+08:00",
+        )
+        low_level = ("cycle-daily", "--research-grant", key, "--build", build["build_id"],
+                     "--name", "unproven", "--warmup", "120")
+        data_report(tmp_path, capsys, *low_level, code=2)
+        # Emulate a cycle emitted by the pre-fix lower-level writer. Existing
+        # exact legacy read identity still resolves, but cannot be adopted by
+        # the portfolio entry as proof of explicit boundary inheritance.
+        directory = roots.data / "market_data/daily_cycles/native-etf"
+        with monkeypatch.context() as previous:
+            previous.setattr(etf_research_cycles, "_require_boundary_source", lambda *_: None)
+            legacy = data_report(tmp_path, capsys, *low_level)
+        with etf_research_cycles.native_etf_discovery(
+                roots, "unproven", legacy["cycle_id"], key, allow_real_prices=True) as view:
+            assert view.metadata["dev_calendar"] == sessions[123:134]
+        for call in (preview_etf_discovery, prepare_etf_discovery):
+            with pytest.raises(ValueError, match="explicit source"):
+                call(roots, name="unproven", research_grant=key)
+        # Retire this fault-injected artifact in the isolated synthetic test
+        # before exercising the product's first valid expanded identity.
+        next(directory.glob(f"*-{legacy['cycle_id']}.json")).rename(tmp_path / "old-fixture-cycle.json")
+        clock = datetime(2098, 1, 2, tzinfo=UTC)
+
+        class LateClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.astimezone(tz)
+
+        append = etf_research_cycles.append_cycle
+
+        def append_after_source_expiry(*args, **kwargs):
+            with monkeypatch.context() as timing:
+                timing.setattr(etf_research_grants, "datetime", LateClock)
+                return append(*args, **kwargs)
+
+        with monkeypatch.context() as timing:
+            timing.setattr(etf_research_cycles, "append_cycle", append_after_source_expiry)
+            with pytest.raises(ValueError, match="(?i)expired|revoked"):
+                prepare_etf_discovery(roots, **request)
+        assert len(list(roots.data.glob("market_data/daily_cycles/native-etf/*.json"))) == 1
+        result = prepare_etf_discovery(roots, **request)
+        assert all(result[k] != original[k] for k in ("cycle_id", "build_id", "frozen_id", "dev_snapshot_id"))
+        for window in (20, 60, 120):
+            other = prepare_etf_discovery(roots, **request, warmup=window)
+            assert other["score_start"] == sessions[123] and other["development"] == result["development"]
+            assert other["cycle_id"] == result["cycle_id"]
+        assert len(list(roots.data.glob("market_data/daily_cycles/native-etf/*.json"))) == 2
+        with etf_research_cycles.native_etf_discovery(
+                roots, result["name"], result["cycle_id"], key, allow_real_prices=True) as view:
+            with monkeypatch.context() as timing:
+                timing.setattr(etf_research_grants, "datetime", LateClock)
+                with pytest.raises(ValueError, match="(?i)expired|revoked"):
+                    view.checkpoint()
+                with pytest.raises(ValueError, match="(?i)expired|revoked"):
+                    view.observations()
+        with monkeypatch.context() as timing:
+            reached = []
+
+            def private_report_after_source_expiry(path, binding, checkpoint):
+                checkpoint()
+                reached.append(path.name)
+                timing.setattr(etf_research_grants, "datetime", LateClock)
+                return {"status": "completed", "marker": "private-test-report"}
+
+            timing.setattr(etf_research_reports, "restore", private_report_after_source_expiry)
+            assert discovery_main([
+                "etf", "--workspace", str(tmp_path), "resume", "--name", result["name"],
+                "--cycle", result["cycle_id"], "--research-grant", key, "--run", "closed",
+            ]) == 2
+            captured = json.loads(capsys.readouterr().out)
+            assert reached == ["closed"]
+            assert captured["status"] == "blocked" and set(captured) == {"status", "stage", "error"}
+    projected = data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
+                            "--research-grant", key, "--start", sessions[133], "--end", sessions[133])
+    assert len(projected["observations"]) == 15 and projected["dev_calendar"] == [sessions[133]]
+    with no_payload(monkeypatch):
+        data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
+                    "--research-grant", key, "--start", sessions[134], code=2)
+        data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
+        with pytest.raises(ValueError):
+            preview_etf_discovery(roots, **request)
+    # The native release-upgrade path changes the grant's physical owner,
+    # retaining a verified attribution chain and the same data root. Old
+    # grants stay unusable, even though attribution of their cut is known.
+    old_owner = etf_research_grants.permitted(roots, key)["workspace_ref"]
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    upgraded = resolve_workspace(tmp_path)
+    assert upgraded.data == roots.data
+    assert old_owner in etf_research_cycles.previous_overlap_owners(upgraded)
+    upgraded_key = grant(expanded)
+    assert etf_research_grants.permitted(upgraded, upgraded_key)["workspace_ref"] != old_owner
+    with no_payload(monkeypatch):
+        new_build = data_report(
+            tmp_path, capsys, "build-daily", "--research-grant", upgraded_key, "--cycle-reference",
+            "--symbols", *expanded, "--fields", "etf_close", "etf_open", "suspended",
+            "--start", first, "--end", last, "--as-of", last + "T15:31:00+08:00",
+        )
+        data_report(tmp_path, capsys, "cycle-daily", "--research-grant", upgraded_key,
+                    "--build", new_build["build_id"], "--name", "upgraded-expanded", "--warmup", "120", code=2)
+        with pytest.raises(ValueError, match="explicit source"):
+            preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key)
+        assert len(list(directory.glob("*.json"))) == 2
+
+        with pytest.raises(ValueError, match="Incompatible ETF boundary source"):
+            preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key,
+                                  inherit_cycle=original["cycle_id"])
+        # Re-authorizing the original exact basket remains supported across
+        # verified generations; it gives neither access to the old record nor
+        # authority to adopt the expanded basket's older record.
+        unchanged_key = grant(FUNDS)
+        unchanged = prepare_etf_discovery(upgraded, name="upgraded-original", research_grant=unchanged_key)
+        assert unchanged["frozen_id"] == original["frozen_id"]
+        assert unchanged["cycle_id"] != original["cycle_id"]
+        data_report(tmp_path, capsys, "project-daily", "--name", original["name"], "--cycle", original["cycle_id"],
+                    "--research-grant", unchanged_key, code=2)
+    assert len(transfers) == 5

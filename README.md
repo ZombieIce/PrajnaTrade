@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+**[Current capabilities and limits (中文)](docs/CAPABILITIES.md)** · Check supported workflows and evidence before planning changes. The private ETF history path and the general observed strategy package have different inputs.
+
 **Autonomous Quantitative Research & Multi-Strategy Simulated Tracking System**
 
 Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent research into verifiable, cumulative strategy assets. Simulated tracking only; live broker order routing is disabled.
@@ -39,7 +41,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 Start with the project [prajna-define skill](.github/skills/prajna-define/SKILL.md):
 confirm an ETF pool and daily frequency (`1d`), preview the manifest, then
 explicitly confirm creation in an external Strategy Workspace. No manual dates,
-warmup or research brief are required. The cash-only starter requests automatic
+warmup or research brief are required. The general strategy package’s cash-only starter requests automatic
 history on `observed_union`; coverage stays unknown until evidence-based
 acquisition resolves it. A single symbol defaults to buy-and-hold. Larger
 pools default to the entire monthly equal-weight basket, independently of the
@@ -48,7 +50,16 @@ before confirming.
 A [reproducible synthetic package](examples/define/etf_daily/manifest.yaml)
 demonstrates the public command and Registry handoff without market data.
 
-## Roadmap
+### ETF portfolio research preview (P0)
+
+In the [pinned workspace](docs/workspace-setup.md), check `prajna-setup verify --require-isolation`
+then see [ETF portfolio Discovery](.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)
+and `prajna-discovery etf --help`. Unlike the generic starter, defaults are
+CNY 1m, 1 bp commission (no minimum), 2 bps slippage and zero stamp duty.
+Unadjusted price returns exclude dividends. Proxy fills are not actual trades.
+[#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) tracks M1/M2 separately from tests.
+
+## Historical roadmap (not the current queue)
 
 - **Phase 0:** `src/prajna_core/` scaffold + dependency guard, ML4T synthetic reconciliation, `a-stock-data` & Shadow audits, Knowledge Base spike
 - **Phase 1:** Batch-1 contracts, deterministic `a-stock-data` sync, isolated 70/30 Development slicer, external strategy loader & trusted `E3/E4` redaction gate

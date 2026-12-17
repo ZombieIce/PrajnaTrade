@@ -604,9 +604,9 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
     return {**result, "etf_handoff_version": version}
 
 
-def preflight_personal_shards(roots, refs, start, end):
+def preflight_personal_shards(roots, refs, start, end, *, symbols):
     """Before a transfer verify all selected old bindings, receipts and retained bytes."""
-    selected = _selection(["511260", "513300", "518880"], start, end, "real", PERSONAL_ARCHIVE)
+    selected = _selection(symbols, start, end, "real", PERSONAL_ARCHIVE)
     plan = evidence_plan(_plan([r["version_id"] for r in refs], selected), FIELD_EVIDENCE_PURPOSE, refs)
     pins = [_preflight(roots, v, plan, direct_binding=True) for v in plan["versions"]]
     evidence_receipts(roots.data, plan, {pin.version: pin.meta for pin in pins})
@@ -616,9 +616,9 @@ def preflight_personal_shards(roots, refs, start, end):
             raise ETFHandoffError("Restore the previously approved ETF acquisition")
 
 
-def publish_personal_history(roots, refs, start, end, closed=()):
+def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):
     """Run the same physical and evidence checks as an approved manual handoff."""
-    selected = _selection(["511260", "513300", "518880"], start, end, "real", PERSONAL_ARCHIVE)
+    selected = _selection(symbols, start, end, "real", PERSONAL_ARCHIVE)
     plan = evidence_plan(_plan([r["version_id"] for r in refs], selected), FIELD_EVIDENCE_PURPOSE, refs)
     report = _compose(roots, _with_closures(plan, sorted(closed)), None)
     if report["status"] == "recorded":

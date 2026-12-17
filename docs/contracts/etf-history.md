@@ -9,9 +9,13 @@ Do not pass store paths or grants to research code.
 
 ## Acquisition and custody
 
-Only 511260, 513300 and 518880 are requested. Choose inclusive Shanghai dates
-through yesterday. The following starts at the first of the three listings;
-the end is illustrative. Select an end with completed trading sessions.
+Omitting `--symbols` preserves the original 511260, 513300 and 518880
+selection. Alternatively pass 1–16 distinct six-digit codes in the existing
+Minimal ETF catalog (SSE 51xxxx/56xxxx/588xxx, SZSE 158xxx/159xxx). The
+source directory must still verify each identity as an ETF. CASH is a
+zero-interest account balance, not a requested security. Choose inclusive
+Shanghai dates through yesterday. These dates illustrate the original basket;
+select an end with completed trading sessions.
 
 ```sh
 prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --preview
@@ -19,6 +23,13 @@ prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --personal-research 
 prajna-data etf-history --start 2013-07-29 --end 2026-12-14 --personal-research --offline --version "$VERSION"
 prajna-data etf-history --start 2013-07-29 --end 2026-12-15 --personal-research --preview
 prajna-data etf-history --start 2013-07-29 --end 2026-12-15 --personal-research --execute
+```
+
+For an authorized expansion, keep the full desired basket on each call. For
+example, this *plan only* names two further codes and grants no access:
+
+```sh
+prajna-data etf-history --symbols 511260 513300 518880 159612 515080 --start 2013-07-29 --end 2026-12-14 --preview
 ```
 
 Use `--personal-research` only with current permission to keep and reuse
@@ -32,7 +43,12 @@ calendar, identities, status, receipts and references. No wire dump.
 No public upload, shared service, paid fallback or unapproved symbol.
 
 The plan without consent never inspects private history. With consent it
-uses existing native receipts. New history uses serial Minimal ETF queries,
+uses existing native receipts. Select only authorized assets. A published
+version is an exact basket and date pin; another basket can reuse verified
+single-symbol shards, not the old grant or the old basket identity. Inspect
+the authorized preview before executing only the missing coverage. Without
+a matching publication, `--offline` reports missing history or pending
+publication, never fetches. New history uses serial Minimal ETF queries,
 one symbol and at most 366 calendar days per balanced window, newest first to learn
 listings. Pre-listing years are omitted after the directory confirms the
 listing. Each request applies the pinned worker's isolation, rate, retry and
@@ -44,7 +60,7 @@ offline before computing the next difference. A missing receipt referenced
 by a published version must be restored exactly. A concurrent writer waits
 and recomputes the difference. When the worker verifies every requested day
 closed, it returns the original SDK calendar only. Pin that evidence once,
-not three invented symbol bars. The diagnostic string alone, a weekend,
+not invented symbol bars. The diagnostic string alone, a weekend,
 an incomplete response or an empty quote set is not proof of closure.
 
 On success take VERSION directly from `etf_handoff_version`, not a daily
@@ -68,7 +84,8 @@ non-duplicated native observations. An unverified calendar before all listings
 is not inferred from quotes. Updates are not an automatic scan for vendor
 restatements. A shard with no publishable observations remains incomplete.
 
-The three authorized funds use the native BaoStock daily contract only.
+Only the original 511260, 513300 and 518880 have a rounding exception,
+and only under the native BaoStock daily contract.
 For a positive volume and positive whole-yuan amount, an absolute excess
 below low × volume or above high × volume of at most 0.50 CNY is admitted
 with a `baostock_etf_whole_yuan_rounding` precision warning. No value, unit,
@@ -108,7 +125,48 @@ admission, formal Validation, Shadow or trading.
 
 ## Reference Build and fixed cycle
 
-Use the installed operator in a registered workspace. Set S and E to the
+For the ETF research preview the operator orchestration uses an existing
+`historical_discovery` grant for the full basket with `etf_close`, `etf_open`
+and `suspended`. A personal daily-price grant requires L3 exploration consent.
+No grant is issued by preparation. `preview_etf_discovery` checks metadata
+without publishing or reading prices. `prepare_etf_discovery` pins the
+read list and freezes one calendar. Neither requires the researcher to
+assemble a Build or split. Use the returned name and IDs, not a guessed alias.
+The per-symbol `coverage` counts admitted open/close/status fields on the
+visible calendar (including warmup) only. The first/last complete sessions
+and missing counts express evidence coverage, not opening tradability.
+
+For a new study, reserve the common warmup (default 120 trading sessions)
+before taking floor(70% of remaining sessions) for Discovery. A legacy cut
+can supply additional computation-only warmup from its Discovery prefix;
+never trade or score before `score_start`. Freeze the longest common warmup
+before comparing 20/60/120-day runs. The calendar is immutable; later evidence
+gaps remain gaps, not a reason to drop calendar days or move the cut.
+When an independently issued grant matches the exact original scope and both
+authorities are current, use a new name and grant-bound reference to the
+same cut. The old grant, Build, cycle and reports are not rebound. An expired
+or revoked original is not accepted as a source for this preparation.
+The operator reports the existing native overlap status and count; unknown
+overlap has no numeric count. It never exposes protected dates or other IDs.
+
+To add assets in the same study, pass the original `inherit_cycle` explicitly
+alongside a separate current grant for the expanded version. Both grants
+must remain current through publication, Discovery and receipt checks under
+the same workspace, with complete lineage, the original shards intact,
+identical calendar and ending session. The new cycle keeps
+the original protected boundary. Later listings shorten the jointly usable
+Discovery prefix; rerun controls on the same scoring dates. A broken chain,
+incompatible dates, insufficient common warmup or another protected interval
+blocking Discovery means **stop**. Do not silently fall back to a fresh cut.
+A coincidentally matching cut in an older expanded-basket record is not
+proof of declared inheritance; it cannot be adopted by the portfolio entry.
+A workspace upgrade does not erase prior protection or transfer its grants.
+Verified earlier generations participate in boundary checks; uncertain
+lineage cannot justify a fresh overlapping expanded basket.
+No raw prices or protected dates belong in the preview.
+
+The following are the underlying operator commands for the original three-
+fund path, not additional manual steps for preview users. Set S and E to the
 chosen interval, EXPIRY to the authorized future timestamp including offset,
 and pass identifiers from the preceding private reports (VERSION, GRANT,
 BUILD, CYCLE). No source files or manually constructed digests are needed.

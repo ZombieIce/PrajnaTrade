@@ -12,7 +12,7 @@ from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
 
 def _exchange_sessions(stored, headers):
-    # The authenticated exchange calendar can predate all three listings.
+    # The authenticated exchange calendar can predate all listings.
     # A quote or status union alone cannot prove that open-day prefix.
     sessions = stored["exchange_sessions"]
     if not isinstance(sessions, list) or sessions != sorted(set(sessions)):
@@ -67,7 +67,7 @@ def scoped_sessions(calendar, selection):
     ]
 
 
-def plan_split(days, required, *, warmup, eligible):
+def plan_split(days, required, *, warmup, eligible, inherited_validation=None):
     """Inspect only the ordered metadata prefix needed to find the first joint eligible anchor."""
     if type(warmup) is not int or warmup < 0 or not required or sorted(set(days)) != list(days):
         raise ValueError("Invalid ETF cycle calendar, expected fields or warmup")
@@ -87,6 +87,13 @@ def plan_split(days, required, *, warmup, eligible):
         remainder = days[index:]
         if len(remainder) < 2:
             return {"status": "partial", "reason": "insufficient_post_anchor_sessions"}
+        if inherited_validation is not None:
+            # Caller supplies only authenticated, jointly visible Discovery
+            # sessions. Never split that shortened intersection a second time.
+            if not inherited_validation or remainder[-1] >= inherited_validation[0]:
+                raise ValueError("Invalid inherited ETF boundary")
+            return {"status": "planned", "warmup": days[index - warmup:index],
+                    "development": remainder, "validation": inherited_validation}
         cut = research_cut(remainder)
         return {
             "status": "planned", "warmup": days[index - warmup:index], "development": remainder[:cut],
