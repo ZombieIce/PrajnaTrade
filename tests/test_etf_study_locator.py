@@ -85,3 +85,23 @@ def test_paths_aliasing_forbidden_collection_are_rejected_before_candidates(tmp_
         assert refused.returncode == 1 and state["status"] == "failed"
         assert "candidates" not in state and "resume_argv" not in state
         assert "dedicated" in state["error"] or "symlinks" in state["error"]
+
+
+def test_malformed_registered_grant_refuses_without_private_detail(tmp_path):
+    workspace = tmp_path / "research"
+    workspace.mkdir(mode=0o700)
+    record_workspace(workspace)
+    grants = workspace / ".prajna/etf-research"
+    grants.mkdir(mode=0o700)
+    grant = grants / ("a" * 64)
+    grant.touch(mode=0o600)
+    grant.write_text('{"revoked":false,"private_marker":"private-grant-not-operator-output"}')
+    project = tmp_path / "ordinary-project"
+    project.mkdir()
+    result = installed_locate(project, tmp_path, "--asset-count", "3")
+    assert result.returncode == 1
+    refusal = json.loads(result.stdout)
+    assert refusal["status"] == "failed" and "Incomplete" in refusal["error"]
+    output = result.stdout + result.stderr
+    assert str(grant) not in output and "private-grant-not-operator-output" not in output
+    assert "Traceback" not in output and "resume_argv" not in refusal

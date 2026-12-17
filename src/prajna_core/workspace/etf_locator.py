@@ -1,5 +1,6 @@
 """Find an existing ETF workspace. No registration, market reads or full-home search."""
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -56,10 +57,14 @@ def _baskets(roots, args):
     if not (roots.state_path.parent / "etf-research").exists():
         return []
     baskets = set()
-    for key in discovery_grants(roots, PORTFOLIO_DISCOVERY_FIELDS, symbols=args.symbols):
-        basket = tuple(permitted(roots, key)["selection"]["symbols"])
-        if args.asset_count is None or len(basket) == args.asset_count:
-            baskets.add(basket)
+    try:
+        for key in discovery_grants(roots, PORTFOLIO_DISCOVERY_FIELDS, symbols=args.symbols):
+            basket = tuple(permitted(roots, key)["selection"]["symbols"])
+            if args.asset_count is None or len(basket) == args.asset_count:
+                baskets.add(basket)
+    except (KeyError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError("Incomplete local ETF permission record; restore the original verified grant "
+                         "or stop without opening the study.") from error
     return sorted(baskets)
 
 
