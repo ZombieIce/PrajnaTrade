@@ -132,6 +132,12 @@ def test_quarterly_research_keeps_failures_and_refuses_mixed_costs():
     assert failed["validation_overlap_status"] == "unknown" and failed["validation_overlap_count"] is None
     assert "excess_vs_benchmark" not in failed
     assert long["excess_vs_benchmark"] == -0.0625
+    # Settled orders alone cannot establish a complete valuation curve.
+    unpriced = trial(60, 0.25)
+    unpriced["buy_hold"]["metrics"]["raw_price_return"] = None
+    result = compare_trials([trials[0], unpriced])
+    assert result["status"] == "partial" and "excess_vs_benchmark" not in result["trials"][1]
+
     event = {"effective_date": "2024-04-02", "symbol": "511260", "ratio": "2"}
     short_run = dict(trials[0], share_events=[event])
     restricted = dict(trial(120, 0.0625), share_events=[event], status="partial")
