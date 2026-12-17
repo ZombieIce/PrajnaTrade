@@ -113,10 +113,10 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 """
 
 
-def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
+def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
                 program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None,
                 deny_full_report=False):
-    entry = root / "runtime/.venv/bin" / program
+    entry = bin_dir / program
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
         hook.write(DENIED_ACCESS_AUDIT)
@@ -144,6 +144,12 @@ def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, 
         assert "Denied request attempted market payload access" in result.stderr
         return None
     return json.loads(result.stdout)
+
+
+
+@pytest.fixture
+def _validation(installed_research_bin):
+    return partial(_run_validation, bin_dir=installed_research_bin)
 
 
 def test_report_custody_checks_both_inherited_authorities_without_payload(tmp_path, capsys, monkeypatch):
@@ -226,7 +232,7 @@ def test_installed_dependency_evidence_hashes_actual_recorded_bytes(tmp_path, mo
 @pytest.mark.isolation
 @MACOS
 def test_installed_freeze_native_trial_does_not_open_held_out_rows(
-    tmp_path, capsys, operator, installed_research_bin,
+    tmp_path, capsys, operator, installed_research_bin, _validation,
 ):
     def invoke(*args):
         return data_report(tmp_path, capsys, *args)
@@ -377,7 +383,7 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(
 @pytest.mark.isolation
 @MACOS
 def test_installed_freeze_locked_risk_and_external_etf_and_batch(
-    tmp_path, capsys, operator, installed_research_bin,
+    tmp_path, capsys, operator, installed_research_bin, _validation,
 ):
     from datetime import date, timedelta
 

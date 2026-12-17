@@ -209,13 +209,29 @@ def initialize(workspace, platform, *extra):
     )
 
 
-@pytest.fixture
-def installed_research_bin(tmp_path):
-    """Exercise installed-only CLI contracts even when pytest itself is editable."""
-    platform = _platform(tmp_path, production_modules=True, complete_runtime=True)
-    workspace = tmp_path / "runtime"
-    result = initialize(workspace, platform)
-    assert result.returncode == 0, result.stdout or result.stderr
+@pytest.fixture(scope="session")
+def installed_research_bin(tmp_path_factory, request):
+    """Reuse one offline non-editable install; each CLI caller owns its workspace."""
+    from fcntl import LOCK_EX, flock
+
+    base = tmp_path_factory.getbasetemp()
+    # xdist workers have different basetemps under the same invocation root.
+    if hasattr(request.config, "workerinput"):
+        base = base.parent
+    install = base / "native-etf-cli-install"
+    install.mkdir(exist_ok=True)
+    ready = install / "ready"
+    workspace = install / "runtime"
+    with (install / "setup.lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        if not ready.is_file():
+            assert not (install / "synthetic-platform").exists(), "Incomplete shared CLI installation"
+            platform = _platform(install, production_modules=True, complete_runtime=True)
+            result = initialize(workspace, platform)
+            assert result.returncode == 0, result.stdout or result.stderr
+            ready.touch()
+    # Share only the installed executables and their dependency files. Tests
+    # run with bytecode writes disabled and pass their own --workspace.
     return workspace / ".venv/bin"
 
 
