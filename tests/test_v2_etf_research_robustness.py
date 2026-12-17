@@ -55,11 +55,16 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
                                  start=days[0], end=days[-1])
         binding = {"cycle_id": cycle, "grant_id": grant, "evidence_id": evidence["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
-        for row in (_trial("monthly", frozen["development"]),
-                    _trial("failed", frozen["development"], window=60, status="failed"),
-                    _trial("wrong-calendar", [*frozen["development"][:-1], "2099-01-01"])):
-            row.update(cycle_id=cycle, version_id=meta["version_id"], frozen_id=meta["frozen_id"],
-                       score_start=frozen["score_start"], warmup=frozen["warmup"])
+        assert meta["warmup"]
+        for row, warmup in (
+            (_trial("monthly", frozen["development"]), frozen["warmup"]),
+            (_trial("failed", frozen["development"], window=60, status="failed"), frozen["warmup"]),
+            (_trial("wrong-calendar", [*frozen["development"][:-1], "2099-01-01"]), frozen["warmup"]),
+            (_trial("warmup-promoted", days[len(meta["warmup"]) - 1:]), meta["warmup"][:-1]),
+            (_trial("longer-one", days[len(frozen["warmup"]) + 1:]), days[:len(frozen["warmup"]) + 1]),
+            (_trial("longer-two", days[len(frozen["warmup"]) + 1:]), days[:len(frozen["warmup"]) + 1]),
+        ):
+            row.update(cycle_id=cycle, version_id=meta["version_id"], frozen_id=meta["frozen_id"], warmup=warmup)
             save(trial_path(roots, cycle, row["run_name"]), row, binding, view.checkpoint)
 
     args = ("etf", "compare", "--name", name, "--cycle", cycle, "--research-grant", grant, "--run", "monthly", "failed")
@@ -76,6 +81,11 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
     bad_scope = operator(*args[:-1], "wrong-calendar", "--robustness", **{**opts, "code": 2})
     assert bad_scope["error"] == "ETF receipt does not match the active frozen Development scope"
     assert "2099-01-01" not in str(bad_scope)
+    shortened = operator(*args[:-1], "warmup-promoted", "--robustness", **{**opts, "code": 2})
+    assert shortened["error"] == bad_scope["error"]
+    longer = operator(*args[:-2], "longer-one", "longer-two", "--robustness", **{**opts, "code": 0})
+    assert longer["parameter_robustness"]["scoring"]["start"] == frozen["development"][1]
+    assert longer["parameter_robustness"]["scoring"]["compute_only_warmup_sessions"] == len(frozen["warmup"]) + 1
     data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", grant)
     refused = operator(*args, "--robustness", **{**opts, "code": 2})
     assert "parameter_robustness" not in refused

@@ -249,7 +249,8 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
             rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
                     for run in args.run)
             frozen_scoring = {
-                "calendar": days, **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
+                "calendar": days, "warmup_sessions": len(meta["warmup"]),
+                **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
             } if args.robustness else None
             try:
                 report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)

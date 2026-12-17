@@ -63,7 +63,9 @@ def compare_trials(reports, *, robustness=False, frozen_scoring=None):
         observations = []
     for report in reports:
         if robustness and frozen_scoring is not None and (
-            report["warmup"] + report["dev_calendar"] != frozen_scoring["calendar"]
+            not report["dev_calendar"] or report["score_start"] != report["dev_calendar"][0]
+            or len(report["warmup"]) < frozen_scoring["warmup_sessions"]
+            or report["warmup"] + report["dev_calendar"] != frozen_scoring["calendar"]
             or any(report[key] != frozen_scoring[key] for key in ("version_id", "data_kind", "frozen_id"))
         ):
             raise IncompatibleTrials("ETF receipt does not match the active frozen Development scope")
