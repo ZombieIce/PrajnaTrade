@@ -216,3 +216,88 @@ def test_verified_upgrade_continues_same_cut_after_ordinary_expiry(tmp_path, cap
         assert result["frozen_id"] == original["frozen_id"]
         assert result["development"] == plan["development"]
         assert result["validation_overlap_count"] == 1
+
+
+def test_legacy_upgrader_unbound_link_does_not_block_current_frozen_study(tmp_path, capsys, platform, operator):
+    from test_v2_etf_prepare import PRICES
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    assert initialize(tmp_path, platform).returncode == 0
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    active = tmp_path / ".prajna/workspace.json"
+    legacy = json.loads(active.read_bytes())
+    del legacy["previous_state_sha256"]
+    active.write_text(json.dumps(legacy))
+
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+    grant = data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(grant, PRICES))["build_id"]
+    frozen = data_report(tmp_path, capsys, *cycle_args(build, grant, name="current", warmup=0))
+    options = dict(program="prajna-discovery", allowed=set())
+    listing = operator("etf", "resume", **options)
+    assert listing["cycle_id"] == frozen["cycle_id"] and listing["runs"] == []
+    preview = operator("etf", "preview", "--strategy", "mix", "--template", "permanent", "--warmup", "2", **options)
+    assert preview["development"] == frozen["development"][2:]
+    assert preview["validation_overlap_count"] is None
+    assert preview["validation_overlap_status"] == "unknown"
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_legacy_upgrade_recovers_original_grant_without_backfill(tmp_path, capsys, platform, operator):
+    from test_etf_study_locator import installed_locate
+    from test_v2_etf_prepare import PRICES
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    assert initialize(tmp_path, platform).returncode == 0
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+    original = data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(original, PRICES))["build_id"]
+    cycle = data_report(tmp_path, capsys, *cycle_args(build, original, name="original", warmup=0))
+    previous = upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    active = tmp_path / ".prajna/workspace.json"
+    secure = json.loads(active.read_bytes())
+    original_bytes = previous.read_bytes()
+
+    options = dict(program="prajna-discovery", allowed=set())
+    preview = ("etf", "preview", "--strategy", "mix", "--template", "permanent", "--warmup", "2")
+    # A modern binding must not silently fall back if its digest disagrees.
+    previous.write_bytes(original_bytes + b" ")
+    operator("etf", "resume", **options, code=2, forbid_cycle_and_result=True)
+    previous.write_bytes(original_bytes)
+
+    secure.pop("previous_state_sha256")
+    active.write_text(json.dumps(secure))
+    before = active.read_bytes()
+    # Another eligible grant without a cycle isn't a distinct run or consent request.
+    data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))
+    project = tmp_path / "ordinary-project"
+    project.mkdir()
+    locator = installed_locate(project, tmp_path, "--asset-count", "3")
+    assert locator.returncode == 0, locator.stdout
+    route = json.loads(locator.stdout)
+    assert route["symbols"] == ["511260", "513300", "518880"]
+    assert original not in str(route)
+    listing = operator("etf", "resume", **options)
+    assert listing["cycle_id"] == cycle["cycle_id"] and listing["runs"] == []
+    plan = operator(*preview, **options)
+    assert plan["name"] == cycle["name"] and plan["development"] == cycle["development"][2:]
+    assert plan["validation_overlap_status"] == "unknown" and plan["validation_overlap_count"] is None
+    assert active.read_bytes() == before and previous.read_bytes() == original_bytes
+
+    # A copied grant cannot match a different physical workspace, even when
+    # it points at the same data and uses the exact basket and original name.
+    from shutil import copytree
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir(mode=0o700)
+    record_workspace(foreign, data=tmp_path / "PrajnaData")
+    copytree(tmp_path / ".prajna/etf-research", foreign / ".prajna/etf-research")
+    operator("etf", "resume", "--name", "original", workspace=foreign, **options, code=2,
+             forbid_cycle_and_result=True)
+    # A recoverable grant must remain revocable even without the setup digest.
+    operator("revoke-etf-research", "--research-grant", original)
+    operator("etf", "resume", **options, code=2)
+    operator(*preview, **options, code=2)

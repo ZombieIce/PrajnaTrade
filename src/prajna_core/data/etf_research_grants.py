@@ -16,6 +16,7 @@ from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import (
     owner_workspace_reference,
+    previous_portfolio_owners,
     previous_revocation_owner,
     workspace_state_lock,
 )
@@ -105,12 +106,23 @@ def _workspace(roots):
     return owner_workspace_reference(roots)
 
 
-def permitted(roots, key, *, source_deadline=None, consumer_deadline=None):
+def _portfolio_scope(grant):
+    return (grant["purpose"] == "historical_discovery"
+            and grant["selection"]["fields"] == list(PORTFOLIO_DISCOVERY_FIELDS))
+
+
+def _portfolio_owner(roots, grant, workspace):
+    owner = grant["workspace_ref"]
+    return owner == workspace or (_portfolio_scope(grant) and owner in previous_portfolio_owners(roots))
+
+
+def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portfolio=False):
     """Use one instant for owner, source, and any narrower delegated expiry."""
     workspace = _workspace(roots)
     record = _read(_directory(roots), key)
-    _owner(record, workspace)
     grant = record["grant"]
+    if not portfolio or not _portfolio_owner(roots, grant, workspace):
+        _owner(record, workspace)
     now = datetime.now(UTC)
     expiry = grant_expiry(grant)
     if record["revoked"] or (expiry is not None and now >= expiry):
@@ -132,11 +144,11 @@ def discovery_grants(roots, fields, *, symbols=None, key=None):
         record = _read(base, path.name)
         grant = record["grant"]
         expiry = grant_expiry(grant)
-        if (grant["workspace_ref"] == owner and not record["revoked"]
-                and (expiry is None or datetime.now(UTC) < expiry)
+        if (not record["revoked"] and (expiry is None or datetime.now(UTC) < expiry)
                 and grant["purpose"] == "historical_discovery"
                 and grant["selection"]["fields"] == sorted(fields)
-                and (basket is None or grant["selection"]["symbols"] == basket)):
+                and (basket is None or grant["selection"]["symbols"] == basket)
+                and _portfolio_owner(roots, grant, owner)):
             yield path.name
 
 
@@ -219,7 +231,7 @@ def revoke(roots, key):
             raise ResearchBuildError("ETF research owner changed")
         record = _read(base, key)
         reference = record["grant"]["workspace_ref"]
-        if reference != workspace:
+        if not _portfolio_owner(roots, record["grant"], workspace):
             try:
                 previous_owner = previous_revocation_owner(roots, reference)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):

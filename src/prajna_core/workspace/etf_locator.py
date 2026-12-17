@@ -59,7 +59,7 @@ def _baskets(roots, args):
     baskets = set()
     try:
         for key in discovery_grants(roots, PORTFOLIO_DISCOVERY_FIELDS, symbols=args.symbols):
-            basket = tuple(permitted(roots, key)["selection"]["symbols"])
+            basket = tuple(permitted(roots, key, portfolio=True)["selection"]["symbols"])
             if args.asset_count is None or len(basket) == args.asset_count:
                 baskets.add(basket)
     except (KeyError, TypeError, json.JSONDecodeError) as error:

@@ -1126,8 +1126,12 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
             preview_etf_discovery(roots, **request, warmup=20)
         with monkeypatch.context() as missing_lineage:
             missing_lineage.setattr("prajna_core.data.etf_research_cycles.previous_overlap_owners", lambda _: None)
-            with pytest.raises(ValueError):
-                preview_etf_discovery(roots, **request)
+            # Complete overlap attribution is not authority for the
+            # original grant, projection, or frozen inherited cut.
+            continued = preview_etf_discovery(roots, **request)
+            assert continued["validation_overlap_status"] == "unknown"
+            assert continued["validation_overlap_count"] is None
+            assert continued["development"] == sessions[123:134]
         short = preview_etf_discovery(roots, **request, warmup=135)
         assert short["status"] == "partial" and "cycle_id" not in short
         plan = preview_etf_discovery(roots, **request)
@@ -1227,20 +1231,31 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
     with no_payload(monkeypatch):
         data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
                     "--research-grant", key, "--start", sessions[134], code=2)
-        data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
-        with pytest.raises(ValueError):
-            preview_etf_discovery(roots, **request)
-    operator(*preview, *basket, **options, code=2)
-    operator(*preview, "--name", "expanded", **options, code=2)
-    operator("etf", "resume", *basket, **options, code=2)
-    assert len(list(directory.glob("*.json"))) == 2
-    # The native release-upgrade path changes the grant's physical owner,
-    # retaining a verified attribution chain and the same data root. Old
-    # grants stay unusable, even though attribution of their cut is known.
+    # Replay the old upgrader's actual metadata shape. The original private
+    # grants, projections and reservations stay untouched.
     old_owner = etf_research_grants.permitted(roots, key)["workspace_ref"]
     upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
     upgraded = resolve_workspace(tmp_path)
     assert upgraded.data == roots.data
+    active = upgraded.state_path.read_bytes()
+    unbound = json.loads(active)
+    del unbound["previous_state_sha256"]
+    upgraded.state_path.write_text(json.dumps(unbound))
+    assert etf_research_cycles.previous_overlap_owners(upgraded) is None
+    assert operator("etf", "resume", *basket, **options)["cycle_id"] == result["cycle_id"]
+    recovered = operator(*preview, *basket, **options)
+    assert recovered["boundary_source"] == "inherited" and recovered["development"] == result["development"]
+    assert recovered["validation_overlap_status"] == "unknown" and recovered["validation_overlap_count"] is None
+    assert recovered["score_start"] == sessions[123]
+    with no_payload(monkeypatch):
+        data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
+        with pytest.raises(ValueError, match="revoked"):
+            preview_etf_discovery(upgraded, **request)
+    operator(*preview, *basket, **options, code=2)
+    operator(*preview, "--name", "expanded", **options, code=2)
+    operator("etf", "resume", *basket, **options, code=2)
+    assert len(list(directory.glob("*.json"))) == 2
+    upgraded.state_path.write_bytes(active)
     assert old_owner in etf_research_cycles.previous_overlap_owners(upgraded)
     upgraded_key = grant(expanded)
     assert etf_research_grants.permitted(upgraded, upgraded_key)["workspace_ref"] != old_owner

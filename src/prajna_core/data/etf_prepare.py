@@ -28,7 +28,7 @@ def prepare_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cy
 def _prepare(roots, name, key, warmup, inherit_cycle, *, publish):
     if type(warmup) is not int or warmup < 0:
         raise ResearchBuildError("Expected a nonnegative common ETF warmup")
-    access = authorize_research_access(roots, key)
+    access = authorize_research_access(roots, key, portfolio=True)
     grant = access.grant
     if grant["purpose"] != "historical_discovery":
         raise ResearchBuildError("Expected historical ETF Discovery authority")
@@ -64,7 +64,7 @@ def _prepare(roots, name, key, warmup, inherit_cycle, *, publish):
         manifest = access.manifest(selected, cycle_reference=True)
         build = archive_build(roots.data, manifest, before_write=checkpoint)
         args = Namespace(name=name, research_grant=key, build=build, warmup=len(original), signal_cutoff=None)
-        result = freeze_native_etf_cycle(roots, args, {}, reuse_alias=True, inherit_cycle=inherit_cycle)
+        result = freeze_native_etf_cycle(roots, args, {}, reuse_alias=True, inherit_cycle=inherit_cycle, portfolio=True)
         if result["status"] != "recorded" or any(result[k] != plan[k] for k in ("warmup", "development")):
             raise ResearchBuildError("ETF cycle changed during preparation; preview again")
         report.update(name=result["name"], reused_cycle=result["name"] != name,

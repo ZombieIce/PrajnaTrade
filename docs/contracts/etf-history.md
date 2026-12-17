@@ -167,29 +167,37 @@ options. The operator resolves a unique current grant, fixed version and
 frozen study; narrow ambiguous studies by symbols or name. A naturally
 expired grant may identify the historical cut only. Reading requires a
 current grant matching the exact original scope and active source permission.
-Verify the original Build and cycle in this workspace or its proven upgrade
-lineage. Never adopt a revoked, missing or inconsistent record or infer the
-cut from matching dates. A new reference preserves the cut without rebinding
-the old grant, Build, cycle or reports.
-The operator reports the existing native overlap status and count; unknown
-overlap has no numeric count. It never exposes protected dates or other IDs.
+Verify the exact grant, Build and frozen cycle for the same physical private
+workspace. An older upgrade's private predecessor paths may help match the
+owner reference in the independently stored grant but never convey permission
+by themselves. A missing old upgrade digest does not require reauthorization
+when the original grant and projection can still be verified. A recorded but
+invalid upgrade digest is not treated as an old omission. Never adopt a revoked,
+missing or inconsistent record or infer the cut from matching dates. Historical
+portfolio grants cannot create a new cut. A new reference under current authority
+preserves the cut without rebinding the old grant, Build, cycle or reports.
+Complete history is required only for a numeric total of previous overlap;
+unknown has no count. Stored trial reports retain their original evidence.
+The operator never exposes protected dates or other IDs.
 
 To add assets in the same study for the first time, the operator must
 explicitly supply the new study name, expanded grant and original
 `--inherit-cycle` reference. Later calls can recover a unique existing
 binding automatically; they never create an expanded binding. Both grants
 must remain current through publication, Discovery and receipt checks under
-the same workspace, with complete lineage, the original shards intact,
-identical calendar and ending session. The new cycle keeps
-the original protected boundary. Later listings shorten the jointly usable
-Discovery prefix; rerun controls on the same scoring dates. A broken chain,
-incompatible dates, insufficient common warmup or another protected interval
-blocking Discovery means **stop**. Do not silently fall back to a fresh cut.
+the same workspace, with the original shards intact, a verifiable source
+cycle, and an identical calendar and ending session. The new cycle keeps the
+original protected boundary. Later listings shorten the jointly usable
+Discovery prefix; rerun controls on the same scoring dates. Incompatible
+dates, missing source-cycle evidence, insufficient common warmup or a
+protected interval blocking Discovery means **stop**. Do not silently fall
+back to a fresh cut.
 A coincidentally matching cut in an older expanded-basket record is not
 proof of declared inheritance; it cannot be adopted by the portfolio entry.
-A workspace upgrade does not erase prior protection or transfer its grants.
-Verified earlier generations participate in boundary checks; uncertain
-lineage cannot justify a fresh overlapping expanded basket.
+An upgrade does not erase protection or transfer grants to a different
+workspace. Independently verified original portfolio grants remain usable
+for their frozen study and revocable. Uncertain attribution never justifies
+a fresh overlapping expanded basket.
 No raw prices or protected dates belong in the preview.
 
 The following are the underlying operator commands for the original three-

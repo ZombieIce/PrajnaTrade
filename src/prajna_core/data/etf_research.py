@@ -229,7 +229,7 @@ def _run(roots, args, view, selection, binding, plan, package):
 def _deliver(roots, args, name, cycle, plan=None, package=None):
     from prajna_core.data.etf_research_cycles import native_etf_discovery
 
-    with native_etf_discovery(roots, name, cycle, args.research_grant, allow_real_prices=True) as view:
+    with native_etf_discovery(roots, name, cycle, args.research_grant, allow_real_prices=True, portfolio=True) as view:
         meta = view.metadata
         days = meta["warmup"] + meta["dev_calendar"]
         selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=_FIELDS,
@@ -271,14 +271,17 @@ def _recover(roots, args):
     """Resolve an existing study, never infer authority or create a new split."""
     from prajna_core.adapters import legacy_v1
     from prajna_core.data.daily_cycles import native_daily_records
+    from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
+    from prajna_core.data.etf_handoff import ETFHandoffError
     from prajna_core.data.etf_research_builds import authorize_research_access
     from prajna_core.data.etf_research_grants import (
+        ResearchBuildError,
         discovery_grants,
         research_grant_lock,
         verify_prior_grant,
     )
     from prajna_core.data.market_versions import market_lake
-    from prajna_core.workspace.setup import previous_overlap_owners
+    from prajna_core.workspace.setup import owner_workspace_reference, previous_portfolio_owners
 
     restoring = args.action in ("resume", "compare")
     if args.research_grant is not None and args.name is not None and (not restoring or args.cycle is not None):
@@ -287,12 +290,18 @@ def _recover(roots, args):
         return False
     inherited = getattr(args, "inherit_cycle", None)
     candidates = {}
+    failed_source = False
+    checked_grant = False
     with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
-        previous = previous_overlap_owners(roots)
-        if previous is None:
-            raise TrialError("Restore the verified workspace history before continuing this study.")
+        current_owner = owner_workspace_reference(roots)
+        previous = frozenset(previous_portfolio_owners(roots))
         for key in discovery_grants(roots, _FIELDS, symbols=args.symbols, key=args.research_grant):
-            access = authorize_research_access(roots, key)
+            try:
+                access = authorize_research_access(roots, key, portfolio=True)
+            except (ResearchBuildError, ETFHandoffError, FieldEvidencePermissionError):
+                failed_source = True
+                continue
+            checked_grant = True
             owner = access.grant["workspace_ref"]
             for record in native_daily_records(market_lake(roots.data), before_read=access.checkpoint):
                 prior = record["authorization"]
@@ -308,7 +317,7 @@ def _recover(roots, args):
                 bound, renewals = candidates.setdefault(record["frozen_id"], (set(), set()))
                 if prior["grant_id"] == key:
                     bound.add((key, record["name"], record["cycle_id"], prior.get("inherit_cycle")))
-                elif not restoring and "inherit_cycle" not in prior:
+                elif not restoring and owner == current_owner and "inherit_cycle" not in prior:
                     if args.name is not None:
                         # An explicit name cannot be redirected from a revoked
                         # study to another binding of the same basket.
@@ -317,7 +326,13 @@ def _recover(roots, args):
     # Never substitute a different grant for restoring a saved result.
     matches = [row for bound, renewals in candidates.values() for row in bound or renewals]
     if not matches:
-        raise TrialError("No matching authorized frozen ETF study. Check local permissions and original version.")
+        if failed_source:
+            raise TrialError("No matching ETF study with current, verifiable source evidence.")
+        if checked_grant:
+            raise TrialError("No matching frozen ETF study in the existing authorized basket and version. "
+                             "The original cut must be verified; no new split was created.")
+        raise TrialError("No current matching local ETF permission. Verify the original owner's grant, "
+                         "its expiry and revocation status.")
     if len(matches) != 1:
         labels = sorted({f"{name} (cycle {cycle})" if cycle else name for _, name, cycle, _ in matches})
         raise TrialError("Multiple matching ETF studies. Choose a name/cycle or narrow the basket: " + "; ".join(labels))
@@ -330,6 +345,8 @@ def _recover(roots, args):
 
 
 def dispatch(args):
+    from prajna_core.data.daily_cycles import CycleProtectionError
+    from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
     from prajna_core.data.etf_prepare import prepare_etf_discovery
 
     try:
@@ -363,7 +380,13 @@ def dispatch(args):
             raise TrialError("The cycle changed during preparation; preview again")
         return _deliver(roots, args, prepared["name"], prepared["cycle_id"], plan, package)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, ArithmeticError) as error:
-        message = str(error) if isinstance(error, TrialError) else (
-            "Check the portfolio parameters, private workspace, frozen ETF permissions and integrity")
+        if isinstance(error, TrialError):
+            message = str(error)
+        elif isinstance(error, CycleProtectionError):
+            message = "The original ETF split or protected boundary could not be verified. No new split was created."
+        elif isinstance(error, FieldEvidencePermissionError):
+            message = "The original ETF source permission expired or is no longer current."
+        else:
+            message = "Check the portfolio parameters, private workspace, frozen ETF permissions and integrity."
         print(canonical_json({"status": "blocked", "stage": args.action, "error": message}))
         return 2

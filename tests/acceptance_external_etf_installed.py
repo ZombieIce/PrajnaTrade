@@ -1,20 +1,22 @@
 """Opt-in, synthetic-only installed CLI diagnostic. See external_etf_blend/README.md."""
 
+import json
 from datetime import date, timedelta
 
 import pytest
 from test_v2_etf_external_strategy import THREE, assert_mix, external, synthetic_prices
 from test_v2_etf_research_bridge import operator  # noqa: F401 - installed CLI
+from test_v2_etf_grant_upgrade import upgrade
 from test_v2_observed_discovery import MACOS
+from test_workspace_setup import initialize, platform, publish_skills  # noqa: F401
 
 
 @pytest.fixture
-def synthetic_grant(tmp_path, capsys, isolated_market_roots):
+def synthetic_grant(tmp_path, capsys, isolated_market_roots, platform):  # noqa: F811
     from cli_helpers import data_report
-    from test_v2_factor_fixed import record_workspace
     from test_v2_native_etf_cycle_plan import synthetic_release
 
-    record_workspace(tmp_path)
+    assert initialize(tmp_path, platform).returncode == 0
     external(tmp_path / "PrajnaStrategies", THREE, 6)
     dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(20)]
     days = [d.isoformat() for d in dates if d.weekday() < 5]
@@ -48,7 +50,7 @@ def test_prepare_disposable_synthetic_study(tmp_path, synthetic_grant, operator)
 
 @pytest.mark.isolation
 @MACOS
-def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_grant, operator):  # noqa: F811
+def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_grant, operator, platform):  # noqa: F811
     grant = synthetic_grant
 
     def invoke(verb, *args):
@@ -64,8 +66,29 @@ def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_g
     assert not report["benchmark_includes_cash"]
     controls = report["benchmark"]["signals"][0]["weights"]
     assert {s: controls[s] for s in THREE} == pytest.approx(dict.fromkeys(THREE, 1 / 3))
+
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    active = tmp_path / ".prajna/workspace.json"
+    state = json.loads(active.read_bytes())
+    del state["previous_state_sha256"]
+    active.write_text(json.dumps(state))
+
+    def continued(verb, *values):
+        return operator("etf", verb, "--symbols", *THREE, *values, program="prajna-discovery")
+
+    parameters = ("--parameters", '{"window":6,"frequency":"quarterly"}')
+    assert continued("resume", "--run", "mixed") == report
+    new = continued("preview", *args, *parameters)
+    assert new["development"] == plan["development"]
+    assert new["validation_overlap_status"] == "unknown"
+    rerun = continued("run", *args, *parameters, "--preview-id", new["preview_id"], "--run", "quarterly")
+    assert_mix(rerun, 6)
+    assert [row["run_name"] for row in continued("compare", "--run", "mixed", "quarterly")["trials"]] == [
+        "mixed", "quarterly",
+    ]
+    assert rerun["cycle_id"] == report["cycle_id"]
     # A later installed-CLI process restores the original result, not today's
     # source. This synthetic temp package is simply moved, not destroyed.
     folder = tmp_path / "PrajnaStrategies/external_mix"
     folder.rename(tmp_path / "retained-source")
-    assert invoke("resume", "--run", "mixed") == report
+    assert continued("resume", "--run", "mixed") == report
