@@ -279,6 +279,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
             "lot_size": 100, "minimum_commission": 0, "stamp_duty_bps": 0,
             "cash_interest_rate": 0, "volatility_sessions_per_year": 252,
             "return_basis": "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
+            "share_conversion": "announced_terms_on_registered_units", "cash_dividends": "excluded",
         },
         "opening_evidence": list(panel.evidence.values()),
         "limits": ["raw_price_only_no_dividend_or_adjustment", "no_price_band_or_fill_proof",
