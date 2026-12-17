@@ -14,7 +14,7 @@ from prajna_core.market.pit import available_by, observed_signal_cutoff, session
 class PortfolioPanel(FixedPanel):
     marks: dict
     flags: dict
-
+    factors: dict
     events: dict
     changes: list = field(default_factory=list)
     carried: dict = field(default_factory=dict)
@@ -57,6 +57,35 @@ class PortfolioPanel(FixedPanel):
                     self.carried[key] = reference
         return changed
 
+    def signal_price(self, day, symbol, asof):
+        # Only convert older values into units already effective by this decision.
+        # Use the market ratio, never this account's entitlement/rounding residual.
+        key = day, symbol
+        if not self.bars[key]["signal_eligible"] and self.flags.get(day, {}).get(symbol) != "confirmed_halt":
+            return None
+        price = self.marks[key]["price"]
+        if price is None or self.factors[key] == self.factors[asof, symbol]:
+            return price
+        return float(Fraction(str(price)) * self.factors[key] / self.factors[asof, symbol])
+
+    def risk_window(self, history, day):
+        days = [*(frame["session"] for frame in history["bars"]), day]
+        coverage = {}
+        for symbol in self.symbols:
+            halt_days = longest = streak = observed = 0
+            for session in days:
+                if self.flags.get(session, {}).get(symbol) == "confirmed_halt":
+                    halt_days += 1
+                    streak += 1
+                    longest = max(streak, longest)
+                else:
+                    streak = 0
+                    observed += self.signal_price(session, symbol, day) is not None
+            # Two independently observed returns are the minimum for sample variance.
+            coverage[symbol] = {"observed_quotes": observed, "halt_days": halt_days, "longest_halt": longest,
+                                "usable": observed >= 3 and observed + halt_days == len(days)}
+        return {"session": day, "window": len(days)-1, "by_symbol": coverage}
+
     def mark(self, symbol, index, cutoff):
         opening = cutoff == session_cutoff(self.dates[index], opening=True)
         if opening and not index:
@@ -87,9 +116,10 @@ def portfolio_panel(projection, *, symbols, prehistory):
     if raw.modeled and selected != share_events(symbols, days, data_kind="real"):
         raise ValueError("Mismatch between reviewed public ETF terms and selected execution evidence")
     events = {(e["effective_date"], e["symbol"]): e for e in selected}
-    marks, flags = {}, {}
+    marks, flags, factors = {}, {}, {}
     for symbol in symbols:
         previous = source = age = None
+        factor = Fraction(1)
         for day in days:
             key = day, symbol
             bar = raw.bars[key]
@@ -100,6 +130,9 @@ def portfolio_panel(projection, *, symbols, prehistory):
                 suspended=_status(status.get(key), cutoff, raw.modeled), has_previous=previous is not None,
                 event=event,
             )
+            if event and not event.get("reason"):
+                factor *= Fraction(event["ratio"])
+            factors[key] = factor
             if event and (event.get("reason") or event["full_day_halt"]):
                 raw.evidence[key]["reason"] = event.get("reason", "announced_full_day_halt")
             if issue:
@@ -112,4 +145,4 @@ def portfolio_panel(projection, *, symbols, prehistory):
                 previous = None if issue == "missing_event_evidence" else bar["close"]
                 source, age = (day, 0) if previous else (None, None)
             marks[key] = {"source_date": source, "age_observed_days": age, "price": previous, "adjusted_close": None}
-    return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events)
+    return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events, factors=factors)

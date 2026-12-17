@@ -71,18 +71,22 @@ class FixedPanel(ObservedPanel):
         return {"source_date": day if price else None, "age_observed_days": int(opening) if price else None,
                 "price": price, "adjusted_close": None}
 
+    def signal_price(self, day, symbol, asof):
+        bar = self.bars[day, symbol]
+        return bar["close"] if bar["signal_eligible"] else None
+
     def decision_inputs(self, index, cutoff, count):
         day = self.dates[index]
-        current = {s: {"close": self.bars[day, s]["close"]} for s in self.symbols
-                   if self.bars[day, s]["signal_eligible"]}
+        current = {s: {"close": price} for s in self.symbols
+                   if (price := self.signal_price(day, s, day)) is not None}
         history = {}
         if count:
             # Keep holes on their native sessions; never splice older observations
             # into an N-session risk window. The fixed threshold path requests zero.
             prior = (*self.prehistory[-count:], *self.dates[max(0, index-count):index])[-count:]
             history["bars"] = [
-                {"session": d, "rows": [{"symbol": s, "close": self.bars[d, s]["close"]}
-                                       for s in self.symbols if self.bars[d, s]["signal_eligible"]]}
+                {"session": d, "rows": [{"symbol": s, "close": price} for s in self.symbols
+                                       if (price := self.signal_price(d, s, day)) is not None]}
                 for d in prior
             ]
         return history, {"date_axis": "native_etf", "same_session_bars": current,

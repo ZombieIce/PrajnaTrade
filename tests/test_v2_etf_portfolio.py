@@ -265,8 +265,12 @@ def test_real_sandbox_synthetic_erc_and_missing_warmup_bar(tmp_path):
         assert signal["weights"][s] == pytest.approx(w)
         assert signal["strategy_note"]["risk_contribution"][s] == pytest.approx(1 / 3)
     data["observations"].remove(cell(data, FUNDS[0], DAYS[2], "etf_close"))
-    with pytest.raises(ValueError, match="insufficient_history"):
-        execute(data, pkg, parameters={"window": 4})
+    restricted = execute(data, pkg, parameters={"window": 4})
+    assert restricted["status"] == "partial"
+    assert restricted["candidate"]["reason"] == "insufficient_history"
+    assert not restricted["candidate"]["settled"] and not restricted["candidate"]["fills"]
+    assert restricted["candidate"]["metrics"]["raw_price_return"] is None
+    assert restricted["benchmark"]["settled"] and restricted["buy_hold"]["settled"]
 
 
 def test_custom_group_sleeve_and_bad_or_incomplete_portfolio_parameters():
@@ -538,3 +542,39 @@ def test_registered_shares_convert_once_without_an_order_or_a_false_weight_cross
         assert len(ledger["signals"]) == 1
         assert ledger["share_changes"] == [{"session": DAYS[2], "symbol": symbol, "old_shares": 10000,
                                            "new_shares": new_shares, "ratio": ratio, "rounding": rounding}]
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("window", "method"), [(20, "erc"), (60, "inverse_volatility"), (120, "erc")])
+def test_joint_risk_calendar_preserves_halt_zero_and_removes_only_expected_split_move(tmp_path, window, method):
+    from datetime import date, timedelta
+
+    from prajna_core.registry.compute import prepare_environment
+
+    days = [str(date(2025, 1, 1) + timedelta(days=i)) for i in range(window + 2)]
+    funds = FUNDS[:2]
+    package = preview_portfolio_package("risk", funds, template=method)
+    package, _ = prepare_environment(tmp_path, package)
+    actual = projection(funds, days, warmup=window)
+    control = projection(funds, days, warmup=window)
+    share_day = window // 2
+    actual["share_events"] = [conversion(funds[0], days[share_day-2:], ratio="2")]
+    for index, day in enumerate(days):
+        k = index-1 if index == share_day else index
+        a = 10 + (k % 3)
+        for field in ("etf_open", "etf_close"):
+            cell(control, funds[0], day, field)["value"] = str(a)
+            cell(actual, funds[0], day, field)["value"] = str(a if index < share_day else a / 2)
+            for data in (actual, control):
+                cell(data, funds[1], day, field)["value"] = str(10 + index % 4)
+    halt(actual, funds[0], days[share_day])
+    ledger = execute(actual, package, parameters={"window": window})["candidate"]
+    expected = execute(control, package, parameters={"window": window})["candidate"]
+    assert ledger["signals"][0]["weights"] == pytest.approx(expected["signals"][0]["weights"])
+    evidence, = ledger["risk_windows"]
+    assert evidence["window"] == window and evidence["session"] == days[window]
+    assert evidence["by_symbol"][funds[0]] == {
+        "observed_quotes": window, "halt_days": 1, "longest_halt": 1, "usable": True,
+    }
+    assert evidence["by_symbol"][funds[1]]["observed_quotes"] == window + 1

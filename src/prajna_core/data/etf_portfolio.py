@@ -101,6 +101,8 @@ class _Orders:
         self.pending = None
         self.retries = 0
         self.paused = False
+        self.windows = []
+        self.reason = None
 
     def decide(self, decision, context, state, history, view, skipped):
         self.checkpoint()
@@ -110,7 +112,7 @@ class _Orders:
             # Native replay offers an attempt to this close even when the
             # batch is partial or valuation/decision input is unavailable.
             self.band_cash.settle(attempt)
-        if self.paused:
+        if self.paused or self.reason:
             return False, TargetAllocationIntent(), state, None
         if current_attempt:
             if not attempt["batch_complete"]:
@@ -143,12 +145,20 @@ class _Orders:
                 "observed_inputs": {**view, "marked_notionals": marked},
             })
         intent, state = decision(context, state, history=history)
-        if isinstance(state, dict) and "allocation_error" in state:
+        failed = isinstance(state, dict) and "allocation_error" in state
+        if "bars" in history and (intent.weights or failed):
+            window = self.panel.risk_window(history, context.signal_date)
+            self.windows.append(window)
+            if not all(item["usable"] for item in window["by_symbol"].values()):
+                self.reason = "insufficient_history"
+                return False, TargetAllocationIntent(), {"allocation_error": self.reason}, None
+        if failed:
             code = state["allocation_error"]
             if code not in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
                             "zero_volatility", "erc_failed"):
                 code = "invalid_model"
-            raise ValueError(f"ETF allocation failed: {code}")
+            self.reason = code
+            return False, TargetAllocationIntent(), {"allocation_error": code}, None
         if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
             raise ValueError("ETF strategy must emit only target weights or hold")
         self.pending = intent
@@ -210,12 +220,13 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
                            "held": bool(day["shares"][symbol])})
     metrics = _metrics(curve, fills, options["initial_cash"])
     complete = bool(attempts and attempts[-1]["batch_complete"])
-    if not fills and not complete:
+    if orders.reason or (not fills and not complete):
         # A position never built is not evidence for a flat full-period return.
         metrics.update(raw_price_return=None, max_drawdown=None, annualized_volatility=None)
     settled = complete and metrics["raw_price_return"] is not None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
+        "risk_windows": orders.windows, **({"reason": orders.reason} if orders.reason else {}),
         "share_changes": panel.changes, "valuation_issues": issues,
         "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
         "execution_state": {"paused": exhausted, "retry_limit": _MAX_RETRIES},
