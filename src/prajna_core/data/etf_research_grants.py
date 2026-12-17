@@ -22,6 +22,8 @@ from prajna_core.workspace.setup import (
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
+PORTFOLIO_DISCOVERY_FIELDS = ("etf_close", "etf_open", "suspended")
+
 PURPOSES = ("historical_discovery", "system_replay")
 
 

@@ -485,11 +485,26 @@ def test_fresh_phase_two_setup_define_sync_and_discovery(tmp_path, platform, aut
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
-def test_installed_discovery_recovers_archived_run_but_cannot_dispatch_operators(tmp_path, platform):
+def test_installed_discovery_recovers_archived_run_but_cannot_dispatch_operators(tmp_path, platform, capsys):
     release = publish_skills(platform, "prajna-validation", "prajna-shadow")
     workspace = tmp_path / "research"
     result = initialize(workspace, release)
     assert result.returncode == 0, result.stdout or result.stderr
+    # A new, unrelated project can route to this exact installed generation without opening reports.
+    from test_etf_study_locator import installed_locate
+
+    project = tmp_path / "ordinary-project"
+    project.mkdir()
+    for entry in (None, workspace / ".venv/bin/prajna-setup"):
+        routed = installed_locate(project, tmp_path, executable=entry)
+        assert routed.returncode == 0, routed.stdout or routed.stderr
+        route = json.loads(routed.stdout)
+        assert route["revision"] == release[1] and route["stage"] == "installation"
+        assert route["resume_argv"] == [str(workspace / ".venv/bin/prajna-discovery"), "etf",
+                                        "--workspace", str(workspace), "resume"]
+    from test_etf_study_locator import check_registered_basket
+
+    check_registered_basket(workspace, project, tmp_path, capsys)
     fixture = repo_root() / "tests/fixtures/issue202"
     data = workspace / "PrajnaData"
     receipt = data / "research_receipts/base.json"

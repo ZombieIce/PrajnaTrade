@@ -89,7 +89,9 @@ def test_installed_automatic_continuation_never_replaces_missing_or_ambiguous_hi
     other = data_report(tmp_path, capsys, *registration(second, PRICES))["build_id"]
     data_report(tmp_path, capsys, *cycle_args(other, second, name="second", warmup=0))
     assert "Multiple" in operator(*preview, **options, code=2)["error"]
-    assert "Multiple" in operator("etf", "resume", **options, code=2)["error"]
+    ambiguity = operator("etf", "resume", **options, code=2)["error"]
+    assert all(word in ambiguity for word in ("Multiple", "pilot", "second"))
+    assert key not in ambiguity and second not in ambiguity
     assert operator("etf", "resume", "--name", "pilot", **options)["cycle_id"] == old["cycle_id"]
     assert operator(*preview, "--name", "pilot", **options) == plan
     operator("revoke-etf-research", "--research-grant", key)
@@ -244,7 +246,13 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     assert comparison["trials"][0]["candidate"]["metrics"] == account["metrics"]
     assert comparison["trials"][0]["validation_overlap_count"] == plan["validation_overlap_count"]
     assert comparison["trials"][1]["benchmark"]["metrics"] == report["benchmark"]["metrics"]
-    assert invoke("resume")["runs"] == ["band", "quarter"]
+    listing = invoke("resume")
+    assert listing["runs"] == ["band", "quarter"]
+    for recorded, saved in zip(listing["trials"], (report, other), strict=True):
+        for field in ("run_name", "package", "parameters", "symbols", "research_identity", "options",
+                      "version_id", "cycle_id", "frozen_id", "benchmark_name", "benchmark_includes_cash"):
+            assert recorded[field] == saved[field]
+        assert recorded["scored"] == [saved["development"][0], saved["development"][-1]]
     (tmp_path / "PrajnaStrategies/permanent/strategy/decision.py").write_text("raise AssertionError()")
     assert invoke("resume", "--run", "band") == report
     assert operator("etf", "resume", "--name", cycle["name"], "--research-grant", grant, *key,
@@ -346,3 +354,44 @@ def test_invalid_edited_strategy_exits_safely_with_syntax_guidance(tmp_path, cap
                       "--strategy", "etf_daily", "--warmup", "2", program="prajna-discovery", allowed=set(), code=2)
     assert "Python syntax" in report["error"] and "decision.py" in report["error"]
     assert "do-not-echo-source" not in str(report) and "Traceback" not in str(report)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_same_five_symbol_receipts_distinguish_cash_from_equal_weights(tmp_path):
+    from test_v2_etf_portfolio import DAYS, FUNDS, execute, projection
+    from test_v2_factor_fixed import record_workspace
+
+    from prajna_core.data import etf_research_reports as reports
+    from prajna_core.data.etf_trial_identity import recorded_identity
+    from prajna_core.registry.portfolio import preview_portfolio_package
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    roots = resolve_workspace(tmp_path)
+    symbols = [*FUNDS, "510360", "512100"]
+    data = projection(symbols, warmup=1)
+    cycle = "a" * 64
+    data["cycle_id"] = cycle
+    binding = {"cycle_id": cycle, "grant_id": "b" * 64, "evidence_id": "c" * 64,
+               "version_id": data["version_id"], "snapshot": "d" * 64}
+    mixed = {**dict.fromkeys((*FUNDS, "CASH"), .25), "510360": 0, "512100": 0}
+    equal = dict.fromkeys(symbols, .20)
+    for name, weights in (("mixed", mixed), ("equal", equal)):
+        package = preview_portfolio_package("permanent", symbols, parameters={"weights": weights})
+        result = execute(data, package, score_start=DAYS[2])
+        assert result["status"] == "completed"
+        receipt = {**result, "run_name": name, "label": "同一永久组合", "scope": "development",
+                   "data_kind": "synthetic", "version_id": data["version_id"], "cycle_id": cycle,
+                   "frozen_id": data["frozen_id"], "symbols": symbols, "parameters": package.normalized_parameters(),
+                   "package": package.identity().to_json(), "strategy_id": "permanent",
+                   "benchmark_name": "monthly_equal_weight", "execution": "next_unadjusted_open_proxy",
+                   "limitations": result["limits"], "warmup": DAYS[:2], "development": DAYS[2:]}
+        reports.save(reports.trial_path(roots, cycle, name), receipt, binding, lambda: None)
+    (tmp_path / "five_equal.csv").write_text("name,return\nmixed,0.3549")
+    rows = [recorded_identity(reports.restore(reports.trial_path(roots, cycle, name), binding, lambda: None))
+            for name in ("mixed", "equal")]
+    assert rows[0]["parameters"]["weights"] == mixed and rows[1]["parameters"]["weights"] == equal
+    assert rows[0]["research_identity"] != rows[1]["research_identity"]
+    assert rows[0]["benchmark_includes_cash"] is rows[1]["benchmark_includes_cash"] is False
+    assert rows[0]["scored"] == rows[1]["scored"] == [DAYS[2], DAYS[-1]]
