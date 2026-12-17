@@ -50,7 +50,28 @@ assignments for #346, #350 and #400 ended. Their records are evidence only.
   rechecks for fixes, base drift, candidate changes and review disagreements
   under the [delivery gates](#delivery-gates).
 
-## Restore #218 before scheduling
+## Current delivery: ETF research
+
+Read [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414), the assigned
+capability, current native dependencies, owners and remote main before resuming.
+P0 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) targets 1–2
+short PRs into main. No long-lived integration branch or separate review
+ticket. The later stages need their own assignments. Keep #413 Draft and
+out of this work. Do not infer any permission to download, retain, validate,
+trade or publish from the technical plan.
+
+For each stable-version PR require independent Standards and Spec reviews
+in separate contexts plus full CI, exact candidate/tree verification and
+post-merge main regression. The user alone authorizes Ready and merge
+for a particular candidate. Record the two user decisions on #414: M1
+Research Preview and M2 Stable candidate. Engineering evidence and each
+human verdict are distinct; M1 is not a prerequisite for P0 engineering
+delivery or independent later work. Retain the original #247/#297 verdicts.
+
+## Historical #218 restoration only
+
+The following schedule and W1 exercise describe the original release, **not**
+the current queue. Consult them only to reconstruct that delivery.
 
 1. Read the current [product scope](https://github.com/ZombieIce/PrajnaTrade/issues/218),
    [delivery rules](https://github.com/ZombieIce/PrajnaTrade/issues/350) and
@@ -110,13 +131,22 @@ strategy, main-board history, purchase or main merge is required for #247.
 
 ## Delivery gates
 
+Before scoping a feature, compare the [capability guide](../CAPABILITIES.md)
+with current main. Describe the user task, reusable workflow, verified data
+scope, remaining gap and smallest user-visible acceptance case.
+For every PR into main, Dot updates affected sections and adds one log entry
+in the same PR. For unchanged behavior, record what was checked and why
+there is no capability change. Independent review checks the claims against
+the candidate and distinguishes synthetic evidence from real use. Dot
+confirms the record against the landed tree after merge. Include changes
+from any intermediate integration branches. Keep private artifacts local.
+
 - Group implementation, tests and guidance by independently useful behavior.
   Usually one to three PRs per capability. Split for review, rollback or
   conflict risk. Track internal tasks on the capability. Keep independent
   reviews on the PR and the capability. No extra review issues.
 - Use an isolated branch and worktree from the verified remote target.
-  Target `codex/issue-218-v2` until #317 merges, then use short reviewed
-  PRs to `main`. Never push directly. Integration-only permission ends at
+  Since #317 merged, use short reviewed PRs to `main`. Never push directly. Integration-only permission ends at
   the switch. Use `Refs` and check historical closing directives.
   Verify current merge authority for the specific task. The original
   #391/#392 batch grants no authority for other work. Verify all gates on

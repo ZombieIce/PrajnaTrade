@@ -26,12 +26,16 @@ _LIMITS = {"no_price_band_or_fill_proof", "raw_price_only_no_dividend_or_adjustm
 
 
 def report_path(roots, cycle_id, run):
+    return operator_trial_path(roots, cycle_id, run, portfolio=False)
+
+
+def operator_trial_path(roots, cycle_id, run, *, portfolio):
     """Resolve an exact, owner-bound trial without enumerating generic runs."""
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run):
         raise ValueError("Use a distinct lower-case ETF trial name")
     validate_market_roots(roots)
     metadata = roots.state_path.parent
-    operator = metadata / "etf-threshold-reports"
+    operator = metadata / ("etf-portfolio-reports" if portfolio else "etf-threshold-reports")
     parent = operator / sha256_text(cycle_id, "ETF cycle")
     safe_directory(parent)
     for directory in (metadata, operator, parent):
@@ -47,11 +51,16 @@ def require_fresh(path):
 def seal(path, report, binding, checkpoint):
     """Publish report and authority pin together under current market and grant locks."""
     export_summary(report)
+    seal_trial(path, report, binding, checkpoint, schema=_SCHEMA)
+
+
+def seal_trial(path, report, binding, checkpoint, *, schema):
+    """Shared atomic storage; callers validate their own report schema."""
     text = canonical_json(report) + "\n"
     raw = text.encode("ascii")
     if len(raw) > _LIMIT:
         raise ValueError("ETF trial report exceeds the supported local artifact size")
-    pin = {"schema": _SCHEMA, "binding": binding, "checksum": sha256(raw).hexdigest(), "name": path.name}
+    pin = {"schema": schema, "binding": binding, "checksum": sha256(raw).hexdigest(), "name": path.name}
     safe_directory(path.parent)
     checkpoint()
     for directory in (path.parent.parent, path.parent):
@@ -68,12 +77,13 @@ def seal(path, report, binding, checkpoint):
         staged.rename(path)
 
 
-def reopen(path, binding, checkpoint):
+def reopen_trial(path, binding, checkpoint, *, schema):
+    """Confirm current authority and the immutable packet before decoding."""
     checkpoint()
     safe_directory(path)
     validate_private_directory(path)
     pin = json.loads(read_local_packet(path / "authority.json", "ETF trial authority", limit=16384))
-    if (pin.keys() != {"schema", "binding", "checksum", "name"} or pin["schema"] != _SCHEMA
+    if (pin.keys() != {"schema", "binding", "checksum", "name"} or pin["schema"] != schema
             or pin["binding"] != binding or pin["name"] != path.name):
         raise ValueError("ETF trial is not bound to its current operator authority")
     checksum = sha256_text(pin["checksum"], "ETF report checksum")
@@ -81,7 +91,11 @@ def reopen(path, binding, checkpoint):
     raw = read_local_packet(path / "comparison.json", "ETF trial")
     if sha256(raw).hexdigest() != checksum:
         raise ValueError("ETF trial report differs from its original authority pin")
-    report = json.loads(raw)
+    return json.loads(raw)
+
+
+def reopen(path, binding, checkpoint):
+    report = reopen_trial(path, binding, checkpoint, schema=_SCHEMA)
     if (report["research_identity"] != binding["research_identity"] or report["cycle_id"] != binding["cycle_id"]
             or report["run_name"] != path.name):
         raise ValueError("ETF trial report differs from its authorized inputs")

@@ -1,0 +1,248 @@
+"""Operator-only ETF portfolio research using a fixed Development projection."""
+
+import json
+import re
+
+from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data import etf_research_reports as reports
+from prajna_core.workspace.roots import resolve_workspace
+
+_TEMPLATES = ("permanent", "fixed", "all_weather", "inverse_volatility", "erc")
+
+
+def register(commands, single):
+    parser = commands.add_parser("etf", allow_abbrev=False,
+                                 help="Preview, run or reopen private ETF portfolio Discovery")
+    parser.add_argument("--workspace", action=single)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("preview", "Read-only coverage, portfolio, cost and schedule preview"),
+        ("run", "Execute the exact preview, storing a new private trial"),
+        ("compare", "Compare named trials without rerunning strategies"),
+        ("resume", "List trials or reopen one without rerunning strategies"),
+    ):
+        command = actions.add_parser(action, allow_abbrev=False, help=help_text)
+        command.add_argument("--name", required=True, action=single, help="ETF research cycle name")
+        command.add_argument("--research-grant", required=True, action=single)
+        if action in ("preview", "run"):
+            command.add_argument("--strategy", required=True, action=single, help="External Strategy Package ID")
+            command.add_argument("--template", choices=_TEMPLATES, action=single,
+                                 help="New package only; omit to load existing Python")
+            command.add_argument("--parameters", action=single, help="JSON parameter overrides")
+            command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
+            command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
+            command.add_argument("--inherit-cycle", action=single,
+                                 help="Require a compatible earlier boundary; never inherit its read grant")
+            command.add_argument("--label", action=single, help="Human-readable study name")
+        else:
+            command.add_argument("--cycle", required=True, action=single)
+        if action == "run":
+            command.add_argument("--preview-id", required=True, action=single)
+            command.add_argument("--run", required=True, action=single)
+        if action == "resume":
+            command.add_argument("--run", action=single)
+        if action == "compare":
+            command.add_argument("--run", required=True, nargs="+", action=single)
+
+
+_FIELDS = ["etf_close", "etf_open", "suspended"]
+
+
+class TrialError(ValueError):
+    """Public operator guidance, never worker output or a local path."""
+
+
+def _parameters(raw):
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise TrialError("Duplicate parameter; supply each value once")
+        return dict(items)
+
+    value = {} if raw is None else json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise TrialError("Expected a JSON parameter object")
+    return value
+
+
+def _plan(roots, args):
+    from prajna_core.data.etf_prepare import preview_etf_discovery
+    from prajna_core.registry.packages import load_package, strategies_root
+    from prajna_core.registry.portfolio import (
+        portfolio_options,
+        preview_portfolio_package,
+        validate_allocation,
+    )
+
+    if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
+        raise TrialError("Use a lower-case strategy ID")
+    schedule = preview_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
+                                     warmup=args.warmup, inherit_cycle=args.inherit_cycle)
+    if schedule["status"] == "partial":
+        return schedule, None
+    if schedule["status"] != "planned":
+        raise TrialError("No authorized research plan")
+    symbols = sorted(schedule["selection"]["symbols"])
+    directory = strategies_root(roots.strategies) / args.strategy
+    if directory.is_symlink():
+        raise TrialError("Use a direct external Strategy Package")
+    overrides = _parameters(args.parameters)
+    if args.template:
+        if directory.exists():
+            raise TrialError("Package already exists. Omit --template and preview the existing Python.")
+        package = preview_portfolio_package(args.strategy, symbols, template=args.template, parameters=overrides)
+    else:
+        package = load_package(directory)
+    manifest = package.manifest
+    if (manifest.strategy_id != args.strategy or len(manifest.data_requirements) != 1
+            or sorted(manifest.data_requirements[0].universe) != symbols):
+        raise TrialError("Strategy and granted ETF portfolio differ")
+    parameters = package.normalized_parameters(overrides)
+    validate_allocation(symbols, parameters)
+    required = max(manifest.warmup_sessions, manifest.history_requirements.get("bars", 0))
+    if parameters.get("template") in ("erc", "inverse_volatility"):
+        required = parameters["window"]
+    if required > len(schedule["warmup"]):
+        raise TrialError("Insufficient fixed warmup. Use one shared compute-only prefix for every comparison.")
+    plan = {
+        "scope": "development", "status": "planned", "name": schedule["name"],
+        "strategy_id": args.strategy, "label": args.label or args.strategy, "symbols": symbols,
+        "package": package.identity(parameters).to_json(), "parameters": parameters,
+        "coverage": schedule["coverage"],
+        "options": portfolio_options(roots.root, package),
+        "benchmark_name": "monthly_equal_weight" if len(symbols) > 1 else "buy_and_hold",
+        "benchmark_includes_cash": args.include_cash, "cash_interest": 0,
+        "minimum_commission": 0, "stamp_duty": 0, "lot_size": 100,
+        "decision": "Asia/Shanghai 15:31", "execution": "next_unadjusted_open_proxy",
+        "limitations": ["price_return_only", "no_dividends", "not_confirmed_fills", "no_open_status_proof"],
+        "formal_validation_eligible": False, "shadow_eligible": False,
+        **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
+                                   "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id")},
+    }
+    plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
+                                 "requested_warmup": args.warmup})
+    return plan, package
+
+
+def _attempt(roots, args, plan, package, projection, checkpoint):
+    from prajna_core.data.etf_portfolio import run_portfolio
+    from prajna_core.registry.compute import prepare_environment
+    from prajna_core.registry.portfolio import create_portfolio_package
+    from prajna_core.registry.runner import IsolationUnavailable
+
+    if args.template:
+        package = create_portfolio_package(roots.strategies, args.strategy, plan["symbols"],
+                                           template=args.template, parameters=_parameters(args.parameters))
+    if package.identity(plan["parameters"]).to_json() != plan["package"]:
+        raise TrialError("Package differs from preview")
+    try:
+        if "requirements.txt" in package.sources:
+            package, _ = prepare_environment(roots.root, package)
+        return run_portfolio(projection, package, plan["parameters"], options=plan["options"],
+                             score_start=plan["score_start"], checkpoint=checkpoint,
+                             include_cash=plan["benchmark_includes_cash"])
+    except (ValueError, ArithmeticError) as error:
+        # Never persist worker output, arbitrary exception text or an expired grant.
+        checkpoint()
+        reason = "isolation_unavailable" if isinstance(error, IsolationUnavailable) else "decision_failed"
+        for code in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
+                     "zero_volatility", "erc_failed", "invalid_model"):
+            if str(error) == f"ETF allocation failed: {code}":
+                reason = code
+        return {"status": "failed", "reason": reason, "research_identity": digest({
+            "preview": plan["preview_id"], "cycle": projection["cycle_id"], "evidence": digest(projection),
+            "package": package.identity(plan["parameters"]).to_json(),
+        })}
+
+
+def _run(roots, args, view, selection, binding, plan, package):
+    from prajna_core.data.etf_threshold_reports import require_fresh
+
+    meta = view.metadata
+    if (plan["warmup"] + plan["development"] != meta["warmup"] + meta["dev_calendar"]
+            or plan["version_id"] != meta["version_id"] or plan["symbols"] != selection["symbols"]
+            or plan["data_kind"] != meta["data_kind"]):
+        raise TrialError("Frozen ETF inputs differ from the preview")
+    path = reports.trial_path(roots, meta["cycle_id"], args.run)
+    require_fresh(path)
+    projection = view.observations(**selection)
+    view.checkpoint()
+    attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
+    report = {
+        **plan, "run_name": args.run, "dev_calendar": plan["development"],
+        "frozen_warmup": meta["warmup"], "frozen_development": meta["dev_calendar"],
+        **{k: meta[k] for k in ("cycle_id", "dev_snapshot_id", "frozen_id", "build_id", "clock")},
+        "gaps": projection["gaps"], "exploration_only": True, **attempt,
+    }
+    reports.save(path, report, binding, view.checkpoint)
+    return report
+
+
+def _deliver(roots, args, name, cycle, plan=None, package=None):
+    from prajna_core.data.etf_research_cycles import native_etf_discovery
+
+    with native_etf_discovery(roots, name, cycle, args.research_grant, allow_real_prices=True) as view:
+        meta = view.metadata
+        days = meta["warmup"] + meta["dev_calendar"]
+        selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=_FIELDS,
+                         start=days[0], end=days[-1])
+        evidence = view.evidence(**selection)
+        binding = {"cycle_id": cycle, "grant_id": args.research_grant, "evidence_id": evidence["evidence_id"],
+                   "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
+        if args.action == "run":
+            report = _run(roots, args, view, selection, binding, plan, package)
+        elif args.action == "compare":
+            if not 2 <= len(args.run) <= 20:
+                raise TrialError("Name 2–20 trials to compare")
+            rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
+                    for run in args.run)
+            report = reports.compare_trials(rows)
+        elif args.run:
+            report = reports.restore(reports.trial_path(roots, cycle, args.run), binding, view.checkpoint)
+        else:
+            directory = reports.trial_path(roots, cycle, "index").parent
+            names = sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
+            for run in names:
+                reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
+            report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
+                      "name": name, "cycle_id": cycle, "runs": names}
+        raw = canonical_json(report)
+        view.checkpoint()
+        print(raw)
+        return 0 if report["status"] == "completed" else 3
+
+
+def dispatch(args):
+    from prajna_core.data.etf_prepare import prepare_etf_discovery
+
+    try:
+        roots = resolve_workspace(args.workspace)
+        if args.action in ("resume", "compare"):
+            return _deliver(roots, args, args.name, args.cycle)
+        if args.warmup is None:
+            args.warmup = 120
+        plan, package = _plan(roots, args)
+        if plan["status"] == "partial" or args.action == "preview":
+            print(canonical_json(plan))
+            return 0 if plan["status"] == "planned" else 3
+        if args.preview_id != plan["preview_id"]:
+            raise TrialError("Plan, package or assumptions changed. Preview the current request again.")
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", args.run):
+            raise TrialError("Use a distinct lower-case trial name")
+        prepared = prepare_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
+                                         warmup=args.warmup, inherit_cycle=args.inherit_cycle)
+        if prepared["status"] == "partial":
+            print(canonical_json(prepared))
+            return 3
+        if prepared["status"] != "recorded" or any(
+            prepared[k] != plan[k] for k in (
+                "name", "version_id", "score_start", "development", "warmup",
+                "boundary_source", "inherited_cycle_id", "coverage",
+            )
+        ):
+            raise TrialError("The cycle changed during preparation; preview again")
+        return _deliver(roots, args, prepared["name"], prepared["cycle_id"], plan, package)
+    except (ValueError, OSError, RuntimeError, KeyError, TypeError, ArithmeticError) as error:
+        message = str(error) if isinstance(error, TrialError) else (
+            "Check the portfolio parameters, private workspace, frozen ETF permissions and integrity")
+        print(canonical_json({"status": "blocked", "stage": args.action, "error": message}))
+        return 2

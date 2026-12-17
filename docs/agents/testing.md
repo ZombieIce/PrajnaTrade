@@ -21,6 +21,12 @@ when installed (set `PYTEST_WORKERS=0` for serial runs), and prints the mode
 and command. Point it at a specific interpreter with
 `PYTHON=/path/to/python scripts/test.sh fast`.
 
+`tests/test_v2_etf_research.py` covers [portfolio Discovery](../../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview).
+Run installed commands against an external synthetic workspace. The native
+macOS cases exercise isolated strategy replay, common dates, comparison,
+failure retention and grant-bound recovery. These tests neither establish
+real ETF coverage nor record the user's M1 decision.
+
 `tests/test_v2_etf_momentum.py` exercises the installed standalone
 [ETF study](../contracts/factor-fixed.md#standalone-etf-momentum-393),
 including the native partition allowlist, independent fit authority,

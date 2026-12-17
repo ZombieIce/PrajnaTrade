@@ -1,0 +1,146 @@
+# PrajnaTrade 现有功能与使用边界
+
+本文回答三个问题：**现在能做什么？从哪个入口开始？要完成新的研究还差哪一步？** 以已合入 main 的实现为准。研究工作区可能固定在旧版，先用 `prajna-setup verify` 核对安装版本。
+
+首轮盘点基线为 [affe51b0](https://github.com/ZombieIce/PrajnaTrade/commit/affe51b01362fcd1aee7c00e4b8a36ab234b6aaf)（2026-12-17）。文末按合入记录维护。这里只记录产品能力与证据边界。ETF 稳定版见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414)，[#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) 保留历史结论，命令细节见各节链接。本清单不授予取数、验证、账户或发布权限。
+
+## 1. 从研究问题选入口
+
+| 我想做什么 | 先用什么 | 当前能走到哪一步 |
+|---|---|---|
+| 从空工作区取得 511260、513300、518880，之后离线重用 | [PrajnaData 三 ETF 历史](contracts/etf-history.md) | **真实用过**。私有存储、差集更新、固定版本复读、研究切分 |
+| 拿另一只 ETF 的一段日线 | [Minimal ETF](contracts/minimal-etf.md) | **已有入口**。可选支持的代码和日期，单次 1–16 只、至多 366 个自然日。单次获取不代表已打通后续策略研究 |
+| 保存多个策略共用的标的集合 | [Universe](contracts/universe.md) | **已有入口**。定义、定版、绑定、按日导出。简单策略可直接声明代码，无需另建资产池系统 |
+| 用同一份真实行情比较四档阈值和月度等权 | [三 ETF 策略示例](../examples/threshold/README.md) | **真实用过**。可查看净值、交易和失败原因，可跨会话恢复 |
+| 看单只 ETF 的动量与未来收益关系 | [单 ETF 因子研究](contracts/factor-fixed.md#standalone-etf-momentum-393) | **真实用过**。511260 完成基础统计和诊断复验，无需先建策略包 |
+| 编写自己的 Python 策略、扫描参数 | [Define](../.github/skills/prajna-define/SKILL.md) 和 [Discovery](../.github/skills/prajna-discovery/SKILL.md) | **已有入口**。可在兼容的策略包与数据路径上研究；旧 `etf-thresholds` 只接指定策略 |
+| 用获准 ETF 研究永久组合或全天候 | [组合预览](../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview) | **P0 工程入口**。真实篮子、联网与 M1 用户体验分列待验，见第 5 节 |
+| 将研究结果送去样本外验证和模拟跟踪 | [Validation](../.github/skills/prajna-validation/SKILL.md) 和 [Shadow](../.github/skills/prajna-shadow/SKILL.md) | **有条件**。已有受控流程，个人三 ETF 的 L3 探索报告不能直接转正式候选 |
+| 研究历史主板小市值 | [历史目录](contracts/historical-directory.md)、[股本](contracts/capital.md)、Universe | **分段实现**。完整历史、多日截面及真实策略闭环仍待验 |
+
+“真实用过”只覆盖所列输入和操作。“已有入口”说明能找到实现或明确契约，不能推断所有数据源、资产和运行模式都已实测。合成演练只能证明相应工程行为。未合入的 PR 不计入当前功能。
+
+## 2. 三条数据路径怎么选
+
+**最容易混淆的是选了代码、取得行情、获准让策略读取行情这三步。** 它们由不同入口完成。先确认使用哪条路径，再谈扩展。
+
+### 2.1 个人 ETF 历史与原三 ETF 实测范围
+
+默认代码为 511260、513300、518880。P0 可用 `--symbols` 明确选择 1–16 个受支持的沪深 ETF，首验目标 3–10 只；这不是对任意代码、历史覆盖或留存的保证。可以在已安装对应版本的外部工作区先做只读预览。以下日期只作示例。
+
+```sh
+prajna-setup verify
+prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
+```
+
+1. **获取与复用。** 安装可选 `source` 依赖。按个人使用与归档许可执行。使用 BaoStock 日线，查询截至上海昨日。先确认目录和上市信息，按标的、日期分片。相同授权下复用已核实的分片，延长区间只补缺口；中断后重复原请求可继续。用 `--offline --version` 精确复读。参见 [入口实现](../src/prajna_core/data/etf_history.py)。
+2. **质量与时点。** 保留未复权价格、单位、缺报、零成交和隔离原因。整元成交额的有限精度偏差可保留原值并提示；真实冲突及占位价不能冒充有效成交。经济生效、历史可见证据、实际收件和可查询时间分开。精确证据、可信同期上界和 L3 探索假设需要区分。今天下载不能证明当日系统已收到。
+3. **授权与切分。** 从同一发布版本经 `authorize-etf-research` → `build-daily --cycle-reference` → `cycle-daily` → `project-daily`。Build 固定读哪些版本、字段和区间，周期固定共同起点、预热及一次 70/30 切分。按交易日取前 70% 向下取整为 Discovery，其余为 Validation。各策略不因参数变化重新切分，后续缺口仍留在日历上。研究代码只得到允许的投影。[Build 契约](contracts/daily-build.md) · [周期契约](contracts/daily-cycle.md)
+4. **使用和撤权。** 审阅、研究、拟合权限分开。读取和缓存复用都核对现权。可用 `revoke-etf-research` 撤销。升级后旧授权不继承，只有可核验的历史链能跨代撤销。重叠计数只计可证明属于同一物理工作区的历史；链不完整时显示未知，不能据此宣称样本独立。[撤权](https://github.com/ZombieIce/PrajnaTrade/pull/409) · [重叠披露](https://github.com/ZombieIce/PrajnaTrade/pull/410)
+
+证明范围见 [真实获取与更新](https://github.com/ZombieIce/PrajnaTrade/issues/391)、[首次体验](https://github.com/ZombieIce/PrajnaTrade/issues/247)。原有真实迁移证据只覆盖精度修正前版本；后继版本的部分故障恢复由合成样例验证。
+
+### 2.2 按需取数、导入和管理数据包
+
+以下都是 `prajna-data` 的操作入口。在私有数据根操作，不将原始数据或回执带入公开仓库。
+
+| 任务 | 子命令 | 可复用能力及限制 |
+|---|---|---|
+| 选代码取日线 | [minimal-etf](contracts/minimal-etf.md)、[acquire-daily](contracts/acquire-daily.md) | 预览预算、来源和窗口，执行与归档分权。无留存的传输没有可复读版本；主板与 ETF 的来源范围分别核对 |
+| 本地导入与初始化 | [import-daily](contracts/daily-import.md)、[init-packs](contracts/init-packs.md) | 已有带校验的本地包导入、指定窗口、分片及发布路径。部分包需要外部清单或获许可原件，不能承诺自动补全所有 Standard / Full 字段 |
+| 版本及字段核查 | `version`、[diagnose](contracts/field-diagnostics.md)、`calendar` | 复核固定版本、字段证据、缺口及原因。日历样例预览不提供完整交易所日历 |
+| 更新与调度 | [update-packs、update-jobs](contracts/update-packs.md) | 补窗、检查订阅、取消与显式唤醒。具备任务接口不代表已部署后台定时服务 |
+| 修订与恢复 | [revision-impact、recalculate-daily](contracts/daily-revisions.md)、[storage](contracts/daily-storage.md) | 查看受影响的引用和周期、比较修订、空间核查、备份恢复。更新发布新版本，旧引用不漂移。恢复市场数据不等于恢复读取授权 |
+
+### 2.3 通用策略包的观测日线
+
+普通日频 ETF 策略包默认使用 `observed_union`。按包声明通过 `plan`、`sync` 等获取兼容历史，`progress`、`cancel`、`--resume` 处理任务，`receipt`、`rebuild` 支持按归档复现。兼容请求可共享已验证来源窗口。腾讯价格与新浪因子等观测证据各有口径，观测日期并集不能证明交易所全历史完整或开盘可成交。[采集回执](contracts/observed-acquisition.md) · [观测日历](adr/0005-v2-observed-daily.md)
+
+个人 `etf-history` 与这条路径并存。不能拿通用扫描回执代替专用报告，也不能拿专用版本 ID 直接当作通用策略的周期授权。新日历消费者遵守 [ADR 0006](adr/0006-v2-calendar-migration.md)。
+
+## 3. Universe 与主板研究
+
+[Universe 使用指南](../.github/skills/prajna-universe/SKILL.md)支持独立定义股票池和 ETF 池，不要求先编写策略。以下功能要区分定义、历史证据与当期可用成员。
+
+- `create`、`version`：指定代码、主板、ETF、组合市场、带筛选市场、历史导入及集合操作，保存精确定义版本。
+- `bind`、`export`：绑定匹配且已授权的 Build 与周期，按日导出 Discovery 成员。跨策略复用同一定义时权限单独检查。
+- [analyze](contracts/universe-analysis.md)、`assess`、[plan](contracts/universe-plan.md)：成员变动、范围比较、覆盖损耗、筛选和排名、按调仓日形成目标与处置原因。缺少关键证据导致排名受阻和真实空集是不同结果。目标不是成交记录。
+- 现有 [directory](contracts/historical-directory.md) 与 [membership](contracts/membership.md) 处理历史身份、风险状态、指数与行业快照。可显式设置仅排 ST、停牌，避免带入默认上市天数等额外筛选。
+- [capital](contracts/capital.md)、[financials](contracts/financials.md)、[indicators](contracts/indicators.md)、[actions-daily](contracts/daily-actions.md) 提供时点股本与市值、报告口径、指标依赖、除权除息解释。功能依赖可用原件及版本，不能把当前快照倒推为历史时点。
+
+**仍需核实**：完整历史成员含退市、股本事件及可用时点、多日面板、真实筛选至回测的连续交接。样例或单日结果不能证明多年小市值策略可复现。[数据覆盖 #397](https://github.com/ZombieIce/PrajnaTrade/issues/397) · [历史选股 #398](https://github.com/ZombieIce/PrajnaTrade/issues/398)
+
+## 4. 定义、运行和迭代策略
+
+### 通用策略包
+
+1. [Define](../.github/skills/prajna-define/SKILL.md) 预览日频研究的代码、资金、费用、滑点、数据和基准，确认后再创建。默认初始资金 100 万，单边费用和滑点各 5 bps。单标的默认买入持有，多标的默认月度等权。起始策略持现金，基准不会替策略建仓。
+2. 策略作者可在已登记的 Python 策略包中实现决策。框架提供获准历史、持仓和执行反馈，策略输出目标权重（含 CASH）或维持原状。平台处理交易单位、资金约束、成交与未完成订单。策略代码、参数和依赖随研究记录固定，数值计算受[策略计算边界](contracts/strategy-compute.md)约束。
+3. [Discovery](../.github/skills/prajna-discovery/SKILL.md) 按策略名、变体和研究周期组织结果。`run --variant` 跑单个版本，`run --grid … --preview` 先看扫描规模。`runs` 查历史，`progress --batches` 和 `progress --batch` 找未完任务并按原批次续跑。见[扫描契约](contracts/discovery-scans.md)。
+4. 已有开发快照脚本和 A 股回放入口。回放可按对应模式处理停牌估值、现金分红权益与到账、股份变化等事件。数据包、时钟和交易规则要逐项匹配，不能把事件处理能力直接算进普通 ETF 价格收益。
+
+### 验收过的固定三 ETF 研究
+
+[阈值示例](../examples/threshold/README.md)与 `prajna-discovery etf-thresholds` 提供可重复的比较。真实 L3 路径使用 `--l3-price-replay`。三只 ETF 初始等权，任一标的相对建仓或上一次**完成**再平衡时的参考价，涨跌幅绝对值严格超过阈值，就对全组合再平衡。部分完成不重置锚点。
+
+- 同一冻结研究区间比较 5%、10%、15%、20% 四档与月度等权。可以执行、恢复、查看本机明细并导出受限摘要。
+- 上海交易日 D 的 15:31 决策，下一交易日未复权开盘价作记账代理，按 100 份整手约束处理。缺价和占位值不能冒充成交。开盘状态未知时不能据日末状态证明开盘可交易。
+- 真实体验覆盖 1,038 个 Development 交易日。该天数属于当次固定样本。报告反映价格代理模拟，不证明当时报价可得、实际成交或含分红总回报。见 [#392](https://github.com/ZombieIce/PrajnaTrade/issues/392) 和 [#297](https://github.com/ZombieIce/PrajnaTrade/issues/297)。
+
+## 5. ETF 组合研究预览（P0）
+
+在[固定安装版](workspace-setup.md)核对工作区和隔离。按照[组合流程](../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)衔接数据、Universe 或指定代码、策略包与 Discovery。**未复权价格收益不含分红，不代表总收益；开盘价只是假设成交代理。**
+
+| 操作 | 入口与边界 |
+|---|---|
+| 看覆盖和研究口径 | `prajna-discovery etf preview` 在已有研究许可内只读核对每只 ETF 覆盖、共同日期、预热、成本、代码及基准。新增标的需另有许可；`--inherit-cycle` 只核对原留出边界，不能继承权限 |
+| 建包或改策略 | 首次任选固定权重、永久组合、全天候分组、逆波动、基础 ERC；再用外部 Python 包。权重严格越界才调仓与旧价格涨跌阈值不是同一规则。零息 CASH 不等同于短债或货币 ETF |
+| 运行 | `etf run` 校验预览后自动准备或复用冻结周期。初始 100 万、单边佣金万一最低零、滑点万二、零印花税；资金、佣金和滑点以生效配置为准。多资产月度等权、单资产买持，另列买持对照，明示是否含 CASH |
+| 比较、恢复 | `etf compare` 仅读取同周期、同计分区间、同成本与同对照的命名试验，列出收益差和失败。用 `etf resume` 在现权内查回原净值、回撤、波动、订单和成交，不运行当前 Python、不重切、不覆盖历史结果 |
+
+[合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
+
+## 6. 因子研究
+
+[因子入口](../.github/skills/prajna-factor/SKILL.md)区分定义、计算和拟合。各层的适用范围不同。
+
+- [登记与版本](contracts/factor-registry.md)支持内置、工作区、策略范围的定义、别名、依赖及生命周期管理。`start` 固定定义和依赖，单靠这个动作不会生成收益报告。
+- [表达式](contracts/factor-expression.md)、[受限 Python](contracts/python-factor.md) 和[多输入对齐](contracts/factor-alignment.md)提供计算基础。已有[收益、动量与反转](contracts/factor-returns.md)、[趋势与突破](contracts/factor-trend.md)、[量价等市场算子](contracts/factor-market.md)，以及波动、下行风险、截面排名和标准化等能力。算子或合成样本通过不代表真实行情已提供所需字段。
+- [固定投影首算](contracts/factor-fixed.md)经 `authorize-fixed`、`evaluate-fixed` 使用获准的决策数据。[标签](contracts/factor-labels.md)另核拟合权限、期限、交易状态、价格、基准和成熟时点。决策权限不自动包含拟合，未来结果不回填历史信号。缺少执行证据时保留缺口。
+- **独立单 ETF 研究已可用**。[#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) 允许不建策略包，按 `start --scope builtin --factor etf_momentum`、`authorize-etf-fit`、`study-etf`、`study-etf --verify` 使用固定版本。诊断版另选 `--diagnostics` 并核对相应授权。完整参数见[操作契约](contracts/factor-fixed.md#standalone-etf-momentum-393)。
+
+已在 511260 冻结 Development 上离线完成 20 日动量研究与复验。1、5、20 日未来收盘窗口报告给出配对数、重叠、正与非正动量分组、择时（空仓收益按零）和恒持对照。诊断含 Pearson、平均秩 Spearman、60 日滚动统计、非重叠样本与移动块抽样区间。解释时保留窗口重叠与截断影响。
+
+这是单标的时间序列诊断。它不提供账户净值、开盘可成交证明或股票截面 ICIR。更多因子族、真实成交量补证、跨资产截面报告与全套增量缓存应分别按已合入证据更新。
+
+## 7. 验证、跟踪与复盘
+
+| 环节 | 已有操作 | 使用边界 |
+|---|---|---|
+| [Validation](../.github/skills/prajna-validation/SKILL.md) | 在兼容的观测日线流程中，`freeze` 锁定确切研究运行，`run` 按独立授权验证，`history` 与 `report` 核对使用和结果 | 重叠使用需要提示与确认。工作区跨版本统计只沿可信完整链，缺证显示未知。不得把未知报成零 |
+| 人工准入 | `admit` 记录明确批准，`release` 查看准入版本 | 核对策略与基准、完整期间及有效回执。结果不会自动批准策略或触发实盘 |
+| [Shadow Live](../.github/skills/prajna-shadow/SKILL.md) | `step` 按受检 Build 推进，`update` 同步或补跑，`report` 查模拟账户 | [历史回放和前向模拟](contracts/observed-shadow.md)分开记账，重复推进须避免重复记账。定时唤醒由外部安排，无券商下单 |
+| [Retro](../.github/skills/prajna-retro/SKILL.md) | 留下研究记录、复盘结论与修订建议 | 复盘 Skill 不会修改已冻结结果或自动扩大研究权限 |
+
+上述能力已有各自适用的入口。个人三 ETF 研究期间的 70/30 切分只划定数据边界，不代表已在后 30% 完成验证或已经开始前向跟踪。
+
+## 8. 安装、旧版兼容和工程保障
+
+- `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
+- [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
+- [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
+- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
+
+## 9. 如何保持清单与 main 一致
+
+**讨论新需求前**先查本表与当前 main 的差异，再按“用户想完成的操作 → 已有入口与适用数据 → 已验证到哪步 → 最小缺口 → 用户怎样验收”作答。若入口已有，先给可用方法。只讨论会改变用户结果的选择。出现冲突时核对已合入实现和实际验收，标明待核部分并修正文档。
+
+**每次合入 main** 由 Dot 在同一 PR 更新受影响章节与下表。没有用户可见变化也要追加“功能无变化”及核对范围。以 PR 号或唯一变更主题定位，避免要求提交预知自己的 SHA。多次修改同一 PR 只维护一条。合入前独立评审核对入口、限制与证据，合入后 Dot 核对实际树和记录。若直接合入漏记，下一次功能讨论前先补齐。主 Agent 按[分工](agents/delivery.md)做范围与最终裁决。
+
+只保留可公开的能力和证据索引，不写入私有行情、授权标识、本机路径或私人报告。历史条目记录当时变化，当前使用方式以正文为准。
+
+| 合入索引 | 对功能清单的影响 |
+|---|---|
+| [#317](https://github.com/ZombieIce/PrajnaTrade/pull/317) | 首版三 ETF 数据、固定周期、阈值研究和相关工程能力 |
+| [#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) | 增加独立单 ETF 动量及时间序列诊断 |
+| [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |

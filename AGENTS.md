@@ -1,3 +1,12 @@
+## Start with shipped capabilities
+
+Before discussing features, writing specs, filing issues or planning work, read
+[the capability guide](docs/CAPABILITIES.md) and check subsequent main changes.
+Identify the existing user path, supported inputs, verified outcome and smallest
+remaining gap. Reuse existing names and entry points. Every change landing on
+main must update the guide and its log in the same PR, including a scoped
+no-change entry for internal work. Follow [delivery ownership](docs/agents/delivery.md).
+
 ## Agent skills
 
 ### Engineering delivery
