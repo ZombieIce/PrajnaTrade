@@ -39,6 +39,9 @@ def test_preview_requires_no_new_authority_or_history(tmp_path, capsys, operator
     assert plan["status"] == "planned" and plan["data_kind"] == "synthetic"
     assert plan["score_start"] == cycle["development"][0]
     assert plan["coverage"]["511260"]["sessions"] == 9
+    assert plan["share_events"] == []
+    assert plan["valuation_policy"]["confirmed_halt"] == "reference_only_no_fill"
+    assert plan["valuation_policy"]["anomalous_price_jump"] == "checked_at_run"
     assert plan["boundary_source"] == "frozen" and plan["inherited_cycle_id"] is None
     assert plan["validation_overlap_status"] == cycle["validation_overlap_status"]
     assert plan["validation_overlap_count"] == cycle["validation_overlap_count"]
@@ -129,6 +132,37 @@ def test_quarterly_research_keeps_failures_and_refuses_mixed_costs():
     assert failed["validation_overlap_status"] == "unknown" and failed["validation_overlap_count"] is None
     assert "excess_vs_benchmark" not in failed
     assert long["excess_vs_benchmark"] == -0.0625
+    # Settled orders alone cannot establish a complete valuation curve.
+    unpriced = trial(60, 0.25)
+    unpriced["buy_hold"]["metrics"]["raw_price_return"] = None
+    result = compare_trials([trials[0], unpriced])
+    assert result["status"] == "partial" and "excess_vs_benchmark" not in result["trials"][1]
+
+    event = {"effective_date": "2024-04-02", "symbol": "511260", "ratio": "2"}
+    short_run = dict(trials[0], share_events=[event])
+    restricted = dict(trial(120, 0.0625), share_events=[event], status="partial")
+    account = restricted["benchmark"]
+    account.update(settled=False, reason="missing_quote",
+                   valuation_issues=[{"session": "2024-04-02", "symbol": "518880", "reason": "missing_quote",
+                                      "held": True}])
+    restricted["candidate"]["risk_windows"] = [
+        {"session": "2024-04-01", "window": 120,
+         "by_symbol": {"518880": {"halt_days": 1, "observed_quotes": 120, "usable": True}}},
+    ]
+    incomplete = compare_trials([short_run, restricted])
+    assert incomplete["status"] == "partial" and incomplete["share_events"] == [event]
+    last = incomplete["trials"][-1]
+    assert "excess_vs_benchmark" not in last and "excess_vs_buy_hold" not in last
+    assert last["benchmark"]["reason"] == "missing_quote"
+    assert last["benchmark"]["valuation_issues"] == account["valuation_issues"]
+    assert last["candidate"]["risk_windows"] == restricted["candidate"]["risk_windows"]
+    with pytest.raises(ValueError):
+        compare_trials([short_run, dict(restricted, share_events=[dict(event, ratio="0.5")])])
+    with pytest.raises(ValueError):
+        compare_trials([short_run, dict(restricted, valuation_policy={"missing_open": "allow"})])
+    with pytest.raises(ValueError):
+        compare_trials([short_run, trials[1]])  # Legacy run has no event evidence.
+
     for key, mismatch in (("options", {"transaction_cost_bps": 2}), ("score_start", "2024-04-02"),
                           ("execution_policy", {"stamp_duty_bps": 1}), ("version_id", "d" * 64), ("benchmark_includes_cash", True)):
         with pytest.raises(ValueError):
@@ -217,6 +251,47 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
                     "--run", "band", allowed=set(), program="prajna-discovery") == report
     operator("revoke-etf-research", "--research-grant", grant)
     invoke("resume", *key, "--run", "band", code=2)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_installed_halt_keeps_nav_but_missing_control_quote_limits_comparison(tmp_path, capsys, operator):  # noqa: F811
+    from cli_helpers import data_report
+    from test_v2_native_threshold import SESSIONS, B, C, bind
+
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    halted, late = SESSIONS[6], SESSIONS[8]
+    _, cycle, sources = bind(
+        tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a), halted={(B, halted)},
+        overrides={(C, late, "etf_close"): {"lower": "15:31:00.000001"}},
+    )
+    granted = {
+        p["sha256"] for source in sources
+        for p in read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])["partitions"]
+        if p["table"] in {"daily", "status"} and p["date"] in cycle["warmup"] + cycle["development"]
+    }
+    params = {"weights": {B: 0.5, "CASH": 0.5}, "frequency": "hold"}
+    spec = ("--strategy", "fixed", "--template", "fixed", "--warmup", "2", "--parameters", json.dumps(params))
+    plan = operator("etf", "preview", *spec, allowed=set(), program="prajna-discovery")
+    assert plan["coverage"][B]["session_issues"] == [{"session": halted, "reason": "confirmed_halt"}]
+    assert {"session": late, "reason": "missing_quote"} in plan["coverage"][C]["session_issues"]
+    assert plan["development"] == cycle["development"]
+    report = operator("etf", "run", *spec, "--preview-id", plan["preview_id"], "--run", "halt",
+                      allowed=granted, code=3, program="prajna-discovery")
+    assert report["status"] == "partial" and report["candidate"]["settled"]
+    curve = {point["date"]: point for point in report["candidate"]["equity_curve"]}
+    assert list(curve) == cycle["development"]
+    assert curve[halted]["shares"][B] > 0 and curve[halted]["valuation_flags"][B] == "confirmed_halt"
+    assert curve[SESSIONS[5]]["nav"] == curve[halted]["nav"] == curve[SESSIONS[7]]["nav"]
+    assert B not in curve[SESSIONS[7]]["valuation_flags"]
+    assert not any(f["date"] == halted for f in report["candidate"]["fills"])
+    assert curve[late]["nav"] is not None
+    issue = {"session": late, "symbol": C, "reason": "missing_quote", "held": True}
+    for control in ("benchmark", "buy_hold"):
+        assert not report[control]["settled"] and report[control]["metrics"]["raw_price_return"] is None
+        assert issue in report[control]["valuation_issues"]
+    assert operator("etf", "resume", "--run", "halt", allowed=set(), code=3, program="prajna-discovery") == report
 
 
 def test_allocation_errors_offer_local_corrections_without_revealing_authority(tmp_path, capsys, operator):  # noqa: F811

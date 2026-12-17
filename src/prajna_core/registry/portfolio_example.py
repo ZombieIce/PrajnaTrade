@@ -24,10 +24,10 @@ def group_targets(symbols, groups, cash_weight):
 
 
 def _risk_targets(context, symbols, params):
-    history = context.warmup_windows["bars"][-params["window"]:]
-    prices = [{r["symbol"]: r["close"] for r in frame["rows"]} for frame in history]
-    current = context.calendar_cursors["observed_inputs"]["same_session_bars"]
-    prices.append({s: row["close"] for s, row in current.items()})
+    view = context.calendar_cursors["observed_inputs"]
+    history = view["valuation_history"][-params["window"]:]
+    prices = [{s: mark["price"] for s, mark in frame["marks"].items()} for frame in history]
+    prices.append({s: mark["price"] for s, mark in view["same_session_valuations"].items()})
     if len(history) != params["window"] or any(set(row) != set(symbols) for row in prices):
         raise ValueError("insufficient_history")
     returns = [[after[s] / before[s] - 1 for s in symbols]
@@ -46,7 +46,7 @@ def decide(context, strategy_state, params):
     frequency = params["frequency"]
     symbols = sorted(context.shares)
     if not initial:
-        if frequency == "hold" or context.prior_close_weights is None:
+        if frequency == "hold":
             return TargetAllocationIntent(), strategy_state
         if frequency in ("monthly", "quarterly"):
             attempt = context.previous_order_attempted
@@ -54,6 +54,10 @@ def decide(context, strategy_state, params):
                 return TargetAllocationIntent(), strategy_state
             if context.month_session != 1 or (frequency == "quarterly" and day[5:7] not in ("01", "04", "07", "10")):
                 return TargetAllocationIntent(), strategy_state
+        if context.prior_close_weights is None:
+            if params["template"] in ("erc", "inverse_volatility"):
+                return TargetAllocationIntent(), {"allocation_error": "held_valuation_unavailable"}
+            return TargetAllocationIntent(), strategy_state
     note = {"frequency": frequency}
     if params["template"] in ("erc", "inverse_volatility"):
         try:

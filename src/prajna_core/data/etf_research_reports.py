@@ -21,15 +21,15 @@ def _summary(report):
         row[key] = {
             "metrics": account["metrics"], "settled": account["settled"],
             "trades": len(account["fills"]), "attempts": len(account["order_attempts"]),
+            **{field: account[field] for field in ("reason", "valuation_issues", "risk_windows", "share_changes")
+               if field in account},
         }
-    if report["status"] == "completed" and all(row[key]["settled"] for key in _ACCOUNTS):
-        gain = row["candidate"]["metrics"]["raw_price_return"]
-        for key in ("benchmark", "buy_hold"):
-            control = row[key]["metrics"]["raw_price_return"]
-            if gain is not None and control is not None:
-                row[f"excess_vs_{key}"] = gain - control
-    else:
+    gains = {key: row[key]["metrics"]["raw_price_return"] for key in _ACCOUNTS}
+    if report["status"] != "completed" or any(not row[k]["settled"] or gains[k] is None for k in _ACCOUNTS):
         row["status"] = "partial"
+    else:
+        for key in ("benchmark", "buy_hold"):
+            row[f"excess_vs_{key}"] = gains["candidate"] - gains[key]
     return row
 
 
@@ -38,6 +38,9 @@ def compare_trials(reports):
     common, policy, names, trials = None, None, set(), []
     for report in reports:
         basis = {key: report[key] for key in _COMMON}
+        # Old trials can still be reopened and compared together, but have
+        # no proof of which share events (if any) were applied.
+        basis.update({k: report[k] for k in ("share_events", "valuation_policy") if k in report})
         if common is None:
             common = basis
         if report["run_name"] in names or common != basis:

@@ -9,8 +9,8 @@ from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
 from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
-from prajna_core.data.etf_threshold import daily_panel
 from prajna_core.data.etf_threshold_model import L3_OPEN
+from prajna_core.data.etf_valuation import portfolio_panel
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 from prajna_core.registry import RestrictedRunner
 from prajna_core.registry.defaults import default_benchmark
@@ -57,8 +57,7 @@ def _prepare(projection, package, params, score_start):
                                                     history_requirements={"bars": count}))
     if count > len(history):
         raise ValueError("Insufficient fixed warmup for this window; do not move the split")
-    panel = daily_panel({**projection, "dev_calendar": days[start:]}, prehistory=history,
-                        symbols=symbols, modeled=projection["data_kind"] == "real")
+    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols)
     return package, panel, count
 
 
@@ -101,6 +100,8 @@ class _Orders:
         self.pending = None
         self.retries = 0
         self.paused = False
+        self.windows = []
+        self.reason = None
 
     def decide(self, decision, context, state, history, view, skipped):
         self.checkpoint()
@@ -138,17 +139,28 @@ class _Orders:
                 price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
                 if price is None:
                     raise ValueError("ETF weight-band mark is unavailable")
-                marked[symbol] = str(Fraction(str(context.shares[symbol])) * Fraction(str(price)))
+                marked[symbol] = str(Fraction(str(context.shares[symbol])) * self.panel.unit_value(day, symbol, price))
             context = replace(context, calendar_cursors={
                 "observed_inputs": {**view, "marked_notionals": marked},
             })
+        prior_state = state
         intent, state = decision(context, state, history=history)
-        if isinstance(state, dict) and "allocation_error" in state:
+        failed = isinstance(state, dict) and "allocation_error" in state
+        if "bars" in history and (intent.weights or failed):
+            if failed and state["allocation_error"] == "held_valuation_unavailable":
+                window = {"session": context.signal_date, "window": len(history["bars"])}
+            else:
+                window = self.panel.risk_window(history, context.signal_date)
+            self.windows.append(window)
+        if failed:
             code = state["allocation_error"]
-            if code not in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
-                            "zero_volatility", "erc_failed"):
+            if code not in ("held_valuation_unavailable", "insufficient_history", "nonfinite_returns",
+                            "infeasible_covariance", "zero_volatility", "erc_failed"):
                 code = "invalid_model"
-            raise ValueError(f"ETF allocation failed: {code}")
+            self.reason = code
+            if "bars" in history:
+                window["skipped_rebalance"] = code
+            return False, TargetAllocationIntent(), prior_state, None
         if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
             raise ValueError("ETF strategy must emit only target weights or hold")
         self.pending = intent
@@ -190,6 +202,7 @@ def _metrics(curve, fills, initial):
 
 
 def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_bands=False):
+    panel = panel.for_ledger()
     orders = _Orders(checkpoint, panel, options, marked_bands=marked_bands)
     result = run_observed(
         panel, decision=decide, decision_groups=orders, benchmark=None, history_counts={"bars": count} if count else {},
@@ -201,14 +214,24 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
             row.update(execution_basis=L3_OPEN, status_at_open="unknown")
     curve = [{k: p[k] for k in ("date", "nav", "cash", "shares", "valuation_gaps")}
              for p in result["equity_curve"]]
+    issues = []
+    for day in curve:
+        day["valuation_flags"] = panel.flags.get(day["date"], {})
+        for symbol, reason in day["valuation_flags"].items():
+            issue = {"session": day["date"], "symbol": symbol, "reason": reason, "held": bool(day["shares"][symbol])}
+            issues.append(issue)
+            if reason == "missing_open" and (day["date"], symbol) in panel.jumps:
+                issues.append({**issue, "reason": "anomalous_price_jump"})
     metrics = _metrics(curve, fills, options["initial_cash"])
     complete = bool(attempts and attempts[-1]["batch_complete"])
-    if not fills and not complete:
+    if orders.reason or (not fills and not complete):
         # A position never built is not evidence for a flat full-period return.
         metrics.update(raw_price_return=None, max_drawdown=None, annualized_volatility=None)
     settled = complete and metrics["raw_price_return"] is not None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
+        "risk_windows": orders.windows, **({"reason": orders.reason} if orders.reason else {}),
+        "share_changes": panel.changes, "valuation_issues": issues,
         "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
         "execution_state": {"paused": exhausted, "retry_limit": _MAX_RETRIES},
         **{k: result[k] for k in ("signals", "order_attempts", "fills", "strategy_state")},
@@ -234,7 +257,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
     identity = digest({
-        "model": "native-etf-portfolio-v3", "execution": OBSERVED_EXECUTION,
+        "model": "native-etf-portfolio-v4", "execution": OBSERVED_EXECUTION,
         "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })
@@ -256,6 +279,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
             "lot_size": 100, "minimum_commission": 0, "stamp_duty_bps": 0,
             "cash_interest_rate": 0, "volatility_sessions_per_year": 252,
             "return_basis": "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
+            "share_conversion": "announced_terms_on_registered_units", "cash_dividends": "excluded",
         },
         "opening_evidence": list(panel.evidence.values()),
         "limits": ["raw_price_only_no_dividend_or_adjustment", "no_price_band_or_fill_proof",

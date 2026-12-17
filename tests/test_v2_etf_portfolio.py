@@ -264,9 +264,40 @@ def test_real_sandbox_synthetic_erc_and_missing_warmup_bar(tmp_path):
     for s, w in zip(FUNDS, (4 / 7, 2 / 7, 1 / 7)):
         assert signal["weights"][s] == pytest.approx(w)
         assert signal["strategy_note"]["risk_contribution"][s] == pytest.approx(1 / 3)
-    data["observations"].remove(cell(data, FUNDS[0], DAYS[2], "etf_close"))
-    with pytest.raises(ValueError, match="insufficient_history"):
-        execute(data, pkg, parameters={"window": 4})
+    missing = cell(data, FUNDS[0], DAYS[2], "etf_close")
+    data["observations"].remove(missing)
+    restricted = execute(data, pkg, parameters={"window": 4})
+    assert restricted["status"] == "partial"
+    assert restricted["candidate"]["reason"] == "insufficient_history"
+    assert not restricted["candidate"]["settled"] and not restricted["candidate"]["fills"]
+    assert restricted["candidate"]["metrics"]["raw_price_return"] is None
+    assert restricted["benchmark"]["settled"] and restricted["buy_hold"]["settled"]
+
+    # Later flat quotes invalidate only the next monthly estimate. The following
+    # non-decision close must not replay the previous decision's failure.
+    dates = ["2026-01-20", "2026-01-21", "2026-01-22", "2026-01-23", "2026-01-26", "2026-01-27",
+             "2026-01-28", "2026-01-29", "2026-01-30", "2026-02-02", "2026-02-03", "2026-02-04"]
+    flat = projection(days=dates, warmup=4)
+    data["observations"].append(missing)
+    for i in range(5):
+        for symbol in FUNDS:
+            cell(flat, symbol, dates[i], "etf_close")["value"] = cell(data, symbol, DAYS[i], "etf_close")["value"]
+    result = execute(flat, pkg, parameters={"window": 4})["candidate"]
+    first, failed = result["risk_windows"]
+    assert first["session"] == dates[4] and failed["session"] == dates[9]
+    assert failed["skipped_rebalance"] == "zero_volatility"
+    assert result["equity_curve"][-1]["shares"] == result["equity_curve"][5]["shares"]
+    assert result["equity_curve"][-1]["nav"] == 40_000
+    assert len(result["signals"]) == 1 and "allocation_error" not in result["strategy_state"]
+
+    flat["observations"].remove(cell(flat, FUNDS[0], dates[9], "etf_close"))
+    blocked = execute(flat, pkg, parameters={"window": 4})["candidate"]
+    _, missed = blocked["risk_windows"]
+    assert missed == {"session": dates[9], "window": 4, "skipped_rebalance": "held_valuation_unavailable"}
+    curve = {row["date"]: row for row in blocked["equity_curve"]}
+    assert curve[dates[9]]["nav"] is None and curve[dates[10]]["nav"] == 40_000
+    assert blocked["equity_curve"][-1]["shares"] == result["equity_curve"][5]["shares"]
+    assert len(blocked["signals"]) == 1 and "allocation_error" not in blocked["strategy_state"]
 
 
 def test_custom_group_sleeve_and_bad_or_incomplete_portfolio_parameters():
@@ -474,3 +505,251 @@ def test_exact_band_cash_books_each_actual_retry_fill_once():
     assert ledger["equity_curve"][2]["cash"] == pytest.approx(1005)
     assert ledger["equity_curve"][2]["shares"] == dict.fromkeys(FUNDS, 1000)
     assert not [s for s in ledger["signals"] if s["date"] == DAYS[2]]
+
+
+def halt(data, symbol, day):
+    cell(data, symbol, day, "suspended")["value"] = True
+    for field in ("etf_open", "etf_close"):
+        data["observations"].remove(cell(data, symbol, day, field))
+
+
+@pytest.mark.isolation
+@MACOS
+def test_consecutive_halts_keep_a_held_fund_at_its_last_trusted_value():
+    data = projection()
+    symbol = FUNDS[0]
+    halt(data, symbol, DAYS[2])
+    halt(data, symbol, DAYS[3])
+    report = execute(data, preview_portfolio_package("held", FUNDS))
+    for variant in ("candidate", "benchmark", "buy_hold"):
+        ledger = report[variant]
+        for day in ledger["equity_curve"][2:4]:
+            assert day["nav"] == 40_000
+            assert day["valuation_flags"] == {symbol: "confirmed_halt"}
+        assert ledger["equity_curve"][4]["valuation_flags"] == {}
+        assert [f for f in ledger["fills"] if f["date"] in DAYS[2:4]] == []
+        assert ledger["settled"]
+
+
+def conversion(symbol, days, *, ratio="0.36555", rounding="ceil"):
+    return {"symbol": symbol, "record_date": days[1], "effective_date": days[2], "known_on": days[0],
+            "ratio": ratio, "rounding": rounding, "full_day_halt": True,
+            "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/synthetic.pdf"}
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("ratio", "rounding", "new_shares", "resumed"), [
+    ("0.36555", "ceil", 3656, "27.356"),
+    ("0.36555", "floor", 3655, "27.356"),
+    ("2.25", "floor", 22500, "4.444"),
+])
+def test_registered_shares_convert_once_without_an_order_or_a_false_weight_crossing(
+    ratio, rounding, new_shares, resumed,
+):
+    symbol = FUNDS[0]
+    data = projection(days=DAYS[:4])
+    event = conversion(symbol, DAYS, ratio=ratio, rounding=rounding)
+    data["share_events"] = [event, event.copy()]
+    halt(data, symbol, DAYS[2])
+    for field in ("etf_open", "etf_close"):
+        cell(data, symbol, DAYS[3], field)["value"] = resumed
+    pkg = preview_portfolio_package("conversion", FUNDS)
+    options = {**ZERO_COST, "initial_cash": 400_000}
+    report = execute(data, pkg, options=options, include_cash=True)
+    assert report == execute(data, pkg, options=options, include_cash=True)
+    for key in ("candidate", "benchmark", "buy_hold"):
+        ledger = report[key]
+        _, record, converted, resumed_day = ledger["equity_curve"]
+        assert record["shares"][symbol] == 10_000
+        assert converted["shares"][symbol] == new_shares
+        assert converted["nav"] == record["nav"] == 400_000
+        assert resumed_day["nav"] == pytest.approx(300_000 + new_shares * float(resumed))
+        assert [f["date"] for f in ledger["fills"]] == [DAYS[1]] * 3
+        assert len(ledger["signals"]) == 1
+        assert ledger["share_changes"] == [{"session": DAYS[2], "symbol": symbol, "old_shares": 10000,
+                                           "new_shares": new_shares, "ratio": ratio, "rounding": rounding}]
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("window", "method"), [(20, "erc"), (60, "inverse_volatility"), (120, "erc")])
+def test_joint_risk_calendar_preserves_halt_zero_and_removes_only_expected_split_move(tmp_path, window, method):
+    from datetime import date, timedelta
+
+    from prajna_core.registry.compute import prepare_environment
+
+    calendar = (date(2025, 1, 1) + timedelta(days=i) for i in range(2 * window))
+    days = [str(day) for day in calendar if day.weekday() < 5][:window + 2]
+    funds = FUNDS[:2]
+    package = preview_portfolio_package("risk", funds, template=method)
+    package, _ = prepare_environment(tmp_path, package)
+    actual = projection(funds, days, warmup=window)
+    control = projection(funds, days, warmup=window)
+    share_day = window // 2
+    actual["share_events"] = [conversion(funds[0], days[share_day-2:], ratio="2")]
+    for index, day in enumerate(days):
+        k = index-1 if index == share_day else index
+        a = 10 + (k % 3)
+        for field in ("etf_open", "etf_close"):
+            cell(control, funds[0], day, field)["value"] = str(a)
+            cell(actual, funds[0], day, field)["value"] = str(a if index < share_day else a / 2)
+            for data in (actual, control):
+                cell(data, funds[1], day, field)["value"] = str(10 + index % 4)
+    halt(actual, funds[0], days[share_day])
+    ledger = execute(actual, package, parameters={"window": window})["candidate"]
+    expected = execute(control, package, parameters={"window": window})["candidate"]
+    assert ledger["signals"][0]["weights"] == pytest.approx(expected["signals"][0]["weights"])
+    evidence, = ledger["risk_windows"]
+    assert evidence["window"] == window and evidence["session"] == days[window]
+    assert evidence["by_symbol"][funds[0]] == {
+        "observed_quotes": window, "halt_days": 1, "longest_halt": 1, "usable": True,
+    }
+    assert evidence["by_symbol"][funds[1]]["observed_quotes"] == window + 1
+
+
+@pytest.mark.isolation
+@MACOS
+def test_late_notice_cannot_restore_registered_units_or_block_unused_zero_weight():
+    data = projection()
+    symbol = FUNDS[0]
+    data["share_events"] = [{**conversion(symbol, DAYS), "known_on": DAYS[3]}]
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = "27"
+    package = preview_portfolio_package("anchor", FUNDS, parameters={
+        "weights": {symbol: 0, FUNDS[1]: 0.25, FUNDS[2]: 0.25, "CASH": 0.50},
+    })
+    report = execute(data, package)
+    assert report["status"] == "partial" and report["candidate"]["settled"]
+    assert report["candidate"]["metrics"]["raw_price_return"] == 0
+    for account in (report["buy_hold"], report["benchmark"]):
+        assert not account["share_changes"] and not account["settled"]
+        for row in account["equity_curve"][2:]:
+            assert row["nav"] is None and row["valuation_flags"][symbol] == "missing_event_evidence"
+        assert account["metrics"]["raw_price_return"] is None
+        assert not [f for f in account["fills"] if f["symbol"] == symbol and f["date"] >= DAYS[2]]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_halt_does_not_advance_sale_proceeds_or_reprice_at_reference():
+    data = projection()
+    symbol = FUNDS[0]
+    cell(data, symbol, DAYS[1], "etf_close")["value"] = "40"
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = "40"
+    ledger = execute(data, preview_portfolio_package("held", FUNDS))["candidate"]
+    assert ledger["equity_curve"][1]["valuation_flags"] == {symbol: "anomalous_price_jump"}
+    attempt = ledger["order_attempts"][1]
+    assert symbol not in attempt["opening_prices"] and attempt["expired"] == {symbol: "suspended"}
+    assert attempt["cash"] == 0
+    assert [(f["symbol"], f["quantity"]) for f in attempt["fills"]] == [(FUNDS[1], 500), (FUNDS[2], 500)]
+    retry = ledger["order_attempts"][2]
+    assert retry["batch_complete"] and retry["date"] == DAYS[3]
+    assert retry["fills"][0]["side"] == "sell" and retry["fills"][0]["symbol"] == symbol
+    assert ledger["settled"]
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("price", "buy"), [("26.75", 0), ("26", 100)])
+def test_residual_units_are_not_a_retryable_buy_or_an_extra_event(price, buy):
+    data = projection()
+    symbol = FUNDS[0]
+    data["share_events"] = [conversion(symbol, DAYS)]
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = price
+    package = preview_portfolio_package("fixed", FUNDS, parameters={"frequency": "monthly"})
+    report = execute(data, package, options={**ZERO_COST, "initial_cash": 400_000}, include_cash=True)
+    for ledger in (report["candidate"], report["benchmark"]):
+        assert ledger["settled"] and len(ledger["share_changes"]) == 1
+        _, rebalance = ledger["order_attempts"]
+        assert rebalance["batch_complete"] and rebalance["shares"][symbol] == 3656 + buy
+        assert sum(f["quantity"] for f in rebalance["fills"] if f["symbol"] == symbol) == buy
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("initial", "resumed", "expected"), [
+    (4_000, "20", 50), (12_000, "90", 150), (20_000, "50", 150),
+])
+def test_post_merge_trade_only_whole_lots_of_the_actual_weight_gap(initial, resumed, expected):
+    symbol = FUNDS[0]
+    data = projection()
+    data["share_events"] = [conversion(symbol, DAYS, ratio="0.5")]
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = resumed
+    package = preview_portfolio_package("monthly", FUNDS, parameters={"frequency": "monthly"})
+    report = execute(data, package, options={**ZERO_COST, "initial_cash": initial}, include_cash=True)
+    for ledger in (report["candidate"], report["benchmark"]):
+        assert ledger["equity_curve"][-1]["shares"][symbol] == expected
+        trades = [f["quantity"] for f in ledger["fills"] if f["symbol"] == symbol and f["date"] > DAYS[1]]
+        assert trades == ([100] if initial == 20_000 else [])
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("known_at_open", [False, True])
+def test_conflicting_halt_notice_blocks_unresolved_units_only_once_conflict_is_visible(known_at_open):
+    symbol = FUNDS[0]
+    data = projection()
+    data["share_events"] = [conversion(symbol, DAYS, ratio="0.5")]
+    if not known_at_open:
+        data["observations"].remove(cell(data, symbol, DAYS[2], "etf_open"))
+        cell(data, symbol, DAYS[2], "suspended")["value"] = True
+    report = execute(data, preview_portfolio_package("conflict", FUNDS))
+    for ledger in (report["candidate"], report["benchmark"], report["buy_hold"]):
+        record, event = ledger["equity_curve"][1:3]
+        assert event["shares"][symbol] == record["shares"][symbol] * (1 if known_at_open else 0.5)
+        assert all(day["nav"] is None for day in ledger["equity_curve"][2:])
+        assert ledger["equity_curve"][-1]["valuation_flags"][symbol] == "missing_event_evidence"
+        assert not any(f["symbol"] == symbol and f["date"] >= DAYS[2] for f in ledger["fills"])
+
+
+def test_explicit_valuation_channel_never_overwrites_raw_signal_history():
+    from prajna_core.data.etf_valuation import portfolio_panel
+
+    symbol = FUNDS[0]
+    data = projection()
+    halt(data, symbol, DAYS[2])
+    data["share_events"] = [conversion(symbol, DAYS, ratio="2")]
+    panel = portfolio_panel(data, symbols=FUNDS, prehistory=[])
+    prior, at_event = panel.decision_inputs(2, None, 1)
+    assert symbol not in at_event["same_session_bars"]
+    assert prior["bars"][0]["rows"][0]["close"] == 10
+    assert at_event["same_session_valuations"][symbol] == {
+        "price": 5, "source_date": DAYS[1], "basis": "carried_forward_prior_close"}
+    history, resumed = panel.decision_inputs(3, None, 2)
+    assert symbol not in {row["symbol"] for row in history["bars"][1]["rows"]}
+    assert [frame["marks"][symbol]["price"] for frame in resumed["valuation_history"]] == [5, 5]
+
+
+def test_inverse_volatility_can_use_positive_collinear_prices_but_erc_cannot():
+    from prajna_core.registry.portfolio_example import risk_allocation
+
+    rows = [[0.01, 0.02], [-0.01, -0.02]]
+    weights, rc = risk_allocation(rows, "inverse_volatility")
+    assert weights == pytest.approx([2 / 3, 1 / 3]) and rc == pytest.approx([0.5, 0.5])
+    with pytest.raises(ValueError, match="infeasible_covariance"):
+        risk_allocation(rows, "erc")
+
+
+@pytest.mark.isolation
+@MACOS
+def test_missing_open_does_not_hide_a_jump_in_a_valid_close():
+    data = projection()
+    data["observations"].remove(cell(data, FUNDS[0], DAYS[2], "etf_open"))
+    cell(data, FUNDS[0], DAYS[2], "etf_close")["value"] = "40"
+    ledger = execute(data, preview_portfolio_package("jump", FUNDS))["candidate"]
+    assert {row["reason"] for row in ledger["valuation_issues"] if row["session"] == DAYS[2]} == {
+        "anomalous_price_jump", "missing_open",
+    }
+    assert ledger["equity_curve"][2]["nav"] == 70_000

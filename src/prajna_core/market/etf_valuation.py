@@ -8,6 +8,7 @@ from statistics import mean, stdev
 from prajna_core.adapters import legacy_v1
 from prajna_core.market.pit import available_by, session_cutoff
 
+UNUSUAL_MOVE = 0.07  # Shared price quality warning, not an execution limit.
 PROVISIONAL_BASIS = "provisional_last_trusted_close"
 
 

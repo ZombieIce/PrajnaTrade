@@ -67,17 +67,26 @@ def scoped_sessions(calendar, selection):
     ]
 
 
-def plan_split(days, required, *, warmup, eligible, inherited_validation=None):
+def plan_split(days, required, *, warmup, evidence, inherited_validation=None):
     """Inspect only the ordered metadata prefix needed to find the first joint eligible anchor."""
     if type(warmup) is not int or warmup < 0 or not required or sorted(set(days)) != list(days):
         raise ValueError("Invalid ETF cycle calendar, expected fields or warmup")
     blocking = []
     consecutive = 0
     for index, day in enumerate(days):
-        missing = required - eligible(day)
-        if missing:
+        prior = days[index - 1] if consecutive else None
+        admitted, issues = evidence(day, prior)
+        missing = required - admitted
+        conflicts = [{"symbol": s, "reason": issue} for s, issue in sorted(issues.items())
+                     if issue == "missing_event_evidence"]
+        # A covered halt can continue a priced warmup, including its
+        # transition into scoring. It cannot supply the first common price
+        # or an opening quote; execution still requires its own evidence.
+        covered = prior is not None and all(issues.get(s) == "confirmed_halt" for s, _ in missing)
+        if conflicts or (missing and not covered):
             blocking.append({
                 "session": day, "missing": [{"symbol": symbol, "field": field} for symbol, field in sorted(missing)],
+                **({"session_issues": conflicts} if conflicts else {}),
             })
             consecutive = 0
             continue

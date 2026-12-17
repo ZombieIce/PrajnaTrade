@@ -97,7 +97,9 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | 看覆盖和研究口径 | `prajna-discovery etf preview` 在已有研究许可内只读核对每只 ETF 覆盖、共同日期、预热、成本、代码及基准。新增标的需另有许可；`--inherit-cycle` 只核对原留出边界，不能继承权限 |
 | 建包或改策略 | 首次任选固定权重、永久组合、全天候分组、逆波动、基础 ERC；再用外部 Python 包。权重严格越界才调仓与旧价格涨跌阈值不是同一规则。零息 CASH 不等同于短债或货币 ETF |
 | 运行 | `etf run` 校验预览后自动准备或复用冻结周期。初始 100 万、单边佣金万一最低零、滑点万二、零印花税；资金、佣金和滑点以生效配置为准。多资产月度等权、单资产买持，另列买持对照，明示是否含 CASH |
-| 比较、恢复 | `etf compare` 仅读取同周期、同计分区间、同成本与同对照的命名试验，列出收益差和失败。用 `etf resume` 在现权内查回原净值、回撤、波动、订单和成交，不运行当前 Python、不重切、不覆盖历史结果 |
+| 停牌与份额折算 | 预览按日列出停牌和缺证。已证实的全天停牌仅在有可靠前价且事件可解释时延续估值，不生成行情或成交。按内置已核实公告处理拆并，并非全市场事件库；异常跳价运行时提示，不推断折算 |
+| 风险和缺口 | 逐账户查估值标记、折算和信号依赖。按原日历统计风险窗口有效报价和连续停牌；缺证或样本不足的受影响结果不能当成完整比较 |
+| 比较、恢复 | `etf compare` 仅读取同周期、同计分区间、同成本、同对照及同估值和事件口径的命名试验，列出收益差和失败。用 `etf resume` 在现权内查回原净值、回撤、波动、订单和成交，不运行当前 Python、不重切、不覆盖历史结果 |
 
 [合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
 
@@ -146,3 +148,4 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | [#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) | 增加独立单 ETF 动量及时间序列诊断 |
 | [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 离线续研 | 自动定位并复用原切分；新许可可在来源明确允许时长期使用。安装版合成验收与真实 M1 分开 |
+| [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |

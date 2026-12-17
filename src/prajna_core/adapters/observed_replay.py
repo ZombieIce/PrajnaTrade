@@ -46,6 +46,10 @@ class ObservedPanel:
     adjustments: Mapping[tuple[str, str], float]
     adjusted_opens: Mapping[tuple[str, str], float] = field(default_factory=dict)
 
+    def before_open(self, index, shares):
+        """Return changed quantities for this account's registered holdings, never orders."""
+        return {}
+
     def openings(self, day):
         cutoff = session_cutoff(day, opening=True)
         prices, blocked = {}, {}
@@ -184,8 +188,14 @@ class _Account:
                 blocked[symbol] = "opening_equity_unavailable"
                 continue
             else:
-                target = _LOT_SIZE * floor(opening_equity * weights[symbol] / price / _LOT_SIZE + _EPSILON)
-                delta = target - held
+                target = opening_equity * weights[symbol] / price
+                if not self.legacy and held % _LOT_SIZE:
+                    # A conversion can leave odd units. Round the difference, not the
+                    # positive target: only an actual exit may clear a residual lot.
+                    lots = floor(abs(target - held) / _LOT_SIZE + _EPSILON)
+                    delta = lots * _LOT_SIZE * (1 if target > held else -1)
+                else:
+                    delta = _LOT_SIZE * floor(target / _LOT_SIZE + _EPSILON) - held
             if delta < -_EPSILON:
                 core = -delta if self.legacy else min(-delta, self.lots.quantity(symbol, "core"))
                 if core:
@@ -378,6 +388,11 @@ class ObservedReplay:
         self.failed = True
         day = self.panel.dates[self.index]
         attempt, fills = None, []
+        changed = self.panel.before_open(self.index, self.account.shares)
+        if changed:
+            before = self.account.shares.copy()
+            self.account.shares.update(changed)
+            self.account.lots.adjust_for_share_actions(before, self.account.shares)
         starting = self.account.shares.copy()
         if self.pending is not None:
             attempt, fills = self.account.match(self.panel, self.index, *self.pending)

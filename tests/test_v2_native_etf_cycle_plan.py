@@ -17,7 +17,7 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, anchor_delay=1, source_expiry=None,
                       closes=None, opens=None, fields=FIELDS, claim_overrides=None, invoke=None, dates=DATES,
-                      evidence_sessions=10):
+                      evidence_sessions=10, halted=frozenset()):
     """Produce actual independent single-ETF #225 captures and a recorded #355 release."""
     if invoke is None:
         def invoke(*args):
@@ -35,9 +35,15 @@ def synthetic_release(root, capsys, *, revision_tag="original-1", common=True, a
                  "100", "950", "3", "1"] for day in sessions
             ]
 
+            for row in packet["bars"][code]["rows"]:
+                if (selected, row[0]) in halted:
+                    row[2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+
         evidence = []
         for i, day in enumerate(sessions):
             for field in fields:
+                if (symbol, day) in halted and field != "suspended":
+                    continue
                 if not common and symbol == "518880" and field == "suspended":
                     continue
                 if i < anchor_delay and symbol == "518880" and field == "suspended":
@@ -97,14 +103,14 @@ def test_first_common_anchor_uses_only_prefix_and_retains_later_gaps():
 
     accessed = []
 
-    def eligible(day):
+    def evidence(day, prior):
         seen = SESSIONS.index(day)
         accessed.append(day)
         if seen > 3:
             pytest.fail("Planner evaluated a session after the first common anchor")
-        return CELLS - {("518880", "suspended")} if seen == 0 else CELLS
+        return (CELLS - {("518880", "suspended")} if seen == 0 else CELLS), {}
 
-    schedule = plan_split(SESSIONS, CELLS, warmup=2, eligible=eligible)
+    schedule = plan_split(SESSIONS, CELLS, warmup=2, evidence=evidence)
     assert accessed == SESSIONS[:4]
     assert schedule["warmup"] == SESSIONS[1:3]
     assert schedule["development"] == SESSIONS[3:10]  # Retains 5, even if a field is late.
@@ -114,8 +120,10 @@ def test_first_common_anchor_uses_only_prefix_and_retains_later_gaps():
 def test_no_common_warmup_anchor_names_blocking_cells_and_never_produces_split():
     from prajna_core.data.etf_research_cycle_plan import plan_split
 
-    result = plan_split(SESSIONS, CELLS, warmup=1,
-                        eligible=lambda day: CELLS - {("518880", "suspended")} if day in SESSIONS[::2] else CELLS)
+    def evidence(day, prior):
+        return (CELLS - {("518880", "suspended")} if day in SESSIONS[::2] else CELLS), {}
+
+    result = plan_split(SESSIONS, CELLS, warmup=1, evidence=evidence)
     assert result["status"] == "partial" and result["reason"] == "no_common_point_in_time_start"
     assert result["blocking"] == [
         {"session": day, "missing": [{"symbol": "518880", "field": "suspended"}]} for day in SESSIONS[::2]
