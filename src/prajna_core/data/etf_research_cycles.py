@@ -555,9 +555,73 @@ class NativeETFDiscovery:
         }
 
 
+@dataclass(frozen=True)
+class NativeETFOperatorCycle:
+    """Trusted operator lease. This API is not exposed by the Discovery view."""
+
+    discovery: NativeETFDiscovery
+    _access: object
+    _record: dict
+
+    def reference(self):
+        """Operator metadata, never included in Discovery's view or worker inputs."""
+        self._access.checkpoint()
+        return {
+            "cycle_name": self._record["name"],
+            "frozen_warmup": self._record["warmup"],
+            "development": self._record["development"],
+            "validation": self._record["validation"],
+            "calendar_sha256": self.discovery.metadata["calendar_sha256"],
+            "evidence_plan_id": self.discovery.metadata["evidence_plan_id"],
+        }
+
+    def observations(self, reference, *, operator_checkpoint):
+        """Trusted read under both the original source lease and this operator use."""
+        operator_checkpoint()
+        if self.reference() != reference:
+            raise ResearchBuildError("Validation must use the original frozen ETF boundary")
+        _current_projection(self._access, self._record)
+        prior = reference["frozen_warmup"] + reference["development"]
+        days = prior + reference["validation"]
+        if not prior or len(reference["validation"]) < 2 or days != sorted(set(days)):
+            raise ResearchBuildError("Invalid frozen ETF scoring calendar")
+        original = self._record["authorization"]["selection"]
+        selected = self._access.selection(original, start=days[0], end=days[-1])
+        admitted, gaps = _assessment(self._access, selected, set(days))
+        objects = self._access.eligible_objects(admitted)
+        values = self._access.materialize(objects, operator_checkpoint=operator_checkpoint)
+        metadata = self.discovery.metadata
+        return {
+            "scope": "native_etf_validation_projection_v1", "status": "completed",
+            "data_kind": metadata["data_kind"], "purpose": "historical_validation",
+            **{key: metadata[key] for key in ("cycle_id", "frozen_id", "build_id", "version_id", "clock")},
+            "dev_calendar": reference["validation"], "warmup": prior, "selection": selected,
+            "formal_validation_eligible": False, "shadow_eligible": False,
+            "observations": sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"])),
+            "gaps": gaps,
+        }
+
+
+@contextmanager
+def native_etf_operator_cycle(roots, cycle_id, research_grant):
+    """Bind the exact cycle once; Validation additionally checks every operator payload open."""
+    with _native_etf_cycle(roots, None, cycle_id, research_grant, allow_real_prices=True) as (access, record, selection):
+        yield NativeETFOperatorCycle(NativeETFDiscovery(access, record, selection), access, record)
+
+
 @contextmanager
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False):
-    _check_name(name)
+    with _native_etf_cycle(roots, name, cycle_id, research_grant, consumer_deadline=consumer_deadline,
+                           allow_real_prices=allow_real_prices) as (access, record, selection):
+        yield NativeETFDiscovery(access, record, selection)
+
+
+@contextmanager
+def _native_etf_cycle(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False):
+    if name is not None:
+        _check_name(name)
+    else:
+        sha256_text(cycle_id, "ETF cycle")
     access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
     if access.grant["data_kind"] == "real" and allow_real_prices is not True:
         raise ResearchBuildError("This consumer does not support personal ETF price exploration")
@@ -567,7 +631,7 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
         access.checkpoint()
         records = native_daily_records(lake, before_read=access.checkpoint)
-        record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
+        record = next((r for r in records if (name is None or r["name"] == name) and r["cycle_id"] == cycle_id
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
                        and r["authorization"]["grant_id"] == access.key), None)
         if record is None or record["scope"] != NATIVE_CYCLE or record["data_kind"] != access.grant["data_kind"]:
@@ -582,7 +646,7 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         protected = protected_sessions(records + daily_records(lake))
         _protect(days, protected)
         access = _verify_inheritance(access, record, records, protected)
-        yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days))
+        yield access, record, _discovery_bounds(selected, days)
 
 
 def project_native_etf_cycle(roots, args, selection):

@@ -256,10 +256,15 @@ class ETFResearchAccess:
     def eligible_objects(self, admitted):
         return _selected_objects(admitted, self.headers, self.receipts)
 
-    def materialize(self, objects):
-        self.checkpoint()
-        values = _read_cells(self.roots.data, objects, self.checkpoint, self.grant["data_kind"])
-        self.checkpoint()
+    def materialize(self, objects, *, operator_checkpoint=None):
+        def checkpoint():
+            if operator_checkpoint is not None:
+                operator_checkpoint()
+            self.checkpoint()
+
+        checkpoint()
+        values = _read_cells(self.roots.data, objects, checkpoint, self.grant["data_kind"])
+        checkpoint()
         return values
 
 

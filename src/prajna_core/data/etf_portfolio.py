@@ -25,12 +25,12 @@ def _prepare(projection, package, params, score_start, scope):
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
     if (projection["scope"] != f"native_etf_{scope}_projection_v1"
-            or projection["purpose"] != "historical_discovery" or projection["status"] != "completed"
+            or projection["purpose"] != f"historical_{scope}" or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
             or projection["formal_validation_eligible"] is not False or projection["shadow_eligible"] is not False
             or projection["clock"] != observed_signal_clock()
             or observed_signal_clock(manifest.schedule_policy) != projection["clock"]):
-        raise ValueError(f"Expected a frozen Shanghai 15:31 ETF {scope} projection")
+        raise ValueError(f"Expected a frozen Shanghai 15:31 ETF {scope.capitalize()} projection")
     if (requirement.market != "cn_etf" or requirement.frequency != "1d"
             or requirement.price_basis != "unadjusted" or requirement.date_axis != "authority"
             or manifest.execution_policy != "actual-open-lot-v1" or manifest.benchmark != default_benchmark(symbols)

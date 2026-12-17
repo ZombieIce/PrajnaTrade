@@ -128,7 +128,10 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [Shadow Live](../.github/skills/prajna-shadow/SKILL.md) | `step` 按受检 Build 推进，`update` 同步或补跑，`report` 查模拟账户 | [历史回放和前向模拟](contracts/observed-shadow.md)分开记账，重复推进须避免重复记账。定时唤醒由外部安排，无券商下单 |
 | [Retro](../.github/skills/prajna-retro/SKILL.md) | 留下研究记录、复盘结论与修订建议 | 复盘 Skill 不会修改已冻结结果或自动扩大研究权限 |
 
-上述能力已有各自适用的入口。个人三 ETF 研究期间的 70/30 切分只划定数据边界，不代表已在后 30% 完成验证或已经开始前向跟踪。
+#417 的原生 ETF 组合复用 `prajna-validation freeze / run / history / report`：
+按原始 Discovery 回执冻结已选策略、计算依赖、原数据版本和原切分；留出读取需单独授权，冻结不打开留出。
+普通路径按 L3 披露开盘价代理与分红缺口，严格缺证直接拒绝。
+证据仅覆盖安装版隔离合成工程验收，实际样本外验证和 M2 仍待用户裁决。
 
 ## 8. 安装、旧版兼容和工程保障
 
@@ -153,3 +156,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 离线续研 | 自动定位并复用原切分；新许可可在来源明确允许时长期使用。安装版合成验收与真实 M1 分开 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 安装版合成核对原冻结边界、显式授权、严格缺证和用量回执；未读取真实留出，不代表 M2 通过。 |

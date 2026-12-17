@@ -28,6 +28,51 @@ report the missing capability. Never substitute V1 Campaign or a Discovery run.
 - Obtain human admission for the exact validated candidate before handing an
   immutable release ID to [Shadow Live](../prajna-shadow/SKILL.md).
 
+## Native ETF portfolio Validation
+
+For a completed and selected `prajna-discovery etf` run, use the same
+installed Validation commands. Keep the original research grant current for
+source rights and give a **separate, explicit approval** for each exact
+operator use. Freeze reads the selected Development receipt and the existing
+cycle, never the held-out market rows. It preserves a legitimately inherited
+boundary rather than recomputing 70/30. Restore the original package and
+compute environment if the Discovery identity no longer matches. Use the
+original existing `--compute-lock` if your current dependency set differs;
+never substitute a new identity.
+
+```bash
+prajna-validation freeze --strategy <strategy-id> --run <exact-run> --etf-cycle <cycle-id> --research-grant <original-grant> --mode ordinary
+prajna-validation authorize --candidate <candidate-digest> --authorization-id <operator-use-id> --confirm
+prajna-validation history --candidate <candidate-digest>
+prajna-validation run --candidate <candidate-digest> --authorization-id <operator-use-id>
+prajna-validation report --receipt <validation-receipt-id-or-blocked-report-id>
+```
+
+The ordinary path is explicitly L3: 15:31 Shanghai decision assumption and
+next unadjusted opening-price proxy, not actual fills, no dividend income,
+no claim that the original release/revision chain is known. The full private
+report gives usable actual source timestamps, gaps, candidate and benchmark
+accounts, and prior Discovery context. Do not feed this report back to the
+Discovery process. Only pass a summarized diagnostic downstream where the
+operator explicitly permits it and label the research as feedback-informed.
+
+`--mode strict` binds a different candidate. With the current native ETF
+source path it blocks for absent strict opening/release evidence, without
+reading held-out prices or falling back to ordinary Validation. The legacy
+Validation paths are not changed.
+
+For a batch, repeat paired `--candidate` and `--authorization-id` arguments in
+matching order; all approvals must be valid before the first protected run.
+Use `--acknowledge-overlap` only after the operator reviews the disclosed
+overlap or unknown history coverage. Reusing the same approved use ID on
+retry or reread does not add a use. Revoke an exact approval with
+`prajna-validation revoke-authorization --authorization-id <operator-use-id> --confirm`.
+The receipt remains privately recorded but further execution and reads under
+that authorization are denied. Synthetic verification does not authorize any
+identifiable real holdout or constitute M2 user acceptance. A completed
+ordinary result retains the existing explicit human admission step for
+its exact receipt; no native ETF Shadow account is opened by this flow.
+
 ## Observed daily Validation
 
 In the external workspace, select an exact completed Discovery run with a

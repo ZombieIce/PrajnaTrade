@@ -1,0 +1,277 @@
+"""Operator-only bridge from a selected native ETF portfolio trial to its original holdout."""
+
+import base64
+import re
+import sys
+from dataclasses import replace
+from hashlib import sha256
+from importlib.resources import files
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.etf_events import share_events
+from prajna_core.data.etf_portfolio import portfolio_research_identity, run_validation_portfolio
+from prajna_core.data.etf_research_cycles import native_etf_operator_cycle
+from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
+from prajna_core.data.etf_research_reports import restore, trial_path
+from prajna_core.registry import IsolationUnavailable, RestrictedRunner, RunnerLimits
+from prajna_core.registry.compute import prepare_environment
+from prajna_core.registry.packages import load_package, package_from_sources, strategies_root
+from prajna_core.registry.worker_protocol import WorkerLimitExceeded
+from prajna_core.workspace import read_workspace_state
+from prajna_core.workspace.setup import owner_workspace_reference, previous_overlap_owners
+
+from .observed_freeze import frozen_summary
+
+NATIVE_ETF_ENGINE = "prajna-native-etf-validation-v1"
+
+
+def _base_runtime(roots):
+    package = files("prajna_core")
+    # The workspace's registration alone cannot identify the running
+    # interpreter or the installed replay implementation.
+    runtime_modules = (
+        "governance/native_etf.py", "data/etf_portfolio.py", "data/etf_valuation.py",
+        "data/etf_threshold.py", "data/etf_threshold_model.py", "data/etf_research_cycles.py",
+        "adapters/observed_replay.py", "adapters/decision_runtime.py", "registry/runner.py",
+    )
+    runtime = {
+        "python": sys.version,
+        "interpreter": sha256(Path(sys.executable).read_bytes()).hexdigest(),
+        "modules": {name: sha256(package.joinpath(name).read_bytes()).hexdigest() for name in runtime_modules},
+    }
+    return {
+        "engine": NATIVE_ETF_ENGINE, "runtime_sha256": digest(runtime),
+        "revision": read_workspace_state(roots.root)["revision"],
+        "workspace_ref": owner_workspace_reference(roots),
+    }
+
+
+def _selected_package(roots, strategy, trial, projection, compute_lock):
+    # Package manifests, parameters and source bytes are checked before
+    # inspecting the installed dependency stack.
+    selected = strategies_root(roots.strategies) / strategy
+    if selected.is_symlink():
+        raise ValueError("Expected a direct ETF Strategy Package")
+    package = load_package(selected)
+    params = trial["parameters"]
+    if package.identity(params).to_json() != trial["package"]:
+        raise ValueError("Restore the original ETF strategy package and parameters")
+    lock = None
+    if "requirements.txt" in package.sources:
+        package, receipt = prepare_environment(roots.root, package, environment_lock=compute_lock)
+        lock = receipt["environment_lock"]
+    elif compute_lock is not None:
+        raise ValueError("The original ETF strategy does not declare a compute library")
+    identity = package.identity(params).to_json()
+    if portfolio_research_identity(projection, identity, trial["options"], trial["score_start"],
+                                   trial["benchmark_members"]) != trial["research_identity"]:
+        raise ValueError("Restore the exact original ETF Discovery compute lock and inputs")
+    return package, identity, lock
+
+
+def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=None):
+    """Verify a completed sealed trial without opening any protected partition."""
+    sha256_text(cycle, "ETF cycle")
+    if mode not in {"ordinary", "strict"} or not re.fullmatch(r"[a-z][a-z0-9_]*", strategy):
+        raise ValueError("Invalid selected ETF strategy or Validation mode")
+    with native_etf_operator_cycle(roots, cycle, grant) as operator:
+        view = operator.discovery
+        meta = view.metadata
+        split = operator.reference()
+        days = meta["warmup"] + meta["dev_calendar"]
+        selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=PORTFOLIO_DISCOVERY_FIELDS,
+                         start=days[0], end=days[-1])
+        evidence = view.evidence(**selection)
+        binding = {"cycle_id": cycle, "grant_id": grant, "evidence_id": evidence["evidence_id"],
+                   "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
+        trial = restore(trial_path(roots, cycle, run), binding, view.checkpoint)
+        if (trial["status"] != "completed" or trial["strategy_id"] != strategy
+                or trial["execution_policy"].get("cash_dividends") != "excluded"
+                or trial["frozen_id"] != meta["frozen_id"] or trial["version_id"] != meta["version_id"]
+                or trial["build_id"] != meta["build_id"] or trial["frozen_warmup"] != meta["warmup"]
+                or trial["frozen_development"] != meta["dev_calendar"]
+                or trial["warmup"] + trial["development"] != days or len(split["validation"]) < 2):
+            raise ValueError("Select one completed price-only ETF Discovery trial with its original complete split")
+        projection = view.observations(**selection)
+        projection["share_events"] = share_events(selection["symbols"], days, data_kind=meta["data_kind"])
+        package, identity, lock = _selected_package(roots, strategy, trial, projection, compute_lock)
+        # Unlike the legacy DataSnapshot, the native split includes a fixed
+        # warmup prefix and may inherit a prior basket's exact holdout. Never
+        # reapply 70% to the remaining intersection.
+        snapshot = {
+            "build_id": meta["build_id"], "snapshot_id": meta["frozen_id"],
+            "trading_calendar": days + split["validation"],
+            "split_descriptor": {
+                "development": {"start": days[0], "end": days[-1]},
+                "trailing": {"start": split["validation"][0], "end": split["validation"][-1]},
+                "development_hash": meta["dev_snapshot_id"],
+                "trailing_reference": digest({"dates": split["validation"], "version_id": meta["version_id"],
+                                              "evidence_plan": split["evidence_plan_id"]}),
+            },
+        }
+        runtime = {
+            **_base_runtime(roots), "data_kind": meta["data_kind"], "version_id": meta["version_id"],
+            "cycle_id": cycle, "environment_lock": lock, "research_identity": trial["research_identity"],
+            "manifest_digest": digest(package.manifest), "source_grant_fingerprint": digest(grant),
+            "history_lineage": "known" if meta["data_kind"] == "synthetic"
+            or previous_overlap_owners(roots) is not None else "unknown",
+        }
+        candidate = {
+            "strategy_code_identity": identity, "data_snapshot": snapshot, "split_identity": digest(split),
+            "runtime_identity": runtime, "cost_rules": trial["options"],
+            "execution_rules": {
+                **trial["execution_policy"], "validation_mode": mode, "benchmark": trial["benchmark_name"],
+                "benchmark_members": trial["benchmark_members"], "include_cash": trial["benchmark_includes_cash"],
+                "symbol_order": selection["symbols"], "randomness": "package_parameters",
+            },
+            "valuation_rules": trial["valuation_policy"],
+        }
+        view.checkpoint()
+        return {
+            "candidate": {**candidate, "identity": digest(candidate)}, "strategy_id": strategy,
+            "variant": trial["label"], "research_run": run, "comparison_digest": digest(trial),
+            "parameters": trial["parameters"], "discovery_grant": grant, "native_split": split,
+            "discovery_result": {
+                "scoring_sessions": [trial["development"][0], trial["development"][-1]],
+                **{name: trial[name]["metrics"] for name in ("candidate", "benchmark")},
+            },
+            "sources": {key: base64.b64encode(value).decode("ascii") for key, value in package.sources.items()},
+        }
+
+
+def is_native_etf(bundle):
+    return bundle["candidate"]["runtime_identity"]["engine"] == NATIVE_ETF_ENGINE
+
+
+def _source(roots, bundle):
+    runtime = bundle["candidate"]["runtime_identity"]
+    if (_base_runtime(roots) != {key: runtime[key] for key in ("engine", "revision", "workspace_ref", "runtime_sha256")}
+            or digest(bundle["discovery_grant"]) != runtime["source_grant_fingerprint"]):
+        raise ValueError("Restore the original pinned ETF workspace before Validation")
+    return native_etf_operator_cycle(roots, runtime["cycle_id"], bundle["discovery_grant"])
+
+
+def _restore(roots, bundle):
+    bound = bundle["candidate"]
+    runtime = bound["runtime_identity"]
+    package = package_from_sources({key: base64.b64decode(value, validate=True)
+                                    for key, value in bundle["sources"].items()})
+    if runtime["environment_lock"] is not None:
+        package, _ = prepare_environment(roots.root, package, environment_lock=runtime["environment_lock"])
+    if (package.identity(bundle["parameters"]).to_json() != bound["strategy_code_identity"]
+            or digest(package.manifest) != runtime["manifest_digest"]):
+        raise ValueError("Frozen ETF strategy code, parameters or dependencies do not match")
+    package.verified_library()
+    return package
+
+
+def check_native_source(roots, bundle):
+    """Verify source and exact pins before recording authorization or its first use."""
+    with _source(roots, bundle) as operator:
+        if operator.reference() != bundle["native_split"]:
+            raise ValueError("The original ETF boundary has changed")
+        view = operator.discovery
+        view.evidence(symbols=view.metadata["selection"]["symbols"], fields=PORTFOLIO_DISCOVERY_FIELDS,
+                      start=(view.metadata["warmup"] + view.metadata["dev_calendar"])[0],
+                      end=view.metadata["dev_calendar"][-1])
+        view.checkpoint()
+
+
+def native_result(roots, bundle, authorization_id, checkpoint, *, limits=None):
+    """Produce only an operator-side report. The restricted worker sees normal daily point-in-time inputs."""
+    summary = frozen_summary(bundle)
+    if summary["execution_rules"]["validation_mode"] == "strict":
+        # Native ETF price observations do not establish strict open
+        # eligibility, release/revision coverage or executable fills.
+        return {**summary, "status": "blocked", "authorization_id": authorization_id,
+                "reason": "strict_native_open_and_release_evidence_unavailable",
+                "evidence_grade": "insufficient_evidence", "comparison": {"rank_eligible": False}}
+    package = _restore(roots, bundle)
+    runner = RestrictedRunner(replace(RunnerLimits.compute_defaults() if package.environment else RunnerLimits(),
+                                      **(limits or {})))
+    with _source(roots, bundle) as operator:
+        view = operator.discovery
+        projection = operator.observations(bundle["native_split"], operator_checkpoint=checkpoint)
+        days = projection["warmup"] + projection["dev_calendar"]
+        projection["share_events"] = share_events(projection["selection"]["symbols"], days,
+                                                 data_kind=projection["data_kind"])
+        trial = run_validation_portfolio(projection, package, summary["parameters"], options=summary["cost_rules"],
+                                         checkpoint=lambda: (checkpoint(), view.checkpoint()),
+                                         include_cash=summary["execution_rules"]["include_cash"], runner=runner)
+        checkpoint()
+        view.checkpoint()
+    scoring = summary["scoring_sessions"]
+    for name in ("candidate", "benchmark", "buy_hold"):
+        account = trial[name]
+        complete = (account["settled"] and [p["date"] for p in account["equity_curve"]] == scoring
+                    and all(p["nav"] is not None for p in account["equity_curve"]))
+        account["metrics"]["complete_interval"] = complete
+        account.update(scope="validation", data_kind=summary["data_kind"])
+    candidate, benchmark = trial["candidate"], trial["benchmark"]
+    complete = all(side["metrics"]["complete_interval"] for side in (candidate, benchmark))
+    scored_dates = set(scoring)
+    clocks = [{key: row[key] for key in ("session", "symbol", "field", "effective_at", "release",
+                                        "system", "revision", "grade")} for row in projection["observations"]
+              if row["session"] in scored_dates]
+    return {
+        **summary, "status": "completed" if complete else "blocked", "authorization_id": authorization_id,
+        "candidate": candidate, "benchmark": benchmark, "buy_hold": trial["buy_hold"],
+        "return_basis": "unadjusted_price_only", "evidence_grade": "L3", "opening_eligibility": "unverified",
+        "execution_basis": trial["execution_basis"], "limits": trial["limits"],
+        "assumptions": ["decision_at_1531_Asia_Shanghai", "next_unadjusted_open_proxy",
+                        "not_confirmed_fills", "release_and_revision_history_not_established", "dividends_excluded"],
+        "evidence_gaps": projection["gaps"], "opening_evidence": trial["opening_evidence"],
+        "actual_source_observations": clocks,
+        "discovery_context": bundle["discovery_result"],
+        "warmup_sessions": {"bars": projection["warmup"]},
+        "comparison": {"rank_eligible": complete, "relative_return":
+                       candidate["metrics"]["raw_price_return"] - benchmark["metrics"]["raw_price_return"]
+                       if complete else None},
+    }
+
+
+def execute_native_etf(roots, store, identity, authorization, bundle, *, limits, acknowledge_overlap):
+    """Reserve and publish exactly one protected use, or restore its receipt."""
+    def checkpoint():
+        store.require_authorization(identity, authorization)
+
+    summary = bundle["candidate"]
+    # Serialize retries to the original use without duplicating a live replay
+    # or a completed publication. This lock is outside the market store.
+    with legacy_v1.writer_lock(store.path.parent):
+        checkpoint()
+        check_native_source(roots, bundle)
+        if summary["execution_rules"]["validation_mode"] != "strict":
+            try:
+                RestrictedRunner().check_available()
+            except IsolationUnavailable:
+                return {"status": "error", "stage": "strategy_preflight",
+                        "error": "Native ETF Validation requires OS strategy isolation"}
+        saved, usage = store.reserve(bundle, authorization, acknowledge_overlap=acknowledge_overlap)
+        if usage.get("status") == "warning":
+            return usage
+        if saved:
+            report = store.report(saved)
+        else:
+            store.record_attempt(identity, authorization, "started")
+            try:
+                report = native_result(roots, bundle, authorization, checkpoint, limits=limits)
+                report = store.publish({**report, **usage}, require_authorization=True)
+            except (ArithmeticError, LookupError, OSError, RuntimeError, TypeError, ValueError) as error:
+                # Revocation can interrupt the replay and must prevent publishing
+                # a receipt or disclosing a traceback that may contain pricing.
+                try:
+                    store.record_attempt(identity, authorization, "failed")
+                except ValueError:
+                    pass
+                result = {"status": "error", "stage": "validation_execution", "use_retained": True,
+                          "error": "Frozen ETF source or restricted replay failed; retry with the same authorization."}
+                if isinstance(error, WorkerLimitExceeded):
+                    result["worker_limit"] = error.detail
+                return result
+        return {key: report[key] for key in (
+            "status", "scope", "data_kind", "candidate_digest", "strategy_id", "variant", "cycle_id",
+            "authorization_id", "validation_receipt_id", "report_id", "comparison", "reason", "use_number", "warnings",
+        ) if key in report}
