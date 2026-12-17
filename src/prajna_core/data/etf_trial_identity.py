@@ -6,6 +6,8 @@ def recorded_identity(report):
               "package", "symbols", "parameters", "version_id", "cycle_id", "frozen_id", "benchmark_name",
               "benchmark_includes_cash", "options", "execution", "limitations")
     row = {key: report[key] for key in fields}
+    row.update({k: report[k] for k in ("execution_policy", "execution_basis", "benchmark_members",
+                                      "cash_interest", "minimum_commission", "stamp_duty", "lot_size") if k in report})
     dates = report["development"]
     if not dates or dates[0] != report["score_start"]:
         raise ValueError("Missing or inconsistent scored interval in the original ETF receipt")

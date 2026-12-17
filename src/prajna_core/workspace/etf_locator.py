@@ -9,16 +9,25 @@ from .upgrade import safe_directory
 
 
 def _locations():
-    selected = resolve_workspace()
-    if os.getenv("PRAJNA_WORKSPACE_DIR") is not None or selected.state_path.is_file():
-        return [selected.root]
-    prefix = Path(sys.prefix).resolve()
-    for parent in prefix.parents:
-        if (parent / STATE_PATH).is_file():
-            if resolve_workspace(parent).environment.resolve() != prefix:
-                raise ValueError("Current installation is not the registered active generation")
-            return [parent]
-    collection = Path(os.environ.get("PRAJNA_ETF_WORKSPACES_DIR", Path.home() / ".prajna-etf")).expanduser()
+    if os.getenv("PRAJNA_WORKSPACE_DIR") is not None:
+        return [resolve_workspace().root]
+    configured = os.getenv("PRAJNA_ETF_WORKSPACES_DIR")
+    if configured is None:
+        selected = resolve_workspace()
+        if selected.state_path.is_file():
+            return [selected.root]
+        # Check only the two setup-defined installation layouts, never arbitrary
+        # ancestors of a development interpreter or another user's collection.
+        prefix = Path(sys.prefix).resolve()
+        generation = prefix.parent
+        if prefix.name == ".venv":
+            owner = (generation.parents[2] if generation.parent.name == "releases"
+                     and generation.parent.parent.name == ".prajna" else generation)
+            if (owner / STATE_PATH).is_file():
+                if resolve_workspace(owner).environment.resolve() != prefix:
+                    raise ValueError("Current installation is not the registered active generation")
+                return [owner]
+    collection = Path(configured if configured is not None else Path.home() / ".prajna-etf").expanduser()
     if not collection.is_absolute():
         raise ValueError("ETF workspace collection must be an absolute owner-managed directory")
     safe_directory(collection)

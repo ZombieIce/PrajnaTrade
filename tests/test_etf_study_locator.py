@@ -37,3 +37,29 @@ def test_new_project_ambiguity_missing_permission_and_scope(tmp_path):
     blocked = installed_locate(project, collection, env={"PRAJNA_WORKSPACE_DIR": str(project)})
     assert blocked.returncode != 0 and json.loads(blocked.stdout)["status"] == "failed"
     assert not (project / ".prajna").exists()
+
+
+def check_registered_basket(workspace, project, collection, capsys):
+    """Use the installed generation and a synthetic historical grant; no manual ID at recovery."""
+    from cli_helpers import data_report
+    from test_v2_native_etf_cycle_plan import synthetic_release
+    from test_v2_native_etf_cycles import cycle_args, grant_args, registration
+
+    fields = ("etf_close", "etf_open", "suspended")
+    publication, _ = synthetic_release(workspace, capsys, fields=fields)
+    key = data_report(workspace, capsys, *grant_args(publication, fields=fields))["grant_id"]
+    build = data_report(workspace, capsys, *registration(key, fields))["build_id"]
+    frozen = data_report(workspace, capsys, *cycle_args(build, key))
+    found = installed_locate(project, collection, "--asset-count", "3")
+    assert found.returncode == 0, found.stdout or found.stderr
+    route = json.loads(found.stdout)
+    assert route["symbols"] == ["511260", "513300", "518880"]
+    assert key not in str(route) and frozen["cycle_id"] not in str(route)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PRAJNA_") and k != "PYTHONPATH"}
+    result = subprocess.run(route["resume_argv"], cwd=project, env={**env, "HOME": str(project)},
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout or result.stderr
+    history = json.loads(result.stdout)
+    assert history["cycle_id"] == frozen["cycle_id"] and history["history_status"] == "no_recorded_trials"
+    data_report(workspace, capsys, "revoke-etf-research", "--research-grant", key)
+    assert installed_locate(project, collection, "--asset-count", "3").returncode != 0

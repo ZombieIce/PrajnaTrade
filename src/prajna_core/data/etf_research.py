@@ -251,8 +251,12 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
             names = sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
             from prajna_core.data.etf_trial_identity import recorded_identity
 
-            trials = [recorded_identity(reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint))
-                      for run in names]
+            try:
+                trials = [recorded_identity(reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint))
+                          for run in names]
+            except (ValueError, OSError, KeyError, TypeError) as error:
+                raise TrialError("Original ETF receipt incomplete, unreadable, or no longer authorized; "
+                                 "restore its original registration and permission.") from error
             report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
                       "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
                       "history_status": "verified_receipts" if trials else "no_recorded_trials"}
