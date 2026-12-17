@@ -1,11 +1,10 @@
 """Read-only parameter diagnostics over already compared ETF Discovery receipts."""
 
 from collections import defaultdict
-from datetime import date
-from itertools import groupby, pairwise
+from itertools import groupby
 from math import isfinite
 
-from prajna_core.contracts.schema import canonical_json, sha256_text
+from prajna_core.contracts.schema import canonical_json, session, sha256_text
 
 _WINDOWS = (20, 60, 120)
 _FREQUENCIES = ("monthly", "quarterly")
@@ -121,7 +120,7 @@ def _configuration(source):
 def _assess_cell(rows, basis):
     names = [row["run_name"] for row in rows]
     if len(rows) != 1:
-        return {"runs": names, "status": "multiple" if names else "not_recorded", "outcomes": None}
+        return {"runs": names, "status": "multiple" if names else "not_observed", "outcomes": None}
     (row,) = rows
     source = row.get("candidate", {}).get("metrics", {})
     key = _RETURN_FIELDS.get(basis)
@@ -133,40 +132,42 @@ def _assess_cell(rows, basis):
     }
 
 
-def _neighborhood(rows, basis):
-    cells = {
-        (window, freq): {"window": window, "frequency": freq, **_assess_cell(rows.get((window, freq), []), basis)}
-        for window in _WINDOWS for freq in _FREQUENCIES
+def _grid(rows, basis):
+    # The installed runtime stamp is useful descriptive evidence. It does not
+    # identify the separate, strategy-specific resolved worker dependencies.
+    # No native receipt currently proves enough to report parameter-only deltas.
+    return {
+        "cells": [
+            {"window": window, "frequency": freq, **_assess_cell(rows.get((window, freq), []), basis)}
+            for window in _WINDOWS for freq in _FREQUENCIES
+        ],
+        "adjacent_parameter_effects": {
+            "status": "unavailable", "reason": "strategy_worker_runtime_unverified",
+        },
     }
-    pairs = [
-        ((left, freq), (right, freq)) for freq in _FREQUENCIES for left, right in pairwise(_WINDOWS)
-    ] + [((window, _FREQUENCIES[0]), (window, _FREQUENCIES[1])) for window in _WINDOWS]
-    edges = []
-    for left, right in pairs:
-        a, b = cells[left], cells[right]
-        values = {}
-        for measure in ("return", *_MEASURES):
-            x, y = (item["outcomes"].get(measure) if item["outcomes"] is not None else None for item in (a, b))
-            values[measure] = _numeric(y - x) if x is not None and y is not None else None
-        edges.append({
-            "from": {"window": left[0], "frequency": left[1], "status": a["status"]},
-            "to": {"window": right[0], "frequency": right[1], "status": b["status"]},
-            "to_minus_from": values,
-        })
-    return {"cells": list(cells.values()), "adjacent_pairs": edges}
+
+
+def _installed_runtime(receipt):
+    try:
+        stamp = sha256_text(receipt.get("validation_runtime_sha256"), "ETF installed Discovery runtime")
+    except ValueError:
+        return {"status": "not_recorded"}
+    return {"status": "recorded_installed_only", "sha256": stamp}
 
 
 def _scoring(receipt):
     all_sessions = receipt["dev_calendar"]
-    if (all_sessions != sorted(set(all_sessions))
-            or any(date.fromisoformat(day).isoformat() != day for day in all_sessions)):
+    for day in all_sessions:
+        session(day, "ETF scoring session")
+    if all_sessions != sorted(set(all_sessions)):
         raise ValueError("Invalid ETF scoring calendar")
     return all_sessions[all_sessions.index(receipt["score_start"]):]
 
 
 def describe_trial(summary, receipt):
     """Keep only the derived view, not every full ledger in memory."""
-    row = {"run_name": summary["run_name"], "status": summary["status"]}
+    row = {"run_name": summary["run_name"], "status": summary["status"],
+           "installed_runtime": _installed_runtime(receipt)}
     if "reason" in summary:
         row["reason"] = summary["reason"]
     if summary["status"] != "failed":
@@ -205,7 +206,8 @@ def describe(comparison, observations):
         "period_baseline": "previous_scored_close_or_initial_cash_at_start",
         "annual_grouping": "calendar_year_within_recorded_scoring_interval_not_annualized",
         "interpretation": "recorded_in_sample_diagnostics_not_strategy_selection",
+        "strategy_worker_runtime": "not_verifiable_from_saved_receipts",
         "observed_trials": results,
-        "families": [{"definition": definition, **_neighborhood(cells, basis)} for definition, cells in grouped.values()],
+        "families": [{"definition": definition, **_grid(cells, basis)} for definition, cells in grouped.values()],
         "ungrouped": ungrouped,
     }

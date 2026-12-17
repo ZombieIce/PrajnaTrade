@@ -46,7 +46,7 @@ def register(commands, single):
             command.add_argument("--run", action=single)
         if action == "compare":
             command.add_argument("--robustness", action="store_true",
-                                 help="Report period returns and adjacent parameter comparisons (JSON)")
+                                 help="Report period returns and recorded parameter coverage (JSON)")
             command.add_argument("--run", required=True, nargs="+", action=single)
 
 
@@ -248,8 +248,11 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
                 raise TrialError("Name 2–20 trials to compare")
             rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
                     for run in args.run)
+            frozen_scoring = {
+                "calendar": days, **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
+            } if args.robustness else None
             try:
-                report = reports.compare_trials(rows, robustness=args.robustness)
+                report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
             except reports.IncompatibleTrials as error:
                 if args.robustness:
                     raise TrialError(str(error)) from None

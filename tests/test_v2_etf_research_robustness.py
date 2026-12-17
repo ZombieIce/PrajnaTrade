@@ -56,7 +56,8 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
         binding = {"cycle_id": cycle, "grant_id": grant, "evidence_id": evidence["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
         for row in (_trial("monthly", frozen["development"]),
-                    _trial("failed", frozen["development"], window=60, status="failed")):
+                    _trial("failed", frozen["development"], window=60, status="failed"),
+                    _trial("wrong-calendar", [*frozen["development"][:-1], "2099-01-01"])):
             row.update(cycle_id=cycle, version_id=meta["version_id"], frozen_id=meta["frozen_id"],
                        score_start=frozen["score_start"], warmup=frozen["warmup"])
             save(trial_path(roots, cycle, row["run_name"]), row, binding, view.checkpoint)
@@ -72,39 +73,55 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
     assert analysis["observed_trials"][0]["accounts"]["benchmark"]["annual"][0]["return"] == .125
     assert analysis["observed_trials"][1]["reason"] == "decision_failed"
     assert all(mark not in str(analysis) for mark in ("OMIT-SOURCE", "OMIT-FILL", "OMIT-POINT", grant))
+    bad_scope = operator(*args[:-1], "wrong-calendar", "--robustness", **{**opts, "code": 2})
+    assert bad_scope["error"] == "ETF receipt does not match the active frozen Development scope"
+    assert "2099-01-01" not in str(bad_scope)
     data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", grant)
     refused = operator(*args, "--robustness", **{**opts, "code": 2})
     assert "parameter_robustness" not in refused
 
 
-def test_period_returns_use_only_verified_scoring_marks_and_never_bridge_gaps():
-    # Four edge dates around 2024 and enough invented dates for a 20-session
-    # point at the end of April and 60-session point at the end of June.
+def test_period_returns_use_only_verified_scoring_marks():
     days = ["2023-12-28", "2023-12-29"]
     for month in range(1, 7):
         days += [f"2024-{month:02d}-{day:02d}" for day in range(1, 21)]
     days += ["2025-01-02"]
-    values = [100, 100] + [125] * 20 + [None] + [150] * 99 + [200]
-    # January (money raised from 100 to 125) is valid. The isolated gap
-    # in February invalidates 2024 and rolling windows crossing that date.
+    values = [100, 100] + [125] * 20 + [150] * 100 + [200]
     runs = [_trial("one", days, nav=values), _trial("two", days, window=60)]
+    runs[0]["candidate"]["metrics"]["raw_price_return"] = 1.0
     result = compare_trials(runs, robustness=True)["parameter_robustness"]
     account = result["observed_trials"][0]["accounts"]["candidate"]
-    edge, complete_span, last = account["annual"]
+    edge, inner, last = account["annual"]
     assert (edge["coverage"], edge["return"]) == ("edge_year", 0)
-    assert complete_span == {"year": "2024", "start": "2024-01-01", "through": "2024-06-20",
-                             "coverage": "interior_span", "return": None, "reason": "missing_nav_in_period"}
+    assert inner == {"year": "2024", "start": "2024-01-01", "through": "2024-06-20",
+                     "coverage": "interior_span", "return": .5, "reason": None}
     assert last["coverage"] == "edge_year"
     assert last["return"] == pytest.approx(1 / 3)
     points = {row["through"]: row for row in account["rolling"][0]["observations"]}
     assert points["2024-01-20"]["return"] == .25
-    assert points["2024-02-20"]["return"] is None
+    assert points["2024-02-20"]["return"] == pytest.approx(.2)
     assert points["2024-03-20"]["return"] == 0
     assert points["2024-03-20"]["start"] == "2024-03-01"
     assert len(account["rolling"][2]["observations"]) == 2
-    assert all(row["return"] is None for row in account["rolling"][2]["observations"])
+    assert account["rolling"][2]["observations"][0]["return"] == .5
     assert result["scoring"] == {"start": days[0], "through": days[-1], "sessions": 123,
                                  "compute_only_warmup_sessions": 1}
+
+
+def test_native_incomplete_nav_cannot_show_even_bounded_candidate_returns():
+    days = [f"2024-01-{day:02d}" for day in range(1, 24)]
+    broken = _trial("gap", days, nav=[100, None] + [125] * 21)
+    broken["status"] = "partial"
+    candidate = broken["candidate"]
+    candidate["settled"] = False
+    candidate["metrics"].update(raw_price_return=None, max_drawdown=None)
+    results = compare_trials([broken, _trial("valid", days, window=60)], robustness=True)
+    comparison = results["parameter_robustness"]["observed_trials"][0]["accounts"]
+    unavailable, = comparison["candidate"]["rolling"][0]["observations"]
+    assert unavailable["return"] is None and unavailable["reason"] == "account_not_settled"
+    assert comparison["candidate"]["annual"][0]["return"] is None
+    assert comparison["benchmark"]["annual"][0]["return"] == .125
+    assert results["status"] == "partial"
 
 
 def test_grid_keeps_failed_duplicate_and_absent_cells_and_never_crosses_code_versions():
@@ -126,22 +143,36 @@ def test_grid_keeps_failed_duplicate_and_absent_cells_and_never_crosses_code_ver
     }
     assert shows[20, "quarterly"]["status"] == "multiple"
     assert shows[60, "monthly"]["status"] == "failed"
-    assert shows[60, "quarterly"]["status"] == "not_recorded"
-    assert len(first["adjacent_pairs"]) == 7
-    assert all(edge["to_minus_from"]["return"] is None for edge in first["adjacent_pairs"])
+    assert shows[60, "quarterly"]["status"] == "not_observed"
+    assert first["adjacent_parameter_effects"] == {
+        "status": "unavailable", "reason": "strategy_worker_runtime_unverified",
+    }
     assert changed_code["definition"]["dependencies_hash"] == "1" * 64
     assert [row["runs"] for row in changed_code["cells"] if row["runs"]] == [["q60"]]
-    assert result["observed_trials"][1] == {"run_name": "failed", "status": "failed", "reason": "decision_failed"}
+    assert result["observed_trials"][1] == {"run_name": "failed", "status": "failed", "reason": "decision_failed",
+                                              "installed_runtime": {"status": "not_recorded"}}
 
-    defined = _trial("defined", days, window=60, nav=[100, 150])
-    defined["candidate"]["metrics"].update(raw_price_return=.5, max_drawdown=-.1, turnover=1.875, fees=2.5)
-    family, = compare_trials([trials[0], defined], robustness=True)["parameter_robustness"]["families"]
-    edge = family["adjacent_pairs"][0]
-    assert edge["from"] == {"window": 20, "frequency": "monthly", "status": "completed"}
-    assert edge["to"] == {"window": 60, "frequency": "monthly", "status": "completed"}
-    assert edge["to_minus_from"] == pytest.approx(
-        {"return": .25, "max_drawdown": -.06, "turnover": .75, "fees": 1, "slippage": 0},
+
+@pytest.mark.parametrize("other_stamp", [None, "1" * 64, "2" * 64])
+def test_installed_runtime_stamps_never_claim_same_strategy_worker_runtime(other_stamp):
+    days = ["2024-01-01", "2024-01-02"]
+    first = {**_trial("first", days), "validation_runtime_sha256": "1" * 64}
+    other = {**_trial("other", days, window=60, nav=[100, 150]), "validation_runtime_sha256": other_stamp}
+    other["candidate"]["metrics"]["raw_price_return"] = .5
+    data = compare_trials([first, other], robustness=True)["parameter_robustness"]
+    shown = data["observed_trials"]
+    assert shown[0]["installed_runtime"] == {"status": "recorded_installed_only", "sha256": "1" * 64}
+    assert shown[1]["installed_runtime"] == (
+        {"status": "recorded_installed_only", "sha256": other_stamp} if other_stamp else {"status": "not_recorded"}
     )
+    assert [row["accounts"]["candidate"]["annual"][0]["return"] for row in shown] == [.25, .5]
+    family, = data["families"]
+    assert family["adjacent_parameter_effects"] == {
+        "status": "unavailable", "reason": "strategy_worker_runtime_unverified",
+    }
+    assert family["cells"][0]["outcomes"]["return"] == .25
+    assert family["cells"][2]["outcomes"]["return"] == .5
+    assert "adjacent_pairs" not in family
 
 
 @pytest.mark.parametrize(("change", "expected"), [
