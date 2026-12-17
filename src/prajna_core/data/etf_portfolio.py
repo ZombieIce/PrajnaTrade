@@ -112,7 +112,7 @@ class _Orders:
             # Native replay offers an attempt to this close even when the
             # batch is partial or valuation/decision input is unavailable.
             self.band_cash.settle(attempt)
-        if self.paused or self.reason:
+        if self.paused:
             return False, TargetAllocationIntent(), state, None
         if current_attempt:
             if not attempt["batch_complete"]:
@@ -149,15 +149,14 @@ class _Orders:
         if "bars" in history and (intent.weights or failed):
             window = self.panel.risk_window(history, context.signal_date)
             self.windows.append(window)
-            if not all(item["usable"] for item in window["by_symbol"].values()):
-                self.reason = "insufficient_history"
-                return False, TargetAllocationIntent(), {"allocation_error": self.reason}, None
         if failed:
             code = state["allocation_error"]
             if code not in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
                             "zero_volatility", "erc_failed"):
                 code = "invalid_model"
             self.reason = code
+            if "bars" in history:
+                window["skipped_rebalance"] = code
             return False, TargetAllocationIntent(), {"allocation_error": code}, None
         if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
             raise ValueError("ETF strategy must emit only target weights or hold")

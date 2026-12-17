@@ -7,6 +7,7 @@ from math import ceil, floor
 from prajna_core.data.etf_events import session_issue, share_events, validated_events
 from prajna_core.data.etf_threshold import FixedPanel, daily_panel
 from prajna_core.data.etf_threshold_model import assumed_daily_cell
+from prajna_core.market.etf_valuation import UNUSUAL_MOVE
 from prajna_core.market.pit import available_by, observed_signal_cutoff, session_cutoff
 
 
@@ -19,10 +20,19 @@ class PortfolioPanel(FixedPanel):
     changes: list = field(default_factory=list)
     carried: dict = field(default_factory=dict)
     opening_marks: dict = field(default_factory=dict)
+    unresolved: set = field(default_factory=set)
 
     def for_ledger(self):
         # A rounding residual belongs to one account, never to the shared market series.
-        return replace(self, changes=[], carried={}, opening_marks={})
+        return replace(self, changes=[], carried={}, opening_marks={}, unresolved=set(),
+                       flags={day: dict(rows) for day, rows in self.flags.items()})
+
+    def openings(self, day):
+        prices, blocked = super().openings(day)
+        for symbol in self.unresolved:
+            prices.pop(symbol, None)
+            blocked[symbol] = "missing_event_evidence"
+        return prices, blocked
 
     def unit_value(self, day, symbol, price):
         return self.carried.get((day, symbol), Fraction(str(price)))
@@ -40,12 +50,19 @@ class PortfolioPanel(FixedPanel):
             previous = self.marks[prior, symbol]["price"]
             reference = self.unit_value(prior, symbol, previous) if previous is not None else None
             event = self.events.get(key)
-            if event and not event.get("reason"):
+            if symbol in self.unresolved or (event and event.get("reason")):
+                # A fresh quote cannot establish an unresolved registered quantity.
+                self.unresolved.add(symbol)
+                self.flags.setdefault(day, {})[symbol] = "missing_event_evidence"
+                continue
+            if event:
                 # Calendar validation guarantees the previous session was the record date.
                 rounding = ceil if event["rounding"] == "ceil" else floor
                 quantity = rounding(Fraction(str(held)) * Fraction(event["ratio"]))
                 if not quantity:
-                    raise ValueError("Unsupported zero-unit conversion without settlement evidence")
+                    self.unresolved.add(symbol)
+                    self.flags.setdefault(day, {})[symbol] = "missing_event_evidence"
+                    continue
                 changed[symbol] = quantity
                 self.changes.append({"session": day, "symbol": symbol, "old_shares": held,
                                      "new_shares": quantity, "ratio": event["ratio"], "rounding": event["rounding"]})
@@ -81,10 +98,10 @@ class PortfolioPanel(FixedPanel):
                 else:
                     streak = 0
                     observed += self.signal_price(session, symbol, day) is not None
-            # Two independently observed returns are the minimum for sample variance.
             coverage[symbol] = {"observed_quotes": observed, "halt_days": halt_days, "longest_halt": longest,
-                                "usable": observed >= 3 and observed + halt_days == len(days)}
-        return {"session": day, "window": len(days)-1, "by_symbol": coverage}
+                                "usable": observed + halt_days == len(days)}
+        return {"session": day, "window": len(days) - 1, "by_symbol": coverage,
+                "warning": "halt_marks_may_understate_risk" if any(r["halt_days"] for r in coverage.values()) else None}
 
     def mark(self, symbol, index, cutoff):
         opening = cutoff == session_cutoff(self.dates[index], opening=True)
@@ -92,6 +109,8 @@ class PortfolioPanel(FixedPanel):
             return super().mark(symbol, index, cutoff)
         key = self.dates[index], symbol
         result = self.marks[self.dates[index - int(opening)], symbol]
+        if symbol in self.unresolved:
+            return {"source_date": None, "age_observed_days": None, "price": None, "adjusted_close": None}
         if opening:
             return {**result, "price": self.opening_marks.get(key, result["price"])}
         if key in self.carried:
@@ -135,12 +154,14 @@ def portfolio_panel(projection, *, symbols, prehistory):
             factors[key] = factor
             if event and (event.get("reason") or event["full_day_halt"]):
                 raw.evidence[key]["reason"] = event.get("reason", "announced_full_day_halt")
+            if event and not event.get("reason") and previous is not None:
+                previous = float(Fraction(str(previous)) / Fraction(event["ratio"]))
+            if issue is None and previous and abs(bar["close"] / previous - 1) > UNUSUAL_MOVE:
+                issue = "anomalous_price_jump"  # Existing quality diagnostic, not a trade gate or share action.
             if issue:
                 flags.setdefault(day, {})[symbol] = issue
             if issue == "confirmed_halt":
                 age += 1
-                if event:
-                    previous = float(Fraction(str(previous)) / Fraction(event["ratio"]))
             else:
                 previous = None if issue == "missing_event_evidence" else bar["close"]
                 source, age = (day, 0) if previous else (None, None)

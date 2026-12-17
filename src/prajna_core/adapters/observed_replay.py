@@ -197,7 +197,11 @@ class _Account:
                 if -delta > core:
                     swing_sells[symbol] = {"purpose": "swing", "side": "sell", "amount": (-delta - core) * price}
             elif delta > _EPSILON:
-                desired_buys[symbol] = delta
+                # Corporate actions can leave odd holdings. A sub-lot difference
+                # is not a cash shortfall and must not consume the retry budget.
+                quantity = delta if self.legacy else _LOT_SIZE * floor(delta / _LOT_SIZE + _EPSILON)
+                if quantity > _EPSILON:
+                    desired_buys[symbol] = quantity
 
         if intent.purpose_orders:
             lot_orders, fills, complete = self._match_native(day, signal, explicit, prices, panel)

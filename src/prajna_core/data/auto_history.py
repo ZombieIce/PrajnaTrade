@@ -40,11 +40,10 @@ from prajna_core.data.requirement_sync import (
     validate_factor_events,
 )
 from prajna_core.market.etf_execution import execution_ineligibility
-from prajna_core.market.etf_valuation import PROVISIONAL_BASIS
+from prajna_core.market.etf_valuation import PROVISIONAL_BASIS, UNUSUAL_MOVE
 from prajna_core.market.pit import available_by, session_cutoff
 
 _STATE = "auto_history"
-_JUMP = 0.07
 
 # V1 replay gap reasons, grouped into the observation classes an operator acts on.
 _CATEGORIES = {
@@ -382,8 +381,8 @@ def _clean_category(row: dict) -> tuple[str, str | None]:
     prior = row.get("previous_close")
     if prior and all(row[key] == prior for key in ("open", "high", "low", "close")):
         return "stale", "repeated_previous_close"
-    if prior and abs(row["close"] / prior - 1) > _JUMP:
-        return "unusual_jump", f"close_move_above_{round(_JUMP * 100)}pct"
+    if prior and abs(row["close"] / prior - 1) > UNUSUAL_MOVE:
+        return "unusual_jump", f"close_move_above_{round(UNUSUAL_MOVE * 100)}pct"
     return "valid", None
 
 

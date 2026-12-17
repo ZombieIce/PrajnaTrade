@@ -488,7 +488,7 @@ def halt(data, symbol, day):
 
 @pytest.mark.isolation
 @MACOS
-def test_halted_held_fund_retains_value_but_cannot_fund_other_legs():
+def test_consecutive_halts_keep_a_held_fund_at_its_last_trusted_value():
     data = projection()
     symbol = FUNDS[0]
     halt(data, symbol, DAYS[2])
@@ -552,7 +552,8 @@ def test_joint_risk_calendar_preserves_halt_zero_and_removes_only_expected_split
 
     from prajna_core.registry.compute import prepare_environment
 
-    days = [str(date(2025, 1, 1) + timedelta(days=i)) for i in range(window + 2)]
+    calendar = (date(2025, 1, 1) + timedelta(days=i) for i in range(2 * window))
+    days = [str(day) for day in calendar if day.weekday() < 5][:window + 2]
     funds = FUNDS[:2]
     package = preview_portfolio_package("risk", funds, template=method)
     package, _ = prepare_environment(tmp_path, package)
@@ -578,3 +579,68 @@ def test_joint_risk_calendar_preserves_halt_zero_and_removes_only_expected_split
         "observed_quotes": window, "halt_days": 1, "longest_halt": 1, "usable": True,
     }
     assert evidence["by_symbol"][funds[1]]["observed_quotes"] == window + 1
+
+
+@pytest.mark.isolation
+@MACOS
+def test_late_notice_cannot_restore_registered_units_or_block_unused_zero_weight():
+    data = projection()
+    symbol = FUNDS[0]
+    data["share_events"] = [{**conversion(symbol, DAYS), "known_on": DAYS[3]}]
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = "27"
+    package = preview_portfolio_package("anchor", FUNDS, parameters={
+        "weights": {symbol: 0, FUNDS[1]: 0.25, FUNDS[2]: 0.25, "CASH": 0.50},
+    })
+    report = execute(data, package)
+    assert report["status"] == "partial" and report["candidate"]["settled"]
+    assert report["candidate"]["metrics"]["raw_price_return"] == 0
+    for account in (report["buy_hold"], report["benchmark"]):
+        assert not account["share_changes"] and not account["settled"]
+        for row in account["equity_curve"][2:]:
+            assert row["nav"] is None and row["valuation_flags"][symbol] == "missing_event_evidence"
+        assert account["metrics"]["raw_price_return"] is None
+        assert not [f for f in account["fills"] if f["symbol"] == symbol and f["date"] >= DAYS[2]]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_halt_does_not_advance_sale_proceeds_or_reprice_at_reference():
+    data = projection()
+    symbol = FUNDS[0]
+    cell(data, symbol, DAYS[1], "etf_close")["value"] = "40"
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = "40"
+    ledger = execute(data, preview_portfolio_package("held", FUNDS))["candidate"]
+    assert ledger["equity_curve"][1]["valuation_flags"] == {symbol: "anomalous_price_jump"}
+    attempt = ledger["order_attempts"][1]
+    assert symbol not in attempt["opening_prices"] and attempt["expired"] == {symbol: "suspended"}
+    assert attempt["cash"] == 0
+    assert [(f["symbol"], f["quantity"]) for f in attempt["fills"]] == [(FUNDS[1], 500), (FUNDS[2], 500)]
+    retry = ledger["order_attempts"][2]
+    assert retry["batch_complete"] and retry["date"] == DAYS[3]
+    assert retry["fills"][0]["side"] == "sell" and retry["fills"][0]["symbol"] == symbol
+    assert ledger["settled"]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_residual_units_are_not_a_retryable_buy_or_an_extra_event():
+    data = projection()
+    symbol = FUNDS[0]
+    data["share_events"] = [conversion(symbol, DAYS)]
+    halt(data, symbol, DAYS[2])
+    for day in DAYS[3:]:
+        for field in ("etf_open", "etf_close"):
+            cell(data, symbol, day, field)["value"] = "26"
+    package = preview_portfolio_package("fixed", FUNDS, parameters={"frequency": "monthly"})
+    report = execute(data, package, options={**ZERO_COST, "initial_cash": 400_000}, include_cash=True)
+    for ledger in (report["candidate"], report["benchmark"]):
+        assert ledger["settled"] and len(ledger["share_changes"]) == 1
+        _, rebalance = ledger["order_attempts"]
+        assert rebalance["batch_complete"] and rebalance["shares"][symbol] == 3656
+        assert all(f["symbol"] != symbol for f in rebalance["fills"])

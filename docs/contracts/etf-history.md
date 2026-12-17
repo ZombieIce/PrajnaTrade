@@ -143,7 +143,11 @@ Confirmed full-day halts can carry a reliable prior mark on the original
 calendar, adjusted for a documented share change. This is never a raw quote
 or a fill. Inspect each account’s `valuation_issues` and `share_changes`.
 An N-session risk window uses N+1 consecutive marks, not N+1 backfilled
-quotes. Check `risk_windows` for actual quotes and halt coverage. Resume
+quotes. Check `risk_windows` for actual quotes, halt coverage and skipped
+rebalances. Long halts can make estimates misleading. Missing inputs or
+unusable risk estimates keep the existing holdings instead of inventing a
+new weight. The existing >7% move warning is diagnostic only and compares
+like units after known share changes. Resume
 reopens the original trial; compare never mixes pre-event-policy receipts
 with new ones or substitutes a complete return for an affected account.
 
