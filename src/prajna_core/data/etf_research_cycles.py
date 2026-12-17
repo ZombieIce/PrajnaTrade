@@ -72,17 +72,25 @@ def _admitted_for_day(access, selection, day, protected):
     return {(row["symbol"], row["field"]) for row in admitted}
 
 
-def _require_boundary_source(auth, records):
-    """Even a coincidentally identical floor must not silently select a parent's cut."""
-    if "inherit_cycle" in auth:
+def _require_boundary_source(access, auth, records):
+    """A coincident cut cannot substitute for verified provenance after upgrade."""
+    if "inherit_cycle" in auth or not records:
         return
     selected = auth["selection"]
+    previous = previous_overlap_owners(access.roots)
+    owners = {auth["workspace_ref"]} | (previous or set())
     for record in records:
         prior = record["authorization"]
         other = prior["selection"]
-        if (prior["workspace_ref"] == auth["workspace_ref"] and other["symbols"] != selected["symbols"]
-                and not set(other["symbols"]).isdisjoint(selected["symbols"])
-                and selected["start"] <= other["end"] and other["start"] <= selected["end"]):
+        if (record["data_kind"] != access.grant["data_kind"]
+                or (previous is not None and prior["workspace_ref"] not in owners)
+                or selected["start"] > other["end"] or other["start"] > selected["end"]):
+            continue
+        if selected == other and prior["workspace_ref"] in owners:
+            # This exact basket was valid before later extensions. An
+            # independently issued grant may still use it after an upgrade.
+            return
+        if other["symbols"] != selected["symbols"] and not set(other["symbols"]).isdisjoint(selected["symbols"]):
             raise CycleProtectionError("An overlapping ETF basket needs an explicit source cycle")
 
 
@@ -149,7 +157,7 @@ def _exact_renewal(access, auth, records, protected):
     if previous is None:
         return None
     prior = previous["authorization"]
-    _require_boundary_source(prior, records[:records.index(previous)])
+    _require_boundary_source(access, prior, records[:records.index(previous)])
     source = authorize_research_access(access.roots, prior["grant_id"])
     lifetime = {"issued_at", "expires_at"}
     if any(source.grant[k] != access.grant[k] for k in access.grant.keys() - lifetime):
@@ -172,7 +180,7 @@ def _new_cycle_plan(access, auth, records, protected, *, allow_renewal):
         auth = {**auth, "warmup_sessions": original_warmup}
         schedule = {k: previous[k] for k in ("warmup", "development", "validation")}
         return access, auth, {**schedule, "status": "planned"}, True
-    _require_boundary_source(auth, records)
+    _require_boundary_source(access, auth, records)
     boundary = None
     if "inherit_cycle" in auth:
         days, reserved, access = _boundary(access, auth, records, protected)
@@ -342,7 +350,7 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
                 raise ResearchBuildError("ETF cycle name is already frozen")
             _protect(existing["warmup"] + existing["development"], protected)
             access.read_build(auth["build_id"], cycle_reference=True)
-            _require_boundary_source(auth, records[:records.index(existing)])
+            _require_boundary_source(access, auth, records[:records.index(existing)])
             access = _verify_inheritance(access, existing, records, protected)
             _current_projection(access, existing, coverage=coverage)
             return ({
@@ -390,7 +398,7 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
         if alias is not None:
             _protect(alias["warmup"] + alias["development"], protected)
             if reuse_alias or same_name is None:
-                _require_boundary_source(auth, records[:records.index(alias)])
+                _require_boundary_source(access, auth, records[:records.index(alias)])
             access = _verify_inheritance(access, alias, records, protected)
             document = _current_projection(access, alias)
             if same_name is not None or reuse_alias:

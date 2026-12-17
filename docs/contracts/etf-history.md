@@ -160,6 +160,9 @@ incompatible dates, insufficient common warmup or another protected interval
 blocking Discovery means **stop**. Do not silently fall back to a fresh cut.
 A coincidentally matching cut in an older expanded-basket record is not
 proof of declared inheritance; it cannot be adopted by the portfolio entry.
+A workspace upgrade does not erase prior protection or transfer its grants.
+Verified earlier generations participate in boundary checks; uncertain
+lineage cannot justify a fresh overlapping expanded basket.
 No raw prices or protected dates belong in the preview.
 
 The following are the underlying operator commands for the original three-

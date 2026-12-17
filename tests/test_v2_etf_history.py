@@ -4,6 +4,7 @@ import json
 
 import pytest
 from cli_helpers import data_report, repo_root
+from test_workspace_setup import platform  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 START, END = "2024-04-29", "2024-04-30"
@@ -1015,19 +1016,22 @@ def test_invalid_personal_basket_is_refused_before_transfer(tmp_path, capsys, tr
     assert not transfers
 
 
-def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(tmp_path, capsys, transfers, monkeypatch):
+def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
+        tmp_path, capsys, transfers, monkeypatch, platform):  # noqa: F811
     """Synthetic SDK double: a later IPO consumes days before scoring, never after the old cut."""
     from datetime import UTC, date, datetime, timedelta
 
     from test_v2_etf_builds import no_payload
+    from test_v2_etf_grant_upgrade import upgrade
     from test_v2_factor_fixed import record_workspace
+    from test_workspace_setup import initialize, publish_skills
 
     from prajna_core.data import etf_research_cycles, etf_research_grants, etf_research_reports
     from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
     from prajna_core.discovery import main as discovery_main
     from prajna_core.workspace.roots import resolve_workspace
 
-    record_workspace(tmp_path)
+    assert initialize(tmp_path, platform).returncode == 0
     roots = resolve_workspace(tmp_path)
     dates = [date(2024, 1, 1) + timedelta(days=i) for i in range(196)]
     sessions = [d.isoformat() for d in dates if d.weekday() < 5]
@@ -1045,11 +1049,16 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(t
             [day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"] for day in sessions if day >= listing
         ]
 
+    releases = {}
+
     def grant(symbols, *, workspace=tmp_path, grant_end=last, expires="2099-01-01T00:00:00+08:00"):
-        release = history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols,
-                          start=first, end=last)
+        basket = tuple(symbols)
+        if basket not in releases:
+            release = history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols,
+                              start=first, end=last)
+            releases[basket] = release["etf_handoff_version"]
         return data_report(
-            workspace, capsys, "authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+            workspace, capsys, "authorize-etf-research", "--etf-handoff-version", releases[basket],
             "--data-root", roots.data, "--research-purpose", "historical_discovery", "--allow-l3",
             "--symbols", *symbols, "--fields", "etf_close", "etf_open", "suspended",
             "--start", first, "--end", grant_end, "--as-of", grant_end + "T15:31:00+08:00",
@@ -1179,3 +1188,38 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(t
         data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
         with pytest.raises(ValueError):
             preview_etf_discovery(roots, **request)
+    # The native release-upgrade path changes the grant's physical owner,
+    # retaining a verified attribution chain and the same data root. Old
+    # grants stay unusable, even though attribution of their cut is known.
+    old_owner = etf_research_grants.permitted(roots, key)["workspace_ref"]
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    upgraded = resolve_workspace(tmp_path)
+    assert upgraded.data == roots.data
+    assert old_owner in etf_research_cycles.previous_overlap_owners(upgraded)
+    upgraded_key = grant(expanded)
+    assert etf_research_grants.permitted(upgraded, upgraded_key)["workspace_ref"] != old_owner
+    with no_payload(monkeypatch):
+        new_build = data_report(
+            tmp_path, capsys, "build-daily", "--research-grant", upgraded_key, "--cycle-reference",
+            "--symbols", *expanded, "--fields", "etf_close", "etf_open", "suspended",
+            "--start", first, "--end", last, "--as-of", last + "T15:31:00+08:00",
+        )
+        data_report(tmp_path, capsys, "cycle-daily", "--research-grant", upgraded_key,
+                    "--build", new_build["build_id"], "--name", "upgraded-expanded", "--warmup", "120", code=2)
+        with pytest.raises(ValueError, match="explicit source"):
+            preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key)
+        assert len(list(directory.glob("*.json"))) == 2
+
+        with pytest.raises(ValueError, match="Incompatible ETF boundary source"):
+            preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key,
+                                  inherit_cycle=original["cycle_id"])
+        # Re-authorizing the original exact basket remains supported across
+        # verified generations; it gives neither access to the old record nor
+        # authority to adopt the expanded basket's older record.
+        unchanged_key = grant(FUNDS)
+        unchanged = prepare_etf_discovery(upgraded, name="upgraded-original", research_grant=unchanged_key)
+        assert unchanged["frozen_id"] == original["frozen_id"]
+        assert unchanged["cycle_id"] != original["cycle_id"]
+        data_report(tmp_path, capsys, "project-daily", "--name", original["name"], "--cycle", original["cycle_id"],
+                    "--research-grant", unchanged_key, code=2)
+    assert len(transfers) == 5
