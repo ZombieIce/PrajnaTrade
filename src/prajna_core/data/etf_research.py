@@ -45,6 +45,8 @@ def register(commands, single):
         if action == "resume":
             command.add_argument("--run", action=single)
         if action == "compare":
+            command.add_argument("--robustness", action="store_true",
+                                 help="Report period returns and adjacent parameter comparisons (JSON)")
             command.add_argument("--run", required=True, nargs="+", action=single)
 
 
@@ -240,11 +242,18 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         if args.action == "run":
             report = _run(roots, args, view, selection, binding, plan, package)
         elif args.action == "compare":
+            if args.robustness and getattr(args, "format", None) == "html":
+                raise TrialError("Parameter robustness is a JSON report; omit --format html")
             if not 2 <= len(args.run) <= 20:
                 raise TrialError("Name 2–20 trials to compare")
             rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
                     for run in args.run)
-            report = reports.compare_trials(rows)
+            try:
+                report = reports.compare_trials(rows, robustness=args.robustness)
+            except reports.IncompatibleTrials as error:
+                if args.robustness:
+                    raise TrialError(str(error)) from None
+                raise
         elif args.run:
             report = reports.restore(reports.trial_path(roots, cycle, args.run), binding, view.checkpoint)
         else:
