@@ -142,15 +142,22 @@ can supply additional computation-only warmup from its Discovery prefix;
 never trade or score before `score_start`. Freeze the longest common warmup
 before comparing 20/60/120-day runs. The calendar is immutable; later evidence
 gaps remain gaps, not a reason to drop calendar days or move the cut.
-When an independently issued grant matches the exact original scope and both
-authorities are current, use a new name and grant-bound reference to the
-same cut. The old grant, Build, cycle and reports are not rebound. An expired
-or revoked original is not accepted as a source for this preparation.
+To continue offline, use `prajna-discovery etf preview` with the strategy
+options. The operator resolves a unique current grant, fixed version and
+frozen study; narrow ambiguous studies by symbols or name. A naturally
+expired grant may identify the historical cut only. Reading requires a
+current grant matching the exact original scope and active source permission.
+Verify the original Build and cycle in this workspace or its proven upgrade
+lineage. Never adopt a revoked, missing or inconsistent record or infer the
+cut from matching dates. A new reference preserves the cut without rebinding
+the old grant, Build, cycle or reports.
 The operator reports the existing native overlap status and count; unknown
 overlap has no numeric count. It never exposes protected dates or other IDs.
 
-To add assets in the same study, pass the original `inherit_cycle` explicitly
-alongside a separate current grant for the expanded version. Both grants
+To add assets in the same study for the first time, the operator must
+explicitly supply the new study name, expanded grant and original
+`--inherit-cycle` reference. Later calls can recover a unique existing
+binding automatically; they never create an expanded binding. Both grants
 must remain current through publication, Discovery and receipt checks under
 the same workspace, with complete lineage, the original shards intact,
 identical calendar and ending session. The new cycle keeps
@@ -180,6 +187,13 @@ prajna-data build-daily --research-grant "$GRANT" --cycle-reference "$@"
 prajna-data cycle-daily --research-grant "$GRANT" --build "$BUILD" --name etfs --warmup 0
 prajna-data project-daily --research-grant "$GRANT" --cycle "$CYCLE" --name etfs
 ```
+
+Only for a new personal BaoStock historical Discovery grant with explicit L3
+consent and confirmed ongoing local research rights, replace `--expires-at
+"$EXPIRY"` with `--confirm-source-until-revoked`. The archived source must
+support that scope without a fixed earlier deadline. This is not a default,
+an extension of existing permissions, or a substitute for current source
+checks. Revoke when rights end.
 
 The cycle freezes the first joint eligible anchor after the requested warmup
 and the 70/30 boundaries once. Review boundaries only; the operator projection

@@ -4,6 +4,7 @@ import json
 
 import pytest
 from cli_helpers import data_report, repo_root
+from test_v2_etf_research_bridge import operator as operator
 from test_workspace_setup import platform  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
@@ -165,6 +166,31 @@ def test_native_owner_build_reaches_only_discovery_and_revocation_stops_it(tmp_p
     data_report(tmp_path, capsys, *select, "--end", END, code=2)
     data_report(tmp_path, capsys, "revoke-etf-research", *permission)
     data_report(tmp_path, capsys, *select, code=2)
+
+
+def test_explicit_personal_reuse_until_revoked_requires_source_confirmation(tmp_path, capsys, transfers):
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    first = history(tmp_path, capsys, "--execute", "--personal-research")
+    scope = ("--symbols", *FUNDS, "--fields", "etf_close", "etf_open", "suspended",
+             "--start", START, "--end", END, "--as-of", END + "T15:31:00+08:00")
+    issue = ("authorize-etf-research", "--etf-handoff-version", first["etf_handoff_version"],
+             "--research-purpose", "historical_discovery", "--allow-l3", *scope)
+    short = data_report(tmp_path, capsys, *issue, "--expires-at", "2099-01-01T00:00:00+08:00")
+    old = tmp_path / ".prajna/etf-research" / short["grant_id"]
+    before = old.read_bytes()
+    long = data_report(tmp_path, capsys, *issue, "--confirm-source-until-revoked")
+    assert long["expires_at"] is None and long["grant_id"] != short["grant_id"]
+    assert old.read_bytes() == before
+    permission = ("--research-grant", long["grant_id"])
+    build = data_report(tmp_path, capsys, "build-daily", "--cycle-reference", *permission, *scope)
+    cycle = data_report(tmp_path, capsys, "cycle-daily", "--name", "local", "--build", build["build_id"], *permission)
+    select = ("project-daily", "--name", "local", "--cycle", cycle["cycle_id"], *permission)
+    assert data_report(tmp_path, capsys, *select)["dev_calendar"] == [START]
+    data_report(tmp_path, capsys, "revoke-etf-research", *permission)
+    data_report(tmp_path, capsys, *select, code=2)
+    assert old.read_bytes() == before and len(transfers) == 3
 
 
 def test_lost_capture_prevents_transfer_on_date_extension(tmp_path, capsys, transfers):
@@ -1017,7 +1043,7 @@ def test_invalid_personal_basket_is_refused_before_transfer(tmp_path, capsys, tr
 
 
 def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
-        tmp_path, capsys, transfers, monkeypatch, platform):  # noqa: F811
+        tmp_path, capsys, transfers, monkeypatch, platform, operator):  # noqa: F811
     """Synthetic SDK double: a later IPO consumes days before scoring, never after the old cut."""
     from datetime import UTC, date, datetime, timedelta
 
@@ -1078,6 +1104,11 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
     foreign = grant(expanded, workspace=other)
     assert len(transfers) == 5
     request = dict(name="expanded", research_grant=key, inherit_cycle=original["cycle_id"])
+    preview = ("etf", "preview", "--strategy", "mix", "--template", "permanent")
+    options = {"program": "prajna-discovery", "allowed": set()}
+    basket = ("--symbols", *expanded)
+    operator(*preview, *basket, **options, code=2)
+    operator(*preview, *basket, "--inherit-cycle", original["cycle_id"], **options, code=2)
     with no_payload(monkeypatch):
         with pytest.raises(ValueError):
             preview_etf_discovery(roots, **{**request, "research_grant": earlier})
@@ -1179,6 +1210,17 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
             captured = json.loads(capsys.readouterr().out)
             assert reached == ["closed"]
             assert captured["status"] == "blocked" and set(captured) == {"status", "stage", "error"}
+    explicit = operator(*preview, "--name", "expanded", "--research-grant", key,
+                        "--inherit-cycle", original["cycle_id"], **options)
+    assert explicit["boundary_source"] == "inherited" and explicit["development"] == result["development"]
+    assert operator(*preview, *basket, **options) == explicit
+    assert operator(*preview, "--name", "expanded", **options) == explicit
+    assert operator(*preview, *basket, "--inherit-cycle", original["cycle_id"], **options) == explicit
+    operator(*preview, *basket, "--inherit-cycle", "a" * 64, **options, code=2)
+    assert operator("etf", "resume", *basket, **options)["cycle_id"] == result["cycle_id"]
+    assert operator(*preview, "--symbols", *FUNDS, **options)["development"] == original["development"]
+    assert len(list(directory.glob("*.json"))) == 2
+
     projected = data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
                             "--research-grant", key, "--start", sessions[133], "--end", sessions[133])
     assert len(projected["observations"]) == 15 and projected["dev_calendar"] == [sessions[133]]
@@ -1188,6 +1230,10 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
         data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
         with pytest.raises(ValueError):
             preview_etf_discovery(roots, **request)
+    operator(*preview, *basket, **options, code=2)
+    operator(*preview, "--name", "expanded", **options, code=2)
+    operator("etf", "resume", *basket, **options, code=2)
+    assert len(list(directory.glob("*.json"))) == 2
     # The native release-upgrade path changes the grant's physical owner,
     # retaining a verified attribution chain and the same data root. Old
     # grants stay unusable, even though attribution of their cut is known.
@@ -1213,13 +1259,12 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
         with pytest.raises(ValueError, match="Incompatible ETF boundary source"):
             preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key,
                                   inherit_cycle=original["cycle_id"])
-        # Re-authorizing the original exact basket remains supported across
-        # verified generations; it gives neither access to the old record nor
-        # authority to adopt the expanded basket's older record.
+        # Revocation of the original is not natural expiry. A coincidental
+        # new cut after upgrade cannot substitute for legitimate recovery.
         unchanged_key = grant(FUNDS)
-        unchanged = prepare_etf_discovery(upgraded, name="upgraded-original", research_grant=unchanged_key)
-        assert unchanged["frozen_id"] == original["frozen_id"]
-        assert unchanged["cycle_id"] != original["cycle_id"]
+        with pytest.raises(ValueError, match="revoked"):
+            prepare_etf_discovery(upgraded, name="upgraded-original", research_grant=unchanged_key)
+        assert len(list(directory.glob("*.json"))) == 2
         data_report(tmp_path, capsys, "project-daily", "--name", original["name"], "--cycle", original["cycle_id"],
                     "--research-grant", unchanged_key, code=2)
     assert len(transfers) == 5

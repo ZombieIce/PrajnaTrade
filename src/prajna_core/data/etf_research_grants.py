@@ -1,6 +1,7 @@
 """Owner-local authority; market receipts and Build/cache IDs are not grants."""
 
 import json
+import re
 from contextlib import contextmanager
 from datetime import UTC, datetime
 
@@ -10,6 +11,7 @@ from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_builds import daily_fields, daily_selection
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
+from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import (
@@ -58,6 +60,15 @@ def _check_use(grant):
         raise ResearchBuildError("Expected authorized historical ETF price exploration")
 
 
+def grant_expiry(grant):
+    if grant["expires_at"] is not None:
+        return package_instant(grant["expires_at"], "grant expiry")
+    if (grant["purpose"] != "historical_discovery" or grant["data_kind"] != "real"
+            or grant["archive_reference"] != PERSONAL_ARCHIVE or grant["allow_l3"] is not True):
+        raise ResearchBuildError("Ongoing use requires personal local ETF Discovery permission")
+    return None
+
+
 def _read(base, key):
     path = base / sha256_text(key, "ETF research grant")
     raw = read_local_packet(path, "ETF research grant", limit=16384)
@@ -72,7 +83,8 @@ def _read(base, key):
     sha256_text(grant["version_id"], "ETF handoff")
     sha256_text(grant["workspace_ref"], "workspace owner")
     issued = package_instant(grant["issued_at"], "grant issuance")
-    if issued > datetime.now(UTC) or issued >= package_instant(grant["expires_at"], "grant expiry"):
+    expiry = grant_expiry(grant)
+    if issued > datetime.now(UTC) or (expiry is not None and issued >= expiry):
         raise ResearchBuildError("Invalid ETF research grant lifetime")
     return record
 
@@ -98,7 +110,8 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None):
     _owner(record, workspace)
     grant = record["grant"]
     now = datetime.now(UTC)
-    if record["revoked"] or now >= package_instant(grant["expires_at"], "grant expiry"):
+    expiry = grant_expiry(grant)
+    if record["revoked"] or (expiry is not None and now >= expiry):
         raise ResearchBuildError("ETF research grant expired or revoked")
     require_current_evidence(source_deadline, now)
     if consumer_deadline is not None and now >= consumer_deadline:
@@ -106,12 +119,45 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None):
     return grant
 
 
+def discovery_grants(roots, fields, *, symbols=None, key=None):
+    """Find local candidates only. Consumers still authenticate source and scope."""
+    base = _directory(roots)
+    owner = _workspace(roots)
+    basket = selected_etf_symbols(symbols) if symbols is not None else None
+    for path in base.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}", path.name) or (key is not None and key != path.name):
+            continue
+        record = _read(base, path.name)
+        grant = record["grant"]
+        expiry = grant_expiry(grant)
+        if (grant["workspace_ref"] == owner and not record["revoked"]
+                and (expiry is None or datetime.now(UTC) < expiry)
+                and grant["purpose"] == "historical_discovery"
+                and grant["selection"]["fields"] == sorted(fields)
+                and (basket is None or grant["selection"]["symbols"] == basket)):
+            yield path.name
+
+
+def verify_prior_grant(roots, key, owner, current):
+    """Verify historical scope under the grant lock. Never confer read authority."""
+    record = _read(_directory(roots), key)
+    _owner(record, owner)
+    if record["revoked"]:
+        raise ResearchBuildError("ETF research grant expired or revoked")
+    # The caller verifies generation lineage against the immutable cycle.
+    original = record["grant"]
+    if any(original[k] != current[k] for k in current.keys() - {"workspace_ref", "issued_at", "expires_at"}):
+        raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
+
+
 def record_grant(roots, args, inspect):
     workspace = _workspace(roots)
     aim = args.research_purpose
-    expiry = package_instant(args.expires_at, "grant expiry")
+    ongoing = getattr(args, "confirm_source_until_revoked", False) is True
+    expiry = None if ongoing else package_instant(args.expires_at, "grant expiry")
     now = datetime.now(UTC)
-    if expiry <= now or aim not in PURPOSES or (args.allow_l3 and aim != "historical_discovery"):
+    if ((expiry is not None and expiry <= now) or aim not in PURPOSES
+            or (args.allow_l3 and aim != "historical_discovery")):
         raise ResearchBuildError("Invalid ETF research purpose or expiry")
     fields = sorted(daily_fields("etf", args.fields))
     if len(fields) != len(args.fields):
@@ -131,12 +177,16 @@ def record_grant(roots, args, inspect):
         if _workspace(roots) != workspace:
             raise ResearchBuildError("ETF research owner changed")
         instant = datetime.now(UTC)
-        if instant >= expiry:
+        if expiry is not None and instant >= expiry:
             raise ResearchBuildError("ETF research grant expired")
         require_current_evidence(deadline, instant)
 
-    stored, _, receipts = inspect(roots, version, checkpoint)
+    stored, headers, receipts = inspect(roots, version, checkpoint)
     deadline = evidence_deadline(receipts.values())
+    if ongoing and (args.expires_at is not None or deadline is not None or not headers
+                    or any(h["license"] != {"reference": PERSONAL_ARCHIVE, "scope": "private_research_and_archive"}
+                           for h in headers.values())):
+        raise ResearchBuildError("Cannot confirm ongoing private ETF research and archival rights")
     plan = stored["plan"]
     selection = daily_selection({"universe": {"symbols": plan["etf_symbols"]}, "fields": fields,
                                  "interval": plan["interval"], "as_of": ceiling.isoformat()},
@@ -144,9 +194,10 @@ def record_grant(roots, args, inspect):
     grant = {
         "scope": "etf_research_grant_v1", "data_kind": plan["data_kind"], "purpose": aim, "allow_l3": args.allow_l3,
         "archive_reference": plan["archive_reference"], "version_id": version, "workspace_ref": workspace,
-        "issued_at": now.isoformat(), "expires_at": expiry.isoformat(), "selection": selection,
+        "issued_at": now.isoformat(), "expires_at": expiry.isoformat() if expiry else None, "selection": selection,
     }
     _check_use(grant)
+    grant_expiry(grant)
     key = digest(grant)
     base = _directory(roots, create=True)
     with legacy_v1.writer_lock(base):

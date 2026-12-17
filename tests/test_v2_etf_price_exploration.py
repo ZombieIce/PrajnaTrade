@@ -54,6 +54,8 @@ def test_personal_price_source_requires_explicit_exploration_and_exact_license(
             args = grant_args(PUBLICATION, fields=FIELDS, allow_l3=False, purpose=purpose)
             data_report(tmp_path, capsys, *args, code=2)
         args = grant_args(PUBLICATION, fields=FIELDS)
+        expiry = args.index("--expires-at")
+        data_report(tmp_path, capsys, *args[:expiry], "--confirm-source-until-revoked", *args[expiry + 2:], code=2)
         grant = data_report(tmp_path, capsys, *args)
         assert grant["data_kind"] == "real" and grant["archive_reference"] == "mock-personal-research"
         key = grant["grant_id"]

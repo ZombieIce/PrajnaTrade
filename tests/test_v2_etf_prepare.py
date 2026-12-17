@@ -73,8 +73,11 @@ def test_existing_cut_adds_compute_only_prefix_without_new_freeze(tmp_path, caps
         assert set(roots.data.rglob("*")) == before
 
 
-@pytest.mark.parametrize("revoked", [False, True], ids=["live-original", "revoked-original"])
-def test_new_exact_grant_keeps_frozen_cut_without_rebinding_old_receipt(tmp_path, capsys, monkeypatch, revoked):
+@pytest.mark.parametrize("original", ["live", "expired", "revoked"])
+def test_new_exact_grant_keeps_frozen_cut_without_rebinding_old_receipt(tmp_path, capsys, monkeypatch, original):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_grants
     from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
 
     record_workspace(tmp_path)
@@ -83,16 +86,25 @@ def test_new_exact_grant_keeps_frozen_cut_without_rebinding_old_receipt(tmp_path
     def grant():
         return data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES))["grant_id"]
 
-    first, renewed = grant(), grant()
+    first = data_report(tmp_path, capsys, *grant_args(publication, fields=PRICES,
+                                                     expires="2050-01-01T00:00:00Z"))["grant_id"]
+    renewed = grant()
     build = data_report(tmp_path, capsys, *registration(first, fields=PRICES))
     old = data_report(tmp_path, capsys, *cycle_args(build["build_id"], first, name="original", warmup=0))
-    if revoked:
+    if original == "expired":
+        class AfterExpiry:
+            @staticmethod
+            def now(zone):
+                return datetime(2050, 1, 1, tzinfo=UTC).astimezone(zone)
+
+        monkeypatch.setattr(etf_research_grants, "datetime", AfterExpiry)
+    if original == "revoked":
         data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", first)
     records = roots.data / "market_data/daily_cycles/native-etf"
     before = {f: f.read_bytes() for f in records.glob("*.json")}
     request = {"name": "renewed", "research_grant": renewed, "warmup": 2}
     with no_payload(monkeypatch):
-        if revoked:
+        if original == "revoked":
             with pytest.raises(ValueError, match="expired or revoked"):
                 prepare_etf_discovery(roots, **request)
             renewed_build = data_report(tmp_path, capsys, *registration(renewed, fields=PRICES))
@@ -112,6 +124,8 @@ def test_new_exact_grant_keeps_frozen_cut_without_rebinding_old_receipt(tmp_path
         assert all(f.read_bytes() == raw for f, raw in before.items())
         assert len(list(records.glob("*.json"))) == 2
         assert prepare_etf_discovery(roots, **request)["cycle_id"] == result["cycle_id"]
+        if original == "expired":
+            data_report(tmp_path, capsys, *project_args(old, first), code=2)
         data_report(tmp_path, capsys, *project_args(old, renewed), code=2)
         data_report(tmp_path, capsys, *project_args(result, first), code=2)
     projection = data_report(tmp_path, capsys, *project_args(result, renewed))

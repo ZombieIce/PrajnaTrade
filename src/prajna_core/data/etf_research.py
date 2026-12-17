@@ -23,8 +23,9 @@ def register(commands, single):
         ("resume", "List trials or reopen one without rerunning strategies"),
     ):
         command = actions.add_parser(action, allow_abbrev=False, help=help_text)
-        command.add_argument("--name", required=True, action=single, help="ETF research cycle name")
-        command.add_argument("--research-grant", required=True, action=single)
+        command.add_argument("--name", action=single, help="Study name; omit to recover a unique frozen study")
+        command.add_argument("--research-grant", action=single, help="Explicit local authority; omit to recover")
+        command.add_argument("--symbols", nargs="+", action=single, help="Exact ETF basket for recovery")
         if action in ("preview", "run"):
             command.add_argument("--strategy", required=True, action=single, help="External Strategy Package ID")
             command.add_argument("--template", choices=_TEMPLATES, action=single,
@@ -36,7 +37,7 @@ def register(commands, single):
                                  help="Require a compatible earlier boundary; never inherit its read grant")
             command.add_argument("--label", action=single, help="Human-readable study name")
         else:
-            command.add_argument("--cycle", required=True, action=single)
+            command.add_argument("--cycle", action=single)
         if action == "run":
             command.add_argument("--preview-id", required=True, action=single)
             command.add_argument("--run", required=True, action=single)
@@ -249,16 +250,80 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         return 0 if report["status"] == "completed" else 3
 
 
+def _recover(roots, args):
+    """Resolve an existing study, never infer authority or create a new split."""
+    from prajna_core.adapters import legacy_v1
+    from prajna_core.data.daily_cycles import native_daily_records
+    from prajna_core.data.etf_research_builds import authorize_research_access
+    from prajna_core.data.etf_research_grants import (
+        discovery_grants,
+        research_grant_lock,
+        verify_prior_grant,
+    )
+    from prajna_core.data.market_versions import market_lake
+    from prajna_core.workspace.setup import previous_overlap_owners
+
+    restoring = args.action in ("resume", "compare")
+    if args.research_grant is not None and args.name is not None and (not restoring or args.cycle is not None):
+        if args.symbols is not None:
+            raise TrialError("Use --symbols for automatic recovery, not with explicit study identifiers.")
+        return False
+    inherited = getattr(args, "inherit_cycle", None)
+    candidates = {}
+    with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
+        previous = previous_overlap_owners(roots)
+        if previous is None:
+            raise TrialError("Restore the verified workspace history before continuing this study.")
+        for key in discovery_grants(roots, _FIELDS, symbols=args.symbols, key=args.research_grant):
+            access = authorize_research_access(roots, key)
+            owner = access.grant["workspace_ref"]
+            for record in native_daily_records(market_lake(roots.data), before_read=access.checkpoint):
+                prior = record["authorization"]
+                if ((args.name is not None and args.name != record["name"])
+                        or (restoring and args.cycle is not None and args.cycle != record["cycle_id"])
+                        or (inherited is not None and inherited != prior.get("inherit_cycle"))
+                        or prior["workspace_ref"] not in previous | {owner}
+                        or record["data_kind"] != access.grant["data_kind"]
+                        or any(prior[k] != access.grant[k] for k in ("version_id", "purpose", "selection", "allow_l3"))):
+                    continue
+                # Prefer an existing binding only within the same immutable
+                # version and cut. Never hide ambiguity across versions.
+                bound, renewals = candidates.setdefault(record["frozen_id"], (set(), set()))
+                if prior["grant_id"] == key:
+                    bound.add((key, record["name"], record["cycle_id"], prior.get("inherit_cycle")))
+                elif not restoring and "inherit_cycle" not in prior:
+                    if args.name is not None:
+                        # An explicit name cannot be redirected from a revoked
+                        # study to another binding of the same basket.
+                        verify_prior_grant(roots, prior["grant_id"], prior["workspace_ref"], access.grant)
+                    renewals.add((key, "portfolio_" + digest(key)[:16], None, None))
+    # Never substitute a different grant for restoring a saved result.
+    matches = [row for bound, renewals in candidates.values() for row in bound or renewals]
+    if not matches:
+        raise TrialError("No matching authorized frozen ETF study. Check local permissions and original version.")
+    if len(matches) != 1:
+        raise TrialError("Multiple matching ETF studies. Choose a study by name or narrow the basket.")
+    args.research_grant, args.name, args.cycle, original = matches[0]
+    if not restoring:
+        # Pass only an existing binding's proof through the ordinary
+        # inheritance checks. Automatic recovery never creates the binding.
+        args.inherit_cycle = original
+    return True
+
+
 def dispatch(args):
     from prajna_core.data.etf_prepare import prepare_etf_discovery
 
     try:
         roots = resolve_workspace(args.workspace)
+        continuing = _recover(roots, args)
         if args.action in ("resume", "compare"):
             return _deliver(roots, args, args.name, args.cycle)
         if args.warmup is None:
             args.warmup = 120
         plan, package = _plan(roots, args)
+        if continuing and plan.get("boundary_source") == "new":
+            raise TrialError("Unable to verify the original ETF split. Restore the original study.")
         if plan["status"] == "partial" or args.action == "preview":
             print(canonical_json(plan))
             return 0 if plan["status"] == "planned" else 3
