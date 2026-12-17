@@ -93,17 +93,21 @@ def main(argv=None):
         elif args.command == "run":
             result = _run(roots, store, args)
         elif args.command == "report":
-            with _report_access(roots, store, args.receipt):
+            with _report_access(roots, store, args.receipt) as checkpoint:
                 result = store.report(args.receipt)
-                print(daily_report_json(result))
+                rendered = daily_report_json(result)
+                checkpoint()
+                print(rendered)
             return 0
         elif args.command == "admit":
-            with _report_access(roots, store, args.receipt):
+            with _report_access(roots, store, args.receipt) as checkpoint:
                 release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
-                                      approved_by=args.approved_by, confirm=args.confirm)
+                                      approved_by=args.approved_by, confirm=args.confirm, before_write=checkpoint)
             result = {"status": "approved_tracking", **release.to_json()}
         else:
-            result = {"status": "approved_tracking", **store.release(args.release).to_json()}
+            with _report_access(roots, store, store.release_reference(args.release)) as checkpoint:
+                result = {"status": "approved_tracking", **store.release(args.release).to_json()}
+                checkpoint()
         print(canonical_json(result))
         if result["status"] == "error":
             return 2
@@ -118,11 +122,15 @@ def _report_access(roots, store, receipt):
     identity, authorization = store.report_reference(receipt)
     bundle = store.bundle(identity)
     if not is_native_etf(bundle):
-        yield
+        yield lambda: None
         return
-    with store.serialized_use(), native_report_lease(roots, bundle):
-        store.require_authorization(identity, authorization)
-        yield
+    with store.serialized_use(), native_report_lease(roots, bundle) as source_checkpoint:
+        def checkpoint():
+            store.require_authorization(identity, authorization)
+            source_checkpoint()
+
+        checkpoint()
+        yield checkpoint
 
 
 def _run(roots, store, args):
@@ -134,10 +142,11 @@ def _run(roots, store, args):
     if len(inputs) == 1 and not is_native_etf(inputs[0][2]):
         return validate(roots, store, *inputs[0][:2], limits=limits, acknowledge_overlap=args.acknowledge_overlap)
     # Check the entire explicit selection before starting any protected attempt.
-    for key, use, bundle in inputs:
-        if not is_native_etf(bundle):
-            raise ValueError("An ETF Validation batch needs authorized native candidates only")
-        check_native_use(roots, store, key, use, bundle)
+    if len(inputs) > 1:
+        for key, use, bundle in inputs:
+            if not is_native_etf(bundle):
+                raise ValueError("An ETF Validation batch needs authorized native candidates only")
+            check_native_use(roots, store, key, use, bundle)
     results = [execute_native_etf(roots, store, key, use, bundle, limits=limits,
                            acknowledge_overlap=args.acknowledge_overlap) for key, use, bundle in inputs]
     if len(results) == 1:

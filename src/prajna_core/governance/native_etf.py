@@ -6,7 +6,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_events import share_events
+from prajna_core.data.etf_evidence_refs import evidence_deadline
+from prajna_core.data.etf_handoff import read_field_handoff_headers
 from prajna_core.data.etf_portfolio import portfolio_research_identity, run_validation_portfolio
 from prajna_core.data.etf_research_cycles import native_etf_operator_cycle
 from prajna_core.data.etf_research_grants import (
@@ -96,11 +99,13 @@ def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=
                                               "evidence_plan": split["evidence_plan_id"]}),
             },
         }
+        custody = operator.report_custody()
         runtime = {
             "engine": NATIVE_ETF_ENGINE, **runtime_pin, "data_kind": meta["data_kind"],
             "version_id": meta["version_id"],
             "cycle_id": cycle, "environment_lock": lock, "research_identity": trial["research_identity"],
             "manifest_digest": digest(package.manifest), "source_grant_fingerprint": digest(grant),
+            "source_custody_fingerprint": digest(custody),
             "history_lineage": "known" if meta["data_kind"] == "synthetic"
             or previous_overlap_owners(roots) is not None else "unknown",
         }
@@ -119,6 +124,7 @@ def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=
             "candidate": {**candidate, "identity": digest(candidate)}, "strategy_id": strategy,
             "variant": trial["label"], "research_run": run, "comparison_digest": digest(trial),
             "parameters": trial["parameters"], "discovery_grant": grant, "native_split": split,
+            "source_custody": custody,
             "discovery_result": {
                 "scoring_sessions": [trial["development"][0], trial["development"][-1]],
                 **{name: trial[name]["metrics"] for name in ("candidate", "benchmark")},
@@ -145,13 +151,31 @@ def _source(roots, bundle):
 def native_report_lease(roots, bundle):
     """Keep original source custody current through disclosure, without replay or runtime checks."""
     runtime = bundle["candidate"]["runtime_identity"]
-    grant = bundle["discovery_grant"]
-    if digest(grant) != runtime["source_grant_fingerprint"]:
+    custody = bundle["source_custody"]
+    if (digest(custody) != runtime["source_custody_fingerprint"] or not custody
+            or digest(custody[0]["grant_id"]) != runtime["source_grant_fingerprint"]
+            or custody[0]["workspace_ref"] != runtime["workspace_ref"]):
         raise ValueError("ETF Validation report lost its original source binding")
+    lifetimes = [(entry, package_instant(entry["source_deadline"], "source deadline")
+                  if entry["source_deadline"] is not None else None) for entry in custody]
+
+    def require(entry, deadline):
+        grant = require_saved_report_grant(roots, entry["grant_id"], entry["workspace_ref"],
+                                           source_deadline=deadline)
+        if grant["version_id"] != entry["version_id"] or grant["data_kind"] != runtime["data_kind"]:
+            raise ValueError("ETF Validation report source authority changed")
+
+    def checkpoint():
+        for entry, deadline in lifetimes:
+            require(entry, deadline)
+
     with research_grant_lock(roots):
-        require_saved_report_grant(roots, grant, runtime["workspace_ref"])
-        yield
-        require_saved_report_grant(roots, grant, runtime["workspace_ref"])
+        checkpoint()
+        for entry, deadline in lifetimes:
+            stored, _, receipts = read_field_handoff_headers(roots, entry["version_id"], checkpoint)
+            if stored["plan_id"] != entry["evidence_plan_id"] or evidence_deadline(receipts.values()) != deadline:
+                raise ValueError("ETF Validation report source evidence changed")
+        yield checkpoint
 
 
 def _restore(roots, bundle):
@@ -171,6 +195,8 @@ def _restore(roots, bundle):
 def _check_source_pin(operator, bundle):
     if operator.reference() != bundle["native_split"]:
         raise ValueError("The original ETF boundary has changed")
+    if operator.report_custody() != bundle["source_custody"]:
+        raise ValueError("The original ETF source custody has changed")
     view = operator.discovery
     meta = view.metadata
     view.evidence(symbols=meta["selection"]["symbols"], fields=PORTFOLIO_DISCOVERY_FIELDS,
@@ -187,13 +213,15 @@ def check_native_source(roots, bundle):
 def check_native_use(roots, store, identity, authorization, bundle):
     """Batch preflight: a finished use needs custody, not an executable runtime."""
     if store.cached_use_receipt(identity, authorization):
-        with native_report_lease(roots, bundle):
+        with native_report_lease(roots, bundle) as checkpoint:
             store.require_authorization(identity, authorization)
+            checkpoint()
     else:
         check_native_source(roots, bundle)
+        _restore(roots, bundle)
 
 
-def native_result(roots, bundle, authorization_id, operator, checkpoint, *, limits=None):
+def native_result(bundle, package, authorization_id, operator, checkpoint, *, limits=None):
     """Produce only an operator-side report. The restricted worker sees normal daily point-in-time inputs."""
     summary = frozen_summary(bundle)
     if summary["execution_rules"]["validation_mode"] == "strict":
@@ -202,7 +230,6 @@ def native_result(roots, bundle, authorization_id, operator, checkpoint, *, limi
         return {**summary, "status": "blocked", "authorization_id": authorization_id,
                 "reason": "strict_native_open_and_release_evidence_unavailable",
                 "evidence_grade": "insufficient_evidence", "comparison": {"rank_eligible": False}}
-    package = _restore(roots, bundle)
     runner = RestrictedRunner(replace(RunnerLimits.compute_defaults() if package.environment else RunnerLimits(),
                                       **(limits or {})))
     view = operator.discovery
@@ -256,8 +283,10 @@ def _cached_result(roots, store, identity, authorization, bundle):
     saved = store.cached_use_receipt(identity, authorization)
     if saved is None:
         return None
-    with native_report_lease(roots, bundle):
-        return _reference_report(store.report(saved))
+    with native_report_lease(roots, bundle) as checkpoint:
+        report = _reference_report(store.report(saved))
+        checkpoint()
+        return report
 
 
 def execute_native_etf(roots, store, identity, authorization, bundle, *, limits, acknowledge_overlap):
@@ -274,6 +303,7 @@ def execute_native_etf(roots, store, identity, authorization, bundle, *, limits,
             return cached
         with _source(roots, bundle) as operator:
             _check_source_pin(operator, bundle)
+            package = _restore(roots, bundle)
             mode = bundle["candidate"]["execution_rules"]["validation_mode"]
             if mode != "strict":
                 try:
@@ -286,9 +316,11 @@ def execute_native_etf(roots, store, identity, authorization, bundle, *, limits,
                 return usage
             store.record_attempt(identity, authorization, "started")
             try:
-                report = native_result(roots, bundle, authorization, operator, checkpoint, limits=limits)
+                report = native_result(bundle, package, authorization, operator, checkpoint, limits=limits)
+                package.verified_library()
                 operator.discovery.checkpoint()
-                report = store.publish({**report, **usage}, require_authorization=True)
+                report = store.publish({**report, **usage}, require_authorization=True,
+                                       before_write=operator.discovery.checkpoint)
             except (ArithmeticError, LookupError, OSError, RuntimeError, TypeError, ValueError) as error:
                 # The restriction is still in force at the publication
                 # boundary. Do not emit the operator's underlying data error.

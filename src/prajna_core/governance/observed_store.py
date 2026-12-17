@@ -261,15 +261,20 @@ class ObservedStore:
                        (authorization_id, identity, datetime.now(UTC).isoformat()))
             return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
-    def publish(self, report, *, require_authorization=False):
+    def publish(self, report, *, require_authorization=False, before_write=None):
         receipt = digest(report)
         authorization_id = report["authorization_id"]
+        payload = canonical_json(report)
         with closing(self.connect()) as db, db:
             if require_authorization:
                 db.execute("BEGIN IMMEDIATE")
                 self._require_authorization(db, report["candidate_digest"], authorization_id)
+            if before_write is not None:
+                before_write()
             db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
-                       (authorization_id, receipt, canonical_json(report)))
+                       (authorization_id, receipt, payload))
+            if before_write is not None:
+                before_write()
         return self.report(receipt)
 
     def cached_use_receipt(self, identity, authorization_id):
@@ -331,7 +336,8 @@ class ObservedStore:
         }
         return StrategyRelease(release_id=digest(fields), **fields)
 
-    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool,
+              before_write=None) -> StrategyRelease:
         if confirm is not True:
             raise ValueError("Explicit human approval required: --confirm")
         with closing(self.connect()) as db, db:
@@ -346,11 +352,15 @@ class ObservedStore:
                 return self.release(row[0])
             now = datetime.now(UTC).isoformat()
             release = self._release(identity, receipt, admission_id, approved_by, now)
+            if before_write is not None:
+                before_write()
             db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
                        (release.release_id, identity, receipt, admission_id, approved_by, now))
+            if before_write is not None:
+                before_write()
             return release
 
-    def release(self, release_id) -> StrategyRelease:
+    def _release_row(self, release_id):
         sha256_text(release_id, "release_id")
         with closing(self.connect()) as db:
             row = db.execute("""
@@ -359,7 +369,13 @@ class ObservedStore:
             """, (release_id,)).fetchone()
         if row is None:
             raise ValueError("Unknown approved release")
-        release = self._release(*row)
+        return row
+
+    def release_reference(self, release_id):
+        return self._release_row(release_id)[1]
+
+    def release(self, release_id) -> StrategyRelease:
+        release = self._release(*self._release_row(release_id))
         if release.release_id != release_id:
             raise ValueError("Invalid release identity")
         return release

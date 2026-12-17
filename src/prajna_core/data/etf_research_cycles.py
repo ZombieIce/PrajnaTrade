@@ -575,6 +575,17 @@ class NativeETFOperatorCycle:
             "evidence_plan_id": self.discovery.metadata["evidence_plan_id"],
         }
 
+    def report_custody(self):
+        """Seal the original and any inherited authority for a later metadata-only read."""
+        self._access.checkpoint()
+        inherited = self._access.boundary_authority
+        authorities = (self._access, inherited) if inherited is not None else (self._access,)
+        return [{
+            "grant_id": access.key, "workspace_ref": access.grant["workspace_ref"],
+            "version_id": access.grant["version_id"], "evidence_plan_id": access.stored["plan_id"],
+            "source_deadline": access.deadline.isoformat() if access.deadline is not None else None,
+        } for access in authorities]
+
     def observations(self, reference, *, operator_checkpoint):
         """Trusted read under both the original source lease and this operator use."""
         operator_checkpoint()

@@ -26,7 +26,10 @@ def _partitions(root, acquisitions, days):
 
 
 _LEASE_AND_RUNTIME_AUDIT = r"""
+from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
+from io import BytesIO
+from prajna_core.data import etf_research_grants
 from prajna_core.governance.observed_store import ObservedStore
 from prajna_core.governance import cli
 from prajna_core.registry import IsolationUnavailable, RestrictedRunner
@@ -50,6 +53,32 @@ if changed := os.environ.get("PRAJNA_TEST_RUNTIME_CHANGE"):
             return original + b"\n# changed runtime module\n"
         return original
     Path.read_bytes = changed_bytes
+
+if os.environ.get("PRAJNA_TEST_CHANGED_DEPENDENCY"):
+    original_open = Path.open
+    def dependency_bytes(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if args == ("rb",) and path.as_posix().endswith("/yaml/__init__.py"):
+            with handle:
+                return BytesIO(handle.read() + b"\n# changed dependency bytes; same metadata\n")
+        return handle
+    Path.open = dependency_bytes
+
+class SourceExpired(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(2095, 1, 1, tzinfo=UTC).astimezone(tz)
+
+if os.environ.get("PRAJNA_TEST_SOURCE_EXPIRED") == "before":
+    etf_research_grants.datetime = SourceExpired
+
+if os.environ.get("PRAJNA_TEST_SOURCE_EXPIRED") == "render":
+    before_expiry = cli.daily_report_json
+    def expire_after_render(result):
+        rendered = before_expiry(result)
+        etf_research_grants.datetime = SourceExpired
+        return rendered
+    cli.daily_report_json = expire_after_render
 
 if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
     def revoker_cannot_enter(lock):
@@ -79,7 +108,7 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 
 
 def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
-                program="prajna-validation", unproved=False):
+                program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None):
     entry = Path(sys.executable).with_name(program)
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
@@ -91,6 +120,10 @@ def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, 
         env["PRAJNA_TEST_DENY_ISOLATION"] = "1"
     if changed:
         env["PRAJNA_TEST_RUNTIME_CHANGE"] = changed
+    if dependency_changed:
+        env["PRAJNA_TEST_CHANGED_DEPENDENCY"] = "1"
+    if source_expired:
+        env["PRAJNA_TEST_SOURCE_EXPIRED"] = source_expired
     if lease:
         env["PRAJNA_TEST_LEASE_WORKSPACE"] = str(root)
     env.update(PRAJNA_TEST_DENIAL_LAKE=str(root / "PrajnaData" / "market_data"),
@@ -102,6 +135,83 @@ def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, 
         assert "Denied request attempted market payload access" in result.stderr
         return None
     return json.loads(result.stdout)
+
+
+def test_report_custody_checks_both_inherited_authorities_without_payload(tmp_path, capsys, monkeypatch):
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from test_v2_etf_builds import no_payload
+    from test_v2_native_etf_cycles import grant_args
+
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data import etf_research_grants
+    from prajna_core.data.etf_research_builds import authorize_research_access
+    from prajna_core.data.etf_research_cycles import native_etf_operator_cycle
+    from prajna_core.governance.native_etf import native_report_lease
+    from prajna_core.workspace import resolve_workspace
+
+    def invoke(*args):
+        return data_report(tmp_path, capsys, *args)
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys, fields=PRICES)
+    grant, cycle = native_cycle(invoke, publication, fields=PRICES)
+    inherited = invoke(*grant_args(publication, fields=PRICES, expires="2090-01-01T00:00:00Z"))["grant_id"]
+    roots = resolve_workspace(tmp_path)
+
+    class InheritedExpired(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2095, 1, 1, tzinfo=UTC).astimezone(tz)
+
+    with no_payload(monkeypatch):
+        with native_etf_operator_cycle(roots, cycle["cycle_id"], grant) as operator:
+            upstream = authorize_research_access(roots, inherited)
+            # The fixture supports one synthetic basket; supply the second
+            # genuinely recorded authority at the same operator seam used
+            # when a larger real basket inherits the original boundary.
+            authority = replace(operator._access, boundary_authority=upstream)
+            custody = replace(operator, _access=authority).report_custody()
+        assert [item["grant_id"] for item in custody] == [grant, inherited]
+        runtime = {"data_kind": "synthetic", "workspace_ref": custody[0]["workspace_ref"],
+                   "source_grant_fingerprint": digest(grant), "source_custody_fingerprint": digest(custody)}
+        bundle = {"candidate": {"runtime_identity": runtime}, "source_custody": custody}
+        with native_report_lease(roots, bundle) as checkpoint:
+            checkpoint()
+            with monkeypatch.context() as timing:
+                timing.setattr(etf_research_grants, "datetime", InheritedExpired)
+                with pytest.raises(ValueError, match="grant expired"):
+                    checkpoint()
+        invoke("revoke-etf-research", "--research-grant", inherited)
+        etf_research_grants.require_saved_report_grant(roots, grant, runtime["workspace_ref"])
+        with pytest.raises(ValueError, match="grant expired or revoked"), native_report_lease(roots, bundle):
+            pytest.fail("The still-current selected grant cannot replace revoked inherited custody")
+
+
+def test_installed_dependency_evidence_hashes_actual_recorded_bytes(tmp_path, monkeypatch):
+    from base64 import urlsafe_b64encode
+    from hashlib import sha256
+
+    from prajna_core.workspace import installed_runtime
+
+    payload = tmp_path / "sample.py"
+    initial = b"constant = 1\n"
+    payload.write_bytes(initial)
+    wheel = tmp_path / "sample-1.0.dist-info"
+    wheel.mkdir()
+    (wheel / "METADATA").write_text("Name: sample\nVersion: 1.0\n")
+    fingerprint = urlsafe_b64encode(sha256(initial).digest()).decode().rstrip("=")
+    record = wheel / "RECORD"
+    record.write_text(f"sample.py,sha256={fingerprint},{len(initial)}\n")
+    monkeypatch.setattr(installed_runtime, "get_path", lambda _: str(tmp_path))
+    assert installed_runtime._dependency_evidence(tmp_path)["sample"]["version"] == "1.0"
+    payload.write_bytes(b"constant = 2\n")
+    with pytest.raises(ValueError, match="payload differs"):
+        installed_runtime._dependency_evidence(tmp_path)
+    payload.unlink()
+    with pytest.raises(ValueError, match="Unverifiable installed dependency"):
+        installed_runtime._dependency_evidence(tmp_path)
 
 
 @pytest.mark.isolation
@@ -117,7 +227,8 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
         for symbol in FUNDS for day in SESSIONS for field in ("etf_open", "suspended")
     }
     publication, acquisitions = synthetic_release(tmp_path, capsys, fields=PRICES, invoke=invoke,
-                                                   evidence_sessions=len(SESSIONS), claim_overrides=claims)
+                                                   evidence_sessions=len(SESSIONS), claim_overrides=claims,
+                                                   source_expiry="2090-01-01T00:00:00Z")
     grant, cycle = native_cycle(invoke, publication, fields=PRICES)
     discovery_only = _partitions(tmp_path, acquisitions, cycle["warmup"] + cycle["development"])
     common = ("--strategy", "portfolio", "--template", "permanent", "--warmup", "2")
@@ -185,6 +296,13 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
                        changed="prajnatrade/lot_execution.py") == accepted
     assert _validation(tmp_path, "report", "--receipt", receipt, deny_isolation=True,
                        changed="prajna_core/data/etf_events.py") == report
+    assert "fixture evidence permission" in _validation(
+        tmp_path, "run", *inputs, source_expired="before", code=2,
+    )["error"]
+    # The grant remains valid in 2095, but a source expiry crossing serialization
+    # must result in one refusal, not full JSON followed by an error.
+    expired = _validation(tmp_path, "report", "--receipt", receipt, source_expired="render", code=2)
+    assert set(expired) == {"status", "stage", "error"} and "fixture evidence permission" in expired["error"]
     history = _validation(tmp_path, "history", "--candidate", identity)
     assert history["use_count"] == 1 and history["recorded_local_candidate_count"] == 1
     assert len(history["uses"][0]["attempts"]) == 2
@@ -198,6 +316,8 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
 
     another = ("--candidate", identity, "--authorization-id", "repeat-use")
     _validation(tmp_path, "authorize", *another, "--confirm")
+    changed_dep = _validation(tmp_path, "run", *another, dependency_changed=True, code=2)
+    assert "dependency payload differs" in changed_dep["error"]
     for module in ("prajna_core/data/etf_events.py", "prajnatrade/lot_execution.py",
                    "prajna_core/registry/_worker.py"):
         refused = _validation(tmp_path, "run", *another, changed=module, allowed=(), code=2)
@@ -230,6 +350,7 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
     assert revoked["status"] == "revoked"
     _validation(tmp_path, "run", *inputs, code=2)
     _validation(tmp_path, "report", "--receipt", receipt, code=2)
+    _validation(tmp_path, "release", "--release", admitted["release_id"], code=2)
     resumed = operator("etf", "resume", "--run", "selection", program="prajna-discovery", allowed=set())
     assert resumed == trial and receipt not in str(resumed)
     _validation(tmp_path, "report", "--receipt", failure["report_id"])
@@ -296,6 +417,19 @@ def test_installed_freeze_locked_risk_and_external_etf_and_batch(tmp_path, capsy
         pair = ("--candidate", candidate["candidate_digest"], "--authorization-id", f"selected-{n}")
         pairs.extend(pair)
         _validation(tmp_path, "authorize", *pair, "--confirm")
+    locked = tmp_path / ".prajna/environments" / candidates[0]["environment_lock"] / "lib/yaml/__init__.py"
+    original = locked.read_bytes()
+    locked.chmod(0o600)
+    locked.write_bytes(original + b"\n# changed frozen dependency\n")
+    locked.chmod(0o400)
+    try:
+        rejected = _validation(tmp_path, "run", *pairs, "--acknowledge-overlap", code=2)
+        assert "Compute environment lock" in rejected["error"]
+        assert _validation(tmp_path, "history", "--candidate", candidates[0]["candidate_digest"])["use_count"] == 0
+    finally:
+        locked.chmod(0o600)
+        locked.write_bytes(original)
+        locked.chmod(0o400)
     result = _validation(tmp_path, "run", *pairs, "--acknowledge-overlap",
                          allowed=allowed | _partitions(tmp_path, acquisitions, expected))
     assert result["status"] == "completed" and result["candidate_count"] == 2

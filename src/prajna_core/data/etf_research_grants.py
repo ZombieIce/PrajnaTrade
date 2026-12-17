@@ -121,7 +121,7 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None):
     return grant
 
 
-def require_saved_report_grant(roots, key, owner):
+def require_saved_report_grant(roots, key, owner, *, source_deadline=None):
     """Check original custody/revocation for a saved report, without authorizing market data."""
     current = _workspace(roots)
     if current != owner and not previous_revocation_owner(roots, owner):
@@ -129,8 +129,11 @@ def require_saved_report_grant(roots, key, owner):
     record = _read(_directory(roots), key)
     _owner(record, owner)
     expiry = grant_expiry(record["grant"])
-    if record["revoked"] or (expiry is not None and datetime.now(UTC) >= expiry):
+    now = datetime.now(UTC)
+    if record["revoked"] or (expiry is not None and now >= expiry):
         raise ResearchBuildError("ETF research grant expired or revoked")
+    require_current_evidence(source_deadline, now)
+    return record["grant"]
 
 
 def discovery_grants(roots, fields, *, symbols=None, key=None):

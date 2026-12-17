@@ -43,6 +43,9 @@ installed-runtime evidence remain readable in Discovery, but cannot be
 promoted; choose an already compatible run or, within the user's permissions,
 rerun the same Discovery configuration on the original cut instead of
 claiming that today's executable produced the historical receipt.
+Runtime proof covers the original installed project trees, interpreter, and
+wheel-recorded dependency payloads. Missing or changed dependency bytes stop
+a new use before reservation; do not resolve a replacement for a frozen lock.
 
 ```bash
 prajna-validation freeze --strategy <strategy-id> --run <exact-run> --etf-cycle <cycle-id> --research-grant <original-grant> --mode ordinary
@@ -72,7 +75,9 @@ overlap or unknown history coverage. Reusing the same approved use ID on
 retry or reread does not add a use. Revoke an exact approval with
 `prajna-validation revoke-authorization --authorization-id <operator-use-id> --confirm`.
 The receipt remains privately recorded but further execution and reads under
-that authorization are denied. Synthetic verification does not authorize any
+that authorization are denied. A saved receipt does not need replay or current
+isolation, but both the original and any inherited source rights and evidence
+must still be current to read it. Synthetic verification does not authorize any
 identifiable real holdout or constitute M2 user acceptance. A completed
 ordinary result retains the existing explicit human admission step for
 its exact receipt; no native ETF Shadow account is opened by this flow.
