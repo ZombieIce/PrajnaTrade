@@ -233,7 +233,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
     def eligible(day):
         return {(row["symbol"], row["field"]) for row in admitted(day)}
 
-    def continues_warmup(prior, day, missing):
+    def markable_halt(prior, day, missing):
         if auth["purpose"] != "historical_discovery" or set(selected["fields"]) != _DISCOVERY_FIELDS:
             return False
         terms = share_events(selected["symbols"], [prior, day], data_kind=access.grant["data_kind"])
@@ -248,7 +248,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
     if boundary is not None and previous is None:
         days, reserved = boundary
         return plan_split(days, required, warmup=warmup, eligible=eligible, inherited_validation=reserved,
-                          continues_warmup=continues_warmup)
+                          markable_halt=markable_halt)
     if previous is not None:
         if previous["authorization"].get("inherit_cycle") != auth.get("inherit_cycle"):
             raise CycleProtectionError("ETF boundary source already pinned")
@@ -266,7 +266,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
         return {key: previous[key] for key in ("warmup", "development", "validation")} | {"status": "planned"}
     calendar = checked_calendar(access.stored, access.headers)
     days = scoped_sessions(calendar, selected)
-    return plan_split(days, required, warmup=warmup, eligible=eligible, continues_warmup=continues_warmup)
+    return plan_split(days, required, warmup=warmup, eligible=eligible, markable_halt=markable_halt)
 
 
 def _discovery_bounds(selected, days):

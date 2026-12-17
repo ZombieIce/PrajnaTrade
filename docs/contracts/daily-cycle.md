@@ -135,7 +135,13 @@ prajna-data project-daily --workspace "$ws" --name basket --cycle "$cycle" \
   the calendar is not loaded from market payload or inferred from price
   rows. The planner inspects only the eligibility of the prefix needed to
   find the first common anchor. All requested fields must qualify for all
-  three ETFs on the consecutive warmup sessions and first decision.
+  basket members on the first common session. For a new ETF historical
+  Discovery cycle requesting close, open and suspension status, once that
+  priced anchor exists, a verified full-day halt with a usable prior close
+  may preserve the warmup or be the first scored date after warmup. Every
+  gap on that date must be covered by such a halt. It is an observation and
+  valuation date, not an executable opening for the affected symbols.
+  Unproven gaps cannot qualify, and existing frozen windows never move.
 - The post-anchor calendar is split once, 70/30 by floor. Later evidence
   gaps remain on the calendar, separately marked by field and date inside
   Discovery. No common start reports missing fields without issuing a

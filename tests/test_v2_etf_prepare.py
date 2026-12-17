@@ -244,18 +244,19 @@ def test_inherited_calendar_never_subdivides_the_shortened_visible_suffix():
         plan_split(visible, cells, warmup=2, eligible=lambda _: cells, inherited_validation=SESSIONS[9:])
 
 
-def test_verified_halt_continues_warmup_and_discloses_missing_fields_without_bars(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("first_halt", [2, 3])
+def test_verified_halt_preserves_warmup_and_original_score_start(tmp_path, capsys, monkeypatch, first_halt):
     from prajna_core.data.etf_prepare import prepare_etf_discovery, preview_etf_discovery
 
     symbol = "511260"
-    halted = {(symbol, SESSIONS[i]) for i in (2, 5, 6, 8)}
+    halted = {(symbol, SESSIONS[i]) for i in (first_halt, 5, 6, 8)}
     overrides = {(symbol, SESSIONS[7], field): {"lower": "15:35:00"} for field in PRICES[:2]}
     roots, request = granted(tmp_path, capsys, halted=halted, claim_overrides=overrides)
     with no_payload(monkeypatch):
         plan = preview_etf_discovery(roots, **request)
         assert plan["warmup"] == SESSIONS[1:3] and plan["development"] == SESSIONS[3:10]
         assert plan["coverage"][symbol]["session_issues"] == [
-            {"session": SESSIONS[i], "reason": "confirmed_halt"} for i in (2, 5, 6)
+            {"session": SESSIONS[i], "reason": "confirmed_halt"} for i in (first_halt, 5, 6)
         ] + [
             {"session": SESSIONS[7], "reason": "missing_quote"},
             {"session": SESSIONS[8], "reason": "missing_previous_close"},
@@ -268,16 +269,20 @@ def test_verified_halt_continues_warmup_and_discloses_missing_fields_without_bar
     cells = [r for r in projected["observations"] if (r["symbol"], r["session"]) in halted]
     assert len(cells) == len(halted)
     assert all(r["field"] == "suspended" and r["value"] is True for r in cells)
+    assert projected["dev_calendar"] == SESSIONS[3:10]
 
 
-@pytest.mark.parametrize("halted, missing, start", [(1, None, 2), (None, 2, 3)])
-def test_no_halt_as_initial_quote_or_unproven_price_as_continuity(tmp_path, capsys, halted, missing, start):
+@pytest.mark.parametrize("halted, missing, warmup, start", [
+    (1, None, 2, 2), (1, None, 0, 2), (None, 2, 2, 3), (3, 3, 2, 4),
+])
+def test_no_halt_as_initial_quote_or_unproven_price_as_continuity(tmp_path, capsys, halted, missing, warmup, start):
     from prajna_core.data.etf_prepare import preview_etf_discovery
 
-    overrides = {("511260", SESSIONS[missing], "etf_close"): {"lower": "15:35:00"}} if missing else {}
-    overrides["518880", SESSIONS[5], "suspended"] = {"lower": "15:30:00"}
+    overrides = {("513300", SESSIONS[missing], "etf_close"): {"lower": "15:35:00"}} if missing else {}
+    for i in (5, 6):
+        overrides["518880", SESSIONS[i], "suspended"] = {"kind": "exact", "lower": "15:30:00", "upper": "15:30:00"}
     halts = {("511260", SESSIONS[halted])} if halted else set()
     roots, request = granted(tmp_path, capsys, halted=halts, claim_overrides=overrides)
-    plan = preview_etf_discovery(roots, **request)
-    assert plan["warmup"] == SESSIONS[start:start+2]
-    assert plan["score_start"] == SESSIONS[start+2]
+    plan = preview_etf_discovery(roots, **{**request, "warmup": warmup})
+    assert plan["warmup"] == SESSIONS[start:start + warmup]
+    assert plan["score_start"] == SESSIONS[start + warmup]
