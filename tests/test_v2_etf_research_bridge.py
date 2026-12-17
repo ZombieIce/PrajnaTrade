@@ -69,7 +69,7 @@ def operator(tmp_path):
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
-    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
+    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(), raw=False,
                blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False):
         entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
@@ -86,6 +86,8 @@ def operator(tmp_path):
             [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
             cwd=workspace, env=current, capture_output=True, text=True, timeout=60,
         )
+        if raw:
+            return run  # The caller owns exit-status and non-JSON output assertions.
         if shanghai_day is not None and datetime.now(SHANGHAI).date().isoformat() != shanghai_day:
             # The child may correctly accept yesterday after midnight.
             # Do not ignore an audit abort or other unexpected exit.

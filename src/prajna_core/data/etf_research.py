@@ -267,8 +267,6 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         if getattr(args, "format", "json") == "html":
             from prajna_core.data.etf_research_html import render
 
-            if args.action == "resume" and not args.run:
-                raise TrialError("Name one saved run to generate an HTML report")
             raw = render(report, comparison=args.action == "compare")
         else:
             raw = canonical_json(report)
@@ -343,6 +341,8 @@ def dispatch(args):
     from prajna_core.data.etf_prepare import prepare_etf_discovery
 
     try:
+        if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
+            raise TrialError("Name one saved run to generate an HTML report")
         roots = resolve_workspace(args.workspace)
         continuing = _recover(roots, args)
         if args.action in ("resume", "compare"):
