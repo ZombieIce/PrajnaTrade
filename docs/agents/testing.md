@@ -26,6 +26,10 @@ and command. Point it at a specific interpreter with
 including the native partition allowlist, independent fit authority,
 calendar clipping, replay and a simulated L3 provider boundary. No real
 personal data or separate strategy package is needed.
+`tests/test_v2_etf_momentum_diagnostics.py` covers the distinct diagnostic
+grant, legacy report replay, matched time-series association with ties and
+constant values, rolling maturity, fixed non-overlap phase, reproducible
+block intervals and bounded sample refusal.
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,

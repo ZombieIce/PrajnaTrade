@@ -118,6 +118,10 @@ def main(argv=None):
         if action == "authorize-etf-fit":
             for name in ("research-grant", "symbol", "fit-session", "expires-at"):
                 etf.add_argument("--" + name, required=True)
+            etf.add_argument("--diagnostics", action="store_true",
+                             help="Bind private single-ETF time-series diagnostics to this fit")
+            etf.add_argument("--rolling-sessions", type=int)
+            etf.add_argument("--rolling-min-pairs", type=int)
             etf.add_argument("--personal-research", action="store_true",
                              help="Only for real, private L3 price exploration")
         else:

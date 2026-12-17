@@ -244,3 +244,53 @@ factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
   grant, recomputes and compares the sealed receipt; no repair, refresh
   or cached grant. Revocation, expiry, changed evidence and mismatches
   block reuse. No Formal Validation, Shadow or #273 acceptance implied.
+
+### Single-ETF time-series diagnostics
+
+To add diagnostics, explicitly request `--diagnostics` on
+`authorize-etf-fit` (not on evaluation). The fit pins
+`--rolling-sessions` (default 60) and `--rolling-min-pairs` (default
+20), with 3 ≤ minimum ≤ window ≤ 252. Changing either value needs a
+separate fit. Without that flag the version-1 authorization and receipt
+are unchanged, and existing version-1 receipts still verify.
+
+Each horizon's diagnostics uses exactly the existing matched statistical
+pairs: continuous momentum at D and raw close(D+h)/close(D) − 1. Pearson
+is ordinary correlation; Spearman correlates average ranks, including
+ties. Report the number of actual usable pairs (`effective_pairs`), not
+an estimate of independent sample size. Fewer than three pairs, constant
+signal or constant return yields null and a reason. These are **time-series
+associations of one ETF**, not cross-sectional IC/ICIR, predictive proof
+or an execution label. Neither timings nor returns are changed.
+
+A separate non-overlap contrast starts at the **first frozen Development
+session** and keeps every h-th candidate decision slot. An unavailable
+pair stays omitted; do not slide the anchor or pick a better phase. Its
+return intervals do not overlap, but momentum windows can still overlap,
+and returns may be serially dependent. Report the smaller paired count
+and the same two associations rather than claiming independent draws.
+
+Rolling windows advance one exchange session at a time, across a fixed
+number of slots including gaps, with observations indexed by their
+**label exit session**. Only outcomes matured by that window's end can
+contribute. Report per-window count, associations and null reasons;
+positive fraction means strictly positive coefficients divided by defined
+coefficients separately for Pearson and Spearman. It is null when there
+are no defined windows. No prices or row-level matched returns are printed;
+a pair identity binds the dates, signals and labels for private replay.
+
+Uncertainty uses moving-block percentile bootstrap, not an IID confidence
+formula. At horizon h the block length is max(5, 2h, lookback+h) sessions
+to cover the dependence induced by the momentum and label windows. Sample
+overlapping, contiguous blocks from the original candidate decision axis,
+with replacement and without wrapping, truncating back to that axis's
+length. Missing slots remain in the blocks. Use seed 741935+h and 399
+replicates. Require at least 32 usable pairs and eight aligned full
+blocks that each have at least half their pairs present (round up).
+The 95% percentile interval needs at least 360 defined replicates with
+at least 32 pairs each, or is null with the reason recorded. Finite blocks
+cannot account for every dependence, and this is a descriptive interval,
+not a significance or trading decision. Reproducibility uses the stored
+policy and the same installed, locked toolchain and frozen projection.
+`study-etf --verify` independently recomputes before comparing the sealed
+receipt. Neither diagnostics nor verification grants additional data rights.

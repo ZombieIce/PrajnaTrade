@@ -60,6 +60,10 @@ on an already authorized frozen Development projection. Use
 Package, download or new split. Report matched 1/5/20-session close
 statistics, warmup, losses and overlap; never describe them as fills
 or account returns. Leave executable opening labels missing.
+For [time-series diagnostics](../../../docs/contracts/factor-fixed.md#single-etf-time-series-diagnostics),
+authorize separately with `--diagnostics` and a fixed rolling policy.
+Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;
+do not call this cross-sectional ICIR or treat nulls as zero.
 
 For a [synthetic Discovery label comparison](../../../docs/contracts/factor-labels.md)
 use `labels --request JSON` with a Discovery-only calendar and explicit
