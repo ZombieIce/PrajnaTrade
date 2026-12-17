@@ -67,7 +67,7 @@ def scoped_sessions(calendar, selection):
     ]
 
 
-def plan_split(days, required, *, warmup, eligible, inherited_validation=None):
+def plan_split(days, required, *, warmup, eligible, inherited_validation=None, continues_warmup=None):
     """Inspect only the ordered metadata prefix needed to find the first joint eligible anchor."""
     if type(warmup) is not int or warmup < 0 or not required or sorted(set(days)) != list(days):
         raise ValueError("Invalid ETF cycle calendar, expected fields or warmup")
@@ -75,6 +75,12 @@ def plan_split(days, required, *, warmup, eligible, inherited_validation=None):
     consecutive = 0
     for index, day in enumerate(days):
         missing = required - eligible(day)
+        # A verified full halt can preserve an already-started warmup.
+        # It cannot supply its first price or the initial decision anchor.
+        if (missing and 0 < consecutive < warmup and continues_warmup is not None
+                and continues_warmup(days[index - 1], day, missing)):
+            consecutive += 1
+            continue
         if missing:
             blocking.append({
                 "session": day, "missing": [{"symbol": symbol, "field": field} for symbol, field in sorted(missing)],

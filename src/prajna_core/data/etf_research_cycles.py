@@ -16,6 +16,7 @@ from prajna_core.data.daily_cycles import (
     protect_legacy_replay,
     protected_sessions,
 )
+from prajna_core.data.etf_events import session_issue, share_events
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
 from prajna_core.data.etf_research_grants import (
@@ -33,6 +34,8 @@ from prajna_core.workspace.setup import previous_overlap_owners, workspace_state
 
 NATIVE_CYCLE = "native_etf_daily_cycle_v1"
 _PROJECTION = "native_etf_discovery_reference_v1"
+_DISCOVERY_FIELDS = {"etf_close", "etf_open", "suspended"}
+_FLAGS = {digest({"value": value, "unit": "flag"}): value for value in (False, True)}
 
 
 def _check_name(name):
@@ -71,10 +74,13 @@ def _protect_new(data_root, schedule, native, legacy):
         raise CycleProtectionError("ETF cycle request overlaps protected sessions") from None
 
 
-def _admitted_for_day(access, selection, day, protected):
-    _protect((day,), protected)
-    admitted, _ = access.assess({**selection, "start": day, "end": day})
-    return {(row["symbol"], row["field"]) for row in admitted}
+def _session_issue(cells, event, has_previous):
+    # Use only previously admitted flag fingerprints; do not open partitions,
+    # infer a value from an absent status or count a mark as a price field.
+    return session_issue(
+        has_open="etf_open" in cells, has_close="etf_close" in cells,
+        suspended=_FLAGS.get(cells.get("suspended")), has_previous=has_previous, event=event,
+    )
 
 
 def _require_boundary_source(access, auth, records):
@@ -219,12 +225,30 @@ def _schedule(access, auth, records, protected, *, boundary=None):
     required = {(symbol, field) for symbol in selected["symbols"] for field in selected["fields"]}
     previous = next((r for r in records if _axis(r["authorization"]) == _axis(auth)), None)
 
+    def admitted(day):
+        _protect((day,), protected)
+        rows, _ = access.assess({**selected, "start": day, "end": day})
+        return rows
+
     def eligible(day):
-        return _admitted_for_day(access, selected, day, protected)
+        return {(row["symbol"], row["field"]) for row in admitted(day)}
+
+    def continues_warmup(prior, day, missing):
+        if auth["purpose"] != "historical_discovery" or set(selected["fields"]) != _DISCOVERY_FIELDS:
+            return False
+        terms = share_events(selected["symbols"], [prior, day], data_kind=access.grant["data_kind"])
+        events = {e["symbol"]: e for e in terms if e["effective_date"] == day}
+        current = {symbol: {} for symbol, _ in missing}
+        for row in admitted(day):
+            if row["symbol"] in current:
+                current[row["symbol"]][row["field"]] = row["value_sha256"]
+        return all(_session_issue(cells, events.get(s), True) == "confirmed_halt"
+                   for s, cells in current.items())
 
     if boundary is not None and previous is None:
         days, reserved = boundary
-        return plan_split(days, required, warmup=warmup, eligible=eligible, inherited_validation=reserved)
+        return plan_split(days, required, warmup=warmup, eligible=eligible, inherited_validation=reserved,
+                          continues_warmup=continues_warmup)
     if previous is not None:
         if previous["authorization"].get("inherit_cycle") != auth.get("inherit_cycle"):
             raise CycleProtectionError("ETF boundary source already pinned")
@@ -242,7 +266,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
         return {key: previous[key] for key in ("warmup", "development", "validation")} | {"status": "planned"}
     calendar = checked_calendar(access.stored, access.headers)
     days = scoped_sessions(calendar, selected)
-    return plan_split(days, required, warmup=warmup, eligible=eligible)
+    return plan_split(days, required, warmup=warmup, eligible=eligible, continues_warmup=continues_warmup)
 
 
 def _discovery_bounds(selected, days):
@@ -256,19 +280,29 @@ def _assessment(access, selected, allowed):
     return admitted, gaps
 
 
-def _coverage(selected, admitted, days):
+def _coverage(selected, admitted, days, data_kind):
     """Only count already admitted fields. This is not a claim of tradability."""
-    present = {s: {f: set() for f in selected["fields"]} for s in selected["symbols"]}
+    present = {s: {f: {} for f in selected["fields"]} for s in selected["symbols"]}
     for row in admitted:
-        present[row["symbol"]][row["field"]].add(row["session"])
+        present[row["symbol"]][row["field"]][row["session"]] = row["value_sha256"]
+    terms = share_events(selected["symbols"], days, data_kind=data_kind)
+    events = {(e["symbol"], e["effective_date"]): e for e in terms}
     totals = {}
     for symbol, fields in present.items():
-        complete = set.intersection(*fields.values())
+        complete = set.intersection(*(set(by_day) for by_day in fields.values()))
         totals[symbol] = {
             "first_session": min(complete, default=None), "last_session": max(complete, default=None),
             "sessions": len(days), "complete_sessions": len(complete),
             "missing_fields": {field: len(days) - len(found) for field, found in fields.items()},
         }
+        if fields.keys() == _DISCOVERY_FIELDS:
+            has_previous = False
+            for day in days:
+                cells = {f: values[day] for f, values in fields.items() if day in values}
+                issue = _session_issue(cells, events.get((symbol, day)), has_previous)
+                if issue:
+                    totals[symbol].setdefault("session_issues", []).append({"session": day, "reason": issue})
+                has_previous = issue in (None, "confirmed_halt", "missing_open")
     return totals
 
 
@@ -280,7 +314,7 @@ def _projection_plan(access, authorization, schedule, *, coverage=None):
     access.eligible_objects(admitted)  # Prove physical closure without opening any object.
     if coverage is not None:
         # Operator-only summary; do not change any prior frozen identity.
-        coverage.update(_coverage(selected, admitted, days))
+        coverage.update(_coverage(selected, admitted, days, access.grant["data_kind"]))
     return {
         "scope": _PROJECTION, "data_kind": access.grant["data_kind"], "authorization": authorization,
         "frozen_id": digest({key: schedule[key] for key in ("warmup", "development", "validation")}
