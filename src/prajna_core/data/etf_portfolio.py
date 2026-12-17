@@ -62,13 +62,41 @@ def _prepare(projection, package, params, score_start):
     return package, panel, count
 
 
+class _BandCash:
+    """Exact view of native fills for signals, not a source of buying power."""
+
+    def __init__(self, options):
+        self.cash = Fraction(str(options["initial_cash"]))
+        self.commission = Fraction(str(options["transaction_cost_bps"])) / 10_000
+        self.slippage = Fraction(str(options["slippage_bps"])) / 10_000
+        self.booked = None
+
+    def settle(self, attempt):
+        day = attempt["date"]
+        if self.booked == day:
+            return
+        # The ETF proxy has neither price bands nor additional fees or cash
+        # movements. Use the existing flat rates and actual native executions,
+        # never the rounded receipts, requested quantities or an inferred fill.
+        for fill in attempt["fills"]:
+            if fill["date"] != day or fill["side"] not in ("buy", "sell"):
+                raise ValueError("Inconsistent native ETF settlement")
+            sign = 1 if fill["side"] == "buy" else -1
+            raw = Fraction(str(fill["quantity"])) * Fraction(str(fill["raw_open"]))
+            self.cash -= sign * raw * (1 + sign * self.slippage) * (1 + sign * self.commission)
+        # No overdraft, consistent with the native matcher. Its budget/rounding
+        # rules and its recorded settlement are not changed by this view.
+        self.cash = max(Fraction(0), self.cash)
+        self.booked = day
+
+
 class _Orders:
     """Apply shared retry policy and supply authoritative notionals for weight bands."""
 
-    def __init__(self, checkpoint, panel, *, marked_bands):
+    def __init__(self, checkpoint, panel, options, *, marked_bands):
         self.checkpoint = checkpoint
         self.panel = panel
-        self.marked_bands = marked_bands
+        self.band_cash = _BandCash(options) if marked_bands else None
         self.indices = {day: i for i, day in enumerate(panel.dates)} if marked_bands else {}
         self.pending = None
         self.retries = 0
@@ -76,10 +104,15 @@ class _Orders:
 
     def decide(self, decision, context, state, history, view, skipped):
         self.checkpoint()
+        attempt = context.previous_order_attempted
+        current_attempt = attempt and attempt["date"] == context.signal_date
+        if current_attempt and self.band_cash is not None:
+            # Native replay offers an attempt to this close even when the
+            # batch is partial or valuation/decision input is unavailable.
+            self.band_cash.settle(attempt)
         if self.paused:
             return False, TargetAllocationIntent(), state, None
-        attempt = context.previous_order_attempted
-        if attempt and attempt["date"] == context.signal_date:
+        if current_attempt:
             if not attempt["batch_complete"]:
                 if self.retries == _MAX_RETRIES:
                     self.paused = True
@@ -95,12 +128,12 @@ class _Orders:
                     raise ValueError("Incomplete ETF attempt lacks a retryable leg")
                 return True, self.pending, state, remaining
             self.retries = 0
-        if self.marked_bands and context.prior_close_weights is not None:
+        if self.band_cash is not None and context.prior_close_weights is not None:
             # Reuse the native ledger's same cutoff and same marks. Convert the
-            # sealed decimal quotes and recorded account cash before any division.
+            # sealed decimal quotes before any division.
             day = context.signal_date
             cutoff = observed_signal_cutoff(day, observed_signal_clock())
-            marked = {"CASH": str(Fraction(str(context.cash)))}
+            marked = {"CASH": str(self.band_cash.cash)}
             for symbol in sorted(context.prior_close_weights.keys() - {"CASH"}):
                 price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
                 if price is None:
@@ -157,7 +190,7 @@ def _metrics(curve, fills, initial):
 
 
 def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_bands=False):
-    orders = _Orders(checkpoint, panel, marked_bands=marked_bands)
+    orders = _Orders(checkpoint, panel, options, marked_bands=marked_bands)
     result = run_observed(
         panel, decision=decide, decision_groups=orders, benchmark=None, history_counts={"bars": count} if count else {},
         schedule={"signal_note_key": "note"}, trading_cost_policy=None, **options,
@@ -201,7 +234,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
     identity = digest({
-        "model": "native-etf-portfolio-v2", "execution": OBSERVED_EXECUTION,
+        "model": "native-etf-portfolio-v3", "execution": OBSERVED_EXECUTION,
         "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })

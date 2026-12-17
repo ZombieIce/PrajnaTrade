@@ -370,3 +370,107 @@ def test_native_weight_band_never_replaces_close_with_later_price(missing):
     assert previous["valuation_gaps"] == ([FUNDS[0]] if missing else [])
     assert [s["date"] for s in ledger["signals"]][:2] == [DAYS[0], DAYS[2]]
     assert ledger["signals"][1]["execution_date"] == DAYS[3]
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("initial", "opening", "closes", "cash", "size", "costs"), [
+    (4020, "1.005", ("1.407", "0.603", "1.005"), 1005, 1000, {}),
+    (218, "0.545", ("0.763", "0.327", "0.545"), 54.5, 100, {}),
+    (4020.9045603, "1.005", ("1.407", "0.603", "1.005"), 1005, 1000,
+     {"transaction_cost_bps": 1, "slippage_bps": 2}),
+])
+def test_native_exact_cash_band_edges_ignore_float_settlement_noise(initial, opening, closes, cash, size, costs):
+    data = projection()
+    for fund, close in zip(FUNDS, closes, strict=True):
+        cell(data, fund, DAYS[1], "etf_open")["value"] = opening
+        cell(data, fund, DAYS[1], "etf_close")["value"] = close
+    ledger = execute(data, preview_portfolio_package("bands", FUNDS), options={
+        **ZERO_COST, "initial_cash": initial, **costs,
+    })["candidate"]
+    mark = ledger["equity_curve"][1]
+    assert mark["shares"] == dict.fromkeys(FUNDS, size)
+    assert mark["cash"] == pytest.approx(cash)
+    assert mark["nav"] == pytest.approx(cash * 4)
+    assert not [s for s in ledger["signals"] if s["date"] == DAYS[1]]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_exact_cash_is_carried_through_partial_cash_shortfall_from_actual_fills_only():
+    data = projection()
+    options = {**ZERO_COST, "initial_cash": 2007, "transaction_cost_bps": 100}
+    for day in DAYS[:3]:
+        for s in FUNDS:
+            for field in ("etf_open", "etf_close"):
+                cell(data, s, day, field)["value"] = "1"
+    # First order attempts 1,000 units each, but fees only allow 900 each.
+    # Retry completes on the next open at 900 target lots; then close NAV is
+    # 1,890 = 756 (40%, exact lower edge) + 945 (50%) + 189 cash.
+    for s, close in zip(FUNDS, ("0.84", "1.05", "1"), strict=True):
+        cell(data, s, DAYS[2], "etf_close")["value"] = close
+    pkg = preview_portfolio_package("bands", FUNDS, template="fixed", parameters={
+        "frequency": "band", "band": 0.1, "weights": {FUNDS[0]: 0.5, FUNDS[1]: 0.5},
+    })
+    ledger = execute(data, pkg, options=options)["candidate"]
+    first, retry, *_ = ledger["order_attempts"]
+    assert not first["batch_complete"]
+    assert {r["reason"] for r in first["lot_orders"]} == {"cash_constrained"}
+    assert [f["quantity"] for f in first["fills"]] == [900, 900]
+    assert retry["date"] == DAYS[2] and retry["batch_complete"] and retry["fills"] == []
+    assert ledger["equity_curve"][2]["cash"] == pytest.approx(189)
+    assert ledger["equity_curve"][2]["nav"] == pytest.approx(1890)
+    assert not [s for s in ledger["signals"] if s["date"] == DAYS[2]]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_exact_band_cash_carries_buys_sells_and_quiet_closes_before_tiny_crossing():
+    data = projection()
+    for s, close, tiny in zip(
+        FUNDS, ("1.86186140924", "0.79794060396", "1.3299010066"),
+        ("1.8618614092401", "0.79794060396", "1.3299010065999"), strict=True,
+    ):
+        cell(data, s, DAYS[1], "etf_open")["value"] = "0.9"
+        cell(data, s, DAYS[1], "etf_close")["value"] = "1.8" if s == FUNDS[0] else "0.9"
+        cell(data, s, DAYS[2], "etf_open")["value"] = "0.99"
+        cell(data, s, DAYS[2], "etf_close")["value"] = close
+        cell(data, s, DAYS[3], "etf_close")["value"] = close
+        cell(data, s, DAYS[4], "etf_close")["value"] = tiny
+    # 3 buys of 1,000 at 0.9 with 2bp slippage + 1bp fee leave 900;
+    # 3 sales of 100 at 0.99 with those costs leave 1196.91090594.
+    # At both quiet closes, close total is four times that, with weights
+    # precisely 35/15/25/25. The final synthetic quote genuinely crosses.
+    ledger = execute(data, preview_portfolio_package("bands", FUNDS), options={
+        "initial_cash": 3600.810054, "transaction_cost_bps": 1, "slippage_bps": 2,
+    })["candidate"]
+    first, second, *_ = ledger["order_attempts"]
+    assert [f["quantity"] for f in first["fills"]] == [1000] * 3
+    assert [(f["side"], f["quantity"]) for f in second["fills"]] == [("sell", 100)] * 3
+    for index in (2, 3):
+        assert ledger["equity_curve"][index]["cash"] == pytest.approx(1196.91090594)
+        assert ledger["equity_curve"][index]["nav"] == pytest.approx(4787.64362376)
+    assert [s["date"] for s in ledger["signals"]] == [DAYS[0], DAYS[1], DAYS[4]]
+    assert ledger["signals"][-1]["strategy_note"]["crossed"] == [FUNDS[0]]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_exact_band_cash_books_each_actual_retry_fill_once():
+    data = projection()
+    cell(data, FUNDS[2], DAYS[1], "suspended")["value"] = True
+    for s, close in zip(FUNDS, ("1.407", "0.603", "1.005"), strict=True):
+        cell(data, s, DAYS[1], "etf_open")["value"] = "1.005"
+        cell(data, s, DAYS[1], "etf_close")["value"] = "1.005"
+        cell(data, s, DAYS[2], "etf_open")["value"] = "1.005"
+        cell(data, s, DAYS[2], "etf_close")["value"] = close
+    ledger = execute(data, preview_portfolio_package("bands", FUNDS), options={
+        **ZERO_COST, "initial_cash": 4020,
+    })["candidate"]
+    first, retry, *_ = ledger["order_attempts"]
+    assert {f["symbol"] for f in first["fills"]} == set(FUNDS[:2])
+    assert not first["batch_complete"]
+    assert retry["batch_complete"] and [f["symbol"] for f in retry["fills"]] == [FUNDS[2]]
+    assert ledger["equity_curve"][2]["cash"] == pytest.approx(1005)
+    assert ledger["equity_curve"][2]["shares"] == dict.fromkeys(FUNDS, 1000)
+    assert not [s for s in ledger["signals"] if s["date"] == DAYS[2]]
