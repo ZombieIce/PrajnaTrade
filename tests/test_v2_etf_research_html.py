@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 from cli_helpers import data_report
 from test_v2_etf_prepare import PRICES, granted
-from test_v2_etf_research_bridge import operator  # noqa: F401
+from test_v2_etf_research_bridge import raw_operator  # noqa: F401
 
 from prajna_core.data.etf_prepare import prepare_etf_discovery
 from prajna_core.data.etf_research_cycles import native_etf_discovery
@@ -78,18 +78,18 @@ def _arguments(study, verb, *options):
 
 
 def _installed(invoke, *args):
-    return invoke("etf", *args, program="prajna-discovery", allowed=set(), raw=True)
+    return invoke("etf", *args, program="prajna-discovery", allowed=set())
 
 
-def test_installed_html_is_a_local_view_of_exact_resume_receipt(tmp_path, authorized_trial, operator):  # noqa: F811
+def test_installed_html_is_a_local_view_of_exact_resume_receipt(tmp_path, authorized_trial, raw_operator):  # noqa: F811
     study, fixture = authorized_trial
     args = _arguments(study, "resume", "--run", "first")
-    raw = _installed(operator, *args)
+    raw = _installed(raw_operator, *args)
     assert raw.returncode == 3, raw.stderr
     report = json.loads(raw.stdout)
     assert report["candidate"] == fixture["candidate"]
     assert report["score_start"] == fixture["score_start"]
-    result = _installed(operator, *args, "--format", "html")
+    result = _installed(raw_operator, *args, "--format", "html")
     assert result.returncode == 3, result.stderr or result.stdout
     html = result.stdout
     for expected in ("<!doctype html>", "synthetic", "development", "Price return only", "12.50%", "-3.12%",
@@ -99,30 +99,30 @@ def test_installed_html_is_a_local_view_of_exact_resume_receipt(tmp_path, author
     for forbidden in ("<img", "<script", "OMIT-FILL-ROW", "OMIT-UNRELATED-PAYLOAD", study[2], str(tmp_path)):
         assert forbidden not in html
     # Output is a deterministic view, not a changed receipt or a new export file.
-    assert _installed(operator, *args, "--format", "html").stdout == html
-    assert _installed(operator, *args).stdout == raw.stdout
+    assert _installed(raw_operator, *args, "--format", "html").stdout == html
+    assert _installed(raw_operator, *args).stdout == raw.stdout
     assert not list(tmp_path.rglob("*.html"))
 
 
-def test_comparison_reports_failure_and_refuses_incompatible_costs(authorized_trial, operator):  # noqa: F811
+def test_comparison_reports_failure_and_refuses_incompatible_costs(authorized_trial, raw_operator):  # noqa: F811
     study, _ = authorized_trial
     args = _arguments(study, "compare", "--run", "first", "failed")
-    result = _installed(operator, *args, "--format", "html")
+    result = _installed(raw_operator, *args, "--format", "html")
     assert result.returncode == 3, result.stderr or result.stdout
     assert "decision_failed" in result.stdout and "No account results recorded" in result.stdout
     assert "Comparison receipts contain summary metrics" in result.stdout
     assert "<svg" not in result.stdout
     mixed = _arguments(study, "compare", "--run", "first", "different-cost")
-    result = _installed(operator, *mixed, "--format", "html")
+    result = _installed(raw_operator, *mixed, "--format", "html")
     assert result.returncode == 2 and json.loads(result.stdout)["status"] == "blocked"
     assert "<!doctype" not in result.stdout
 
 
-def test_revoked_trial_cannot_render_or_fall_back_to_another_receipt(tmp_path, capsys, authorized_trial, operator):  # noqa: F811
+def test_revoked_trial_cannot_render_or_fall_back_to_another_receipt(tmp_path, capsys, authorized_trial, raw_operator):  # noqa: F811
     study, _ = authorized_trial
     data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", study[2])
     args = _arguments(study, "resume", "--run", "first", "--format", "html")
-    result = _installed(operator, *args)
+    result = _installed(raw_operator, *args)
     assert result.returncode == 2 and json.loads(result.stdout)["status"] == "blocked"
     assert "<!doctype" not in result.stdout and LABEL not in result.stdout
 
@@ -176,8 +176,8 @@ def test_explicit_total_return_remains_distinct_from_same_fills_price_contributi
     assert "12.50%" in result and "15.00%" not in result
 
 
-def test_unnamed_html_resume_rejects_before_study_recovery(operator):  # noqa: F811
-    result = _installed(operator, "resume", "--format", "html")
+def test_unnamed_html_resume_rejects_before_study_recovery(raw_operator):  # noqa: F811
+    result = _installed(raw_operator, "resume", "--format", "html")
     assert result.returncode == 2
     assert json.loads(result.stdout) == {
         "status": "blocked", "stage": "resume", "error": "Name one saved run to generate an HTML report",

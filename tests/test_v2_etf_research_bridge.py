@@ -63,13 +63,23 @@ sys.addaudithook(audit_denial)
 
 @pytest.fixture
 def operator(tmp_path):
+    return _audited_operator(tmp_path)
+
+
+@pytest.fixture
+def raw_operator(tmp_path):
+    """Capture a CompletedProcess under the same payload and offline audit."""
+    return _audited_operator(tmp_path, raw=True)
+
+
+def _audited_operator(tmp_path, *, raw=False):
     ws = tmp_path.resolve()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
     env.update(offline_env(ws))
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
-    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(), raw=False,
+    def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
                blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False):
         entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
