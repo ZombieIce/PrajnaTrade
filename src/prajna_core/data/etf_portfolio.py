@@ -147,12 +147,15 @@ class _Orders:
         intent, state = decision(context, state, history=history)
         failed = isinstance(state, dict) and "allocation_error" in state
         if "bars" in history and (intent.weights or failed):
-            window = self.panel.risk_window(history, context.signal_date)
+            if failed and state["allocation_error"] == "held_valuation_unavailable":
+                window = {"session": context.signal_date, "window": len(history["bars"])}
+            else:
+                window = self.panel.risk_window(history, context.signal_date)
             self.windows.append(window)
         if failed:
             code = state["allocation_error"]
-            if code not in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
-                            "zero_volatility", "erc_failed"):
+            if code not in ("held_valuation_unavailable", "insufficient_history", "nonfinite_returns",
+                            "infeasible_covariance", "zero_volatility", "erc_failed"):
                 code = "invalid_model"
             self.reason = code
             if "bars" in history:
