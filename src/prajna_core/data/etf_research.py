@@ -268,8 +268,7 @@ def _recover(roots, args):
         if args.symbols is not None:
             raise TrialError("Use --symbols for automatic recovery, not with explicit study identifiers.")
         return False
-    if getattr(args, "inherit_cycle", None) is not None:
-        raise TrialError("Expanded baskets require explicit independent permission and boundary selection.")
+    inherited = getattr(args, "inherit_cycle", None)
     candidates = {}
     with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
         previous = previous_overlap_owners(roots)
@@ -282,6 +281,7 @@ def _recover(roots, args):
                 prior = record["authorization"]
                 if ((args.name is not None and args.name != record["name"])
                         or (restoring and args.cycle is not None and args.cycle != record["cycle_id"])
+                        or (inherited is not None and inherited != prior.get("inherit_cycle"))
                         or prior["workspace_ref"] not in previous | {owner}
                         or record["data_kind"] != access.grant["data_kind"]
                         or any(prior[k] != access.grant[k] for k in ("version_id", "purpose", "selection", "allow_l3"))):
@@ -290,20 +290,24 @@ def _recover(roots, args):
                 # version and cut. Never hide ambiguity across versions.
                 bound, renewals = candidates.setdefault(record["frozen_id"], (set(), set()))
                 if prior["grant_id"] == key:
-                    bound.add((key, record["name"], record["cycle_id"]))
+                    bound.add((key, record["name"], record["cycle_id"], prior.get("inherit_cycle")))
                 elif not restoring and "inherit_cycle" not in prior:
                     if args.name is not None:
                         # An explicit name cannot be redirected from a revoked
                         # study to another binding of the same basket.
                         verify_prior_grant(roots, prior["grant_id"], prior["workspace_ref"], access.grant)
-                    renewals.add((key, "portfolio_" + digest(key)[:16], None))
+                    renewals.add((key, "portfolio_" + digest(key)[:16], None, None))
     # Never substitute a different grant for restoring a saved result.
     matches = [row for bound, renewals in candidates.values() for row in bound or renewals]
     if not matches:
         raise TrialError("No matching authorized frozen ETF study. Check local permissions and original version.")
     if len(matches) != 1:
         raise TrialError("Multiple matching ETF studies. Choose a study by name or narrow the basket.")
-    args.research_grant, args.name, args.cycle = matches[0]
+    args.research_grant, args.name, args.cycle, original = matches[0]
+    if not restoring:
+        # Pass only an existing binding's proof through the ordinary
+        # inheritance checks. Automatic recovery never creates the binding.
+        args.inherit_cycle = original
     return True
 
 

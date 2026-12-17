@@ -4,6 +4,7 @@ import json
 
 import pytest
 from cli_helpers import data_report, repo_root
+from test_v2_etf_research_bridge import operator as operator
 from test_workspace_setup import platform  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
@@ -1042,7 +1043,7 @@ def test_invalid_personal_basket_is_refused_before_transfer(tmp_path, capsys, tr
 
 
 def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
-        tmp_path, capsys, transfers, monkeypatch, platform):  # noqa: F811
+        tmp_path, capsys, transfers, monkeypatch, platform, operator):  # noqa: F811
     """Synthetic SDK double: a later IPO consumes days before scoring, never after the old cut."""
     from datetime import UTC, date, datetime, timedelta
 
@@ -1103,6 +1104,11 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
     foreign = grant(expanded, workspace=other)
     assert len(transfers) == 5
     request = dict(name="expanded", research_grant=key, inherit_cycle=original["cycle_id"])
+    preview = ("etf", "preview", "--strategy", "mix", "--template", "permanent")
+    options = {"program": "prajna-discovery", "allowed": set()}
+    basket = ("--symbols", *expanded)
+    operator(*preview, *basket, **options, code=2)
+    operator(*preview, *basket, "--inherit-cycle", original["cycle_id"], **options, code=2)
     with no_payload(monkeypatch):
         with pytest.raises(ValueError):
             preview_etf_discovery(roots, **{**request, "research_grant": earlier})
@@ -1204,6 +1210,17 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
             captured = json.loads(capsys.readouterr().out)
             assert reached == ["closed"]
             assert captured["status"] == "blocked" and set(captured) == {"status", "stage", "error"}
+    explicit = operator(*preview, "--name", "expanded", "--research-grant", key,
+                        "--inherit-cycle", original["cycle_id"], **options)
+    assert explicit["boundary_source"] == "inherited" and explicit["development"] == result["development"]
+    assert operator(*preview, *basket, **options) == explicit
+    assert operator(*preview, "--name", "expanded", **options) == explicit
+    assert operator(*preview, *basket, "--inherit-cycle", original["cycle_id"], **options) == explicit
+    operator(*preview, *basket, "--inherit-cycle", "a" * 64, **options, code=2)
+    assert operator("etf", "resume", *basket, **options)["cycle_id"] == result["cycle_id"]
+    assert operator(*preview, "--symbols", *FUNDS, **options)["development"] == original["development"]
+    assert len(list(directory.glob("*.json"))) == 2
+
     projected = data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
                             "--research-grant", key, "--start", sessions[133], "--end", sessions[133])
     assert len(projected["observations"]) == 15 and projected["dev_calendar"] == [sessions[133]]
@@ -1213,6 +1230,10 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
         data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", original_grant)
         with pytest.raises(ValueError):
             preview_etf_discovery(roots, **request)
+    operator(*preview, *basket, **options, code=2)
+    operator(*preview, "--name", "expanded", **options, code=2)
+    operator("etf", "resume", *basket, **options, code=2)
+    assert len(list(directory.glob("*.json"))) == 2
     # The native release-upgrade path changes the grant's physical owner,
     # retaining a verified attribution chain and the same data root. Old
     # grants stay unusable, even though attribution of their cut is known.

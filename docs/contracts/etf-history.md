@@ -154,8 +154,10 @@ the old grant, Build, cycle or reports.
 The operator reports the existing native overlap status and count; unknown
 overlap has no numeric count. It never exposes protected dates or other IDs.
 
-To add assets in the same study, pass the original `inherit_cycle` explicitly
-alongside a separate current grant for the expanded version. Both grants
+To add assets in the same study for the first time, the operator must
+explicitly supply the new study name, expanded grant and original
+`--inherit-cycle` reference. Later calls can recover a unique existing
+binding automatically; they never create an expanded binding. Both grants
 must remain current through publication, Discovery and receipt checks under
 the same workspace, with complete lineage, the original shards intact,
 identical calendar and ending session. The new cycle keeps
