@@ -429,7 +429,7 @@ def test_installed_freeze_locked_risk_and_external_etf_and_batch(tmp_path, capsy
         pair = ("--candidate", candidate["candidate_digest"], "--authorization-id", f"selected-{n}")
         pairs.extend(pair)
         _validation(tmp_path, "authorize", *pair, "--confirm")
-    locked = tmp_path / ".prajna/environments" / candidates[0]["environment_lock"] / "lib/yaml/__init__.py"
+    locked = tmp_path / ".prajna/environments" / candidates[0]["environment_lock"] / "lib/numpy/__init__.py"
     original = locked.read_bytes()
     locked.chmod(0o600)
     locked.write_bytes(original + b"\n# changed frozen dependency\n")
