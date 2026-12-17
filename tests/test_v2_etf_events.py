@@ -53,3 +53,15 @@ def test_unproven_or_retrospective_terms_never_supply_a_ratio(change, monkeypatc
     assert share_events(["512100"], DAYS, data_kind="real") == [
         {"symbol": "512100", "effective_date": DAYS[1], "reason": "missing_event_evidence"},
     ]
+
+
+def test_duplicate_terms_apply_once_conflicting_or_extra_terms_do_not_propagate():
+    from prajna_core.data.etf_events import validated_events
+
+    terms, = share_events(["512100"], DAYS, data_kind="real")
+    terms.update(symbol="510000", ratio="2", rounding="floor", full_day_halt=False)
+    assert validated_events([terms, dict(terms)], ["510000"], DAYS) == [terms]
+    for invalid in ([terms, {**terms, "ratio": "3"}, terms], [{**terms, "future_quote": 5}]):
+        assert validated_events(invalid, ["510000"], DAYS) == [
+            {"symbol": "510000", "effective_date": DAYS[1], "reason": "missing_event_evidence"},
+        ]

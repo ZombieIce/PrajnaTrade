@@ -19,6 +19,9 @@ _SHARE_TERMS = (
 def _usable(terms, previous):
     # A publication date does not establish any intraday availability. Only
     # support the immediate next-session conversion of registered holdings.
+    if terms.keys() != {"symbol", "record_date", "effective_date", "known_on",
+                        "ratio", "rounding", "full_day_halt", "source"}:
+        return False
     try:
         ratio = Decimal(terms["ratio"])
         return (previous is not None and terms["record_date"] == previous
@@ -35,13 +38,18 @@ def share_events(symbols, days, *, data_kind):
     """Select only authorized warmup + Development terms for the operator plan."""
     if data_kind != "real":
         return []
+    return validated_events(_SHARE_TERMS, symbols, days)
+
+
+def validated_events(terms_list, symbols, days):
+    """Check the operator's selected terms again before replaying a projection."""
     previous = dict(zip(days[1:], days[:-1], strict=True))
     selected = {}
-    for terms in _SHARE_TERMS:
+    for terms in terms_list:
         symbol, day = key = terms["symbol"], terms["effective_date"]
         if symbol not in symbols or day not in days:
             continue
-        if key in selected or not _usable(terms, previous.get(day)):
+        if not _usable(terms, previous.get(day)) or (key in selected and selected[key] != terms):
             selected[key] = {"symbol": symbol, "effective_date": day, "reason": "missing_event_evidence"}
         else:
             selected[key] = dict(terms)
