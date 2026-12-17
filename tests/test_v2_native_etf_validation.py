@@ -2,17 +2,18 @@
 
 import json
 import subprocess
-import sys
-from pathlib import Path
+from functools import partial
 
 import pytest
 from cli_helpers import data_report, offline_env
 from test_v2_etf_prepare import PRICES
-from test_v2_etf_research_bridge import DENIED_ACCESS_AUDIT, operator  # noqa: F401
+from test_v2_etf_research_bridge import DENIED_ACCESS_AUDIT
+from test_v2_etf_research_bridge import operator as operator
 from test_v2_factor_fixed import record_workspace
 from test_v2_native_etf_cycle_plan import FUNDS, SESSIONS, synthetic_release
 from test_v2_native_etf_factor import native_cycle
 from test_v2_observed_discovery import MACOS
+from test_workspace_setup import installed_research_bin as installed_research_bin
 
 from prajna_core.data.market_versions import read_daily_version_header
 
@@ -115,7 +116,7 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
                 program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None,
                 deny_full_report=False):
-    entry = Path(sys.executable).with_name(program)
+    entry = root / "runtime/.venv/bin" / program
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
         hook.write(DENIED_ACCESS_AUDIT)
@@ -224,10 +225,13 @@ def test_installed_dependency_evidence_hashes_actual_recorded_bytes(tmp_path, mo
 
 @pytest.mark.isolation
 @MACOS
-def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, capsys, operator):  # noqa: F811
+def test_installed_freeze_native_trial_does_not_open_held_out_rows(
+    tmp_path, capsys, operator, installed_research_bin,
+):
     def invoke(*args):
         return data_report(tmp_path, capsys, *args)
 
+    operator = partial(operator, bin_dir=installed_research_bin)
     record_workspace(tmp_path)
     (tmp_path / "PrajnaStrategies").mkdir()
     claims = {
@@ -372,11 +376,14 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
 
 @pytest.mark.isolation
 @MACOS
-def test_installed_freeze_locked_risk_and_external_etf_and_batch(tmp_path, capsys, operator):  # noqa: F811
+def test_installed_freeze_locked_risk_and_external_etf_and_batch(
+    tmp_path, capsys, operator, installed_research_bin,
+):
     from datetime import date, timedelta
 
     from test_v2_etf_external_strategy import external, synthetic_prices
 
+    operator = partial(operator, bin_dir=installed_research_bin)
     record_workspace(tmp_path)
     external(tmp_path / "PrajnaStrategies", FUNDS, 6)
     dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(33)]

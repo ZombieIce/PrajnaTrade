@@ -156,4 +156,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 离线续研 | 自动定位并复用原切分；新许可可在来源明确允许时长期使用。安装版合成验收与真实 M1 分开 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
-| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 安装版合成核对原冻结边界、显式授权、严格缺证和用量回执；未读取真实留出，不代表 M2 通过。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 安装版合成核对原冻结边界、显式授权、严格缺证和用量回执；可编辑测试环境也通过独立的离线安装运行入口，不放宽正式入口的安装要求。未读取真实留出，不代表 M2 通过。 |

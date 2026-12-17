@@ -8,14 +8,17 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from base64 import urlsafe_b64encode
+from hashlib import file_digest
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-
 from cli_helpers import module_cli, repo_root
-from test_v2_etf_authority import authority  # noqa: F401 (pytest fixture)
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+from test_v2_etf_authority import authority as authority
 
 
 def command(*args, cwd=None, env=None):
@@ -29,11 +32,29 @@ _RUNTIME_TRANSITIVE = (
 )
 
 
-def offline_runtime_wheels(directory):
+def runtime_dependency_names(requirements):
+    """Use only the current environment's active, already-installed closure."""
+    todo = [Requirement(spec) for spec in requirements]
+    names = set()
+    while todo:
+        requirement = todo.pop()
+        name = canonicalize_name(requirement.name)
+        if name in names or (requirement.marker and not requirement.marker.evaluate({"extra": ""})):
+            continue
+        installed = distribution(name)
+        assert requirement.specifier.contains(installed.version), requirement
+        names.add(name)
+        todo.extend(Requirement(spec) for spec in installed.requires or ())
+    return sorted(names)
+
+
+def offline_runtime_wheels(directory, complete_requirements=()):
     """Repackage already installed test dependencies into a local, no-network wheelhouse."""
     observed = {}
     directory.mkdir()
-    for name in (*_RUNTIME_DEPS, *_RUNTIME_TRANSITIVE):
+    dependencies = (runtime_dependency_names(complete_requirements) if complete_requirements
+                    else (*_RUNTIME_DEPS, *_RUNTIME_TRANSITIVE))
+    for name in dependencies:
         try:
             installed = distribution(name)
         except PackageNotFoundError:
@@ -47,7 +68,7 @@ def offline_runtime_wheels(directory):
         tag = next((tag for tag in wheel_tags if tag.startswith(("py3-", "cp312-"))), wheel_tags[0])
         with ZipFile(directory / f"{info.name.removesuffix('.dist-info')}-{tag}.whl",
                      "w", compression=ZIP_DEFLATED, compresslevel=1) as wheel:
-            names = []
+            records = []
             for file in files:
                 if ".." in file.parts or "__pycache__" in file.parts or file.name in {
                     "RECORD", "INSTALLER", "REQUESTED", "direct_url.json",
@@ -56,9 +77,16 @@ def offline_runtime_wheels(directory):
                 source = installed.locate_file(file)
                 if source.is_file():
                     wheel.write(source, file.as_posix())
-                    names.append(file.as_posix())
+                    # The native Validation runtime verifies installed payloads
+                    # against RECORD. Preserve actual hash evidence in that fixture.
+                    if complete_requirements:
+                        with source.open("rb") as stream:
+                            checksum = urlsafe_b64encode(file_digest(stream, "sha256").digest()).decode().rstrip("=")
+                        records.append((file.as_posix(), f"sha256={checksum}", source.stat().st_size))
+                    else:
+                        records.append((file.as_posix(), "", ""))
             buffer = io.StringIO()
-            csv.writer(buffer).writerows((entry, "", "") for entry in [*names, f"{info}/RECORD"])
+            csv.writer(buffer).writerows([*records, (f"{info}/RECORD", "", "")])
             wheel.writestr(f"{info}/RECORD", buffer.getvalue())
         observed[name] = installed.version
     return observed
@@ -67,13 +95,21 @@ def offline_runtime_wheels(directory):
 @pytest.fixture
 def platform(tmp_path, request):
     """A local pinned repository with a network-free PEP 517 wheel build."""
-    production_modules = getattr(request, "param", False)
+    return _platform(tmp_path, production_modules=getattr(request, "param", False))
+
+
+def _platform(tmp_path, *, production_modules, complete_runtime=False):
     root = tmp_path / "synthetic-platform"
     root.mkdir()
     shutil.copy2(repo_root() / ".gitignore", root / ".gitignore")
     wheelhouse = tmp_path / "wheelhouse"
-    installed = offline_runtime_wheels(wheelhouse) if production_modules else {}
-    requirements = [f"{dep}=={installed[dep]}" for dep in _RUNTIME_DEPS] if production_modules else []
+    project = tomllib.loads((repo_root() / "pyproject.toml").read_text())["project"]
+    full_requirements = project["dependencies"] if complete_runtime else ()
+    installed = offline_runtime_wheels(wheelhouse, full_requirements) if production_modules else {}
+    requirements = (
+        [f"{name}=={version}" for name, version in installed.items()] if complete_runtime
+        else [f"{dep}=={installed[dep]}" for dep in _RUNTIME_DEPS] if production_modules else []
+    )
     (root / "pyproject.toml").write_text(
         '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n'
         '[project]\nname = "prajnatrade"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n'
@@ -81,7 +117,7 @@ def platform(tmp_path, request):
         "[project.optional-dependencies]\nml4t = []\n"
     )
     if production_modules:
-        scripts = tomllib.loads((repo_root() / "pyproject.toml").read_text())["project"]["scripts"]
+        scripts = project["scripts"]
         (root / "scripts.json").write_text(json.dumps(scripts))
         shutil.copytree(repo_root() / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.egg-info"))
     (root / "backend.py").write_text("""
@@ -171,6 +207,16 @@ def initialize(workspace, platform, *extra):
         *extra,
         env=env,
     )
+
+
+@pytest.fixture
+def installed_research_bin(tmp_path):
+    """Exercise installed-only CLI contracts even when pytest itself is editable."""
+    platform = _platform(tmp_path, production_modules=True, complete_runtime=True)
+    workspace = tmp_path / "runtime"
+    result = initialize(workspace, platform)
+    assert result.returncode == 0, result.stdout or result.stderr
+    return workspace / ".venv/bin"
 
 
 def test_bootstrap_installs_locked_environment_and_reuses_private_assets(tmp_path, platform):

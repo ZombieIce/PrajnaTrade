@@ -70,8 +70,9 @@ def operator(tmp_path):
         script.write(DENIED_ACCESS_AUDIT)
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
-               blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False):
-        entry = Path(sys.executable).with_name(program)
+               blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False,
+               bin_dir=Path(sys.executable).parent):
+        entry = bin_dir / program
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
         if forbid_cycle_and_result:
