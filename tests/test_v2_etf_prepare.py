@@ -234,14 +234,14 @@ def test_inherited_calendar_never_subdivides_the_shortened_visible_suffix():
 
     visible, protected = SESSIONS[:10], SESSIONS[10:]
     cells = {("159612", "etf_close")}
-    plan = plan_split(visible, cells, warmup=2, eligible=lambda d: cells if d >= SESSIONS[4] else set(),
+    plan = plan_split(visible, cells, warmup=2, evidence=lambda day, _: (cells if day >= SESSIONS[4] else set(), {}),
                       inherited_validation=protected)
     # A second cut of visible history would leave only 2 days; inheriting
     # the original boundary instead keeps all 4 remaining dates and
     # preserves precisely the intersection against the supplied boundary.
     assert plan["development"] == SESSIONS[6:10] and plan["validation"] == protected
     with pytest.raises(ValueError, match="boundary"):
-        plan_split(visible, cells, warmup=2, eligible=lambda _: cells, inherited_validation=SESSIONS[9:])
+        plan_split(visible, cells, warmup=2, evidence=lambda day, prior: (cells, {}), inherited_validation=SESSIONS[9:])
 
 
 @pytest.mark.parametrize("first_halt", [2, 3])
@@ -286,3 +286,32 @@ def test_no_halt_as_initial_quote_or_unproven_price_as_continuity(tmp_path, caps
     plan = preview_etf_discovery(roots, **{**request, "warmup": warmup})
     assert plan["warmup"] == SESSIONS[start:start + warmup]
     assert plan["score_start"] == SESSIONS[start + warmup]
+
+
+@pytest.mark.parametrize("conflict, warmup", [(3, 3), (1, 0)])
+def test_conflicting_notice_cannot_seed_or_extend_a_halt_mark(tmp_path, capsys, monkeypatch, conflict, warmup):
+    from prajna_core.data import etf_research_cycles
+    from prajna_core.data.etf_events import validated_events
+    from prajna_core.data.etf_prepare import preview_etf_discovery
+
+    symbol = "511260"
+    notice = {
+        "symbol": symbol, "record_date": SESSIONS[conflict - 1], "effective_date": SESSIONS[conflict],
+        "known_on": "2024-03-28", "ratio": "2", "rounding": "ceil", "full_day_halt": True,
+        "source": "https://www.sse.com.cn/disclosure/synthetic-notice",
+    }
+    monkeypatch.setattr(
+        etf_research_cycles, "share_events",
+        lambda symbols, days, *, data_kind: validated_events([notice], symbols, days),
+    )
+    overrides = {
+        ("518880", SESSIONS[i], "suspended"): {"kind": "exact", "lower": "15:30:00", "upper": "15:30:00"}
+        for i in (5, 6)
+    }
+    roots, request = granted(
+        tmp_path, capsys, halted={(symbol, SESSIONS[conflict + 1])}, claim_overrides=overrides,
+    )
+    plan = preview_etf_discovery(roots, **{**request, "warmup": warmup})
+    next_good = conflict + 2
+    assert plan["warmup"] == SESSIONS[next_good:next_good + warmup]
+    assert plan["score_start"] == SESSIONS[next_good + warmup]

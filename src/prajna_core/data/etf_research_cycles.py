@@ -74,13 +74,14 @@ def _protect_new(data_root, schedule, native, legacy):
         raise CycleProtectionError("ETF cycle request overlaps protected sessions") from None
 
 
-def _session_issue(cells, event, has_previous):
+def _session_state(cells, event, has_previous):
     # Use only previously admitted flag fingerprints; do not open partitions,
     # infer a value from an absent status or count a mark as a price field.
-    return session_issue(
+    issue = session_issue(
         has_open="etf_open" in cells, has_close="etf_close" in cells,
         suspended=_FLAGS.get(cells.get("suspended")), has_previous=has_previous, event=event,
     )
+    return issue, issue in (None, "confirmed_halt", "missing_open")
 
 
 def _require_boundary_source(access, auth, records):
@@ -233,22 +234,34 @@ def _schedule(access, auth, records, protected, *, boundary=None):
     def eligible(day):
         return {(row["symbol"], row["field"]) for row in admitted(day)}
 
-    def markable_halt(prior, day, missing):
-        if auth["purpose"] != "historical_discovery" or set(selected["fields"]) != _DISCOVERY_FIELDS:
-            return False
-        terms = share_events(selected["symbols"], [prior, day], data_kind=access.grant["data_kind"])
+    marks = {}
+    uses_marks = auth["purpose"] == "historical_discovery" and set(selected["fields"]) == _DISCOVERY_FIELDS
+
+    def evidence(day, prior):
+        rows = admitted(day)
+        found = {(row["symbol"], row["field"]) for row in rows}
+        if not uses_marks:
+            return found, {}
+        # No observations beyond the still-candidate prefix. If that prefix
+        # broke, the resulting new warmup would not contain the prior date.
+        if prior is None:
+            marks.clear()
+        terms = share_events(selected["symbols"], [prior, day] if prior else [day],
+                            data_kind=access.grant["data_kind"])
         events = {e["symbol"]: e for e in terms if e["effective_date"] == day}
-        current = {symbol: {} for symbol, _ in missing}
-        for row in admitted(day):
-            if row["symbol"] in current:
-                current[row["symbol"]][row["field"]] = row["value_sha256"]
-        return all(_session_issue(cells, events.get(s), True) == "confirmed_halt"
-                   for s, cells in current.items())
+        current = {symbol: {} for symbol in selected["symbols"]}
+        for row in rows:
+            current[row["symbol"]][row["field"]] = row["value_sha256"]
+        issues = {}
+        for symbol, cells in current.items():
+            issue, marks[symbol] = _session_state(cells, events.get(symbol), marks.get(symbol, False))
+            if issue is not None:
+                issues[symbol] = issue
+        return found, issues
 
     if boundary is not None and previous is None:
         days, reserved = boundary
-        return plan_split(days, required, warmup=warmup, eligible=eligible, inherited_validation=reserved,
-                          markable_halt=markable_halt)
+        return plan_split(days, required, warmup=warmup, evidence=evidence, inherited_validation=reserved)
     if previous is not None:
         if previous["authorization"].get("inherit_cycle") != auth.get("inherit_cycle"):
             raise CycleProtectionError("ETF boundary source already pinned")
@@ -266,7 +279,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
         return {key: previous[key] for key in ("warmup", "development", "validation")} | {"status": "planned"}
     calendar = checked_calendar(access.stored, access.headers)
     days = scoped_sessions(calendar, selected)
-    return plan_split(days, required, warmup=warmup, eligible=eligible, markable_halt=markable_halt)
+    return plan_split(days, required, warmup=warmup, evidence=evidence)
 
 
 def _discovery_bounds(selected, days):
@@ -299,10 +312,9 @@ def _coverage(selected, admitted, days, data_kind):
             has_previous = False
             for day in days:
                 cells = {f: values[day] for f, values in fields.items() if day in values}
-                issue = _session_issue(cells, events.get((symbol, day)), has_previous)
+                issue, has_previous = _session_state(cells, events.get((symbol, day)), has_previous)
                 if issue:
                     totals[symbol].setdefault("session_issues", []).append({"session": day, "reason": issue})
-                has_previous = issue in (None, "confirmed_halt", "missing_open")
     return totals
 
 

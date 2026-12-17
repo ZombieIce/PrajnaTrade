@@ -103,14 +103,14 @@ def test_first_common_anchor_uses_only_prefix_and_retains_later_gaps():
 
     accessed = []
 
-    def eligible(day):
+    def evidence(day, prior):
         seen = SESSIONS.index(day)
         accessed.append(day)
         if seen > 3:
             pytest.fail("Planner evaluated a session after the first common anchor")
-        return CELLS - {("518880", "suspended")} if seen == 0 else CELLS
+        return (CELLS - {("518880", "suspended")} if seen == 0 else CELLS), {}
 
-    schedule = plan_split(SESSIONS, CELLS, warmup=2, eligible=eligible)
+    schedule = plan_split(SESSIONS, CELLS, warmup=2, evidence=evidence)
     assert accessed == SESSIONS[:4]
     assert schedule["warmup"] == SESSIONS[1:3]
     assert schedule["development"] == SESSIONS[3:10]  # Retains 5, even if a field is late.
@@ -120,8 +120,10 @@ def test_first_common_anchor_uses_only_prefix_and_retains_later_gaps():
 def test_no_common_warmup_anchor_names_blocking_cells_and_never_produces_split():
     from prajna_core.data.etf_research_cycle_plan import plan_split
 
-    result = plan_split(SESSIONS, CELLS, warmup=1,
-                        eligible=lambda day: CELLS - {("518880", "suspended")} if day in SESSIONS[::2] else CELLS)
+    def evidence(day, prior):
+        return (CELLS - {("518880", "suspended")} if day in SESSIONS[::2] else CELLS), {}
+
+    result = plan_split(SESSIONS, CELLS, warmup=1, evidence=evidence)
     assert result["status"] == "partial" and result["reason"] == "no_common_point_in_time_start"
     assert result["blocking"] == [
         {"session": day, "missing": [{"symbol": "518880", "field": "suspended"}]} for day in SESSIONS[::2]
