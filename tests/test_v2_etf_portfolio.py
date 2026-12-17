@@ -498,3 +498,43 @@ def test_halted_held_fund_retains_value_but_cannot_fund_other_legs():
         assert ledger["equity_curve"][4]["valuation_flags"] == {}
         assert [f for f in ledger["fills"] if f["date"] in DAYS[2:4]] == []
         assert ledger["settled"]
+
+
+def conversion(symbol, days, *, ratio="0.36555", rounding="ceil"):
+    return {"symbol": symbol, "record_date": days[1], "effective_date": days[2], "known_on": days[0],
+            "ratio": ratio, "rounding": rounding, "full_day_halt": True,
+            "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/synthetic.pdf"}
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize(("ratio", "rounding", "new_shares", "resumed"), [
+    ("0.36555", "ceil", 3656, "27.356"),
+    ("0.36555", "floor", 3655, "27.356"),
+    ("2.25", "floor", 22500, "4.444"),
+])
+def test_registered_shares_convert_once_without_an_order_or_a_false_weight_crossing(
+    ratio, rounding, new_shares, resumed,
+):
+    symbol = FUNDS[0]
+    data = projection(days=DAYS[:4])
+    event = conversion(symbol, DAYS, ratio=ratio, rounding=rounding)
+    data["share_events"] = [event, event.copy()]
+    halt(data, symbol, DAYS[2])
+    for field in ("etf_open", "etf_close"):
+        cell(data, symbol, DAYS[3], field)["value"] = resumed
+    pkg = preview_portfolio_package("conversion", FUNDS)
+    options = {**ZERO_COST, "initial_cash": 400_000}
+    report = execute(data, pkg, options=options, include_cash=True)
+    assert report == execute(data, pkg, options=options, include_cash=True)
+    for key in ("candidate", "benchmark", "buy_hold"):
+        ledger = report[key]
+        _, record, converted, resumed_day = ledger["equity_curve"]
+        assert record["shares"][symbol] == 10_000
+        assert converted["shares"][symbol] == new_shares
+        assert converted["nav"] == record["nav"] == 400_000
+        assert resumed_day["nav"] == pytest.approx(300_000 + new_shares * float(resumed))
+        assert [f["date"] for f in ledger["fills"]] == [DAYS[1]] * 3
+        assert len(ledger["signals"]) == 1
+        assert ledger["share_changes"] == [{"session": DAYS[2], "symbol": symbol, "old_shares": 10000,
+                                           "new_shares": new_shares, "ratio": ratio, "rounding": rounding}]

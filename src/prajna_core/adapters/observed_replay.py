@@ -46,6 +46,10 @@ class ObservedPanel:
     adjustments: Mapping[tuple[str, str], float]
     adjusted_opens: Mapping[tuple[str, str], float] = field(default_factory=dict)
 
+    def before_open(self, index, shares):
+        """Return changed quantities for this account's registered holdings, never orders."""
+        return {}
+
     def openings(self, day):
         cutoff = session_cutoff(day, opening=True)
         prices, blocked = {}, {}
@@ -378,6 +382,11 @@ class ObservedReplay:
         self.failed = True
         day = self.panel.dates[self.index]
         attempt, fills = None, []
+        changed = self.panel.before_open(self.index, self.account.shares)
+        if changed:
+            before = self.account.shares.copy()
+            self.account.shares.update(changed)
+            self.account.lots.adjust_for_share_actions(before, self.account.shares)
         starting = self.account.shares.copy()
         if self.pending is not None:
             attempt, fills = self.account.match(self.panel, self.index, *self.pending)

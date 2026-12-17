@@ -1,8 +1,10 @@
 """ETF valuation is not a market quote. Keep the native execution panel intact."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
+from math import ceil, floor
 
-from prajna_core.data.etf_events import session_issue
+from prajna_core.data.etf_events import session_issue, share_events, validated_events
 from prajna_core.data.etf_threshold import FixedPanel, daily_panel
 from prajna_core.data.etf_threshold_model import assumed_daily_cell
 from prajna_core.market.pit import available_by, observed_signal_cutoff, session_cutoff
@@ -13,11 +15,59 @@ class PortfolioPanel(FixedPanel):
     marks: dict
     flags: dict
 
+    events: dict
+    changes: list = field(default_factory=list)
+    carried: dict = field(default_factory=dict)
+    opening_marks: dict = field(default_factory=dict)
+
+    def for_ledger(self):
+        # A rounding residual belongs to one account, never to the shared market series.
+        return replace(self, changes=[], carried={}, opening_marks={})
+
+    def unit_value(self, day, symbol, price):
+        return self.carried.get((day, symbol), Fraction(str(price)))
+
+    def before_open(self, index, shares):
+        day = self.dates[index]
+        changed = {}
+        if not index:
+            return changed  # No account inherits positions from prehistory.
+        prior = self.dates[index-1]
+        for symbol, held in shares.items():
+            if not held:
+                continue
+            key = day, symbol
+            previous = self.marks[prior, symbol]["price"]
+            reference = self.unit_value(prior, symbol, previous) if previous is not None else None
+            event = self.events.get(key)
+            if event and not event.get("reason"):
+                # Calendar validation guarantees the previous session was the record date.
+                rounding = ceil if event["rounding"] == "ceil" else floor
+                quantity = rounding(Fraction(str(held)) * Fraction(event["ratio"]))
+                if not quantity:
+                    raise ValueError("Unsupported zero-unit conversion without settlement evidence")
+                changed[symbol] = quantity
+                self.changes.append({"session": day, "symbol": symbol, "old_shares": held,
+                                     "new_shares": quantity, "ratio": event["ratio"], "rounding": event["rounding"]})
+                if reference is not None:
+                    reference *= Fraction(str(held)) / quantity
+            if reference is not None:
+                self.opening_marks[key] = float(reference)
+                if self.flags.get(day, {}).get(symbol) == "confirmed_halt":
+                    self.carried[key] = reference
+        return changed
+
     def mark(self, symbol, index, cutoff):
         opening = cutoff == session_cutoff(self.dates[index], opening=True)
         if opening and not index:
             return super().mark(symbol, index, cutoff)
-        return self.marks[self.dates[index - int(opening)], symbol]
+        key = self.dates[index], symbol
+        result = self.marks[self.dates[index - int(opening)], symbol]
+        if opening:
+            return {**result, "price": self.opening_marks.get(key, result["price"])}
+        if key in self.carried:
+            return {**result, "price": float(self.carried[key])}
+        return result
 
 
 def _status(row, cutoff, modeled):
@@ -32,24 +82,34 @@ def _status(row, cutoff, modeled):
 def portfolio_panel(projection, *, symbols, prehistory):
     raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real")
     status = {(r["session"], r["symbol"]): r for r in projection["observations"] if r["field"] == "suspended"}
+    days = [*raw.prehistory, *raw.dates]
+    selected = validated_events(projection.get("share_events", []), symbols, days)
+    if raw.modeled and selected != share_events(symbols, days, data_kind="real"):
+        raise ValueError("Mismatch between reviewed public ETF terms and selected execution evidence")
+    events = {(e["effective_date"], e["symbol"]): e for e in selected}
     marks, flags = {}, {}
     for symbol in symbols:
         previous = source = age = None
-        for day in (*raw.prehistory, *raw.dates):
+        for day in days:
             key = day, symbol
             bar = raw.bars[key]
+            event = events.get(key)
             cutoff = observed_signal_cutoff(day, projection["clock"])
             issue = session_issue(
                 has_open=raw.evidence[key]["open"] is not None, has_close=bar["close"] is not None,
                 suspended=_status(status.get(key), cutoff, raw.modeled), has_previous=previous is not None,
-                event=None,
+                event=event,
             )
+            if event and (event.get("reason") or event["full_day_halt"]):
+                raw.evidence[key]["reason"] = event.get("reason", "announced_full_day_halt")
             if issue:
                 flags.setdefault(day, {})[symbol] = issue
             if issue == "confirmed_halt":
                 age += 1
+                if event:
+                    previous = float(Fraction(str(previous)) / Fraction(event["ratio"]))
             else:
-                previous = bar["close"]
+                previous = None if issue == "missing_event_evidence" else bar["close"]
                 source, age = (day, 0) if previous else (None, None)
             marks[key] = {"source_date": source, "age_observed_days": age, "price": previous, "adjusted_close": None}
-    return PortfolioPanel(**vars(raw), marks=marks, flags=flags)
+    return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events)

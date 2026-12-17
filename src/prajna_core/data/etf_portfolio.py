@@ -138,7 +138,7 @@ class _Orders:
                 price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
                 if price is None:
                     raise ValueError("ETF weight-band mark is unavailable")
-                marked[symbol] = str(Fraction(str(context.shares[symbol])) * Fraction(str(price)))
+                marked[symbol] = str(Fraction(str(context.shares[symbol])) * self.panel.unit_value(day, symbol, price))
             context = replace(context, calendar_cursors={
                 "observed_inputs": {**view, "marked_notionals": marked},
             })
@@ -190,6 +190,7 @@ def _metrics(curve, fills, initial):
 
 
 def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_bands=False):
+    panel = panel.for_ledger()
     orders = _Orders(checkpoint, panel, options, marked_bands=marked_bands)
     result = run_observed(
         panel, decision=decide, decision_groups=orders, benchmark=None, history_counts={"bars": count} if count else {},
@@ -215,7 +216,8 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
     settled = complete and metrics["raw_price_return"] is not None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
-        "valuation_issues": issues, "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
+        "share_changes": panel.changes, "valuation_issues": issues,
+        "variant": variant, "equity_curve": curve, "metrics": metrics, "settled": settled,
         "execution_state": {"paused": exhausted, "retry_limit": _MAX_RETRIES},
         **{k: result[k] for k in ("signals", "order_attempts", "fills", "strategy_state")},
     }
