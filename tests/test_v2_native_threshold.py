@@ -41,7 +41,7 @@ def test_preview_and_create(tmp_path):
     define(tmp_path)
 
 
-def bind(root, capsys, invoke, *, overrides=None):
+def bind(root, capsys, invoke, *, overrides=None, halted=frozenset()):
     define(root)
     claims = {
         (s, d, f): {"lower": "09:30:00", "effective_at": d + "T09:30:00+08:00"}
@@ -54,7 +54,7 @@ def bind(root, capsys, invoke, *, overrides=None):
         closes[A, SESSIONS[i]] = price
     release, acquired = synthetic_release(
         root, capsys, fields=FIELDS, invoke=invoke, claim_overrides=claims,
-        opens={(A, SESSIONS[6]): "8"}, closes=closes,
+        opens={(A, SESSIONS[6]): "8"}, closes=closes, halted=halted,
     )
     grant, cycle = native_cycle(invoke, release, fields=FIELDS)
     return ("etf-thresholds", "--strategy", "etf_daily", "--name", cycle["name"],

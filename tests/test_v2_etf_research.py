@@ -247,6 +247,47 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     invoke("resume", *key, "--run", "band", code=2)
 
 
+@pytest.mark.isolation
+@MACOS
+def test_installed_halt_keeps_nav_but_missing_control_quote_limits_comparison(tmp_path, capsys, operator):  # noqa: F811
+    from cli_helpers import data_report
+    from test_v2_native_threshold import SESSIONS, B, C, bind
+
+    from prajna_core.data.market_versions import read_daily_version_header
+
+    halted, late = SESSIONS[6], SESSIONS[8]
+    _, cycle, sources = bind(
+        tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a), halted={(B, halted)},
+        overrides={(C, late, "etf_close"): {"lower": "15:31:00.000001"}},
+    )
+    granted = {
+        p["sha256"] for source in sources
+        for p in read_daily_version_header(tmp_path / "PrajnaData", source["version_id"])["partitions"]
+        if p["table"] in {"daily", "status"} and p["date"] in cycle["warmup"] + cycle["development"]
+    }
+    params = {"weights": {B: 0.5, "CASH": 0.5}, "frequency": "hold"}
+    spec = ("--strategy", "fixed", "--template", "fixed", "--warmup", "2", "--parameters", json.dumps(params))
+    plan = operator("etf", "preview", *spec, allowed=set(), program="prajna-discovery")
+    assert plan["coverage"][B]["session_issues"] == [{"session": halted, "reason": "confirmed_halt"}]
+    assert {"session": late, "reason": "missing_quote"} in plan["coverage"][C]["session_issues"]
+    assert plan["development"] == cycle["development"]
+    report = operator("etf", "run", *spec, "--preview-id", plan["preview_id"], "--run", "halt",
+                      allowed=granted, code=3, program="prajna-discovery")
+    assert report["status"] == "partial" and report["candidate"]["settled"]
+    curve = {point["date"]: point for point in report["candidate"]["equity_curve"]}
+    assert list(curve) == cycle["development"]
+    assert curve[halted]["shares"][B] > 0 and curve[halted]["valuation_flags"][B] == "confirmed_halt"
+    assert curve[SESSIONS[5]]["nav"] == curve[halted]["nav"] == curve[SESSIONS[7]]["nav"]
+    assert B not in curve[SESSIONS[7]]["valuation_flags"]
+    assert not any(f["date"] == halted for f in report["candidate"]["fills"])
+    assert curve[late]["nav"] is not None
+    issue = {"session": late, "symbol": C, "reason": "missing_quote", "held": True}
+    for control in ("benchmark", "buy_hold"):
+        assert not report[control]["settled"] and report[control]["metrics"]["raw_price_return"] is None
+        assert issue in report[control]["valuation_issues"]
+    assert operator("etf", "resume", "--run", "halt", allowed=set(), code=3, program="prajna-discovery") == report
+
+
 def test_allocation_errors_offer_local_corrections_without_revealing_authority(tmp_path, capsys, operator):  # noqa: F811
     from cli_helpers import data_report
     from test_v2_native_threshold import bind
