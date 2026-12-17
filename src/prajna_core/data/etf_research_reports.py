@@ -12,6 +12,8 @@ _ACCOUNTS = ("candidate", "benchmark", "buy_hold")
 
 def _summary(report):
     row = {k: report[k] for k in ("run_name", "label", "strategy_id", "parameters", "research_identity", "status")}
+    row.update(validation_overlap_status=report.get("validation_overlap_status", "unknown"),
+               validation_overlap_count=report.get("validation_overlap_count"))
     if row["status"] == "failed":
         return {**row, "reason": report["reason"]}
     for key in _ACCOUNTS:

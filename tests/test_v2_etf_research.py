@@ -40,6 +40,9 @@ def test_preview_requires_no_new_authority_or_history(tmp_path, capsys, operator
     assert plan["score_start"] == cycle["development"][0]
     assert plan["coverage"]["511260"]["sessions"] == 9
     assert plan["boundary_source"] == "frozen" and plan["inherited_cycle_id"] is None
+    assert plan["validation_overlap_status"] == cycle["validation_overlap_status"]
+    assert plan["validation_overlap_count"] == cycle["validation_overlap_count"]
+    assert "validation_boundary" not in plan
     operator("etf", "preview", *common, "--inherit-cycle", "d" * 64,
              program="prajna-discovery", allowed=set(), code=2)
     invalid = operator("etf", "preview", *common[:-1], "erc", program="prajna-discovery", allowed=set(), code=2)
@@ -84,6 +87,7 @@ def test_quarterly_research_keeps_failures_and_refuses_mixed_costs():
     short, failed, long = summary["trials"]
     assert short["excess_vs_benchmark"] == 0.125
     assert failed["status"] == "failed" and failed["reason"] == "decision_failed"
+    assert failed["validation_overlap_status"] == "unknown" and failed["validation_overlap_count"] is None
     assert "excess_vs_benchmark" not in failed
     assert long["excess_vs_benchmark"] == -0.0625
     for key, mismatch in (("options", {"transaction_cost_bps": 2}), ("score_start", "2024-04-02"),
@@ -147,6 +151,9 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     plan = invoke("preview", *first)
     report = invoke("run", *first, "--preview-id", plan["preview_id"], "--run", "band")
     assert report["data_kind"] == "synthetic" and report["cycle_id"] == cycle["cycle_id"]
+    assert report["validation_overlap_status"] == plan["validation_overlap_status"]
+    assert report["validation_overlap_count"] == plan["validation_overlap_count"]
+    assert "validation_boundary" not in report
     account = report["candidate"]
     assert [row["date"] for row in account["equity_curve"]] == cycle["development"]
     assert account["equity_curve"][0]["nav"] == 1_000_000
@@ -162,6 +169,7 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     comparison = invoke("compare", *key, "--run", "band", "quarter")
     assert [t["run_name"] for t in comparison["trials"]] == ["band", "quarter"]
     assert comparison["trials"][0]["candidate"]["metrics"] == account["metrics"]
+    assert comparison["trials"][0]["validation_overlap_count"] == plan["validation_overlap_count"]
     assert comparison["trials"][1]["benchmark"]["metrics"] == report["benchmark"]["metrics"]
     assert invoke("resume", *key)["runs"] == ["band", "quarter"]
     (tmp_path / "PrajnaStrategies/permanent/strategy/decision.py").write_text("raise AssertionError()")

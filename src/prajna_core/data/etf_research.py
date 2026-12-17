@@ -47,6 +47,7 @@ def register(commands, single):
 
 
 _FIELDS = ["etf_close", "etf_open", "suspended"]
+_OVERLAP = ("validation_overlap_status", "validation_overlap_count")
 
 
 class TrialError(ValueError):
@@ -153,7 +154,7 @@ def _plan(roots, args):
         "limitations": ["price_return_only", "no_dividends", "not_confirmed_fills", "no_open_status_proof"],
         "formal_validation_eligible": False, "shadow_eligible": False,
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
-                                   "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id")},
+                                   "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
                                  "requested_warmup": args.warmup})
@@ -273,7 +274,7 @@ def dispatch(args):
         if prepared["status"] != "recorded" or any(
             prepared[k] != plan[k] for k in (
                 "name", "version_id", "score_start", "development", "warmup",
-                "boundary_source", "inherited_cycle_id", "coverage",
+                "boundary_source", "inherited_cycle_id", "coverage", *_OVERLAP,
             )
         ):
             raise TrialError("The cycle changed during preparation; preview again")
