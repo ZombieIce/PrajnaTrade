@@ -224,7 +224,11 @@ def previous_portfolio_owners(roots: WorkspaceRoots) -> Iterator[str]:
 
 
 def _previous_owner_references(roots: WorkspaceRoots, *, legacy_hints=False) -> Iterator[str]:
-    """Yield one verified link at a time; revocation stops at the requested owner."""
+    """Yield each owner reference; strict traversal verifies every link.
+
+    Legacy hints are only candidates for a separate exact grant match and
+    never contribute to verified historical attribution.
+    """
     releases = release_directory(roots)
     state = _decode_generation(_generation_packet(roots.state_path))
     repository = state["repository"]

@@ -89,15 +89,29 @@ def test_installed_automatic_continuation_never_replaces_missing_or_ambiguous_hi
     other = data_report(tmp_path, capsys, *registration(second, PRICES))["build_id"]
     data_report(tmp_path, capsys, *cycle_args(other, second, name="second", warmup=0))
     assert "Multiple" in operator(*preview, **options, code=2)["error"]
-    ambiguity = operator("etf", "resume", **options, code=2)["error"]
-    assert all(word in ambiguity for word in ("Multiple", "pilot", "second"))
-    assert key not in ambiguity and second not in ambiguity
+    decision = operator("etf", "resume", **options, code=2)
+    assert "Multiple" in decision["error"] and key not in str(decision) and second not in str(decision)
+    had = {choice["study"]: choice for choice in decision["choices"]}
+    assert set(had) == {"pilot", "second"}
+    pilot = had["pilot"]
+    assert pilot["symbols"] == ["511260", "513300", "518880"]
+    assert pilot["development"] == [old["development"][0], old["development"][-1]]
+    assert pilot["strategies"] == []
+    assert operator("etf", "resume", *pilot["selection_argv"], **options)["cycle_id"] == old["cycle_id"]
+    assert operator(*preview, *pilot["selection_argv"], **options) == plan
     assert operator("etf", "resume", "--name", "pilot", **options)["cycle_id"] == old["cycle_id"]
     assert operator(*preview, "--name", "pilot", **options) == plan
     operator("revoke-etf-research", "--research-grant", key)
     operator("etf", "resume", "--name", "pilot", **options, code=2)
     operator(*preview, "--name", "pilot", **options, code=2)
     assert operator(*preview, **options)["name"] == "second"
+    # A corrupt unrelated grant packet must not prevent using an independently
+    # verified study, and the damaged grant must not itself be accepted.
+    packets = tmp_path / ".prajna/etf-research"
+    corrupt = (packets / key)
+    corrupt.write_text('{"grant": "damaged"}')
+    assert operator("etf", "resume", "--name", "second", **options)["name"] == "second"
+    operator("etf", "resume", "--name", "pilot", "--research-grant", key, **options, code=2)
     operator("revoke-etf-research", "--research-grant", second)
     operator(*preview, **options, forbid_cycle_and_result=True, code=2)
 

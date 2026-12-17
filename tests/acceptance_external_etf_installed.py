@@ -49,8 +49,15 @@ def test_prepare_disposable_synthetic_study(tmp_path, synthetic_grant, operator)
 
 
 @pytest.mark.isolation
+@pytest.mark.parametrize("prepared", [False, True], ids=["cold", "prepared"])
 @MACOS
-def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_grant, operator, platform):  # noqa: F811
+def test_installed_external_python_preview_run_and_restore(  # noqa: F811
+        tmp_path, synthetic_grant, operator, platform, prepared, capsys):
+    from cli_helpers import data_report
+
+    if prepared:
+        ready = data_report(tmp_path, capsys, "prepare", "--strategy", "external_mix")
+        assert ready["status"] == "ready"
     grant = synthetic_grant
 
     def invoke(verb, *args):
@@ -73,8 +80,8 @@ def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_g
     del state["previous_state_sha256"]
     active.write_text(json.dumps(state))
 
-    def continued(verb, *values):
-        return operator("etf", verb, "--symbols", *THREE, *values, program="prajna-discovery")
+    def continued(verb, *values, code=0):
+        return operator("etf", verb, "--symbols", *THREE, *values, program="prajna-discovery", code=code)
 
     parameters = ("--parameters", '{"window":6,"frequency":"quarterly"}')
     assert continued("resume", "--run", "mixed") == report
@@ -87,8 +94,26 @@ def test_installed_external_python_preview_run_and_restore(tmp_path, synthetic_g
         "mixed", "quarterly",
     ]
     assert rerun["cycle_id"] == report["cycle_id"]
+
+    from prajna_core.data.etf_prepare import prepare_etf_discovery
+    from prajna_core.workspace.roots import resolve_workspace
+
+    authority = json.loads((tmp_path / ".prajna/etf-research" / grant).read_bytes())["grant"]
+    scope = authority["selection"]
+    independent = data_report(
+        tmp_path, capsys, "authorize-etf-research", "--etf-handoff-version", authority["version_id"],
+        "--research-purpose", "historical_discovery", "--expires-at", "2099-01-01T00:00:00+00:00",
+        "--allow-l3", "--symbols", *THREE, "--fields", *scope["fields"],
+        "--start", scope["start"], "--end", scope["end"], "--as-of", scope["as_of"],
+    )["grant_id"]
+    prepare_etf_discovery(resolve_workspace(tmp_path), name="independent", research_grant=independent, warmup=6)
+    decision = continued("resume", code=2)
+    original = next(choice for choice in decision["choices"] if choice["study"] == "custom")
+    assert original["strategies"] == [{"strategy": "external_mix", "label": "external_mix",
+                                       "scored": [plan["development"][0], plan["development"][-1]]}]
+    assert continued("compare", *original["selection_argv"], "--run", "mixed", "quarterly")["status"] == "completed"
     # A later installed-CLI process restores the original result, not today's
     # source. This synthetic temp package is simply moved, not destroyed.
     folder = tmp_path / "PrajnaStrategies/external_mix"
     folder.rename(tmp_path / "retained-source")
-    assert continued("resume", "--run", "mixed") == report
+    assert continued("resume", *original["selection_argv"], "--run", "mixed") == report

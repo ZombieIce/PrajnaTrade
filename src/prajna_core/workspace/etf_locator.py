@@ -70,16 +70,26 @@ def _baskets(roots, args):
 
 def locate_etf(args):
     """Local operator metadata. Reopening the receipt still requires the original grant and cut."""
+    from prajna_core.data.etf_research_grants import IncompleteGrantRecord
+
     from .setup import owner_workspace_reference, verified_discovery_entry
 
     choices = []
+    damaged = False
     for path in _locations():
         roots = resolve_workspace(path)
         owner_workspace_reference(roots)
         state = read_workspace_state(path)
-        for basket in _baskets(roots, args):
+        try:
+            baskets = _baskets(roots, args)
+        except IncompleteGrantRecord:
+            damaged = True
+            continue
+        for basket in baskets:
             choices.append({"workspace": str(path), "revision": state["revision"], "symbols": list(basket)})
     if not choices:
+        if damaged:
+            raise ValueError("Incomplete local ETF permission record; no usable grant was verified.")
         raise ValueError("No matching registered ETF workspace or current basket permission in the allowed scope")
     if len(choices) > 1:
         return {"status": "choose", "candidates": choices,

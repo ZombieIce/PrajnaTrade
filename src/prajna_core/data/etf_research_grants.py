@@ -32,6 +32,10 @@ class ResearchBuildError(ValueError):
     """Safe local diagnostic."""
 
 
+class IncompleteGrantRecord(ResearchBuildError):
+    """No usable discovery hint could be found alongside a damaged local record."""
+
+
 def _directory(roots, create=False):
     base = roots.state_path.parent / "etf-research"
     safe_directory(base)
@@ -138,18 +142,28 @@ def discovery_grants(roots, fields, *, symbols=None, key=None):
     base = _directory(roots)
     owner = _workspace(roots)
     basket = selected_etf_symbols(symbols) if symbols is not None else None
+    damaged, found = False, False
     for path in base.iterdir():
         if not re.fullmatch(r"[0-9a-f]{64}", path.name) or (key is not None and key != path.name):
             continue
-        record = _read(base, path.name)
-        grant = record["grant"]
-        expiry = grant_expiry(grant)
+        try:
+            record = _read(base, path.name)
+            grant = record["grant"]
+            expiry = grant_expiry(grant)
+            selection = grant["selection"]
+            matches = (selection["fields"] == sorted(fields)
+                       and (basket is None or selection["symbols"] == basket))
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+            damaged = True
+            continue
         if (not record["revoked"] and (expiry is None or datetime.now(UTC) < expiry)
                 and grant["purpose"] == "historical_discovery"
-                and grant["selection"]["fields"] == sorted(fields)
-                and (basket is None or grant["selection"]["symbols"] == basket)
+                and matches
                 and _portfolio_owner(roots, grant, owner)):
+            found = True
             yield path.name
+    if damaged and not found:
+        raise IncompleteGrantRecord("Incomplete local ETF permission record; no usable grant was verified.")
 
 
 def verify_prior_grant(roots, key, owner, current):

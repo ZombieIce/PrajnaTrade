@@ -1183,6 +1183,13 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
                 prepare_etf_discovery(roots, **request)
         assert len(list(roots.data.glob("market_data/daily_cycles/native-etf/*.json"))) == 1
         result = prepare_etf_discovery(roots, **request)
+        with monkeypatch.context() as missing_lineage:
+            missing_lineage.setattr(etf_research_cycles, "previous_overlap_owners", lambda _: None)
+            permitted = preview_etf_discovery(roots, **request)
+            assert permitted["development"] == result["development"]
+            assert permitted["validation_overlap_status"] == "unknown"
+            data_report(tmp_path, capsys, "project-daily", "--name", "expanded", "--cycle", result["cycle_id"],
+                        "--research-grant", key, code=2)
         assert all(result[k] != original[k] for k in ("cycle_id", "build_id", "frozen_id", "dev_snapshot_id"))
         for window in (20, 60, 120):
             other = prepare_etf_discovery(roots, **request, warmup=window)
@@ -1282,4 +1289,19 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
         assert len(list(directory.glob("*.json"))) == 2
         data_report(tmp_path, capsys, "project-daily", "--name", original["name"], "--cycle", original["cycle_id"],
                     "--research-grant", unchanged_key, code=2)
+    independent = tmp_path / "independent-owner"
+    independent.mkdir(mode=0o700)
+    record_workspace(independent, data=roots.data)
+    independent_roots = resolve_workspace(independent)
+    separate = {"name": "independent", "research_grant": grant(expanded, workspace=independent)}
+    with no_payload(monkeypatch):
+        frozen = prepare_etf_discovery(independent_roots, **separate)
+        assert frozen["boundary_source"] == "new"
+        # The earlier three-basket records are not this study's provenance.
+        # Unknown historical attribution cannot block reopening this exact cut.
+        with monkeypatch.context() as missing_lineage:
+            missing_lineage.setattr(etf_research_cycles, "previous_overlap_owners", lambda _: None)
+            reopened = preview_etf_discovery(independent_roots, **separate)
+            assert reopened["development"] == frozen["development"]
+            assert reopened["validation_overlap_status"] == "unknown"
     assert len(transfers) == 5

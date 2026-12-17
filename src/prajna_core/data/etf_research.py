@@ -27,6 +27,7 @@ def register(commands, single):
         command.add_argument("--name", action=single, help="Study name; omit to recover a unique frozen study")
         command.add_argument("--research-grant", action=single, help="Explicit local authority; omit to recover")
         command.add_argument("--symbols", nargs="+", action=single, help="Exact ETF basket for recovery")
+        command.add_argument("--cycle", action=single, help="Exact cycle returned by a prior study selection")
         if action in ("preview", "run"):
             command.add_argument("--strategy", required=True, action=single, help="External Strategy Package ID")
             command.add_argument("--template", choices=_TEMPLATES, action=single,
@@ -37,8 +38,6 @@ def register(commands, single):
             command.add_argument("--inherit-cycle", action=single,
                                  help="Require a compatible earlier boundary; never inherit its read grant")
             command.add_argument("--label", action=single, help="Human-readable study name")
-        else:
-            command.add_argument("--cycle", action=single)
         if action == "run":
             command.add_argument("--preview-id", required=True, action=single)
             command.add_argument("--run", required=True, action=single)
@@ -54,6 +53,12 @@ _OVERLAP = ("validation_overlap_status", "validation_overlap_count")
 
 class TrialError(ValueError):
     """Public operator guidance, never worker output or a local path."""
+
+
+class StudyChoice(TrialError):
+    def __init__(self, choices):
+        super().__init__("Multiple matching ETF studies. Choose by study, basket, strategy and Development dates.")
+        self.choices = choices
 
 
 def _parameters(raw):
@@ -226,17 +231,28 @@ def _run(roots, args, view, selection, binding, plan, package):
     return report
 
 
-def _deliver(roots, args, name, cycle, plan=None, package=None):
+@contextmanager
+def _portfolio_view(roots, name, cycle, key):
     from prajna_core.data.etf_research_cycles import native_etf_discovery
 
-    with native_etf_discovery(roots, name, cycle, args.research_grant, allow_real_prices=True, portfolio=True) as view:
+    with native_etf_discovery(roots, name, cycle, key, allow_real_prices=True, portfolio=True) as view:
         meta = view.metadata
         days = meta["warmup"] + meta["dev_calendar"]
         selection = dict(symbols=sorted(meta["selection"]["symbols"]), fields=_FIELDS,
                          start=days[0], end=days[-1])
         evidence = view.evidence(**selection)
-        binding = {"cycle_id": cycle, "grant_id": args.research_grant, "evidence_id": evidence["evidence_id"],
+        binding = {"cycle_id": cycle, "grant_id": key, "evidence_id": evidence["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
+        yield view, meta, selection, binding
+
+
+def _trial_names(roots, cycle):
+    directory = reports.trial_path(roots, cycle, "index").parent
+    return sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
+
+
+def _deliver(roots, args, name, cycle, plan=None, package=None):
+    with _portfolio_view(roots, name, cycle, args.research_grant) as (view, meta, selection, binding):
         if args.action == "run":
             report = _run(roots, args, view, selection, binding, plan, package)
         elif args.action == "compare":
@@ -248,8 +264,7 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         elif args.run:
             report = reports.restore(reports.trial_path(roots, cycle, args.run), binding, view.checkpoint)
         else:
-            directory = reports.trial_path(roots, cycle, "index").parent
-            names = sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
+            names = _trial_names(roots, cycle)
             from prajna_core.data.etf_trial_identity import recorded_identity
 
             try:
@@ -265,6 +280,40 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         view.checkpoint()
         print(raw)
         return 0 if report["status"] == "completed" else 3
+
+
+def _study_choice(roots, row, record):
+    from prajna_core.data.etf_trial_identity import recorded_identity
+
+    key, name, cycle, _, bound = row
+    strategies = set()
+    if bound:
+        # Strategy labels are read only from grant-bound original receipts,
+        # not guessed from a folder name, newest result, or local Python.
+        try:
+            with _portfolio_view(roots, name, cycle, key) as (view, _meta, _selection, binding):
+                for trial in _trial_names(roots, cycle):
+                    try:
+                        identity = recorded_identity(
+                            reports.restore(reports.trial_path(roots, cycle, trial), binding, view.checkpoint)
+                        )
+                        if not isinstance(identity["strategy_id"], str) or not isinstance(identity["label"], str):
+                            continue
+                        strategies.add((identity["strategy_id"], identity["label"], *identity["scored"]))
+                    except (ValueError, OSError, KeyError, TypeError):
+                        continue
+                view.checkpoint()
+        except (ValueError, OSError, KeyError, TypeError):
+            return None
+    days = record["development"]
+    return {
+        "study": record["name"],
+        "symbols": record["authorization"]["selection"]["symbols"],
+        "development": [days[0], days[-1]],
+        "strategies": [{"strategy": strategy, "label": label, "scored": [start, end]}
+                       for strategy, label, start, end in sorted(strategies)],
+        "selection_argv": ["--cycle", cycle],
+    }
 
 
 def _recover(roots, args):
@@ -284,12 +333,14 @@ def _recover(roots, args):
     from prajna_core.workspace.setup import owner_workspace_reference, previous_portfolio_owners
 
     restoring = args.action in ("resume", "compare")
-    if args.research_grant is not None and args.name is not None and (not restoring or args.cycle is not None):
+    explicit = (restoring and args.cycle is not None) or (not restoring and args.cycle is None)
+    if args.research_grant is not None and args.name is not None and explicit:
         if args.symbols is not None:
             raise TrialError("Use --symbols for automatic recovery, not with explicit study identifiers.")
         return False
     inherited = getattr(args, "inherit_cycle", None)
     candidates = {}
+    cycles = {}
     failed_source = False
     checked_grant = False
     with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
@@ -306,7 +357,7 @@ def _recover(roots, args):
             for record in native_daily_records(market_lake(roots.data), before_read=access.checkpoint):
                 prior = record["authorization"]
                 if ((args.name is not None and args.name != record["name"])
-                        or (restoring and args.cycle is not None and args.cycle != record["cycle_id"])
+                        or (args.cycle is not None and args.cycle != record["cycle_id"])
                         or (inherited is not None and inherited != prior.get("inherit_cycle"))
                         or prior["workspace_ref"] not in previous | {owner}
                         or record["data_kind"] != access.grant["data_kind"]
@@ -314,17 +365,28 @@ def _recover(roots, args):
                     continue
                 # Prefer an existing binding only within the same immutable
                 # version and cut. Never hide ambiguity across versions.
-                bound, renewals = candidates.setdefault(record["frozen_id"], (set(), set()))
+                cycle = record["cycle_id"]
+                cycles[cycle] = record
+                bound, renewals = candidates.setdefault(record["frozen_id"], (set(), {}))
                 if prior["grant_id"] == key:
-                    bound.add((key, record["name"], record["cycle_id"], prior.get("inherit_cycle")))
+                    bound.add((key, record["name"], cycle, prior.get("inherit_cycle"), True))
                 elif not restoring and owner == current_owner and "inherit_cycle" not in prior:
                     if args.name is not None:
                         # An explicit name cannot be redirected from a revoked
                         # study to another binding of the same basket.
                         verify_prior_grant(roots, prior["grant_id"], prior["workspace_ref"], access.grant)
-                    renewals.add((key, "portfolio_" + digest(key)[:16], None, None))
+                    proposed = (key, "portfolio_" + digest(key)[:16], cycle, None, False)
+                    # Several independently valid grants with the same exact
+                    # scope and prior cut are not separate studies.
+                    renewals[cycle] = min(proposed, renewals.get(cycle, proposed))
     # Never substitute a different grant for restoring a saved result.
-    matches = [row for bound, renewals in candidates.values() for row in bound or renewals]
+    matches = [row for bound, renewals in candidates.values() for row in bound or renewals.values()]
+    if len(matches) > 1:
+        verified = [(row, _study_choice(roots, row, cycles[row[2]])) for row in sorted(matches, key=lambda r: (r[1], r[2]))]
+        choices = [choice for _, choice in verified if choice is not None]
+        if len(choices) > 1:
+            raise StudyChoice(choices)
+        matches = [row for row, choice in verified if choice is not None]
     if not matches:
         if failed_source:
             raise TrialError("No matching ETF study with current, verifiable source evidence.")
@@ -333,10 +395,7 @@ def _recover(roots, args):
                              "The original cut must be verified; no new split was created.")
         raise TrialError("No current matching local ETF permission. Verify the original owner's grant, "
                          "its expiry and revocation status.")
-    if len(matches) != 1:
-        labels = sorted({f"{name} (cycle {cycle})" if cycle else name for _, name, cycle, _ in matches})
-        raise TrialError("Multiple matching ETF studies. Choose a name/cycle or narrow the basket: " + "; ".join(labels))
-    args.research_grant, args.name, args.cycle, original = matches[0]
+    args.research_grant, args.name, args.cycle, original, _ = matches[0]
     if not restoring:
         # Pass only an existing binding's proof through the ordinary
         # inheritance checks. Automatic recovery never creates the binding.
@@ -348,6 +407,7 @@ def dispatch(args):
     from prajna_core.data.daily_cycles import CycleProtectionError
     from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
     from prajna_core.data.etf_prepare import prepare_etf_discovery
+    from prajna_core.data.etf_research_grants import IncompleteGrantRecord
 
     try:
         roots = resolve_workspace(args.workspace)
@@ -380,7 +440,7 @@ def dispatch(args):
             raise TrialError("The cycle changed during preparation; preview again")
         return _deliver(roots, args, prepared["name"], prepared["cycle_id"], plan, package)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, ArithmeticError) as error:
-        if isinstance(error, TrialError):
+        if isinstance(error, (TrialError, IncompleteGrantRecord)):
             message = str(error)
         elif isinstance(error, CycleProtectionError):
             message = "The original ETF split or protected boundary could not be verified. No new split was created."
@@ -388,5 +448,8 @@ def dispatch(args):
             message = "The original ETF source permission expired or is no longer current."
         else:
             message = "Check the portfolio parameters, private workspace, frozen ETF permissions and integrity."
-        print(canonical_json({"status": "blocked", "stage": args.action, "error": message}))
+        response = {"status": "blocked", "stage": args.action, "error": message}
+        if isinstance(error, StudyChoice):
+            response["choices"] = error.choices
+        print(canonical_json(response))
         return 2
