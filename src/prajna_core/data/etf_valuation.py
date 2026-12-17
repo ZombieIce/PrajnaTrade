@@ -17,6 +17,8 @@ class PortfolioPanel(FixedPanel):
     flags: dict
     factors: dict
     events: dict
+    opening_conflicts: set
+    jumps: set
     changes: list = field(default_factory=list)
     carried: dict = field(default_factory=dict)
     opening_marks: dict = field(default_factory=dict)
@@ -42,7 +44,7 @@ class PortfolioPanel(FixedPanel):
         changed = {}
         if not index:
             return changed  # No account inherits positions from prehistory.
-        prior = self.dates[index-1]
+        prior = self.dates[index - 1]
         for symbol, held in shares.items():
             if not held:
                 continue
@@ -50,7 +52,8 @@ class PortfolioPanel(FixedPanel):
             previous = self.marks[prior, symbol]["price"]
             reference = self.unit_value(prior, symbol, previous) if previous is not None else None
             event = self.events.get(key)
-            if symbol in self.unresolved or (event and event.get("reason")):
+            prior_conflict = self.flags.get(prior, {}).get(symbol) == "missing_event_evidence"
+            if symbol in self.unresolved or prior_conflict or key in self.opening_conflicts:
                 # A fresh quote cannot establish an unresolved registered quantity.
                 self.unresolved.add(symbol)
                 self.flags.setdefault(day, {})[symbol] = "missing_event_evidence"
@@ -74,7 +77,25 @@ class PortfolioPanel(FixedPanel):
                     self.carried[key] = reference
         return changed
 
-    def signal_price(self, day, symbol, asof):
+    def decision_inputs(self, index, cutoff, count):
+        # Preserve the existing observed-bars contract for editable packages.
+        history, view = super().decision_inputs(index, cutoff, count)
+        day = self.dates[index]
+
+        def valuations(session):
+            return {s: {"price": value, "source_date": self.marks[session, s]["source_date"],
+                        "basis": ("carried_forward_prior_close" if self.flags.get(session, {}).get(s) == "confirmed_halt"
+                                  else "observed_close")}
+                    for s in self.symbols if (value := self.valuation_price(session, s, day)) is not None}
+
+        view["same_session_valuations"] = valuations(day)
+        if count:
+            view["valuation_history"] = [
+                {"session": frame["session"], "marks": valuations(frame["session"])} for frame in history["bars"]
+            ]
+        return history, view
+
+    def valuation_price(self, day, symbol, asof):
         # Only convert older values into units already effective by this decision.
         # Use the market ratio, never this account's entitlement/rounding residual.
         key = day, symbol
@@ -97,7 +118,7 @@ class PortfolioPanel(FixedPanel):
                     longest = max(streak, longest)
                 else:
                     streak = 0
-                    observed += self.signal_price(session, symbol, day) is not None
+                    observed += self.valuation_price(session, symbol, day) is not None
             coverage[symbol] = {"observed_quotes": observed, "halt_days": halt_days, "longest_halt": longest,
                                 "usable": observed + halt_days == len(days)}
         return {"session": day, "window": len(days) - 1, "by_symbol": coverage,
@@ -136,6 +157,7 @@ def portfolio_panel(projection, *, symbols, prehistory):
         raise ValueError("Mismatch between reviewed public ETF terms and selected execution evidence")
     events = {(e["effective_date"], e["symbol"]): e for e in selected}
     marks, flags, factors = {}, {}, {}
+    opening_conflicts, jumps = set(), set()
     for symbol in symbols:
         previous = source = age = None
         factor = Fraction(1)
@@ -153,11 +175,22 @@ def portfolio_panel(projection, *, symbols, prehistory):
                 factor *= Fraction(event["ratio"])
             factors[key] = factor
             if event and (event.get("reason") or event["full_day_halt"]):
-                raw.evidence[key]["reason"] = event.get("reason", "announced_full_day_halt")
+                # Only a contemporaneous contradiction can alter the opening. A
+                # conflicting EOD report invalidates the close and subsequent units.
+                opening = session_cutoff(day, opening=True)
+                proof = raw.evidence[key]["open"]
+                quoted = (proof and proof["grade"] in ("L1", "L2")
+                          and available_by(proof["effective_at"], opening)
+                          and available_by(proof["release_upper"], opening))
+                if event.get("reason") or quoted or _status(status.get(key), opening, False) is False:
+                    opening_conflicts.add(key)
+                raw.evidence[key]["reason"] = ("missing_event_evidence" if key in opening_conflicts
+                                                else "announced_full_day_halt")
             if event and not event.get("reason") and previous is not None:
                 previous = float(Fraction(str(previous)) / Fraction(event["ratio"]))
-            if issue is None and previous and abs(bar["close"] / previous - 1) > UNUSUAL_MOVE:
-                issue = "anomalous_price_jump"  # Existing quality diagnostic, not a trade gate or share action.
+            if issue in (None, "missing_open") and previous and abs(bar["close"] / previous - 1) > UNUSUAL_MOVE:
+                jumps.add(key)
+                issue = issue or "anomalous_price_jump"
             if issue:
                 flags.setdefault(day, {})[symbol] = issue
             if issue == "confirmed_halt":
@@ -166,4 +199,5 @@ def portfolio_panel(projection, *, symbols, prehistory):
                 previous = None if issue == "missing_event_evidence" else bar["close"]
                 source, age = (day, 0) if previous else (None, None)
             marks[key] = {"source_date": source, "age_observed_days": age, "price": previous, "adjusted_close": None}
-    return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events, factors=factors)
+    return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events, factors=factors,
+                          opening_conflicts=opening_conflicts, jumps=jumps)

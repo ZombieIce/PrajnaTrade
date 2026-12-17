@@ -24,10 +24,10 @@ def group_targets(symbols, groups, cash_weight):
 
 
 def _risk_targets(context, symbols, params):
-    history = context.warmup_windows["bars"][-params["window"]:]
-    prices = [{r["symbol"]: r["close"] for r in frame["rows"]} for frame in history]
-    current = context.calendar_cursors["observed_inputs"]["same_session_bars"]
-    prices.append({s: row["close"] for s, row in current.items()})
+    view = context.calendar_cursors["observed_inputs"]
+    history = view["valuation_history"][-params["window"]:]
+    prices = [{s: mark["price"] for s, mark in frame["marks"].items()} for frame in history]
+    prices.append({s: mark["price"] for s, mark in view["same_session_valuations"].items()})
     if len(history) != params["window"] or any(set(row) != set(symbols) for row in prices):
         raise ValueError("insufficient_history")
     returns = [[after[s] / before[s] - 1 for s in symbols]

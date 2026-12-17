@@ -147,7 +147,12 @@ quotes. Check `risk_windows` for actual quotes, halt coverage and skipped
 rebalances. Long halts can make estimates misleading. Missing inputs or
 unusable risk estimates keep the existing holdings instead of inventing a
 new weight. The existing >7% move warning is diagnostic only and compares
-like units after known share changes. Resume
+like units after known share changes. Raw bars retain their original units
+and holes. Current strategy templates consume `same_session_valuations`
+and `valuation_history` from `observed_inputs`: these are as-of decision
+units with a source date and basis, not opening quotes. Existing external
+Python is not rewritten; review any custom raw-close risk estimator before
+reusing it across share events. Resume
 reopens the original trial; compare never mixes pre-event-policy receipts
 with new ones or substitutes a complete return for an affected account.
 

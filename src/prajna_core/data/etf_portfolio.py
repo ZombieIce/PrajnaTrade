@@ -57,8 +57,7 @@ def _prepare(projection, package, params, score_start):
                                                     history_requirements={"bars": count}))
     if count > len(history):
         raise ValueError("Insufficient fixed warmup for this window; do not move the split")
-    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history,
-                        symbols=symbols)
+    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols)
     return package, panel, count
 
 
@@ -144,6 +143,7 @@ class _Orders:
             context = replace(context, calendar_cursors={
                 "observed_inputs": {**view, "marked_notionals": marked},
             })
+        prior_state = state
         intent, state = decision(context, state, history=history)
         failed = isinstance(state, dict) and "allocation_error" in state
         if "bars" in history and (intent.weights or failed):
@@ -157,7 +157,7 @@ class _Orders:
             self.reason = code
             if "bars" in history:
                 window["skipped_rebalance"] = code
-            return False, TargetAllocationIntent(), {"allocation_error": code}, None
+            return False, TargetAllocationIntent(), prior_state, None
         if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
             raise ValueError("ETF strategy must emit only target weights or hold")
         self.pending = intent
@@ -215,8 +215,10 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
     for day in curve:
         day["valuation_flags"] = panel.flags.get(day["date"], {})
         for symbol, reason in day["valuation_flags"].items():
-            issues.append({"session": day["date"], "symbol": symbol, "reason": reason,
-                           "held": bool(day["shares"][symbol])})
+            issue = {"session": day["date"], "symbol": symbol, "reason": reason, "held": bool(day["shares"][symbol])}
+            issues.append(issue)
+            if reason == "missing_open" and (day["date"], symbol) in panel.jumps:
+                issues.append({**issue, "reason": "anomalous_price_jump"})
     metrics = _metrics(curve, fills, options["initial_cash"])
     complete = bool(attempts and attempts[-1]["batch_complete"])
     if orders.reason or (not fills and not complete):

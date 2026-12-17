@@ -191,10 +191,6 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
         # Never persist worker output, arbitrary exception text or an expired grant.
         checkpoint()
         reason = "isolation_unavailable" if isinstance(error, IsolationUnavailable) else "decision_failed"
-        for code in ("insufficient_history", "nonfinite_returns", "infeasible_covariance",
-                     "zero_volatility", "erc_failed", "invalid_model"):
-            if str(error) == f"ETF allocation failed: {code}":
-                reason = code
         return {"status": "failed", "reason": reason, "research_identity": digest({
             "preview": plan["preview_id"], "cycle": projection["cycle_id"], "evidence": digest(projection),
             "package": package.identity(plan["parameters"]).to_json(),

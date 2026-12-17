@@ -188,8 +188,14 @@ class _Account:
                 blocked[symbol] = "opening_equity_unavailable"
                 continue
             else:
-                target = _LOT_SIZE * floor(opening_equity * weights[symbol] / price / _LOT_SIZE + _EPSILON)
-                delta = target - held
+                target = opening_equity * weights[symbol] / price
+                if not self.legacy and held % _LOT_SIZE:
+                    # A conversion can leave odd units. Round the difference, not the
+                    # positive target: only an actual exit may clear a residual lot.
+                    lots = floor(abs(target - held) / _LOT_SIZE + _EPSILON)
+                    delta = lots * _LOT_SIZE * (1 if target > held else -1)
+                else:
+                    delta = _LOT_SIZE * floor(target / _LOT_SIZE + _EPSILON) - held
             if delta < -_EPSILON:
                 core = -delta if self.legacy else min(-delta, self.lots.quantity(symbol, "core"))
                 if core:
@@ -197,11 +203,7 @@ class _Account:
                 if -delta > core:
                     swing_sells[symbol] = {"purpose": "swing", "side": "sell", "amount": (-delta - core) * price}
             elif delta > _EPSILON:
-                # Corporate actions can leave odd holdings. A sub-lot difference
-                # is not a cash shortfall and must not consume the retry budget.
-                quantity = delta if self.legacy else _LOT_SIZE * floor(delta / _LOT_SIZE + _EPSILON)
-                if quantity > _EPSILON:
-                    desired_buys[symbol] = quantity
+                desired_buys[symbol] = delta
 
         if intent.purpose_orders:
             lot_orders, fills, complete = self._match_native(day, signal, explicit, prices, panel)
