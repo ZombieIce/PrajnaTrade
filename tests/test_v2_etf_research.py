@@ -168,3 +168,57 @@ def test_installed_fixed_portfolio_and_quarterly_comparison_resume_offline(tmp_p
     assert invoke("resume", *key, "--run", "band") == report
     operator("revoke-etf-research", "--research-grant", grant)
     invoke("resume", *key, "--run", "band", code=2)
+
+
+def test_allocation_errors_offer_local_corrections_without_revealing_authority(tmp_path, capsys, operator):  # noqa: F811
+    from cli_helpers import data_report
+    from test_v2_native_threshold import bind
+
+    from prajna_core.registry.portfolio import create_portfolio_package
+
+    request, cycle, _ = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
+    grant = request[-1]
+    common = ("--name", cycle["name"], "--warmup", "2")
+    create_portfolio_package(tmp_path / "PrajnaStrategies", "previous", ["511260", "513300", "518880"])
+    cases = [
+        ("all_weather", {"cash_weight": 0.2, "groups": [{"members": ["511260", "513300", "518880"],
+                                                        "budget": 0.9}]}, "Group budgets plus cash_weight"),
+        ("permanent", {"weights": {"511260": 0.5, "999999": 0.5}}, "only the declared ETFs and CASH"),
+        (None, {"weights": {"511260": 0.5, "not-a-ticker": 0.5}}, "only the declared ETFs and CASH"),
+        ("all_weather", {"groups": [{"members": ["511260", "513300", "518880"],
+                                     "budget": 0.8, "within": [0.5, 0.5, 0.5]}]}, "within fractions"),
+    ]
+    tracked = (tmp_path / "PrajnaStrategies", tmp_path / ".prajna", tmp_path / "PrajnaData")
+    before = [{p.relative_to(root) for p in root.rglob("*")} for root in tracked]
+
+    def refused(verb, template, params, *, authority=grant):
+        flags = ("--preview-id", "a" * 64, "--run", "must_not_write") if verb == "run" else ()
+        strategy = ("--strategy", "invalid_mix", "--template", template) if template else ("--strategy", "previous")
+        result = operator("etf", verb, *common, "--research-grant", authority, *strategy,
+                          "--parameters", json.dumps(params), *flags, program="prajna-discovery",
+                          allowed=set(), code=2)
+        assert set(result) == {"status", "error", "stage"}
+        assert all(value not in result["error"] for value in (authority, str(tmp_path), cycle["cycle_id"]))
+        return result["error"]
+
+    for template, params, correction in cases:
+        for verb in ("preview", "run"):
+            hint = refused(verb, template, params)
+            assert correction in hint
+            assert "not-a-ticker" not in hint
+    template, params, _ = cases[0]
+    assert "permissions and integrity" in refused("run", template, params, authority="b" * 64)
+    assert before == [{p.relative_to(root) for p in root.rglob("*")} for root in tracked]
+
+
+def test_invalid_edited_strategy_exits_safely_with_syntax_guidance(tmp_path, capsys, operator):  # noqa: F811
+    from cli_helpers import data_report
+    from test_v2_native_threshold import bind
+
+    request, cycle, _ = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
+    decision = tmp_path / "PrajnaStrategies/etf_daily/strategy/decision.py"
+    decision.write_text("broken = ('do-not-echo-source'\n", encoding="utf-8")
+    report = operator("etf", "preview", "--name", cycle["name"], "--research-grant", request[-1],
+                      "--strategy", "etf_daily", "--warmup", "2", program="prajna-discovery", allowed=set(), code=2)
+    assert "Python syntax" in report["error"] and "decision.py" in report["error"]
+    assert "do-not-echo-source" not in str(report) and "Traceback" not in str(report)

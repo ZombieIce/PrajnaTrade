@@ -2,6 +2,7 @@
 
 import json
 import re
+from contextlib import contextmanager
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import etf_research_reports as reports
@@ -64,6 +65,39 @@ def _parameters(raw):
     return value
 
 
+@contextmanager
+def _allocation_errors(template):
+    """Only expose known configuration rules, never raw parser or storage errors."""
+    try:
+        yield
+    except SyntaxError:
+        raise TrialError("Fix the Python syntax in your Strategy Package (start with strategy/decision.py).") from None
+    except ValueError as error:
+        key = str(error)
+        if key == "Asset and CASH weights must sum to 1 and be within [0, 1]" and template == "all_weather":
+            raise TrialError("Group budgets plus cash_weight must sum to 1.") from None
+        hint = {
+            "Weights include assets outside the declared ETFs":
+                "Use only the declared ETFs and CASH in weights.",
+            "Asset and CASH weights must sum to 1 and be within [0, 1]":
+                "Set ETF and CASH weights within [0, 1] and make them sum to 1.",
+            "weights has an invalid amount or symbol":
+                "Set nonnegative weights for the declared ETFs and optionally CASH.",
+            "groups must allocate the full budget within each sleeve":
+                "Set one within fraction per group member; within fractions must sum to 1.",
+            "groups must be disjoint subsets of the declared ETFs":
+                "Use only declared ETFs, once each across groups; set cash_weight separately.",
+            "groups must cover the declared ETFs":
+                "Include every declared ETF in the groups.",
+        }.get(key)
+        if key == "Parameters do not satisfy parameter_schema":
+            hint = ("Set groups with members and a positive budget, and cash_weight in [0, 1)."
+                    if template == "all_weather" else "Check --parameters and the strategy's parameter schema.")
+        if hint is None:
+            raise
+        raise TrialError(hint) from None
+
+
 def _plan(roots, args):
     from prajna_core.data.etf_prepare import preview_etf_discovery
     from prajna_core.registry.packages import load_package, strategies_root
@@ -89,15 +123,18 @@ def _plan(roots, args):
     if args.template:
         if directory.exists():
             raise TrialError("Package already exists. Omit --template and preview the existing Python.")
-        package = preview_portfolio_package(args.strategy, symbols, template=args.template, parameters=overrides)
+        with _allocation_errors(args.template):
+            package = preview_portfolio_package(args.strategy, symbols, template=args.template, parameters=overrides)
     else:
-        package = load_package(directory)
+        with _allocation_errors(None):
+            package = load_package(directory)
     manifest = package.manifest
     if (manifest.strategy_id != args.strategy or len(manifest.data_requirements) != 1
             or sorted(manifest.data_requirements[0].universe) != symbols):
         raise TrialError("Strategy and granted ETF portfolio differ")
-    parameters = package.normalized_parameters(overrides)
-    validate_allocation(symbols, parameters)
+    with _allocation_errors(args.template or package.parameters.get("template")):
+        parameters = package.normalized_parameters(overrides)
+        validate_allocation(symbols, parameters)
     required = max(manifest.warmup_sessions, manifest.history_requirements.get("bars", 0))
     if parameters.get("template") in ("erc", "inverse_volatility"):
         required = parameters["window"]
