@@ -50,6 +50,11 @@ def check_registered_basket(workspace, project, collection, capsys):
     key = data_report(workspace, capsys, *grant_args(publication, fields=fields))["grant_id"]
     build = data_report(workspace, capsys, *registration(key, fields))["build_id"]
     frozen = data_report(workspace, capsys, *cycle_args(build, key))
+    # An unusable historical hint must not prevent discovery of the exact
+    # installed route and grant; the corrupt-only case is covered separately.
+    corrupt = workspace / ".prajna/etf-research" / ("a" * 64)
+    corrupt.touch(mode=0o600)
+    corrupt.write_text('{"revoked": false}')
     found = installed_locate(project, collection, "--asset-count", "3")
     assert found.returncode == 0, found.stdout or found.stderr
     route = json.loads(found.stdout)

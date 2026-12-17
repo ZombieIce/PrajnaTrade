@@ -195,7 +195,8 @@ def _grant_revocation_status(roots: WorkspaceRoots, state: dict) -> dict:
             "An older runner, including one upgrading into this release, does not. "
             "A later upgrade does not backfill earlier unbound links. "
             "A recorded binding is checked when needed for revocation; it does not authorize research. "
-            "Revocation cannot cross an unbound link."
+            "An unbound link cannot prove complete history. A frozen local ETF portfolio "
+            "may instead match its existing owner and grant independently."
         ),
     }
 
@@ -214,8 +215,20 @@ def previous_overlap_owners(roots: WorkspaceRoots) -> frozenset[str] | None:
         return None
 
 
-def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
-    """Yield one verified link at a time; revocation stops at the requested owner."""
+def previous_portfolio_owners(roots: WorkspaceRoots) -> Iterator[str]:
+    """Owner-reference candidates for matching an exact local grant, not a history total."""
+    try:
+        yield from _previous_owner_references(roots, legacy_hints=True)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return
+
+
+def _previous_owner_references(roots: WorkspaceRoots, *, legacy_hints=False) -> Iterator[str]:
+    """Yield each owner reference; strict traversal verifies every link.
+
+    Legacy hints are only candidates for a separate exact grant match and
+    never contribute to verified historical attribution.
+    """
     releases = release_directory(roots)
     state = _decode_generation(_generation_packet(roots.state_path))
     repository = state["repository"]
@@ -250,10 +263,16 @@ def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
             return
         saved = generation / "previous.json"
         expected = _predecessor_digest(state)
-        if state.get("previous_state") != str(saved) or expected is None:
+        if state.get("previous_state") != str(saved):
+            raise ValueError("Missing bound workspace upgrade link")
+        # Old setup writes this fixed private path but no digest. Its paths
+        # are only hints for matching an independently stored exact grant
+        # rooted in the same physical workspace, never an overlap total.
+        legacy = legacy_hints and "previous_state_sha256" not in state
+        if expected is None and not legacy:
             raise ValueError("Missing bound workspace upgrade link")
         raw = _generation_packet(saved)
-        if hashlib.sha256(raw).hexdigest() != expected:
+        if not legacy and hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError("Workspace upgrade link mismatch")
         state = _decode_generation(raw)
         prior = state["roots"]

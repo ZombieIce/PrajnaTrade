@@ -30,7 +30,12 @@ from prajna_core.data.market_versions import (
 )
 from prajna_core.data.research_cycles import append_cycle
 from prajna_core.market.pit import observed_signal_clock
-from prajna_core.workspace.setup import previous_overlap_owners, workspace_state_lock
+from prajna_core.workspace.setup import (
+    owner_workspace_reference,
+    previous_overlap_owners,
+    previous_portfolio_owners,
+    workspace_state_lock,
+)
 
 NATIVE_CYCLE = "native_etf_daily_cycle_v1"
 _PROJECTION = "native_etf_discovery_reference_v1"
@@ -84,18 +89,20 @@ def _session_state(cells, event, has_previous):
     return issue, issue in (None, "confirmed_halt", "missing_open")
 
 
-def _require_boundary_source(access, auth, records):
+def _require_boundary_source(access, auth, records, *, reopening=False):
     """A coincident cut cannot substitute for verified provenance after upgrade."""
     if "inherit_cycle" in auth or not records:
         return
     selected = auth["selection"]
     previous = previous_overlap_owners(access.roots)
     owners = {auth["workspace_ref"]} | (previous or set())
+    if access.portfolio and previous is None:
+        owners.update(previous_portfolio_owners(access.roots))
     for record in records:
         prior = record["authorization"]
         other = prior["selection"]
         if (record["data_kind"] != access.grant["data_kind"]
-                or (previous is not None and prior["workspace_ref"] not in owners)
+                or ((reopening or previous is not None) and prior["workspace_ref"] not in owners)
                 or selected["start"] > other["end"] or other["start"] > selected["end"]):
             continue
         if selected == other and prior["workspace_ref"] in owners:
@@ -118,7 +125,7 @@ def _with_boundary_authority(access, source):
 def _boundary(access, auth, records, protected):
     """Verify original custody, not a transfer of the original grant to the expanded basket."""
     original = next((r for r in records if r["cycle_id"] == auth["inherit_cycle"]), None)
-    if original is None or previous_overlap_owners(access.roots) is None:
+    if original is None or (not access.portfolio and previous_overlap_owners(access.roots) is None):
         raise CycleProtectionError("Cannot verify the requested ETF boundary")
     prior = original["authorization"]
     old, new = prior["selection"], auth["selection"]
@@ -128,7 +135,7 @@ def _boundary(access, auth, records, protected):
             or prior["grant_id"] == auth["grant_id"] or not set(old["symbols"]) < set(new["symbols"])
             or auth["warmup_sessions"] < len(original["warmup"]) or "inherit_cycle" in prior):
         raise CycleProtectionError("Incompatible ETF boundary source")
-    source = authorize_research_access(access.roots, prior["grant_id"])
+    source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio)
     manifest = source.read_build(prior["build_id"], cycle_reference=True)
     selected = source.selection(manifest["selection"], **old)
     if (prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]))
@@ -158,25 +165,39 @@ def _verify_inheritance(access, record, records, protected):
     return access
 
 
-def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
+def _exact_renewal(access, auth, records, protected, *, allow_upgrade, renew_from=None):
     if "inherit_cycle" in auth:
+        if renew_from is not None:
+            raise CycleProtectionError("An inherited ETF cut requires its exact original binding")
         return None
     owners = {auth["workspace_ref"]}
     if allow_upgrade and records and auth["purpose"] == "historical_discovery":
         lineage = previous_overlap_owners(access.roots)
+        if access.portfolio and lineage is None:
+            lineage = previous_portfolio_owners(access.roots)
         if lineage is None:
             raise CycleProtectionError("Cannot prove original ETF workspace lineage")
         owners.update(lineage)
     exact = auth.keys() - {"build_id", "grant_id", "warmup_sessions", "workspace_ref"}
     previous = next((r for r in reversed(records) if r["data_kind"] == access.grant["data_kind"]
+                     and (renew_from is None or r["cycle_id"] == renew_from)
                      and r["authorization"]["workspace_ref"] in owners
                      and r["authorization"]["grant_id"] != access.key
                      and set(r["authorization"]) == set(auth)
                      and all(r["authorization"][k] == auth[k] for k in exact)), None)
     if previous is None:
+        if renew_from is not None:
+            raise CycleProtectionError("The selected ETF renewal source could not be verified")
+        # Don't use an unverified match as evidence that the cut is new.
+        if access.portfolio and previous_overlap_owners(access.roots) is None and any(
+            r["data_kind"] == access.grant["data_kind"] and set(r["authorization"]) == set(auth)
+            and all(r["authorization"][k] == auth[k] for k in exact)
+            for r in records
+        ):
+            raise CycleProtectionError("Cannot prove original ETF workspace lineage")
         return None
     prior = previous["authorization"]
-    _require_boundary_source(access, prior, records[:records.index(previous)])
+    _require_boundary_source(access, prior, records[:records.index(previous)], reopening=access.portfolio)
     if auth["purpose"] == "historical_discovery":
         # Only the current grant authorizes evidence checks. A former grant's
         # expiry doesn't move the cut or entitle anyone to use its old Build.
@@ -202,8 +223,10 @@ def _exact_renewal(access, auth, records, protected, *, allow_upgrade):
     return previous, _with_boundary_authority(access, source)
 
 
-def _new_cycle_plan(access, auth, records, protected, *, allow_renewal):
-    renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal)
+def _new_cycle_plan(access, auth, records, protected, *, allow_renewal, renew_from=None):
+    if access.portfolio and auth["workspace_ref"] != owner_workspace_reference(access.roots):
+        raise CycleProtectionError("A prior ETF grant can only reopen its original frozen study")
+    renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal, renew_from=renew_from)
     if renewed is not None:
         previous, access = renewed
         original_warmup = len(previous["warmup"])
@@ -375,8 +398,10 @@ def _overlap(roots, records, auth, kind, validation):
     return {"validation_overlap_status": "known", "validation_overlap_count": count}
 
 
-def _overlap_summary(roots, records, record):
+def _overlap_summary(roots, records, record, *, portfolio=False):
     keys = ("validation_overlap_status", "validation_overlap_count")
+    if portfolio and previous_overlap_owners(roots) is None:
+        return {"validation_overlap_status": "unknown", "validation_overlap_count": None}
     if all(k in record for k in keys):
         return {k: record[k] for k in keys}
     return _overlap(roots, records[:records.index(record)], record["authorization"], record["data_kind"],
@@ -397,7 +422,7 @@ def _cycle_report(record):
     }
 
 
-def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None):
+def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None):
     """Authenticate a proposed reference without publishing a Build or opening price objects."""
     _check_name(name)
     selected = access.selection(access.grant["selection"], **selected)
@@ -417,19 +442,26 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
         existing = same or next((r for r in records if r["authorization"]["build_id"] == auth["build_id"]
                                  and r["authorization"]["selection"] == selected), None)
         if existing is not None:
+            if renew_from is not None:
+                source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
+                                                renew_from=renew_from)
+                if source["frozen_id"] != existing["frozen_id"]:
+                    raise CycleProtectionError("The existing reference differs from the selected ETF cut")
             if existing["authorization"] != {**auth, "warmup_sessions": len(existing["warmup"])}:
                 raise ResearchBuildError("ETF cycle name is already frozen")
             _protect(existing["warmup"] + existing["development"], protected)
             access.read_build(auth["build_id"], cycle_reference=True)
-            _require_boundary_source(access, auth, records[:records.index(existing)])
+            _require_boundary_source(access, auth, records[:records.index(existing)], reopening=access.portfolio)
             access = _verify_inheritance(access, existing, records, protected)
             _current_projection(access, existing, coverage=coverage)
             return ({
                 **{k: existing[k] for k in ("name", "cycle_id", "frozen_id", "dev_snapshot_id", "warmup", "development")},
-                **_overlap_summary(access.roots, records, existing),
+                **_overlap_summary(access.roots, records, existing, portfolio=access.portfolio),
                 "build_id": auth["build_id"], "status": "planned", "coverage": coverage,
             }, access.checkpoint)
-        access, auth, schedule, renewal = _new_cycle_plan(access, auth, records, protected, allow_renewal=True)
+        access, auth, schedule, renewal = _new_cycle_plan(
+            access, auth, records, protected, allow_renewal=True, renew_from=renew_from,
+        )
         if schedule["status"] != "planned":
             access.checkpoint()
             return schedule, access.checkpoint
@@ -443,12 +475,13 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None)
         }, access.checkpoint)
 
 
-def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None):
+def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None, portfolio=False,
+                            renew_from=None):
     _check_name(args.name)
     warmup = 0 if args.warmup is None else args.warmup
     if warmup < 0 or args.signal_cutoff not in (None, "15:31"):
         raise ResearchBuildError("Native ETF cycles require the original Shanghai 15:31 boundary and nonnegative warmup")
-    access = authorize_research_access(roots, args.research_grant)
+    access = authorize_research_access(roots, args.research_grant, portfolio=portfolio)
     manifest = access.read_build(args.build, cycle_reference=True)
     selected = access.selection(manifest["selection"], **selection)
     auth = _authorization(access, manifest, args.build, selected, warmup, inherit_cycle)
@@ -467,19 +500,26 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             raise ResearchBuildError("ETF cycle name is already frozen")
         alias = same_name or next((r for r in records if r["authorization"] == auth), None)
         if alias is not None:
+            if renew_from is not None:
+                source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
+                                                renew_from=renew_from)
+                if source["frozen_id"] != alias["frozen_id"]:
+                    raise CycleProtectionError("The existing reference differs from the selected ETF cut")
             _protect(alias["warmup"] + alias["development"], protected)
             if reuse_alias or same_name is None:
-                _require_boundary_source(access, auth, records[:records.index(alias)])
+                _require_boundary_source(access, auth, records[:records.index(alias)], reopening=access.portfolio)
             access = _verify_inheritance(access, alias, records, protected)
             document = _current_projection(access, alias)
             if same_name is not None or reuse_alias:
-                summary = _overlap_summary(roots, records, alias)
+                summary = _overlap_summary(roots, records, alias, portfolio=access.portfolio)
                 access.checkpoint()
                 return _cycle_report(alias | summary)
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
             _protect_new(roots.data, schedule, records, legacy)
         else:
-            access, auth, schedule, _ = _new_cycle_plan(access, auth, records, protected, allow_renewal=reuse_alias)
+            access, auth, schedule, _ = _new_cycle_plan(
+                access, auth, records, protected, allow_renewal=reuse_alias, renew_from=renew_from,
+            )
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}
@@ -616,24 +656,27 @@ class NativeETFOperatorCycle:
 @contextmanager
 def native_etf_operator_cycle(roots, cycle_id, research_grant):
     """Bind the exact cycle once; Validation additionally checks every operator payload open."""
-    with _native_etf_cycle(roots, None, cycle_id, research_grant, allow_real_prices=True) as (access, record, selection):
+    # Personal portfolio recovery cannot authorize an operator Validation read.
+    with _native_etf_cycle(roots, None, cycle_id, research_grant,
+                           allow_real_prices=True, portfolio=False) as (access, record, selection):
         yield NativeETFOperatorCycle(NativeETFDiscovery(access, record, selection), access, record)
 
 
 @contextmanager
-def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False):
+def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
+                         portfolio=False):
+    _check_name(name)
     with _native_etf_cycle(roots, name, cycle_id, research_grant, consumer_deadline=consumer_deadline,
-                           allow_real_prices=allow_real_prices) as (access, record, selection):
+                           allow_real_prices=allow_real_prices, portfolio=portfolio) as (access, record, selection):
         yield NativeETFDiscovery(access, record, selection)
 
 
 @contextmanager
-def _native_etf_cycle(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False):
-    if name is not None:
-        _check_name(name)
-    else:
+def _native_etf_cycle(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
+                      portfolio=False):
+    if name is None:
         sha256_text(cycle_id, "ETF cycle")
-    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
+    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
     if access.grant["data_kind"] == "real" and allow_real_prices is not True:
         raise ResearchBuildError("This consumer does not support personal ETF price exploration")
     lake = market_lake(roots.data)
@@ -656,6 +699,8 @@ def _native_etf_cycle(roots, name, cycle_id, research_grant, *, consumer_deadlin
         days = record["warmup"] + record["development"]
         protected = protected_sessions(records + daily_records(lake))
         _protect(days, protected)
+        if portfolio:
+            _require_boundary_source(access, auth, records[:records.index(record)], reopening=True)
         access = _verify_inheritance(access, record, records, protected)
         yield access, record, _discovery_bounds(selected, days)
 
