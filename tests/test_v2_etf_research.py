@@ -39,6 +39,9 @@ def test_preview_requires_no_new_authority_or_history(tmp_path, capsys, operator
     assert plan["status"] == "planned" and plan["data_kind"] == "synthetic"
     assert plan["score_start"] == cycle["development"][0]
     assert plan["coverage"]["511260"]["sessions"] == 9
+    assert plan["share_events"] == []
+    assert plan["valuation_policy"]["confirmed_halt"] == "reference_only_no_fill"
+    assert plan["valuation_policy"]["anomalous_price_jump"] == "checked_at_run"
     assert plan["boundary_source"] == "frozen" and plan["inherited_cycle_id"] is None
     assert plan["validation_overlap_status"] == cycle["validation_overlap_status"]
     assert plan["validation_overlap_count"] == cycle["validation_overlap_count"]
@@ -129,6 +132,31 @@ def test_quarterly_research_keeps_failures_and_refuses_mixed_costs():
     assert failed["validation_overlap_status"] == "unknown" and failed["validation_overlap_count"] is None
     assert "excess_vs_benchmark" not in failed
     assert long["excess_vs_benchmark"] == -0.0625
+    event = {"effective_date": "2024-04-02", "symbol": "511260", "ratio": "2"}
+    short_run = dict(trials[0], share_events=[event])
+    restricted = dict(trial(120, 0.0625), share_events=[event], status="partial")
+    account = restricted["benchmark"]
+    account.update(settled=False, reason="missing_quote",
+                   valuation_issues=[{"session": "2024-04-02", "symbol": "518880", "reason": "missing_quote",
+                                      "held": True}])
+    restricted["candidate"]["risk_windows"] = [
+        {"session": "2024-04-01", "window": 120,
+         "by_symbol": {"518880": {"halt_days": 1, "observed_quotes": 120, "usable": True}}},
+    ]
+    incomplete = compare_trials([short_run, restricted])
+    assert incomplete["status"] == "partial" and incomplete["share_events"] == [event]
+    last = incomplete["trials"][-1]
+    assert "excess_vs_benchmark" not in last and "excess_vs_buy_hold" not in last
+    assert last["benchmark"]["reason"] == "missing_quote"
+    assert last["benchmark"]["valuation_issues"] == account["valuation_issues"]
+    assert last["candidate"]["risk_windows"] == restricted["candidate"]["risk_windows"]
+    with pytest.raises(ValueError):
+        compare_trials([short_run, dict(restricted, share_events=[dict(event, ratio="0.5")])])
+    with pytest.raises(ValueError):
+        compare_trials([short_run, dict(restricted, valuation_policy={"missing_open": "allow"})])
+    with pytest.raises(ValueError):
+        compare_trials([short_run, trials[1]])  # Legacy run has no event evidence.
+
     for key, mismatch in (("options", {"transaction_cost_bps": 2}), ("score_start", "2024-04-02"),
                           ("execution_policy", {"stamp_duty_bps": 1}), ("version_id", "d" * 64), ("benchmark_includes_cash", True)):
         with pytest.raises(ValueError):

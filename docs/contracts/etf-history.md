@@ -135,6 +135,17 @@ assemble a Build or split. Use the returned name and IDs, not a guessed alias.
 The per-symbol `coverage` counts admitted open/close/status fields on the
 visible calendar (including warmup) only. The first/last complete sessions
 and missing counts express evidence coverage, not opening tradability.
+`session_issues` flags affected sessions without reading price payloads.
+The portfolio preview binds the visible `share_events` and `valuation_policy`
+to its ID. These are reviewed advance terms, not an exhaustive event feed;
+no action is inferred from a price jump. Only the run can check price levels.
+Confirmed full-day halts can carry a reliable prior mark on the original
+calendar, adjusted for a documented share change. This is never a raw quote
+or a fill. Inspect each account’s `valuation_issues` and `share_changes`.
+An N-session risk window uses N+1 consecutive marks, not N+1 backfilled
+quotes. Check `risk_windows` for actual quotes and halt coverage. Resume
+reopens the original trial; compare never mixes pre-event-policy receipts
+with new ones or substitutes a complete return for an affected account.
 
 For a new study, reserve the common warmup (default 120 trading sessions)
 before taking floor(70% of remaining sessions) for Discovery. A legacy cut

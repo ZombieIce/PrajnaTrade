@@ -101,6 +101,7 @@ def _allocation_errors(template):
 
 
 def _plan(roots, args):
+    from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_prepare import preview_etf_discovery
     from prajna_core.registry.packages import load_package, strategies_root
     from prajna_core.registry.portfolio import (
@@ -147,6 +148,13 @@ def _plan(roots, args):
         "strategy_id": args.strategy, "label": args.label or args.strategy, "symbols": symbols,
         "package": package.identity(parameters).to_json(), "parameters": parameters,
         "coverage": schedule["coverage"],
+        "share_events": share_events(symbols, schedule["warmup"] + schedule["development"],
+                                     data_kind=schedule["data_kind"]),
+        "valuation_policy": {
+            "confirmed_halt": "reference_only_no_fill", "missing_open": "no_fill",
+            "missing_quote": "no_mark", "missing_previous_close": "no_mark",
+            "missing_event_evidence": "unresolved_conversion", "anomalous_price_jump": "checked_at_run",
+        },
         "options": portfolio_options(roots.root, package),
         "benchmark_name": "monthly_equal_weight" if len(symbols) > 1 else "buy_and_hold",
         "benchmark_includes_cash": args.include_cash, "cash_interest": 0,
@@ -194,6 +202,7 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
 
 
 def _run(roots, args, view, selection, binding, plan, package):
+    from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_threshold_reports import require_fresh
 
     meta = view.metadata
@@ -201,9 +210,13 @@ def _run(roots, args, view, selection, binding, plan, package):
             or plan["version_id"] != meta["version_id"] or plan["symbols"] != selection["symbols"]
             or plan["data_kind"] != meta["data_kind"]):
         raise TrialError("Frozen ETF inputs differ from the preview")
+    events = share_events(selection["symbols"], meta["warmup"] + meta["dev_calendar"], data_kind=meta["data_kind"])
+    if events != plan["share_events"]:
+        raise TrialError("ETF share event evidence changed; preview again")
     path = reports.trial_path(roots, meta["cycle_id"], args.run)
     require_fresh(path)
     projection = view.observations(**selection)
+    projection["share_events"] = events
     view.checkpoint()
     attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
     report = {

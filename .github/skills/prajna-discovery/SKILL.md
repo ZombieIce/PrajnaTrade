@@ -355,6 +355,11 @@ skip isolation or change a frozen lock to fix a timeout. See the
    默认零息 CASH，初始 100 万，佣金万一最低零、
    滑点万二、印花税零、100 份整手，实际用预览里的生效值。**未复权价格收益不含分红，不是总收益。**
    上海 D 日 15:31 决策，下一交易日开盘价仅作代理；开盘状态未知不是可成交证明。
+   查看每只的 `coverage` → `session_issues`（有异常才列）和 `share_events`。有前价、事件已核清的全天
+   停牌（`confirmed_halt`）只提示：保留该日，按前收或折算后的单位参考价估值，不补行情、不成交。
+   区分缺开盘（`missing_open`）、缺报价（`missing_quote`）、缺前价（`missing_previous_close`）和
+   折算缺证（`missing_event_evidence`）。预览不读价格，异常跳价（`anomalous_price_jump`）运行时才检查，
+   不能据跳价推测拆并或用收盘停牌状态倒推开盘。
 4. **执行。** 仅在明确的研究指令和已有许可内继续。用同一组参数和刚才的 `preview_id`，
    入口会准备或复用一个冻结周期。沿用返回的 `name`（可能是原名）、`cycle_id` 和唯一运行短名。
    改变关键假设先询问。重复命名不覆盖；代码或参数改变先重新预览。只在用户要求时自主优化，每批最多 20 项。
@@ -384,6 +389,10 @@ prajna-discovery etf resume "${saved[@]}" --run band
   `--parameters '{"window":20,"frequency":"quarterly"}'`、60、120 同结构，命名 `q20`、`q60`、`q120`。
   固定共同最长预热和起点；原预热不足仅可将原 Discovery 开头用作计算，不改变切分、不跨入留出。
   `prajna-discovery etf compare "${saved[@]}" --run q20 q60 q120` 仅读取同周期、同成本和同对照的结果。
+- 分开核对策略、基准和买持的 `valuation_issues`、持仓、信号依赖及 `share_changes`。拆并按登记持仓、
+  公告比例和零碎份额规则在生效日处理，不算交易。查看 `equity_curve` 中的 `valuation_flags`；
+  对照 `risk_windows` 说明每个风险窗口的实际报价、停牌天数和最长连续停牌，不能跳日凑样本。
+  缺证仅限制受影响的结果；组合未完整时保留可用账户，不作完整收益比较。只比较同一事件证据及估值口径。
 - 从私有报告的 `equity_curve`、`metrics`、`fills`、`signals`、`order_attempts` 给出净值、价格收益、
   回撤、波动、成本、成交和未完成原因，说明相对基准和买持的差异。退出码 3 的缺口、失败和部分结果一并展示，
   不只选赢家；退出码 2 表示受阻。缺数不补零。仅 Discovery，不转正式 Validation、Shadow 或交易。
