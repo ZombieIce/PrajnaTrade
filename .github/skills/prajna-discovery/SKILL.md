@@ -340,6 +340,11 @@ skip isolation or change a frozen lock to fix a timeout. See the
 命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
 
 1. **先恢复。** “用之前下载的三 ETF 行情继续研究永久组合”：要查旧结果先用下方 `resume`；
+   若在普通项目的新会话，从已安装的 `prajna-setup locate-etf --asset-count 5`（按请求改数量或用 `--symbols`）开始。
+   只检查已指定工作区、当前安装所属登记，或私人集合（默认 `~/.prajna-etf`，可由操作者配置 `PRAJNA_ETF_WORKSPACES_DIR`）；
+   不扫描全盘。唯一时直接按返回的 `resume_argv` 在匹配安装版复读；多解展示可辨别候选让用户选择；缺权/证据不全则报告。
+   `trials` 来自原始回执：按 `package`、`parameters.weights`（含零权重和 CASH）、基准、费用与冻结区间核对。
+   资产池中有五只不等于五只各 20%；基准是否含 CASH 也不是候选权重，勿根据导出文件、收益率、时间排序或模板反推。
    要继续试验则用 `preview`。唯一匹配时无需预填授权、版本、周期或名称，也不重新下载。
    有歧义只问研究名称、标的或区间，用 `--symbols` 或 `--name` 缩小范围，不猜最新。
    普通同篮子续研时，原许可自然到期仍须有同范围现权和可核实的原切分。旧报告不改绑。

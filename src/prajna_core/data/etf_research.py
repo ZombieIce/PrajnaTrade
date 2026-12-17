@@ -249,10 +249,13 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
         else:
             directory = reports.trial_path(roots, cycle, "index").parent
             names = sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
-            for run in names:
-                reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
+            from prajna_core.data.etf_trial_identity import recorded_identity
+
+            trials = [recorded_identity(reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint))
+                      for run in names]
             report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
-                      "name": name, "cycle_id": cycle, "runs": names}
+                      "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
+                      "history_status": "verified_receipts" if trials else "no_recorded_trials"}
         raw = canonical_json(report)
         view.checkpoint()
         print(raw)
@@ -311,7 +314,8 @@ def _recover(roots, args):
     if not matches:
         raise TrialError("No matching authorized frozen ETF study. Check local permissions and original version.")
     if len(matches) != 1:
-        raise TrialError("Multiple matching ETF studies. Choose a study by name or narrow the basket.")
+        labels = sorted({f"{name} (cycle {cycle})" if cycle else name for _, name, cycle, _ in matches})
+        raise TrialError("Multiple matching ETF studies. Choose a name/cycle or narrow the basket: " + "; ".join(labels))
     args.research_grant, args.name, args.cycle, original = matches[0]
     if not restoring:
         # Pass only an existing binding's proof through the ordinary
