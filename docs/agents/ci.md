@@ -206,8 +206,9 @@ Pause affected merges. For unknown impact pause all merges relying on
 that baseline. Prioritize a reviewed repair and a full regression.
 Independent development can continue.
 High risk and formal candidates require independent Standards and Spec
-reviews on the same SHA. Apply [W7](review-acceptance.md) for #317 after
-#247 and #297. The remaining user decisions are #273 and #316.
+reviews on the same SHA. Apply [W7](review-acceptance.md) per version.
+M1 and M2 belong to #414, M3 to #273 and M4 to #316. Preserve the #247
+and #297 decisions. No change to CI selection or required checks.
 
 ## Integration rollout history and rollback
 

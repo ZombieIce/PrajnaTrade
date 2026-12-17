@@ -68,45 +68,28 @@ Research Preview and M2 Stable candidate. Engineering evidence and each
 human verdict are distinct; M1 is not a prerequisite for P0 engineering
 delivery or independent later work. Retain the original #247/#297 verdicts.
 
-## Historical #218 restoration only
+## Version roadmap and native dependencies
 
-The following schedule and W1 exercise describe the original release, **not**
-the current queue. Consult them only to reconstruct that delivery.
+Start at [#218](https://github.com/ZombieIce/PrajnaTrade/issues/218). Check
+both directions of each native edge, the target SHA, open PRs and Dot's
+ownership records. Resolve conflicts before dispatch. Version names describe
+delivery scope and priority. They do not assign work or authorize release.
 
-1. Read the current [product scope](https://github.com/ZombieIce/PrajnaTrade/issues/218),
-   [delivery rules](https://github.com/ZombieIce/PrajnaTrade/issues/350) and
-   [first ETF PR](https://github.com/ZombieIce/PrajnaTrade/pull/317).
-   Check remote heads, actual merges, pending owners and user decisions.
-   Leave the #331 and #335 experiments untouched.
-2. Read the direct sub-issues of #218 and both directions of their native
-   dependencies using [GitHub](issue-tracker.md). Check all pages, reciprocity,
-   missing edges and cycles. The 2026-12-16 plan has eight capabilities
-   and four human decisions. Check the current plan on GitHub before dispatch.
-   Old tickets retain evidence. Superseded closures, old edges and approvals
-   cannot establish readiness. Keep #350 and CI experiments outside this graph.
-3. Track each capability once. Separate implementation, installed tests,
-   private real checks, network acquisition, blockers and user decisions.
-   Check actual permission and scope before work. Preserve unknowns.
+| Version | Engineering prerequisites | Human decision |
+|---|---|---|
+| V1.0 ETF | #415, #416 and #417 can proceed independently. #418 requires #417. | M1 on #414 covers #415. M2 on #414 combines #416, #417 and #418. |
+| V1.1 factors | #393 feeds #394. Reuse the existing ETF execution path. | M3 on #273 after #394 covers factor research and rotation. |
+| V1.2 main board | Schedule #397 later, independently of #418. #398 requires #394 and #397. | M4 on #316 after #398 covers main-board additions only. |
 
-| Capability | Required before delivery |
-|---|---|
-| #391 ETF data, updates and reuse | Start here |
-| #392 Price threshold strategy | #391 |
-| #393 Single-asset factors | #391 |
-| #394 Cross-asset research and portfolios | #393 |
-| #395 Out-of-sample validation | #297 |
-| #396 Shadow accounts | #395 |
-| #397 Main-board history and any necessary purchase | #396 |
-| #398 Historical stock selection and small caps | #394 and #397 |
+For #417, use compatible frozen interfaces and synthetic tests until separately
+authorized for the exact real candidate. Recheck candidates using new #416
+income rules on that version. Admission and forward account activation require
+separate user decisions. Paid data requires separate authorization.
 
-Only the user decides the four experiences, in this order.
-
-| Experience | Required before the user trial |
-|---|---|
-| #247 Real ETF download and reuse | #391 |
-| #297 Threshold strategy vs monthly equal weights | #247 and #392 |
-| #273 Single-asset and cross-asset research | #297 and #394 |
-| #316 Full lifecycle and historical main-board research | #273 and #398, plus final checks recorded on #218 |
+M3 approval does not gate M4. Neither gates V1.0. Preserve the verdicts on
+#247 and #297. The #395 and #396 scopes moved to #417 and #418. A closed
+historical ticket alone proves no new capability. Record actual evidence and
+open gaps on the relevant issue, without repeating unaffected user trials.
 
 The capability owner proves the product behavior before the associated
 trial. Do not require the user's later verdict to finish that capability.
@@ -163,5 +146,5 @@ from any intermediate integration branches. Keep private artifacts local.
   required checks intact. Record readiness or the precise blocked step.
   Only close a capability after all applicable checks and real-data
   requirements pass. Never close a human decision automatically.
-- Apply [W7](review-acceptance.md) for first integration and final project
-  clearance. Preserve permission boundaries for Validation and Shadow.
+- Apply [W7](review-acceptance.md) for each version’s release decision.
+  Preserve permission boundaries for Validation and Shadow.

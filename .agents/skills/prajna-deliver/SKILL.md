@@ -11,10 +11,14 @@ description: "Coordinate PrajnaTrade engineering delivery or resume it from a mi
 主 Agent 只向 Dot 交付执行目标，只读核对状态和证据，作最终技术裁决。
 Dot 是唯一执行协调方，负责第 2、3 步。子 Agent 只执行已核实的任务单，不继承上级权限。
 
-## ETF 稳定版交付
+## 按版本恢复交付
+
+先查 [#218 路线图](https://github.com/ZombieIce/PrajnaTrade/issues/218)与[现行依赖](../../../docs/agents/delivery.md#version-roadmap-and-native-dependencies)。V1.0 优先。V1.1 由 #393 到 #394，M3 在 #273 验因子。V1.2 后置，#397 无需等待 #418，#394 与 #397 交付后接 #398，M4 在 #316 只验主板。排期不授予执行权限。
+
+### V1.0 ETF 稳定版交付
 
 - 先查 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 和当批责任票。
-  #415 是 P0 Research Preview，目标 1–2 份短 PR 直达 main；#416–418 另行派单。
+  #415、#416、#417 工程可独立领取，#418 依赖 #417。正式验证、账户准入及启动另核用户授权。
   #218 的原体验安排与已有裁决留作历史证据，不套用原调度图。#350 的工程分工仍有效。
 - M1 研究预览、M2 稳定候选由用户分别在 #414 裁决。工程验收与体验分列；
   合成样例不替代真实产品验证，工程通过也不代签。按[验收证据](../../../docs/agents/review-acceptance.md)

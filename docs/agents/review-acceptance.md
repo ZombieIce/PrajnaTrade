@@ -1,7 +1,7 @@
 # Review and acceptance record
 
 Keep the record on the PR and capability issue. Reference #218 for the
-overall audit and #317 for the first ETF candidate. Reuse evidence links.
+version roadmap and #414 for ETF acceptance. Reuse evidence links.
 
 ```text
 Refs / capability / scope + data_kind / highest risk and why:
@@ -70,8 +70,10 @@ The user works independently in a clean workspace.
 | Storage, recovery and reuse | Authorized real private version. Check an offline read, zero-transfer hit and actual gap-only update. |
 | #247 data | Real 511260, 513300 and 518880 daily series, stable Build and one 70/30 split. Reveal only the held-out boundary. |
 | #297 strategy | Same real Discovery window for 5%, 10%, 15%, 20% and monthly equal weights. Explain orders, costs, partial fills and drawdowns. |
-| #273 factors | Real single-asset and multi-asset samples, aligned histories, independently mature labels and sample losses. |
-| #316 lifecycle | Separately authorized real held-out input, actual account records and receipts, real historical main-board universe and multi-day research. Distinguish replay from actual forward observations. |
+| M1 · #414 | Real ETF allocation, expanded basket and new-session recovery with external Python. Retain passed scenarios and verify outstanding ones. |
+| M2 · #414 | Full report, separately authorized real holdout and admitted simulation. Distinguish historical catch-up from actual forward observations. |
+| M3 · #273 factors | Real single-asset and multi-asset samples, aligned histories, independently mature labels and sample losses. |
+| M4 · #316 main board | Authorized historical universe, membership and capital as of each decision, multi-day cross-section and small-cap strategy. Test only new market adaptations. |
 | Unit, integration, CI, exceptional cases and isolation | Synthetic fixtures and fault injection can prove behavior only. Never substitute them for any real claim. |
 
 Use public daily prices for private exploration within the source's
@@ -81,8 +83,10 @@ or full revision history is unavailable. Keep Shanghai D 15:31 signal
 and next trading day open execution distinct from the actual receipt
 clock. Preserve actual collection times, gaps and known late or invalid
 observations. Reject future leakage. Never backdate or silently fill
-missing real rows with synthetic data. L3 does not qualify a system
-replay, Validation or Shadow. Use #218 F9 for those decisions.
+missing real rows with synthetic data. L3 Discovery alone grants no replay, Validation or Shadow rights.
+#417 specifies a separately authorized ordinary validation mode with explicit
+assumptions. Require an implemented entry before using it. Preserve strict
+evidence requirements for strict validation and actual clocks for forward use.
 
 Record unavailable inputs and missing permissions as pending for the
 affected result. Real acceptance requires real inputs even when a
@@ -113,22 +117,13 @@ hosted CI, issues, PRs, attachments and Agent conversations allow only
 redacted aggregates and opaque references for private evidence, never raw
 market data, rows, caches, paths, raw logs or credentials.
 
-## W7 · First integration and final clearance
+## W7 · Release decisions by version
 
-Keep #317 in Draft until #247 and #297 pass, the user accepts the exact
-candidate and explicitly authorizes both Ready and merge.
-Independently check the entire diff against current
-main, regressions, isolation of unfinished work, rollback and historical
-closing directives including 9162af92c. Require both axes and full CI.
-For every changed candidate repeat both independent reviews and full CI,
-retest affected behavior and confirm the user's approval for that candidate.
-Verify the actual merge tree and main regression. Publishing requires
-separate explicit permission.
-
-For final clearance record an independent two-axis review on #218 covering
-the entire diff from pre-ETF main
-`4d9a6f36a144ab1498a11dca634980b1d1b4e756` through the final candidate,
-all A–I evidence and the continuing validity of #247, #297 and #273.
-Repeat the final review and #316 if the final candidate changes.
-Only the user can clear #316. Reconcile the actual deliveries to main
-before closing #218.
+Use the [version roadmap](delivery.md#version-roadmap-and-native-dependencies).
+#317 is historical. On the actual release candidate check the complete version
+diff, isolation, rollback, outstanding work and unintended issue closures.
+Record independent Standards and Spec reviews on the same SHA, full CI,
+real evidence and the user's decision for the relevant milestone. Repeat
+candidate review when the candidate changes and repeat affected user checks.
+Verify the landed tree and main regression. Require separate authorization
+for publication. No other version's final sign-off is required.

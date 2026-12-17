@@ -2,7 +2,7 @@
 
 本文回答三个问题：**现在能做什么？从哪个入口开始？要完成新的研究还差哪一步？** 以已合入 main 的实现为准。研究工作区可能固定在旧版，先用 `prajna-setup verify` 核对安装版本。
 
-首轮盘点基线为 [affe51b0](https://github.com/ZombieIce/PrajnaTrade/commit/affe51b01362fcd1aee7c00e4b8a36ab234b6aaf)（2026-12-17）。文末按合入记录维护。这里只记录产品能力与证据边界。ETF 稳定版见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414)，[#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) 保留历史结论，命令细节见各节链接。本清单不授予取数、验证、账户或发布权限。
+首轮盘点基线为 [affe51b0](https://github.com/ZombieIce/PrajnaTrade/commit/affe51b01362fcd1aee7c00e4b8a36ab234b6aaf)（2026-12-17）。文末按合入记录维护。这里只记录产品能力与证据边界。ETF 稳定版见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414)，[#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) 管理[分版本交付](agents/delivery.md#version-roadmap-and-native-dependencies)并保留历史结论，命令细节见各节链接。本清单不授予取数、验证、账户或发布权限。
 
 ## 1. 从研究问题选入口
 
@@ -102,7 +102,7 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | 风险和缺口 | 逐账户查估值标记、折算和信号依赖。按原日历统计风险窗口有效报价和连续停牌；缺证或样本不足的受影响结果不能当成完整比较 |
 | 比较、恢复 | `etf compare` 仅读取同周期、同计分区间、同成本、同对照及同估值和事件口径的命名试验，列出收益差和失败。用 `etf resume` 在现权内查回原净值、回撤、波动、订单和成交，不运行当前 Python、不重切、不覆盖历史结果 |
 
-[合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
+[合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)。M1①② 用户已通过，M1③ 以用户复验记录为准。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
 
 M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
 
@@ -147,6 +147,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 
 | 合入索引 | 对功能清单的影响 |
 |---|---|
+| [#218 路线图](https://github.com/ZombieIce/PrajnaTrade/issues/218) | 功能无变化。V1.0 ETF、V1.1 因子、V1.2 主板各自验收。#417 工程可并行，正式验证仍需授权。 |
 | [#317](https://github.com/ZombieIce/PrajnaTrade/pull/317) | 首版三 ETF 数据、固定周期、阈值研究和相关工程能力 |
 | [#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) | 增加独立单 ETF 动量及时间序列诊断 |
 | [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |
