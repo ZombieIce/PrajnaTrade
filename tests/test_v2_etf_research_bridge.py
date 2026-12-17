@@ -80,7 +80,8 @@ def _audited_operator(tmp_path, *, raw=False):
         script.write(DENIED_ACCESS_AUDIT)
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
-               blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False):
+               blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False,
+               timeout_seconds=60):
         entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
@@ -94,7 +95,7 @@ def _audited_operator(tmp_path, *, raw=False):
         current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
         run = subprocess.run(
             [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
-            cwd=workspace, env=current, capture_output=True, text=True, timeout=60,
+            cwd=workspace, env=current, capture_output=True, text=True, timeout=timeout_seconds,
         )
         if raw:
             return run  # The caller owns exit-status and non-JSON output assertions.

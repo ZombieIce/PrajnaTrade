@@ -80,12 +80,16 @@ before considering the receipt valid; two identical errors are not evidence.
 Resume reads a receipt and must not run current Python. Without the original
 source, keep the receipt readable but do not substitute new Python for replay.
 
-An opt-in cold diagnostic is also available (`-k preview_run_and_restore`
-in the same installed test module, always with a **new** scratch). In the
+Two opt-in diagnostics use the same test module and require a **new** scratch.
+Select `-k 'preview_run_and_restore and prepared'` for an offline prepared
+environment, or `-k 'preview_run_and_restore and cold'` for the cold diagnostic.
+The prepared path also exercises reporting and a fresh variant after a
+legacy workspace upgrade without asking for a replacement grant. In the
 development-machine check the existing 60-second CLI test timeout was
 reached on a cold run, including dependency verification and loading native
 modules in the isolated worker. On an already prepared synthetic environment,
 the same candidate completed, produced simulated fills, and restored an
 identical report even after moving its external source; a new preview then
 refused to run. Cold timing remains an open performance observation; this is
-not a new CI gate and no timeout/permission/production code was changed.
+not a new CI gate. The prepared diagnostic allows a longer outer process
+deadline on busy Macs without changing the default test or worker timeout.
