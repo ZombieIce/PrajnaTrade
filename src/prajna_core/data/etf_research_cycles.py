@@ -208,7 +208,12 @@ def _projection_plan(access, authorization, schedule, *, coverage=None):
 
 def _current_projection(access, record, *, coverage=None):
     access.checkpoint()
-    expected = _projection_plan(access, record["authorization"], record, coverage=coverage)
+    # Coverage is an opt-in operator summary; ordinary lease-bound reads
+    # retain the original three-argument planning contract.
+    if coverage is None:
+        expected = _projection_plan(access, record["authorization"], record)
+    else:
+        expected = _projection_plan(access, record["authorization"], record, coverage=coverage)
     if record["frozen_id"] != expected["frozen_id"] or record["dev_snapshot_id"] != digest(expected):
         raise ResearchBuildError("ETF cycle projection differs from its frozen reference")
     # The reference is immutable metadata in the single atomic cycle record,
