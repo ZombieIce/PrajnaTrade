@@ -25,11 +25,74 @@ def _partitions(root, acquisitions, days):
     }
 
 
-def _validation(root, command, *args, allowed=(), code=0):
-    entry = Path(sys.executable).with_name("prajna-validation")
+_LEASE_AND_RUNTIME_AUDIT = """
+from fcntl import LOCK_EX, LOCK_NB, flock
+from prajna_core.governance.observed_store import ObservedStore
+from prajna_core.governance import cli
+from prajna_core.registry import IsolationUnavailable, RestrictedRunner
+
+if os.environ.get("PRAJNA_TEST_UNPROVEN_DISCOVERY_RUNTIME"):
+    from prajna_core.workspace import installed_runtime
+    def unavailable(*args):
+        raise ValueError("no installed source proof")
+    installed_runtime.validation_runtime_pin = unavailable
+
+if os.environ.get("PRAJNA_TEST_DENY_ISOLATION"):
+    def no_probe(self):
+        raise IsolationUnavailable("synthetic probe refusal")
+    RestrictedRunner.check_available = no_probe
+
+if changed := os.environ.get("PRAJNA_TEST_RUNTIME_CHANGE"):
+    original_bytes = Path.read_bytes
+    def changed_bytes(path):
+        original = original_bytes(path)
+        if path.as_posix().endswith("/" + changed):
+            return original + b"\n# changed runtime module\n"
+        return original
+    Path.read_bytes = changed_bytes
+
+if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
+    def revoker_cannot_enter(lock):
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            try:
+                flock(fd, LOCK_EX | LOCK_NB)
+            except BlockingIOError:
+                return
+            os._exit(88)
+        finally:
+            os.close(fd)
+    def check_leases():
+        revoker_cannot_enter(Path(lease_workspace) / ".prajna/etf-research/.writer.lock")
+        revoker_cannot_enter(Path(lease_workspace) / "PrajnaData/trusted_store/.writer.lock")
+    publish = ObservedStore.publish
+    def checked_publish(self, *args, **kw):
+        check_leases()
+        return publish(self, *args, **kw)
+    ObservedStore.publish = checked_publish
+    render = cli.daily_report_json
+    def checked_render(result):
+        check_leases()
+        return render(result)
+    cli.daily_report_json = checked_render
+"""
+
+
+def _validation(root, command, *args, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
+                program="prajna-validation", unproved=False):
+    entry = Path(sys.executable).with_name(program)
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
         hook.write(DENIED_ACCESS_AUDIT)
+        hook.write(_LEASE_AND_RUNTIME_AUDIT)
+    if unproved:
+        env["PRAJNA_TEST_UNPROVEN_DISCOVERY_RUNTIME"] = "1"
+    if deny_isolation:
+        env["PRAJNA_TEST_DENY_ISOLATION"] = "1"
+    if changed:
+        env["PRAJNA_TEST_RUNTIME_CHANGE"] = changed
+    if lease:
+        env["PRAJNA_TEST_LEASE_WORKSPACE"] = str(root)
     env.update(PRAJNA_TEST_DENIAL_LAKE=str(root / "PrajnaData" / "market_data"),
                PRAJNA_TEST_ALLOWED_PARTITIONS=",".join(sorted(allowed)))
     result = subprocess.run([entry, command, "--workspace", str(root), *args], env=env,
@@ -61,8 +124,19 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
     plan = operator("etf", "preview", *common, program="prajna-discovery", allowed=set())
     trial = operator("etf", "run", *common, "--run", "selection", "--preview-id", plan["preview_id"],
                      program="prajna-discovery", allowed=discovery_only)
-    frozen = operator("freeze", "--strategy", "portfolio", "--run", "selection", "--etf-cycle", cycle["cycle_id"],
-                      "--research-grant", grant, program="prajna-validation", allowed=discovery_only)
+    freeze_args = ("--strategy", "portfolio", "--run", "selection", "--etf-cycle", cycle["cycle_id"],
+                   "--research-grant", grant)
+    assert trial["validation_runtime_sha256"]
+    changed = _validation(tmp_path, "freeze", *freeze_args, changed="prajnatrade/lot_execution.py", code=2)
+    assert "original discovery installed runtime" in changed["error"].lower()
+    run = _validation(tmp_path, "etf", "run", *common[:2], "--warmup", "2", "--run", "no_proof",
+                      "--preview-id", operator("etf", "preview", *common[:2], "--warmup", "2",
+                                               program="prajna-discovery", allowed=set())["preview_id"],
+                      program="prajna-discovery", unproved=True, allowed=discovery_only)
+    assert run["status"] == "completed" and "validation_runtime_sha256" not in run
+    no_proof = (*freeze_args[:3], "no_proof", *freeze_args[4:])
+    assert "not verified" in _validation(tmp_path, "freeze", *no_proof, code=2)["error"]
+    frozen = _validation(tmp_path, "freeze", *freeze_args, allowed=discovery_only)
     assert frozen["status"] == "frozen"
     assert frozen["data_kind"] == "synthetic"
     assert frozen["cycle_id"] == trial["cycle_id"]
@@ -82,8 +156,6 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
     # A changed implementation cannot borrow the original sealed strategy ID.
     source = tmp_path / "PrajnaStrategies" / "portfolio" / "strategy" / "decision.py"
     source.write_bytes(source.read_bytes() + b"\n# changed bytes\n")
-    freeze_args = ("--strategy", "portfolio", "--run", "selection", "--etf-cycle", cycle["cycle_id"],
-                   "--research-grant", grant)
     rejected = _validation(tmp_path, "freeze", *freeze_args, allowed=discovery_only, code=2)
     assert "restore" in rejected["error"].lower()
     # A frozen run instead loads the sealed code, not the edited live package.
@@ -94,10 +166,10 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
     _validation(tmp_path, "run", *inputs, allowed=discovery_only, code=87)
     waiting = _validation(tmp_path, "history", "--candidate", identity)
     assert waiting["use_count"] == 1 and waiting["uses"][0]["status"] == "reserved"
-    accepted = _validation(tmp_path, "run", *inputs, allowed=all_scoped)
+    accepted = _validation(tmp_path, "run", *inputs, allowed=all_scoped, lease=True)
     assert accepted["status"] == "completed" and accepted["use_number"] == 1
     receipt = accepted["validation_receipt_id"]
-    report = _validation(tmp_path, "report", "--receipt", receipt)
+    report = _validation(tmp_path, "report", "--receipt", receipt, lease=True)
     assert report["scope"] == "validation" and report["evidence_grade"] == "L3"
     assert report["return_basis"] == "unadjusted_price_only"
     assert report["actual_source_observations"]
@@ -107,8 +179,12 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
         assert report[side]["metrics"]["complete_interval"]
         assert [p["date"] for p in report[side]["equity_curve"]] == frozen["scoring_sessions"]
         assert report[side]["fills"]
-    assert _validation(tmp_path, "run", *inputs) == accepted
-    assert _validation(tmp_path, "report", "--receipt", receipt) == report
+    # Saved evidence requires neither an isolation backend nor today's
+    # executable code. Cached reads do not open price partitions.
+    assert _validation(tmp_path, "run", *inputs, deny_isolation=True,
+                       changed="prajnatrade/lot_execution.py") == accepted
+    assert _validation(tmp_path, "report", "--receipt", receipt, deny_isolation=True,
+                       changed="prajna_core/data/etf_events.py") == report
     history = _validation(tmp_path, "history", "--candidate", identity)
     assert history["use_count"] == 1 and history["recorded_local_candidate_count"] == 1
     assert len(history["uses"][0]["attempts"]) == 2
@@ -122,6 +198,12 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(tmp_path, cap
 
     another = ("--candidate", identity, "--authorization-id", "repeat-use")
     _validation(tmp_path, "authorize", *another, "--confirm")
+    for module in ("prajna_core/data/etf_events.py", "prajnatrade/lot_execution.py",
+                   "prajna_core/registry/_worker.py"):
+        refused = _validation(tmp_path, "run", *another, changed=module, allowed=(), code=2)
+        assert "original pinned ETF workspace" in refused["error"]
+    isolated = _validation(tmp_path, "run", *another, deny_isolation=True, code=2)
+    assert isolated["stage"] == "strategy_preflight"
     assert _validation(tmp_path, "run", *another, code=3)["status"] == "warning"
     assert _validation(tmp_path, "history", "--candidate", identity)["use_count"] == 1
 

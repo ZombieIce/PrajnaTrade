@@ -38,7 +38,11 @@ cycle, never the held-out market rows. It preserves a legitimately inherited
 boundary rather than recomputing 70/30. Restore the original package and
 compute environment if the Discovery identity no longer matches. Use the
 original existing `--compute-lock` if your current dependency set differs;
-never substitute a new identity.
+never substitute a new identity. Older native trials without recorded
+installed-runtime evidence remain readable in Discovery, but cannot be
+promoted; choose an already compatible run or, within the user's permissions,
+rerun the same Discovery configuration on the original cut instead of
+claiming that today's executable produced the historical receipt.
 
 ```bash
 prajna-validation freeze --strategy <strategy-id> --run <exact-run> --etf-cycle <cycle-id> --research-grant <original-grant> --mode ordinary

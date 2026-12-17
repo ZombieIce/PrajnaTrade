@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from prajna_core.adapters import legacy_v1
 from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
@@ -90,6 +91,10 @@ class ObservedStore:
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
                                   BEGIN SELECT RAISE(ABORT, 'Immutable Validation record'); END;""")
+
+    def serialized_use(self):
+        """Cross-process boundary shared by operator replay, disclosure and revocation."""
+        return legacy_v1.writer_lock(self.path.parent)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -266,6 +271,16 @@ class ObservedStore:
             db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
                        (authorization_id, receipt, canonical_json(report)))
         return self.report(receipt)
+
+    def cached_use_receipt(self, identity, authorization_id):
+        """Return an existing receipt without preflighting, charging or reopening market data."""
+        with closing(self.connect()) as db:
+            self._require_authorization(db, identity, authorization_id)
+            row = db.execute("""
+                SELECT receipt_id FROM reports JOIN uses USING(authorization_id)
+                WHERE authorization_id = ? AND candidate_digest = ?
+            """, (authorization_id, identity)).fetchone()
+        return row[0] if row else None
 
     def report_reference(self, receipt):
         """Read only the bindings; verify current source access before loading report bytes."""

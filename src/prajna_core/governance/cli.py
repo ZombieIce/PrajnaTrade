@@ -2,13 +2,21 @@
 
 import argparse
 import sqlite3
+from contextlib import contextmanager
 
 from prajna_core.contracts.schema import canonical_json
 from prajna_core.display import daily_report_json
 from prajna_core.registry import RunnerLimits
 from prajna_core.workspace import resolve_workspace
 
-from .native_etf import check_native_source, execute_native_etf, freeze_native_etf, is_native_etf
+from .native_etf import (
+    check_native_source,
+    check_native_use,
+    execute_native_etf,
+    freeze_native_etf,
+    is_native_etf,
+    native_report_lease,
+)
 from .observed_freeze import selected_candidate
 from .observed_store import ObservedStore
 from .observed_validation import validate
@@ -78,23 +86,25 @@ def main(argv=None):
             check_native_source(roots, bundle)
             result = store.authorize(args.candidate, args.authorization_id, confirm=True)
         elif args.command == "revoke-authorization":
-            result = store.revoke_authorization(args.authorization_id, confirm=args.confirm)
+            with store.serialized_use():
+                result = store.revoke_authorization(args.authorization_id, confirm=args.confirm)
         elif args.command == "history":
             result = store.history(args.candidate)
         elif args.command == "run":
             result = _run(roots, store, args)
         elif args.command == "report":
-            _report_access(roots, store, args.receipt)
-            result = store.report(args.receipt)
-        else:
-            if args.command == "admit":
-                _report_access(roots, store, args.receipt)
+            with _report_access(roots, store, args.receipt):
+                result = store.report(args.receipt)
+                print(daily_report_json(result))
+            return 0
+        elif args.command == "admit":
+            with _report_access(roots, store, args.receipt):
                 release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
                                       approved_by=args.approved_by, confirm=args.confirm)
-            else:
-                release = store.release(args.release)
             result = {"status": "approved_tracking", **release.to_json()}
-        print(daily_report_json(result) if args.command == "report" else canonical_json(result))
+        else:
+            result = {"status": "approved_tracking", **store.release(args.release).to_json()}
+        print(canonical_json(result))
         if result["status"] == "error":
             return 2
         return 3 if args.command == "run" and result["status"] in {"blocked", "warning"} else 0
@@ -103,12 +113,16 @@ def main(argv=None):
         return 2
 
 
+@contextmanager
 def _report_access(roots, store, receipt):
     identity, authorization = store.report_reference(receipt)
     bundle = store.bundle(identity)
-    if is_native_etf(bundle):
+    if not is_native_etf(bundle):
+        yield
+        return
+    with store.serialized_use(), native_report_lease(roots, bundle):
         store.require_authorization(identity, authorization)
-        check_native_source(roots, bundle)
+        yield
 
 
 def _run(roots, store, args):
@@ -123,8 +137,7 @@ def _run(roots, store, args):
     for key, use, bundle in inputs:
         if not is_native_etf(bundle):
             raise ValueError("An ETF Validation batch needs authorized native candidates only")
-        store.require_authorization(key, use)
-        check_native_source(roots, bundle)
+        check_native_use(roots, store, key, use, bundle)
     results = [execute_native_etf(roots, store, key, use, bundle, limits=limits,
                            acknowledge_overlap=args.acknowledge_overlap) for key, use, bundle in inputs]
     if len(results) == 1:

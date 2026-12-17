@@ -2,50 +2,31 @@
 
 import base64
 import re
-import sys
+from contextlib import contextmanager
 from dataclasses import replace
-from hashlib import sha256
-from importlib.resources import files
-from pathlib import Path
 
-from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.etf_events import share_events
 from prajna_core.data.etf_portfolio import portfolio_research_identity, run_validation_portfolio
 from prajna_core.data.etf_research_cycles import native_etf_operator_cycle
-from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
+from prajna_core.data.etf_research_grants import (
+    PORTFOLIO_DISCOVERY_FIELDS,
+    require_saved_report_grant,
+    research_grant_lock,
+)
 from prajna_core.data.etf_research_reports import restore, trial_path
 from prajna_core.registry import IsolationUnavailable, RestrictedRunner, RunnerLimits
 from prajna_core.registry.compute import prepare_environment
 from prajna_core.registry.packages import load_package, package_from_sources, strategies_root
 from prajna_core.registry.worker_protocol import WorkerLimitExceeded
-from prajna_core.workspace import read_workspace_state
-from prajna_core.workspace.setup import owner_workspace_reference, previous_overlap_owners
+from prajna_core.workspace.installed_runtime import validation_runtime_pin
+from prajna_core.workspace.setup import (
+    previous_overlap_owners,
+)
 
 from .observed_freeze import frozen_summary
 
 NATIVE_ETF_ENGINE = "prajna-native-etf-validation-v1"
-
-
-def _base_runtime(roots):
-    package = files("prajna_core")
-    # The workspace's registration alone cannot identify the running
-    # interpreter or the installed replay implementation.
-    runtime_modules = (
-        "governance/native_etf.py", "data/etf_portfolio.py", "data/etf_valuation.py",
-        "data/etf_threshold.py", "data/etf_threshold_model.py", "data/etf_research_cycles.py",
-        "adapters/observed_replay.py", "adapters/decision_runtime.py", "registry/runner.py",
-    )
-    runtime = {
-        "python": sys.version,
-        "interpreter": sha256(Path(sys.executable).read_bytes()).hexdigest(),
-        "modules": {name: sha256(package.joinpath(name).read_bytes()).hexdigest() for name in runtime_modules},
-    }
-    return {
-        "engine": NATIVE_ETF_ENGINE, "runtime_sha256": digest(runtime),
-        "revision": read_workspace_state(roots.root)["revision"],
-        "workspace_ref": owner_workspace_reference(roots),
-    }
 
 
 def _selected_package(roots, strategy, trial, projection, compute_lock):
@@ -94,6 +75,10 @@ def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=
                 or trial["frozen_development"] != meta["dev_calendar"]
                 or trial["warmup"] + trial["development"] != days or len(split["validation"]) < 2):
             raise ValueError("Select one completed price-only ETF Discovery trial with its original complete split")
+        runtime_pin = validation_runtime_pin(roots, meta["data_kind"])
+        if trial.get("validation_runtime_sha256") != digest(runtime_pin):
+            raise ValueError("Original Discovery installed runtime was not verified or has changed; "
+                             "select a compatible verified run on the same frozen cycle")
         projection = view.observations(**selection)
         projection["share_events"] = share_events(selection["symbols"], days, data_kind=meta["data_kind"])
         package, identity, lock = _selected_package(roots, strategy, trial, projection, compute_lock)
@@ -112,7 +97,8 @@ def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=
             },
         }
         runtime = {
-            **_base_runtime(roots), "data_kind": meta["data_kind"], "version_id": meta["version_id"],
+            "engine": NATIVE_ETF_ENGINE, **runtime_pin, "data_kind": meta["data_kind"],
+            "version_id": meta["version_id"],
             "cycle_id": cycle, "environment_lock": lock, "research_identity": trial["research_identity"],
             "manifest_digest": digest(package.manifest), "source_grant_fingerprint": digest(grant),
             "history_lineage": "known" if meta["data_kind"] == "synthetic"
@@ -147,10 +133,25 @@ def is_native_etf(bundle):
 
 def _source(roots, bundle):
     runtime = bundle["candidate"]["runtime_identity"]
-    if (_base_runtime(roots) != {key: runtime[key] for key in ("engine", "revision", "workspace_ref", "runtime_sha256")}
+    if (validation_runtime_pin(roots, runtime["data_kind"]) != {
+            key: runtime[key] for key in ("revision", "workspace_ref", "runtime_sha256")
+        }
             or digest(bundle["discovery_grant"]) != runtime["source_grant_fingerprint"]):
         raise ValueError("Restore the original pinned ETF workspace before Validation")
     return native_etf_operator_cycle(roots, runtime["cycle_id"], bundle["discovery_grant"])
+
+
+@contextmanager
+def native_report_lease(roots, bundle):
+    """Keep original source custody current through disclosure, without replay or runtime checks."""
+    runtime = bundle["candidate"]["runtime_identity"]
+    grant = bundle["discovery_grant"]
+    if digest(grant) != runtime["source_grant_fingerprint"]:
+        raise ValueError("ETF Validation report lost its original source binding")
+    with research_grant_lock(roots):
+        require_saved_report_grant(roots, grant, runtime["workspace_ref"])
+        yield
+        require_saved_report_grant(roots, grant, runtime["workspace_ref"])
 
 
 def _restore(roots, bundle):
@@ -167,19 +168,32 @@ def _restore(roots, bundle):
     return package
 
 
+def _check_source_pin(operator, bundle):
+    if operator.reference() != bundle["native_split"]:
+        raise ValueError("The original ETF boundary has changed")
+    view = operator.discovery
+    meta = view.metadata
+    view.evidence(symbols=meta["selection"]["symbols"], fields=PORTFOLIO_DISCOVERY_FIELDS,
+                  start=(meta["warmup"] + meta["dev_calendar"])[0], end=meta["dev_calendar"][-1])
+    view.checkpoint()
+
+
 def check_native_source(roots, bundle):
-    """Verify source and exact pins before recording authorization or its first use."""
+    """Verify source and exact pins before recording a new authorization."""
     with _source(roots, bundle) as operator:
-        if operator.reference() != bundle["native_split"]:
-            raise ValueError("The original ETF boundary has changed")
-        view = operator.discovery
-        view.evidence(symbols=view.metadata["selection"]["symbols"], fields=PORTFOLIO_DISCOVERY_FIELDS,
-                      start=(view.metadata["warmup"] + view.metadata["dev_calendar"])[0],
-                      end=view.metadata["dev_calendar"][-1])
-        view.checkpoint()
+        _check_source_pin(operator, bundle)
 
 
-def native_result(roots, bundle, authorization_id, checkpoint, *, limits=None):
+def check_native_use(roots, store, identity, authorization, bundle):
+    """Batch preflight: a finished use needs custody, not an executable runtime."""
+    if store.cached_use_receipt(identity, authorization):
+        with native_report_lease(roots, bundle):
+            store.require_authorization(identity, authorization)
+    else:
+        check_native_source(roots, bundle)
+
+
+def native_result(roots, bundle, authorization_id, operator, checkpoint, *, limits=None):
     """Produce only an operator-side report. The restricted worker sees normal daily point-in-time inputs."""
     summary = frozen_summary(bundle)
     if summary["execution_rules"]["validation_mode"] == "strict":
@@ -191,17 +205,16 @@ def native_result(roots, bundle, authorization_id, checkpoint, *, limits=None):
     package = _restore(roots, bundle)
     runner = RestrictedRunner(replace(RunnerLimits.compute_defaults() if package.environment else RunnerLimits(),
                                       **(limits or {})))
-    with _source(roots, bundle) as operator:
-        view = operator.discovery
-        projection = operator.observations(bundle["native_split"], operator_checkpoint=checkpoint)
-        days = projection["warmup"] + projection["dev_calendar"]
-        projection["share_events"] = share_events(projection["selection"]["symbols"], days,
-                                                 data_kind=projection["data_kind"])
-        trial = run_validation_portfolio(projection, package, summary["parameters"], options=summary["cost_rules"],
-                                         checkpoint=lambda: (checkpoint(), view.checkpoint()),
-                                         include_cash=summary["execution_rules"]["include_cash"], runner=runner)
-        checkpoint()
-        view.checkpoint()
+    view = operator.discovery
+    projection = operator.observations(bundle["native_split"], operator_checkpoint=checkpoint)
+    days = projection["warmup"] + projection["dev_calendar"]
+    projection["share_events"] = share_events(projection["selection"]["symbols"], days,
+                                             data_kind=projection["data_kind"])
+    trial = run_validation_portfolio(projection, package, summary["parameters"], options=summary["cost_rules"],
+                                     checkpoint=lambda: (checkpoint(), view.checkpoint()),
+                                     include_cash=summary["execution_rules"]["include_cash"], runner=runner)
+    checkpoint()
+    view.checkpoint()
     scoring = summary["scoring_sessions"]
     for name in ("candidate", "benchmark", "buy_hold"):
         account = trial[name]
@@ -232,46 +245,57 @@ def native_result(roots, bundle, authorization_id, checkpoint, *, limits=None):
     }
 
 
+def _reference_report(report):
+    return {key: report[key] for key in (
+        "status", "scope", "data_kind", "candidate_digest", "strategy_id", "variant", "cycle_id",
+        "authorization_id", "validation_receipt_id", "report_id", "reason", "use_number", "warnings",
+    ) if key in report}
+
+
+def _cached_result(roots, store, identity, authorization, bundle):
+    saved = store.cached_use_receipt(identity, authorization)
+    if saved is None:
+        return None
+    with native_report_lease(roots, bundle):
+        return _reference_report(store.report(saved))
+
+
 def execute_native_etf(roots, store, identity, authorization, bundle, *, limits, acknowledge_overlap):
-    """Reserve and publish exactly one protected use, or restore its receipt."""
+    """Reserve and publish exactly one protected use, or restore its existing receipt."""
     def checkpoint():
         store.require_authorization(identity, authorization)
 
-    summary = bundle["candidate"]
-    # Serialize retries to the original use without duplicating a live replay
-    # or a completed publication. This lock is outside the market store.
-    with legacy_v1.writer_lock(store.path.parent):
-        checkpoint()
-        check_native_source(roots, bundle)
-        if summary["execution_rules"]["validation_mode"] != "strict":
-            try:
-                RestrictedRunner().check_available()
-            except IsolationUnavailable:
-                return {"status": "error", "stage": "strategy_preflight",
-                        "error": "Native ETF Validation requires OS strategy isolation"}
-        saved, usage = store.reserve(bundle, authorization, acknowledge_overlap=acknowledge_overlap)
-        if usage.get("status") == "warning":
-            return usage
-        if saved:
-            report = store.report(saved)
-        else:
+    # Serialize operator execution and revocation. Under this lock only the
+    # source lease can proceed to touch market data; the two locks are never
+    # acquired in the opposite order.
+    with store.serialized_use():
+        cached = _cached_result(roots, store, identity, authorization, bundle)
+        if cached is not None:
+            return cached
+        with _source(roots, bundle) as operator:
+            _check_source_pin(operator, bundle)
+            mode = bundle["candidate"]["execution_rules"]["validation_mode"]
+            if mode != "strict":
+                try:
+                    RestrictedRunner().check_available()
+                except IsolationUnavailable:
+                    return {"status": "error", "stage": "strategy_preflight",
+                            "error": "Native ETF Validation requires OS strategy isolation"}
+            _, usage = store.reserve(bundle, authorization, acknowledge_overlap=acknowledge_overlap)
+            if usage.get("status") == "warning":
+                return usage
             store.record_attempt(identity, authorization, "started")
             try:
-                report = native_result(roots, bundle, authorization, checkpoint, limits=limits)
+                report = native_result(roots, bundle, authorization, operator, checkpoint, limits=limits)
+                operator.discovery.checkpoint()
                 report = store.publish({**report, **usage}, require_authorization=True)
             except (ArithmeticError, LookupError, OSError, RuntimeError, TypeError, ValueError) as error:
-                # Revocation can interrupt the replay and must prevent publishing
-                # a receipt or disclosing a traceback that may contain pricing.
-                try:
-                    store.record_attempt(identity, authorization, "failed")
-                except ValueError:
-                    pass
+                # The restriction is still in force at the publication
+                # boundary. Do not emit the operator's underlying data error.
+                store.record_attempt(identity, authorization, "failed")
                 result = {"status": "error", "stage": "validation_execution", "use_retained": True,
                           "error": "Frozen ETF source or restricted replay failed; retry with the same authorization."}
                 if isinstance(error, WorkerLimitExceeded):
                     result["worker_limit"] = error.detail
                 return result
-        return {key: report[key] for key in (
-            "status", "scope", "data_kind", "candidate_digest", "strategy_id", "variant", "cycle_id",
-            "authorization_id", "validation_receipt_id", "report_id", "comparison", "reason", "use_number", "warnings",
-        ) if key in report}
+            return _reference_report(report)
