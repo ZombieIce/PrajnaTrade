@@ -100,7 +100,7 @@ def operator(tmp_path):
             return None
         report = json.loads(run.stdout)
         if code == 2:
-            if program == "prajna-data":
+            if program in {"prajna-data", "prajna-validation"}:
                 assert report["status"] == "error" and report["stage"] == options[0]
             else:
                 assert report["status"] == "blocked"
