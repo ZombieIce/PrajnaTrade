@@ -1,4 +1,4 @@
-"""Personal, owner-side three-ETF operations over native daily acquisitions."""
+"""Personal, owner-side ETF history operations over native daily acquisitions."""
 
 import fcntl
 import os
@@ -25,6 +25,7 @@ from prajna_core.data.market_versions import (
     read_daily_version_header,
     unreceipted_personal_acquisitions,
 )
+from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.storage import open_existing_directory
 
 FUNDS = ["511260", "513300", "518880"]
@@ -38,6 +39,8 @@ def add_options(command, once):
     command.allow_abbrev = False
     for flag in ("--start", "--end"):
         command.add_argument(flag, action=once, required=True, help="Inclusive Shanghai date, YYYY-MM-DD")
+    command.add_argument("--symbols", nargs="+", action=once,
+                         help="Authorized Shanghai/Shenzhen ETF codes; omit for the original three")
     mode = command.add_mutually_exclusive_group(required=True)
     for name in ("preview", "execute", "offline"):
         mode.add_argument("--" + name, dest="mode", action="store_const", const=name)
@@ -107,6 +110,8 @@ def history(roots, args):
         if args.mode != "offline":
             raise HistoryError("Select a pinned release only with --offline")
         sha256_text(args.version, "ETF version")
+    requested = getattr(args, "symbols", None)
+    symbols = selected_etf_symbols(FUNDS if requested is None else requested)
     validate_market_roots(roots)
     interval = DateRange(args.start, args.end)
     if date.fromisoformat(interval.end) >= datetime.now(legacy_v1.CN_TZ).date():
@@ -114,24 +119,25 @@ def history(roots, args):
     if args.mode != "preview" and not args.personal_research:
         raise HistoryError("Confirm permission for personal local research before acquiring or reading history")
     if args.mode != "execute" and replay is None:
-        return _sync(roots, args, interval)
+        return _sync(roots, args, interval, symbols)
     # Serialize diff + transfer on the same private lake across workspaces.
     # The ordinary writer lock is acquired independently by each publication.
     lock = open_existing_directory(market_lake(roots.data, create=args.mode == "execute"))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if replay is not None:
-            return _replay_precision(roots, interval, replay)
-        return _sync(roots, args, interval)
+            return _replay_precision(roots, interval, replay, symbols)
+        return _sync(roots, args, interval, symbols)
     finally:
         os.close(lock)
 
 
-def _inventory(roots, interval, *, recover):
+def _inventory(roots, interval, symbols, *, recover):
     versions, releases, listings, windows = {}, {}, {}, {}
     required, observed = {}, {}
     required_closed, closed = set(), {}
     expected, actual = set(), set()
+    selected_symbols = set(symbols)
     for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
         plan = receipt["plan"]
         if receipt["scope"] == "etf_calendar_closed_v1":
@@ -141,12 +147,17 @@ def _inventory(roots, interval, *, recover):
             continue
         if receipt["scope"] != "daily_acquisition":
             span = plan["interval"]
-            if span == interval.to_json():
+            if selected_symbols.isdisjoint(plan["etf_symbols"]):
+                continue
+            if plan["etf_symbols"] == symbols and span == interval.to_json():
                 releases[key] = set(plan["versions"])
             if span["end"] >= interval.start and span["start"] <= interval.end:
                 if interval.start <= span["start"] <= span["end"] <= interval.end:
                     required_closed.update(plan.get("closed_calendar_refs", []))
+                matching = {s["version_id"] for s in receipt["shards"] if not selected_symbols.isdisjoint(s["securities"])}
                 for ref in plan["field_references"]:
+                    if ref["version_id"] not in matching:
+                        continue
                     if required.setdefault(ref["receipt_id"], ref) != ref:
                         raise HistoryError("Conflicting ETF publication references")
             continue
@@ -154,6 +165,8 @@ def _inventory(roots, interval, *, recover):
             continue
         ref = {"receipt_id": key, "version_id": receipt["version_id"], "field_evidence_id": receipt["field_evidence_id"]}
         observed[key] = ref
+        if plan["codes"][0][3:] not in symbols:
+            continue
         bounds = plan["interval"]
         if bounds["end"] < interval.start or bounds["start"] > interval.end:
             continue
@@ -192,7 +205,7 @@ def _inventory(roots, interval, *, recover):
         if not personal_field_scope(plan, PERSONAL_ARCHIVE) or len(plan["codes"]) != 1:
             continue
         bounds = plan["interval"]
-        if bounds["end"] < interval.start or bounds["start"] > interval.end:
+        if plan["codes"][0][3:] not in symbols or bounds["end"] < interval.start or bounds["start"] > interval.end:
             continue
         pending = read_daily_version_header(roots.data, version)["acquisition"]
         if "precision_replay_of" in pending:
@@ -204,7 +217,7 @@ def _inventory(roots, interval, *, recover):
             raise HistoryError("Restore the previous private ETF acquisition before continuing")
         recovered = True
     if recovered:
-        return _inventory(roots, interval, recover=False)
+        return _inventory(roots, interval, symbols, recover=False)
     selected = {ref["version_id"] for ref in versions.values()}
     current = [key for key, refs in releases.items() if refs == selected]
     if len(current) > 1 or any({successors.get(v, v) for v in refs} != selected for refs in releases.values()):
@@ -245,10 +258,10 @@ def _parts(first, last, code):
         first = end + timedelta(days=1)
 
 
-def _missing(interval, versions, listings, absent, closed):
+def _missing(interval, versions, listings, absent, closed, symbols):
     for code, day in sorted(absent):
         yield {"start": day, "end": day, "symbols": [code]}
-    for code in FUNDS:
+    for code in symbols:
         cursor = date.fromisoformat(interval.start)
         if code in listings:
             earliest = min((start for s, start, _ in versions if s == code), default=listings[code])
@@ -263,9 +276,9 @@ def _missing(interval, versions, listings, absent, closed):
         yield from _parts(cursor, date.fromisoformat(interval.end), code)
 
 
-def _unverified_prefix(interval, versions, listings, closed):
+def _unverified_prefix(interval, versions, listings, closed, symbols):
     """Listing evidence exempts bars, never the independent exchange calendar."""
-    if len(listings) < len(FUNDS):
+    if len(listings) < len(symbols):
         return []
     cursor = date.fromisoformat(interval.start)
     stop = date.fromisoformat(min(listings.values()))
@@ -284,19 +297,19 @@ def _unverified_prefix(interval, versions, listings, closed):
     return gaps
 
 
-def _history_report(interval):
+def _history_report(interval, symbols):
     return {
-        "scope": "etf_history_v1", "data_kind": "real", "symbols": FUNDS,
+        "scope": "etf_history_v1", "data_kind": "real", "symbols": symbols,
         "interval": interval.to_json(), "requests": 0, "transfers": [], "source": "baostock-public-daily",
         "price_basis": "unadjusted", "formal_validation_eligible": False, "shadow_eligible": False,
     }
 
 
-def _replay_precision(roots, interval, predecessor):
-    prior = _read_release(roots, interval, predecessor)
+def _replay_precision(roots, interval, predecessor, symbols):
+    prior = _read_release(roots, interval, predecessor, symbols)
     plan = prior["plan"]
     if not prior["quarantined"]:
-        return _summary(_history_report(interval), prior)
+        return _summary(_history_report(interval, symbols), prior)
     # Check the entire request while holding the history lock, before a
     # later conflicting receipt could strand earlier unpublished shards.
     originals = plan["field_references"]
@@ -311,41 +324,44 @@ def _replay_precision(roots, interval, predecessor):
             ref = {k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")}
         refs.append(ref)
     if not changed:
-        return _summary(_history_report(interval), prior)
-    new = publish_personal_history(roots, refs, interval.start, interval.end, plan.get("closed_calendar_refs", ()))
-    return _summary(_history_report(interval), new)
+        return _summary(_history_report(interval, symbols), prior)
+    new = publish_personal_history(roots, refs, interval.start, interval.end, plan.get("closed_calendar_refs", ()),
+                                   symbols=symbols)
+    return _summary(_history_report(interval, symbols), new)
 
 
-def _read_release(roots, interval, version):
+def _read_release(roots, interval, version, symbols):
     return read_etf_handoff(
-        roots, version, symbols=FUNDS, start=interval.start, end=interval.end, expected_data_kind="real",
+        roots, version, symbols=symbols, start=interval.start, end=interval.end, expected_data_kind="real",
         archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE,
     )
 
 
-def _sync(roots, args, interval):
-    report = _history_report(interval)
+def _sync(roots, args, interval, symbols):
+    report = _history_report(interval, symbols)
     versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
     if not published and args.personal_research:
-        versions, published, listings, absent, closed = _inventory(roots, interval, recover=args.mode == "execute")
-    if not published and (prefix := _unverified_prefix(interval, versions, listings, closed)):
+        versions, published, listings, absent, closed = _inventory(roots, interval, symbols, recover=args.mode == "execute")
+    if not published and (prefix := _unverified_prefix(interval, versions, listings, closed, symbols)):
         return {**report, "status": "partial", "reason": "unverified_prelisting_calendar",
                 "missing_intervals": prefix}
     # Start with the latest period to learn actual listings from the approved
     # directory response. Do not fetch annual shards before a fund existed.
-    missing = [] if published else sorted(_missing(interval, versions, listings, absent, closed), key=lambda part: part["end"], reverse=True)
+    missing = [] if published else sorted(
+        _missing(interval, versions, listings, absent, closed, symbols), key=lambda part: part["end"], reverse=True,
+    )
     report["missing_intervals"] = missing
     if args.mode == "preview":
         return {**report, "status": "planned", "etf_handoff_version": published}
     if published:
-        return _summary(report, _read_release(roots, interval, published))
+        return _summary(report, _read_release(roots, interval, published, symbols))
     if not missing and not versions and closed:
         return {**report, "status": "partial", "reason": "no_open_session"}
     if args.mode == "offline":
         return {**report, "status": "partial", "reason": "missing_history" if missing else "pending_publication"}
     refs = list(versions.values())
     if refs and missing:
-        preflight_personal_shards(roots, refs, interval.start, interval.end)
+        preflight_personal_shards(roots, refs, interval.start, interval.end, symbols=symbols)
     for index, part in enumerate(missing):
         code, = part["symbols"]
         if code in listings and part["end"] < listings[code]:
@@ -375,4 +391,4 @@ def _sync(roots, args, interval):
         refs.append({k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")})
     if not refs:
         return {**report, "status": "partial", "reason": "no_open_session", "missing_intervals": []}
-    return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end, closed))
+    return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end, closed, symbols=symbols))
