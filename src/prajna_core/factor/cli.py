@@ -122,6 +122,11 @@ def main(argv=None):
                              help="Bind private single-ETF time-series diagnostics to this fit")
             etf.add_argument("--rolling-sessions", type=int)
             etf.add_argument("--rolling-min-pairs", type=int)
+            etf.add_argument("--stationarity", action="store_true",
+                             help="Bind the optional ADF/KPSS diagnostics backend to a synthetic ETF fit")
+            etf.add_argument("--event-spacing", type=int, help="Minimum reserved sessions between price breakout events")
+            etf.add_argument("--quantile-lookback", type=int, help="Past-only lookback in trading sessions")
+            etf.add_argument("--quantile-min-history", type=int, help="Minimum known past signals for quantile strata")
             etf.add_argument("--split-threshold", type=float, help="Required fixed split for volatility only (ratio)")
             etf.add_argument("--personal-research", action="store_true",
                              help="Only for real, private L3 price exploration")

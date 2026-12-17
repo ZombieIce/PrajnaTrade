@@ -69,8 +69,13 @@ For [extended study fixtures](../../../docs/contracts/factor-fixed.md#extended-s
 reuse the same entry with an allowed ETF built-in on a synthetic frozen
 cycle only. Require already scoped Volume evidence and declare the
 volatility split threshold before fitting. Price breakout is not a
-corporate event. An earlier authorized receipt can extend the causal
-signal prefix only; verify the later result by independent full replay.
+corporate event. Include history-only quartiles or the confirmed/spacing
+dedup event study, descriptive profile and autocorrelation. With
+`--diagnostics` report time-series/horizon contrasts and descriptive
+mature-pair regressions. `--stationarity` needs the locked optional
+backend and reports ADF/KPSS only on adequate contiguous numeric data.
+An earlier authorized receipt can extend only the causal signal prefix;
+verify the later result by independent full replay.
 
 For a [synthetic Discovery label comparison](../../../docs/contracts/factor-labels.md)
 use `labels --request JSON` with a Discovery-only calendar and explicit

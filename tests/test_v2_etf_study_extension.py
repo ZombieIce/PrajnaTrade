@@ -88,11 +88,13 @@ def test_returns_and_price_breakout_not_company_events(tmp_path, capsys, factor,
         assert report["signal_rule"] == {"rule": "price_breakout"}
 
 
-def test_incremental_cache_rematches_pending_windows_and_equals_independent_full(tmp_path, capsys, factor):
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_incremental_cache_rematches_pending_windows_and_equals_independent_full(tmp_path, capsys, factor, diagnostics):
     research, cycle = bind(tmp_path, capsys, closes={("513300", SESSIONS[3]): "9.9"})
     req = request(factor, cycle, days=2, name="etf_trend")
-    old = authorize(factor, req, research, end=SESSIONS[5])
-    new = authorize(factor, req, research)
+    study_options = (*req, "--diagnostics") if diagnostics else req
+    old = authorize(factor, study_options, research, end=SESSIONS[5])
+    new = authorize(factor, study_options, research)
     first = factor("study-etf", *req, "--grant", old["grant_id"])
     assert first["horizons"][0]["pending"] == 1
     run = ("study-etf", *req, "--grant", new["grant_id"])
@@ -101,6 +103,8 @@ def test_incremental_cache_rematches_pending_windows_and_equals_independent_full
     assert appended == independent
     assert appended["horizons"][0]["matched"] == 6 and appended["horizons"][0]["pending"] == 0
     assert appended["signal_cache_id"] != first["signal_cache_id"]
+    if diagnostics:
+        assert appended["horizons"][0]["diagnostics"]["effective_pairs"] == 6
     assert factor(*run, "--verify", independent["receipt_id"]) == independent
 
 
@@ -235,3 +239,134 @@ def test_revised_frozen_source_version_does_not_reuse_signal_prefix(tmp_path, ca
         denied = factor(*run, "--extend-from", early["grant_id"], "--prior-receipt", prior["receipt_id"], code=2)
     assert "same fit scope" in denied["error"]
     assert factor(*run)["horizons"][0]["selected_mean"] == pytest.approx(-1 / 11)
+
+
+def test_extended_returns_diagnostics_use_existing_mature_association_cohort(tmp_path, capsys, factor):
+    prices = {("513300", SESSIONS[i]): "9.9" if i % 2 else "9" for i in range(2, 10)}
+    research, cycle = bind(tmp_path, capsys, closes=prices)
+    req = request(factor, cycle, days=1, name="etf_returns")
+    fit = authorize(factor, (*req, "--diagnostics", "--rolling-sessions", "3", "--rolling-min-pairs", "3"), research)
+    run = ("study-etf", *req, "--grant", fit["grant_id"])
+    r = factor(*run)
+    assert r["schema"] == "etf-stat-report-v2"
+    one = r["horizons"][0]
+    # +10% is always followed by -1/11, vice versa.
+    assert one["diagnostics"]["full"]["pearson"]["value"] == pytest.approx(-1)
+    assert one["diagnostics"]["full"]["spearman"]["value"] == pytest.approx(-1)
+    assert one["diagnostics"]["effective_pairs"] == one["matched"] == 6
+    assert one["diagnostics"]["regression"]["slope"] == pytest.approx(-1)
+    assert one["diagnostics"]["regression"]["r_squared"] == pytest.approx(1)
+    assert one["diagnostics"]["rolling"]["windows"][-1]["regression"]["slope"] == pytest.approx(-1)
+    profile = r["factor_profile"]
+    assert profile["summary"]["observations"] == 7 and profile["summary"]["missing_rate"] == 0
+    assert profile["summary"]["mean"] == pytest.approx((4 * .1 - 3 / 11) / 7)
+    assert profile["summary"]["quantiles"]["0.50"] == pytest.approx(.1)
+    assert profile["autocorrelation"][0]["pairs"] == 6
+    assert profile["autocorrelation"][0]["value"] == pytest.approx(-1)
+    assert r["executable_open"]["value"] is None
+    assert factor(*run, "--verify", r["receipt_id"]) == r
+
+
+def test_strata_are_assigned_using_only_past_uncompacted_signals(tmp_path, capsys, factor):
+    prices = dict(zip((("513300", day) for day in SESSIONS[2:10]),
+                      ("9", "9", "9.1", "9", "9.2", "9.3", "9", "9.5"), strict=True))
+    research, cycle = bind(tmp_path, capsys, closes=prices)
+    req = request(factor, cycle, name="etf_returns")
+    fit = authorize(factor, (*req, "--quantile-lookback", "3", "--quantile-min-history", "3"), research)
+    result = factor("study-etf", *req, "--grant", fit["grant_id"])
+    strata = result["horizons"][0]["quantile_strata"]
+    # D6 exceeds all three prior returns; D7 is between Q1 and median;
+    # D8 is below Q1. D9's unobservable label is not assigned a return.
+    assert [group["pairs"] for group in strata["groups"]] == [1, 1, 0, 1]
+    assert [group["mean"] for group in strata["groups"]] == [
+        pytest.approx(.5 / 9), pytest.approx(-.3 / 9.3), None, pytest.approx(.1 / 9.2),
+    ]
+    assert strata["unassigned"] == {"insufficient_past_history": 3}
+    assert strata["top_minus_bottom"] == pytest.approx(.1 / 9.2 - .5 / 9)
+    assert strata["classified_pairs"] == 3
+
+
+def test_breakout_episode_dedup_and_spacing_happen_before_fit_labels(tmp_path, capsys, factor):
+    prices = dict(zip((("513300", day) for day in SESSIONS[2:10]),
+                      ("9", "9", "9.1", "9.2", "9", "9.5", "9.4", "9.8"), strict=True))
+    research, cycle = bind(tmp_path, capsys, closes=prices)
+    req = request(factor, cycle, name="etf_breakout")
+    fit = authorize(factor, (*req, "--event-spacing", "5"), research)
+    result = factor("study-etf", *req, "--grant", fit["grant_id"])
+    report = result["price_event_signals"]
+    assert report["selected_on_decision_axis"] == 2
+    assert report["ignored"] == {"continuing_episode": 1, "minimum_spacing": 1}
+    one = result["horizons"][0]
+    # The second distinct event is on the clipped last session.
+    assert one["price_events"]["paired"] == 1
+    assert one["price_events"]["mean"] == pytest.approx(.1 / 9.1)
+    assert one["price_events"]["event_minus_always_hold"] == pytest.approx(.1 / 9.1 - one["hold_mean"])
+    assert one["quantile_strata"] == {"reason": "binary_price_event"}
+
+
+def test_stationarity_extra_is_explicit_uses_contiguous_history_and_replays(tmp_path, capsys, factor):
+    from datetime import date, timedelta
+
+    from test_v2_etf_field_evidence import FUNDS
+    from test_v2_factor_fixed import EXPIRY
+    from test_v2_native_etf_cycles import cycle_args
+
+    record_workspace(tmp_path)
+    dates = [date(2024, 4, 1) + timedelta(days=i) for i in range(105)]
+    days = [d.isoformat() for d in dates if d.weekday() < 5]
+    # One status gap splits the sample. The longer suffix remains long
+    # enough for both tests; the missing session cannot be compacted away.
+    prices = {("513300", d): f"{9 + ((i * 37 + i * i * 11) % 101) / 100:.2f}" for i, d in enumerate(days)}
+    release, _ = synthetic_release(tmp_path, capsys, dates=dates, evidence_sessions=len(days), closes=prices,
+                                   claim_overrides={("513300", days[5], "suspended"): {"lower": "15:32:00"}})
+
+    def data(*cmd):
+        return data_report(tmp_path, capsys, *cmd)
+
+    selected = ("--symbols", *FUNDS, "--fields", "etf_close", "suspended", "--start", days[0], "--end", days[-1],
+                "--as-of", days[-1] + "T15:31:00+08:00")
+    research = data("authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+                    "--research-purpose", "historical_discovery", "--allow-l3", *selected, "--expires-at", EXPIRY)
+    key = research["grant_id"]
+    build = data("build-daily", "--cycle-reference", "--research-grant", key, *selected)
+    cycle = data(*cycle_args(build["build_id"], key))
+    req = request(factor, cycle, name="etf_returns")
+
+    def run(end):
+        fit = authorize(factor, (*req, "--stationarity"), key, end=end)
+        args = ("study-etf", *req, "--grant", fit["grant_id"])
+        return factor(*args), args
+
+    short, _ = run(cycle["development"][12])
+    assert short["factor_profile"]["stationarity"]["adf"]["reason"] == "insufficient_contiguous_history"
+    report, args = run(cycle["development"][-1])
+    stationarity = report["factor_profile"]["stationarity"]
+    settings = report["analysis_policy"]["stationarity"]
+    assert settings["backend"] == "statsmodels" and settings["version"] == "0.15.0"
+    assert settings["regression"] == "c"
+    assert stationarity["segment_sessions"] == report["development_sessions"] - 4
+    assert stationarity["segment_sessions"] < report["factor_profile"]["summary"]["observations"]
+    assert stationarity["adf"]["lag_sessions"] == 1 and stationarity["kpss"]["lag_sessions"] == 4
+    for method in ("adf", "kpss"):
+        assert stationarity[method]["reason"] is None and 0 <= stationarity[method]["p_value"] <= 1
+    assert factor(*args, "--verify", report["receipt_id"]) == report
+
+
+def test_stationarity_missing_optional_dependency_denies_fit_before_payload(tmp_path, capsys, factor, monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+
+    from test_v2_etf_builds import no_payload
+
+    from prajna_core.factor import etf_stationarity
+
+    research, cycle = bind(tmp_path, capsys)
+    req = request(factor, cycle, name="etf_returns")
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    with no_payload(monkeypatch):
+        monkeypatch.setattr(etf_stationarity, "version", missing)
+        rejected = authorize(factor, (*req, "--stationarity"), research, code=2)
+        assert "factor-diagnostics" in rejected["error"] and "grant_id" not in rejected
+        assert authorize(factor, req, research)["status"] == "authorized"

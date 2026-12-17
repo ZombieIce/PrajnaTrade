@@ -297,9 +297,7 @@ receipt. Neither diagnostics nor verification grants additional data rights.
 
 ### Extended single-ETF studies (engineering fixtures)
 
-These extensions report matched close windows only, not momentum's
-opt-in time-series diagnostics. The same installed commands also support
-the pinned ETF built-ins below on
+The same installed commands also support the pinned ETF built-ins below on
 an authorized **synthetic** native Discovery cycle. The real personal
 research lane above remains momentum-only. A real run of these additional
 families, including checks of source permissions and Volume evidence, is
@@ -321,6 +319,64 @@ separate means on the same matched windows as the hold and timing controls.
 Maintain the same statistical vs execution-label distinction. The
 price-volume operator requires `etf_volume` in the existing frozen scope;
 a fit does not add a missing field permission.
+
+Each extended fit pins its profile settings at authorization. The
+Development-only factor profile reports mean, population standard
+deviation, 5/25/50/75/95% linear quantiles, skew and excess kurtosis
+(population moment estimates, null with fewer than four observations
+or constant/undefined input), missingness and 1/5/20-session
+autocorrelations using only available pairs at exact session lags.
+Use `--diagnostics` and the same predeclared rolling settings as above
+to additionally report the 1/5/20-session time-series Pearson/Spearman,
+block uncertainty and fixed non-overlap contrast. Extended diagnostics
+also report ordinary univariate slope, intercept and R² on those same
+pairs, both full sample and rolling by **matured label exit**. These
+regressions have no IID p-values, are not predictive models and never
+enter the decision stream. Insufficient or constant pairs are null.
+
+For numeric factors, historical quartiles use the preceding 60 frozen
+Development session slots and at least 20 available signals by default.
+You can pin `--quantile-lookback` and `--quantile-min-history` at fit
+authorization (3 ≤ minimum ≤ lookback ≤ 252). Do not compact gaps,
+read D or the future to set cutoffs, or fit cutoffs to label outcomes.
+Equal-to-boundary observations go to the higher bucket, and coincident
+cuts leave the row unassigned. Counts, mean, top minus bottom and
+always-hold mean on the same classified cohort are descriptive.
+For breakout, the separate price-event report accepts a confirmed
+false-to-true transition on consecutive known signal sessions,
+de-duplicates a continuing episode and enforces a minimum gap between
+accepted events (default 5 sessions; `--event-spacing` 1–252). A missing
+signal breaks observation continuity; it does not create an event.
+Accepted events are determined before labels are attached, then
+compared on matured event windows with same-horizon unconditional hold.
+The ordinary true/false signal comparison remains separate. No
+corporate-announcement ingestion, dividend-event or statement events.
+
+Optional `--stationarity` requires an installed locked
+`prajnatrade[factor-diagnostics]` extra and authenticates the tested
+backend version before payload access. For a separate installed test or
+research environment use `uv sync --locked --extra factor-diagnostics`;
+do not rewrite an existing managed workspace. Both tests use the earliest
+of the longest contiguous finite segments, at least 40 sessions,
+constant-only regression, ADF one lag/no autolag and KPSS four lags.
+No gaps are stitched. Constant and discrete price-event flags do not
+produce inferential results. ADF's null is a unit root; KPSS's is
+level stationarity. They may disagree; no automatic verdict or
+transformation. For KPSS table bounds the p-value field comes with
+its bound direction. Insufficient or failed tests return a reason;
+an absent/mismatched backend rejects the request, not a stationarity
+result. The older momentum v1/v2 policies and receipts are unchanged.
+
+Dependency inventory: [statsmodels 0.15.0 (BSD-3-Clause)](https://pypi.org/project/statsmodels/0.15.0/),
+selected for its documented [pandas 3 compatibility](https://www.statsmodels.org/stable/release/),
+via [PyPI](https://pypi.org/) and `uv.lock` content hashes. Its added
+transitives are Patsy 1.0.3 (BSD-2-Clause), Formulaic 1.2.2 (MIT),
+Interface Meta 2.0.1 (MIT) and wrapt 2.5.2 (BSD-2-Clause);
+base and existing package versions are unchanged. The existing test
+extra includes the same pinned extra. No new backend is imported by
+the legacy startup path. See the original API contracts for
+[ADF](https://www.statsmodels.org/stable/generated/statsmodels.tsa.stattools.adfuller.html)
+and [KPSS](https://www.statsmodels.org/stable/generated/statsmodels.tsa.stattools.kpss.html).
 
 For a later cutoff within the **same frozen Development** using the same
 workspace, parent authority, version and study, obtain a separate fit grant.

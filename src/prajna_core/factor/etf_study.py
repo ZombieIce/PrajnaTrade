@@ -11,6 +11,7 @@ from prajna_core.factor import fixed
 from prajna_core.factor.alignment import Cell
 from prajna_core.factor.definitions import BUILTINS
 from prajna_core.factor.etf_diagnostics import describe, diagnostic_policy
+from prajna_core.factor.etf_study_profile import FactorProfile, profile_options, profile_policy
 from prajna_core.factor.expression import evaluate_projected_asset
 from prajna_core.factor.label_returns import LabelWindow
 from prajna_core.factor.registry import resume_study
@@ -37,7 +38,8 @@ def _signal_rule(name, threshold):
     return {"rule": "above", "threshold": 0.0}
 
 
-def _plan(roots, args, view, *, research, symbol, end, expiry, personal, threshold=None, diagnostics=None):
+def _plan(roots, args, view, *, research, symbol, end, expiry, personal, threshold=None, diagnostics=None,
+          profile_settings=None):
     meta = view.metadata
     selected, days = meta["selection"], meta["dev_calendar"]
     if (meta["purpose"] != "historical_discovery" or meta["clock"] != observed_signal_clock()
@@ -54,16 +56,16 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, thresho
     if name != _MOMENTUM and personal:
         raise ValueError("Extended ETF studies require a synthetic engineering cycle")
     rule = _signal_rule(name, threshold)
-    if rule is not None and diagnostics is not None:
-        raise ValueError("Time-series diagnostics are only supported for the pinned ETF momentum study")
     schema = "etf-momentum-fit-v1"
     versioned = {}
     if diagnostics is not None:
         schema = "etf-momentum-fit-v2"
         versioned["diagnostics_policy"] = diagnostics
     if rule is not None:
-        schema = "etf-stat-fit-v1"
-        versioned["signal_rule"] = rule
+        schema = "etf-stat-fit-v2" if diagnostics is not None else "etf-stat-fit-v1"
+        versioned.update(signal_rule=rule, analysis_policy=profile_policy(rule, **(profile_settings or {})))
+    elif any(value is not None for value in (profile_settings or {}).values()):
+        raise ValueError("Profile settings require an extended synthetic ETF study")
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     fields = sorted(inputs.keys() | set(_FIELDS))
     if not set(fields) <= set(selected["fields"]):
@@ -95,10 +97,13 @@ def authorize(roots, args):
     if not args.diagnostics and (args.rolling_sessions is not None or args.rolling_min_pairs is not None):
         raise ValueError("Rolling settings need explicit ETF diagnostics authorization")
     diagnostics = diagnostic_policy(args.rolling_sessions, args.rolling_min_pairs) if args.diagnostics else None
+    settings = {name: getattr(args, name) for name in ("event_spacing", "quantile_lookback", "quantile_min_history")}
+    if args.stationarity:
+        settings["stationarity_on"] = True
     with _access(roots, args, args.research_grant, args.expires_at, args.personal_research) as view:
         grant, *_ = _plan(roots, args, view, research=args.research_grant, symbol=args.symbol,
                          end=args.fit_session, expiry=args.expires_at, personal=args.personal_research,
-                         threshold=args.split_threshold, diagnostics=diagnostics)
+                         threshold=args.split_threshold, diagnostics=diagnostics, profile_settings=settings)
         key = fixed.record(roots, "etf_fits", grant, checkpoint=view.checkpoint)
         return {**grant, "grant_id": key, "status": "authorized"}
 
@@ -133,8 +138,10 @@ def _series(projection, resolved, prefix, history):
     return prefix + decisions[first_new - offset:], cells[start:], status[start:]
 
 
-def _window(horizon, decisions, cells, status, total, fit_at, rule, diagnostics, lookback):
+def _window(horizon, sample, total, fit_at, grant, profile):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
+    decisions, cells, status = sample
+    rule, diagnostics = grant.get("signal_rule"), grant.get("diagnostics_policy")
     positive, nonpositive, pairs = [], [], []
     losses = Counter()
     last = None
@@ -163,7 +170,7 @@ def _window(horizon, decisions, cells, status, total, fit_at, rule, diagnostics,
                         else row["value"] > (rule["threshold"] if rule else 0))
             sample = positive if selected else nonpositive
             sample.append(outcome["value"])
-            if diagnostics is not None:
+            if diagnostics is not None or profile is not None:
                 pairs.append((index, row["value"], outcome["value"]))
             overlapping += int(last is not None and index < last)
             last = exit_index
@@ -172,13 +179,17 @@ def _window(horizon, decisions, cells, status, total, fit_at, rule, diagnostics,
     groups = {yes: len(positive), no: len(nonpositive),
               f"{yes}_mean": fmean(positive) if positive else None,
               f"{no}_mean": fmean(nonpositive) if nonpositive else None}
+    lookback = grant["parameters"]["days"]
     study = {} if diagnostics is None else {
-        "diagnostics": describe(pairs, [row["session"] for row in decisions], horizon, lookback, diagnostics),
+        "diagnostics": describe(pairs, [row["session"] for row in decisions], horizon, lookback, diagnostics,
+                                regression=rule is not None),
     }
+    hold = fmean(positive + nonpositive) if matched else None
+    contrasts = {} if profile is None else profile.matched(pairs, hold)
     return {
-        **study, "kind": "statistical", "path": "close_close",
+        **study, **contrasts, "kind": "statistical", "path": "close_close",
         "sessions": horizon, "matched": matched, **groups,
-        "hold_mean": fmean(positive + nonpositive) if matched else None,
+        "hold_mean": hold,
         "timing_mean": fmean(positive + [0.0] * len(nonpositive)) if matched else None,
         "overlapping": overlapping, "pending": losses.pop("pending", 0), "clipped": losses.pop("clipped", 0),
         "losses": dict(losses),
@@ -218,7 +229,7 @@ def _prefix_fit(roots, view, grant, args):
 def _cached_prefix(roots, args, old, sessions, checkpoint):
     checkpoint()
     previous = fixed.lookup(roots, _report_group(args.extend_from, True), args.prior_receipt)
-    if previous["schema"] != "etf-stat-report-v1" or previous["grant_id"] != args.extend_from:
+    if previous["schema"] not in ("etf-stat-report-v1", "etf-stat-report-v2") or previous["grant_id"] != args.extend_from:
         raise ValueError("Earlier ETF report does not match this grant")
     checkpoint()
     packet = fixed.lookup(roots, _cache_group(args.extend_from), previous["signal_cache_id"])
@@ -245,14 +256,15 @@ def evaluate(roots, args):
         raise ValueError("ETF fit authorization mismatch")
     research, expiry, personal = saved["research_grant"], saved["expires_at"], saved["data_kind"] == "real"
     diagnostics = None
-    if saved["schema"] == "etf-momentum-fit-v2":
+    if saved["schema"] in ("etf-momentum-fit-v2", "etf-stat-fit-v2"):
         policy = saved["diagnostics_policy"]
         diagnostics = diagnostic_policy(policy["rolling_sessions"], policy["rolling_min_pairs"])
+    settings = profile_options(saved["analysis_policy"]) if "analysis_policy" in saved else None
     with _access(roots, args, research, expiry, personal) as view:
         threshold = saved["signal_rule"]["threshold"] if saved["factor"] == "etf_volatility" else None
         grant, resolved, history = _plan(roots, args, view, research=research, symbol=saved["symbol"],
                                 end=saved["fit_session"], expiry=expiry, personal=personal, threshold=threshold,
-                                         diagnostics=diagnostics)
+                                         diagnostics=diagnostics, profile_settings=settings)
         if digest(grant) != args.grant:
             raise ValueError("ETF fit authorization no longer matches this projection")
         rule = grant.get("signal_rule")
@@ -271,16 +283,17 @@ def evaluate(roots, args):
         # prefix signals is reused, not data authorization or label outcomes.
         projection = view.observations(**grant["selection"])
         checkpoint()
-        decisions, cells, status = _series(projection, resolved, prefix, history)
-        total = len(days)
+        sample = _series(projection, resolved, prefix, history)
+        decisions = sample[0]
         fit_at = package_instant(grant["fit_at"], "fit_at")
-        lookback = grant["parameters"]["days"]
-        horizons = [_window(h, decisions, cells, status, total, fit_at, rule, diagnostics, lookback) for h in _HORIZONS]
+        profile = FactorProfile(decisions, grant["analysis_policy"]) if rule is not None else None
+        horizons = [_window(h, sample, len(days), fit_at, grant, profile) for h in _HORIZONS]
         schema = "etf-momentum-report-v2" if diagnostics is not None else "etf-momentum-report-v1"
         if rule is not None:
-            schema = "etf-stat-report-v1"
+            schema = "etf-stat-report-v2" if diagnostics is not None else "etf-stat-report-v1"
+        extra = profile.report() if profile is not None else {}
         result = {
-            **grant, "schema": schema, "grant_id": args.grant,
+            **grant, **extra, "schema": schema, "grant_id": args.grant,
             "status": "computed" if any(w["matched"] for w in horizons) else "insufficient_sample",
             "development_sessions": len(decisions), "decision_series_id": digest(decisions),
             "signal_losses": dict(Counter(r["reason"] for r in decisions if r["reason"])),
