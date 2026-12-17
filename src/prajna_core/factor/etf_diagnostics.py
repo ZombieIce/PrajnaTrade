@@ -4,7 +4,6 @@ from bisect import bisect_right
 from random import Random
 
 import numpy as np
-from scipy.stats import rankdata
 
 from prajna_core.contracts.schema import digest
 
@@ -54,6 +53,9 @@ def _associations(values, minimum):
         return _undefined("constant_signal")
     if np.all(y == y[0]):
         return _undefined("constant_return")
+    # Import the statistics backend only for a defined diagnostic, not during CLI startup.
+    from scipy.stats import rankdata
+
     return {
         "pearson": _correlation(x, y),
         "spearman": _correlation(rankdata(x, method="average"), rankdata(y, method="average")),
