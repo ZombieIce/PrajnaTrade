@@ -376,6 +376,7 @@ prajna-discovery etf resume "${saved[@]}"
 prajna-discovery etf resume "${saved[@]}" --run band
 ```
 
+- 需要含分红时，给 `etf preview`、`etf run` 都加 `--dividends reviewed`。检查 `dividend_evidence` 的来源、标的、区间与缺证项。成交始终用未复权价格；历史信号使用截至当日可用的连续估值而非事后复权。报告分开显示未复权价格贡献、总收益、应收与可用现金；缺全期证据只做价格研究。不从货币 ETF、短债或零息 CASH 的名称推断收益。不要把合成或已知单次分红的核对当成 M2 真实体验。
 - 首次 `--template` 可选 `permanent`、`fixed`、`all_weather`（传分组和预算）、`inverse_volatility`、`erc`。
   再用同一包时省略 `--template`。要改 Python，只改外部包的 `strategy/decision.py`，不要直接导入执行。
   在工作区默认值或包的 `config/defaults.json` 配置资金和费率，以预览为准。

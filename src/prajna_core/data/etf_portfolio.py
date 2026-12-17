@@ -134,12 +134,16 @@ class _Orders:
             # sealed decimal quotes before any division.
             day = context.signal_date
             cutoff = observed_signal_cutoff(day, observed_signal_clock())
-            marked = {"CASH": str(self.band_cash.cash)}
-            for symbol in sorted(context.prior_close_weights.keys() - {"CASH"}):
+            income = self.panel.income
+            accounted = income.state if income and self.panel.income_proof["complete"] else {}
+            marked = {"CASH": str(self.band_cash.cash + Fraction(str(accounted.get("paid", 0))))}
+            for symbol in sorted(s for s, units in context.shares.items() if units > 0):
                 price = self.panel.mark(symbol, self.indices[day], cutoff)["price"]
                 if price is None:
                     raise ValueError("ETF weight-band mark is unavailable")
                 marked[symbol] = str(Fraction(str(context.shares[symbol])) * self.panel.unit_value(day, symbol, price))
+            for symbol, due in accounted.get("receivable_by_symbol", {}).items():
+                marked[symbol] = str(Fraction(marked.get(symbol, "0")) + Fraction(str(due)))
             context = replace(context, calendar_cursors={
                 "observed_inputs": {**view, "marked_notionals": marked},
             })
@@ -212,7 +216,7 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
     if panel.modeled:
         for row in (*attempts, *fills):
             row.update(execution_basis=L3_OPEN, status_at_open="unknown")
-    curve = [{k: p[k] for k in ("date", "nav", "cash", "shares", "valuation_gaps")}
+    curve = [{k: p[k] for k in ("date", "nav", "cash", "shares", "valuation_gaps", "dividends") if k in p}
              for p in result["equity_curve"]]
     issues = []
     for day in curve:
@@ -228,6 +232,15 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
         # A position never built is not evidence for a flat full-period return.
         metrics.update(raw_price_return=None, max_drawdown=None, annualized_volatility=None)
     settled = complete and metrics["raw_price_return"] is not None
+    if panel.income_proof:
+        valued = metrics["raw_price_return"] is not None
+        if panel.income_proof["complete"]:
+            metrics["total_return"] = metrics["raw_price_return"]
+            metrics["raw_price_return"] = (
+                (curve[-1]["nav"] - curve[-1]["dividends"]["entitled"]) / options["initial_cash"] - 1 if valued else None
+            )
+        else:
+            metrics["total_return"] = None
     exhausted = not complete and orders.retries == _MAX_RETRIES
     return {
         "risk_windows": orders.windows, **({"reason": orders.reason} if orders.reason else {}),
@@ -268,6 +281,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
     hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
     checkpoint()
+    with_income = panel.income_proof and panel.income_proof["complete"]
     return {
         "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
         "status": "completed" if all(item["settled"] for item in (candidate, monthly, hold)) else "partial",
@@ -278,11 +292,14 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
             "clock": projection["clock"], "fill": "next_session_raw_open_proxy",
             "lot_size": 100, "minimum_commission": 0, "stamp_duty_bps": 0,
             "cash_interest_rate": 0, "volatility_sessions_per_year": 252,
-            "return_basis": "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
-            "share_conversion": "announced_terms_on_registered_units", "cash_dividends": "excluded",
+            "return_basis": "gross_cash_distribution_total_return" if with_income else "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
+            "share_conversion": "announced_terms_on_registered_units", "cash_dividends": (
+                "issuer_record_ex_investor_pay_close" if with_income else "excluded"),
+            **({"raw_price_return_basis": "same_fills_less_entitled_distributions" if with_income else "unadjusted_price",
+                "dividend_evidence_id": panel.income_proof["evidence_id"]} if panel.income_proof else {}),
         },
         "opening_evidence": list(panel.evidence.values()),
-        "limits": ["raw_price_only_no_dividend_or_adjustment", "no_price_band_or_fill_proof",
+        "limits": [*([] if with_income else ["raw_price_only_no_dividend_or_adjustment"]), "no_price_band_or_fill_proof",
                    "cash_zero_interest", *(["historical_open_status_unknown",
                    "historical_daily_close_availability_assumed_at_1531",
                    "published_at_and_revision_lineage_unknown"] if panel.modeled else [])],

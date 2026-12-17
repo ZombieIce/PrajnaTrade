@@ -122,10 +122,12 @@ class _Account:
     legacy: bool = False
     transition: dict = field(default_factory=initial_transition_state)
 
+    receivable: float = 0.0
+
     def equity(self, marks):
         if any(marks[symbol] is None for symbol, amount in self.shares.items() if amount > _EPSILON):
             return None
-        return self.cash + fsum(
+        return self.cash + self.receivable + fsum(
             amount * marks[symbol] for symbol, amount in self.shares.items() if amount > _EPSILON
         )
 
@@ -393,6 +395,10 @@ class ObservedReplay:
             before = self.account.shares.copy()
             self.account.shares.update(changed)
             self.account.lots.adjust_for_share_actions(before, self.account.shares)
+        income = getattr(self.panel, "income", None)
+        dividend_accounting = income is not None and self.panel.income_proof["complete"]
+        if dividend_accounting:
+            self.account.receivable = income.opening_value(day)
         starting = self.account.shares.copy()
         if self.pending is not None:
             attempt, fills = self.account.match(self.panel, self.index, *self.pending)
@@ -406,7 +412,15 @@ class ObservedReplay:
             if self.construction_month is None and constructed:
                 self.construction_month = day[:7]
             self.pending = None  # Every signal has exactly one opening attempt.
+        if income is not None:
+            payment, dividend_state = income.close(day, self.account.shares)
+            if dividend_accounting:
+                self.account.receivable = dividend_state["receivable"]
+                self.account.cash += payment  # Payment-day open already settled.
         point = self._value(day, starting, fills)
+        if income is not None:
+            point["dividends"] = {**dividend_state, "accounting": (
+                "included_in_equity" if dividend_accounting else "known_events_only_not_in_equity")}
         self.series.append(point)
         before = len(self.skipped)
         self._close(day)
@@ -480,6 +494,9 @@ class ObservedReplay:
             ).isocalendar()[:2]
             signal_marks = _close_marks(panel, index, cutoff)
             signal_nav = account.equity({symbol: row["price"] for symbol, row in signal_marks.items()})
+            receivables = {}
+            if getattr(panel, "income", None) and panel.income_proof["complete"]:
+                receivables = panel.income.state.get("receivable_by_symbol", {})
             context = DecisionContext(
                 signal_date=day, cash=account.cash, shares=account.shares, equity=signal_nav,
                 month_session=self.months[month], week_start=week_start,
@@ -488,8 +505,8 @@ class ObservedReplay:
                 last_filled_target=native["last_filled_target"],
                 last_monthly_filled_target=native["last_monthly_filled_target"],
                 prior_close_weights={
-                    **{s: n * signal_marks[s]["price"] / signal_nav for s, n in account.shares.items()
-                       if n > _EPSILON},
+                    **{s: ((n * signal_marks[s]["price"] if n > _EPSILON else 0) + receivables.get(s, 0))
+                       / signal_nav for s, n in account.shares.items() if n > _EPSILON or s in receivables},
                     "CASH": account.cash / signal_nav,
                 } if signal_nav else None,
                 calendar_cursors={"observed_inputs": inputs},
@@ -534,6 +551,14 @@ class ObservedReplay:
         raw_complete = self.evaluated > 0 and all(row["nav"] is not None for row in self.series)
         complete = raw_complete and all(row["retrospective_nav"] is not None for row in self.series)
         final = self.series[-1]
+        raw_return = final["nav"] / self.initial_cash - 1 if raw_complete else None
+        total_return = final["retrospective_nav"] / self.initial_cash - 1 if complete else None
+        if "dividends" in final:
+            included = final["dividends"]["accounting"] == "included_in_equity"
+            complete = raw_complete and included
+            total_return = raw_return if complete else None
+            if complete:
+                raw_return = (final["nav"] - final["dividends"]["entitled"]) / self.initial_cash - 1
         versions = {} if self.account.legacy else {
             "execution_version": OBSERVED_EXECUTION, "valuation_version": OBSERVED_VALUATION,
         }
@@ -546,8 +571,8 @@ class ObservedReplay:
             "equity_curve": self.series, "skipped_decisions": self.skipped,
             "evaluated_decisions": self.evaluated, "strategy_state": self.state,
             "metrics": {
-                "raw_price_return": final["nav"] / self.initial_cash - 1 if raw_complete else None,
-                "total_return": final["retrospective_nav"] / self.initial_cash - 1 if complete else None,
+                "raw_price_return": raw_return,
+                "total_return": total_return,
                 "complete_interval": complete,
             },
         }

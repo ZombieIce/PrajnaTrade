@@ -10,7 +10,7 @@ from prajna_core.data.etf_income_terms import NOTICES
 # The full venue inventories and PDF term reconciliation are documented in section 4
 # of the bundled research. Never extend this closed historical interval by inference.
 _CENSUS = {"511260": 213, "513300": 699, "515080": 245, "518880": 209, "159612": 525}
-_CENSUS_RANGE = ("2022-05-20", "2026-09-30")
+_CENSUS_RANGE = ("2022-05-20", "2026-11-20")
 _SOURCE = "https://www.sse.com.cn/disclosure/fund/announcement/"
 
 
@@ -30,10 +30,15 @@ def reviewed_income(symbols, days):
             "available_at": known + "T23:59:59.999999+08:00", "availability_evidence": "venue_publication_day_end",
         })
     missing = sorted(s for s in symbols if s not in _CENSUS or days[0] < _CENSUS_RANGE[0] or days[-1] > _CENSUS_RANGE[1])
+    missing_sessions = sorted({(n["symbol"], n[k]) for n in notices for k in ("record_date", "ex_date", "pay_date")
+                               if days[0] <= n[k] <= days[-1] and n[k] not in days})
     census = {"source": "docs/research/real-etf-data-sources.md#4-corporate-actions",
               "from": _CENSUS_RANGE[0], "through": _CENSUS_RANGE[1],
+              "inventory_reviewed_on": "2026-11-21", "availability": "public_notice_day_not_system_receipt",
               "enumerated_notices": {s: _CENSUS[s] for s in sorted(symbols) if s in _CENSUS}}
-    result = {"notices": notices, "coverage": census, "uncovered_symbols": missing, "complete": not missing,
+    result = {"notices": notices, "coverage": census, "uncovered_symbols": missing,
+              "missing_event_sessions": [{"symbol": s, "session": d} for s, d in missing_sessions],
+              "complete": not (missing or missing_sessions),
               "pay_basis": "exchange_investor_date_close", "amount_basis": "gross_cny_per_old_unit"}
     return {**result, "evidence_id": digest(result)}
 
