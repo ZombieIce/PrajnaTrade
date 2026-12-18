@@ -3,6 +3,7 @@
 import argparse
 import sqlite3
 from contextlib import contextmanager
+from subprocess import TimeoutExpired
 
 from prajna_core.contracts.schema import canonical_json
 from prajna_core.display import daily_report_json
@@ -21,6 +22,7 @@ from .observed_store import ObservedStore
 from .observed_validation import validate
 
 _OPERATOR_ERRORS = (ArithmeticError, LookupError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, sqlite3.Error)
+_BATCH_ITEM_ERRORS = (*_OPERATOR_ERRORS, TimeoutExpired)
 _BATCH_OUTCOMES = ("success", "failed", "not_executed")
 
 
@@ -202,7 +204,7 @@ def _run_native_batch(roots, store, selected, *, limits, acknowledge_overlap):
                     or (status == "completed" and (result.get("data_kind") != kind
                                                    or not result.get("validation_receipt_id")))):
                 raise ValueError("Unexpected native ETF Validation outcome")
-        except _OPERATOR_ERRORS:
+        except _BATCH_ITEM_ERRORS:
             result = {"status": "error", "stage": "candidate_execution",
                       "error": "Candidate could not be verified or executed. Check current authority, source and runtime."}
         outcome = {"completed": "success", "warning": "not_executed"}.get(result["status"], "failed")

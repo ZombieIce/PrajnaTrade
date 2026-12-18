@@ -3,6 +3,7 @@
 import io
 import json
 from contextlib import redirect_stdout
+from subprocess import TimeoutExpired
 
 import pytest
 from test_v2_factor_fixed import record_workspace
@@ -159,3 +160,28 @@ def test_same_approval_cannot_be_reused_for_peers(operator_batch):
     refusal = run([first, (second[0], first[1])], 2)
     assert "one distinct authorization ID" in refusal["error"]
     assert store.history(first[0])["use_count"] == 0
+
+
+def test_batch_child_timeout_is_redacted_and_does_not_stop_later_peers(operator_batch, monkeypatch):
+    _, _, candidate, run = operator_batch
+    pairs = [candidate(tag) for tag in ("first", "slow", "last")]
+    seen = []
+    private = "synthetic-private-command-and-stream-marker"
+
+    def execute(roots, store, key, use, bundle, **kwargs):
+        seen.append((key, use))
+        if (key, use) == pairs[1]:
+            raise TimeoutExpired([private], 5, output=private, stderr=private)
+        return {"status": "completed", "data_kind": "synthetic", "validation_receipt_id": key}
+
+    monkeypatch.setattr(cli, "execute_native_etf", execute)
+    result = run(pairs, 3)
+    assert seen == pairs
+    assert result["status"] == "partial" and result["data_kind"] == "synthetic"
+    assert result["counts"] == {"success": 2, "failed": 1, "not_executed": 0}
+    before, timed_out, after = result["results"]
+    assert [before["validation_receipt_id"], after["validation_receipt_id"]] == [pairs[0][0], pairs[2][0]]
+    assert timed_out["outcome"] == "failed" and timed_out["stage"] == "candidate_execution"
+    assert "validation_receipt_id" not in timed_out and private not in json.dumps(result)
+    with pytest.raises(TimeoutExpired):
+        run([pairs[1]], 2)

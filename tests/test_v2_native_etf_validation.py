@@ -301,15 +301,10 @@ def test_installed_dependency_evidence_hashes_actual_recorded_bytes(tmp_path, mo
         installed_runtime._dependency_evidence(tmp_path)
 
 
-@pytest.mark.isolation
-@MACOS
-def test_installed_freeze_native_trial_does_not_open_held_out_rows(
-    tmp_path, capsys, operator, installed_research_bin, _validation,
-):
+def _installed_price_trial_setup(tmp_path, capsys):
     def invoke(*args):
         return data_report(tmp_path, capsys, *args)
 
-    operator = partial(operator, bin_dir=installed_research_bin)
     record_workspace(tmp_path)
     (tmp_path / "PrajnaStrategies").mkdir()
     claims = {
@@ -321,6 +316,16 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(
                                                    source_expiry="2090-01-01T00:00:00Z")
     grant, cycle = native_cycle(invoke, publication, fields=PRICES)
     discovery_only = _partitions(tmp_path, acquisitions, cycle["warmup"] + cycle["development"])
+    return grant, cycle, acquisitions, discovery_only
+
+
+@pytest.mark.isolation
+@MACOS
+def test_installed_freeze_native_trial_does_not_open_held_out_rows(
+    tmp_path, capsys, operator, installed_research_bin, _validation,
+):
+    operator = partial(operator, bin_dir=installed_research_bin)
+    grant, cycle, acquisitions, discovery_only = _installed_price_trial_setup(tmp_path, capsys)
     common = ("--strategy", "portfolio", "--template", "permanent", "--warmup", "2")
     plan = operator("etf", "preview", *common, program="prajna-discovery", allowed=set())
     trial = operator("etf", "run", *common, "--run", "selection", "--preview-id", plan["preview_id"],
@@ -463,6 +468,39 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(
     _validation(tmp_path, "report", "--receipt", failure["report_id"])
     operator("revoke-etf-research", "--research-grant", grant, allowed=set())
     _validation(tmp_path, "report", "--receipt", failure["report_id"], code=2)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_installed_batch_revocation_keeps_settled_peers(tmp_path, capsys, operator, installed_research_bin, _validation):
+    operator = partial(operator, bin_dir=installed_research_bin)
+    grant, cycle, acquisitions, discovery_only = _installed_price_trial_setup(tmp_path, capsys)
+    common = ("--strategy", "portfolio", "--template", "permanent", "--warmup", "2")
+    plan = operator("etf", "preview", *common, program="prajna-discovery", allowed=set())
+    trial = operator("etf", "run", *common, "--run", "selection", "--preview-id", plan["preview_id"],
+                     program="prajna-discovery", allowed=discovery_only)
+    frozen = _validation(tmp_path, "freeze", "--strategy", "portfolio", "--run", "selection",
+                         "--etf-cycle", trial["cycle_id"], "--research-grant", grant, allowed=discovery_only)
+    identity = frozen["candidate_digest"]
+    # Three independent uses of one frozen identity; each still requires its own approval.
+    first, middle, last = pairs = [
+        ("--candidate", identity, "--authorization-id", tag) for tag in ("first-use", "middle-use", "last-use")
+    ]
+    for pair in pairs:
+        assert _validation(tmp_path, "authorize", *pair, "--confirm")["status"] == "authorized"
+    allowed = discovery_only | _partitions(tmp_path, acquisitions, frozen["scoring_sessions"])
+    settled = _validation(tmp_path, "run", *first, *last, "--acknowledge-overlap", allowed=allowed)
+    assert settled["status"] == "completed"
+    history_before = _validation(tmp_path, "history", "--candidate", identity)
+    result = _validation(tmp_path, "run", *first, *middle, *last, code=3, revoke_after_first=middle[-1])
+    assert result["status"] == "partial" and result["data_kind"] == "synthetic"
+    assert result["counts"] == {"success": 2, "failed": 1, "not_executed": 0}
+    before, denied, after = result["results"]
+    assert [before, after] == settled["results"]
+    assert denied["outcome"] == "failed" and denied["stage"] == "candidate_execution"
+    assert "validation_receipt_id" not in denied
+    assert "active operator authorization" in _validation(tmp_path, "run", *middle, code=2)["error"]
+    assert _validation(tmp_path, "history", "--candidate", identity)["uses"] == history_before["uses"]
 
 
 _BATCH_TRACE_STAGES = tuple(
@@ -690,17 +728,6 @@ def _verify_locked_native_batch(tmp_path, capsys, operator, installed_research_b
     assert [entry["use_number"] for entry in result["results"]] == [1, 2]
     assert result["results"][1]["warnings"][0]["dates"] == expected
     assert trace.call("reuse_batch", _validation, tmp_path, "run", *pairs) == result
-    middle = ("--candidate", candidates[1]["candidate_digest"], "--authorization-id", "selected-middle")
-    assert _validation(tmp_path, "authorize", *middle, "--confirm")["status"] == "authorized"
-    partial_result = _validation(tmp_path, "run", *pairs[:4], *middle, *pairs[4:], code=3,
-                                 revoke_after_first=middle[-1], allowed=())
-    assert partial_result["status"] == "partial" and partial_result["data_kind"] == "synthetic"
-    assert partial_result["counts"] == {"success": 2, "failed": 1, "not_executed": 0}
-    before, denied, after = partial_result["results"]
-    assert [before, after] == result["results"]
-    assert denied["outcome"] == "failed" and denied["stage"] == "candidate_execution"
-    assert "validation_receipt_id" not in denied
-    assert "active operator authorization" in _validation(tmp_path, "run", *middle, code=2)["error"]
     history = trace.call("history_after_use", _validation, tmp_path, "history", "--candidate",
                          candidates[0]["candidate_digest"])
     assert history["recorded_local_candidate_count"] == history["use_count"] == 2
