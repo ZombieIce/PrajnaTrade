@@ -153,6 +153,52 @@ def _validation(installed_research_bin):
     return partial(_run_validation, bin_dir=installed_research_bin)
 
 
+@pytest.mark.parametrize("revoked", [False, True], ids=["two-fresh-authorities", "revoked-before-payload"])
+def test_native_operator_materialization_keeps_both_checks_without_discovery_cache(tmp_path, monkeypatch, revoked):
+    from types import SimpleNamespace
+
+    from prajna_core.data import etf_research_builds as builds
+
+    calls = []
+    access = builds.ETFResearchAccess(
+        roots=SimpleNamespace(data=tmp_path), key="synthetic",
+        grant={"data_kind": "synthetic", "purpose": "historical_discovery"},
+        stored={}, headers={}, receipts={}, deadline=None, portfolio=True,
+    )
+
+    def operator_checkpoint():
+        calls.append("operator")
+        if revoked and "header" in calls:
+            raise ValueError("synthetic operator approval revoked")
+
+    def read(root, objects, checkpoint, kind, *, discovery_cached_header):
+        assert root == tmp_path and kind == "synthetic" and not discovery_cached_header
+        checkpoint()
+        calls.append("header")
+        checkpoint()
+        calls.append("payload")
+        return ["synthetic"]
+
+    monkeypatch.setattr(builds.ETFResearchAccess, "checkpoint", lambda self: calls.append("source"))
+    monkeypatch.setattr(builds, "_read_cells", read)
+    prefix = ["operator", "source", "operator", "source", "header"]
+    if revoked:
+        with pytest.raises(ValueError, match="operator approval revoked"):
+            access.materialize(object(), operator_checkpoint=operator_checkpoint)
+        assert calls == [*prefix, "operator"]
+    else:
+        assert access.materialize(object(), operator_checkpoint=operator_checkpoint) == ["synthetic"]
+        assert calls == [*prefix, "operator", "source", "payload", "operator", "source"]
+
+
+def test_validation_executor_refuses_reviewed_income_as_a_distinct_model():
+    from prajna_core.data.etf_portfolio import run_validation_portfolio
+
+    with pytest.raises(ValueError, match="no reviewed dividend execution model"):
+        run_validation_portfolio({"dividend_evidence": {}}, None, None, options=None, include_cash=False,
+                                 runner=None, checkpoint=lambda: pytest.fail("unsupported computation began"))
+
+
 def test_report_custody_checks_both_inherited_authorities_without_payload(tmp_path, capsys, monkeypatch):
     from dataclasses import replace
     from datetime import UTC, datetime

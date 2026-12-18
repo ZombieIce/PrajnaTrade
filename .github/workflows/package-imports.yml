@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   package-imports:
+    timeout-minutes: 10
     name: Python imports (${{ matrix.install }})
     runs-on: ubuntu-latest
     strategy:

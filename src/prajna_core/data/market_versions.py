@@ -997,9 +997,14 @@ def read_discovery_open_pins(data_root: Path, pins: dict, symbols, before_read) 
     return rows
 
 
-def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read, kind, index):
+def read_native_etf_partition(data_root, version_id, day, table, symbols, columns, before_read, kind, index,
+                              *, discovery_cached_header=False):
     """Pin a header once per operator read; recheck authority and bytes for every eligible partition."""
-    before_read()
+    # A Discovery index hit only consults metadata already verified in this
+    # read. There is still a fresh checkpoint directly before every payload.
+    check_header = not discovery_cached_header or version_id not in index
+    if check_header:
+        before_read()
     if version_id not in index:
         header = read_daily_version_header(data_root, version_id)
         partitions = {}
@@ -1011,10 +1016,14 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
     if (kind not in ("synthetic", "real") or header["data_kind"] != kind
             or header["acquisition"]["plan"]["asset"] != "etf"
             or header["acquisition"]["plan"]["profile"] != "minimal" or table not in ("daily", "status")):
+        if not check_header:
+            before_read()  # Preserve authorization failure ahead of invalid-selection diagnostics.
         raise ValueError("Expected one authorized native ETF daily partition")
     parts = partitions.get((table, day), [])
     if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
             or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):
+        if not check_header:
+            before_read()
         raise ValueError("Missing fully authorized native ETF partition")
     before_read()
     return _partition_rows(market_lake(data_root), parts[0], columns)

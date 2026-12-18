@@ -72,12 +72,17 @@ def freeze_native_etf(roots, strategy, run, cycle, grant, mode, *, compute_lock=
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
         trial = restore(trial_path(roots, cycle, run), binding, view.checkpoint)
         if (trial["status"] != "completed" or trial["strategy_id"] != strategy
-                or trial["execution_policy"].get("cash_dividends") != "excluded"
                 or trial["frozen_id"] != meta["frozen_id"] or trial["version_id"] != meta["version_id"]
                 or trial["build_id"] != meta["build_id"] or trial["frozen_warmup"] != meta["warmup"]
                 or trial["frozen_development"] != meta["dev_calendar"]
                 or trial["warmup"] + trial["development"] != days or len(split["validation"]) < 2):
             raise ValueError("Select one completed price-only ETF Discovery trial with its original complete split")
+        policy = trial["execution_policy"]
+        if ("dividend_evidence" in trial or "dividend_evidence_id" in policy
+                or policy.get("return_basis", "unadjusted_price_only") != "unadjusted_price_only"
+                or policy.get("cash_dividends") != "excluded"):
+            raise ValueError("Native ETF Validation requires an unreviewed price-only Discovery trial; "
+                             "reviewed dividend evidence needs separate Validation support")
         runtime_pin = validation_runtime_pin(roots, meta["data_kind"])
         if trial.get("validation_runtime_sha256") != digest(runtime_pin):
             raise ValueError("Original Discovery installed runtime was not verified or has changed; "

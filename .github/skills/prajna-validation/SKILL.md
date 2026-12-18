@@ -46,6 +46,10 @@ claiming that today's executable produced the historical receipt.
 Runtime proof covers the original installed project trees, interpreter, and
 wheel-recorded dependency payloads. Missing or changed dependency bytes stop
 a new use before reservation; do not resolve a replacement for a frozen lock.
+Select an unreviewed price-only run. A run with reviewed dividend evidence
+remains readable in Discovery, even if its incomplete coverage reports only
+price return; this price-only Validation cannot freeze that run. A dividend
+execution model requires separate, version-pinned Validation evidence.
 
 ```bash
 prajna-validation freeze --strategy <strategy-id> --run <exact-run> --etf-cycle <cycle-id> --research-grant <original-grant> --mode ordinary

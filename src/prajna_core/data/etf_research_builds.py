@@ -165,16 +165,18 @@ def _selected_objects(admitted, headers, receipts):
     return requests
 
 
-def _read_cells(root, requests, checkpoint, kind):
+def _read_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
     index = {}
     values = []
+    read_options = {"discovery_cached_header": True} if discovery_cached_header else {}
     for (version, day, table), fields in sorted(requests.items()):
         symbols = sorted(fields)
         columns = sorted(fields[symbols[0]])
         # The entire object's bytes are authorized for checksum verification.
         # Arrow decodes only eligible columns, with no post-read symbol filter.
         data = read_native_etf_partition(root, version, day, table, symbols,
-                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index)
+                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index,
+                                         **read_options)
         if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
                 or any(row["date"] != day for row in data)):
             raise ResearchBuildError("Missing or mismatched native ETF observation")
@@ -258,13 +260,19 @@ class ETFResearchAccess:
         return _selected_objects(admitted, self.headers, self.receipts)
 
     def materialize(self, objects, *, operator_checkpoint=None):
-        def checkpoint():
-            if operator_checkpoint is not None:
+        checkpoint = self.checkpoint
+        if operator_checkpoint is not None:
+            def checkpoint():
                 operator_checkpoint()
-            self.checkpoint()
+                self.checkpoint()
 
+        # #432 applies only to Discovery. Operator reads must keep both
+        # independent authority checks even if a header is already indexed.
+        discovery_cached_header = (operator_checkpoint is None and self.portfolio
+                                   and self.grant["purpose"] == "historical_discovery")
         checkpoint()
-        values = _read_cells(self.roots.data, objects, checkpoint, self.grant["data_kind"])
+        values = _read_cells(self.roots.data, objects, checkpoint, self.grant["data_kind"],
+                             discovery_cached_header=discovery_cached_header)
         checkpoint()
         return values
 

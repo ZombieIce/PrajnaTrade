@@ -89,7 +89,7 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 ## 5. ETF 组合研究预览（P0）
 
-在[固定安装版](workspace-setup.md)核对工作区和隔离。按照[组合流程](../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)衔接数据、Universe 或指定代码、策略包与 Discovery。**未复权价格收益不含分红，不代表总收益；开盘价只是假设成交代理。**
+在[固定安装版](workspace-setup.md)核对工作区和隔离。按照[组合流程](../.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)衔接数据、Universe 或指定代码、策略包与 Discovery。**默认未复权价格收益不含分红，不代表总收益；开盘价只是假设成交代理。**
 
 | 操作 | 入口与边界 |
 |---|---|
@@ -101,10 +101,22 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | 停牌与份额折算 | 预览按日列出停牌和缺证。已证实的全天停牌仅在有可靠前价且事件可解释时延续估值，不生成行情或成交。按内置已核实公告处理拆并，并非全市场事件库；异常跳价运行时提示，不推断折算 |
 | 风险和缺口 | 逐账户查估值标记、折算和信号依赖。按原日历统计风险窗口有效报价和连续停牌；缺证或样本不足的受影响结果不能当成完整比较 |
 | 比较、恢复 | `etf compare` 仅读取同周期、同计分区间、同成本、同对照及同估值和事件口径的命名试验，列出收益差和失败。用 `etf resume` 在现权内查回原净值、回撤、波动、订单和成交，不运行当前 Python、不重切、不覆盖历史结果 |
+| 参数稳健性对比 | `etf compare --robustness` 用同一批合规回执展示按年分组、月末采样的滚动收益和参数表，可用原 JSON 或本机 HTML，保留失败与本次未观察项；不能证明策略进程计算环境一致时不归因参数差。不执行策略、不选择优胜者；合成回归，不代替真实 M2。 |
+
+**可选现金分红研究。** 在组合的 `etf preview` 和 `etf run` 使用相同的 `--dividends reviewed`。复用[已核对的交易所公告枚举](research/real-etf-data-sources.md#4-corporate-actions)，不下载行情。仅当所有标的及全可见区间均有证明、估值完整时，按登记日收盘份额和场内到账日计算含现金分红的总收益。缺覆盖只做价格研究，已核实权益单列但不注入资金。价格收益在含息账户中为同一组实际模拟成交扣除累计分红的贡献，并非重跑不分红策略。历史默认报告仍按原口径恢复，不与新口径混排。流水、风险输入、非可用应收和到账日收盘的转换见[合成金样](../tests/test_v2_etf_income.py)。本批未执行真实研究、未验收 M2，亦不代表单独支持任意货币 ETF 收益分配方式。
+
+**组合数据投影（工程优化）。** 已核对的同次 Discovery 分区头只复用内存中的元数据；每个行情分区仍在读取前重新核验当前许可、截止时间和原始内容。现有策略、冻结切分、含息与价格口径以及回执格式不变。见[性能与边界证据](research/etf-discovery-projection-performance.md)。
 
 [合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
 
 M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
+
+### 本机 ETF 研究报告（P1）
+
+[本机报告](contracts/etf-operator-report.md)把已有命名回执或同口径比较另呈为离线 HTML。
+输出沿用原权限、数据版本、计分区间、费用及失败状态，不启动新研究、不重新切分。
+单份回执可展示已记录净值；普通比较只用原摘要；按需从同一回执池展示参数稳健性，缺失指标不填成零。
+已做安装版合成验证，真实报告数值复核与 M2 体验另验。
 
 ## 6. 因子研究
 
@@ -131,7 +143,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 #417 的原生 ETF 组合复用 `prajna-validation freeze / run / history / report`：
 按原始 Discovery 回执冻结已选策略、计算依赖、原数据版本和原切分；留出读取需单独授权，冻结不打开留出。
 旧升级仅能恢复 Discovery 时，不能据此放宽验证的工作区权限或原安装运行时校验。
-普通路径按 L3 披露开盘价代理与分红缺口，严格缺证直接拒绝。
+普通路径按 L3 披露开盘价代理，只核算价格收益；严格缺证直接拒绝。已选分红证据的 Discovery 回执（包括因缺证退回价格收益的回执）仍可原样复读或生成本机 HTML，不得作为这条 Validation 路径的新候选。
 证据仅覆盖安装版隔离合成工程验收，实际样本外验证和 M2 仍待用户裁决。
 
 ## 8. 安装、旧版兼容和工程保障
@@ -139,7 +151,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
 - [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
 - [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
-- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
+- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
 
 ## 9. 如何保持清单与 main 一致
 
@@ -158,4 +170,8 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 旧升级续研 | 原私有许可和固定证据可独立核实时，缺少旧升级摘要不再拦截续研；全历史计数未知不填零。工程回归不代替真实五 ETF 人验。 |
-| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 安装版合成核对原冻结边界、显式授权、严格缺证和用量回执；可编辑测试环境也通过独立的离线安装运行入口，不放宽正式入口的安装要求。未读取真实留出，不代表 M2 通过。 |
+| [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 现金分红首批 | 安装版可选发行人证据、连续估值、应收和到账，保留价格口径；实际本地与 M2 尚待验 |
+| [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 本机报告与参数稳健性 | 同口径命名回执可另呈离线 HTML，并按需显示年度、滚动收益和参数覆盖；不改变许可、原切分或收益口径。仅合成工程验证，真实 M2 另验。 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
+| [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 安装版合成核对原冻结边界、显式授权、严格缺证和用量回执；可编辑测试环境也通过独立的离线安装运行入口，不放宽正式入口的安装要求。兼容 Discovery 的分红和本机报告，Validation 不复用 Discovery 的分区头快路；未读取真实留出，不代表 M2 通过。 |
