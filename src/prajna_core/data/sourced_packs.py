@@ -48,6 +48,8 @@ def add_options(command, once):
     origin.add_argument("--standard-windows", nargs="+", action=once, help="Existing Standard version IDs only")
     origin.add_argument("--history-version", action=once, help="Recheck a pinned history inventory offline")
     origin.add_argument("--publish-etf", nargs="+", action=once, help="Publish verified Minimal ETF shard references")
+    origin.add_argument("--derive-etf-date-view", nargs="+", action=once,
+                        help="Reuse exact personal ETF handoffs without opening market data")
     origin.add_argument("--etf-handoff-version", action=once, help="Recheck a pinned ETF-only publication offline")
     command.add_argument("--etf-evidence-purpose", action=once, help="Explicit synthetic field evidence review purpose")
     command.add_argument("--etf-field-references", nargs="+", action=once,

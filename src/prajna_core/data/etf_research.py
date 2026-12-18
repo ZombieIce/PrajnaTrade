@@ -37,6 +37,7 @@ def register(commands, single):
             command.add_argument("--dividends", choices=("reviewed",), action=single,
                                  help="Use reviewed on-exchange cash distributions; incomplete coverage stays price-only")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
+            command.add_argument("--from-study", action=single, help="Name a previous ETF study supplying only its frozen cut")
             command.add_argument("--inherit-cycle", action=single,
                                  help="Require a compatible earlier boundary; never inherit its read grant")
             command.add_argument("--label", action=single, help="Human-readable study name")
@@ -48,7 +49,9 @@ def register(commands, single):
         if action == "compare":
             command.add_argument("--robustness", action="store_true",
                                  help="Report period returns and recorded parameter coverage")
-            command.add_argument("--run", required=True, nargs="+", action=single)
+            which = command.add_mutually_exclusive_group(required=True)
+            which.add_argument("--run", nargs="+", action=single)
+            which.add_argument("--study-run", action="append", help="Compare saved baskets by study/run; repeat 2–20 times")
         if action in ("resume", "compare"):
             command.add_argument("--format", choices=("json", "html"), action=single,
                                  help="Print a private offline HTML report or the original JSON")
@@ -127,7 +130,8 @@ def _plan(roots, args):
         raise TrialError("Use a lower-case strategy ID")
     schedule = preview_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
                                      warmup=args.warmup, inherit_cycle=args.inherit_cycle,
-                                     renew_from=getattr(args, "renew_from", None))
+                                     renew_from=getattr(args, "renew_from", None),
+                                     **({"symbols": args.selected_basket} if getattr(args, "selected_basket", None) else {}))
     if schedule["status"] == "partial":
         return schedule, None
     if schedule["status"] != "planned":
@@ -179,6 +183,8 @@ def _plan(roots, args):
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
                                    "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
+    if "window" in schedule:
+        plan["window"] = schedule["window"]
     if getattr(args, "dividends", None):
         from prajna_core.data.etf_income import reviewed_income
 
@@ -358,6 +364,7 @@ def _recover(roots, args):
     """Resolve an existing study, never infer authority or create a new split."""
     from prajna_core.adapters import legacy_v1
     from prajna_core.data.daily_cycles import native_daily_records
+    from prajna_core.data.etf_basket_windows import parent_candidates
     from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
     from prajna_core.data.etf_handoff import ETFHandoffError
     from prajna_core.data.etf_research_builds import authorize_research_access
@@ -368,15 +375,25 @@ def _recover(roots, args):
         verify_prior_grant,
     )
     from prajna_core.data.market_versions import market_lake
-    from prajna_core.workspace.setup import owner_workspace_reference, previous_portfolio_owners
+    from prajna_core.data.standard_selection import selected_etf_symbols
+    from prajna_core.workspace.setup import (
+        owner_workspace_reference,
+        portfolio_boundary_owner_candidates,
+        previous_portfolio_owners,
+    )
 
     restoring = args.action in ("resume", "compare")
+    selected_basket = selected_etf_symbols(args.symbols) if args.symbols else None
+    from_study = getattr(args, "from_study", None)
+    if from_study and (not selected_basket or args.inherit_cycle or args.research_grant):
+        raise TrialError("--from-study requires a basket and a human study name, not internal IDs.")
     explicit = (restoring and args.cycle is not None) or (not restoring and args.cycle is None)
     if args.research_grant is not None and args.name is not None and explicit:
         if args.symbols is not None:
             raise TrialError("Use --symbols for automatic recovery, not with explicit study identifiers.")
         return False
     inherited = getattr(args, "inherit_cycle", None)
+    proposals = []
     candidates = {}
     cycles = {}
     failed_source = False
@@ -384,22 +401,45 @@ def _recover(roots, args):
     with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
         current_owner = owner_workspace_reference(roots)
         previous = frozenset(previous_portfolio_owners(roots))
-        for key in discovery_grants(roots, _FIELDS, symbols=args.symbols, key=args.research_grant):
+        boundary_owners = portfolio_boundary_owner_candidates(roots) | {current_owner}
+        for key in discovery_grants(roots, _FIELDS, key=args.research_grant):
             try:
                 access = authorize_research_access(roots, key, portfolio=True)
             except (ResearchBuildError, ETFHandoffError, FieldEvidencePermissionError):
                 failed_source = True
                 continue
+            granted = access.grant["selection"]["symbols"]
+            if selected_basket is not None and not set(selected_basket) <= set(granted):
+                continue
+            target = access.selection(access.grant["selection"], symbols=selected_basket)
             checked_grant = True
             owner = access.grant["workspace_ref"]
-            for record in native_daily_records(market_lake(roots.data), before_read=access.checkpoint):
+            history = native_daily_records(market_lake(roots.data), before_read=access.checkpoint)
+            if not restoring and selected_basket and owner == current_owner and not args.cycle:
+                relevant = [r for r in history if r["data_kind"] == access.grant["data_kind"]]
+                parents = ([r for r in relevant if r["cycle_id"] == inherited] if inherited
+                           else parent_candidates(relevant, boundary_owners, from_study))
+                for parent in parents:
+                    a = parent["authorization"]
+                    if a["workspace_ref"] not in boundary_owners:
+                        continue
+                    if a["selection"] == target and a["version_id"] == access.grant["version_id"]:
+                        continue
+                    rank = (a["grant_id"] != key if from_study else False, len(granted) - len(selected_basket))
+                    proposals.append((rank, key, parent["name"], parent["cycle_id"]))
+            chosen_parents = {r["cycle_id"] for r in history if r["name"] == from_study}
+            for record in history:
                 prior = record["authorization"]
                 if ((args.name is not None and args.name != record["name"])
                         or (args.cycle is not None and args.cycle != record["cycle_id"])
                         or (inherited is not None and inherited != prior.get("inherit_cycle"))
+                        or (from_study and prior.get("inherit_cycle") not in chosen_parents)
                         or prior["workspace_ref"] not in previous | {owner}
                         or record["data_kind"] != access.grant["data_kind"]
-                        or any(prior[k] != access.grant[k] for k in ("version_id", "purpose", "selection", "allow_l3"))):
+                        or any(prior[k] != access.grant[k] for k in ("version_id", "purpose", "allow_l3"))
+                        or not set(prior["selection"]["symbols"]) <= set(granted)
+                        or prior["selection"] != (target if selected_basket is not None else
+                            {**target, "symbols": prior["selection"]["symbols"]})):
                     continue
                 # Prefer an existing binding only within the same immutable
                 # version and cut. Never hide ambiguity across versions.
@@ -430,6 +470,17 @@ def _recover(roots, args):
         if len(choices) > 1:
             raise StudyChoice(choices)
         matches = [row for row, choice in verified if choice is not None]
+    if not matches and proposals:
+        proposals = [p for p in proposals if p[0] == min(v[0] for v in proposals)]
+        if len(proposals) != 1:
+            names = ", ".join(sorted({p[2] for p in proposals}))
+            raise TrialError("Several ETF permissions or frozen cuts match. Narrow the authority or choose "
+                             f"--from-study by name: {names}. No new split was created.")
+        _, key, _, source = proposals[0]
+        args.research_grant = key
+        args.name = args.name or "basket_" + digest([key, selected_basket, source])[:16]
+        args.selected_basket, args.inherit_cycle = selected_basket, source
+        return True
     if not matches:
         if failed_source:
             raise TrialError("No matching ETF study with current, verifiable source evidence.")
@@ -439,6 +490,8 @@ def _recover(roots, args):
         raise TrialError("No current matching local ETF permission. Verify the original owner's grant, "
                          "its expiry and revocation status.")
     args.research_grant, args.name, args.cycle, original, bound = matches[0]
+    if selected_basket or not restoring:
+        args.selected_basket = cycles[args.cycle]["authorization"]["selection"]["symbols"]
     if not bound:
         args.renew_from = args.cycle
     if not restoring:
@@ -446,6 +499,41 @@ def _recover(roots, args):
         # inheritance checks. Automatic recovery never creates the binding.
         args.inherit_cycle = original
     return True
+
+
+def _cross_basket(roots, args):
+    """Restore each named report through its original grant and ancestry; open no market payloads."""
+    from copy import copy
+
+    from prajna_core.data.etf_cross_basket import compare_baskets, render_cross_baskets
+    from prajna_core.data.etf_research_reports import IncompatibleTrials
+
+    if (args.run or args.robustness or args.cycle or args.symbols or args.name or args.research_grant
+            or not 2 <= len(args.study_run) <= 20 or len(set(args.study_run)) != len(args.study_run)):
+        raise TrialError("Compare 2–20 distinct STUDY/RUN pairs without other study selectors.")
+    inputs, checkpoints, origins = [], [], set()
+    for value in args.study_run:
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}/[a-z][a-z0-9_-]{0,63}", value):
+            raise TrialError("Use a human-readable study/run pair.")
+        query = copy(args)
+        query.name, run = value.split("/")
+        _recover(roots, query)
+        with _portfolio_view(roots, query.name, query.cycle, query.research_grant) as (view, meta, _, binding):
+            origins.add(meta["origin_cycle"])
+            inputs.append(reports.restore(reports.trial_path(roots, query.cycle, run), binding, view.checkpoint))
+            checkpoints.append(view.checkpoint)
+    if len(origins) != 1:
+        raise TrialError("The studies do not have the same verified original frozen cut.")
+    try:
+        result = compare_baskets(inputs)
+    except IncompatibleTrials as exc:
+        raise TrialError(str(exc)) from None
+    raw = render_cross_baskets(result) if args.format == "html" else canonical_json(result)
+    for check in checkpoints:
+        check()
+    print(raw)
+    return 0
+
 
 
 def dispatch(args):
@@ -458,6 +546,8 @@ def dispatch(args):
         if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
             raise TrialError("Name one saved run to generate an HTML report")
         roots = resolve_workspace(args.workspace)
+        if args.action == "compare" and getattr(args, "study_run", None):
+            return _cross_basket(roots, args)
         continuing = _recover(roots, args)
         if args.action in ("resume", "compare"):
             return _deliver(roots, args, args.name, args.cycle)
@@ -475,14 +565,15 @@ def dispatch(args):
             raise TrialError("Use a distinct lower-case trial name")
         prepared = prepare_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
                                          warmup=args.warmup, inherit_cycle=args.inherit_cycle,
-                                         renew_from=getattr(args, "renew_from", None))
+                                         renew_from=getattr(args, "renew_from", None),
+                                     **({"symbols": args.selected_basket} if getattr(args, "selected_basket", None) else {}))
         if prepared["status"] == "partial":
             print(canonical_json(prepared))
             return 3
         if prepared["status"] != "recorded" or any(
             prepared[k] != plan[k] for k in (
                 "name", "version_id", "score_start", "development", "warmup",
-                "boundary_source", "inherited_cycle_id", "coverage", *_OVERLAP,
+                "boundary_source", "inherited_cycle_id", "coverage", "window", *_OVERLAP,
             )
         ):
             raise TrialError("The cycle changed during preparation; preview again")

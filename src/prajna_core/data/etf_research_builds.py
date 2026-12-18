@@ -9,9 +9,15 @@ from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline
-from prajna_core.data.etf_handoff import read_field_handoff_headers
+from prajna_core.data.etf_handoff import check_date_view_owner, read_field_handoff_headers
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, scoped_sessions
-from prajna_core.data.etf_research_grants import ResearchBuildError, permitted, record_grant, revoke
+from prajna_core.data.etf_research_grants import (
+    ResearchBuildError,
+    permitted,
+    record_grant,
+    require_handoff_fields,
+    revoke,
+)
 from prajna_core.data.market_versions import (
     ETF_RESEARCH_BUILD_SCHEMA,
     archive_build,
@@ -211,6 +217,8 @@ class ETFResearchAccess:
         if permitted(self.roots, self.key, source_deadline=self.deadline,
                      consumer_deadline=self.consumer_deadline, portfolio=self.portfolio) != self.grant:
             raise ResearchBuildError("ETF research authorization changed")
+        if view := self.stored["plan"].get("date_view"):
+            check_date_view_owner(self.roots, view["owner"])
         if self.boundary_authority is not None:
             self.boundary_authority.checkpoint()
 
@@ -279,6 +287,7 @@ def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=F
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
+    require_handoff_fields(stored["plan"], grant["purpose"], grant["selection"]["fields"])
     if any(grant[key] != stored["plan"][key] for key in ("data_kind", "archive_reference")):
         raise ResearchBuildError("ETF research grant no longer matches the source")
     for version, receipt in receipts.items():
@@ -307,6 +316,8 @@ def _register_cycle_reference(access, selected):
 def operate_research_build(roots, args, selection):
     access = authorize_research_access(roots, args.research_grant)
     create = args.command == "build-daily"
+    if "date_view" in access.stored["plan"] and not (create and args.cycle_reference):
+        raise ResearchBuildError("Use a cycle reference and the inherited Discovery cut for an ETF date view")
     if create:
         selected = access.selection(access.grant["selection"], **selection)
         if args.cycle_reference:

@@ -11,8 +11,11 @@ the user's authorized codes, existing private version, research grant and
 An existing authorized run needs no market sync. Only if needed and
 permitted, preview `prajna-data etf-history --symbols <codes...> --start
 <date> --end <settled-date> --preview`; keep the same symbols for execution
-or offline reuse. A new basket needs its own current grant. Neither a
-boundary reference nor a previous download grants new access.
+or offline reuse. A new basket still needs its own current scope. A previously
+recorded same-owner, same-source Discovery preference lets authorized sync
+register that scope automatically; check `discovery_registration`. Without
+such a preference, use an explicit current grant. Neither an inherited boundary
+nor a previous download grants new access.
 Use the existing frozen study for offline continuation. Natural expiry does
 not move its cut or confer read rights. Check the [grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle)
 before issuing a new grant; never extend one on the user's behalf.
@@ -530,3 +533,15 @@ or provider fallbacks to research scripts.
   timestamps to the operator; compare versions by separate replay, never
   change an existing account or research result. Do not give the task journal
   or trusted archive to Discovery.
+
+
+### 本机个人 ETF Discovery 续接（#438）
+
+仅在用户已经明确同一来源、同一本机所有者和长期个人 Discovery 目的时，首次用
+`authorize-etf-research --remember-etf-discovery-preference` 连同明确的有效期，
+或已确认场景的 `--confirm-source-until-revoked` 记录偏好。已记录偏好后，
+`etf-history --execute --personal-research` 对符合范围的已验证本机 handoff 自动登记，
+查看 `discovery_registration`。单独登记可用 `--reuse-etf-discovery-preference`。
+不得把下载同意当作研究许可；差异、过期或撤销应说明，不自动扩大范围。
+原分片完整保留，可选择其已许可日期逻辑范围。先预览或离线检查；由用户许可的同步
+才可补未覆盖日期，已覆盖不重复传输。Discovery 不接收越界行。

@@ -644,10 +644,12 @@ def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
     return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
 
 
-def archive_pack_receipt(data_root: Path, receipt: dict) -> str:
+def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -> str:
     lake = market_lake(data_root, create=True)
     fingerprint = digest(receipt)
     with legacy_v1.writer_lock(lake):
+        if before_write is not None:
+            before_write()
         _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
     return fingerprint
 

@@ -2,6 +2,7 @@
 
 from argparse import Namespace
 from collections import Counter
+from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import NamedTuple
 
@@ -28,6 +29,7 @@ from prajna_core.data.etf_evidence_refs import (
     verify_precision_parent,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
+from prajna_core.data.etf_research_preferences import PERSONAL_FIELDS
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
@@ -46,13 +48,33 @@ from prajna_core.data.market_versions import (
 from prajna_core.data.minimal_etf import summarize_etfs
 from prajna_core.data.standard_handoff import audit_daily_rows
 from prajna_core.data.standard_selection import selected_etf_symbols
+from prajna_core.workspace.setup import owner_workspace_reference, previous_overlap_owners
 
 _SCOPE = "etf_input_handoff_v1"
+_DATE_VIEW_SCOPE = "etf_discovery_date_view_v1"
 ETF_OBSERVATION_FIELDS = ("amount", "close", "high", "low", "open", "previous_close", "suspended", "volume")
 
 
 class ETFHandoffError(ValueError):
     """Operator-safe diagnostic with no payload text or paths."""
+
+
+class UnsafeETFDateView(ETFHandoffError):
+    """A bounded operator diagnostic, never an upstream exception or local path."""
+
+
+@contextmanager
+def _native_view_check(plan, pin):
+    try:
+        yield
+    except (ValueError, OSError) as exc:
+        logical = plan["interval"]
+        if not _date_view_allowed(plan) or logical["start"] <= pin.start <= pin.end <= logical["end"]:
+            raise
+        raise UnsafeETFDateView(
+            f"Cannot verify ETF {','.join(pin.symbols)} shard {pin.version} ({pin.start}..{pin.end}) "
+            f"for logical dates {logical['start']}..{logical['end']}; restore the original archive"
+        ) from exc
 
 
 def _selection(symbols, start, end, expected_data_kind, archive_reference):
@@ -129,7 +151,8 @@ def _preflight(roots, version, selection, *, direct_binding=False):
     target = selection["interval"]
     interval = DateRange(**meta["interval"])
     if (not set(symbols) <= set(selection["etf_symbols"])
-            or not target["start"] <= interval.start <= interval.end <= target["end"]):
+            or interval.end < target["start"] or interval.start > target["end"]
+            or (not _date_view_allowed(selection) and not target["start"] <= interval.start <= interval.end <= target["end"])):
         raise ETFHandoffError("ETF version outside approved symbols or interval")
     native = acquire_daily(roots, Namespace(
         mode="preview", asset="etf", profile="minimal", market=None, symbols=symbols,
@@ -162,6 +185,12 @@ def _preflight(roots, version, selection, *, direct_binding=False):
 def _personal(selection):
     return (selection["scope"] == FIELD_HANDOFF_SCOPE and selection["data_kind"] == "real"
             and selection["archive_reference"] == PERSONAL_ARCHIVE)
+
+
+def _date_view_allowed(selection):
+    # Exercise the same immutable narrow-view contract through approved fixtures.
+    # This does not widen any real non-personal handoff or grant.
+    return _personal(selection) or (selection["scope"] == FIELD_HANDOFF_SCOPE and selection["data_kind"] == "synthetic")
 
 
 def verified_closed_interval(roots, key):
@@ -202,19 +231,20 @@ def _closed_days(roots, plan, before_read=None):
         if before_read:
             before_read()
         interval = verified_closed_interval(roots, key)
-        if not plan["interval"]["start"] <= interval.start <= interval.end <= plan["interval"]["end"]:
+        left, right = max(interval.start, plan["interval"]["start"]), min(interval.end, plan["interval"]["end"])
+        if left > right or (not _personal(plan) and (left, right) != (interval.start, interval.end)):
             raise ETFHandoffError("Closed calendar outside authorized dates")
-        first, last = date.fromisoformat(interval.start), date.fromisoformat(interval.end)
+        first, last = date.fromisoformat(left), date.fromisoformat(right)
         closed.update(first + timedelta(days=i) for i in range((last - first).days + 1))
     return closed
 
 
-def _personal_sessions(pins):
+def _personal_sessions(pins, interval):
     statuses = {}
     for pin in pins:
         sessions = set(pin.meta["acquisition"]["coverage"]["personal_daily"]["exchange_sessions"])
-        day = date.fromisoformat(pin.start)
-        while day.isoformat() <= pin.end:
+        day = date.fromisoformat(max(pin.start, interval["start"]))
+        while day.isoformat() <= min(pin.end, interval["end"]):
             key = day.isoformat()
             if statuses.setdefault(key, key in sessions) != (key in sessions):
                 raise ETFHandoffError("Conflicting personal daily calendars")
@@ -222,19 +252,16 @@ def _personal_sessions(pins):
     return sorted(key for key, active in statuses.items() if active)
 
 
-def _quarantined(pins):
-    return [q for pin in pins for q in pin.meta["acquisition"]["coverage"].get("quarantined", [])]
-
-
-def _precision_warnings(pins):
-    return [w for pin in pins for w in pin.meta["acquisition"]["coverage"].get("precision_warnings", [])]
+def _view_findings(pins, interval, key):
+    return [row for pin in pins for row in pin.meta["acquisition"]["coverage"].get(key, ())
+            if interval["start"] <= row["session"] <= interval["end"]]
 
 
 def _personal_holes(selection, pins, closed):
     """Allow complementary observations only, never two statuses for the same ETF/day."""
     interval = selection["interval"]
     calendar = set(closed)
-    sessions = _personal_sessions(pins)
+    sessions = _personal_sessions(pins, interval)
     if any(date.fromisoformat(day) in closed for day in sessions):
         raise ETFHandoffError("Inconsistent exchange closure")
     observed, listings = set(), {}
@@ -244,10 +271,11 @@ def _personal_holes(selection, pins, closed):
         listing = info["listings"][symbol]
         if listings.setdefault(symbol, listing) != listing:
             raise ETFHandoffError("Inconsistent ETF listing")
-        first, last = date.fromisoformat(pin.start), date.fromisoformat(pin.end)
+        first = date.fromisoformat(max(pin.start, interval["start"]))
+        last = date.fromisoformat(min(pin.end, interval["end"]))
         calendar.update(first + timedelta(days=i) for i in range((last - first).days + 1))
         for partition in pin.meta["partitions"]:
-            if partition["table"] == "status":
+            if partition["table"] == "status" and interval["start"] <= partition["date"] <= interval["end"]:
                 point = symbol, partition["date"]
                 if point in observed:
                     raise ETFHandoffError("Conflicting ETF observations")
@@ -328,13 +356,15 @@ def _compose(roots, plan, before_read):
     # even one normalized package or partition reference.
     for pin in pins:
         checkpoint()
-        cells = verify_minimal_capture(roots.data, pin.meta)
+        with _native_view_check(plan, pin):
+            cells = verify_minimal_capture(roots.data, pin.meta)
         if pin.version in refs:
             field_summaries.append(evidence_summary(pin.meta, refs[pin.version], evidence[pin.version], cells))
     for pin in pins:
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
-        rows = _verified_rows(roots.data, meta, checkpoint)
+        with _native_view_check(plan, pin):
+            rows = _verified_rows(roots.data, meta, checkpoint)
         local = []
         proof, days, active = audit_daily_rows(meta, rows, version, "etf", local)
         if _personal(plan):
@@ -351,6 +381,8 @@ def _compose(roots, plan, before_read):
                 }]
         gaps.extend(local)
         for day, markets in days.items():
+            if not plan["interval"]["start"] <= day <= plan["interval"]["end"]:
+                continue
             if calendar.setdefault(day, markets) != markets:
                 raise ETFHandoffError("Inconsistent ETF calendar")
         if sorted(item["symbol"] for item in rows["securities"]) != sorted(symbols):
@@ -364,9 +396,9 @@ def _compose(roots, plan, before_read):
     context = {"scope": plan["scope"], "requests": 0, "data_kind": plan["data_kind"], "decision_ready": False,
                "formal_validation_eligible": False, "historical_coverage_verified": False, "gaps": gaps}
     if _personal(plan):
-        context["exchange_sessions"] = _personal_sessions(pins)
-        context["quarantined"] = _quarantined(pins)
-        if warnings := _precision_warnings(pins):
+        context["exchange_sessions"] = _personal_sessions(pins, plan["interval"])
+        context["quarantined"] = _view_findings(pins, plan["interval"], "quarantined")
+        if warnings := _view_findings(pins, plan["interval"], "precision_warnings"):
             context["precision_warnings"] = warnings
         context["coverage_status"] = "partial" if gaps or context["quarantined"] else "complete"
         if context["exchange_sessions"] != sorted(d for d, opened in calendar.items() if opened):
@@ -381,10 +413,11 @@ def _compose(roots, plan, before_read):
             "calendar_sha256": digest(calendar), "shards": shards}
 
 
-def _stored_plan(roots, version, selection, evidence_purpose=None):
+def _stored_plan(roots, version, selection, evidence_purpose=None, *, stored=None):
     if evidence_purpose is not None:
         require_evidence_scope(evidence_purpose, selection)
-    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
+    if stored is None:
+        stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
     plan = _plan(stored["plan"]["versions"], selection)
     if evidence_purpose is not None:
         plan = evidence_plan(plan, evidence_purpose, stored["plan"].get("field_references"))
@@ -510,6 +543,12 @@ def read_field_handoff_headers(roots, version, before_read):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
     stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    if "date_view" in stored["plan"]:
+        return _read_date_view_headers(roots, stored, before_read)
+    return _read_recorded_headers(roots, stored, before_read)
+
+
+def _read_recorded_headers(roots, stored, before_read):
     plan = stored["plan"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                           archive_reference=plan["archive_reference"])
@@ -528,10 +567,10 @@ def read_field_handoff_headers(roots, version, before_read):
         before_read()
         pins.append(_preflight(roots, v, plan, direct_binding=True))
     pins.sort()
-    if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins)
-                            or stored["quarantined"] != _quarantined(pins)
-                            or stored.get("precision_warnings", []) != _precision_warnings(pins)
-                            or stored["coverage_status"] != ("partial" if _quarantined(pins) else "complete")):
+    if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins, plan["interval"])
+                            or stored["quarantined"] != _view_findings(pins, plan["interval"], "quarantined")
+                            or stored.get("precision_warnings", []) != _view_findings(pins, plan["interval"], "precision_warnings")
+                            or stored["coverage_status"] != ("partial" if _view_findings(pins, plan["interval"], "quarantined") else "complete")):
         raise ETFHandoffError("ETF calendar differs from native custody")
     bare = {pin.version: pin.meta for pin in pins}
     if _holes(plan, pins, _closed_days(roots, plan, before_read)) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:
@@ -548,13 +587,179 @@ def read_field_handoff_headers(roots, version, before_read):
     return stored, bare, receipts
 
 
+def _date_view_parents(sources):
+    parents = sorted(sha256_text(key, "parent ETF handoff") for key in sources)
+    if not 1 <= len(parents) <= 64 or len(parents) != len(set(parents)):
+        raise ETFHandoffError("Select distinct recorded ETF parent handoffs")
+    return parents
+
+
+def check_date_view_owner(roots, owner):
+    """Check the exact current or proven predecessor owner of a bounded read."""
+    if owner_workspace_reference(roots) == owner:
+        return
+    if owner not in (previous_overlap_owners(roots) or ()):
+        raise ETFHandoffError("Cannot verify the original ETF date-view owner")
+
+
+def _date_view_checkpoint(roots, owner, before_read, *, allow_previous=False):
+    def checkpoint():
+        if before_read is not None:
+            before_read()
+        if allow_previous:
+            check_date_view_owner(roots, owner)
+        elif owner_workspace_reference(roots) != owner:
+            raise ETFHandoffError("ETF date view requires the current owner to publish")
+    return checkpoint
+
+
+def _date_view_parent(roots, key, checkpoint):
+    try:
+        original = read_pack_receipt(roots.data, key)
+        if "date_view" in original["plan"] or not _personal(original["plan"]):
+            raise ETFHandoffError("Not an original fully verified personal handoff")
+        return _read_recorded_headers(roots, original, checkpoint)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+        raise ETFHandoffError(f"Cannot verify ETF date-view parent {key}; restore the original custody") from None
+
+
+def _overlaps(left, right):
+    return left["start"] <= right["end"] and right["start"] <= left["end"]
+
+
+def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False):
+    """Verify prior custody metadata only. Never check current raw package integrity here."""
+    parents = _date_view_parents(sources)
+    if (selected["data_kind"], selected["archive_reference"]) != ("real", PERSONAL_ARCHIVE):
+        raise ETFHandoffError("ETF date views require recorded personal local market custody")
+    checkpoint = _date_view_checkpoint(roots, owner, before_read, allow_previous=allow_previous)
+    logical = selected["interval"]
+    wanted = set(selected["etf_symbols"])
+    members, closures, outside_objects = {}, set(), set()
+    for key in parents:
+        checkpoint()
+        original, headers, receipts = _date_view_parent(roots, key, checkpoint)
+        parent_plan = original["plan"]
+        refs = {r["version_id"]: r for r in parent_plan["field_references"]}
+        summaries = {r["version_id"]: r for r in original["field_evidence"]}
+        contributes = False
+        for shard in original["shards"]:
+            version = shard["version_id"]
+            native = headers[version]["interval"]
+            symbols = set(shard["securities"])
+            outside_objects.update(p["sha256"] for p in headers[version]["partitions"]
+                                   if p["date"] is None or not logical["start"] <= p["date"] <= logical["end"])
+            if not symbols & wanted or not _overlaps(native, logical):
+                continue
+            start, end = max(native["start"], logical["start"]), min(native["end"], logical["end"])
+            limit = parent_plan["interval"]
+            if not symbols <= wanted or not limit["start"] <= start <= end <= limit["end"]:
+                raise ETFHandoffError(
+                    f"ETF {','.join(sorted(symbols))} shard {version} has no approved date view for {start}..{end}"
+                )
+            member = (headers[version], receipts[version], refs[version], shard, summaries[version])
+            if members.setdefault(version, member) != member:
+                raise ETFHandoffError("Conflicting ETF parent evidence for the exact shard")
+            contributes = True
+        if not contributes:
+            raise ETFHandoffError("ETF parent does not cover any requested member and dates")
+        for ref in parent_plan.get("closed_calendar_refs", ()):
+            checkpoint()
+            span = verified_closed_interval(roots, ref).to_json()
+            if _overlaps(span, logical):
+                closures.add(ref)
+    pins = sorted(_Pin(meta["interval"]["start"], meta["interval"]["end"], version,
+                               sorted(shard["securities"]), meta)
+                  for version, (meta, _, _, shard, _) in members.items())
+    for pin in pins:
+        for part in pin.meta["partitions"]:
+            day = part["date"]
+            if day and logical["start"] <= day <= logical["end"] and part["sha256"] in outside_objects:
+                raise ETFHandoffError(
+                    f"ETF {','.join(pin.symbols)} shard {pin.version} cannot separate the native object on {day}"
+                )
+    plan = evidence_plan(_plan(list(members), selected), FIELD_EVIDENCE_PURPOSE,
+                                 [r for _, _, r, _, _ in members.values()])
+    plan = _with_closures(plan, sorted(closures))
+    plan["date_view"] = {"scope": _DATE_VIEW_SCOPE, "parents": parents, "owner": owner, "fields": list(PERSONAL_FIELDS)}
+    closed = _closed_days(roots, plan, checkpoint)
+    gaps = _holes(plan, pins, closed)
+    if gaps:
+        gap = gaps[0]
+        if gap["code"] == "uncovered_interval":
+            raise ETFHandoffError(f"ETF date view has no observation for {gap['symbol']} on {gap['start']}")
+        raise ETFHandoffError(f"ETF date view lacks a verified calendar or listing for {logical['start']}..{logical['end']}")
+    if isolated := _view_findings(pins, logical, "quarantined"):
+        item = isolated[0]
+        raise ETFHandoffError(f"ETF {item['symbol']} has quarantined observations on {item['session']}")
+    open_days = _personal_sessions(pins, logical)
+    if not open_days:
+        raise ETFHandoffError("ETF date view contains no open sessions")
+    opened = set(open_days)
+    first, last = (date.fromisoformat(logical[k]) for k in ("start", "end"))
+    days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+    calendar = {day: ["SSE", "SZSE"] if day in opened else [] for day in days}
+    checkpoint()
+    report = {
+        "scope": plan["scope"], "requests": 0, "data_kind": "real", "status": "recorded", "plan": plan,
+        "plan_id": digest(plan), "calendar_sha256": digest(calendar), "exchange_sessions": open_days,
+        "coverage_status": "complete", "quarantined": [], "gaps": [], "historical_coverage_verified": False,
+        "decision_ready": False, "formal_validation_eligible": False, "shadow_eligible": False,
+        "shards": [members[p.version][3] for p in pins], "field_evidence": [members[p.version][4] for p in pins],
+        "verification": {"source": "prior_full_handoff", "market_payload_reads": 0},
+    }
+    if warnings := _view_findings(pins, logical, "precision_warnings"):
+        report["precision_warnings"] = warnings
+    return report, {p.version: members[p.version][0] for p in pins}, {p.version: members[p.version][1] for p in pins}
+
+
+def _read_date_view_headers(roots, stored, before_read):
+    plan = stored["plan"]
+    view = plan["date_view"]
+    selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
+                                  archive_reference=plan["archive_reference"])
+    report, headers, receipts = _derive_date_view(roots, selected, view["parents"], view["owner"], before_read,
+                                                 allow_previous=True)
+    if digest(report) != digest(stored):
+        raise ETFHandoffError("ETF date view no longer matches its exact approved custody")
+    return report, headers, receipts
+
+
+def _initialize_date_view(roots, args, selection, before_read):
+    if (not (args.preview or args.execute) or args.etf_evidence_purpose is not None or args.source is not None
+            or args.etf_field_references is not None or (args.preview and args.confirm_private_archive is not None)):
+        raise ETFHandoffError("Preview or confirm an exact ETF date view with recorded parents only")
+    owner = owner_workspace_reference(roots)
+    report, _, _ = _derive_date_view(roots, selection, args.derive_etf_date_view, owner, before_read)
+    if args.preview:
+        return {**report, "status": "planned", "estimate": {"requests": 0, "market_payload_reads": 0}}
+    if report["plan_id"] != args.confirm_private_archive:
+        raise ETFHandoffError("Confirm the exact ETF date view plan")
+    version = archive_pack_receipt(roots.data, report, before_write=_date_view_checkpoint(roots, owner, before_read))
+    return {**report, "etf_handoff_version": version}
+
+
 def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None,
-                     evidence_purpose=None):
-    """Verify the complete externally authorized selection; not a query or field grant."""
+                     evidence_purpose=None, allow_metadata_date_view=False):
+    """Verify the complete handoff, or explicitly reread an owner-local metadata view."""
+
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
     try:
-        plan, _ = _stored_plan(roots, version, selection, evidence_purpose)
+        if evidence_purpose is not None:
+            require_evidence_scope(evidence_purpose, selection)
+        stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
+        if "date_view" in stored["plan"]:
+            if not allow_metadata_date_view:
+                raise ETFHandoffError("A Discovery date view is not a full ETF archive replay")
+            plan = stored["plan"]
+            if any(plan[name] != selection[name] for name in ("etf_symbols", "interval", "archive_reference", "data_kind")):
+                raise ETFHandoffError("ETF date view does not match the exact approved scope")
+            if evidence_purpose not in (None, FIELD_EVIDENCE_PURPOSE):
+                raise ETFHandoffError("ETF date view is for historical Discovery only")
+            expected, _, _ = _read_date_view_headers(roots, stored, before_read)
+            return {**expected, "etf_handoff_version": version}
+        plan, _ = _stored_plan(roots, version, selection, evidence_purpose, stored=stored)
         expected = _compose(roots, plan, before_read)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
@@ -574,13 +779,15 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
         raise ETFHandoffError("Select only Minimal ETF versions, scope and archive grant")
     scope = dict(symbols=args.etf_symbols, start=args.start, end=args.end, expected_data_kind=args.expect_data_kind,
                  archive_reference=args.archive_reference)
+    if getattr(args, "derive_etf_date_view", None) is not None:
+        return _initialize_date_view(roots, args, _selection(**scope), before_read)
     purpose = getattr(args, "etf_evidence_purpose", None)
     field_refs = getattr(args, "etf_field_references", None)
     if args.etf_handoff_version is not None:
         if not args.offline or args.confirm_private_archive is not None or field_refs is not None:
             raise ETFHandoffError("Use the exact ETF handoff offline")
         return read_etf_handoff(roots, args.etf_handoff_version, **scope, before_read=before_read,
-                                evidence_purpose=purpose)
+                                evidence_purpose=purpose, allow_metadata_date_view=True)
     if not (args.preview or args.execute):
         raise ETFHandoffError("Preview or approve the exact ETF handoff")
     try:
@@ -611,9 +818,10 @@ def preflight_personal_shards(roots, refs, start, end, *, symbols):
     pins = [_preflight(roots, v, plan, direct_binding=True) for v in plan["versions"]]
     evidence_receipts(roots.data, plan, {pin.version: pin.meta for pin in pins})
     for pin in pins:
-        bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"], allow_personal_precision=True)
-        if not bound or bound["version_id"] != pin.version:
-            raise ETFHandoffError("Restore the previously approved ETF acquisition")
+        with _native_view_check(plan, pin):
+            bound = acquired_version(roots.data, pin.meta["acquisition"]["request_id"], allow_personal_precision=True)
+            if not bound or bound["version_id"] != pin.version:
+                raise ETFHandoffError("Restore the previously approved ETF acquisition")
 
 
 def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):

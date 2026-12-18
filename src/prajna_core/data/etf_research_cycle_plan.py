@@ -20,6 +20,7 @@ def _exchange_sessions(stored, headers):
     shards = {item["version_id"]: item["securities"] for item in stored["shards"]}
     if shards.keys() != headers.keys() or len(shards) != len(stored["shards"]):
         raise ValueError("Missing ETF calendar shard")
+    logical = stored["plan"]["interval"]
     for version, header in headers.items():
         bounds = header["interval"]
         expected = Counter()
@@ -32,7 +33,8 @@ def _exchange_sessions(stored, headers):
             isolated = header.get("acquisition", {}).get("coverage", {}).get("quarantined", [])
             absent.difference_update(row["session"] for row in isolated)
             expected.update(day for day in sessions[start:stop] if day not in absent)
-        status = {p["date"]: p["count"] for p in header["partitions"] if p["table"] == "status"}
+        status = {p["date"]: p["count"] for p in header["partitions"] if p["table"] == "status"
+                  and logical["start"] <= p["date"] <= logical["end"]}
         if status != dict(expected):
             raise ValueError("ETF status coverage differs from the exchange calendar")
     return set(sessions)
@@ -46,7 +48,7 @@ def checked_calendar(stored, headers):
     observed = _exchange_sessions(stored, headers) if stored["plan"]["data_kind"] == "real" else {
         part["date"]
         for manifest in headers.values() for part in manifest["partitions"]
-        if part["table"] == "status"
+        if part["table"] == "status" and interval.start <= part["date"] <= interval.end
     }
     first, last = date.fromisoformat(interval.start), date.fromisoformat(interval.end)
     days = ((first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1))

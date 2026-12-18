@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data import etf_research_preferences as pref
 from prajna_core.data.daily_builds import daily_fields, daily_selection
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
@@ -16,6 +17,7 @@ from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import (
     owner_workspace_reference,
+    previous_overlap_owners,
     previous_portfolio_owners,
     previous_revocation_owner,
     workspace_state_lock,
@@ -23,7 +25,7 @@ from prajna_core.workspace.setup import (
 from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
 
-PORTFOLIO_DISCOVERY_FIELDS = ("etf_close", "etf_open", "suspended")
+PORTFOLIO_DISCOVERY_FIELDS = pref.PERSONAL_FIELDS
 
 PURPOSES = ("historical_discovery", "system_replay")
 
@@ -81,10 +83,15 @@ def _read(base, key):
     raw = read_local_packet(path, "ETF research grant", limit=16384)
     record = json.loads(raw)
     grant = record["grant"]
+    keys = {"scope", "data_kind", "purpose", "allow_l3", "archive_reference", "version_id",
+            "workspace_ref", "issued_at", "expires_at", "selection"}
+    if grant["scope"] == "etf_research_grant_v2":
+        keys.add("preference")
+        pref.validate_preference(grant)
+    elif grant["scope"] != "etf_research_grant_v1":
+        raise ResearchBuildError("Invalid ETF research grant")
     if (record.keys() != {"grant", "revoked"} or type(record["revoked"]) is not bool or digest(grant) != key
-            or grant.keys() != {"scope", "data_kind", "purpose", "allow_l3", "archive_reference", "version_id",
-                                "workspace_ref", "issued_at", "expires_at", "selection"}
-            or grant["scope"] != "etf_research_grant_v1"):
+            or grant.keys() != keys):
         raise ResearchBuildError("Invalid ETF research grant")
     _check_use(grant)
     sha256_text(grant["version_id"], "ETF handoff")
@@ -120,10 +127,40 @@ def _portfolio_owner(roots, grant, workspace):
     return owner == workspace or (_portfolio_scope(grant) and owner in previous_portfolio_owners(roots))
 
 
+def _intent_owner(roots, grant, workspace):
+    return grant["workspace_ref"] == workspace or grant["workspace_ref"] in (previous_overlap_owners(roots) or ())
+
+
+def _live_parent(roots, base, grant, workspace, now):
+    intent = grant.get("preference")
+    if intent is None:
+        return
+    if not _intent_owner(roots, grant, workspace):
+        raise pref.scope_gap("preference belongs to another workspace or its upgrade lineage is incomplete")
+    if intent["parent"] is None:
+        return
+    record = _read(base, intent["parent"])
+    anchor = record["grant"]
+    if (anchor.get("preference") != {"source": intent["source"], "parent": None}
+            or not _intent_owner(roots, anchor, workspace) or anchor["allow_l3"] != grant["allow_l3"]):
+        raise pref.scope_gap("research preference provenance or owner changed")
+    pref.ensure_live(record, now, grant_expiry)
+    if "constraint" in intent:
+        bound = _read(base, intent["constraint"])
+        original = bound["grant"]
+        limit, valid_until = grant_expiry(original), grant_expiry(grant)
+        if (not pref.explicit(original) or not pref.same_selection(original, grant)
+                or not _intent_owner(roots, original, workspace)
+                or limit is None or valid_until is None or valid_until > limit):
+            raise pref.scope_gap("exact selection's expiry constraint cannot be verified")
+        pref.ensure_live(bound, now, grant_expiry)
+
+
 def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portfolio=False):
     """Use one instant for owner, source, and any narrower delegated expiry."""
     workspace = _workspace(roots)
-    record = _read(_directory(roots), key)
+    base = _directory(roots)
+    record = _read(base, key)
     grant = record["grant"]
     if not portfolio or not _portfolio_owner(roots, grant, workspace):
         _owner(record, workspace)
@@ -131,6 +168,7 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portf
     expiry = grant_expiry(grant)
     if record["revoked"] or (expiry is not None and now >= expiry):
         raise ResearchBuildError("ETF research grant expired or revoked")
+    _live_parent(roots, base, grant, workspace, now)
     require_current_evidence(source_deadline, now)
     if consumer_deadline is not None and now >= consumer_deadline:
         raise ResearchBuildError("Expired dependent ETF grant")
@@ -160,6 +198,10 @@ def discovery_grants(roots, fields, *, symbols=None, key=None):
                 and grant["purpose"] == "historical_discovery"
                 and matches
                 and _portfolio_owner(roots, grant, owner)):
+            try:
+                _live_parent(roots, base, grant, owner, datetime.now(UTC))
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
             found = True
             yield path.name
     if damaged and not found:
@@ -174,16 +216,77 @@ def verify_prior_grant(roots, key, owner, current):
         raise ResearchBuildError("ETF research grant expired or revoked")
     # The caller verifies generation lineage against the immutable cycle.
     original = record["grant"]
-    if any(original[k] != current[k] for k in current.keys() - {"workspace_ref", "issued_at", "expires_at"}):
+    _live_parent(roots, _directory(roots), original, owner, datetime.now(UTC))
+    if any(original.get(k) != current[k] for k in current.keys() - {"workspace_ref", "issued_at", "expires_at"}):
         raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
+
+
+def has_etf_discovery_preference(roots):
+    """Detect explicit intent, not authority. Never create a folder or read a market object."""
+    base = _directory(roots)
+    if not base.exists():
+        return False
+    try:
+        return any("preference" in record["grant"] for _, record in pref.records(base, _read))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise pref.scope_gap("damaged local research permission; cannot determine the recorded preference") from None
+
+
+def _reuse_registration(roots, base, workspace, grant, source, deadline):
+    # Called under grant + workspace locks. The broad preference cannot relax
+    # an explicit time limit or revocation already recorded for this selection.
+    now = datetime.now(UTC)
+    items = list(pref.records(base, _read))
+
+    def valid(g):
+        return _intent_owner(roots, g, workspace)
+
+    parent, anchor = pref.current_anchor(items, valid, source, grant["allow_l3"], now, grant_expiry)
+    intent = {"source": source, "parent": parent}
+    anchor_expiry = grant_expiry(anchor)
+    expiry = min((d for d in (anchor_expiry, deadline) if d is not None), default=None)
+    exact = [(key, entry) for key, entry in items if
+             pref.same_selection(entry["grant"], grant) and valid(entry["grant"])]
+    constraints = []
+    for key, record in exact:
+        old = record["grant"]
+        limit = grant_expiry(old)
+        explicit = pref.explicit(old)
+        if (explicit or old["issued_at"] >= anchor["issued_at"]) and (
+                record["revoked"] or (limit is not None and now >= limit)):
+            raise pref.scope_gap("exact selection was expired or revoked")
+        if key != parent and explicit and limit is not None and (anchor_expiry is None or limit < anchor_expiry):
+            constraints.append((limit, key))
+    if constraints:
+        limit, intent["constraint"] = min(constraints)
+        expiry = min(limit, expiry) if expiry is not None else limit
+    for key, record in exact:
+        old = record["grant"]
+        if (old["workspace_ref"] == workspace and old["version_id"] == grant["version_id"]
+                and grant_expiry(old) == expiry and (
+                    old.get("preference") == intent or (key == parent and "constraint" not in intent))):
+            pref.ensure_live(record, now, grant_expiry)
+            return intent, expiry, {**old, "status": "reused", "grant_id": key}
+    return intent, expiry, None
+
+
+def require_handoff_fields(plan, purpose, fields):
+    if "date_view" in plan and (purpose != "historical_discovery" or not set(fields) <= set(plan["date_view"]["fields"])):
+        raise ResearchBuildError("ETF date view authorizes only its recorded Discovery fields")
 
 
 def record_grant(roots, args, inspect):
     workspace = _workspace(roots)
     aim = args.research_purpose
     ongoing = getattr(args, "confirm_source_until_revoked", False) is True
-    expiry = None if ongoing else package_instant(args.expires_at, "grant expiry")
+    reuse = getattr(args, "reuse_etf_discovery_preference", False) is True
+    remember = getattr(args, "remember_etf_discovery_preference", False) is True
+    if reuse and (remember or ongoing or args.expires_at is not None):
+        raise pref.scope_gap("reuse cannot extend or replace the original preference's duration")
+    expiry = None if ongoing or reuse else package_instant(args.expires_at, "grant expiry")
     now = datetime.now(UTC)
+    if (remember or reuse) and aim != "historical_discovery":
+        raise pref.scope_gap("research purpose is not historical Discovery")
     if ((expiry is not None and expiry <= now) or aim not in PURPOSES
             or (args.allow_l3 and aim != "historical_discovery")):
         raise ResearchBuildError("Invalid ETF research purpose or expiry")
@@ -216,6 +319,7 @@ def record_grant(roots, args, inspect):
                            for h in headers.values())):
         raise ResearchBuildError("Cannot confirm ongoing private ETF research and archival rights")
     plan = stored["plan"]
+    require_handoff_fields(plan, aim, fields)
     selection = daily_selection({"universe": {"symbols": plan["etf_symbols"]}, "fields": fields,
                                  "interval": plan["interval"], "as_of": ceiling.isoformat()},
                                 symbols=requested["universe"]["symbols"], **requested["interval"], fields=fields)
@@ -225,11 +329,26 @@ def record_grant(roots, args, inspect):
         "issued_at": now.isoformat(), "expires_at": expiry.isoformat() if expiry else None, "selection": selection,
     }
     _check_use(grant)
-    grant_expiry(grant)
-    key = digest(grant)
+    source = pref.source_scope(plan, headers, fields, aim) if remember or reuse else None
+    if not reuse:
+        grant_expiry(grant)
     base = _directory(roots, create=True)
-    with legacy_v1.writer_lock(base):
+    with legacy_v1.writer_lock(base), workspace_state_lock(roots):
         checkpoint()
+        if source:
+            intent = {"source": source, "parent": None}
+            if reuse:
+                intent, expiry, prior = _reuse_registration(roots, base, workspace, grant, source, deadline)
+                if prior is not None:
+                    return prior
+                grant["expires_at"] = expiry.isoformat() if expiry else None
+            elif deadline is not None and expiry is not None:
+                expiry = min(expiry, deadline)
+                grant["expires_at"] = expiry.isoformat()
+            grant.update(scope="etf_research_grant_v2", preference=intent)
+            grant_expiry(grant)
+            checkpoint()
+        key = digest(grant)
         # Unique issuance time keeps a new approval separate from a revoked grant.
         if (base / key).exists():
             raise ResearchBuildError("ETF research grant was already issued")

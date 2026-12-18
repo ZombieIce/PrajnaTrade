@@ -75,14 +75,59 @@ and `storage restore --from <backup> --sha256 <snapshot_sha256>` into a new
 private data root; repeat the pinned offline read there. A backup is not
 a grant. Re-authorize a new workspace separately.
 
-Extend the exact interval outwards; do not shorten it across an existing
-physical shard. A conflicting listing, revision or damaged reference must
+A logical interval can intersect a longer physical shard. Keep its immutable
+reference and verify the complete physical header; only licensed session
+objects within the selected logical interval reach Discovery. Never trim or
+replace the original shard. A conflicting listing, revision or damaged reference must
 be investigated and the original evidence restored, never silently replaced.
 An absent status and bar on an open day is an actual gap, not a holiday.
 Repeat the original request to fill just those sessions with complementary,
 non-duplicated native observations. An unverified calendar before all listings
 is not inferred from quotes. Updates are not an automatic scan for vendor
 restatements. A shard with no publishable observations remains incomplete.
+
+When not even the data operator may open a longer archive, use a bounded
+Discovery view. Select exact earlier fully verified personal handoffs
+(PARENT), the approved ETF basket and inclusive Shanghai dates:
+
+```sh
+prajna-data init-packs --derive-etf-date-view "$PARENT_A" "$PARENT_B" \
+  --etf-symbols ... --start "$S" --end "$E" --expect-data-kind real \
+  --archive-reference baostock-personal-daily-v1 --preview
+```
+
+Repeat with `--execute --confirm-private-archive "$PLAN_ID"`. Reopen the
+result using `init-packs --etf-handoff-version "$VIEW" --offline` with the
+same basket, dates, data kind and archive reference. All three operations
+check existing parent receipts, bindings and dated indices, open no market
+payload and issue zero requests. They neither reverify the complete archive
+bytes today nor rewrite or copy the original archive. Loss or disagreement
+in parent evidence is an error, not a new download or a legacy replay.
+
+A formal upgrade in the same workspace can reopen the exact old view when
+the predecessor chain proves its owner. Missing or altered lineage and other
+workspaces cannot reopen it. New views are always published by the current
+owner; a pre-upgrade preview is not approval for a new publication.
+Legacy full-history and review readers do not accept date-view IDs.
+
+For portfolio continuity, an older setup record without a predecessor digest
+may nominate the same physical workspace's earlier owner. The original
+still-live exact grant, Build, cycle and source references must independently
+verify before its Discovery cut can be inherited. A recorded but damaged
+digest does not qualify. The earlier grant supplies only the cut, never
+market-data authority for the new basket. Incomplete upgrade history leaves
+the Validation overlap count unknown; it does not make the count zero.
+
+This owner-bound view is not a grant. Authorize only its permitted
+`etf_open`, `etf_close` and `suspended` fields for historical Discovery;
+use a reference-only Build and explicitly inherit the original freeze
+(`prajna-discovery etf … --inherit-cycle` for explicit study and grant).
+The consumer verifies the hash and individual field commitments of each
+allowed date object when opening it. Validation and days outside the view are
+not opened. A damaged selected object rejects the read; the view cannot
+fall back to another version, full-shard replay, a new split or a transfer.
+Use the unchanged history workflow when complete present-day archive
+verification is required and all affected dates may be read.
 
 Only the original 511260, 513300 and 518880 have a rounding exception,
 and only under the native BaoStock daily contract.
@@ -180,18 +225,24 @@ Complete history is required only for a numeric total of previous overlap;
 unknown has no count. Stored trial reports retain their original evidence.
 The operator never exposes protected dates or other IDs.
 
-To add assets in the same study for the first time, the operator must
-explicitly supply the new study name, expanded grant and original
-`--inherit-cycle` reference. Later calls can recover a unique existing
-binding automatically; they never create an expanded binding. Both grants
-must remain current through publication, Discovery and receipt checks under
-the same workspace, with the original shards intact, a verifiable source
-cycle, and an identical calendar and ending session. The new cycle keeps the
-original protected boundary. Later listings shorten the jointly usable
-Discovery prefix; rerun controls on the same scoring dates. Incompatible
-dates, missing source-cycle evidence, insufficient common warmup or a
-protected interval blocking Discovery means **stop**. Do not silently fall
-back to a fresh cut.
+To expand, reduce or recompose a basket, prefer `etf preview --symbols ...`
+and optionally `--from-study STUDY` to select a prior study by name. Where a
+current grant covers the selection and the lineage is unambiguous, the
+operator resolves the binding; preview is read-only and run may pin the
+new selection. Authorized sync can register a new release under a previously
+recorded, compatible local Discovery preference. If the operator already has
+the exact identifiers, the explicit name, current grant and
+`--inherit-cycle` are a manual alternative, not the default. A boundary
+reference never transfers authority to read.
+
+Each ancestor must have verifiable ownership, the original physical
+references, an active grant and a compatible calendar in the relevant
+overlap. Ending dates may differ. Warmup and scoring use only the original
+opened sessions that also fit the current licensed scope and evidence for the
+selected members. All protected dates stay closed. A later listing affects
+only a basket that selects it, and comparisons use compatible shared scored
+dates. Conflicting calendars, missing lineage, insufficient common warmup or
+protection blocking Discovery means **stop**. Do not fall back to a fresh cut.
 A coincidentally matching cut in an older expanded-basket record is not
 proof of declared inheritance; it cannot be adopted by the portfolio entry.
 An upgrade does not erase protection or transfer grants to a different

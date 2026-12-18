@@ -552,6 +552,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 lifetime.add_argument("--expires-at", action=_SingleSourceOption)
                 lifetime.add_argument("--confirm-source-until-revoked", action="store_true",
                                       help="Explicitly confirm source rights for ongoing personal local Discovery")
+                lifetime.add_argument("--reuse-etf-discovery-preference", action="store_true",
+                                      help="Reuse the original local Discovery purpose, source and lifetime")
+                command.add_argument("--remember-etf-discovery-preference", action="store_true",
+                                     help="Keep this personal purpose and source for compatible future ETF research")
                 for key in ("etf-handoff-version", "start", "end", "as-of"):
                     command.add_argument("--" + key, action=_SingleSourceOption, required=True)
                 for key in ("symbols", "fields"):
@@ -753,6 +757,12 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.etf_history import history
 
             report = history(roots, args)
+            if (args.mode == "execute" and args.personal_research and report["status"] in {"recorded", "completed"}
+                    and report.get("etf_handoff_version")):
+                from prajna_core.data.etf_prepare import register_remembered_history
+
+                if entry := register_remembered_history(roots, report, args.start, args.end):
+                    report["discovery_registration"] = entry
         elif args.command in {"import-membership", "membership"}:
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.membership import import_membership, read_membership
@@ -876,10 +886,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 ))
                 initialize = compose_references if compose else initialize_packs
                 selection = args.stock_reference is not None or args.selected_standard_version is not None
-                if ((args.etf_evidence_purpose is not None or args.etf_field_references is not None)
-                        and args.publish_etf is None and args.etf_handoff_version is None):
+                etf_only = any(v is not None for v in (
+                    args.publish_etf, args.etf_handoff_version, args.derive_etf_date_view,
+                ))
+                if (args.etf_evidence_purpose is not None or args.etf_field_references is not None) and not etf_only:
                     raise ValueError("ETF field references require the ETF-only handoff")
                 if args.standard_source is not None:
+                    if args.derive_etf_date_view is not None:
+                        raise ValueError("An ETF date view cannot use any source transport")
                     from prajna_core.data.standard_plan import initialize_standard_plan
 
                     initialize = initialize_standard_plan
@@ -892,7 +906,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     from prajna_core.data.standard_handoff import initialize_standard_handoff
 
                     initialize = initialize_standard_handoff
-                elif args.publish_etf is not None or args.etf_handoff_version is not None:
+                elif etf_only:
                     from prajna_core.data.etf_handoff import initialize_etf_handoff
 
                     initialize = initialize_etf_handoff
@@ -1111,9 +1125,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         if args.command == "etf-history":
             from prajna_core.contracts.acquisition import AcquisitionRejected
             from prajna_core.data.etf_history import HistoryError
+            from prajna_core.data.etf_research_grants import ResearchBuildError
 
             reason = (error.issue.value if isinstance(error, AcquisitionRejected)
-                      else str(error) if isinstance(error, HistoryError) else "Invalid ETF history scope, storage or evidence")
+                      else str(error) if isinstance(error, (HistoryError, ResearchBuildError))
+                      else "Invalid ETF history scope, storage or evidence")
         elif acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 
@@ -1127,8 +1143,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         elif (args.command in {"authorize-etf-research", "revoke-etf-research"}
               or (args.command in {"build-daily", "read-build", "cycle-daily", "project-daily"} and args.research_grant is not None)):
             from prajna_core.data.etf_research_grants import ResearchBuildError
+            from prajna_core.data.etf_research_preferences import ETFPreferenceError
 
-            reason = str(error) if isinstance(error, ResearchBuildError) else "Invalid ETF research scope or evidence"
+            reason = (str(error) if isinstance(error, (ResearchBuildError, ETFPreferenceError))
+                      else "Invalid ETF research scope or evidence")
         elif args.command == "cycle-daily":
             from prajna_core.data.daily_cycles import CycleProtectionError
 
@@ -1136,7 +1154,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = "Selection outside daily Build" if isinstance(error, CycleProtectionError) else str(error)
         elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
             reason = "Invalid ETF Build scope, grant, cutoff or evidence"
-        elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
+        elif args.command == "init-packs" and any(v is not None for v in (
+            args.publish_etf, args.etf_handoff_version, args.derive_etf_date_view,
+        )):
             from prajna_core.data.etf_handoff import ETFHandoffError
 
             reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF scope, permission or evidence"

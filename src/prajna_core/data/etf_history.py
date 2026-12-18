@@ -12,6 +12,7 @@ from prajna_core.data.acquisition import acquire_daily, replay_etf_precision
 from prajna_core.data.etf_evidence_refs import PURPOSE
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.etf_handoff import (
+    UnsafeETFDateView,
     preflight_personal_shards,
     publish_personal_history,
     read_etf_handoff,
@@ -62,18 +63,36 @@ def _capture(roots, part, *, offline=False):
     return acquire_daily(roots, args, personal_history=True)
 
 
+def _view_coverage(values, physical, logical, sessions):
+    """Keep the receipt's native evidence intact; display only the owner's logical dates."""
+    first, last = max(physical["start"], logical["start"]), min(physical["end"], logical["end"])
+    if first == physical["start"] and last == physical["end"]:
+        return values
+    days = [d for d in sessions if first <= d <= last]
+    missing = set(values["missing_dates"])
+    quoted = [d for d in days if d >= values["listing"] and (values["delisting"] is None or d < values["delisting"])
+              and d not in missing]
+    return {**values, "calendar_starts_after_listing": first > values["listing"],
+            "latest_settled_session": days[-1] if days else None,
+            "first_quote": min(quoted, default=None), "last_quote": max(quoted, default=None),
+            "first_settled_quote": min(quoted, default=None), "last_settled_quote": max(quoted, default=None),
+            **{key: [d for d in values[key] if first <= d <= last]
+               for key in ("missing_dates", "suspended_dates", "zero_volume_dates")}}
+
+
 def _summary(report, release):
     funds = {}
     for shard in release["shards"]:
         for code, values in shard["securities"].items():
+            values = _view_coverage(values, shard["interval"], report["interval"], release["exchange_sessions"])
             if code not in funds:
                 funds[code] = values.copy()
                 continue
             summary = funds[code]
             for field in ("first_quote", "first_settled_quote"):
-                summary[field] = min(summary[field], values[field])
+                summary[field] = min((v for v in (summary[field], values[field]) if v is not None), default=None)
             for field in ("last_quote", "last_settled_quote", "latest_settled_session"):
-                summary[field] = max(summary[field], values[field])
+                summary[field] = max((v for v in (summary[field], values[field]) if v is not None), default=None)
             for field in ("missing_dates", "suspended_dates", "zero_volume_dates"):
                 summary[field] = summary[field] + values[field]
     missing = [{"symbols": [g["symbol"]], "start": g["start"], "end": g["end"]}
@@ -101,6 +120,13 @@ def _summary(report, release):
 
 
 def history(roots, args):
+    try:
+        return _history(roots, args)
+    except UnsafeETFDateView as exc:
+        raise HistoryError(str(exc)) from None
+
+
+def _history(roots, args):
     replay = getattr(args, "replay_precision", None)
     if replay is not None:
         if args.mode != "offline" or args.version is not None:
@@ -140,9 +166,11 @@ def _inventory(roots, interval, symbols, *, recover):
     selected_symbols = set(symbols)
     for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
         plan = receipt["plan"]
+        if "date_view" in plan:
+            continue  # A bounded Discovery reference is not a native history replay pin.
         if receipt["scope"] == "etf_calendar_closed_v1":
             span = plan["interval"]
-            if interval.start <= span["start"] <= span["end"] <= interval.end:
+            if span["start"] <= interval.end and interval.start <= span["end"]:
                 closed[key] = verified_closed_interval(roots, key)
             continue
         if receipt["scope"] != "daily_acquisition":
@@ -170,8 +198,6 @@ def _inventory(roots, interval, symbols, *, recover):
         bounds = plan["interval"]
         if bounds["end"] < interval.start or bounds["start"] > interval.end:
             continue
-        if bounds["start"] < interval.start or bounds["end"] > interval.end:
-            raise HistoryError("Requested boundary cuts an archived shard; select its recorded dates or exact version")
         symbol = plan["codes"][0][3:]
         listing = receipt["coverage"]["personal_daily"]["listings"][symbol]
         if listings.setdefault(symbol, listing) != listing:
@@ -188,7 +214,7 @@ def _inventory(roots, interval, symbols, *, recover):
         if parent := receipt.get("precision_replay_of"):
             successors[parent] = ref["version_id"]
         for cell in receipt["field_evidence"]["cells"]:
-            if cell["field"] == "suspended":
+            if cell["field"] == "suspended" and interval.start <= cell["session"] <= interval.end:
                 point = window[0], cell["session"]
                 expected.add(point)
                 if cell["presence"] == "present":
