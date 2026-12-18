@@ -58,9 +58,18 @@ def check_runtime(reference, actual):
     # Standard runners can expose different core counts. Coverage is by exact
     # test ID, independent of worker count. Never use this as a timing match.
     isolation.validate_identity(actual)
-    require(actual["scope"] == isolation.HOSTED_CLAIM
-            and all(actual[k] == reference[k] for k in actual if k != "cpu_count"),
-            "different source or native runtime")
+    require(actual["scope"] == isolation.HOSTED_CLAIM, "invalid native scope")
+    # validate_identity enforces a closed key set. Never print the values.
+    fields = sorted(k for k in actual if k != "cpu_count" and actual[k] != reference[k])
+    if fields:
+        drift = ",".join(fields)
+        kind = "environment" if set(fields) <= {
+            "image", "image_os", "mac_build", "kernel_sha256", "python",
+            "python_build_sha256", "packages",
+        } else "identity"
+        print(json.dumps(dict(stage="runtime_check", category=kind, fields=drift)),
+              file=sys.stderr, flush=True)
+        raise ValueError("different source or native runtime: " + drift)
 
 
 def digest(payload):

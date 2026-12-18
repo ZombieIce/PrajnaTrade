@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   test-fast:
+    timeout-minutes: 36
     name: pytest (fast, ubuntu)
     runs-on: ubuntu-latest
     steps:
@@ -140,6 +141,7 @@ jobs:
         run: python -I scripts/ci_mac.py
 
   lint:
+    timeout-minutes: 8
     name: ruff
     runs-on: ubuntu-latest
     steps:

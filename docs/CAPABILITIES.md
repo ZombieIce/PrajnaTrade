@@ -135,7 +135,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
 - [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
 - [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
-- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
+- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
 
 ## 9. 如何保持清单与 main 一致
 
@@ -154,3 +154,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 旧升级续研 | 原私有许可和固定证据可独立核实时，缺少旧升级摘要不再拦截续研；全历史计数未知不填零。工程回归不代替真实五 ETF 人验。 |
+| [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |

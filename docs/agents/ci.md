@@ -1,4 +1,7 @@
-# #218 CI scheduling and review
+# CI scheduling and review
+
+For the current main baseline, redacted failure categories, process budgets and
+proposed recovery drill see [#427](ci-stability.md). Direct main PRs still run full.
 
 The Linux lanes use `scripts/ci.py`. The macOS lane uses the same planner
 through `python -I scripts/ci_mac.py`. All keep the original markers, worker

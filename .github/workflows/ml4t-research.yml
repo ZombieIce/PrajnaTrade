@@ -21,6 +21,7 @@ permissions:
 
 jobs:
   ml4t-fast:
+    timeout-minutes: 36
     name: fast suite with ML4T research dependencies
     runs-on: ubuntu-latest
     steps:

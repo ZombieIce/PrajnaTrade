@@ -197,12 +197,18 @@ def probe(args, *, assignment=None):
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         start = time.monotonic()
         # Hosted subprocess transcripts may contain private paths or parameters.
-        sink = subprocess.DEVNULL if os.getenv("GITHUB_ACTIONS") == "true" else None
-        outcome = subprocess.run(command, env=env, check=False, stdout=sink, stderr=sink)
+        collecting = "--collect-only" in args
+        phase = "native_collect" if collecting else "native_run"
+        code, _ = ci.supervised_pytest(
+            command, env, phase=phase, timeout=300 if collecting else ci.RUN_TIMEOUT_SECONDS,
+            quiet=os.getenv("GITHUB_ACTIONS") == "true",
+        )
+        if code < 0 or (code and not report.is_file()):
+            print(f"category=subprocess_exit stage={phase} code={code}", file=sys.stderr)
         elapsed_us = round((time.monotonic() - start) * 1_000_000)
         require(report.is_file(), "missing pytest process receipt")
         result = read(report)
-        require(result["exit"] == outcome.returncode, "pytest process and report disagree")
+        require(result["exit"] == code, "pytest process and report disagree")
         return result, elapsed_us
 
 

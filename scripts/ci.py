@@ -23,6 +23,7 @@ ENABLE_L1 = True
 INTEGRATION = "codex/issue-218-v2"
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
+RUN_TIMEOUT_SECONDS = 30 * 60
 COLLECTION_TERM_GRACE_SECONDS = 0.2
 COLLECTION_REAP_SECONDS = 3
 
@@ -293,7 +294,7 @@ def darwin_waitid():
     return observe
 
 
-def wait_for_unreaped_leader(pid, remaining):
+def wait_for_unreaped_leader(pid, remaining, interval=0.02):
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
     mac_observe = darwin_waitid() if sys.platform == "darwin" else None
     while True:
@@ -307,7 +308,7 @@ def wait_for_unreaped_leader(pid, remaining):
             return
         if observed != 0:
             raise ChildProcessError("unexpected mapped pytest collection leader")
-        time.sleep(min(0.02, remaining()))
+        time.sleep(min(interval, remaining()))
 
 
 def verify_collection_group(pid, remaining):
@@ -349,36 +350,69 @@ def verify_collection_group(pid, remaining):
         raise SystemExit(error)
 
 
-def collect_stdout(argv, env):
-    # A default SIGCHLD handler keeps the unreaped leader's PID from being
-    # reused before cleanup. Never fall back to signaling our own group.
+def supervised_pytest(argv, env, *, phase, timeout, capture=False, quiet=True):
+    # A new session does not receive the runner's group termination signal.
+    # Defer interruption across spawn, group cleanup and the final reap.
+    cancelled = False
+
+    def request_stop(*_):
+        nonlocal cancelled
+        cancelled = True
+
+    def check_stop():
+        if cancelled:
+            print(f"category=cancelled stage={phase}", file=sys.stderr, flush=True)
+            raise SystemExit(143)
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
+    try:
+        result = _run_group(argv, env, phase, timeout, capture, quiet, check_stop)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    check_stop()
+    return result
+
+
+def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
+    """Reserve the leader PID through group verification and any necessary cleanup."""
     if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
-        raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
-    deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
+        raise SystemExit("cannot supervise pytest; no coverage receipt")
+    started = time.monotonic()
+    heartbeat = started + 300
     payload = bytearray()
 
     def remaining():
-        seconds = deadline - time.monotonic()
+        nonlocal heartbeat
+        check_stop()
+        now = time.monotonic()
+        seconds = started + timeout - now
         if seconds <= 0:
-            raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+            print(f"category=timeout stage={phase} budget_s={timeout}", file=sys.stderr, flush=True)
+            label = "mapped pytest collection" if capture else f"pytest {phase}"
+            raise SystemExit(f"{label} timed out; no coverage receipt")
+        if now >= heartbeat:
+            print(f"pytest active stage={phase} elapsed_s={int(now-started)}", file=sys.stderr, flush=True)
+            heartbeat = now + 300
         return seconds
 
+    sink = subprocess.DEVNULL if quiet else None
     process = subprocess.Popen(argv, env=env, start_new_session=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.PIPE if capture else sink, stderr=sink)
     try:
-        with selectors.DefaultSelector() as selector:
-            fd = process.stdout.fileno()
-            selector.register(fd, selectors.EVENT_READ)
-            while True:
-                if not selector.select(remaining()):
-                    raise SystemExit("mapped pytest collection timed out; no coverage receipt")
-                block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
-                if not block:
-                    break
-                if len(payload) + len(block) > MAX_COLLECT_BYTES:
-                    raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
-                payload.extend(block)
-        wait_for_unreaped_leader(process.pid, remaining)
+        if capture:
+            with selectors.DefaultSelector() as selector:
+                fd = process.stdout.fileno()
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(min(0.25, remaining())):
+                        continue
+                    block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
+                    if not block:
+                        break
+                    if len(payload) + len(block) > MAX_COLLECT_BYTES:
+                        raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
+                    payload.extend(block)
+        wait_for_unreaped_leader(process.pid, remaining, 0.02 if capture else 0.25)
         verify_collection_group(process.pid, remaining)
     except ChildProcessError:
         # Lost wait ownership; do not signal a PID that may have been reaped.
@@ -387,7 +421,8 @@ def collect_stdout(argv, env):
         stop_collection(process)
         raise
     finally:
-        process.stdout.close()
+        if capture:
+            process.stdout.close()
     # The exited child's group has been checked. No cleanup signals are
     # possible past this point, including even an interrupted final reap.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
@@ -397,6 +432,10 @@ def collect_stdout(argv, env):
         raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def collect_stdout(argv, env):
+    return supervised_pytest(argv, env, phase="collect", timeout=COLLECTION_TIMEOUT_SECONDS, capture=True)
 
 
 def pytest_probe(argv, env, *, phase, report=None):
@@ -414,9 +453,11 @@ def pytest_probe(argv, env, *, phase, report=None):
         if phase == "collect":
             code, collected = collect_stdout(argv, env)
         else:
-            code = subprocess.run(argv, env=env, check=False,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            code, _ = supervised_pytest(argv, env, phase=phase, timeout=RUN_TIMEOUT_SECONDS)
+            if code < 0:
+                print(f"category=subprocess_exit stage={phase} code={code}", file=sys.stderr)
     except (AttributeError, OSError):
+        print(f"category=environment stage={phase}", file=sys.stderr)
         raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
     except KeyboardInterrupt:
         print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)
@@ -576,6 +617,33 @@ def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
         raise SystemExit("unsafe passed test identities")
 
 
+def failure_kind(case):
+    """Diagnostic hints only. Never publish JUnit values or decide retry from them."""
+    failure = case.find("failure")
+    if failure is None:
+        message = case.find("error").get("message", "")
+        stage = "unknown"
+        for phase in ("setup", "teardown"):
+            prefix = f'failed on {phase} with "'
+            if message.startswith(prefix):
+                stage, message = phase, message[len(prefix):]
+                break
+        if message.startswith("collection failure"):
+            stage = "collect"
+    else:
+        stage, message = "call", failure.get("message", "")
+    kind = message.partition(":")[0].split("\n", 1)[0]
+    if message.startswith("assert ") or kind == "AssertionError":
+        return "assertion", stage
+    if kind in {"TimeoutError", "subprocess.TimeoutExpired", "TimeoutExpired"}:
+        return "timeout", stage
+    if kind in {"subprocess.CalledProcessError", "CalledProcessError"}:
+        return "subprocess_exit", stage
+    if kind in {"FileNotFoundError", "PermissionError", "ModuleNotFoundError", "ImportError"}:
+        return "environment", stage
+    return "unknown", stage
+
+
 def checked_cases(report, code, lane, sdk=None):
     if not report.is_file():
         print("missing pytest report; no coverage receipt", file=sys.stderr)
@@ -592,7 +660,9 @@ def checked_cases(report, code, lane, sdk=None):
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
             failed = hashlib.sha256(name.encode()).hexdigest()
+            category, stage = failure_kind(case)
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
+                  f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")

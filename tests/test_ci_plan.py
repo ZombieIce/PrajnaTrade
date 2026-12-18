@@ -843,3 +843,74 @@ def test_collection_count_with_elapsed_clock(monkeypatch, suffix, ok):
     else:
         with pytest.raises(SystemExit, match="inconsistent"):
             ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])
+
+
+@pytest.mark.parametrize(("error", "category"), [
+    ("assert False, 'CANARY'", "assertion"),
+    ("raise TimeoutError('CANARY')", "timeout"),
+    ("raise subprocess.CalledProcessError(7, 'CANARY')", "subprocess_exit"),
+    ("raise FileNotFoundError('CANARY')", "environment"),
+])
+def test_failure_taxonomy_keeps_junit_private(tmp_path, error, category):
+    (tmp_path / "test_import_boundaries.py").write_text(
+        "import subprocess\ndef test_failure():\n    " + error + "\n")
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_SHA="", PYTEST_XDIST_AUTO_NUM_WORKERS="1"), timeout=30,
+    )
+    assert result.returncode and "first_failed_id_sha256=" in result.stderr
+    assert f"category={category} stage=call" in result.stderr
+    assert "CANARY" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_run_timeout_kills_owned_group_without_issuing_receipt(tmp_path, monkeypatch, capsys):
+    import runpy
+
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    monkeypatch.setitem(probe.__globals__, "RUN_TIMEOUT_SECONDS", 1.5)
+    ready = tmp_path / "ready"
+    program = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+print('PRIVATE_TIMEOUT', flush=True)
+time.sleep(4)
+"""
+    with pytest.raises(SystemExit, match="timed out"):
+        probe([sys.executable, "-c", program, str(ready)], os.environ.copy(), phase="run")
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int(ready.read_text()), 0)
+    out, err = capsys.readouterr()
+    assert "PRIVATE_TIMEOUT" not in out + err and "passed_ids_sha256" not in out
+    assert "category=timeout stage=run" in err
+
+
+def test_termination_during_run_reaps_the_new_session(tmp_path):
+    import signal
+    import time
+
+    ready = tmp_path / "started"
+    program = """
+import os, sys, runpy
+runpy.run_path(sys.argv[1])["pytest_probe"](sys.argv[2:], os.environ.copy(), phase="run")
+"""
+    child = """
+from pathlib import Path
+import os, sys, time
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(6)
+"""
+    with subprocess.Popen([sys.executable, "-c", program, str(CI), sys.executable,
+                           "-c", child, str(ready)], stdout=subprocess.PIPE) as supervisor:
+        for _ in range(100):
+            if ready.exists() and ready.stat().st_size:
+                break
+            time.sleep(.03)
+        pid = int(ready.read_text())
+        supervisor.send_signal(signal.SIGTERM)
+        output, _ = supervisor.communicate(timeout=4)
+        assert supervisor.returncode != 0 and b"passed_ids_sha256" not in output
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
