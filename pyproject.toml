@@ -35,7 +35,7 @@ prajna-universe = "prajna_core.universe.cli:main"
 prajna-factor = "prajna_core.factor.cli:main"
 prajna-define = "prajna_core.registry.define:main"
 prajna-discovery = "prajna_core.discovery:main"
-prajna-setup = "prajna_core.workspace.setup:main"
+prajna-setup = "prajna_core.workspace.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

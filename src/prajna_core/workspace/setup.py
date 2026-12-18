@@ -195,7 +195,8 @@ def _grant_revocation_status(roots: WorkspaceRoots, state: dict) -> dict:
             "An older runner, including one upgrading into this release, does not. "
             "A later upgrade does not backfill earlier unbound links. "
             "A recorded binding is checked when needed for revocation; it does not authorize research. "
-            "Revocation cannot cross an unbound link."
+            "An unbound link cannot prove complete history. A frozen local ETF portfolio "
+            "may instead match its existing owner and grant independently."
         ),
     }
 
@@ -214,8 +215,20 @@ def previous_overlap_owners(roots: WorkspaceRoots) -> frozenset[str] | None:
         return None
 
 
-def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
-    """Yield one verified link at a time; revocation stops at the requested owner."""
+def previous_portfolio_owners(roots: WorkspaceRoots) -> Iterator[str]:
+    """Owner-reference candidates for matching an exact local grant, not a history total."""
+    try:
+        yield from _previous_owner_references(roots, legacy_hints=True)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return
+
+
+def _previous_owner_references(roots: WorkspaceRoots, *, legacy_hints=False) -> Iterator[str]:
+    """Yield each owner reference; strict traversal verifies every link.
+
+    Legacy hints are only candidates for a separate exact grant match and
+    never contribute to verified historical attribution.
+    """
     releases = release_directory(roots)
     state = _decode_generation(_generation_packet(roots.state_path))
     repository = state["repository"]
@@ -250,10 +263,16 @@ def _previous_owner_references(roots: WorkspaceRoots) -> Iterator[str]:
             return
         saved = generation / "previous.json"
         expected = _predecessor_digest(state)
-        if state.get("previous_state") != str(saved) or expected is None:
+        if state.get("previous_state") != str(saved):
+            raise ValueError("Missing bound workspace upgrade link")
+        # Old setup writes this fixed private path but no digest. Its paths
+        # are only hints for matching an independently stored exact grant
+        # rooted in the same physical workspace, never an overlap total.
+        legacy = legacy_hints and "previous_state_sha256" not in state
+        if expected is None and not legacy:
             raise ValueError("Missing bound workspace upgrade link")
         raw = _generation_packet(saved)
-        if hashlib.sha256(raw).hexdigest() != expected:
+        if not legacy and hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError("Workspace upgrade link mismatch")
         state = _decode_generation(raw)
         prior = state["roots"]
@@ -520,6 +539,34 @@ def _snapshots(roots: WorkspaceRoots) -> dict:
     return {"verified": len(expected)}
 
 
+def _check_installation(roots, state, python):
+    installation = state.get("installation", {})
+    for filename, key in (("uv.lock", "lock_sha256"), ("pyproject.toml", "project_sha256")):
+        if _hash(roots.platform / filename) != installation.get(key):
+            raise ValueError(f"Installed dependency input changed: {roots.platform / filename}")
+    if not python.get("packages"):
+        raise ValueError(f"Cannot inspect dependencies in target environment: {roots.python}")
+    if python["packages"] != installation.get("packages"):
+        raise ValueError(
+            f"Installed packages differ from locked installation: {roots.environment}"
+        )
+    return {
+        "lock_sha256": installation["lock_sha256"],
+        "installer": "uv sync --locked",
+        "extras": installation.get("extras", []),
+    }
+
+
+def verified_discovery_entry(roots: WorkspaceRoots, state: dict) -> Path:
+    """Verify the recorded checkout and packages before returning its installed Discovery entry."""
+    _platform_check(roots, state["repository"], state["revision"])
+    _check_installation(roots, state, _python_check(roots))
+    entry = roots.environment / "bin/prajna-discovery"
+    if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
+        raise ValueError("Missing recorded Discovery executable; no fallback installation selected")
+    return entry
+
+
 def verify(args: argparse.Namespace) -> dict:
     roots = resolve_workspace(args.workspace)
     validate_workspace_roots(roots)
@@ -537,24 +584,7 @@ def verify(args: argparse.Namespace) -> dict:
     check("platform", lambda: _platform_check(roots, state["repository"], state["revision"]))
     check("python", lambda: _python_check(roots))
 
-    def dependencies():
-        installation = state.get("installation", {})
-        for filename, key in (("uv.lock", "lock_sha256"), ("pyproject.toml", "project_sha256")):
-            if _hash(roots.platform / filename) != installation.get(key):
-                raise ValueError(f"Installed dependency input changed: {roots.platform / filename}")
-        if checks["python"]["status"] != "passed":
-            raise ValueError(f"Cannot inspect dependencies in target environment: {roots.python}")
-        if checks["python"]["packages"] != installation.get("packages"):
-            raise ValueError(
-                f"Installed packages differ from locked installation: {roots.environment}"
-            )
-        return {
-            "lock_sha256": installation["lock_sha256"],
-            "installer": "uv sync --locked",
-            "extras": installation.get("extras", []),
-        }
-
-    check("dependencies", dependencies)
+    check("dependencies", lambda: _check_installation(roots, state, checks["python"]))
     check("storage", lambda: private_storage(roots, repair=False))
     if checks["storage"]["status"] == "passed":
         check("snapshots", lambda: _snapshots(roots))
@@ -661,9 +691,14 @@ def upgrade(args: argparse.Namespace) -> dict:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, locate_etf=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    if locate_etf is not None:
+        locate = commands.add_parser("locate-etf", help="Locate a registered, pinned ETF Discovery installation")
+        selection = locate.add_mutually_exclusive_group()
+        selection.add_argument("--symbols", nargs="+", help="Exact authorized ETF basket")
+        selection.add_argument("--asset-count", type=int, choices=range(1, 17), help="ETF count, excluding cash")
     init = commands.add_parser("init", help="Initialize or repair a compatible pinned workspace")
     init.add_argument(
         "--workspace", help="Outer root; default PRAJNA_WORKSPACE_DIR, metadata, or cwd"
@@ -707,7 +742,8 @@ def main(argv: list[str] | None = None) -> int:
     update.add_argument("--confirm", action="store_true", help="Stage and activate; default preview only")
     args = parser.parse_args(argv)
     try:
-        receipt = {"init": initialize, "verify": verify, "repair": repair, "upgrade": upgrade}[args.command](args)
+        handler = {"init": initialize, "verify": verify, "repair": repair, "upgrade": upgrade, "locate-etf": locate_etf}
+        receipt = handler[args.command](args)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"status": "failed", "error": str(error)}, sort_keys=True))
         print(str(error), file=sys.stderr)

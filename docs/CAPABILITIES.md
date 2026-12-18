@@ -93,7 +93,8 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 | 操作 | 入口与边界 |
 |---|---|
-| 接着原研究做 | 直接用 `etf preview`；唯一匹配时自动找当前许可、固定版本与已证明的原切分。有歧义时按标的或研究名称区分。原许可自然到期后只证明旧边界，不可读数；必须另有同范围现权。撤销、断链或范围不符不得继承或重切 |
+| 新会话找回 ETF 研究 | `prajna-setup locate-etf` 限于已登记工作区、匹配的已装版本和明确的本地范围；唯一匹配按 `resume_argv` 复读，多解提示选择。原回执核对代码、参数、权重（含零权重和 CASH）、成本、版本与冻结周期；旧版逐份用 `resume --run`，缺证即停，CSV 不作身份依据。 |
+| 接着原研究做 | 直接用 `etf preview`；唯一匹配时自动找当前许可、固定版本与已证明的原切分。有歧义时按标的或研究名称区分。同一私有工作区能独立核对原许可、Build 和原切分时，不因旧升级记录缺环要求重签，重叠总数标记未知。原许可自然到期后只证明边界，读取必须另有同范围现权；撤销、来源失效或原切分缺证均不重切 |
 | 看覆盖和研究口径 | `prajna-discovery etf preview` 在已有研究许可内只读核对每只 ETF 覆盖、共同日期、预热、成本、代码及基准。新增标的需另有许可；`--inherit-cycle` 只核对原留出边界，不能继承权限 |
 | 建包或改策略 | 首次任选固定权重、永久组合、全天候分组、逆波动、基础 ERC；再用外部 Python 包。权重严格越界才调仓与旧价格涨跌阈值不是同一规则。零息 CASH 不等同于短债或货币 ETF |
 | 运行 | `etf run` 校验预览后自动准备或复用冻结周期。初始 100 万、单边佣金万一最低零、滑点万二、零印花税；资金、佣金和滑点以生效配置为准。多资产月度等权、单资产买持，另列买持对照，明示是否含 CASH |
@@ -104,6 +105,8 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 **可选现金分红研究。** 在组合的 `etf preview` 和 `etf run` 使用相同的 `--dividends reviewed`。复用[已核对的交易所公告枚举](research/real-etf-data-sources.md#4-corporate-actions)，不下载行情。仅当所有标的及全可见区间均有证明、估值完整时，按登记日收盘份额和场内到账日计算含现金分红的总收益。缺覆盖只做价格研究，已核实权益单列但不注入资金。价格收益在含息账户中为同一组实际模拟成交扣除累计分红的贡献，并非重跑不分红策略。历史默认报告仍按原口径恢复，不与新口径混排。流水、风险输入、非可用应收和到账日收盘的转换见[合成金样](../tests/test_v2_etf_income.py)。本批未执行真实研究、未验收 M2，亦不代表单独支持任意货币 ETF 收益分配方式。
 
 [合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
+
+M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
 
 ## 6. 因子研究
 
@@ -151,4 +154,6 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 | [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 离线续研 | 自动定位并复用原切分；新许可可在来源明确允许时长期使用。安装版合成验收与真实 M1 分开 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1② 停牌和拆并 | 增加受限估值、公告折算和风险窗口披露。安装版合成回归不代替真实五 ETF 验收 |
+| [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
+| [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 旧升级续研 | 原私有许可和固定证据可独立核实时，缺少旧升级摘要不再拦截续研；全历史计数未知不填零。工程回归不代替真实五 ETF 人验。 |
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 现金分红首批 | 安装版可选发行人证据、连续估值、应收和到账，保留价格口径；实际本地与 M2 尚待验 |

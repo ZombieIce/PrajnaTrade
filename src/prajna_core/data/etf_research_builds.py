@@ -203,10 +203,11 @@ class ETFResearchAccess:
     deadline: object
     consumer_deadline: datetime | None = None
     boundary_authority: "ETFResearchAccess | None" = None
+    portfolio: bool = False
 
     def checkpoint(self):
         if permitted(self.roots, self.key, source_deadline=self.deadline,
-                     consumer_deadline=self.consumer_deadline) != self.grant:
+                     consumer_deadline=self.consumer_deadline, portfolio=self.portfolio) != self.grant:
             raise ResearchBuildError("ETF research authorization changed")
         if self.boundary_authority is not None:
             self.boundary_authority.checkpoint()
@@ -263,11 +264,11 @@ class ETFResearchAccess:
         return values
 
 
-def authorize_research_access(roots, key, *, consumer_deadline=None):
-    grant = permitted(roots, key, consumer_deadline=consumer_deadline)
+def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False):
+    grant = permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
 
     def authority():
-        if permitted(roots, key, consumer_deadline=consumer_deadline) != grant:
+        if permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio) != grant:
             raise ResearchBuildError("ETF research authorization changed")
 
     # Source rights are checked using ONLY the authenticated grant, before
@@ -281,7 +282,7 @@ def authorize_research_access(roots, key, *, consumer_deadline=None):
                 or body["source"] != headers[version]["source"] or body["clock"] != observed_signal_clock()):
             raise ResearchBuildError("ETF research evidence does not match the authorized source")
     access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()),
-                               consumer_deadline=consumer_deadline)
+                               consumer_deadline=consumer_deadline, portfolio=portfolio)
     access.checkpoint()
     return access
 
