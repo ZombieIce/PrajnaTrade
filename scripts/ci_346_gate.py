@@ -6,6 +6,7 @@ schema failure is a hard stop; an external coordinator must monitor contention.
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,7 +20,28 @@ class SnapshotError(ValueError):
     """An incomplete or malformed snapshot must not authorize admission."""
 
 
-def get_pages(path, key):
+class CountMismatch(SnapshotError):
+    """A short run listing with no visible foreign work. Never usable as evidence."""
+
+    def __init__(self, total, received):
+        super().__init__("runs_incomplete")
+        self.direction = "missing_rows" if received < total else "excess_rows"
+
+
+def check_job(job):
+    if job["status"] == "completed":
+        return
+    if job["status"] not in ("queued", "in_progress", "waiting", "requested", "pending"):
+        raise SnapshotError("job_state_unknown")
+    labels = job["labels"]
+    if (not isinstance(labels, list) or not labels
+            or any(not isinstance(label, str) or not label.strip() for label in labels)):
+        raise SnapshotError("job_labels_missing")
+    if any("macos" in label.lower().replace("-", "").replace(" ", "") for label in labels):
+        raise Busy("competing Mac job")
+
+
+def get_pages(path, key, *, current=None):
     kind = "runs" if key == "workflow_runs" else "jobs"
     values = []
     total = None
@@ -47,23 +69,38 @@ def get_pages(path, key):
             if ident in seen:
                 raise SnapshotError(kind + "_duplicate")
             seen.add(ident)
+            if key == "jobs":
+                check_job(entry)
         values.extend(batch)
         if len(batch) < 100:
             if len(values) != total:
+                # Never reinterpret a truncated page as a full one. Only a
+                # self-only or empty run listing may be discarded and re-read.
+                if key == "workflow_runs" and current and seen <= {current}:
+                    raise CountMismatch(total, len(values))
                 raise SnapshotError(kind + "_incomplete")
             return values
     raise SnapshotError(kind + '_limit')
 
 
-def check():
+def snapshot():
     repo = os.environ['GITHUB_REPOSITORY']
     if len(repo.split('/')) != 2 or any(not part for part in repo.split('/')):
         raise SnapshotError('invalid_repository')
     prefix = '/repos/' + '/'.join(urllib.parse.quote(part, safe='') for part in repo.split('/'))
     current = int(os.environ['GITHUB_RUN_ID'])
+    if current <= 0:
+        raise SnapshotError("invalid_repository")
     runs = []
     for status in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
-        runs.extend(get_pages(f'{prefix}/actions/runs?status={status}', 'workflow_runs'))
+        try:
+            runs.extend(get_pages(f"{prefix}/actions/runs?status={status}", "workflow_runs", current=current))
+        except CountMismatch as error:
+            if any(run["id"] != current for run in runs):
+                raise SnapshotError("runs_incomplete") from None
+            print(f"stage=mac_admission category=runs_incomplete query={status} "
+                  f"direction={error.direction}", flush=True)
+            raise
     seen = set()
     for run in runs:
         ident = int(run['id'])
@@ -73,19 +110,26 @@ def check():
         jobs = get_pages(f'{prefix}/actions/runs/{ident}/jobs?filter=latest', 'jobs')
         if not jobs:
             raise SnapshotError('jobs_empty')
-        for job in jobs:
-            if job['status'] == 'completed':
-                continue
-            if job['status'] not in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
-                raise SnapshotError('job_state_unknown')
-            labels = job['labels']
-            if (not isinstance(labels, list) or not labels
-                    or any(not isinstance(label, str) or not label.strip() for label in labels)):
-                raise SnapshotError('job_labels_missing')
-            text = ' '.join(str(x).lower() for x in labels)
-            if 'macos' in text or 'mac-os' in text or 'mac os' in text:
-                raise Busy('competing Mac job')
-    print('Repository-local contention snapshot clear; external monitoring still required.')
+
+
+def check():
+    # Admission reads only. No test, job or workflow is restarted. Each
+    # snapshot starts at page one and covers all five active run states.
+    consecutive = 0
+    for index in range(4):
+        if index:
+            time.sleep(3)
+        try:
+            snapshot()
+        except CountMismatch:
+            consecutive = 0
+            continue
+        consecutive += 1
+        if consecutive == 2:
+            print(f"Repository-local contention snapshot clear after {index + 1} observations; "
+                  "external monitoring still required.")
+            return
+    raise SnapshotError("runs_incomplete")
 
 
 def category(error):

@@ -23,6 +23,7 @@ def test_contention_snapshot_fails_closed(monkeypatch, fault):
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(guard.urllib.request, "urlopen", response)
     if fault == "clear":
+        monkeypatch.setattr(guard.time, "sleep", lambda _: None)
         guard.check()
     else:
         with pytest.raises(ValueError):
@@ -94,3 +95,71 @@ def test_snapshot_distinguishes_incomplete_evidence(monkeypatch, capsys, fault, 
         guard.main()
     assert stopped.value.code == 1
     assert capsys.readouterr().err == f"stage=mac_admission category={expected}\n"
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ([(1, 0), (1, 1), (1, 1)], True),
+    ([(0, 1), (1, 1), (1, 1)], True),
+    ([(1, 0)] * 4, False),
+    ([(1, 0), (1, 1)] * 2, False),
+])
+def test_short_snapshot_needs_two_clean_reads(monkeypatch, capsys, counts, expected):
+    import io
+    import json
+    import time
+
+    from scripts import ci_346_gate as guard
+
+    calls = []
+
+    def response(request, timeout):
+        total, count = 0, 0
+        if "status=in_progress" in request.full_url:
+            total, count = counts[len(calls)]
+            calls.append((total, count))
+        body = dict(total_count=total, workflow_runs=[dict(id=11)] * count)
+        return io.BytesIO(json.dumps(body).encode())
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    for key, value in dict(GITHUB_API_URL="https://example.invalid", GH_TOKEN="private-fixture",
+                           GITHUB_RUN_ID="11", GITHUB_REPOSITORY="fake/fixture").items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(guard.urllib.request, "urlopen", response)
+    if expected:
+        guard.main()
+        assert calls == counts
+    else:
+        with pytest.raises(SystemExit) as caught:
+            guard.main()
+        assert caught.value.code == 1 and 1 <= len(calls) <= 4
+    out, err = capsys.readouterr()
+    assert ("snapshot clear" in out) == expected
+    assert "runs_incomplete" in out + err and "private-fixture" not in out + err
+
+
+def test_recheck_cannot_erase_a_competing_mac(monkeypatch, capsys):
+    import io
+    import json
+    import time
+
+    from scripts import ci_346_gate as guard
+
+    seen = []
+
+    def response(request, timeout):
+        if "/jobs?" in request.full_url:
+            seen.append("busy")
+            data = dict(total_count=2, jobs=[dict(id=12, status="queued", labels=["macos-latest"])])
+        else:
+            runs = [dict(id=22)] if "status=queued" in request.full_url and not seen else []
+            data = dict(total_count=len(runs), workflow_runs=runs)
+        return io.BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    for key, value in dict(GITHUB_API_URL="https://example.invalid", GH_TOKEN="private-fixture",
+                           GITHUB_RUN_ID="11", GITHUB_REPOSITORY="fake/fixture").items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(guard.urllib.request, "urlopen", response)
+    with pytest.raises(SystemExit):
+        guard.main()
+    assert seen == ["busy"] and "category=competing_mac" in capsys.readouterr().err
