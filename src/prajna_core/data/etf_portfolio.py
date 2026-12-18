@@ -12,6 +12,7 @@ from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
 from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
+from prajna_core.data.etf_income import GROSS_RETURN_BASIS, income_return_basis
 from prajna_core.data.etf_threshold_model import L3_OPEN
 from prajna_core.data.etf_valuation import portfolio_panel
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -290,7 +291,9 @@ def portfolio_batch(projection, *, checkpoint):
         checkpoint()
         key = digest({
             "projection": projection_id, "score_start": panel.dates[0], "execution": OBSERVED_EXECUTION,
-            "basis": "unadjusted_price_only", "model": "native-etf-portfolio-v4",
+            "basis": income_return_basis(panel.income_proof),
+            "dividend_evidence": panel.income_proof["evidence_id"] if panel.income_proof else None,
+            "model": "native-etf-portfolio-v4",
             "retry_limit": _MAX_RETRIES, "members": members, "options": options,
             "name": name, "monthly": use_monthly,
         })
@@ -356,7 +359,8 @@ def _run_portfolio(projection, package, parameters, *, options, score_start, che
         monthly = benchmark_ledger(benchmark, benchmark == "monthly_equal_weight", members, panel, options)
         hold = benchmark_ledger("buy_and_hold", False, members, panel, options)
     checkpoint()
-    with_income = panel.income_proof and panel.income_proof["complete"]
+    return_basis = income_return_basis(panel.income_proof)
+    with_income = return_basis == GROSS_RETURN_BASIS
     return {
         "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
         "status": "completed" if all(item["settled"] for item in (candidate, monthly, hold)) else "partial",
@@ -367,7 +371,7 @@ def _run_portfolio(projection, package, parameters, *, options, score_start, che
             "clock": projection["clock"], "fill": "next_session_raw_open_proxy",
             "lot_size": 100, "minimum_commission": 0, "stamp_duty_bps": 0,
             "cash_interest_rate": 0, "volatility_sessions_per_year": 252,
-            "return_basis": "gross_cash_distribution_total_return" if with_income else "unadjusted_price_only", "retry_limit": _MAX_RETRIES,
+            "return_basis": return_basis, "retry_limit": _MAX_RETRIES,
             "share_conversion": "announced_terms_on_registered_units", "cash_dividends": (
                 "issuer_record_ex_investor_pay_close" if with_income else "excluded"),
             **({"raw_price_return_basis": "same_fills_less_entitled_distributions" if with_income else "unadjusted_price",

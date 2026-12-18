@@ -42,6 +42,14 @@ def reviewed_income(symbols, days):
     return {**result, "evidence_id": digest(result)}
 
 
+PRICE_RETURN_BASIS = "unadjusted_price_only"
+GROSS_RETURN_BASIS = "gross_cash_distribution_total_return"
+
+
+def income_return_basis(evidence):
+    return GROSS_RETURN_BASIS if evidence is not None and evidence["complete"] else PRICE_RETURN_BASIS
+
+
 class DividendLedger:
     """Private per-variant account. Opening valuation and settled cash are intentionally separate."""
 

@@ -10,6 +10,7 @@ from sysconfig import get_path
 from prajna_core.contracts.schema import canonical_json, digest, number
 from prajna_core.data import etf_research_reports as reports
 from prajna_core.data.etf_events import share_events
+from prajna_core.data.etf_income import PRICE_RETURN_BASIS, income_return_basis, reviewed_income
 from prajna_core.data.etf_portfolio import portfolio_batch
 from prajna_core.data.etf_research_cycles import native_etf_discovery
 from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
@@ -22,8 +23,9 @@ from prajna_core.registry.compute import (
 )
 from prajna_core.registry.packages import load_package, strategies_root
 from prajna_core.registry.portfolio import portfolio_options, validate_allocation
+from prajna_core.registry.runner import IsolationUnavailable
 
-_CONTRACT = "native_etf_batch_synthetic_v1"
+_CONTRACT = "native_etf_batch_synthetic_v2"
 _NAME = re.compile(r"[a-z][a-z0-9_-]{0,46}")
 _STRATEGY = re.compile(r"[a-z][a-z0-9_]{0,46}")
 _RETRY = re.compile(r"-retry-\d+$")
@@ -97,7 +99,10 @@ def _variants(roots, rows, symbols, warmup):
     for row in rows:
         strategy = row["strategy"]
         if strategy not in packages:
-            package = load_package(base / strategy)
+            directory = base / strategy
+            if directory.is_symlink():
+                raise BatchError("Use a direct external Strategy Package.")
+            package = load_package(directory)
             manifest = package.manifest
             if (manifest.strategy_id != strategy or len(manifest.data_requirements) != 1
                     or sorted(manifest.data_requirements[0].universe) != symbols):
@@ -131,6 +136,18 @@ def _variants(roots, rows, symbols, warmup):
     return requests
 
 
+def _verified_return_basis(report, wanted):
+    if report["status"] == "failed":
+        return
+    policy = report["execution_policy"]
+    evidence = wanted.get("dividend_evidence")
+    evidence_id = evidence["evidence_id"] if evidence is not None else None
+    if (policy.get("return_basis") != wanted["return_basis"]
+            or policy.get("dividend_evidence_id") != evidence_id
+            or (evidence_id is None and "dividend_evidence_id" in policy)):
+        raise BatchError("ETF receipt does not prove the exact planned return basis.")
+
+
 def _prior(roots, binding, common, item, batch_id, checkpoint):
     original = reports.trial_path(roots, binding["cycle_id"], item["run"])
     wanted = {**common, **{k: v for k, v in item.items() if k != "run"}, "label": item["strategy_id"],
@@ -146,6 +163,7 @@ def _prior(roots, binding, common, item, batch_id, checkpoint):
         saved = reports.restore(path, binding, checkpoint)
         if any(saved.get(k) != v for k, v in wanted.items()):
             raise BatchError("Existing trial differs from this exact ETF batch preview.")
+        _verified_return_basis(saved, wanted)
         last = _outcome(item, path.name, saved, "prior_failure")
         if saved["status"] == "completed":
             complete = {**last, "state": "reused"}
@@ -155,7 +173,7 @@ def _prior(roots, binding, common, item, batch_id, checkpoint):
 def _outcome(item, run, report, state):
     return {"run": item["run"], "trial": run, "state": state,
             "status": report["status"], "research_identity": report["research_identity"],
-            **({"reason": "decision_failed"} if report["status"] == "failed" else {})}
+            **({"reason": report["reason"]} if report["status"] == "failed" else {})}
 
 
 def _execute(roots, args, view, selection, binding, common, requests, batch_id):
@@ -179,21 +197,28 @@ def _execute(roots, args, view, selection, binding, common, requests, batch_id):
                 continue
             require_fresh(path)
             if run is None:
+                evidence = common.get("dividend_evidence")
+                if evidence is not None and evidence != reviewed_income(common["symbols"], common["warmup"] + common["development"]):
+                    raise BatchError("ETF dividend evidence changed. Preview again; no trials were written.")
                 projection = view.observations(**selection)
                 projection["share_events"] = common["share_events"]
+                if evidence is not None:
+                    projection["dividend_evidence"] = evidence
                 run = stack.enter_context(portfolio_batch(projection, checkpoint=view.checkpoint))
             launches += 1
             try:
                 report = run(package, item["parameters"], options=item["options"], score_start=common["score_start"],
                              include_cash=common["benchmark_includes_cash"])
-            except (ValueError, ArithmeticError):
+            except (ValueError, ArithmeticError) as error:
                 # A genuine source/authority denial must still abort the batch.
                 view.checkpoint()
-                report = {"status": "failed", "reason": "decision_failed",
+                reason = "isolation_unavailable" if isinstance(error, IsolationUnavailable) else "decision_failed"
+                report = {"status": "failed", "reason": reason,
                           "research_identity": digest({"batch": batch_id, "item": item})}
             if any(report[k] != wanted[k] for k in report.keys() & wanted):
                 raise BatchError("ETF execution differed from the confirmed batch plan.")
             report = {**wanted, **report, "run_name": path.name, "gaps": projection["gaps"]}
+            _verified_return_basis(report, wanted)
             reports.save(path, report, binding, view.checkpoint)
             results.append(_outcome(item, path.name, report, "new"))
     return results
@@ -206,6 +231,11 @@ def dispatch(roots, args):
         days = meta["warmup"] + meta["dev_calendar"]
         symbols = sorted(meta["selection"]["symbols"])
         selection = {"symbols": symbols, "fields": list(PORTFOLIO_DISCOVERY_FIELDS), "start": days[0], "end": days[-1]}
+        evidence = reviewed_income(symbols, days) if args.dividends == "reviewed" else None
+        return_basis = income_return_basis(evidence)
+        limitations = ["not_confirmed_fills", "no_open_status_proof"]
+        if return_basis == PRICE_RETURN_BASIS:
+            limitations = ["price_return_only", "no_dividends" if evidence is None else "dividend_coverage_incomplete", *limitations]
         binding = {"cycle_id": meta["cycle_id"], "grant_id": args.research_grant,
                    "evidence_id": view.evidence(**selection)["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
@@ -224,12 +254,16 @@ def dispatch(roots, args):
                 "missing_quote": "no_mark", "missing_previous_close": "no_mark",
                 "missing_event_evidence": "unresolved_conversion", "anomalous_price_jump": "checked_at_run",
             },
-            "limitations": ["price_return_only", "no_dividends", "not_confirmed_fills", "no_open_status_proof"],
+            "limitations": limitations, "return_basis": return_basis,
+            **({"dividend_evidence": evidence} if evidence is not None else {}),
             "formal_validation_eligible": False, "shadow_eligible": False, "exploration_only": True,
         }
         requests = _variants(roots, rows, symbols, meta["warmup"])
         summary = {"scope": "development", "data_kind": "synthetic", "batch": args.batch, "contract": _CONTRACT,
                    "variants": [item for item, _ in requests], "symbols": symbols, "score_start": common["score_start"]}
+        summary["return_basis"] = return_basis
+        if evidence is not None:
+            summary["dividend_evidence_id"] = evidence["evidence_id"]
         batch_id = digest({"request": summary, "basis": common, "authority": binding, "runtime": _runtime_pin()})
         summary["batch_id"] = batch_id
         if args.preview_id is None:

@@ -1,15 +1,21 @@
 """The native ETF batch pilot never opens real or held-out observations."""
 
 import json
+import subprocess
+import sys
+from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from cli_helpers import data_report
 from test_v2_etf_research_bridge import operator  # noqa: F401
-from test_v2_native_threshold import bind
+from test_v2_native_etf_cycle_plan import synthetic_release
+from test_v2_native_etf_cycles import cycle_args
+from test_v2_native_threshold import FIELDS, bind, define
 from test_v2_observed_discovery import MACOS
 
+from prajna_core.data.etf_income import reviewed_income
 from prajna_core.data.market_versions import read_daily_version_header
 from prajna_core.registry.portfolio import create_portfolio_package
 
@@ -17,8 +23,34 @@ FUNDS = ["511260", "513300", "518880"]
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def _case(tmp_path, capsys, invoke_native):
-    request, cycle, sources = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
+def _dividend_case(root, capsys):
+    define(root)
+    dates = [date(2025, 9, 15) + timedelta(days=i) for i in range(17)]
+    days = [d.isoformat() for d in dates if d.weekday() < 5]
+    claims = {(s, d, f): {"lower": "09:30:00", "effective_at": d + "T09:30:00+08:00",
+                          "kind": "exact", "upper": "09:30:00"}
+              for s in FUNDS for d in days[:10] for f in ("etf_open", "suspended")}
+    prices = {(s, d): "8.64" if s == "511260" and d >= "2025-09-23" else "10" for s in FUNDS for d in days}
+    published, sources = synthetic_release(root, capsys, dates=dates, fields=FIELDS, closes=prices, opens=prices,
+                                           claim_overrides=claims)
+
+    def invoke(*args):
+        return data_report(root, capsys, *args)
+
+    scope = ("--symbols", *FUNDS, "--fields", *FIELDS, "--start", days[0], "--end", days[-1],
+             "--as-of", days[-1] + "T15:31:00+08:00")
+    grant = invoke("authorize-etf-research", "--etf-handoff-version", published["etf_handoff_version"],
+                   "--research-purpose", "historical_discovery", "--allow-l3", *scope,
+                   "--expires-at", "2099-12-31T00:00:00+08:00")["grant_id"]
+    build = invoke("build-daily", "--cycle-reference", "--research-grant", grant, *scope)
+    return (grant,), invoke(*cycle_args(build["build_id"], grant)), sources
+
+
+def _case(tmp_path, capsys, invoke_native, *, with_dividend=False):
+    if with_dividend:
+        request, cycle, sources = _dividend_case(tmp_path, capsys)
+    else:
+        request, cycle, sources = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
     create_portfolio_package(tmp_path / "PrajnaStrategies", "alpha", FUNDS)
     granted = {
         p["sha256"] for source in sources
@@ -46,10 +78,16 @@ def test_installed_preview_is_readonly_and_pins_inputs(tmp_path, capsys, operato
     assert len(preview["batch_id"]) == 64
     assert [row["run"] for row in preview["variants"]] == ["monthly", "quarterly"]
     assert preview["scope"] == "development" and preview["data_kind"] == "synthetic"
+    assert preview["return_basis"] == "unadjusted_price_only" and "dividend_evidence_id" not in preview
     assert grant not in str(preview) and str(tmp_path) not in str(preview)
     assert call(rows=[{**row, "unexpected": True} for row in rows], code=2)["status"] == "blocked"
     assert call(rows=[rows[0], rows[0]], code=2)["status"] == "blocked"
     assert call("--preview-id", preview["batch_id"], rows=list(reversed(rows)), code=2)["status"] == "blocked"
+    assert inventory() == before
+    invalid = subprocess.run([Path(sys.executable).with_name("prajna-discovery"), "etf", "batch", "--batch", "sample",
+                              "--matrix", json.dumps(rows), "--dividends", "adjusted"], cwd=tmp_path,
+                             capture_output=True, check=False, text=True)
+    assert invalid.returncode == 2 and "invalid choice" in invalid.stderr and not invalid.stdout
     assert inventory() == before
     expired = {**rows[0], "environment_lock": "a" * 64}
     assert call(rows=[expired, rows[1]], code=2)["status"] == "blocked"
@@ -91,8 +129,6 @@ def test_installed_batch_missing_only_and_sealed_receipt_integrity(tmp_path, cap
     assert call(*token, "--resume", code=2)["status"] == "blocked"
 
 
-
-
 @pytest.mark.isolation
 @MACOS
 def test_installed_retry_preserves_failed_and_completed_receipts(tmp_path, capsys, operator):  # noqa: F811
@@ -112,3 +148,49 @@ def test_installed_retry_preserves_failed_and_completed_receipts(tmp_path, capsy
     assert [(r["trial"], r["state"], r["status"]) for r in second["results"]] == [
         ("monthly", "reused", "completed"), ("blocked-retry-1", "new", "failed")]
     assert all((result_folder / name / "comparison.json").read_bytes() == raw for name, raw in before.items())
+
+
+@pytest.mark.isolation
+@MACOS
+def test_installed_reviewed_dividend_batch_uses_exact_gross_basis(tmp_path, capsys, operator):  # noqa: F811
+    call, _rows, cycle, grant, allowed = _case(tmp_path, capsys, operator, with_dividend=True)
+    flags = ("--dividends", "reviewed")
+    evidence = reviewed_income(FUNDS, cycle["warmup"] + cycle["development"])
+    assert evidence["complete"] and evidence["notices"]
+    reviewed = call(*flags)
+    price = call()
+    assert reviewed["batch_id"] != price["batch_id"]
+    assert reviewed["return_basis"] == "gross_cash_distribution_total_return"
+    assert reviewed["dividend_evidence_id"] == evidence["evidence_id"]
+    token = ("--preview-id", reviewed["batch_id"])
+    assert call(*token, code=2)["status"] == "blocked"  # gross plan cannot silently run price-only.
+    fresh = call(*flags, *token, allowed=allowed)
+    assert [r["state"] for r in fresh["results"]] == ["new", "new"]
+    assert call(*flags, *token, "--resume")["status"] == "completed"  # no payload authorized.
+    original = ("--name", cycle["name"], "--cycle", cycle["cycle_id"], "--research-grant", grant)
+    saved = [operator("etf", "resume", *original, "--run", name, allowed=set(), program="prajna-discovery")
+             for name in ("monthly", "quarterly")]
+    for report in saved:
+        assert report["dividend_evidence"] == evidence
+        assert report["execution_policy"]["dividend_evidence_id"] == evidence["evidence_id"]
+        assert report["execution_policy"]["return_basis"] == reviewed["return_basis"]
+        for key in ("candidate", "benchmark", "buy_hold"):
+            account = report[key]
+            assert account["metrics"]["total_return"] > account["metrics"]["raw_price_return"]
+            assert any(o["dividends"]["receivable"] for o in account["equity_curve"])
+    assert saved[0]["benchmark"] == saved[1]["benchmark"] and saved[0]["buy_hold"] == saved[1]["buy_hold"]
+
+
+def test_batch_receipt_rejects_wrong_evidence_or_return_basis():
+    from prajna_core.data import etf_research_batch as batch
+
+    evidence = reviewed_income(FUNDS, ["2022-05-19", "2022-05-20"])
+    assert not evidence["complete"]
+    support = {"return_basis": "unadjusted_price_only", "dividend_evidence": evidence}
+    report = {"status": "completed", "execution_policy": {
+        "return_basis": support["return_basis"], "dividend_evidence_id": evidence["evidence_id"],
+    }}
+    batch._verified_return_basis(report, support)
+    for wrong in ({"dividend_evidence_id": "0" * 64}, {"return_basis": "gross_cash_distribution_total_return"}):
+        with pytest.raises(batch.BatchError, match="exact planned return basis"):
+            batch._verified_return_basis({**report, "execution_policy": {**report["execution_policy"], **wrong}}, support)

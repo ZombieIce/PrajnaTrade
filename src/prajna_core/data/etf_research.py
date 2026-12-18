@@ -54,6 +54,8 @@ def register(commands, single):
             command.add_argument("--preview-id", action=single, help="Confirm the whole batch once")
             command.add_argument("--max-new", type=int, action=single, help="Stage at most this many new attempts")
             command.add_argument("--resume", action="store_true")
+            command.add_argument("--dividends", choices=("reviewed",), action=single,
+                                 help="Use reviewed on-exchange cash distributions; incomplete coverage stays price-only")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
 
 
