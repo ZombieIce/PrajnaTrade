@@ -25,6 +25,7 @@ def _incompatible(expected, observed, *, policy=False):
         ("score_start", "scoring start"),
         ("options", "costs or capital assumptions"),
         ("cycle_id", "frozen study"),
+        ("dividend_evidence", "dividend evidence or return basis"),
     )
     differences = [label for field, label in names if expected.get(field) != observed.get(field)]
     detail = ", ".join(differences) or "other frozen evidence or controls"
@@ -45,7 +46,8 @@ def _summary(report):
             **{field: account[field] for field in ("reason", "valuation_issues", "risk_windows", "share_changes")
                if field in account},
         }
-    gains = {key: row[key]["metrics"]["raw_price_return"] for key in _ACCOUNTS}
+    basis = "total_return" if report.get("execution_policy", {}).get("return_basis") == "gross_cash_distribution_total_return" else "raw_price_return"
+    gains = {key: row[key]["metrics"][basis] for key in _ACCOUNTS}
     if report["status"] != "completed" or any(not row[k]["settled"] or gains[k] is None for k in _ACCOUNTS):
         row["status"] = "partial"
     else:
@@ -72,7 +74,7 @@ def compare_trials(reports, *, robustness=False, frozen_scoring=None):
         basis = {key: report[key] for key in _COMMON}
         # Old trials can still be reopened and compared together, but have
         # no proof of which share events (if any) were applied.
-        basis.update({k: report[k] for k in ("share_events", "valuation_policy") if k in report})
+        basis.update({k: report[k] for k in ("share_events", "valuation_policy", "dividend_evidence") if k in report})
         if common is None:
             common = basis
         if report["run_name"] in names or common != basis:

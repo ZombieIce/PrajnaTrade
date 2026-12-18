@@ -59,11 +59,17 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
         binding = {"cycle_id": cycle, "grant_id": grant, "evidence_id": evidence["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
         assert meta["warmup"]
+        income = _trial("income", frozen["development"], window=120)
+        income["execution_policy"] = {"return_basis": "gross_cash_distribution_total_return"}
+        # This sealed synthetic case has no distributions in the interval;
+        # the two recorded numbers may agree while the policies differ.
+        for account in ("candidate", "benchmark", "buy_hold"):
+            metrics = income[account]["metrics"]
+            metrics["total_return"] = metrics["raw_price_return"]
         for row, warmup in (
             (_trial("monthly", frozen["development"]), frozen["warmup"]),
             (_trial("failed", frozen["development"], window=60, status="failed"), frozen["warmup"]),
-            ({**_trial("income", frozen["development"], window=120),
-              "execution_policy": {"return_basis": "gross_cash_distribution_total_return"}}, frozen["warmup"]),
+            (income, frozen["warmup"]),
             (_trial("wrong-calendar", [*frozen["development"][:-1], "2099-01-01"]), frozen["warmup"]),
             (_trial("warmup-promoted", days[len(meta["warmup"]) - 1:]), meta["warmup"][:-1]),
             (_trial("longer-one", days[len(frozen["warmup"]) + 1:]), days[:len(frozen["warmup"]) + 1]),
