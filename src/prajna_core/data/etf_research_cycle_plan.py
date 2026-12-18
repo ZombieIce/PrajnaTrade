@@ -48,7 +48,7 @@ def checked_calendar(stored, headers):
     observed = _exchange_sessions(stored, headers) if stored["plan"]["data_kind"] == "real" else {
         part["date"]
         for manifest in headers.values() for part in manifest["partitions"]
-        if part["table"] == "status"
+        if part["table"] == "status" and interval.start <= part["date"] <= interval.end
     }
     first, last = date.fromisoformat(interval.start), date.fromisoformat(interval.end)
     days = ((first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1))

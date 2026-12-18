@@ -179,3 +179,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · Mac 预检候选 | 功能无变化。核对隔离测试、逐项覆盖和异常拒绝。自适应回退默认关闭，演练和生产验收分开。 |
+| [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 本机 ETF 组合续接 | 长期偏好、归档逻辑日期复用、跨版本冻结续接和共同计分比较。合成安装版为工程证据；B2 十三 ETF 真实体验仍待验。 |

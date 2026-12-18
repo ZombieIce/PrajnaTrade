@@ -11,8 +11,11 @@ the user's authorized codes, existing private version, research grant and
 An existing authorized run needs no market sync. Only if needed and
 permitted, preview `prajna-data etf-history --symbols <codes...> --start
 <date> --end <settled-date> --preview`; keep the same symbols for execution
-or offline reuse. A new basket needs its own current grant. Neither a
-boundary reference nor a previous download grants new access.
+or offline reuse. A new basket still needs its own current scope. A previously
+recorded same-owner, same-source Discovery preference lets authorized sync
+register that scope automatically; check `discovery_registration`. Without
+such a preference, use an explicit current grant. Neither an inherited boundary
+nor a previous download grants new access.
 Use the existing frozen study for offline continuation. Natural expiry does
 not move its cut or confer read rights. Check the [grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle)
 before issuing a new grant; never extend one on the user's behalf.

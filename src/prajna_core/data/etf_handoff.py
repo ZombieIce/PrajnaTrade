@@ -66,7 +66,7 @@ def _native_view_check(plan, pin):
         yield
     except (ValueError, OSError) as exc:
         logical = plan["interval"]
-        if not _personal(plan) or logical["start"] <= pin.start <= pin.end <= logical["end"]:
+        if not _date_view_allowed(plan) or logical["start"] <= pin.start <= pin.end <= logical["end"]:
             raise
         raise UnsafeETFDateView(
             f"Cannot verify ETF {','.join(pin.symbols)} shard {pin.version} ({pin.start}..{pin.end}) "
@@ -149,7 +149,7 @@ def _preflight(roots, version, selection, *, direct_binding=False):
     interval = DateRange(**meta["interval"])
     if (not set(symbols) <= set(selection["etf_symbols"])
             or interval.end < target["start"] or interval.start > target["end"]
-            or (not _personal(selection) and not target["start"] <= interval.start <= interval.end <= target["end"])):
+            or (not _date_view_allowed(selection) and not target["start"] <= interval.start <= interval.end <= target["end"])):
         raise ETFHandoffError("ETF version outside approved symbols or interval")
     native = acquire_daily(roots, Namespace(
         mode="preview", asset="etf", profile="minimal", market=None, symbols=symbols,
@@ -182,6 +182,12 @@ def _preflight(roots, version, selection, *, direct_binding=False):
 def _personal(selection):
     return (selection["scope"] == FIELD_HANDOFF_SCOPE and selection["data_kind"] == "real"
             and selection["archive_reference"] == PERSONAL_ARCHIVE)
+
+
+def _date_view_allowed(selection):
+    # Exercise the same immutable narrow-view contract through approved fixtures.
+    # This does not widen any real non-personal handoff or grant.
+    return _personal(selection) or (selection["scope"] == FIELD_HANDOFF_SCOPE and selection["data_kind"] == "synthetic")
 
 
 def verified_closed_interval(roots, key):

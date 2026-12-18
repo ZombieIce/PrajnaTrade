@@ -415,7 +415,7 @@ def _overlap(roots, records, auth, kind, validation):
     days = set(validation)
     count = sum(
         row["data_kind"] == kind and row["authorization"]["workspace_ref"] in owners
-        and all(row["authorization"][key] == auth[key] for key in exact)
+        and all(row["authorization"].get(key) == auth[key] for key in exact)
         and not days.isdisjoint(row["validation"])
         for row in records
     )

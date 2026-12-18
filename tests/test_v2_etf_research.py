@@ -84,7 +84,10 @@ def test_installed_automatic_continuation_never_replaces_missing_or_ambiguous_hi
     assert plan["development"] == old["development"][2:]
     assert key not in str(plan)
     assert operator("etf", "resume", **options)["cycle_id"] == old["cycle_id"]
-    operator(*preview, "--symbols", "511260", **options, code=2)
+    subset = operator(*preview, "--symbols", "511260", **options)
+    assert subset["symbols"] == ["511260"] and subset["inherited_cycle_id"] == old["cycle_id"]
+    assert subset["development"][-1] == plan["development"][-1]
+    operator(*preview, "--symbols", "510300", **options, code=2)
     second = data_report(tmp_path, capsys, *issue)["grant_id"]
     other = data_report(tmp_path, capsys, *registration(second, PRICES))["build_id"]
     data_report(tmp_path, capsys, *cycle_args(other, second, name="second", warmup=0))

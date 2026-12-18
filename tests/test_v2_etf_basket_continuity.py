@@ -94,6 +94,7 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
     assert wide["discovery_registration"]["status"] in {"recorded", "reused"}
     thirteen, _ = run(THIRTEEN, "thirteen", wide)
     assert thirteen["warmup"][0] == LATE
+    assert thirteen["window"]["listing_limiting_members"] == [THIRTEEN[-1]]
     assert thirteen["development"][-1] == five["development"][-1] < OLD
     n = len(transfers)
     # Prove files dated later than the requested end can be reused with zero transport.
@@ -114,3 +115,41 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
     operator("revoke-etf-research", "--research-grant", grant["grant_id"])
     discover("resume", "--symbols", *FIVE, "--run", "first", allowed=set(), code=2)
     assert len(transfers) == n
+
+
+def test_installed_synthetic_preview_keeps_crossing_native_shards(tmp_path, capsys, operator):  # noqa: F811
+    from test_v2_etf_evidence_handoff import reference
+    from test_v2_etf_prepare import PRICES
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import END, START, synthetic_release
+
+    from prajna_core.data.etf_prepare import prepare_etf_discovery
+    from prajna_core.data.market_versions import read_pack_receipt
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    (tmp_path / "PrajnaStrategies").mkdir()
+    original, shards = synthetic_release(tmp_path, capsys, fields=PRICES, anchor_delay=0)
+    end = "2024-04-12"
+    publish = ("init-packs", "--publish-etf", *(a["version_id"] for a in shards), "--etf-symbols", *FUNDS,
+               "--expect-data-kind", "synthetic", "--archive-reference", "fixture-v1", "--start", START, "--end", end,
+               "--etf-evidence-purpose", "field_evidence_review", "--etf-field-references", *map(reference, shards))
+    view = operator(*publish, "--preview")
+    view = operator(*publish, "--execute", "--confirm-private-archive", view["plan_id"])
+    assert view["requests"] == 0 and view["etf_handoff_version"] != original["etf_handoff_version"]
+    receipt = read_pack_receipt(tmp_path / "PrajnaData", view["etf_handoff_version"])
+    assert receipt["plan"]["interval"]["end"] == end
+    assert all(shard["interval"]["end"] == END for shard in receipt["shards"])
+    def grant_for(release, last):
+        return operator("authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+                        "--research-purpose", "historical_discovery", "--allow-l3", "--fields", *PRICES,
+                        "--start", START, "--end", last, "--as-of", last + "T15:31:00+08:00",
+                        "--symbols", *FUNDS, "--expires-at", "2099-01-01T00:00:00+08:00")["grant_id"]
+    root_cycle = prepare_etf_discovery(resolve_workspace(tmp_path), name="original", warmup=0,
+                                      research_grant=grant_for(original, END))
+    plan = operator("etf", "preview", "--name", "synthetic", "--research-grant", grant_for(view, end),
+                    "--inherit-cycle", root_cycle["cycle_id"], "--strategy", "synthetic",
+                    "--template", "permanent", "--warmup", "0", program="prajna-discovery", allowed=set())
+    assert plan["data_kind"] == "synthetic" and plan["status"] == "planned"
+    assert plan["development"][0] == START and plan["development"][-1] < end
+    assert plan["development"] == root_cycle["development"]

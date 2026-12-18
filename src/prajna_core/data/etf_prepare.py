@@ -49,16 +49,8 @@ def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, pu
     if len(days) - count < 2:
         return {**report, "status": "partial", "reason": "insufficient_discovery_after_warmup"}
     reused = "cycle_id" in plan
-    reasons = []
-    if days[0] > selected["start"]:
-        reasons.append("chosen_members_or_original_open_prefix")
-    if days[-1] < selected["end"]:
-        reasons.append("original_cut_or_authorized_calendar")
-    if count:
-        reasons.append("compute_only_warmup")
     report.update(
-        window={"warmup_start": days[0] if count else None, "score_start": days[count],
-                "score_end": days[-1], "reasons": reasons},
+        window=_window_summary(access, selected, plan["coverage"], days, count, inherit_cycle),
         name=plan["name"], status="planned", reused_cycle=reused, score_start=days[count],
         warmup=days[:count], development=days[count:],
         selection={**selected, "start": days[0], "end": days[-1]},
@@ -84,6 +76,32 @@ def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, pu
     checkpoint()
     return {**report, "status": "recorded",
             **{k: plan[k] for k in ("build_id", "cycle_id", "frozen_id", "dev_snapshot_id")}}
+
+
+def _window_summary(access, selected, coverage, days, count, inherited):
+    members = {}
+    for shard in access.stored["shards"]:
+        for symbol, identity in shard["securities"].items():
+            if symbol in coverage:
+                members[symbol] = {
+                    "listing_date": identity["listing"], "first_complete_session": coverage[symbol]["first_session"],
+                }
+    limiting = sorted(symbol for symbol, dates in members.items()
+                      if selected["start"] < dates["listing_date"] == days[0])
+    reasons = []
+    if limiting:
+        reasons.append("selected_member_listing")
+    elif days[0] > selected["start"]:
+        reasons.append("first_joint_eligible_session_within_original_open_scope")
+    if inherited:
+        reasons.append("bounded_by_original_open_scope")
+    if days[-1] < selected["end"]:
+        reasons.append("end_limited_by_frozen_or_available_sessions")
+    if count:
+        reasons.append("compute_only_warmup")
+    return {"warmup_start": days[0] if count else None, "score_start": days[count],
+            "score_end": days[-1], "reasons": reasons, "listing_limiting_members": limiting,
+            "authorized_interval": {k: selected[k] for k in ("start", "end")}, "selected_members": members}
 
 
 def register_remembered_history(roots, report, start, end):
