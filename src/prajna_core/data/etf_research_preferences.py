@@ -34,12 +34,26 @@ def source_scope(plan, headers, fields, purpose):
 
 def validate_preference(grant):
     pref = grant["preference"]
-    if (not isinstance(pref, dict) or pref.keys() != {"source", "parent"}
+    if (not isinstance(pref, dict) or pref.keys() not in ({"source", "parent"}, {"source", "parent", "constraint"})
             or (pref["source"], grant["archive_reference"]) != SOURCES.get(grant["data_kind"])
             or grant["purpose"] != "historical_discovery" or grant["selection"]["fields"] != list(PERSONAL_FIELDS)):
         raise scope_gap("invalid local preference")
     if pref["parent"] is not None:
         sha256_text(pref["parent"], "ETF preference parent")
+    if "constraint" in pref:
+        if pref["parent"] is None:
+            raise scope_gap("an explicit preference cannot have a delegated constraint")
+        sha256_text(pref["constraint"], "ETF preference expiry constraint")
+
+
+def same_selection(first, second):
+    return all(first[k] == second[k] for k in ("purpose", "archive_reference", "data_kind", "allow_l3", "selection"))
+
+
+def explicit(grant):
+    """A prior automatic grant is not a new operator decision."""
+    intent = grant.get("preference")
+    return intent is None or intent["parent"] is None
 
 
 def records(base, read):

@@ -137,13 +137,23 @@ def _live_parent(roots, base, grant, workspace, now):
         return
     if not _intent_owner(roots, grant, workspace):
         raise pref.scope_gap("preference belongs to another workspace or its upgrade lineage is incomplete")
-    if intent["parent"] is not None:
-        record = _read(base, intent["parent"])
-        anchor = record["grant"]
-        if (anchor.get("preference") != {"source": intent["source"], "parent": None}
-                or not _intent_owner(roots, anchor, workspace) or anchor["allow_l3"] != grant["allow_l3"]):
-            raise pref.scope_gap("research preference provenance or owner changed")
-        pref.ensure_live(record, now, grant_expiry)
+    if intent["parent"] is None:
+        return
+    record = _read(base, intent["parent"])
+    anchor = record["grant"]
+    if (anchor.get("preference") != {"source": intent["source"], "parent": None}
+            or not _intent_owner(roots, anchor, workspace) or anchor["allow_l3"] != grant["allow_l3"]):
+        raise pref.scope_gap("research preference provenance or owner changed")
+    pref.ensure_live(record, now, grant_expiry)
+    if "constraint" in intent:
+        bound = _read(base, intent["constraint"])
+        original = bound["grant"]
+        limit, valid_until = grant_expiry(original), grant_expiry(grant)
+        if (not pref.explicit(original) or not pref.same_selection(original, grant)
+                or not _intent_owner(roots, original, workspace)
+                or limit is None or valid_until is None or valid_until > limit):
+            raise pref.scope_gap("exact selection's expiry constraint cannot be verified")
+        pref.ensure_live(bound, now, grant_expiry)
 
 
 def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portfolio=False):
@@ -223,8 +233,8 @@ def has_etf_discovery_preference(roots):
 
 
 def _reuse_registration(roots, base, workspace, grant, source, deadline):
-    # Called under grant + workspace locks. Never use a declined/expired exact
-    # permission as implicit opt-in, even when a different basket is eligible.
+    # Called under grant + workspace locks. The broad preference cannot relax
+    # an explicit time limit or revocation already recorded for this selection.
     now = datetime.now(UTC)
     items = list(pref.records(base, _read))
 
@@ -232,22 +242,32 @@ def _reuse_registration(roots, base, workspace, grant, source, deadline):
         return _intent_owner(roots, g, workspace)
 
     parent, anchor = pref.current_anchor(items, valid, source, grant["allow_l3"], now, grant_expiry)
-    expiry = min((d for d in (grant_expiry(anchor), deadline) if d is not None), default=None)
-    exact = [(key, record) for key, record in items if valid(record["grant"]) and all(
-        record["grant"][k] == grant[k] for k in ("purpose", "archive_reference", "data_kind", "allow_l3", "selection")
-    )]
-    for _, record in exact:
-        old = record["grant"]
-        if old["issued_at"] >= anchor["issued_at"] and (record["revoked"] or
-                (grant_expiry(old) is not None and now >= grant_expiry(old))):
-            raise pref.scope_gap("exact selection was expired or revoked")
+    intent = {"source": source, "parent": parent}
+    anchor_expiry = grant_expiry(anchor)
+    expiry = min((d for d in (anchor_expiry, deadline) if d is not None), default=None)
+    exact = [(key, entry) for key, entry in items if
+             pref.same_selection(entry["grant"], grant) and valid(entry["grant"])]
+    constraints = []
     for key, record in exact:
         old = record["grant"]
-        if old["workspace_ref"] == workspace and old["version_id"] == grant["version_id"] and (key == parent or
-                old.get("preference") == {"source": source, "parent": parent}):
+        limit = grant_expiry(old)
+        explicit = pref.explicit(old)
+        if (explicit or old["issued_at"] >= anchor["issued_at"]) and (
+                record["revoked"] or (limit is not None and now >= limit)):
+            raise pref.scope_gap("exact selection was expired or revoked")
+        if key != parent and explicit and limit is not None and (anchor_expiry is None or limit < anchor_expiry):
+            constraints.append((limit, key))
+    if constraints:
+        limit, intent["constraint"] = min(constraints)
+        expiry = min(limit, expiry) if expiry is not None else limit
+    for key, record in exact:
+        old = record["grant"]
+        if (old["workspace_ref"] == workspace and old["version_id"] == grant["version_id"]
+                and grant_expiry(old) == expiry and (
+                    old.get("preference") == intent or (key == parent and "constraint" not in intent))):
             pref.ensure_live(record, now, grant_expiry)
-            return parent, expiry, {**old, "status": "reused", "grant_id": key}
-    return parent, expiry, None
+            return intent, expiry, {**old, "status": "reused", "grant_id": key}
+    return intent, expiry, None
 
 
 def record_grant(roots, args, inspect):
@@ -310,16 +330,16 @@ def record_grant(roots, args, inspect):
     with legacy_v1.writer_lock(base), workspace_state_lock(roots):
         checkpoint()
         if source:
-            parent = None
+            intent = {"source": source, "parent": None}
             if reuse:
-                parent, expiry, prior = _reuse_registration(roots, base, workspace, grant, source, deadline)
+                intent, expiry, prior = _reuse_registration(roots, base, workspace, grant, source, deadline)
                 if prior is not None:
                     return prior
                 grant["expires_at"] = expiry.isoformat() if expiry else None
             elif deadline is not None and expiry is not None:
                 expiry = min(expiry, deadline)
                 grant["expires_at"] = expiry.isoformat()
-            grant.update(scope="etf_research_grant_v2", preference={"source": source, "parent": parent})
+            grant.update(scope="etf_research_grant_v2", preference=intent)
             grant_expiry(grant)
             checkpoint()
         key = digest(grant)

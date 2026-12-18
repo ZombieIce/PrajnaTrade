@@ -160,3 +160,55 @@ def test_presence_reads_only_existing_grant_headers_not_validity_or_payload(root
     (folder / root["grant_id"]).write_text("{}")
     with pytest.raises(ValueError, match="damaged"):
         has_etf_discovery_preference(roots)
+
+
+def test_reuse_inherits_tighter_explicit_selection_limit_and_its_revocation(roots):
+    shorter = "2080-01-01T00:00:00+00:00"
+    issue(roots, basket=FUNDS[:1], remember=True)
+    explicit = issue(roots, expiry=shorter, version="b")
+    derived = issue(roots, reuse=True, version="c")
+    assert datetime.fromisoformat(derived["expires_at"]) == datetime.fromisoformat(shorter)
+    assert derived["preference"]["constraint"] == explicit["grant_id"]
+    assert issue(roots, reuse=True, version="c")["grant_id"] == derived["grant_id"]
+    assert permitted(roots, derived["grant_id"]) == {
+        k: v for k, v in derived.items() if k not in {"status", "grant_id"}
+    }
+    revoke(roots, explicit["grant_id"])
+    with pytest.raises(ValueError, match="revoked"):
+        permitted(roots, derived["grant_id"])
+    with pytest.raises(ValueError, match="revoked"):
+        issue(roots, reuse=True, version="d")
+
+
+def test_tighter_explicit_selection_prevents_reuse_of_wider_cached_grant(roots):
+    wider = issue(roots, basket=FUNDS[:1], remember=True)
+    cached = issue(roots, reuse=True, version="b")
+    assert cached["expires_at"] == wider["expires_at"]
+
+    shorter = issue(roots, expiry="2080-01-01T00:00:00+00:00", version="c")
+    reused = issue(roots, reuse=True, version="b")
+    assert reused["grant_id"] != cached["grant_id"]
+    assert reused["expires_at"] == shorter["expires_at"]
+    assert reused["preference"]["constraint"] == shorter["grant_id"]
+
+
+def test_expired_exact_limit_does_not_block_distinct_selection(roots, monkeypatch):
+    from prajna_core.data import etf_research_grants as authority
+
+    issue(roots, basket=FUNDS[:1], remember=True)
+    issue(roots, expiry="2080-01-01T00:00:00+00:00")
+    inherited = issue(roots, reuse=True, version="b")
+
+    class AfterShortLimit:
+        @staticmethod
+        def now(zone):
+            return datetime(2080, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    monkeypatch.setattr(authority, "datetime", AfterShortLimit)
+    with pytest.raises(ValueError, match="expired"):
+        permitted(roots, inherited["grant_id"])
+    with pytest.raises(ValueError, match="expired"):
+        issue(roots, reuse=True, version="c")
+    other = issue(roots, basket=FUNDS[:1], reuse=True, version="d")
+    assert datetime.fromisoformat(other["expires_at"]) == datetime.fromisoformat(UNTIL)
+    assert "constraint" not in other["preference"]
