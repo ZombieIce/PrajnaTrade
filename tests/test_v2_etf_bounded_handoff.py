@@ -1,7 +1,8 @@
 """Installed operator evidence for #438: no protected/native pooled payload opens."""
 
 import json
-from datetime import date, timedelta
+from argparse import Namespace
+from datetime import date, datetime, timedelta
 
 import pytest
 from cli_helpers import data_report, repo_root
@@ -33,6 +34,10 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
     from test_v2_etf_grant_upgrade import upgrade
     from test_v2_factor_fixed import record_workspace
     from test_workspace_setup import initialize, publish_skills
+
+    from prajna_core.data.etf_builds import operate_etf_build
+    from prajna_core.data.etf_handoff import ETFHandoffError
+    from prajna_core.data.etf_history import history as read_history
 
     assert initialize(tmp_path, platform).returncode == 0
     roots = resolve_workspace(tmp_path)
@@ -75,19 +80,26 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
         return lake / group / key[:2] / key
 
     source_receipts = {id: object_path("pack_receipts", id).read_bytes() for id in parents}
+    basket = FUNDS + EXTRA
+    versions = [v for parent in parents for v in read_pack_receipt(roots.data, parent)["plan"]["versions"]]
+    headers = [read_daily_version_header(roots.data, v) for v in versions]
+    review_clock = max(datetime.fromisoformat(header["collected_at"]) for header in headers).isoformat()
+    ordinary = ("init-packs", "--publish-etf", *versions, "--etf-symbols", *basket,
+                "--start", first, "--end", last, "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE)
+    ordinary_plan = data_report(tmp_path, capsys, *ordinary, "--preview")
+    ordinary_id = data_report(tmp_path, capsys, *ordinary, "--execute", "--confirm-private-archive",
+                              ordinary_plan["plan_id"])["etf_handoff_version"]
     allowed, protected = set(), set()
-    for id in parents:
-        for version in read_pack_receipt(roots.data, id)["plan"]["versions"]:
-            for part in read_daily_version_header(roots.data, version)["partitions"]:
-                if part["table"] in ("daily", "status"):
-                    (allowed if part["date"] <= cutoff else protected).add(part["sha256"])
+    for header in headers:
+        for part in header["partitions"]:
+            if part["table"] in ("daily", "status"):
+                (allowed if part["date"] <= cutoff else protected).add(part["sha256"])
     assert allowed and protected and not allowed & protected
     for key in protected:
         object_path("daily_parquet", key).write_bytes(b"unreadable protected synthetic object")
     native = ("daily_versions", "daily_sources", "daily_parquet", "daily_acquisitions", "daily_acquisition_commits")
     original_objects = {group: sorted((lake / group).glob("*/*")) for group in native}
 
-    basket = FUNDS + EXTRA
     params = ("--etf-symbols", *basket, "--start", first, "--end", cutoff,
               "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE)
     derive = ("init-packs", "--derive-etf-date-view", *parents, *params)
@@ -124,12 +136,34 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
     operator("build-daily", *permission, *query_scope(basket, cutoff), code=2)
     old_history_read = ("etf-history", "--offline", "--personal-research", "--version", id, "--symbols", *basket,
                         "--start", first, "--end", cutoff)
-    operator(*old_history_read, code=2)
-    legacy = ("build-daily", *query_scope(basket, cutoff), "--etf-handoff-version", id, "--purpose", "review",
-              "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE, "--grant-symbols", *basket,
-              "--grant-start", first, "--grant-end", cutoff, "--grant-fields", *FIELDS,
-              "--grant-as-of", cutoff + "T15:31:00+08:00")
-    operator(*legacy, code=2)
+    blocked_history = operator(*old_history_read, allowed=set(), code=2)
+    assert blocked_history["error"] == "Invalid ETF history scope, storage or evidence"
+
+    def review(pin, grant_end):
+        return ("build-daily", *query_scope(basket, cutoff)[:-1], review_clock, "--etf-handoff-version", pin,
+                "--purpose", "review", "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE,
+                "--grant-symbols", *basket, "--grant-start", first, "--grant-end", grant_end,
+                "--grant-fields", *FIELDS, "--grant-as-of", review_clock)
+
+    # The ordinary handoff requires a grant matching its full physical span,
+    # but the selected dates, fields and actual receipt cutoffs are identical.
+    # The audit abort proves its eligible review reached the first raw open.
+    operator(*review(ordinary_id, last), allowed=set(), code=87, blocked_group="daily_sources")
+    blocked_review = operator(*review(id, cutoff), allowed=set(), code=2)
+    assert blocked_review["error"] == "Invalid ETF Build scope, grant, cutoff or evidence"
+    with no_payload(monkeypatch):
+        # Public CLI messages are sanitized. At the product boundaries,
+        # distinguish wrong receipt family from the generic full-reader refusal.
+        with pytest.raises(ValueError, match="Expected a recorded ETF input handoff"):
+            operate_etf_build(
+                roots, Namespace(command="build-daily", purpose="review", expect_data_kind="real",
+                                 archive_reference=PERSONAL_ARCHIVE, etf_handoff_version=id, grant_symbols=basket,
+                                 grant_start=first, grant_end=cutoff, grant_fields=FIELDS, grant_as_of=review_clock),
+                dict(symbols=basket, fields=FIELDS, start=first, end=cutoff, as_of=review_clock),
+            )
+        with pytest.raises(ETFHandoffError, match="not a full ETF archive replay"):
+            read_history(roots, Namespace(mode="offline", personal_research=True, version=id,
+                                          symbols=basket, start=first, end=cutoff))
     build = operator("build-daily", "--cycle-reference", *permission, *query_scope(basket, cutoff),
                      allowed=set(), metadata_writes=("daily_builds",))
     operator("cycle-daily", "--name", "wrong", "--build", build["build_id"], "--warmup", "0", *permission, code=2)
