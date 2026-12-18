@@ -108,6 +108,8 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
 
+**合成批量试点。** [`prajna-discovery etf batch`](contracts/etf-discovery-batches.md) 在已授权、已冻结的合成研究上一次预览并顺序执行命名变体。只复用同批次、同运行环境、同冻结输入和回执身份已核实的完成项；不领用旧独立试验、不更改切分。单次运行共用允许的行情投影及同口径已结算对照；失败有独立回执，不覆盖历史。真实来源不适用。正式安装版测试中，3 只合成 ETF 的 3 档参数（120 日预热、918 日评分）由分开提交改成一次批量，含预览 **182.6 → 78.5 秒**，候选与两组对照账本一致；最长连续持锁 **59.5 → 70.6 秒**。该测试不证明真实五 ETF、并行能力或 18/100 档耗时。见 [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430)。
+
 ## 6. 因子研究
 
 [因子入口](../.github/skills/prajna-factor/SKILL.md)区分定义、计算和拟合。各层的适用范围不同。
@@ -157,3 +159,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 旧升级续研 | 原私有许可和固定证据可独立核实时，缺少旧升级摘要不再拦截续研；全历史计数未知不填零。工程回归不代替真实五 ETF 人验。 |
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 现金分红首批 | 安装版可选发行人证据、连续估值、应收和到账，保留价格口径；实际本地与 M2 尚待验 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 合成 ETF 批量试点 | 增加一次预览、同批回执复用与顺序执行；仅正式入口合成工程验证，保留标准默认口径、真实与留出区边界。 |
