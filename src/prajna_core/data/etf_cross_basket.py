@@ -1,0 +1,145 @@
+"""Compare verified Development receipts over a common scored interval; never replay or fill."""
+
+from collections.abc import Sequence
+from html import escape
+from math import isfinite
+
+from prajna_core.contracts.schema import session
+from prajna_core.data.etf_research_reports import IncompatibleTrials
+
+_ACCOUNTS = ("candidate", "benchmark", "buy_hold")
+_RETURN_FIELDS = {"unadjusted_price_only": "raw_price_return", "gross_cash_distribution_total_return": "total_return"}
+
+
+def _require(condition, reason):
+    if not condition:
+        raise IncompatibleTrials(f"Cross-basket comparison unavailable: {reason}")
+
+
+def _finite(n):
+    return type(n) in (int, float) and isfinite(n)
+
+
+def _assumptions(report):
+    _require(report.get("scope") == "development", "only Development receipts may be compared")
+    _require(report.get("data_kind") in ("real", "synthetic"), "unknown data kind")
+    _require(report.get("status") == "completed", "completed receipts required; partial trials cannot be ranked")
+    options = report.get("options") or {}
+    _require(all(_finite(options.get(k)) for k in ("initial_cash", "transaction_cost_bps", "slippage_bps"))
+             and options["initial_cash"] > 0 and all(0 <= options[k] < 10000 for k in
+                 ("transaction_cost_bps", "slippage_bps")), "missing or invalid costs or initial cash")
+    policy = dict(report.get("execution_policy") or {})
+    basis = policy.get("return_basis")
+    _require(basis in _RETURN_FIELDS, "unverified return basis")
+    _require(policy.get("fill") and report.get("execution") and report.get("execution_basis"),
+             "missing price or execution assumptions")
+    # Different baskets have different event inventories. Their recorded accounting conventions must agree.
+    evidence_id = policy.pop("dividend_evidence_id", None)
+    proof = report.get("dividend_evidence") or {}
+    if evidence_id or proof or basis == "gross_cash_distribution_total_return":
+        _require(evidence_id and evidence_id == proof.get("evidence_id") and
+                 (basis != "gross_cash_distribution_total_return" or proof.get("complete") is True),
+                 "unverified dividend evidence or return basis")
+    return {
+        "data kind": report["data_kind"], "costs or initial cash": options, "return basis": basis,
+        "execution policy": policy, "price execution basis": report["execution_basis"],
+        "execution": report["execution"], "valuation policy": report.get("valuation_policy"),
+        "limits": report.get("limitations"), "dividend treatment": (proof.get("pay_basis"), proof.get("amount_basis")),
+    }
+
+
+def _calendar(report):
+    days = report.get("dev_calendar")
+    _require(isinstance(days, list) and days and report.get("score_start") in days, "missing scored calendar")
+    try:
+        valid = all(session(day, "session") == day for day in days)
+    except ValueError:
+        valid = False
+    _require(valid and days == sorted(set(days)), "invalid or duplicate sessions in scored calendar")
+    return days[days.index(report["score_start"]):]
+
+
+def _interval_account(account, days, common, initial, field):
+    _require(account.get("settled") is True and _finite(account.get("metrics", {}).get(field)),
+             "account not settled or recorded return basis unavailable")
+    curve = account.get("equity_curve")
+    _require(isinstance(curve, list) and curve, "NAV curve missing")
+    marks = {point["date"]: point for point in curve}
+    _require(len(marks) == len(curve) and marks.keys() <= set(days), "unexpected or duplicate NAV session")
+    offset = days.index(common[0])
+    baseline = days[offset - 1] if offset else None
+    needed = ([baseline] if baseline else []) + common
+    _require(all(d in marks and _finite(marks[d].get("nav")) and marks[d]["nav"] >= 0
+                 and not marks[d].get("valuation_gaps") for d in needed),
+             "missing or unreliable NAV in common interval or prior close")
+    base = marks[baseline]["nav"] if baseline else initial
+    _require(base > 0, "nonpositive initial NAV")
+    result = marks[common[-1]]["nav"] / base - 1
+    _require(_finite(result), "invalid aligned NAV return")
+    return {"variant": account["variant"], "return": result, "baseline": baseline or "initial_cash"}
+
+
+def compare_baskets(reports: Sequence[dict]) -> dict:
+    """Caller reopens all receipts under live grants and verifies shared source/frozen boundary."""
+    _require(len(reports) >= 2, "at least two distinct saved receipts are required")
+    names = {(r["cycle_id"], r["run_name"]) for r in reports}
+    _require(len(names) == len(reports), "name distinct saved receipts")
+    basis = _assumptions(reports[0])
+    for report in reports[1:]:
+        other = _assumptions(report)
+        for field in basis:
+            _require(other[field] == basis[field], f"different {field}")
+    calendars = [_calendar(r) for r in reports]
+    first, last = max(d[0] for d in calendars), min(d[-1] for d in calendars)
+    _require(first <= last, "no overlapping scored sessions")
+    common, *others = [[d for d in days if first <= d <= last] for days in calendars]
+    _require(common and all(c == common for c in others), "different calendars inside the common scoring interval")
+    trials = []
+    for r, days in zip(reports, calendars, strict=True):
+        symbols, members, cash = r["symbols"], r["benchmark_members"], r["benchmark_includes_cash"]
+        _require(isinstance(symbols, list) and symbols and len(set(symbols)) == len(symbols)
+                 and type(cash) is bool and members == [*symbols, *(["CASH"] if cash else [])],
+                 "benchmark membership not verified")
+        row = {k: r[k] for k in ("run_name", "cycle_id", "version_id", "frozen_id", "research_identity", "symbols",
+                                 "score_start", "benchmark_members", "benchmark_includes_cash")}
+        for role in _ACCOUNTS:
+            row[role] = _interval_account(r[role], days, common, basis["costs or initial cash"]["initial_cash"],
+                                          _RETURN_FIELDS[basis["return basis"]])
+        trials.append(row)
+    return {
+        "status": "completed", "scope": "development", "data_kind": basis["data kind"],
+        "comparison_type": "cross_basket_saved_nav", "scored_calendar": common, "trials": trials,
+        "options": basis["costs or initial cash"], "return_basis": basis["return basis"],
+        "execution_basis": basis["price execution basis"], "execution_policy": basis["execution policy"],
+        "limitations": basis["limits"], "formal_validation_eligible": False, "shadow_eligible": False,
+    }
+
+
+def render_cross_baskets(report: dict) -> str:
+    """Offline allowlisted HTML: no scripts, paths, entire receipts or external resources."""
+    days, options = report["scored_calendar"], report["options"]
+    def label(value):
+        return escape(str(value))
+    rows = []
+    for trial in report["trials"]:
+        for role in _ACCOUNTS:
+            obs = trial[role]
+            members = trial["symbols"] if role == "candidate" else trial["benchmark_members"]
+            cells = [trial["cycle_id"], trial["run_name"], ", ".join(members), role, obs["variant"],
+                     f"{obs['return']:.2%}", obs["baseline"]]
+            rows.append("<tr>" + "".join(f"<td>{label(v)}</td>" for v in cells) + "</tr>")
+    headers = ("Study cycle", "Trial", "Members", "Account", "Variant", "Common-window return", "Baseline")
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; base-uri &#39;none&#39;">'
+        '<title>Cross-basket Discovery comparison</title></head><body><main>'
+        '<h1>Cross-basket Discovery comparison</h1><p>Private local report; not for publication.</p>'
+        f'<p>{label(report["data_kind"])} Development: {label(days[0])} to {label(days[-1])}, {len(days)} sessions. '
+        'Recorded NAV only; earlier holdings are not reset. This is not a new backtest or a ranking.</p>'
+        f'<p>Return basis: {label(report["return_basis"])}; execution: {label(report["execution_basis"])}. '
+        f'Initial cash: {label(options["initial_cash"])} CNY; commission: {label(options["transaction_cost_bps"])} bps; '
+        f'slippage: {label(options["slippage_bps"])} bps. Each control belongs to its own basket.</p>'
+        '<table><thead><tr>' + "".join(f"<th>{h}</th>" for h in headers) + '</tr></thead><tbody>'
+        + "".join(rows) + '</tbody></table></main></body></html>'
+    )
