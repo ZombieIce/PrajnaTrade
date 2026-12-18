@@ -211,6 +211,17 @@ def verify_prior_grant(roots, key, owner, current):
         raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
 
 
+def has_etf_discovery_preference(roots):
+    """Detect explicit intent, not authority. Never create a folder or read a market object."""
+    base = _directory(roots)
+    if not base.exists():
+        return False
+    try:
+        return any("preference" in record["grant"] for _, record in pref.records(base, _read))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise pref.scope_gap("damaged local research permission; cannot determine the recorded preference") from None
+
+
 def _reuse_registration(roots, base, workspace, grant, source, deadline):
     # Called under grant + workspace locks. Never use a declined/expired exact
     # permission as implicit opt-in, even when a different basket is eligible.

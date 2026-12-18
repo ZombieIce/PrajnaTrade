@@ -144,3 +144,19 @@ def test_native_handoff_registration_and_product_build(roots, tmp_path, capsys):
     assert report["build_id"] and not report["formal_validation_eligible"]
     revoke(roots, root["grant_id"])
     create(tmp_path, capsys, child["grant_id"], code=2)
+
+
+def test_presence_reads_only_existing_grant_headers_not_validity_or_payload(roots):
+    from prajna_core.data.etf_research_grants import has_etf_discovery_preference
+
+    folder = roots.state_path.parent / "etf-research"
+    assert not has_etf_discovery_preference(roots)
+    assert not folder.exists()
+    issue(roots)
+    assert not has_etf_discovery_preference(roots)
+    root = issue(roots, remember=True)
+    revoke(roots, root["grant_id"])
+    assert has_etf_discovery_preference(roots)
+    (folder / root["grant_id"]).write_text("{}")
+    with pytest.raises(ValueError, match="damaged"):
+        has_etf_discovery_preference(roots)
