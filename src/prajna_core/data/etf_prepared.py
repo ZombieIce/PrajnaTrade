@@ -5,7 +5,6 @@ import os
 import stat
 from hashlib import sha256
 
-from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.etf_research_grants import ResearchBuildError
@@ -112,6 +111,33 @@ def _open(marker, path, exact, checkpoint):
     return packet
 
 
+def _seal_ready(marker, exact, raw, checkpoint):
+    """Publish the completed payload witness atomically, without replacement."""
+    parent = open_existing_directory(marker.parent)
+    staged = f".pending-ready-{os.urandom(16).hex()}"
+    try:
+        _binding(parent, marker.parent, directory=True)
+        with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                              0o600, dir_fd=parent), "wb") as output:
+            try:
+                output.write(canonical_json({"binding": exact, "checksum": sha256(raw).hexdigest()}).encode("ascii"))
+                output.flush()
+                os.fsync(output.fileno())
+                checkpoint()
+                _binding(parent, marker.parent, directory=True)
+                _binding(output.fileno(), staged, parent=parent)
+                os.link(staged, marker.name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                if _identity(os.fstat(output.fileno())) != _identity(
+                    os.stat(marker.name, dir_fd=parent, follow_symlinks=False)
+                ):
+                    raise ResearchBuildError("Prepared ETF readiness changed during publication")
+            finally:
+                os.unlink(staged, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
 def observations(access, projection, admitted, objects, events):
     """Caller still holds the original freeze/grant locks and verified metadata.
 
@@ -155,9 +181,5 @@ def observations(access, projection, admitted, objects, events):
         if _restore(packet, facts) != acquired:
             raise ResearchBuildError("Prepared ETF values do not match the live projection")
         seal_trial(path, packet, exact, access.checkpoint, schema=_SCHEMA)
-        access.checkpoint()
-        legacy_v1.write_text_atomic(
-            marker, canonical_json({"binding": exact, "checksum": sha256(raw).hexdigest()}),
-            mode=0o600, reject_symlink=True, require_unlinked=True,
-        )
+        _seal_ready(marker, exact, raw, access.checkpoint)
     return acquired

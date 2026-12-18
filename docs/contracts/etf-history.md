@@ -295,7 +295,15 @@ clock, qualification and corporate event evidence must still agree on reuse.
 An exact reuse authenticates its current license, proofs, grant/ancestor scope,
 expiry and actual prepared bytes, without routinely rereading original market
 payloads. It does not attest current archival disk health. A committed but
-missing/damaged or non-matching packet is not a raw fallback. A distinct
+missing/damaged or non-matching packet is not a raw fallback. The direct
+owner-bound packet and its no-replace readiness marker must both exist and
+agree. A crash between their publications leaves an incomplete preparation;
+existing evidence is kept, not silently overwritten. If both are absent,
+there is no local evidence of a completed preparation and a currently
+authorized run may prepare from scratch. This is not a separate rollback
+journal. Revocation retains the existing grant-lock ordering: a cooperating
+revocation command may wait for an active operation, but an expired or
+effectively revoked grant cannot authorize a new operation. A distinct
 workspace, frozen selection or evidence has a distinct preparation identity;
 historical reports are never rewritten. The worker still receives only
 session-scoped inputs, not access to the prepared file or the source archive.

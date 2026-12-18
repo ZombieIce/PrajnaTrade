@@ -3,6 +3,7 @@ import json
 from hashlib import sha256
 
 import pytest
+import yaml
 from cli_helpers import data_report
 from test_v2_etf_research_bridge import operator  # noqa: F401
 from test_v2_native_threshold import bind
@@ -64,11 +65,21 @@ def test_prepared_exact_discovery_replays_offline_without_original_market_payloa
     original = header.read_bytes()
     control = tmp_path / "change-source-at-lock"
     signal = tmp_path / "source-was-replaced"
+    clock_advanced = tmp_path / "fixture-clock-after-expiry"
     refuse = tmp_path / "deny-prepared-open"
     with (tmp_path / "sitecustomize.py").open("a") as hook:
         hook.write(f"""
 from prajna_core.adapters import legacy_v1
+from prajna_core.data import etf_research_grants as p430_grants
+from datetime import datetime
 import json, sys
+class P430Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if Path({str(clock_advanced)!r}).exists():
+            return datetime(2100, 1, 1, tzinfo=tz)
+        return datetime.now(tz)
+p430_grants.datetime = P430Clock
 p430_lock = legacy_v1.writer_lock
 def p430_replace(path):
     if Path({str(control)!r}).exists() and sys._getframe(1).f_code.co_name == "native_etf_discovery":
@@ -103,7 +114,12 @@ sys.addaudithook(p430_no_prepared)
     artifact = captures[0]
     payload = json.loads(artifact.read_bytes())
     assert set(payload) == {"values"}
-    strategy = tmp_path / "PrajnaStrategies/permanent/strategy/decision.py"
+    portfolio = tmp_path / "PrajnaStrategies/permanent"
+    manifest = portfolio / "manifest.yaml"
+    contracts = yaml.safe_load(manifest.read_bytes())
+    contracts.update(warmup_sessions=2, history_requirements={"bars": 2})
+    manifest.write_text(yaml.safe_dump(contracts))
+    strategy = portfolio / "strategy/decision.py"
     with strategy.open("a") as worker:
         worker.write(f"""
 original_decide = decide
@@ -117,14 +133,27 @@ def decide(context, state, params):
         else:
             raise ValueError("isolated worker read trusted market or prepared bytes")
     view = context.calendar_cursors["observed_inputs"]
-    assert all(frame["session"] < context.signal_date for frame in view.get("valuation_history", ()))
-    assert {cycle["validation_boundary"]["start"]!r} not in context.history_windows.get("bars", ())
+    historical_days = context.history_windows["bars"]
+    assert len(historical_days) == 2 and len(view["valuation_history"]) == 2
+    assert list(historical_days) == [frame["session"] for frame in view["valuation_history"]]
+    assert all(frame["session"] < context.signal_date and all(mark["source_date"] <= frame["session"]
+        for mark in frame["marks"].values()) for frame in view["valuation_history"])
+    assert view["same_session_valuations"] and all(mark["source_date"] == context.signal_date
+        for mark in view["same_session_valuations"].values())
+    assert {cycle["validation_boundary"]["start"]!r} not in historical_days
     return original_decide(context, state, params)
 """)
     isolated = run("isolated")
     assert isolated["status"] == "completed"
     assert isolated["research_identity"] != first["research_identity"]
-    assert isolated["candidate"] == first["candidate"]
+    assert isolated["candidate"]["equity_curve"] == first["candidate"]["equity_curve"]
+    assert isolated["benchmark"] == first["benchmark"]
+    live = cli("preview", *common)
+    clock_advanced.touch()
+    refuse.touch()
+    cli("run", *common, "--preview-id", live["preview_id"], "--run", "expired", code=2)
+    clock_advanced.unlink()
+    refuse.unlink()
     payload["values"][0] = "9999999"
 
     new_bytes = (canonical_json(payload) + "\n").encode("ascii")
@@ -140,7 +169,7 @@ def decide(context, state, params):
     run("forged", code=2)
     artifact.unlink()
     run("missing", code=2)
-    assert not {"forged", "missing"} & set(cli("resume")["runs"])
+    assert not {"forged", "missing", "expired"} & set(cli("resume")["runs"])
     live_plan = cli("preview", *common)
     operator("revoke-etf-research", "--research-grant", request[-1])
     refuse.touch()

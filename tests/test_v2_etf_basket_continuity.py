@@ -92,7 +92,14 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
     assert five["development"] == base["development"]
     wide = sync(THIRTEEN, NEW)
     assert wide["discovery_registration"]["status"] in {"recorded", "reused"}
-    thirteen, _ = run(THIRTEEN, "thirteen", wide)
+    thirteen, exact = run(THIRTEEN, "thirteen", wide)
+    if execute:
+        hot_request = ("--symbols", *THIRTEEN, "--strategy", "thirteen", "--warmup", "2")
+        hot = discover("preview", *hot_request, allowed=set())
+        hot_request += ("--preview-id", hot["preview_id"])
+        replay = discover("run", *hot_request, "--run", "prepared", allowed=set())
+        for field in ("candidate", "benchmark", "buy_hold", "research_identity", "development"):
+            assert replay[field] == exact[field]
     assert thirteen["warmup"][0] == LATE
     assert thirteen["window"]["listing_limiting_members"] == [THIRTEEN[-1]]
     assert thirteen["development"][-1] == five["development"][-1] < OLD
@@ -114,6 +121,18 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
         assert compared["status"] == "completed" and compared["scored_calendar"] == thirteen["development"]
     operator("revoke-etf-research", "--research-grant", grant["grant_id"])
     discover("resume", "--symbols", *FIVE, "--run", "first", allowed=set(), code=2)
+    if execute:
+        with (tmp_path / "sitecustomize.py").open("a") as hook:
+            hook.write("""
+import os, sys
+def forbid_revoked_prepared_read(event, args):
+    if event == "open" and isinstance(args[0], str) and (
+        args[0].endswith(".ready") or args[0] == "comparison.json"
+    ):
+        os._exit(89)
+sys.addaudithook(forbid_revoked_prepared_read)
+""")
+        discover("run", *hot_request, "--run", "blocked-ancestor", allowed=set(), code=2)
     assert len(transfers) == n
 
 
