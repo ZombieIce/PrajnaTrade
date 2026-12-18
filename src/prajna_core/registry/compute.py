@@ -11,9 +11,12 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import cache
+from importlib.machinery import EXTENSION_SUFFIXES, SOURCE_SUFFIXES
 from importlib.metadata import distributions
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -83,10 +86,14 @@ def _install(wheelhouse, requirements, target, available):
         raise ValueError("Offline dependency installation failed; check uv and approved wheels") from error
 
 
+def _workspace_distributions():
+    paths = {str(Path(sysconfig.get_path(key)).resolve()) for key in ("platlib", "purelib")}
+    return distributions(path=sorted(paths))
+
+
 def _workspace_stack():
     """Limit automatic resolution to platform dependencies, never arbitrary host packages."""
-    paths = {str(Path(sysconfig.get_path(key)).resolve()) for key in ("platlib", "purelib")}
-    installed = {canonicalize_name(d.name): d for d in distributions(path=sorted(paths))}
+    installed = {canonicalize_name(d.name): d for d in _workspace_distributions()}
     return _closure(installed, (*DEFAULTS, "pyyaml", "packaging", "pyarrow", "jsonschema"))
 
 
@@ -113,23 +120,97 @@ def _closure(installed, requirements):
     return selected
 
 
+def _recorded_files(name, dist):
+    """Only wheel payloads: never bin launchers or interpreter startup hooks."""
+    for file in dist.files:
+        if (".." in file.parts or "__pycache__" in file.parts or file.suffix in (".pyc", ".pth")
+                or file.name in {"RECORD", "INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json"}):
+            continue
+        source = Path(dist.locate_file(file))
+        if file.is_absolute() or source.resolve() != source or not source.is_file():
+            raise ValueError(f"Unsafe compute dependency file in {name}")
+        yield file.as_posix(), source
+
+
 def _resolved_files(requirements, additional, installed, defaults):
-    """Only recorded wheel payloads, never site-packages, scripts or .pth startup hooks."""
     for dist in distributions(path=[str(additional)]):
         if dist.read_text("RECORD") is not None:
             installed[canonicalize_name(dist.name)] = dist
     selected = _closure(installed, (*defaults, *requirements))
     files = {}
     for name, dist in selected.items():
-        for file in dist.files:
-            if (".." in file.parts or "__pycache__" in file.parts or file.suffix in (".pyc", ".pth")
-                    or file.name in {"RECORD", "INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json"}):
-                continue
-            source = Path(dist.locate_file(file))
-            if file.is_absolute() or source.resolve() != source or not source.is_file():
-                raise ValueError(f"Unsafe compute dependency file in {name}")
-            files[file.as_posix()] = source
+        files.update(_recorded_files(name, dist))
     return {name: dist.version for name, dist in selected.items()}, files
+
+
+def _check_runtime_imports(payload):
+    """Do not bind a shadowed module or unrecorded executable under a wheel namespace."""
+    suffixes = tuple((*SOURCE_SUFFIXES, *EXTENSION_SUFFIXES, ".pyc", ".pyo"))
+    top_level = {}
+    for rel, source in payload.items():
+        path = Path(rel)
+        if not source.name.endswith(suffixes):
+            continue
+        if len(path.parts) == 1:
+            top_level.setdefault(path.name.split(".")[0], set()).add(source)
+        else:
+            package_root = source.parents[len(path.parts) - 2]
+            if path.parts[0].isidentifier():
+                top_level.setdefault(path.parts[0], set()).add(package_root)
+    recorded = set(payload.values())
+    for name, roots in top_level.items():
+        spec = find_spec(name)
+        if spec is None or (spec.origin is not None and Path(spec.origin).resolve() not in recorded):
+            raise ValueError("The executable ETF runtime is shadowed")
+        discovered = spec.submodule_search_locations
+        if discovered is not None and {Path(path).resolve() for path in discovered} != roots:
+            raise ValueError("The executable ETF runtime search paths changed")
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for path in root.rglob("*"):
+                if "__pycache__" in path.relative_to(root).parts:
+                    continue  # Python-generated, source-backed bytecode is not a wheel executable.
+                if path.name.endswith(suffixes) and (path.is_symlink() or path not in recorded):
+                    raise ValueError("The ETF runtime contains an unrecorded executable")
+    for name, module in tuple(sys.modules.items()):
+        if module is None or name.partition(".")[0] not in top_level:
+            continue
+        origin = getattr(module, "__file__", None)
+        if origin is not None and Path(origin).resolve() not in recorded:
+            raise ValueError("The loaded ETF runtime does not match the installed executable origin")
+        for path in getattr(module, "__path__", ()):
+            physical = Path(path).resolve()
+            if not any(physical.is_relative_to(root) for root in top_level[name.partition(".")[0]]):
+                raise ValueError("The loaded ETF runtime search path is outside the verified installation")
+
+
+def installed_strategy_runtime_identity(anchors: Mapping[str, Path]) -> str:
+    """Fingerprint this interpreter, the installed engine and its native compute closure.
+
+    Anchors bind actual callers and the restricted worker to this same installation.
+    This content proof isn't a strategy-specific compute lock; validate those separately.
+    """
+    candidates = [dist for dist in _workspace_distributions() if canonicalize_name(dist.name) == "prajnatrade"]
+    if len(candidates) != 1:
+        raise ValueError("Use the noneditable installed PrajnaTrade runtime")
+    stack = {**_workspace_stack(), "prajnatrade": candidates[0]}
+    files, payload = {}, {}
+    for name, dist in stack.items():
+        if not dist.files or not dist.read_text("RECORD"):
+            raise ValueError("Use the noneditable installed PrajnaTrade runtime")
+        for key, source in _recorded_files(name, dist):
+            if key in payload and payload[key] != source:
+                raise ValueError("Ambiguous installed ETF runtime file")
+            files[f"{name}/{key}"] = payload[key] = source
+    engine = Path(__file__).resolve()
+    required = {**anchors, "prajna_core/registry/compute.py": engine,
+                "prajna_core/registry/_worker.py": engine.with_name("_worker.py")}
+    if any(files.get(f"prajnatrade/{key}") != path.resolve() for key, path in required.items()):
+        raise ValueError("Use the noneditable installed PrajnaTrade runtime")
+    _check_runtime_imports(payload)
+    return digest({"interpreter": _runtime(), "engine": _contents(files),
+                   "versions": {name: installed.version for name, installed in stack.items()}})
 
 
 def _store(root, *, create):

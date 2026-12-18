@@ -135,7 +135,9 @@ def _boundary(access, auth, records, protected):
             or prior["grant_id"] == auth["grant_id"] or not set(old["symbols"]) < set(new["symbols"])
             or auth["warmup_sessions"] < len(original["warmup"]) or "inherit_cycle" in prior):
         raise CycleProtectionError("Incompatible ETF boundary source")
-    source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio)
+    # The cycle's claimed kind is not the authority for opening source headers.
+    source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio,
+                                       required_data_kind=access.grant["data_kind"])
     manifest = source.read_build(prior["build_id"], cycle_reference=True)
     selected = source.selection(manifest["selection"], **old)
     if (prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]))
@@ -599,9 +601,8 @@ class NativeETFDiscovery:
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
                          portfolio=False):
     _check_name(name)
-    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
-    if access.grant["data_kind"] == "real" and allow_real_prices is not True:
-        raise ResearchBuildError("This consumer does not support personal ETF price exploration")
+    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio,
+                                       required_data_kind=None if allow_real_prices is True else "synthetic")
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
