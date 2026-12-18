@@ -645,6 +645,80 @@ def failure_kind(case):
     return "unknown", stage
 
 
+_NATIVE_ETF_BATCH_CASE = (
+    "tests.test_v2_native_etf_validation::test_installed_freeze_locked_risk_and_external_etf_and_batch"
+)
+_NATIVE_ETF_TRACE_PROPERTY = "p424_native_etf_cli_v1"
+_NATIVE_ETF_TRACE_STAGES = tuple(
+    f"{strategy}_{stage}"
+    for strategy in ("low_vol", "risk_parity", "external_mix")
+    for stage in ("preview", "run", "freeze", "freeze_pinned", "reject_unknown_lock")
+) + (
+    "authorize_first", "authorize_second", "reject_tampered_lock", "history_before_use",
+    "run_batch", "reuse_batch", "history_after_use", "admit", "reject_revoked_report", "reject_shadow",
+)
+
+
+def _unique_trace_object(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate diagnostic key")
+    return result
+
+
+def _native_etf_failure_trace(case, cases):
+    """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
+    matches = sum(
+        c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases
+    )
+    status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
+    if matches != 1 or status not in (["failure"], ["error"]):
+        return None
+    containers = case.findall("properties")
+    if len(containers) != 1 or containers[0].attrib or any(
+        child.tag not in {"failure", "error", "system-out", "system-err", "properties"} for child in case
+    ):
+        return None
+    props = case.findall(f"./properties/property[@name='{_NATIVE_ETF_TRACE_PROPERTY}']")
+    if len(props) != 1 or set(props[0].keys()) != {"name", "value"}:
+        return None
+    prop = props[0]
+    text = prop.get("value")
+    if len(prop) or prop.text is not None or not text or len(text) > 4096 or not text.isascii():
+        return None
+    try:
+        rows = json.loads(text, object_pairs_hook=_unique_trace_object)
+    except (ValueError, RecursionError):
+        return None
+    if type(rows) is not list or not 1 <= len(rows) <= len(_NATIVE_ETF_TRACE_STAGES):
+        return None
+
+    result = []
+    for index, row in enumerate(rows):
+        if type(row) is not dict or row.keys() != {"stage", "elapsed_ms", "return_code", "failure"}:
+            return None
+        stage, elapsed, returned, failure = (row[key] for key in ("stage", "elapsed_ms", "return_code", "failure"))
+        if (stage != _NATIVE_ETF_TRACE_STAGES[index] or type(elapsed) is not int or not 0 <= elapsed <= 120_000
+                or type(returned) not in (int, str, type(None)) or returned not in (None, 0, 1, 2, 3, 86, 87,
+                                                                                   "signal", "other")):
+            return None
+        expected = 2 if stage.startswith("reject_") or stage.endswith("_reject_unknown_lock") else 0
+        if index < len(rows) - 1:
+            valid = returned == expected and failure == ("expected_refusal" if expected else None)
+        elif failure == "unexpected_exit":
+            valid = returned is not None and returned != expected
+        elif failure in ("timeout", "launch_error"):
+            valid = returned is None
+        elif failure in ("assertion_error", "invalid_response", "other_error"):
+            valid = returned in (None, expected)
+        else:
+            valid = failure == "postcondition_error" and returned == expected
+        if not valid:
+            return None
+        result.append({"stage": stage, "elapsed_ms": elapsed, "return_code": returned, "failure": failure})
+    return result
+
+
 def checked_cases(report, code, lane, sdk=None):
     if not report.is_file():
         print("missing pytest report; no coverage receipt", file=sys.stderr)
@@ -665,6 +739,9 @@ def checked_cases(report, code, lane, sdk=None):
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
                   f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)
+            if (code and lane == "mac" and name == _NATIVE_ETF_BATCH_CASE
+                    and (trace := _native_etf_failure_trace(case, cases))):
+                print("native_etf_cli_failure_v1=" + json.dumps(trace, separators=(",", ":")), file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")
         if skip is None:

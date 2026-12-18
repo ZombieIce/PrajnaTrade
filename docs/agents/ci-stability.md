@@ -106,3 +106,18 @@ JUnit 固定前缀是排障提示，返回码断言仍归 assertion，无法从�
    本 PR 不创建恢复任务，既有全轮恢复要求继续生效。
 
 关联 [CI 入口](ci.md)、[历史对照](ci-isolation-experiment.md) 和 [专项](https://github.com/ZombieIce/PrajnaTrade/issues/427)。
+
+## 首次托管诊断与 #424 可选失败信息
+
+[#428 中间候选运行](https://github.com/ZombieIce/PrajnaTrade/actions/runs/50207291748)
+受测 87a6d0d8，父提交 64c7bfb、f817bf7。两片在 runtime_check 同时报告
+image,packages，planner 20261207.0551.1、两片 20261215.0569.1。
+这是新的直接拒绝证据。未将该结果外推为每条历史 ValueError 的原因。
+
+#424 负责合成用例的私有 recorder。本阶段仅消费 p424_native_etf_cli_v1。
+仅 mac 轨道、pytest 非零、首个错误属于唯一且精确匹配的批次用例、
+唯一无矛盾失败状态和唯一合法属性才附加 native_etf_cli_failure_v1。
+重建最多 25 项有序阶段前缀，输入最多 4096 字节 ASCII，仅输出固定阶段、
+0–120000 毫秒、限定退出值和失败类别。缺失、歧义和非法值只保留原失败。
+成功无附加输出，不授权重试或改变退出码。这里只用合成 XML 和测试子进程验证，
+与业务分支实际联调待双方合入基线后另验。
