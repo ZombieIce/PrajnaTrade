@@ -223,6 +223,19 @@ def previous_portfolio_owners(roots: WorkspaceRoots) -> Iterator[str]:
         return
 
 
+def portfolio_boundary_owner_candidates(roots: WorkspaceRoots) -> frozenset[str]:
+    """Find same-root owners to check against an exact live grant and frozen cycle.
+
+    An old writer may have omitted the digest. A recorded but invalid
+    digest (or any damaged generation) invalidates this candidate set.
+    This neither grants access nor supplies a verified overlap total.
+    """
+    try:
+        return frozenset(_previous_owner_references(roots, legacy_hints=True))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return frozenset()
+
+
 def _previous_owner_references(roots: WorkspaceRoots, *, legacy_hints=False) -> Iterator[str]:
     """Yield each owner reference; strict traversal verifies every link.
 

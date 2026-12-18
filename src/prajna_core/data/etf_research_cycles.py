@@ -33,6 +33,7 @@ from prajna_core.data.research_cycles import append_cycle
 from prajna_core.market.pit import observed_signal_clock
 from prajna_core.workspace.setup import (
     owner_workspace_reference,
+    portfolio_boundary_owner_candidates,
     previous_overlap_owners,
     previous_portfolio_owners,
     workspace_state_lock,
@@ -139,12 +140,14 @@ def _boundary(access, auth, records, protected):
     old, new = prior["selection"], auth["selection"]
     owners = {auth["workspace_ref"]}
     if access.portfolio:
-        owners.update(previous_overlap_owners(access.roots) or ())
+        owners.update(portfolio_boundary_owner_candidates(access.roots))
     if (original["scope"] != NATIVE_CYCLE or original["data_kind"] != access.grant["data_kind"]
             or prior["workspace_ref"] not in owners or prior["purpose"] != auth["purpose"]
             or old == new and prior["version_id"] == auth["version_id"]
             or auth["warmup_sessions"] < len(original["warmup"])):
         raise CycleProtectionError("Incompatible ETF boundary source")
+    # Workspace generations nominate an owner only. The original exact
+    # grant and Build below still independently prove this frozen boundary.
     source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio)
     manifest = source.read_build(prior["build_id"], cycle_reference=True)
     selected = source.selection(manifest["selection"], **old)

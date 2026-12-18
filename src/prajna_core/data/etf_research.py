@@ -378,7 +378,7 @@ def _recover(roots, args):
     from prajna_core.data.standard_selection import selected_etf_symbols
     from prajna_core.workspace.setup import (
         owner_workspace_reference,
-        previous_overlap_owners,
+        portfolio_boundary_owner_candidates,
         previous_portfolio_owners,
     )
 
@@ -401,7 +401,7 @@ def _recover(roots, args):
     with legacy_v1.writer_lock(market_lake(roots.data)), research_grant_lock(roots):
         current_owner = owner_workspace_reference(roots)
         previous = frozenset(previous_portfolio_owners(roots))
-        proven = frozenset(previous_overlap_owners(roots) or ()) | {current_owner}
+        boundary_owners = portfolio_boundary_owner_candidates(roots) | {current_owner}
         for key in discovery_grants(roots, _FIELDS, key=args.research_grant):
             try:
                 access = authorize_research_access(roots, key, portfolio=True)
@@ -418,10 +418,10 @@ def _recover(roots, args):
             if not restoring and selected_basket and owner == current_owner and not args.cycle:
                 relevant = [r for r in history if r["data_kind"] == access.grant["data_kind"]]
                 parents = ([r for r in relevant if r["cycle_id"] == inherited] if inherited
-                           else parent_candidates(relevant, proven, from_study))
+                           else parent_candidates(relevant, boundary_owners, from_study))
                 for parent in parents:
                     a = parent["authorization"]
-                    if a["workspace_ref"] not in proven:
+                    if a["workspace_ref"] not in boundary_owners:
                         continue
                     if a["selection"] == target and a["version_id"] == access.grant["version_id"]:
                         continue

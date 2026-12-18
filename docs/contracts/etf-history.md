@@ -110,6 +110,14 @@ workspaces cannot reopen it. New views are always published by the current
 owner; a pre-upgrade preview is not approval for a new publication.
 Legacy full-history and review readers do not accept date-view IDs.
 
+For portfolio continuity, an older setup record without a predecessor digest
+may nominate the same physical workspace's earlier owner. The original
+still-live exact grant, Build, cycle and source references must independently
+verify before its Discovery cut can be inherited. A recorded but damaged
+digest does not qualify. The earlier grant supplies only the cut, never
+market-data authority for the new basket. Incomplete upgrade history leaves
+the Validation overlap count unknown; it does not make the count zero.
+
 This owner-bound view is not a grant. Authorize only its permitted
 `etf_open`, `etf_close` and `suspended` fields for historical Discovery;
 use a reference-only Build and explicitly inherit the original freeze
