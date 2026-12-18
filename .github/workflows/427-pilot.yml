@@ -26,7 +26,7 @@ jobs:
           test "$GITHUB_ACTOR" = ZombieIce
           test "$DRAFT" = true
           test "$GITHUB_HEAD_REF" = pilot/427-snapshot-pairs
-          test "$BASE" = BASE_PIN_REQUIRED
+          test "$BASE" = 2003e525082784e7e5c4b0fd4aa2fc78bdf2e68d
           test "$GITHUB_BASE_REF" = pilot/427-snapshot-base
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$BASE $HEAD"
