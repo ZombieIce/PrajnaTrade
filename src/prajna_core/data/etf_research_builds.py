@@ -165,7 +165,7 @@ def _selected_objects(admitted, headers, receipts):
     return requests
 
 
-def _read_cells(root, requests, checkpoint, kind):
+def _read_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
     index = {}
     values = []
     for (version, day, table), fields in sorted(requests.items()):
@@ -174,7 +174,8 @@ def _read_cells(root, requests, checkpoint, kind):
         # The entire object's bytes are authorized for checksum verification.
         # Arrow decodes only eligible columns, with no post-read symbol filter.
         data = read_native_etf_partition(root, version, day, table, symbols,
-                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index)
+                                         ["date", "symbol", "available_at", *columns], checkpoint, kind, index,
+                                         discovery_cached_header=discovery_cached_header)
         if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
                 or any(row["date"] != day for row in data)):
             raise ResearchBuildError("Missing or mismatched native ETF observation")
@@ -259,7 +260,10 @@ class ETFResearchAccess:
 
     def materialize(self, objects):
         self.checkpoint()
-        values = _read_cells(self.roots.data, objects, self.checkpoint, self.grant["data_kind"])
+        values = _read_cells(
+            self.roots.data, objects, self.checkpoint, self.grant["data_kind"],
+            discovery_cached_header=self.portfolio and self.grant["purpose"] == "historical_discovery",
+        )
         self.checkpoint()
         return values
 

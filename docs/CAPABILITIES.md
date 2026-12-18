@@ -104,6 +104,8 @@ prajna-data etf-history --start 2020-01-01 --end 2025-12-31 --preview
 
 **可选现金分红研究。** 在组合的 `etf preview` 和 `etf run` 使用相同的 `--dividends reviewed`。复用[已核对的交易所公告枚举](research/real-etf-data-sources.md#4-corporate-actions)，不下载行情。仅当所有标的及全可见区间均有证明、估值完整时，按登记日收盘份额和场内到账日计算含现金分红的总收益。缺覆盖只做价格研究，已核实权益单列但不注入资金。价格收益在含息账户中为同一组实际模拟成交扣除累计分红的贡献，并非重跑不分红策略。历史默认报告仍按原口径恢复，不与新口径混排。流水、风险输入、非可用应收和到账日收盘的转换见[合成金样](../tests/test_v2_etf_income.py)。本批未执行真实研究、未验收 M2，亦不代表单独支持任意货币 ETF 收益分配方式。
 
+**组合数据投影（工程优化）。** 已核对的同次 Discovery 分区头只复用内存中的元数据；每个行情分区仍在读取前重新核验当前许可、截止时间和原始内容。现有策略、冻结切分、含息与价格口径以及回执格式不变。见[性能与边界证据](research/etf-discovery-projection-performance.md)。
+
 [合成回归](../tests/test_v2_etf_research.py)仅验证工程机制。新增组合真实本地使用、许可内补数、同口径五 ETF 对照和 M1 用户结论见 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 与 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415)，未有对应记录前均待验。不可用 #247/#297 原案例推定 M1 通过，或据此进入正式验证及模拟账户。
 
 M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程验证**：已准备的离线依赖环境可通过正式 Discovery 入口执行示例策略并恢复同一回执。冷准备诊断曾触及现有超时，未作为通过或新增 CI 门槛。真实五 ETF 原研究的恢复、运行和 M1③ 人工验收仍待办；本阶段不读取 Validation。
@@ -157,3 +159,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 跨会话恢复与外部 Python | 按登记安装恢复原始回执；验证已有固定周期中的策略身份及外部 Python 执行。合成证据与实际五 ETF M1③ 人验分开。 |
 | [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) · M1③ 旧升级续研 | 原私有许可和固定证据可独立核实时，缺少旧升级摘要不再拦截续研；全历史计数未知不填零。工程回归不代替真实五 ETF 人验。 |
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 现金分红首批 | 安装版可选发行人证据、连续估值、应收和到账，保留价格口径；实际本地与 M2 尚待验 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
