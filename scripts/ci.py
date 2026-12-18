@@ -674,17 +674,33 @@ def _native_etf_failure_trace(case, cases):
     status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
     if matches != 1 or status not in (["failure"], ["error"]):
         return None
+    # Only accept the flat pytest xunit2 shape. A contradictory status or
+    # nested property must never enable the optional public projection.
+    if set(case.attrib) - {"classname", "name", "time"} or (case.text or "").strip():
+        return None
     containers = case.findall("properties")
-    if len(containers) != 1 or containers[0].attrib or any(
-        child.tag not in {"failure", "error", "system-out", "system-err", "properties"} for child in case
-    ):
+    if len(containers) != 1 or containers[0].attrib or (containers[0].text or "").strip():
         return None
-    props = case.findall(f"./properties/property[@name='{_NATIVE_ETF_TRACE_PROPERTY}']")
-    if len(props) != 1 or set(props[0].keys()) != {"name", "value"}:
+    for child in case:
+        if (child.tail or "").strip():
+            return None
+        if child.tag == "properties":
+            continue
+        if child.tag not in {"failure", "error", "system-out", "system-err"} or len(child):
+            return None
+        if set(child.attrib) - {"message", "type"}:
+            return None
+    props = []
+    for prop in containers[0]:
+        if (prop.tag != "property" or len(prop) or prop.text is not None or (prop.tail or "").strip()
+                or set(prop.attrib) != {"name", "value"}):
+            return None
+        if prop.get("name") == _NATIVE_ETF_TRACE_PROPERTY:
+            props.append(prop.get("value"))
+    if len(props) != 1:
         return None
-    prop = props[0]
-    text = prop.get("value")
-    if len(prop) or prop.text is not None or not text or len(text) > 4096 or not text.isascii():
+    text = props[0]
+    if not text or len(text) > 4096 or not text.isascii():
         return None
     try:
         rows = json.loads(text, object_pairs_hook=_unique_trace_object)

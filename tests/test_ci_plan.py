@@ -1110,12 +1110,23 @@ def test_interrupt_while_spawning_does_not_abandon_the_group(monkeypatch):
                 child.wait(timeout=2)
 
 
-@pytest.mark.parametrize("mutation", ["extra_container", "container_attribute", "child", "unknown_status"])
+@pytest.mark.parametrize("mutation", [
+    "extra_container", "container_attribute", "child", "unknown_status",
+    "passed_attribute", "nested_property", "nested_skip", "nested_failure",
+])
 def test_trace_rejects_ambiguous_xml_shape(native_etf_junit, capsys, mutation):
     report, check, digest = native_etf_junit(json.dumps([_NATIVE_ETF_TIMEOUT_ROW]))
     doc = ET.parse(report)
     case = doc.find("testcase")
-    if mutation == "child":
+    if mutation == "passed_attribute":
+        case.set("status", "passed")
+    elif mutation == "nested_property":
+        ET.SubElement(case.find("properties/property"), "property", name=_NATIVE_ETF_PROPERTY)
+    elif mutation == "nested_skip":
+        ET.SubElement(case.find("properties"), "skipped")
+    elif mutation == "nested_failure":
+        ET.SubElement(case.find("system-out"), "error")
+    elif mutation == "child":
         prop = case.find(f"./properties/property[@name='{_NATIVE_ETF_PROPERTY}']")
         ET.SubElement(prop, "unknown").text = _NATIVE_ETF_PRIVATE
     elif mutation == "container_attribute":
