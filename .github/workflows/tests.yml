@@ -49,7 +49,7 @@ jobs:
 
   mac_plan:
     name: macOS isolation plan or single run
-    runs-on: macos-latest
+    runs-on: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
     outputs:
       route: ${{ steps.plan.outputs.route }}
@@ -62,6 +62,8 @@ jobs:
         ${{ github.event_name != 'pull_request' || !github.event.pull_request.number ||
         !github.event.pull_request.labels || github.run_attempt != '1' ||
         contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+      MAC_ADAPTIVE: ${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+      MAC_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
       MAC_MODE: ${{ vars.PRAJNA_MAC_MODE }}
       CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
     steps:
@@ -92,29 +94,82 @@ jobs:
 
   mac_a: &mac_shard
     needs: mac_plan
-    if: ${{ needs.mac_plan.outputs.route == 'pair' }}
+    if: ${{ needs.mac_plan.outputs.route == 'pair' || needs.mac_plan.outputs.route == 'adaptive' }}
     runs-on: macos-latest
-    timeout-minutes: 35
+    permissions: {contents: read, actions: read}
+    timeout-minutes: ${{ needs.mac_plan.outputs.route == 'adaptive' && 40 || 35 }}
     env: *mac_env
     outputs:
       checksum: ${{ steps.worker.outputs.checksum }}
+      ready_digest: ${{ steps.prepare.outputs.ready_digest }}
+      result_digest: ${{ steps.worker.outputs.result_digest }}
     steps:
       - *exact_checkout
       - *mac_python
       - *mac_install
       - name: Read frozen inventory
+        if: needs.mac_plan.outputs.route == 'pair'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: isolation-${{ github.run_id }}-${{ github.run_attempt }}-mac_plan
           path: ${{ runner.temp }}/mac-evidence
+      - name: Prepare native identity
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        id: prepare
+        env:
+          PLANNER_BINDING: ${{ needs.mac_plan.outputs.binding }}
+        run: python -I scripts/ci_mac.py prepare
+      - name: Publish preflight
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-ready
+          path: ${{ runner.temp }}/adaptive/${{ github.job }}.ready.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Bounded peer rendezvous
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: adaptive-${{ github.run_id }}-${{ github.run_attempt }}
+          PEER: ${{ steps.prepare.outputs.peer }}
+        shell: bash
+        run: |
+          set -eu
+          for i in {1..40}; do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$PREFIX-$PEER-ready" --jq '.total_count' 2>/dev/null) || { echo 'stage=mac_preflight category=artifact_lookup'; exit 1; }
+            if [ "$count" = 1 ]; then exit 0; fi
+            test "$count" = 0 || { echo 'stage=mac_preflight category=ambiguous_artifact'; exit 1; }
+            sleep 3
+          done
+          echo 'stage=mac_preflight category=peer_timeout'; exit 1
+      - name: Read peer identity
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.prepare.outputs.peer }}-ready
+          path: ${{ runner.temp }}/adaptive
       - name: Run assigned native isolation cases
         id: worker
         env:
+          PLANNER_BINDING: ${{ needs.mac_plan.outputs.binding }}
+          OWN: ${{ steps.prepare.outputs.ready_digest }}
           MAC_PLAN_SHA: ${{ needs.mac_plan.outputs.checksum }}
         run: python -I scripts/ci_mac.py
       - name: Publish shard receipt
+        if: needs.mac_plan.outputs.route == 'pair'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with: *mac_upload
+
+      - name: Publish outcome
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-done
+          path: ${{ runner.temp }}/adaptive/${{ github.job }}.done.json
+          if-no-files-found: error
+          retention-days: 3
 
   mac_b: *mac_shard
 
@@ -134,6 +189,13 @@ jobs:
         with:
           pattern: isolation-${{ github.run_id }}-${{ github.run_attempt }}-mac_*
           path: ${{ runner.temp }}/mac-evidence
+          merge-multiple: true
+      - name: Read bound adaptive evidence
+        if: needs.mac_plan.outputs.route == 'adaptive'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: adaptive-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/adaptive
           merge-multiple: true
       - name: Require complete macOS coverage
         env:

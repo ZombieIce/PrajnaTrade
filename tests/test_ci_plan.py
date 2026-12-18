@@ -387,7 +387,13 @@ def test_protected_checks_and_no_event_path_filter():
             names[job.get("name", key)] = job["runs-on"]
     assert names == {
         "pytest (fast, ubuntu)": "ubuntu-latest", "pytest (isolation, macos)": "ubuntu-latest",
-        "macOS isolation plan or single run": "macos-latest",
+        "macOS isolation plan or single run": (
+            "${{ vars.PRAJNA_MAC_ADAPTIVE == 'enabled' && !vars.PRAJNA_MAC_MODE && "
+            "github.run_attempt == '1' && github.repository == 'ZombieIce/PrajnaTrade' && "
+            "((github.event_name == 'push' && github.ref == 'refs/heads/main')"
+            " || (github.event_name == 'pull_request' && github.base_ref == 'main' && "
+            "github.event.pull_request.head.repo.full_name == github.repository)) && 'ubuntu-latest' || 'macos-latest' }}"
+        ),
         "mac_a": "macos-latest", "mac_b": "macos-latest",
         "fast suite with ML4T research dependencies": "ubuntu-latest",
         "Python imports (${{ matrix.install }})": "ubuntu-latest", "ruff": "ubuntu-latest",
