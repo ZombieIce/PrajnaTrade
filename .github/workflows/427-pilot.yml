@@ -25,14 +25,15 @@ jobs:
           test "$SOURCE" = "$GITHUB_REPOSITORY"
           test "$GITHUB_ACTOR" = ZombieIce
           test "$DRAFT" = true
-          test "$GITHUB_HEAD_REF" = pilot/427-control
+          test "$GITHUB_HEAD_REF" = pilot/427-control-pair
+          test "$BASE" = 888760bd6aa2e8a63d10a706e8b8cb038115dfa8
           test "$GITHUB_BASE_REF" = pilot/427-control-base
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$BASE $HEAD"
           test "$(git show -s --format=%P "$HEAD")" = "$BASE"
           test "$(git show -s --format=%P "$BASE")" = ec539563c71ba9bf7129361e0c4b620f1ef23b9b
           test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$HEAD^{tree}")"
-          test "$(git diff --name-only "$BASE" "$HEAD")" = .github/ci/427-trial.md
+          test "$(git diff --name-only "$BASE" "$HEAD")" = .github/workflows/427-pilot.yml
   single1:
     needs: admission
     permissions: {contents: read, actions: read}
