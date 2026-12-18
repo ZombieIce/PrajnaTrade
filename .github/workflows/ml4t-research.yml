@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    branches-ignore: [pilot/427-preflight-base-v2]
 
 # Only supersede ordinary first attempts on the same integration feature PR.
 concurrency:
