@@ -135,7 +135,9 @@ def _boundary(access, auth, records, protected):
             or prior["grant_id"] == auth["grant_id"] or not set(old["symbols"]) < set(new["symbols"])
             or auth["warmup_sessions"] < len(original["warmup"]) or "inherit_cycle" in prior):
         raise CycleProtectionError("Incompatible ETF boundary source")
-    source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio)
+    # The cycle's claimed kind is not the authority for opening source headers.
+    source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio,
+                                       required_data_kind=access.grant["data_kind"])
     manifest = source.read_build(prior["build_id"], cycle_reference=True)
     selected = source.selection(manifest["selection"], **old)
     if (prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]))

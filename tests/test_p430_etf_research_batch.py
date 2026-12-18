@@ -232,7 +232,7 @@ def test_batch_blocks_real_grant_before_source_headers_and_parses_matrix_first(t
 
     def pretend_real(*args, **kwargs):
         calls.append("authenticated_owner_grant")
-        return {"data_kind": "real"}  # All on-disk fixtures remain synthetic. Do not link to real source evidence.
+        return {"data_kind": "real", "version_id": "0" * 64}  # All on-disk fixtures remain synthetic. Do not link to real source evidence.
 
     def no_source(*args, **kwargs):
         pytest.fail("Batch tried to open source headers with a non-synthetic grant")
@@ -250,3 +250,71 @@ def test_batch_blocks_real_grant_before_source_headers_and_parses_matrix_first(t
     assert len(calls) == 2
     assert all("status" in json.loads(line) and SESSIONS[-1] not in line
                for line in capsys.readouterr().out.splitlines())
+
+
+def test_inherited_boundary_grant_kind_is_verified_before_opening_parent_source(monkeypatch):
+    from types import SimpleNamespace
+
+    from prajna_core.data import etf_research_builds, etf_research_cycles
+    from prajna_core.data.etf_research_grants import ResearchBuildError
+
+    calls = []
+
+    def authenticate(roots, key, **kwargs):
+        calls.append((key, kwargs["portfolio"]))
+        return {"data_kind": "real", "version_id": "0" * 64}  # Fixture double; no real file is accessed.
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Expanded synthetic basket opened headers from a differently authorized source")
+
+    monkeypatch.setattr(etf_research_builds, "permitted", authenticate)
+    monkeypatch.setattr(etf_research_builds, "read_field_handoff_headers", forbidden)
+    access = SimpleNamespace(roots=object(), portfolio=True, grant={"data_kind": "synthetic"})
+    common = {"workspace_ref": "fixture", "purpose": "historical_discovery", "calendar_sha256": "0" * 64}
+    prior = {**common, "grant_id": "fixture-prior", "selection": {"symbols": FUNDS[:2], "end": "2024-04-17"}}
+    parent = {"scope": etf_research_cycles.NATIVE_CYCLE, "data_kind": "synthetic", "cycle_id": "parent",
+              "authorization": prior, "warmup": []}
+    current = {**common, "inherit_cycle": "parent", "grant_id": "fixture-current", "warmup_sessions": 1,
+               "selection": {"symbols": FUNDS, "end": "2024-04-17"}}
+    with pytest.raises(ResearchBuildError, match="authorized data kind"):
+        etf_research_cycles._boundary(access, current, [parent], [])
+    assert calls == [("fixture-prior", True)]
+
+
+@pytest.mark.isolation
+@MACOS
+def test_installed_batch_executes_external_python_with_exact_prepared_lock(tmp_path, capsys, operator):  # noqa: F811
+    from prajna_core.registry.compute import prepare_environment
+    from prajna_core.registry.packages import load_package
+
+    call, _rows, cycle, grant, allowed = _case(tmp_path, capsys, operator)
+    create_portfolio_package(tmp_path / "PrajnaStrategies", "locked_external", FUNDS)
+    folder = tmp_path / "PrajnaStrategies" / "locked_external"
+    (folder / "requirements.txt").write_text("numpy>=2.0\n")
+    (folder / "strategy" / "decision.py").write_text("""from prajna_core.contracts import TargetAllocationIntent
+
+
+def decide(context, state, params):
+    import numpy
+
+    if state:
+        return TargetAllocationIntent(), state
+    legs = numpy.array([1, 1, 2], dtype='float64')
+    a, b, cash = (float(value / legs.sum()) for value in legs)
+    return TargetAllocationIntent(weights={'511260': a, '513300': b, 'CASH': cash}), {'locked_numpy_sum': int(legs.sum())}
+""")
+    package, environment = prepare_environment(tmp_path, load_package(folder))
+    lock = environment["environment_lock"]
+    unlabeled = {"run": "locked", "strategy": "locked_external", "parameters": {"frequency": "monthly"}}
+    assert call(rows=[unlabeled], code=2)["status"] == "blocked"
+    rows = [{**unlabeled, "environment_lock": lock}]
+    plan = call(rows=rows)
+    assert plan["variants"][0]["environment_lock"] == lock
+    assert plan["variants"][0]["package"] == package.identity(unlabeled["parameters"]).to_json()
+    token = ("--preview-id", plan["batch_id"])
+    assert call(*token, rows=rows, allowed=allowed)["status"] == "completed"
+    reopened = operator("etf", "resume", "--name", cycle["name"], "--cycle", cycle["cycle_id"],
+                        "--research-grant", grant, "--run", "locked", allowed=set(), program="prajna-discovery")
+    assert reopened["candidate"]["fills"]
+    assert reopened["candidate"]["strategy_state"] == {"locked_numpy_sum": 4}
+    assert call(*token, "--resume", rows=rows)["results"][0]["state"] == "reused"
