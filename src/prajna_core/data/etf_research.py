@@ -241,15 +241,16 @@ def _run(roots, args, view, selection, binding, plan, package):
         raise TrialError("ETF share event evidence changed; preview again")
     path = reports.trial_path(roots, meta["cycle_id"], args.run)
     require_fresh(path)
-    projection = view.observations(**selection)
-    projection["share_events"] = events
+    prepared_events = {"share_events": events}
     if "dividend_evidence" in plan:
         from prajna_core.data.etf_income import reviewed_income
 
         evidence = reviewed_income(selection["symbols"], meta["warmup"] + meta["dev_calendar"])
         if evidence != plan["dividend_evidence"]:
             raise TrialError("ETF dividend evidence changed; preview again")
-        projection["dividend_evidence"] = evidence
+        prepared_events["dividend_evidence"] = evidence
+    projection = view.observations(prepared_events=prepared_events, **selection)
+    projection.update(prepared_events)
     view.checkpoint()
     attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
     report = {

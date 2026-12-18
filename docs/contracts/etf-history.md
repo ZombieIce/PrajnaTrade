@@ -280,6 +280,37 @@ contains private Development data, not a public report. Use the same IDs to
 repeat it. Do not re-cut a previous study when extending history. Revoke via
 `revoke-etf-research --research-grant "$GRANT"` when the permission ends.
 
+### Prepared portfolio Discovery inputs
+
+Within a private physical workspace, the portfolio `etf run` can reuse a sealed
+preparation of an exact verified input. No manual cache name or new grant is
+required. Only native synthetic fixtures or the recognized BaoStock personal
+archive with verified private research and archive rights qualify; the ordinary
+read path does not persist this preparation for other sources.
+
+A first run verifies each selected native partition before retaining only its
+approved warmup and Development price/status values (no protected dates or
+additional fields). The authenticated workspace, source/Build/frozen scope,
+clock, qualification and corporate event evidence must still agree on reuse.
+An exact reuse authenticates its current license, proofs, grant/ancestor scope,
+expiry and actual prepared bytes, without routinely rereading original market
+payloads. It does not attest current archival disk health. A committed but
+missing/damaged or non-matching packet is not a raw fallback. The direct
+owner-bound packet and its no-replace readiness marker must both exist and
+agree. A crash between their publications leaves an incomplete preparation;
+existing evidence is kept, not silently overwritten. If both are absent,
+there is no local evidence of a completed preparation and a currently
+authorized run may prepare from scratch. This is not a separate rollback
+journal. Revocation retains the existing grant-lock ordering: a cooperating
+revocation command may wait for an active operation, but an expired or
+effectively revoked grant cannot authorize a new operation. A distinct
+workspace, frozen selection or evidence has a distinct preparation identity;
+historical reports are never rewritten. The worker still receives only
+session-scoped inputs, not access to the prepared file or the source archive.
+Neither the preparation nor a new run changes the cut or grants Validation,
+Shadow or trading permission. The first preparation inherits the cost of the
+authorized raw reads; warm replays are a separate timing mode.
+
 L3 means a daily-bar assumption for historical exploration at Shanghai
 15:31, not verified publication. The opening observation is an economic
 price, not proof of an executable trade. Neither same-day volume nor closing

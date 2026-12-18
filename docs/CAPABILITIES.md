@@ -119,6 +119,12 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - `prajna-discovery etf compare --study-run STUDY/RUN --study-run STUDY/RUN` 使用适用的同源已保存报告，在共同计分区间对齐净值并标明各自基准。费用、收益口径或估值证据不能对齐时拒绝。可选 `--format html`。
 - 工程检查使用虚构行情；真实十三 ETF 本机研究、M1 用户验收、正式 Validation 及模拟账户均不由此放行。
 
+### 本机 ETF Discovery：已准备数据复用（#430）
+
+- 仍用 `prajna-discovery etf preview/run`。允许本机私有留存的准确冻结范围，首次运行核验来源后才准备可复用的 Development 和获准预热数据；同范围换策略或参数无需重读行情原件。
+- 复用每次核对当前授权、来源证据、工作区、冻结、行情值及事件口径。撤权、到期、准备件损坏或失配不予放行；结果不证明原件此刻仍完好，不给策略文件访问权限，也不改变 Validation 或 Shadow。
+- 首次准备与后续试跑是不同耗时，合成工程结果不代表真实体验或性能达标。
+
 ### 本机 ETF 研究报告（P1）
 
 [本机报告](contracts/etf-operator-report.md)把已有命名回执或同口径比较另呈为离线 HTML。
@@ -180,3 +186,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · Mac 预检候选 | 功能无变化。核对隔离测试、逐项覆盖和异常拒绝。自适应回退默认关闭，演练和生产验收分开。 |
 | [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 本机 ETF 组合续接 | 长期偏好、归档逻辑日期复用（含数据端零行情读取的已验证归档视图）、跨版本冻结续接和共同计分比较。合成安装版为工程证据；B2 十三 ETF 真实体验仍待验。 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 本机 ETF Discovery 准备数据 | 已获私存许可的相同冻结输入可由正式入口复用；现权和来源检查、逐日策略隔离及旧回执不变。 |

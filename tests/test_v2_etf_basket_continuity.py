@@ -92,7 +92,14 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
     assert five["development"] == base["development"]
     wide = sync(THIRTEEN, NEW)
     assert wide["discovery_registration"]["status"] in {"recorded", "reused"}
-    thirteen, _ = run(THIRTEEN, "thirteen", wide)
+    thirteen, exact = run(THIRTEEN, "thirteen", wide)
+    if execute:
+        hot_request = ("--symbols", *THIRTEEN, "--strategy", "thirteen", "--warmup", "2")
+        hot = discover("preview", *hot_request, allowed=set())
+        hot_request += ("--preview-id", hot["preview_id"])
+        replay = discover("run", *hot_request, "--run", "prepared", allowed=set())
+        for field in ("candidate", "benchmark", "buy_hold", "research_identity", "development"):
+            assert replay[field] == exact[field]
     assert thirteen["warmup"][0] == LATE
     assert thirteen["window"]["listing_limiting_members"] == [THIRTEEN[-1]]
     assert thirteen["development"][-1] == five["development"][-1] < OLD
@@ -112,8 +119,57 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
         compared = discover("compare", "--study-run", five["name"] + "/first",
                             "--study-run", thirteen["name"] + "/first", allowed=set())
         assert compared["status"] == "completed" and compared["scored_calendar"] == thirteen["development"]
+    if execute:
+        from prajna_core.data.etf_research_grants import ResearchBuildError, permitted
+
+        anchor_key = grant["grant_id"]
+        mid_key = mid["discovery_registration"]["grant_id"]
+        wide_key = wide["discovery_registration"]["grant_id"]
+        assert len({anchor_key, mid_key, wide_key}) == 3
+        assert thirteen["inherited_cycle_id"] == first["cycle_id"]
+        assert list((tmp_path / ".prajna/etf-prepared" / replay["cycle_id"]).glob("*.ready"))
+        reports = tmp_path / ".prajna/etf-portfolio-reports" / replay["cycle_id"]
+        previous = (reports / "prepared" / "comparison.json").read_bytes()
+        anchor = permitted(roots, anchor_key, portfolio=True)
+        current = permitted(roots, wide_key, portfolio=True)
+        assert current["preference"]["parent"] == anchor_key
+        exact_request = ("--name", thirteen["name"], "--research-grant", wide_key, "--inherit-cycle", first["cycle_id"],
+                         "--strategy", "thirteen", "--warmup", "2")
+        exact_plan = discover("preview", *exact_request, allowed=set())
+        assert exact_plan["inherited_cycle_id"] == first["cycle_id"]
+        assert exact_plan["development"] == replay["development"]
+        exact_request += ("--preview-id", exact_plan["preview_id"])
+        before = discover("run", *exact_request, "--run", "before-middle", allowed=set())
+        assert before["status"] == "completed" and before["cycle_id"] == replay["cycle_id"]
+        for field in ("candidate", "benchmark", "buy_hold", "research_identity"):
+            assert before[field] == replay[field]
+        explicit_receipt = reports / "before-middle" / "comparison.json"
+        previous_explicit = explicit_receipt.read_bytes()
+        with (tmp_path / "sitecustomize.py").open("a") as hook:
+            hook.write("""
+import os, sys
+def forbid_revoked_prepared_read(event, args):
+    if event == "open" and isinstance(args[0], str) and (
+        args[0].endswith(".ready") or args[0] == "comparison.json"
+    ):
+        os._exit(89)
+sys.addaudithook(forbid_revoked_prepared_read)
+""")
+        operator("revoke-etf-research", "--research-grant", mid_key)
+        # This is not a preference revocation or a denial of the 13-member
+        # grant itself. Its independently issued 5-member boundary must fail.
+        assert permitted(roots, anchor_key, portfolio=True) == anchor
+        assert permitted(roots, wide_key, portfolio=True) == current
+        with pytest.raises(ResearchBuildError, match="expired or revoked"):
+            permitted(roots, mid_key, portfolio=True)
+        discover("run", *exact_request, "--run", "blocked-middle", allowed=set(), code=2)
+        assert not (reports / "blocked-middle").exists()
+        assert (reports / "prepared" / "comparison.json").read_bytes() == previous
+        assert explicit_receipt.read_bytes() == previous_explicit
     operator("revoke-etf-research", "--research-grant", grant["grant_id"])
     discover("resume", "--symbols", *FIVE, "--run", "first", allowed=set(), code=2)
+    if execute:
+        discover("run", *hot_request, "--run", "blocked-ancestor", allowed=set(), code=2)
     assert len(transfers) == n
 
 
