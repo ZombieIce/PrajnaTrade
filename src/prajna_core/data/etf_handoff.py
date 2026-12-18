@@ -410,10 +410,11 @@ def _compose(roots, plan, before_read):
             "calendar_sha256": digest(calendar), "shards": shards}
 
 
-def _stored_plan(roots, version, selection, evidence_purpose=None):
+def _stored_plan(roots, version, selection, evidence_purpose=None, *, stored=None):
     if evidence_purpose is not None:
         require_evidence_scope(evidence_purpose, selection)
-    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
+    if stored is None:
+        stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
     plan = _plan(stored["plan"]["versions"], selection)
     if evidence_purpose is not None:
         plan = evidence_plan(plan, evidence_purpose, stored["plan"].get("field_references"))
@@ -539,6 +540,14 @@ def read_field_handoff_headers(roots, version, before_read):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
     stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    if "date_view" in stored["plan"]:
+        from prajna_core.data.etf_date_views import read_date_view_headers
+
+        return read_date_view_headers(roots, stored, before_read)
+    return _read_recorded_headers(roots, stored, before_read)
+
+
+def _read_recorded_headers(roots, stored, before_read):
     plan = stored["plan"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                           archive_reference=plan["archive_reference"])
@@ -583,7 +592,20 @@ def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind,
     validate_market_roots(roots)
     selection = _selection(symbols, start, end, expected_data_kind, archive_reference)
     try:
-        plan, _ = _stored_plan(roots, version, selection, evidence_purpose)
+        if evidence_purpose is not None:
+            require_evidence_scope(evidence_purpose, selection)
+        stored = read_pack_receipt(roots.data, sha256_text(version, "ETF handoff version"))
+        if "date_view" in stored["plan"]:
+            from prajna_core.data.etf_date_views import read_date_view_headers
+
+            plan = stored["plan"]
+            if any(plan[name] != selection[name] for name in ("etf_symbols", "interval", "archive_reference", "data_kind")):
+                raise ETFHandoffError("ETF date view does not match the exact approved scope")
+            if evidence_purpose not in (None, FIELD_EVIDENCE_PURPOSE):
+                raise ETFHandoffError("ETF date view is for historical Discovery only")
+            expected, _, _ = read_date_view_headers(roots, stored, before_read)
+            return {**expected, "etf_handoff_version": version}
+        plan, _ = _stored_plan(roots, version, selection, evidence_purpose, stored=stored)
         expected = _compose(roots, plan, before_read)
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
@@ -603,6 +625,10 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
         raise ETFHandoffError("Select only Minimal ETF versions, scope and archive grant")
     scope = dict(symbols=args.etf_symbols, start=args.start, end=args.end, expected_data_kind=args.expect_data_kind,
                  archive_reference=args.archive_reference)
+    if getattr(args, "derive_etf_date_view", None) is not None:
+        from prajna_core.data.etf_date_views import initialize_date_view
+
+        return initialize_date_view(roots, args, _selection(**scope), before_read)
     purpose = getattr(args, "etf_evidence_purpose", None)
     field_refs = getattr(args, "etf_field_references", None)
     if args.etf_handoff_version is not None:

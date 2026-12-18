@@ -166,6 +166,8 @@ def _inventory(roots, interval, symbols, *, recover):
     selected_symbols = set(symbols)
     for key, receipt in personal_etf_inventory(roots.data, PERSONAL_ARCHIVE):
         plan = receipt["plan"]
+        if "date_view" in plan:
+            continue  # A bounded Discovery reference is not a native history replay pin.
         if receipt["scope"] == "etf_calendar_closed_v1":
             span = plan["interval"]
             if span["start"] <= interval.end and interval.start <= span["end"]:

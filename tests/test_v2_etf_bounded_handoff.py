@@ -1,0 +1,145 @@
+"""Installed operator evidence for #438: no protected/native pooled payload opens."""
+
+import json
+from datetime import date, timedelta
+
+import pytest
+from cli_helpers import data_report, repo_root
+from test_v2_etf_history import FUNDS, history
+from test_v2_etf_history import transfers as transfers
+from test_v2_etf_research_bridge import operator as operator
+from test_v2_observed_discovery import MACOS
+from test_workspace_setup import platform as platform
+
+from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
+from prajna_core.data.etf_prepare import prepare_etf_discovery
+from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+from prajna_core.workspace.roots import resolve_workspace
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+EXTRA = ["159612", "515080"]
+FIELDS = ("etf_close", "etf_open", "suspended")
+
+
+@pytest.mark.parametrize("isolated", [False, pytest.param(True, marks=(pytest.mark.isolation, MACOS))],
+                         ids=("project", "isolated_discovery"))
+def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archives(
+        tmp_path, capsys, transfers, operator, monkeypatch, platform, isolated):
+    from test_v2_etf_builds import no_payload
+    from test_v2_factor_fixed import record_workspace
+    from test_workspace_setup import initialize
+
+    assert initialize(tmp_path, platform).returncode == 0
+    roots = resolve_workspace(tmp_path)
+    dates = [date(2024, 1, 1) + timedelta(days=i) for i in range(28)]
+    sessions = [d.isoformat() for d in dates if d.weekday() < 5]
+    first, last = dates[0].isoformat(), dates[-1].isoformat()
+
+    def populate(packet):
+        code, = transfers[-1][-1]
+        sample = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+        packet["calendar"]["rows"] = [[d.isoformat(), str(int(d.weekday() < 5))] for d in dates]
+        for table in ("directory", "bars"):
+            packet[table] = {code: sample[table]["sh.511260"]}
+        packet["directory"][code]["rows"] = [[code, "invented", first, "", "5", "1"]]
+        packet["bars"][code]["rows"] = [
+            [day, code, "10", "11", "8", "9", "9", "100", "950", "3", "1"] for day in sessions
+        ]
+
+    def old_history(symbols):
+        return history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols,
+                       start=first, end=last)["etf_handoff_version"]
+
+    def query_scope(symbols, end):
+        return ("--symbols", *symbols, "--fields", *FIELDS, "--start", first, "--end", end,
+                "--as-of", end + "T15:31:00+08:00")
+
+    def issue(id):
+        return ("authorize-etf-research", "--etf-handoff-version", id, "--research-purpose",
+                "historical_discovery", "--allow-l3", "--expires-at", "2099-01-01T00:00:00+08:00")
+
+    transfers.amend = populate
+    parents = [old_history(FUNDS), old_history(EXTRA)]
+    old_grant = data_report(tmp_path, capsys, *issue(parents[0]), *query_scope(FUNDS, last))["grant_id"]
+    base = prepare_etf_discovery(roots, name="base", research_grant=old_grant, warmup=0)
+    cutoff = base["development"][-1]
+    assert cutoff < last
+    lake = roots.data / "market_data"
+
+    def object_path(group, key):
+        return lake / group / key[:2] / key
+
+    source_receipts = {id: object_path("pack_receipts", id).read_bytes() for id in parents}
+    allowed, protected = set(), set()
+    for id in parents:
+        for version in read_pack_receipt(roots.data, id)["plan"]["versions"]:
+            for part in read_daily_version_header(roots.data, version)["partitions"]:
+                if part["table"] in ("daily", "status"):
+                    (allowed if part["date"] <= cutoff else protected).add(part["sha256"])
+    assert allowed and protected and not allowed & protected
+    for key in protected:
+        object_path("daily_parquet", key).write_bytes(b"unreadable protected synthetic object")
+    native = ("daily_versions", "daily_sources", "daily_parquet", "daily_acquisitions", "daily_acquisition_commits")
+    original_objects = {group: sorted((lake / group).glob("*/*")) for group in native}
+
+    basket = FUNDS + EXTRA
+    params = ("--etf-symbols", *basket, "--start", first, "--end", cutoff,
+              "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE)
+    derive = ("init-packs", "--derive-etf-date-view", *parents, *params)
+    planned = operator(*derive, "--preview", allowed=set())
+    operator("init-packs", "--derive-etf-date-view", parents[0], "a" * 64, *params, "--preview", code=2)
+    original_path = object_path("pack_receipts", parents[1])
+    original_path.write_bytes(b"invalid parent publication")
+    operator(*derive, "--execute", "--confirm-private-archive", planned["plan_id"], code=2)
+    original_path.write_bytes(source_receipts[parents[1]])
+    operator(*derive, "--execute", "--confirm-private-archive", "a" * 64, code=2)
+    applied = operator(*derive, "--execute", "--confirm-private-archive", planned["plan_id"],
+                       allowed=set(), metadata_writes=("pack_receipts",))
+    id = applied["etf_handoff_version"]
+    reopen = ("init-packs", "--etf-handoff-version", id, "--offline")
+    reopened = operator(*reopen, *params, allowed=set())
+    rejected = tuple(last if option == cutoff else option for option in params)
+    operator(*reopen, *rejected, code=2)
+    other = tmp_path / "another-workspace"
+    other.mkdir(mode=0o700)
+    record_workspace(other, data=roots.data)
+    operator(*reopen, *params, "--data-root", roots.data, workspace=other, code=2)
+    assert applied == reopened and applied["requests"] == 0
+    assert applied["verification"] == {"source": "prior_full_handoff", "market_payload_reads": 0}
+    assert len(applied["plan"]["versions"]) == len(basket)
+    assert applied["plan"]["interval"] == {"start": first, "end": cutoff}
+
+    wrong_field = tuple("etf_volume" if arg == "etf_open" else arg for arg in query_scope(basket, cutoff))
+    operator(*issue(id), *wrong_field, code=2)
+    grant = operator(*issue(id), *query_scope(basket, cutoff), allowed=set())["grant_id"]
+    permission = ("--research-grant", grant)
+    operator("build-daily", *permission, *query_scope(basket, cutoff), code=2)
+    build = operator("build-daily", "--cycle-reference", *permission, *query_scope(basket, cutoff),
+                     allowed=set(), metadata_writes=("daily_builds",))
+    operator("cycle-daily", "--name", "wrong", "--build", build["build_id"], "--warmup", "0", *permission, code=2)
+    with no_payload(monkeypatch):
+        extended = prepare_etf_discovery(roots, name="expanded", research_grant=grant, warmup=0,
+                                         inherit_cycle=base["cycle_id"])
+    assert extended["boundary_source"] == "inherited" and extended["development"] == base["development"]
+    trial_options = ("--name", "expanded", *permission, "--inherit-cycle", base["cycle_id"],
+                     "--strategy", "base", "--template", "permanent", "--warmup", "0")
+    preview = operator("etf", "preview", *trial_options, program="prajna-discovery", allowed=set())
+    assert preview["development"] == base["development"]
+    if isolated:
+        completed = operator("etf", "run", *trial_options, "--preview-id", preview["preview_id"], "--run", "bounded",
+                             program="prajna-discovery", allowed=allowed,
+                             metadata_writes=("daily_builds", "daily_cycles"))
+        assert completed["status"] == "completed" and completed["cycle_id"] == extended["cycle_id"]
+        assert [row["date"] for row in completed["candidate"]["equity_curve"]] == base["development"]
+    project = ("project-daily", "--name", "expanded", "--cycle", extended["cycle_id"], *permission)
+    result = operator(*project, allowed=allowed, metadata_writes=("daily_projections",))
+    assert result["dev_calendar"] == base["development"] and len(result["observations"]) == len(basket) * len(FIELDS) * len(base["development"])
+
+    # The same code path must actually open selected pre-cut market bytes.
+    operator(*project, allowed=set(), code=87, metadata_writes=("daily_projections",))
+    first_allowed = next(x for x in allowed if object_path("daily_parquet", x).is_file())
+    object_path("daily_parquet", first_allowed).write_bytes(b"tampered approved synthetic object")
+    operator(*project, allowed=allowed, code=2, metadata_writes=("daily_projections",))
+    assert len(transfers) == len(basket)
+    assert {id: object_path("pack_receipts", id).read_bytes() for id in parents} == source_receipts
+    assert {group: sorted((lake / group).glob("*/*")) for group in native} == original_objects

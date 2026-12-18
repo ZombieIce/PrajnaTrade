@@ -270,6 +270,11 @@ def _reuse_registration(roots, base, workspace, grant, source, deadline):
     return intent, expiry, None
 
 
+def require_handoff_fields(plan, purpose, fields):
+    if "date_view" in plan and (purpose != "historical_discovery" or not set(fields) <= set(plan["date_view"]["fields"])):
+        raise ResearchBuildError("ETF date view authorizes only its recorded Discovery fields")
+
+
 def record_grant(roots, args, inspect):
     workspace = _workspace(roots)
     aim = args.research_purpose
@@ -314,6 +319,7 @@ def record_grant(roots, args, inspect):
                            for h in headers.values())):
         raise ResearchBuildError("Cannot confirm ongoing private ETF research and archival rights")
     plan = stored["plan"]
+    require_handoff_fields(plan, aim, fields)
     selection = daily_selection({"universe": {"symbols": plan["etf_symbols"]}, "fields": fields,
                                  "interval": plan["interval"], "as_of": ceiling.isoformat()},
                                 symbols=requested["universe"]["symbols"], **requested["interval"], fields=fields)

@@ -886,10 +886,14 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                 ))
                 initialize = compose_references if compose else initialize_packs
                 selection = args.stock_reference is not None or args.selected_standard_version is not None
-                if ((args.etf_evidence_purpose is not None or args.etf_field_references is not None)
-                        and args.publish_etf is None and args.etf_handoff_version is None):
+                etf_only = any(v is not None for v in (
+                    args.publish_etf, args.etf_handoff_version, args.derive_etf_date_view,
+                ))
+                if (args.etf_evidence_purpose is not None or args.etf_field_references is not None) and not etf_only:
                     raise ValueError("ETF field references require the ETF-only handoff")
                 if args.standard_source is not None:
+                    if args.derive_etf_date_view is not None:
+                        raise ValueError("An ETF date view cannot use any source transport")
                     from prajna_core.data.standard_plan import initialize_standard_plan
 
                     initialize = initialize_standard_plan
@@ -902,7 +906,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                     from prajna_core.data.standard_handoff import initialize_standard_handoff
 
                     initialize = initialize_standard_handoff
-                elif args.publish_etf is not None or args.etf_handoff_version is not None:
+                elif etf_only:
                     from prajna_core.data.etf_handoff import initialize_etf_handoff
 
                     initialize = initialize_etf_handoff
@@ -1150,7 +1154,9 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = "Selection outside daily Build" if isinstance(error, CycleProtectionError) else str(error)
         elif args.command in {"build-daily", "read-build"} and args.etf_handoff_version is not None:
             reason = "Invalid ETF Build scope, grant, cutoff or evidence"
-        elif args.command == "init-packs" and (args.publish_etf is not None or args.etf_handoff_version is not None):
+        elif args.command == "init-packs" and any(v is not None for v in (
+            args.publish_etf, args.etf_handoff_version, args.derive_etf_date_view,
+        )):
             from prajna_core.data.etf_handoff import ETFHandoffError
 
             reason = str(error) if isinstance(error, ETFHandoffError) else "Invalid ETF scope, permission or evidence"

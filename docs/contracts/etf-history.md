@@ -86,6 +86,35 @@ non-duplicated native observations. An unverified calendar before all listings
 is not inferred from quotes. Updates are not an automatic scan for vendor
 restatements. A shard with no publishable observations remains incomplete.
 
+When not even the data operator may open a longer archive, use a bounded
+Discovery view. Select exact earlier fully verified personal handoffs
+(PARENT), the approved ETF basket and inclusive Shanghai dates:
+
+```sh
+prajna-data init-packs --derive-etf-date-view "$PARENT_A" "$PARENT_B" \
+  --etf-symbols ... --start "$S" --end "$E" --expect-data-kind real \
+  --archive-reference baostock-personal-daily-v1 --preview
+```
+
+Repeat with `--execute --confirm-private-archive "$PLAN_ID"`. Reopen the
+result using `init-packs --etf-handoff-version "$VIEW" --offline` with the
+same basket, dates, data kind and archive reference. All three operations
+check existing parent receipts, bindings and dated indices, open no market
+payload and issue zero requests. They neither reverify the complete archive
+bytes today nor rewrite or copy the original archive. Loss or disagreement
+in parent evidence is an error, not a new download or a legacy replay.
+
+This owner-bound view is not a grant. Authorize only its permitted
+`etf_open`, `etf_close` and `suspended` fields for historical Discovery;
+use a reference-only Build and explicitly inherit the original freeze
+(`prajna-discovery etf … --inherit-cycle` for explicit study and grant).
+The consumer verifies the hash and individual field commitments of each
+allowed date object when opening it. Validation and days outside the view are
+not opened. A damaged selected object rejects the read; the view cannot
+fall back to another version, full-shard replay, a new split or a transfer.
+Use the unchanged history workflow when complete present-day archive
+verification is required and all affected dates may be read.
+
 Only the original 511260, 513300 and 518880 have a rounding exception,
 and only under the native BaoStock daily contract.
 For a positive volume and positive whole-yuan amount, an absolute excess

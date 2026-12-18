@@ -95,7 +95,11 @@ def _session_state(cells, event, has_previous):
 
 def _require_boundary_source(access, auth, records, *, reopening=False):
     """A coincident cut cannot substitute for verified provenance after upgrade."""
-    if "inherit_cycle" in auth or not records:
+    if "inherit_cycle" in auth:
+        return
+    if "date_view" in access.stored["plan"]:
+        raise CycleProtectionError("An ETF date view requires the original Discovery cut")
+    if not records:
         return
     selected = auth["selection"]
     previous = previous_overlap_owners(access.roots)
