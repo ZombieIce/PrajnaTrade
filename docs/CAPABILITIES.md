@@ -147,7 +147,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
 - [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
 - [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
-- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
+- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
 
 ## 9. 如何保持清单与 main 一致
 
@@ -169,3 +169,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 现金分红首批 | 安装版可选发行人证据、连续估值、应收和到账，保留价格口径；实际本地与 M2 尚待验 |
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 本机报告与参数稳健性 | 同口径命名回执可另呈离线 HTML，并按需显示年度、滚动收益和参数覆盖；不改变许可、原切分或收益口径。仅合成工程验证，真实 M2 另验。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
+| [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |

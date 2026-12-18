@@ -147,3 +147,14 @@ def test_equal_length_junit_substitution_cannot_prove_assignment():
     for wrong in (cases[:1] * 2, [cases[0], "tests.extras.test_price::test_three"]):
         with pytest.raises(ValueError):
             junit_node_ids(wrong, assigned)
+
+
+def test_environment_drift_reports_only_changed_dimensions(runtime, capsys):
+    from scripts.ci_mac import check_runtime
+
+    changed = dict(runtime, packages="9"*64, image="20261215.0569.1", cpu_count=4)
+    with pytest.raises(ValueError, match="image,packages"):
+        check_runtime(runtime, changed)
+    err = capsys.readouterr().err
+    assert "environment" in err and "image,packages" in err
+    assert "cpu_count" not in err and changed["packages"] not in err

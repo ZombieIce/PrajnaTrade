@@ -1,10 +1,13 @@
 """Offline #327 public selector probe: a real two-parent, synthetic PR checkout."""
 
+import hashlib
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -140,10 +143,172 @@ def test_ci_rejects_an_all_skipped_run_and_reports_first_failure(tmp_path):
         assert "PRIVATE_FAILURE" not in result.stdout + result.stderr
         assert expected in result.stderr
         if "failure" in expected:
-            import hashlib
-
             case = b"test_synthetic::test_PRIVATE_FAILURE"
             assert f"first_failed_id_sha256={hashlib.sha256(case).hexdigest()}" in result.stderr
+
+
+_NATIVE_ETF_CLASS = "tests.test_v2_native_etf_validation"
+_NATIVE_ETF_TEST = "test_installed_freeze_locked_risk_and_external_etf_and_batch"
+_NATIVE_ETF_PROPERTY = "p424_native_etf_cli_v1"
+_NATIVE_ETF_PREFIX = "native_etf_cli_failure_v1="
+_NATIVE_ETF_PRIVATE = "synthetic-private-token:/fixtures/raw-receipt"
+_NATIVE_ETF_TIMEOUT_ROW = {"stage": "low_vol_preview", "elapsed_ms": 60_000, "return_code": None,
+                           "failure": "timeout"}
+
+
+@pytest.fixture
+def native_etf_junit(tmp_path):
+    report = tmp_path / "private.xml"
+    checked_cases = runpy.run_path(str(CI))["checked_cases"]
+
+    def build(value, *, name=_NATIVE_ETF_TEST, failed=True, duplicate=False, extra_attribute=False,
+              duplicate_case=False, extra_status=None):
+        suite = ET.Element("testsuite")
+        case = ET.SubElement(suite, "testcase", {"classname": _NATIVE_ETF_CLASS, "name": name})
+        if failed:
+            ET.SubElement(case, "failure").text = _NATIVE_ETF_PRIVATE
+        if extra_status:
+            ET.SubElement(case, extra_status).text = _NATIVE_ETF_PRIVATE
+        if duplicate_case:
+            ET.SubElement(suite, "testcase", case.attrib)
+        ET.SubElement(case, "system-out").text = _NATIVE_ETF_PRIVATE
+        properties = ET.SubElement(case, "properties")
+        ET.SubElement(properties, "property", {"name": "other", "value": _NATIVE_ETF_PRIVATE})
+        prop = ET.SubElement(properties, "property", {"name": _NATIVE_ETF_PROPERTY, "value": value})
+        if duplicate:
+            ET.SubElement(properties, "property", prop.attrib)
+        if extra_attribute:
+            prop.set("extra", _NATIVE_ETF_PRIVATE)
+        ET.ElementTree(suite).write(report)
+        return report, checked_cases, hashlib.sha256(f"{_NATIVE_ETF_CLASS}::{name}".encode()).hexdigest()
+
+    return build
+
+
+@pytest.mark.parametrize("lane,name,publish", [
+    ("mac", _NATIVE_ETF_TEST, True),
+    ("fast", _NATIVE_ETF_TEST, False),
+    ("mac", "test_different_native_case", False),
+])
+def test_ci_only_surfaces_vetted_diagnostics_for_known_failing_mac_case(native_etf_junit, capsys, lane, name, publish):
+    rows = [_NATIVE_ETF_TIMEOUT_ROW]
+    report, checked_cases, digest = native_etf_junit(json.dumps(rows), name=name)
+    with pytest.raises(SystemExit) as exc:
+        checked_cases(report, 17, lane)
+    output = capsys.readouterr()
+    assert exc.value.code == 17
+    assert f"first_failed_id_sha256={digest}; category=unknown stage=call; no coverage receipt" in output.err
+    assert _NATIVE_ETF_PRIVATE not in output.out + output.err
+    lines = [line.removeprefix(_NATIVE_ETF_PREFIX) for line in output.err.splitlines()
+             if line.startswith(_NATIVE_ETF_PREFIX)]
+    assert [json.loads(line) for line in lines] == ([rows] if publish else [])
+
+
+def test_ci_public_mac_verifier_does_not_forward_child_streams_or_traceback(tmp_path):
+    directory = tmp_path / "tests"
+    directory.mkdir()
+    (directory / "__init__.py").touch()
+    case_file = directory / "test_v2_native_etf_validation.py"
+    case_file.write_text(
+        f"import pytest, sys\n"
+        f"@pytest.mark.isolation\n"
+        f"def {_NATIVE_ETF_TEST}(record_property):\n"
+        f"    record_property({_NATIVE_ETF_PROPERTY!r}, {json.dumps([_NATIVE_ETF_TIMEOUT_ROW])!r})\n"
+        f"    print({_NATIVE_ETF_PRIVATE!r})\n"
+        f"    print({_NATIVE_ETF_PRIVATE!r}, file=sys.stderr)\n"
+        f"    raise AssertionError({_NATIVE_ETF_PRIVATE!r})\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", str(CI), "mac"], cwd=tmp_path,
+        env=exact_fixture_env(GITHUB_EVENT_NAME="push", GITHUB_SHA="", PYTEST_XDIST_AUTO_NUM_WORKERS="1"),
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 1
+    assert _NATIVE_ETF_PRIVATE not in result.stdout + result.stderr
+    assert _NATIVE_ETF_TEST not in result.stdout + result.stderr
+    assert "first_failed_id_sha256=" in result.stderr and "passed_ids_sha256=" not in result.stdout
+    lines = [line.removeprefix(_NATIVE_ETF_PREFIX) for line in result.stderr.splitlines()
+             if line.startswith(_NATIVE_ETF_PREFIX)]
+    assert [json.loads(line) for line in lines] == [[_NATIVE_ETF_TIMEOUT_ROW]]
+
+
+def test_ci_does_not_surface_diagnostics_on_success(native_etf_junit, capsys):
+    report, checked_cases, _ = native_etf_junit(json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), failed=False)
+    _, passed, skipped, _ = checked_cases(report, 0, "mac")
+    assert passed == [f"{_NATIVE_ETF_CLASS}::{_NATIVE_ETF_TEST}"] and not skipped
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("row", [
+    {"stage": _NATIVE_ETF_PRIVATE}, {"elapsed_ms": True}, {"elapsed_ms": 120_001}, {"elapsed_ms": -1},
+    {"return_code": False}, {"return_code": _NATIVE_ETF_PRIVATE}, {"return_code": 999},
+    {"failure": _NATIVE_ETF_PRIVATE}, {"failure": "expected_refusal", "return_code": 2},
+    {"failure": "timeout", "return_code": 0}, {"artifact": _NATIVE_ETF_PRIVATE},
+])
+def test_ci_drops_malformed_native_etf_diagnostic_rows(native_etf_junit, capsys, row):
+    report, checked_cases, digest = native_etf_junit(json.dumps([_NATIVE_ETF_TIMEOUT_ROW | row]))
+    with pytest.raises(SystemExit) as exc:
+        checked_cases(report, 1, "mac")
+    log = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert digest in log and _NATIVE_ETF_PREFIX not in log and _NATIVE_ETF_PRIVATE not in log
+
+
+def test_ci_vets_full_ordered_native_etf_diagnostic_stage_sequence(native_etf_junit, capsys):
+    stages = [
+        f"{strategy}_{phase}"
+        for strategy in ("low_vol", "risk_parity", "external_mix")
+        for phase in ("preview", "run", "freeze", "freeze_pinned", "reject_unknown_lock")
+    ] + [
+        "authorize_first", "authorize_second", "reject_tampered_lock", "history_before_use",
+        "run_batch", "reuse_batch", "history_after_use", "admit", "reject_revoked_report", "reject_shadow",
+    ]
+    rows = []
+    for stage in stages:
+        rejected = "reject" in stage
+        rows.append({"stage": stage, "elapsed_ms": 42, "return_code": 2 if rejected else 0,
+                     "failure": "expected_refusal" if rejected else None})
+    rows[-1]["failure"] = "postcondition_error"
+    report, checked_cases, digest = native_etf_junit(json.dumps(rows))
+    with pytest.raises(SystemExit) as exc:
+        checked_cases(report, 1, "mac")
+    log = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert len(rows) == 25 and digest in log and _NATIVE_ETF_PRIVATE not in log
+    assert [json.loads(line.removeprefix(_NATIVE_ETF_PREFIX)) for line in log.splitlines()
+            if line.startswith(_NATIVE_ETF_PREFIX)] == [rows]
+
+
+def test_ci_drops_diagnostic_when_exit_disagrees_with_junit_failure(native_etf_junit, capsys):
+    report, checked_cases, digest = native_etf_junit(json.dumps([_NATIVE_ETF_TIMEOUT_ROW]))
+    with pytest.raises(SystemExit) as exc:
+        checked_cases(report, 0, "mac")
+    log = capsys.readouterr().err
+    assert exc.value.code == 1
+    assert digest in log and _NATIVE_ETF_PREFIX not in log and _NATIVE_ETF_PRIVATE not in log
+
+
+@pytest.mark.parametrize("value,options", [
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"duplicate_case": True}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"extra_status": "failure"}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"extra_status": "error"}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"extra_status": "skipped"}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"duplicate": True}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]), {"extra_attribute": True}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW] * 26), {}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW] * 2), {}),
+    (json.dumps([_NATIVE_ETF_TIMEOUT_ROW]) + " " * 4096, {}),
+    ('[{"stage":"low_vol_preview","stage":"low_vol_preview","elapsed_ms":3,"return_code":null,"failure":"timeout"}]', {}),
+    ("[" * 1100 + "0" + "]" * 1100, {}),
+])
+def test_ci_drops_ambiguous_or_unbounded_native_etf_diagnostics(native_etf_junit, capsys, value, options):
+    report, checked_cases, digest = native_etf_junit(value, **options)
+    with pytest.raises(SystemExit) as exc:
+        checked_cases(report, 7, "mac")
+    log = capsys.readouterr().err
+    assert exc.value.code == 7
+    assert digest in log and _NATIVE_ETF_PREFIX not in log and _NATIVE_ETF_PRIVATE not in log
 
 
 def test_recovery_requires_passing_boundary_and_still_rejects_failed_teardown(tmp_path):
@@ -843,3 +1008,134 @@ def test_collection_count_with_elapsed_clock(monkeypatch, suffix, ok):
     else:
         with pytest.raises(SystemExit, match="inconsistent"):
             ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])
+
+
+@pytest.mark.parametrize(("error", "category"), [
+    ("assert False, 'CANARY'", "assertion"),
+    ("raise TimeoutError('CANARY')", "timeout"),
+    ("raise subprocess.CalledProcessError(7, 'CANARY')", "subprocess_exit"),
+    ("raise FileNotFoundError('CANARY')", "environment"),
+])
+def test_failure_taxonomy_keeps_junit_private(tmp_path, error, category):
+    (tmp_path / "test_import_boundaries.py").write_text(
+        "import subprocess\ndef test_failure():\n    " + error + "\n")
+    result = subprocess.run(
+        [sys.executable, str(CI), "fast"], cwd=tmp_path, capture_output=True, text=True,
+        env=exact_fixture_env(GITHUB_SHA="", PYTEST_XDIST_AUTO_NUM_WORKERS="1"), timeout=30,
+    )
+    assert result.returncode and "first_failed_id_sha256=" in result.stderr
+    assert f"category={category} stage=call" in result.stderr
+    assert "CANARY" not in result.stdout + result.stderr
+    assert "passed_ids_sha256" not in result.stdout
+
+
+def test_run_timeout_kills_owned_group_without_issuing_receipt(tmp_path, monkeypatch, capsys):
+    import runpy
+
+    probe = runpy.run_path(str(CI))["pytest_probe"]
+    monkeypatch.setitem(probe.__globals__, "RUN_TIMEOUT_SECONDS", 1.5)
+    ready = tmp_path / "ready"
+    program = """
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+print('PRIVATE_TIMEOUT', flush=True)
+time.sleep(4)
+"""
+    with pytest.raises(SystemExit, match="timed out"):
+        probe([sys.executable, "-c", program, str(ready)], os.environ.copy(), phase="run")
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int(ready.read_text()), 0)
+    out, err = capsys.readouterr()
+    assert "PRIVATE_TIMEOUT" not in out + err and "passed_ids_sha256" not in out
+    assert "category=timeout stage=run" in err
+
+
+def test_termination_during_run_reaps_the_new_session(tmp_path):
+    import signal
+    import time
+
+    ready = tmp_path / "started"
+    program = """
+import os, sys, runpy
+runpy.run_path(sys.argv[1])["pytest_probe"](sys.argv[2:], os.environ.copy(), phase="run")
+"""
+    child = """
+from pathlib import Path
+import os, sys, time
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(6)
+"""
+    with subprocess.Popen([sys.executable, "-c", program, str(CI), sys.executable,
+                           "-c", child, str(ready)], stdout=subprocess.PIPE) as supervisor:
+        for _ in range(100):
+            if ready.exists() and ready.stat().st_size:
+                break
+            time.sleep(.03)
+        pid = int(ready.read_text())
+        supervisor.send_signal(signal.SIGTERM)
+        output, _ = supervisor.communicate(timeout=4)
+        assert supervisor.returncode != 0 and b"passed_ids_sha256" not in output
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pid, 0)
+
+
+def test_interrupt_while_spawning_does_not_abandon_the_group(monkeypatch):
+    import signal
+
+    from scripts.ci import pytest_probe
+
+    spawn = subprocess.Popen
+    children = []
+    previous = signal.getsignal(signal.SIGINT)
+
+    def interrupted(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        children.append(child)
+        signal.raise_signal(signal.SIGINT)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            pytest_probe([sys.executable, "-c", "import time; time.sleep(6)"],
+                         os.environ.copy(), phase="run")
+        assert stopped.value.code == 130 and signal.getsignal(signal.SIGINT) == previous
+        assert children[0].poll() is not None
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2)
+
+
+@pytest.mark.parametrize("mutation", [
+    "extra_container", "container_attribute", "child", "unknown_status",
+    "passed_attribute", "nested_property", "nested_skip", "nested_failure",
+])
+def test_trace_rejects_ambiguous_xml_shape(native_etf_junit, capsys, mutation):
+    report, check, digest = native_etf_junit(json.dumps([_NATIVE_ETF_TIMEOUT_ROW]))
+    doc = ET.parse(report)
+    case = doc.find("testcase")
+    if mutation == "passed_attribute":
+        case.set("status", "passed")
+    elif mutation == "nested_property":
+        ET.SubElement(case.find("properties/property"), "property", name=_NATIVE_ETF_PROPERTY)
+    elif mutation == "nested_skip":
+        ET.SubElement(case.find("properties"), "skipped")
+    elif mutation == "nested_failure":
+        ET.SubElement(case.find("system-out"), "error")
+    elif mutation == "child":
+        prop = case.find(f"./properties/property[@name='{_NATIVE_ETF_PROPERTY}']")
+        ET.SubElement(prop, "unknown").text = _NATIVE_ETF_PRIVATE
+    elif mutation == "container_attribute":
+        case.find("properties").set("unknown", _NATIVE_ETF_PRIVATE)
+    else:
+        ET.SubElement(case, "properties" if mutation == "extra_container" else "passed")
+    doc.write(report)
+    with pytest.raises(SystemExit) as stopped:
+        check(report, 7, "mac")
+    log = capsys.readouterr().err
+    assert stopped.value.code == 7 and digest in log
+    assert _NATIVE_ETF_PREFIX not in log and _NATIVE_ETF_PRIVATE not in log

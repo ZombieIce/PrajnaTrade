@@ -23,6 +23,7 @@ ENABLE_L1 = True
 INTEGRATION = "codex/issue-218-v2"
 MAX_COLLECT_BYTES = 8 * 1024 * 1024
 COLLECTION_TIMEOUT_SECONDS = 120
+RUN_TIMEOUT_SECONDS = 30 * 60
 COLLECTION_TERM_GRACE_SECONDS = 0.2
 COLLECTION_REAP_SECONDS = 3
 
@@ -231,7 +232,7 @@ def skip_detail(skip):
     return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
 
 
-def stop_collection(process):
+def stop_group(process, label):
     # This PID is the leader of our new session and has not been reaped.
     # Keep it reserved until both group signals have been sent.
     def signal_group(sig):
@@ -258,9 +259,9 @@ def stop_collection(process):
             try:
                 process.wait(timeout=COLLECTION_REAP_SECONDS)
             except subprocess.TimeoutExpired:
-                raise SystemExit("could not reap mapped pytest collection; no coverage receipt") from None
+                raise SystemExit(f"could not reap {label}; no coverage receipt") from None
         if kill_denied:
-            error = "could not verify mapped pytest collection stopped; no coverage receipt"
+            error = f"could not verify {label} stopped; no coverage receipt"
             try:
                 os.killpg(process.pid, 0)  # Existence check only; never signal after reaping.
             except ProcessLookupError:
@@ -293,7 +294,7 @@ def darwin_waitid():
     return observe
 
 
-def wait_for_unreaped_leader(pid, remaining):
+def wait_for_unreaped_leader(pid, remaining, interval=0.02):
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
     mac_observe = darwin_waitid() if sys.platform == "darwin" else None
     while True:
@@ -307,14 +308,14 @@ def wait_for_unreaped_leader(pid, remaining):
             return
         if observed != 0:
             raise ChildProcessError("unexpected mapped pytest collection leader")
-        time.sleep(min(0.02, remaining()))
+        time.sleep(min(interval, remaining()))
 
 
-def verify_collection_group(pid, remaining):
+def verify_group(pid, remaining, label):
     # The exited leader is still unreaped, so this PGID cannot be reassigned.
     # Query only its group; never expose or operate on returned foreign PIDs.
-    error = "could not verify mapped pytest collection group; no coverage receipt"
-    survivor = "mapped pytest collection left a process in its group; no coverage receipt"
+    error = f"could not verify {label} group; no coverage receipt"
+    survivor = f"{label} left a process in its group; no coverage receipt"
     if sys.platform == "darwin":
         group = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpgrppids
         group.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
@@ -349,54 +350,93 @@ def verify_collection_group(pid, remaining):
         raise SystemExit(error)
 
 
-def collect_stdout(argv, env):
-    # A default SIGCHLD handler keeps the unreaped leader's PID from being
-    # reused before cleanup. Never fall back to signaling our own group.
+def supervised_pytest(argv, env, *, phase, timeout, capture=False, quiet=True):
+    # A new session does not receive the runner's group termination signal.
+    # Defer interruption across spawn, group cleanup and the final reap.
+    cancelled = None
+
+    def request_stop(signum, _frame):
+        nonlocal cancelled
+        cancelled = cancelled or signum
+
+    def check_stop():
+        if cancelled:
+            print(f"category=cancelled stage={phase}", file=sys.stderr, flush=True)
+            raise SystemExit(128 + cancelled)
+
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        result = _run_group(argv, env, phase, timeout, capture, quiet, check_stop)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    check_stop()
+    return result
+
+
+def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
+    """Reserve the leader PID through group verification and any necessary cleanup."""
     if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
-        raise SystemExit("cannot supervise mapped pytest collection; no coverage receipt")
-    deadline = time.monotonic() + COLLECTION_TIMEOUT_SECONDS
+        raise SystemExit("cannot supervise pytest; no coverage receipt")
+    label = "mapped pytest collection" if capture else f"pytest {phase}"
+    started = time.monotonic()
+    heartbeat = started + 300
     payload = bytearray()
 
     def remaining():
-        seconds = deadline - time.monotonic()
+        nonlocal heartbeat
+        check_stop()
+        now = time.monotonic()
+        seconds = started + timeout - now
         if seconds <= 0:
-            raise SystemExit("mapped pytest collection timed out; no coverage receipt")
+            print(f"category=timeout stage={phase} budget_s={timeout}", file=sys.stderr, flush=True)
+            raise SystemExit(f"{label} timed out; no coverage receipt")
+        if now >= heartbeat:
+            print(f"pytest active stage={phase} elapsed_s={int(now-started)}", file=sys.stderr, flush=True)
+            heartbeat = now + 300
         return seconds
 
+    sink = subprocess.DEVNULL if quiet else None
     process = subprocess.Popen(argv, env=env, start_new_session=True,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                               stdout=subprocess.PIPE if capture else sink, stderr=sink)
     try:
-        with selectors.DefaultSelector() as selector:
-            fd = process.stdout.fileno()
-            selector.register(fd, selectors.EVENT_READ)
-            while True:
-                if not selector.select(remaining()):
-                    raise SystemExit("mapped pytest collection timed out; no coverage receipt")
-                block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
-                if not block:
-                    break
-                if len(payload) + len(block) > MAX_COLLECT_BYTES:
-                    raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
-                payload.extend(block)
-        wait_for_unreaped_leader(process.pid, remaining)
-        verify_collection_group(process.pid, remaining)
+        if capture:
+            with selectors.DefaultSelector() as selector:
+                fd = process.stdout.fileno()
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(min(0.25, remaining())):
+                        continue
+                    block = os.read(fd, min(65536, MAX_COLLECT_BYTES - len(payload) + 1))
+                    if not block:
+                        break
+                    if len(payload) + len(block) > MAX_COLLECT_BYTES:
+                        raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
+                    payload.extend(block)
+        wait_for_unreaped_leader(process.pid, remaining, 0.02 if capture else 0.25)
+        verify_group(process.pid, remaining, label)
     except ChildProcessError:
         # Lost wait ownership; do not signal a PID that may have been reaped.
-        raise SystemExit("lost mapped pytest collection ownership; no coverage receipt") from None
+        raise SystemExit(f"lost {label} ownership; no coverage receipt") from None
     except BaseException:
-        stop_collection(process)
+        stop_group(process, label)
         raise
     finally:
-        process.stdout.close()
+        if capture:
+            process.stdout.close()
     # The exited child's group has been checked. No cleanup signals are
     # possible past this point, including even an interrupted final reap.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
     try:
         return process.wait(timeout=COLLECTION_REAP_SECONDS), payload
     except subprocess.TimeoutExpired:
-        raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
+        raise SystemExit(f"could not reap verified {label}; no coverage receipt") from None
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def collect_stdout(argv, env):
+    return supervised_pytest(argv, env, phase="collect", timeout=COLLECTION_TIMEOUT_SECONDS, capture=True)
 
 
 def pytest_probe(argv, env, *, phase, report=None):
@@ -414,9 +454,11 @@ def pytest_probe(argv, env, *, phase, report=None):
         if phase == "collect":
             code, collected = collect_stdout(argv, env)
         else:
-            code = subprocess.run(argv, env=env, check=False,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            code, _ = supervised_pytest(argv, env, phase=phase, timeout=RUN_TIMEOUT_SECONDS)
+            if code < 0 or (code and report is not None and not report.is_file()):
+                print(f"category=subprocess_exit stage={phase} code={code}", file=sys.stderr)
     except (AttributeError, OSError):
+        print(f"category=environment stage={phase}", file=sys.stderr)
         raise SystemExit(f"could not launch or read pytest {phase}; no coverage receipt") from None
     except KeyboardInterrupt:
         print(f"pytest {phase} interrupted; no coverage receipt", file=sys.stderr)
@@ -576,6 +618,123 @@ def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
         raise SystemExit("unsafe passed test identities")
 
 
+def failure_kind(case):
+    """Diagnostic hints only. Never publish JUnit values or decide retry from them."""
+    failure = case.find("failure")
+    if failure is None:
+        message = case.find("error").get("message", "")
+        stage = "unknown"
+        for phase in ("setup", "teardown"):
+            prefix = f'failed on {phase} with "'
+            if message.startswith(prefix):
+                stage, message = phase, message[len(prefix):]
+                break
+        if message.startswith("collection failure"):
+            stage = "collect"
+    else:
+        stage, message = "call", failure.get("message", "")
+    kind = message.partition(":")[0].split("\n", 1)[0]
+    if message.startswith("assert ") or kind == "AssertionError":
+        return "assertion", stage
+    if kind in {"TimeoutError", "subprocess.TimeoutExpired", "TimeoutExpired"}:
+        return "timeout", stage
+    if kind in {"subprocess.CalledProcessError", "CalledProcessError"}:
+        return "subprocess_exit", stage
+    if kind in {"FileNotFoundError", "PermissionError", "ModuleNotFoundError", "ImportError"}:
+        return "environment", stage
+    return "unknown", stage
+
+
+_NATIVE_ETF_BATCH_CASE = (
+    "tests.test_v2_native_etf_validation::test_installed_freeze_locked_risk_and_external_etf_and_batch"
+)
+_NATIVE_ETF_TRACE_PROPERTY = "p424_native_etf_cli_v1"
+_NATIVE_ETF_TRACE_STAGES = tuple(
+    f"{strategy}_{stage}"
+    for strategy in ("low_vol", "risk_parity", "external_mix")
+    for stage in ("preview", "run", "freeze", "freeze_pinned", "reject_unknown_lock")
+) + (
+    "authorize_first", "authorize_second", "reject_tampered_lock", "history_before_use",
+    "run_batch", "reuse_batch", "history_after_use", "admit", "reject_revoked_report", "reject_shadow",
+)
+
+
+def _unique_trace_object(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("duplicate diagnostic key")
+    return result
+
+
+def _native_etf_failure_trace(case, cases):
+    """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
+    matches = sum(
+        c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases
+    )
+    status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
+    if matches != 1 or status not in (["failure"], ["error"]):
+        return None
+    # Only accept the flat pytest xunit2 shape. A contradictory status or
+    # nested property must never enable the optional public projection.
+    if set(case.attrib) - {"classname", "name", "time"} or (case.text or "").strip():
+        return None
+    containers = case.findall("properties")
+    if len(containers) != 1 or containers[0].attrib or (containers[0].text or "").strip():
+        return None
+    for child in case:
+        if (child.tail or "").strip():
+            return None
+        if child.tag == "properties":
+            continue
+        if child.tag not in {"failure", "error", "system-out", "system-err"} or len(child):
+            return None
+        if set(child.attrib) - {"message", "type"}:
+            return None
+    props = []
+    for prop in containers[0]:
+        if (prop.tag != "property" or len(prop) or prop.text is not None or (prop.tail or "").strip()
+                or set(prop.attrib) != {"name", "value"}):
+            return None
+        if prop.get("name") == _NATIVE_ETF_TRACE_PROPERTY:
+            props.append(prop.get("value"))
+    if len(props) != 1:
+        return None
+    text = props[0]
+    if not text or len(text) > 4096 or not text.isascii():
+        return None
+    try:
+        rows = json.loads(text, object_pairs_hook=_unique_trace_object)
+    except (ValueError, RecursionError):
+        return None
+    if type(rows) is not list or not 1 <= len(rows) <= len(_NATIVE_ETF_TRACE_STAGES):
+        return None
+
+    result = []
+    for index, row in enumerate(rows):
+        if type(row) is not dict or row.keys() != {"stage", "elapsed_ms", "return_code", "failure"}:
+            return None
+        stage, elapsed, returned, failure = (row[key] for key in ("stage", "elapsed_ms", "return_code", "failure"))
+        if (stage != _NATIVE_ETF_TRACE_STAGES[index] or type(elapsed) is not int or not 0 <= elapsed <= 120_000
+                or type(returned) not in (int, str, type(None)) or returned not in (None, 0, 1, 2, 3, 86, 87,
+                                                                                   "signal", "other")):
+            return None
+        expected = 2 if stage.startswith("reject_") or stage.endswith("_reject_unknown_lock") else 0
+        if index < len(rows) - 1:
+            valid = returned == expected and failure == ("expected_refusal" if expected else None)
+        elif failure == "unexpected_exit":
+            valid = returned is not None and returned != expected
+        elif failure in ("timeout", "launch_error"):
+            valid = returned is None
+        elif failure in ("assertion_error", "invalid_response", "other_error"):
+            valid = returned in (None, expected)
+        else:
+            valid = failure == "postcondition_error" and returned == expected
+        if not valid:
+            return None
+        result.append({"stage": stage, "elapsed_ms": elapsed, "return_code": returned, "failure": failure})
+    return result
+
+
 def checked_cases(report, code, lane, sdk=None):
     if not report.is_file():
         print("missing pytest report; no coverage receipt", file=sys.stderr)
@@ -592,8 +751,13 @@ def checked_cases(report, code, lane, sdk=None):
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
             failed = hashlib.sha256(name.encode()).hexdigest()
+            category, stage = failure_kind(case)
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
+                  f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)
+            if (code and lane == "mac" and name == _NATIVE_ETF_BATCH_CASE
+                    and (trace := _native_etf_failure_trace(case, cases))):
+                print("native_etf_cli_failure_v1=" + json.dumps(trace, separators=(",", ":")), file=sys.stderr)
             raise SystemExit(code or 1)
         skip = case.find("skipped")
         if skip is None:
