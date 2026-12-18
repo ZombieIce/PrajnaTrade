@@ -168,6 +168,7 @@ def _selected_objects(admitted, headers, receipts):
 def _read_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
     index = {}
     values = []
+    read_options = {"discovery_cached_header": True} if discovery_cached_header else {}
     for (version, day, table), fields in sorted(requests.items()):
         symbols = sorted(fields)
         columns = sorted(fields[symbols[0]])
@@ -175,7 +176,7 @@ def _read_cells(root, requests, checkpoint, kind, *, discovery_cached_header=Fal
         # Arrow decodes only eligible columns, with no post-read symbol filter.
         data = read_native_etf_partition(root, version, day, table, symbols,
                                          ["date", "symbol", "available_at", *columns], checkpoint, kind, index,
-                                         discovery_cached_header=discovery_cached_header)
+                                         **read_options)
         if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
                 or any(row["date"] != day for row in data)):
             raise ResearchBuildError("Missing or mismatched native ETF observation")
