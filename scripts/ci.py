@@ -232,7 +232,7 @@ def skip_detail(skip):
     return "pytest.xfail" if kind == "pytest.xfail" else "unknown", "unknown"
 
 
-def stop_collection(process):
+def stop_group(process, label):
     # This PID is the leader of our new session and has not been reaped.
     # Keep it reserved until both group signals have been sent.
     def signal_group(sig):
@@ -259,9 +259,9 @@ def stop_collection(process):
             try:
                 process.wait(timeout=COLLECTION_REAP_SECONDS)
             except subprocess.TimeoutExpired:
-                raise SystemExit("could not reap mapped pytest collection; no coverage receipt") from None
+                raise SystemExit(f"could not reap {label}; no coverage receipt") from None
         if kill_denied:
-            error = "could not verify mapped pytest collection stopped; no coverage receipt"
+            error = f"could not verify {label} stopped; no coverage receipt"
             try:
                 os.killpg(process.pid, 0)  # Existence check only; never signal after reaping.
             except ProcessLookupError:
@@ -311,11 +311,11 @@ def wait_for_unreaped_leader(pid, remaining, interval=0.02):
         time.sleep(min(interval, remaining()))
 
 
-def verify_collection_group(pid, remaining):
+def verify_group(pid, remaining, label):
     # The exited leader is still unreaped, so this PGID cannot be reassigned.
     # Query only its group; never expose or operate on returned foreign PIDs.
-    error = "could not verify mapped pytest collection group; no coverage receipt"
-    survivor = "mapped pytest collection left a process in its group; no coverage receipt"
+    error = f"could not verify {label} group; no coverage receipt"
+    survivor = f"{label} left a process in its group; no coverage receipt"
     if sys.platform == "darwin":
         group = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpgrppids
         group.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
@@ -353,22 +353,23 @@ def verify_collection_group(pid, remaining):
 def supervised_pytest(argv, env, *, phase, timeout, capture=False, quiet=True):
     # A new session does not receive the runner's group termination signal.
     # Defer interruption across spawn, group cleanup and the final reap.
-    cancelled = False
+    cancelled = None
 
-    def request_stop(*_):
+    def request_stop(signum, _frame):
         nonlocal cancelled
-        cancelled = True
+        cancelled = cancelled or signum
 
     def check_stop():
         if cancelled:
             print(f"category=cancelled stage={phase}", file=sys.stderr, flush=True)
-            raise SystemExit(143)
+            raise SystemExit(128 + cancelled)
 
-    previous = signal.signal(signal.SIGTERM, request_stop)
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         result = _run_group(argv, env, phase, timeout, capture, quiet, check_stop)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     check_stop()
     return result
 
@@ -377,6 +378,7 @@ def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
     """Reserve the leader PID through group verification and any necessary cleanup."""
     if sys.platform not in {"linux", "darwin"} or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise SystemExit("cannot supervise pytest; no coverage receipt")
+    label = "mapped pytest collection" if capture else f"pytest {phase}"
     started = time.monotonic()
     heartbeat = started + 300
     payload = bytearray()
@@ -388,7 +390,6 @@ def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
         seconds = started + timeout - now
         if seconds <= 0:
             print(f"category=timeout stage={phase} budget_s={timeout}", file=sys.stderr, flush=True)
-            label = "mapped pytest collection" if capture else f"pytest {phase}"
             raise SystemExit(f"{label} timed out; no coverage receipt")
         if now >= heartbeat:
             print(f"pytest active stage={phase} elapsed_s={int(now-started)}", file=sys.stderr, flush=True)
@@ -413,12 +414,12 @@ def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
                         raise SystemExit("mapped pytest collection exceeded its byte limit; no coverage receipt")
                     payload.extend(block)
         wait_for_unreaped_leader(process.pid, remaining, 0.02 if capture else 0.25)
-        verify_collection_group(process.pid, remaining)
+        verify_group(process.pid, remaining, label)
     except ChildProcessError:
         # Lost wait ownership; do not signal a PID that may have been reaped.
-        raise SystemExit("lost mapped pytest collection ownership; no coverage receipt") from None
+        raise SystemExit(f"lost {label} ownership; no coverage receipt") from None
     except BaseException:
-        stop_collection(process)
+        stop_group(process, label)
         raise
     finally:
         if capture:
@@ -429,7 +430,7 @@ def _run_group(argv, env, phase, timeout, capture, quiet, check_stop):
     try:
         return process.wait(timeout=COLLECTION_REAP_SECONDS), payload
     except subprocess.TimeoutExpired:
-        raise SystemExit("could not reap verified mapped pytest collection; no coverage receipt") from None
+        raise SystemExit(f"could not reap verified {label}; no coverage receipt") from None
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
@@ -454,7 +455,7 @@ def pytest_probe(argv, env, *, phase, report=None):
             code, collected = collect_stdout(argv, env)
         else:
             code, _ = supervised_pytest(argv, env, phase=phase, timeout=RUN_TIMEOUT_SECONDS)
-            if code < 0:
+            if code < 0 or (code and report is not None and not report.is_file()):
                 print(f"category=subprocess_exit stage={phase} code={code}", file=sys.stderr)
     except (AttributeError, OSError):
         print(f"category=environment stage={phase}", file=sys.stderr)

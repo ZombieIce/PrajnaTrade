@@ -199,15 +199,21 @@ def probe(args, *, assignment=None):
         # Hosted subprocess transcripts may contain private paths or parameters.
         collecting = "--collect-only" in args
         phase = "native_collect" if collecting else "native_run"
-        code, _ = ci.supervised_pytest(
-            command, env, phase=phase, timeout=300 if collecting else ci.RUN_TIMEOUT_SECONDS,
-            quiet=os.getenv("GITHUB_ACTIONS") == "true",
-        )
-        if code < 0 or (code and not report.is_file()):
+        try:
+            code, _ = ci.supervised_pytest(
+                command, env, phase=phase, timeout=300 if collecting else ci.RUN_TIMEOUT_SECONDS,
+                quiet=os.getenv("GITHUB_ACTIONS") == "true",
+            )
+        except OSError:
+            print(f"category=environment stage={phase}", file=sys.stderr)
+            raise
+        if code:
             print(f"category=subprocess_exit stage={phase} code={code}", file=sys.stderr)
         elapsed_us = round((time.monotonic() - start) * 1_000_000)
         require(report.is_file(), "missing pytest process receipt")
         result = read(report)
+        if result.get("errors"):
+            print(f"category=observer_error stage={phase}", file=sys.stderr)
         require(result["exit"] == code, "pytest process and report disagree")
         return result, elapsed_us
 

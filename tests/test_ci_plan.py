@@ -914,3 +914,32 @@ time.sleep(6)
         assert supervisor.returncode != 0 and b"passed_ids_sha256" not in output
         with pytest.raises(ProcessLookupError):
             os.killpg(pid, 0)
+
+
+def test_interrupt_while_spawning_does_not_abandon_the_group(monkeypatch):
+    import signal
+
+    from scripts.ci import pytest_probe
+
+    spawn = subprocess.Popen
+    children = []
+    previous = signal.getsignal(signal.SIGINT)
+
+    def interrupted(*args, **kwargs):
+        child = spawn(*args, **kwargs)
+        children.append(child)
+        signal.raise_signal(signal.SIGINT)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            pytest_probe([sys.executable, "-c", "import time; time.sleep(6)"],
+                         os.environ.copy(), phase="run")
+        assert stopped.value.code == 130 and signal.getsignal(signal.SIGINT) == previous
+        assert children[0].poll() is not None
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2)

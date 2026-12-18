@@ -275,3 +275,22 @@ def test_two_shards_prove_full_execution_without_a_third_run(suite):
     records[-1][1] = "failed"
     with pytest.raises(ValueError):
         ci_mac.coverage(plan, reports)
+
+
+def test_native_collection_failure_has_a_private_stage(suite, monkeypatch, capsys):
+    from scripts import ci_isolation as engine
+
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.chdir(suite)
+    (suite / "tests/test_broken.py").write_text("raise RuntimeError('PRIVATE_COLLECTION')\n")
+    report, _ = engine.probe(engine.COLLECT)
+    with pytest.raises(ValueError):
+        engine.validate_collection(report)
+    out, err = capsys.readouterr()
+    assert "stage=native_collect" in err and "PRIVATE_COLLECTION" not in out + err
+
+    monkeypatch.setattr(sys, "executable", str(suite / "PRIVATE_MISSING"))
+    with pytest.raises(FileNotFoundError):
+        engine.probe(engine.COLLECT)
+    out, err = capsys.readouterr()
+    assert "category=environment stage=native_collect" in err and "PRIVATE_MISSING" not in out + err
