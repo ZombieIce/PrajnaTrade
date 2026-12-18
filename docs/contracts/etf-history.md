@@ -182,18 +182,24 @@ Complete history is required only for a numeric total of previous overlap;
 unknown has no count. Stored trial reports retain their original evidence.
 The operator never exposes protected dates or other IDs.
 
-To add assets in the same study for the first time, the operator must
-explicitly supply the new study name, expanded grant and original
-`--inherit-cycle` reference. Later calls can recover a unique existing
-binding automatically; they never create an expanded binding. Both grants
-must remain current through publication, Discovery and receipt checks under
-the same workspace, with the original shards intact, a verifiable source
-cycle, and an identical calendar and ending session. The new cycle keeps the
-original protected boundary. Later listings shorten the jointly usable
-Discovery prefix; rerun controls on the same scoring dates. Incompatible
-dates, missing source-cycle evidence, insufficient common warmup or a
-protected interval blocking Discovery means **stop**. Do not silently fall
-back to a fresh cut.
+To expand, reduce or recompose a basket, prefer `etf preview --symbols ...`
+and optionally `--from-study STUDY` to select a prior study by name. Where a
+current grant covers the selection and the lineage is unambiguous, the
+operator resolves the binding; preview is read-only and run may pin the
+new selection. Authorized sync can register a new release under a previously
+recorded, compatible local Discovery preference. If the operator already has
+the exact identifiers, the explicit name, current grant and
+`--inherit-cycle` are a manual alternative, not the default. A boundary
+reference never transfers authority to read.
+
+Each ancestor must have verifiable ownership, the original physical
+references, an active grant and a compatible calendar in the relevant
+overlap. Ending dates may differ. Warmup and scoring use only the original
+opened sessions that also fit the current licensed scope and evidence for the
+selected members. All protected dates stay closed. A later listing affects
+only a basket that selects it, and comparisons use compatible shared scored
+dates. Conflicting calendars, missing lineage, insufficient common warmup or
+protection blocking Discovery means **stop**. Do not fall back to a fresh cut.
 A coincidentally matching cut in an older expanded-basket record is not
 proof of declared inheritance; it cannot be adopted by the portfolio entry.
 An upgrade does not erase protection or transfer grants to a different
