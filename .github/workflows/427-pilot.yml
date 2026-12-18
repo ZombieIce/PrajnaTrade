@@ -1,0 +1,52 @@
+name: 427 isolated preflight
+on:
+  pull_request:
+    types: [opened]
+    branches: [pilot/427-preflight-base-v3]
+permissions: {}
+jobs:
+  admission:
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 4, persist-credentials: false}
+      - name: Require the disposable direct child
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.event.pull_request.head.repo.full_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -eu
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REPOSITORY" = ZombieIce/PrajnaTrade
+          test "$SOURCE" = "$GITHUB_REPOSITORY"
+          test "$GITHUB_ACTOR" = ZombieIce
+          test "$DRAFT" = true
+          test "$GITHUB_HEAD_REF" = pilot/427-preflight-v3
+          test "$GITHUB_BASE_REF" = pilot/427-preflight-base-v3
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$BASE $HEAD"
+          test "$(git show -s --format=%P "$HEAD")" = "$BASE"
+          test "$(git show -s --format=%P "$BASE")" = 7ae3581231d99fed886629633887bdf04f2f5b78
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$HEAD^{tree}")"
+          test "$(git diff --name-only "$BASE" "$HEAD")" = .github/ci/427-trial.md
+  auto1:
+    needs: admission
+    permissions: {contents: read, actions: read}
+    uses: ./.github/workflows/427-arm.yml
+    with: {slot: auto1, mode: auto}
+  auto2:
+    needs: auto1
+    permissions: {contents: read, actions: read}
+    uses: ./.github/workflows/427-arm.yml
+    with:
+      slot: auto2
+      mode: ${{ needs.auto1.outputs.route == 'pair' && 'inject' || 'auto' }}
+  single1:
+    needs: auto2
+    permissions: {contents: read, actions: read}
+    uses: ./.github/workflows/427-arm.yml
+    with: {slot: single1, mode: single}
