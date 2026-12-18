@@ -20,6 +20,7 @@ class SnapshotError(ValueError):
 
 
 def get_pages(path, key):
+    kind = "runs" if key == "workflow_runs" else "jobs"
     values = []
     total = None
     seen = set()
@@ -34,28 +35,30 @@ def get_pages(path, key):
             body = json.load(response)
         batch = body[key]
         if not isinstance(batch, list):
-            raise SnapshotError('invalid list')
+            raise SnapshotError(kind + '_list')
         count = body["total_count"]
         if type(count) is not int or count < 0 or (total is not None and count != total):
-            raise SnapshotError("inconsistent size")
+            raise SnapshotError(kind + "_size")
         total = count
         for entry in batch:
             ident = entry["id"]
-            if type(ident) is not int or ident <= 0 or ident in seen:
-                raise SnapshotError("unknown or duplicate identity")
+            if type(ident) is not int or ident <= 0:
+                raise SnapshotError(kind + "_identity")
+            if ident in seen:
+                raise SnapshotError(kind + "_duplicate")
             seen.add(ident)
         values.extend(batch)
         if len(batch) < 100:
             if len(values) != total:
-                raise SnapshotError("incomplete result")
+                raise SnapshotError(kind + "_incomplete")
             return values
-    raise SnapshotError('pagination limit')
+    raise SnapshotError(kind + '_limit')
 
 
 def check():
     repo = os.environ['GITHUB_REPOSITORY']
     if len(repo.split('/')) != 2 or any(not part for part in repo.split('/')):
-        raise SnapshotError('invalid repository')
+        raise SnapshotError('invalid_repository')
     prefix = '/repos/' + '/'.join(urllib.parse.quote(part, safe='') for part in repo.split('/'))
     current = int(os.environ['GITHUB_RUN_ID'])
     runs = []
@@ -69,16 +72,16 @@ def check():
         seen.add(ident)
         jobs = get_pages(f'{prefix}/actions/runs/{ident}/jobs?filter=latest', 'jobs')
         if not jobs:
-            raise SnapshotError('active run has no inspectable jobs')
+            raise SnapshotError('jobs_empty')
         for job in jobs:
             if job['status'] == 'completed':
                 continue
             if job['status'] not in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
-                raise SnapshotError('unknown phase')
+                raise SnapshotError('job_state_unknown')
             labels = job['labels']
             if (not isinstance(labels, list) or not labels
                     or any(not isinstance(label, str) or not label.strip() for label in labels)):
-                raise SnapshotError('active job labels unavailable')
+                raise SnapshotError('job_labels_missing')
             text = ' '.join(str(x).lower() for x in labels)
             if 'macos' in text or 'mac-os' in text or 'mac os' in text:
                 raise Busy('competing Mac job')
@@ -99,7 +102,11 @@ def category(error):
     if isinstance(error, json.JSONDecodeError):
         return "malformed_json"
     if isinstance(error, SnapshotError):
-        return "inconsistent_snapshot"
+        allowed = {f"{kind}_{suffix}" for kind in ("runs", "jobs")
+                   for suffix in ("list", "size", "identity", "duplicate", "incomplete", "limit")}
+        allowed.update({"jobs_empty", "job_state_unknown", "job_labels_missing", "invalid_repository"})
+        value = error.args[0] if len(error.args) == 1 else None
+        return value if type(value) is str and value in allowed else "inconsistent_snapshot"
     return "inconclusive"
 
 

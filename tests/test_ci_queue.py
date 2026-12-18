@@ -59,3 +59,38 @@ def test_refusal_does_not_echo_metadata(monkeypatch, capsys, kind, expected):
     assert stopped.value.code == 1
     out, err = capsys.readouterr()
     assert not out and err == f"stage=mac_admission category={expected}\n"
+
+
+@pytest.mark.parametrize("fault,expected", [
+    ("truncated", "runs_incomplete"), ("dup", "runs_duplicate"), ("size", "runs_size"),
+    ("no_jobs", "jobs_empty"), ("count", "jobs_incomplete"),
+    ("label", "job_labels_missing"), ("phase", "job_state_unknown"),
+])
+def test_snapshot_distinguishes_incomplete_evidence(monkeypatch, capsys, fault, expected):
+    import io
+    import json
+
+    from scripts import ci_346_gate as guard
+
+    def response(request, timeout):
+        if "/jobs?" in request.full_url:
+            jobs = [dict(id=2, status="private" if fault == "phase" else "queued",
+                         labels=[] if fault == "label" else ["ubuntu-latest"])]
+            if fault == "no_jobs":
+                jobs = []
+            body = dict(total_count=2 if fault == "count" else len(jobs), jobs=jobs)
+        elif "status=queued" in request.full_url:
+            runs = [dict(id=7)] * (2 if fault == "dup" else 1)
+            body = dict(total_count={"truncated": 3, "size": False}.get(fault, len(runs)), workflow_runs=runs)
+        else:
+            body = dict(total_count=0, workflow_runs=[])
+        return io.BytesIO(json.dumps(body).encode())
+
+    for name, value in {"GITHUB_API_URL": "https://example.invalid", "GH_TOKEN": "dummy",
+                        "GITHUB_RUN_ID": "11", "GITHUB_REPOSITORY": "fake/fixture"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(guard.urllib.request, "urlopen", response)
+    with pytest.raises(SystemExit) as stopped:
+        guard.main()
+    assert stopped.value.code == 1
+    assert capsys.readouterr().err == f"stage=mac_admission category={expected}\n"
