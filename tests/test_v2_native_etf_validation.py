@@ -3,6 +3,7 @@
 import json
 import subprocess
 from functools import partial
+from time import monotonic
 
 import pytest
 from cli_helpers import data_report, offline_env
@@ -115,7 +116,7 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 
 def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
                 program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None,
-                deny_full_report=False):
+                deny_full_report=False, runner=None):
     entry = bin_dir / program
     env = offline_env(root)
     with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
@@ -137,8 +138,8 @@ def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isol
         env["PRAJNA_TEST_LEASE_WORKSPACE"] = str(root)
     env.update(PRAJNA_TEST_DENIAL_LAKE=str(root / "PrajnaData" / "market_data"),
                PRAJNA_TEST_ALLOWED_PARTITIONS=",".join(sorted(allowed)))
-    result = subprocess.run([entry, command, "--workspace", str(root), *args], env=env,
-                            cwd=root, capture_output=True, text=True, timeout=60)
+    result = (runner or subprocess.run)([entry, command, "--workspace", str(root), *args], env=env,
+                                        cwd=root, capture_output=True, text=True, timeout=60)
     assert result.returncode == code, (result.stdout, result.stderr)
     if code == 87:
         assert "Denied request attempted market payload access" in result.stderr
@@ -380,11 +381,143 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(
     _validation(tmp_path, "report", "--receipt", failure["report_id"], code=2)
 
 
+_BATCH_TRACE_STAGES = tuple(
+    f"{strategy}_{stage}"
+    for strategy in ("low_vol", "risk_parity", "external_mix")
+    for stage in ("preview", "run", "freeze", "freeze_pinned", "reject_unknown_lock")
+) + (
+    "authorize_first", "authorize_second", "reject_tampered_lock", "history_before_use",
+    "run_batch", "reuse_batch", "history_after_use", "admit", "reject_revoked_report", "reject_shadow",
+)
+
+
+class _BatchCLITrace:
+    """Private JUnit evidence. Never record arguments, child streams or exception text."""
+
+    def __init__(self, *, launch=None, clock=monotonic):
+        self.rows = []
+        self.launch = launch or subprocess.run
+        self.clock = clock
+
+    def call(self, stage, invoke, *args, **kwargs):
+        index = len(self.rows)
+        if index >= len(_BATCH_TRACE_STAGES) or stage != _BATCH_TRACE_STAGES[index]:
+            raise ValueError("Unexpected native ETF diagnostic stage")
+        expected = kwargs.get("code", 0)
+        code = None
+
+        def run(*argv, **options):
+            nonlocal code
+            result = self.launch(*argv, **options)
+            raw = result.returncode
+            if type(raw) is not int:
+                code = "other"
+            else:
+                code = raw if raw in (0, 1, 2, 3, 86, 87) else ("signal" if raw < 0 else "other")
+            return result
+
+        started = self.clock()
+        failure = None
+        try:
+            result = invoke(*args, **kwargs, runner=run)
+        except Exception as error:
+            if isinstance(error, subprocess.TimeoutExpired):
+                failure = "timeout"
+            elif code is not None and code != expected:
+                failure = "unexpected_exit"
+            elif isinstance(error, OSError):
+                failure = "launch_error"
+            elif isinstance(error, AssertionError):
+                failure = "assertion_error"
+            elif isinstance(error, (json.JSONDecodeError, UnicodeError)):
+                failure = "invalid_response"
+            else:
+                failure = "other_error"
+            raise
+        else:
+            if code != expected:
+                failure = "unexpected_exit"
+            elif expected != 0:
+                failure = "expected_refusal"
+            return result
+        finally:
+            elapsed_ms = min(120_000, max(0, round((self.clock() - started) * 1000)))
+            self.rows.append({"stage": stage, "elapsed_ms": elapsed_ms, "return_code": code, "failure": failure})
+
+    def mark_postcondition_error(self):
+        if self.rows and self.rows[-1]["failure"] in (None, "expected_refusal"):
+            self.rows[-1]["failure"] = "postcondition_error"
+
+    def to_json(self):
+        return json.dumps(self.rows, separators=(",", ":"))
+
+
+def test_native_batch_cli_trace_does_not_serialize_child_or_invocation_data():
+    secret = "/private/fixture/raw-receipt-and-token"
+    codes = iter((0, 0, 0, 0, 2, 87))
+
+    def launch(argv, **options):
+        assert options["timeout"] == 60
+        return subprocess.CompletedProcess(argv, next(codes), stdout=secret, stderr=secret)
+
+    def invoke(*, runner, code=0):
+        result = runner([secret], env={"TOKEN": secret}, timeout=60)
+        assert result.returncode == code, (result.stdout, result.stderr)
+        return result
+
+    trace = _BatchCLITrace(launch=launch)
+    for stage in _BATCH_TRACE_STAGES[:4]:
+        trace.call(stage, invoke)
+    trace.call(_BATCH_TRACE_STAGES[4], invoke, code=2)
+    with pytest.raises(AssertionError):
+        trace.call(_BATCH_TRACE_STAGES[5], invoke)
+    with pytest.raises(ValueError, match="Unexpected native ETF diagnostic stage"):
+        trace.call(secret, invoke)
+    encoded = trace.to_json()
+    rows = json.loads(encoded)
+    assert secret not in encoded
+    assert len(_BATCH_TRACE_STAGES) == len(set(_BATCH_TRACE_STAGES)) == 25
+    assert [row["stage"] for row in rows] == list(_BATCH_TRACE_STAGES[:6])
+    assert all(set(row) == {"stage", "elapsed_ms", "return_code", "failure"} for row in rows)
+    assert [(row["return_code"], row["failure"]) for row in rows] == [
+        (0, None), (0, None), (0, None), (0, None), (2, "expected_refusal"), (87, "unexpected_exit"),
+    ]
+
+
+def test_native_batch_cli_trace_bounds_timeout_without_exception_text():
+    secret = "/private/fixture/raw-receipt-and-token"
+    ticks = iter((0, 123.4))
+
+    def timeout(argv, **options):
+        raise subprocess.TimeoutExpired(argv, options["timeout"], output=secret, stderr=secret)
+
+    trace = _BatchCLITrace(launch=timeout, clock=lambda: next(ticks))
+    with pytest.raises(subprocess.TimeoutExpired):
+        trace.call(_BATCH_TRACE_STAGES[0], lambda runner: runner([secret], timeout=60))
+    trace.mark_postcondition_error()
+    assert json.loads(trace.to_json()) == [{
+        "stage": "low_vol_preview", "elapsed_ms": 120_000, "return_code": None, "failure": "timeout",
+    }]
+    assert secret not in trace.to_json()
+
+
 @pytest.mark.isolation
 @MACOS
 def test_installed_freeze_locked_risk_and_external_etf_and_batch(
-    tmp_path, capsys, operator, installed_research_bin, _validation,
+    tmp_path, capsys, operator, installed_research_bin, _validation, record_property,
 ):
+    trace = _BatchCLITrace()
+    try:
+        _verify_locked_native_batch(tmp_path, capsys, operator, installed_research_bin, _validation, trace)
+        assert len(trace.rows) == len(_BATCH_TRACE_STAGES)
+    except Exception:
+        trace.mark_postcondition_error()
+        raise
+    finally:
+        record_property("p424_native_etf_cli_v1", trace.to_json())
+
+
+def _verify_locked_native_batch(tmp_path, capsys, operator, installed_research_bin, _validation, trace):
     from datetime import date, timedelta
 
     from test_v2_etf_external_strategy import external, synthetic_prices
@@ -417,20 +550,24 @@ def test_installed_freeze_locked_risk_and_external_etf_and_batch(
         ("external_mix", ()),
     ):
         arguments = ("--name", "basket", "--research-grant", grant, "--strategy", strategy, "--warmup", "6", *flags)
-        plan = operator("etf", "preview", *arguments, program="prajna-discovery")
+        plan = trace.call(f"{strategy}_preview", operator, "etf", "preview", *arguments,
+                          program="prajna-discovery")
         # The audit allows only the published operator metadata and already
         # authorized Development columns. Not a single trailing Parquet ID.
         allowed = _partitions(tmp_path, acquisitions, plan["warmup"] + plan["development"])
-        result = operator("etf", "run", *arguments, "--run", strategy, "--preview-id", plan["preview_id"],
-                          program="prajna-discovery", allowed=allowed, metadata_writes=("daily_builds", "daily_cycles"))
+        result = trace.call(f"{strategy}_run", operator, "etf", "run", *arguments, "--run", strategy,
+                            "--preview-id", plan["preview_id"], program="prajna-discovery", allowed=allowed,
+                            metadata_writes=("daily_builds", "daily_cycles"))
         freeze = ("--strategy", strategy, "--run", strategy, "--etf-cycle", result["cycle_id"], "--research-grant", grant)
-        frozen = _validation(tmp_path, "freeze", *freeze, allowed=allowed)
+        frozen = trace.call(f"{strategy}_freeze", _validation, tmp_path, "freeze", *freeze, allowed=allowed)
         lock = frozen["environment_lock"]
         assert lock and len(lock) == 64
         assert frozen["parameters"]["window"] == 6
         assert frozen["strategy_code_identity"]["dependencies_hash"] != result["package"]["dependencies_hash"]
-        assert _validation(tmp_path, "freeze", *freeze, "--compute-lock", lock, allowed=allowed) == frozen
-        _validation(tmp_path, "freeze", *freeze, "--compute-lock", "e" * 64, allowed=allowed, code=2)
+        assert trace.call(f"{strategy}_freeze_pinned", _validation, tmp_path, "freeze", *freeze,
+                          "--compute-lock", lock, allowed=allowed) == frozen
+        trace.call(f"{strategy}_reject_unknown_lock", _validation, tmp_path, "freeze", *freeze,
+                   "--compute-lock", "e" * 64, allowed=allowed, code=2)
         candidates.append(frozen)
 
     expected = candidates[0]["scoring_sessions"]
@@ -441,36 +578,41 @@ def test_installed_freeze_locked_risk_and_external_etf_and_batch(
     for n, candidate in enumerate((candidates[0], candidates[-1]), 1):
         pair = ("--candidate", candidate["candidate_digest"], "--authorization-id", f"selected-{n}")
         pairs.extend(pair)
-        _validation(tmp_path, "authorize", *pair, "--confirm")
+        trace.call(("authorize_first", "authorize_second")[n - 1], _validation,
+                   tmp_path, "authorize", *pair, "--confirm")
     locked = tmp_path / ".prajna/environments" / candidates[0]["environment_lock"] / "lib/numpy/__init__.py"
     original = locked.read_bytes()
     locked.chmod(0o600)
     locked.write_bytes(original + b"\n# changed frozen dependency\n")
     locked.chmod(0o400)
     try:
-        rejected = _validation(tmp_path, "run", *pairs, "--acknowledge-overlap", code=2)
+        rejected = trace.call("reject_tampered_lock", _validation, tmp_path, "run", *pairs,
+                              "--acknowledge-overlap", code=2)
         assert "Compute environment lock" in rejected["error"]
-        assert _validation(tmp_path, "history", "--candidate", candidates[0]["candidate_digest"])["use_count"] == 0
+        assert trace.call("history_before_use", _validation, tmp_path, "history", "--candidate",
+                          candidates[0]["candidate_digest"])["use_count"] == 0
     finally:
         locked.chmod(0o600)
         locked.write_bytes(original)
         locked.chmod(0o400)
-    result = _validation(tmp_path, "run", *pairs, "--acknowledge-overlap",
-                         allowed=allowed | _partitions(tmp_path, acquisitions, expected))
+    result = trace.call("run_batch", _validation, tmp_path, "run", *pairs, "--acknowledge-overlap",
+                        allowed=allowed | _partitions(tmp_path, acquisitions, expected))
     assert result["status"] == "completed" and result["candidate_count"] == 2
     assert [entry["use_number"] for entry in result["results"]] == [1, 2]
     assert result["results"][1]["warnings"][0]["dates"] == expected
-    assert _validation(tmp_path, "run", *pairs) == result
-    history = _validation(tmp_path, "history", "--candidate", candidates[0]["candidate_digest"])
+    assert trace.call("reuse_batch", _validation, tmp_path, "run", *pairs) == result
+    history = trace.call("history_after_use", _validation, tmp_path, "history", "--candidate",
+                         candidates[0]["candidate_digest"])
     assert history["recorded_local_candidate_count"] == history["use_count"] == 2
     selected = result["results"][0]
-    admitted = _validation(tmp_path, "admit", "--candidate", selected["candidate_digest"],
-                           "--receipt", selected["validation_receipt_id"], "--admission-id", "native-release",
-                           "--approved-by", "synthetic-operator", "--confirm")
+    admitted = trace.call("admit", _validation, tmp_path, "admit", "--candidate", selected["candidate_digest"],
+                          "--receipt", selected["validation_receipt_id"], "--admission-id", "native-release",
+                          "--approved-by", "synthetic-operator", "--confirm")
     operator("revoke-etf-research", "--research-grant", grant, allowed=set())
-    denied = _validation(tmp_path, "report", "--receipt", selected["validation_receipt_id"], code=2)
+    denied = trace.call("reject_revoked_report", _validation, tmp_path, "report", "--receipt",
+                        selected["validation_receipt_id"], code=2)
     assert "grant expired or revoked" in denied["error"]
-    shadow = _validation(tmp_path, "report", "--release", admitted["release_id"], "--mode", "replay",
-                         program="prajna-shadow", deny_full_report=True, code=2)
+    shadow = trace.call("reject_shadow", _validation, tmp_path, "report", "--release", admitted["release_id"],
+                        "--mode", "replay", program="prajna-shadow", deny_full_report=True, code=2)
     assert "not supported by Shadow" in shadow["error"]
     assert not (tmp_path / "PrajnaData/shadow_ledgers").exists()

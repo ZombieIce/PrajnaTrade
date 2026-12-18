@@ -72,7 +72,7 @@ def operator(tmp_path):
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
                blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False,
-               bin_dir=Path(sys.executable).parent, timeout_seconds=60):
+               bin_dir=Path(sys.executable).parent, timeout_seconds=60, runner=None):
         entry = bin_dir / program
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
@@ -85,7 +85,7 @@ def operator(tmp_path):
             current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
         current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
         current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
-        run = subprocess.run(
+        run = (runner or subprocess.run)(
             [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
             cwd=workspace, env=current, capture_output=True, text=True, timeout=timeout_seconds,
         )
