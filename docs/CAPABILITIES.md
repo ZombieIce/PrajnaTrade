@@ -147,6 +147,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 
 | 合入索引 | 对功能清单的影响 |
 |---|---|
+| [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · [main 影子回放](agents/ci-main-shadow.md) | 功能无变化。核对分级计划、取消资格、ML4T 与证据复用，未改变生产执行。 |
 | [#317](https://github.com/ZombieIce/PrajnaTrade/pull/317) | 首版三 ETF 数据、固定周期、阈值研究和相关工程能力 |
 | [#412](https://github.com/ZombieIce/PrajnaTrade/pull/412) | 增加独立单 ETF 动量及时间序列诊断 |
 | [#415 P0](https://github.com/ZombieIce/PrajnaTrade/issues/415) · 组合研究预览 | 首次建立清单、讨论及合入检查；扩展许可内 ETF 篮子、外部策略、固定周期与命名试验。真实验收见 #414，不以入库代签 |

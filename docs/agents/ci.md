@@ -28,6 +28,9 @@ If the target moves, reconcile the actual merge result, rerun affected checks,
 and refresh the review when behavior or evidence changes. Do not push straight
 to integration or main.
 
+For offline main PR policy replay only, see [#427 shadow results](ci-main-shadow.md).
+The shadow entry never selects tests for execution or cancels runs.
+
 ## L1 on integration feature PRs
 
 Three workflows retain all six job names and no trigger path filters:

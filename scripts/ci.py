@@ -80,7 +80,28 @@ def git(*args):
     return subprocess.check_output(["git", *args], encoding="utf-8")
 
 
-def plan():
+# Only the explicit offline shadow command reads this policy.
+SHADOW_LEAVES = {
+    "README.md", "README.zh-CN.md", "tests/test_v2_indicators.py", "tests/test_v2_factor_trend.py",
+}
+HISTORICAL_MODULES = {
+    "v2_universe", "v2_universe_plan", "v2_daily_actions", "v2_observed_history_cli",
+    "workspace_setup", "v2_formal_validation",
+}
+
+
+def shadow_plan():
+    """Preview a recorded main PR without checking out its code or changing live policy."""
+    result = plan(shadow=True)
+    number = os.getenv("CI_PR_NUMBER", "")
+    # Only the closed policy and exact event admission can propose a shared key.
+    eligible = result["eligible"]
+    return dict(execute="full", reason=result["reason"], selected=result["selected"],
+                omitted_count=len(result["omitted"]), would_select=eligible,
+                group_suffix=f"pr-{number}" if eligible else None)
+
+
+def plan(*, shadow=False):
     base = os.getenv("CI_BASE", "")
     head = os.getenv("CI_HEAD", "")
     tested = os.getenv("GITHUB_SHA", "")
@@ -88,12 +109,16 @@ def plan():
                   selected=["all"], omitted=[], changes={})
     if os.getenv("CI_FORCE_FULL") != "false":
         return dict(result, reason="full requested or ordinary PR not confirmed")
-    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != INTEGRATION:
-        return dict(result, reason="not an integration feature PR")
+    if shadow and (os.getenv("GITHUB_RUN_ATTEMPT") != "1" or os.getenv("CI_RELEASE") != "false"
+                   or not re.fullmatch("[1-9][0-9]*", os.getenv("CI_PR_NUMBER", ""))):
+        return dict(result, reason="ordinary first attempt not confirmed")
+    target = "main" if shadow else INTEGRATION
+    if os.getenv("GITHUB_EVENT_NAME") != "pull_request" or os.getenv("GITHUB_BASE_REF") != target:
+        return dict(result, reason="not a main PR" if shadow else "not an integration feature PR")
     try:
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, head, tested)):
             return dict(result, reason="missing candidate identity")
-        if git("rev-list", "--parents", "-1", "HEAD").split() != [tested, base, head]:
+        if git("rev-list", "--parents", "-1", tested if shadow else "HEAD").split() != [tested, base, head]:
             return dict(result, reason="checkout is not the exact merge pair")
         git("merge-base", "--is-ancestor", base, head)
         if git("rev-parse", f"{tested}^{{tree}}") != git("rev-parse", f"{head}^{{tree}}"):
@@ -108,16 +133,22 @@ def plan():
             regular = status.startswith(":100644 100644 ") and status.endswith(" M")
             changes[name] = LEAVES.get(name, "full") if regular else "full"
         result["changes"] = changes
-        if "full" in changes.values():
+        if "full" in changes.values() or (shadow and not changes.keys() <= SHADOW_LEAVES):
             return dict(result, reason="structural, high-risk or unknown change")
         groups = {"always", *" ".join(changes.values()).split()}
         selected = {f"tests/test_{name}.py" for group in groups for name in GROUPS[group].split()}
         tests = set(git("ls-tree", "-rz", "--name-only", tested, "--", "tests").split("\0"))
         inventory = {p for p in tests if Path(p).match("test_*.py")}
+        if shadow:
+            selected.update(f"tests/test_{name}.py" for name in HISTORICAL_MODULES)
+            native = "tests/test_v2_native_etf_validation.py"
+            if native in inventory:
+                selected.add(native)
         if not selected or not selected <= inventory:
             return dict(result, reason="missing test mapping")
-        return dict(result, eligible=True, execute="selected" if ENABLE_L1 else "full",
-                    reason="mapped leaf" if ENABLE_L1 else "shadow only",
+        active = ENABLE_L1 and not shadow
+        return dict(result, eligible=True, execute="selected" if active else "full",
+                    reason="mapped leaf" if active else "shadow only",
                     selected=sorted(selected), omitted=sorted(inventory - selected))
     except (KeyError, ValueError, OSError, subprocess.CalledProcessError):
         return dict(result, reason="incomplete baseline, graph, mapping or diff")
@@ -652,8 +683,11 @@ def run_tests(lane, decision):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("lane", choices=["plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
+    parser.add_argument("lane", choices=["shadow", "plan", "fast", "mac", "ml4t", "lint", "editable", "wheel"])
     lane = parser.parse_args().lane
+    if lane == "shadow":
+        print(json.dumps(shadow_plan(), sort_keys=True))
+        return
     decision = plan()
     if lane == "plan":
         print(json.dumps(decision, sort_keys=True))

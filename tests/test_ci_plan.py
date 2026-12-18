@@ -843,3 +843,40 @@ def test_collection_count_with_elapsed_clock(monkeypatch, suffix, ok):
     else:
         with pytest.raises(SystemExit, match="inconsistent"):
             ci["expected_cases"]("fast", "not isolation", ["tests/test_ci_plan.py"])
+
+
+def test_main_shadow_never_executes_or_groups_fixed_and_unknown_events(tmp_path, candidate):
+    env = dict(candidate("README.md"), GITHUB_BASE_REF="main", GITHUB_RUN_ATTEMPT="1",
+               CI_RELEASE="false", CI_PR_NUMBER="42")
+
+    def preview(**overrides):
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-I", str(CI), "shadow"], cwd=tmp_path,
+            env=exact_fixture_env(**{**env, **overrides}),
+        ))
+
+    assert plan(tmp_path, env)["execute"] == "full"
+    result = preview()
+    assert result["execute"] == "full" and result["would_select"]
+    assert result["group_suffix"] == "pr-42"
+    assert {"tests/test_" + name + ".py" for name in (
+        "v2_universe", "v2_universe_plan", "v2_daily_actions", "v2_observed_history_cli",
+        "workspace_setup", "ml4t_research_extra", "ml4t_decision_runtime_extra",
+    )} <= set(result["selected"])
+    for key, value in (("CI_PR_NUMBER", ""), ("GITHUB_BASE_REF", "other"), ("CI_RELEASE", ""),
+                       ("CI_RELEASE", "true"), ("GITHUB_RUN_ATTEMPT", "2"), ("CI_FORCE_FULL", "true"),
+                       ("GITHUB_EVENT_NAME", "push"), ("CI_HEAD", env["CI_BASE"])):
+        fixed = preview(**{key: value})
+        assert not fixed["would_select"] and fixed["group_suffix"] is None
+        assert fixed["selected"] == ["all"] and fixed["execute"] == "full"
+
+
+@pytest.mark.parametrize("path", ["scripts/ci.py", "tests/test_v2_governance.py", "private-unknown.txt"])
+def test_shadow_risky_or_unmapped_changes_keep_a_distinct_run(tmp_path, candidate, path):
+    env = dict(candidate("README.md", path), GITHUB_BASE_REF="main", GITHUB_RUN_ATTEMPT="1",
+               CI_RELEASE="false", CI_PR_NUMBER="42")
+    output = subprocess.check_output([sys.executable, "-I", str(CI), "shadow"], cwd=tmp_path,
+                                     env=exact_fixture_env(**env))
+    decision = json.loads(output)
+    assert not decision["would_select"] and decision["group_suffix"] is None
+    assert decision["execute"] == "full" and decision["selected"] == ["all"]
