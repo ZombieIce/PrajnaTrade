@@ -140,7 +140,11 @@ def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isol
                 deny_full_report=False, revoke_after_first=None, runner=None):
     entry = bin_dir / program
     env = offline_env(root)
-    (root / "sitecustomize.py").write_text(DENIED_ACCESS_AUDIT + _LEASE_AND_RUNTIME_AUDIT, encoding="utf-8")
+    # offline_env writes the socket audit first; preserve it when extending
+    # the installed subprocess fixture with data and authority checks.
+    with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
+        hook.write(DENIED_ACCESS_AUDIT)
+        hook.write(_LEASE_AND_RUNTIME_AUDIT)
     if unproved:
         env["PRAJNA_TEST_UNPROVEN_DISCOVERY_RUNTIME"] = "1"
     if deny_isolation:
