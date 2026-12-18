@@ -176,12 +176,12 @@ def verify_checkout(tested, *, after=False):
         raise SystemExit("unverified checkout, index or test inputs; no exact CI evidence") from None
 
 
-def evidence(lane):
+def evidence(lane, *, after=False):
     tested = os.getenv("GITHUB_SHA")
     if tested:
         if any(os.getenv(name) for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH")):
             raise SystemExit("overridden test inputs; no exact CI evidence")
-        verify_checkout(tested)
+        verify_checkout(tested, after=after)
     packages = [f"{d.name}=={d.version}" for d in importlib.metadata.distributions()]
     return dict(
         lane=lane, source_verified=bool(tested), run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
