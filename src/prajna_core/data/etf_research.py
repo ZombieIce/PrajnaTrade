@@ -34,6 +34,8 @@ def register(commands, single):
                                  help="New package only; omit to load existing Python")
             command.add_argument("--parameters", action=single, help="JSON parameter overrides")
             command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
+            command.add_argument("--dividends", choices=("reviewed",), action=single,
+                                 help="Use reviewed on-exchange cash distributions; incomplete coverage stays price-only")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
             command.add_argument("--inherit-cycle", action=single,
                                  help="Require a compatible earlier boundary; never inherit its read grant")
@@ -44,7 +46,12 @@ def register(commands, single):
         if action == "resume":
             command.add_argument("--run", action=single)
         if action == "compare":
+            command.add_argument("--robustness", action="store_true",
+                                 help="Report period returns and recorded parameter coverage")
             command.add_argument("--run", required=True, nargs="+", action=single)
+        if action in ("resume", "compare"):
+            command.add_argument("--format", choices=("json", "html"), action=single,
+                                 help="Print a private offline HTML report or the original JSON")
 
 
 _FIELDS = list(PORTFOLIO_DISCOVERY_FIELDS)
@@ -172,6 +179,14 @@ def _plan(roots, args):
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
                                    "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
+    if getattr(args, "dividends", None):
+        from prajna_core.data.etf_income import reviewed_income
+
+        plan["dividend_evidence"] = reviewed_income(symbols, plan["warmup"] + plan["development"])
+        complete = plan["dividend_evidence"]["complete"]
+        plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
+        if not complete:
+            plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
     renewal = getattr(args, "renew_from", None)
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
                                  "requested_warmup": args.warmup,
@@ -222,6 +237,13 @@ def _run(roots, args, view, selection, binding, plan, package):
     require_fresh(path)
     projection = view.observations(**selection)
     projection["share_events"] = events
+    if "dividend_evidence" in plan:
+        from prajna_core.data.etf_income import reviewed_income
+
+        evidence = reviewed_income(selection["symbols"], meta["warmup"] + meta["dev_calendar"])
+        if evidence != plan["dividend_evidence"]:
+            raise TrialError("ETF dividend evidence changed; preview again")
+        projection["dividend_evidence"] = evidence
     view.checkpoint()
     attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
     report = {
@@ -263,7 +285,16 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
                 raise TrialError("Name 2–20 trials to compare")
             rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
                     for run in args.run)
-            report = reports.compare_trials(rows)
+            frozen_scoring = {
+                "calendar": meta["warmup"] + meta["dev_calendar"], "warmup_sessions": len(meta["warmup"]),
+                **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
+            } if args.robustness else None
+            try:
+                report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
+            except reports.IncompatibleTrials as error:
+                if args.robustness:
+                    raise TrialError(str(error)) from None
+                raise
         elif args.run:
             report = reports.restore(reports.trial_path(roots, cycle, args.run), binding, view.checkpoint)
         else:
@@ -279,7 +310,12 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
             report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
                       "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
                       "history_status": "verified_receipts" if trials else "no_recorded_trials"}
-        raw = canonical_json(report)
+        if getattr(args, "format", "json") == "html":
+            from prajna_core.data.etf_research_html import render
+
+            raw = render(report, comparison=args.action == "compare")
+        else:
+            raw = canonical_json(report)
         view.checkpoint()
         print(raw)
         return 0 if report["status"] == "completed" else 3
@@ -419,6 +455,8 @@ def dispatch(args):
     from prajna_core.data.etf_research_grants import IncompleteGrantRecord
 
     try:
+        if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
+            raise TrialError("Name one saved run to generate an HTML report")
         roots = resolve_workspace(args.workspace)
         continuing = _recover(roots, args)
         if args.action in ("resume", "compare"):
