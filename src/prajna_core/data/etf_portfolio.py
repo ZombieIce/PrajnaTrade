@@ -1,9 +1,12 @@
 """Stable ETF Discovery on the native frozen projection and observed whole-lot executor."""
 
+from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from math import fsum, sqrt
 from statistics import stdev
+from threading import get_ident
 
 from prajna_core.adapters.decision_runtime import PackageDecision
 from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
@@ -267,6 +270,60 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
 def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
                   include_cash=False):
     """Caller must hold the active native_etf_discovery view through report delivery."""
+    return _run_portfolio(projection, package, parameters, options=options, score_start=score_start,
+                          checkpoint=checkpoint, include_cash=include_cash)
+
+
+@contextmanager
+def portfolio_batch(projection, *, checkpoint):
+    """Synthetic, serial prototype inside one verified Discovery view; not a CLI or a durable cache."""
+    checkpoint()
+    if projection.get("data_kind") != "synthetic":
+        raise ValueError("The portfolio batch prototype accepts synthetic input only")
+    sealed = deepcopy(projection)
+    projection_id = digest(sealed)
+    owner = get_ident()
+    open_batch = True
+    benchmark_ledgers = {}
+
+    def benchmark_ledger(name, use_monthly, members, panel, options):
+        checkpoint()
+        key = digest({
+            "projection": projection_id, "score_start": panel.dates[0], "execution": OBSERVED_EXECUTION,
+            "basis": "unadjusted_price_only", "model": "native-etf-portfolio-v4",
+            "retry_limit": _MAX_RETRIES, "members": members, "options": options,
+            "name": name, "monthly": use_monthly,
+        })
+        if key in benchmark_ledgers:
+            return deepcopy(benchmark_ledgers[key])
+        ledger = _ledger(name, panel, options, _equal(members, use_monthly), checkpoint)
+        checkpoint()
+        if ledger["settled"]:
+            # Only the current pair is worth retaining. Different bases never hit.
+            if len(benchmark_ledgers) == 2:
+                del benchmark_ledgers[next(iter(benchmark_ledgers))]
+            benchmark_ledgers[key] = deepcopy(ledger)
+        return ledger
+
+    def run(package, parameters=None, *, options=None, score_start=None, include_cash=False):
+        if not open_batch:
+            raise RuntimeError("Portfolio batch is closed")
+        if get_ident() != owner:
+            raise RuntimeError("Portfolio batch requires the owning Discovery caller")
+        return _run_portfolio(sealed, package, parameters, options=options, score_start=score_start,
+                              checkpoint=checkpoint, include_cash=include_cash,
+                              projection_id=projection_id, benchmark_ledger=benchmark_ledger)
+
+    try:
+        yield run
+    finally:
+        open_batch = False
+        benchmark_ledgers.clear()
+        sealed.clear()
+
+
+def _run_portfolio(projection, package, parameters, *, options, score_start, checkpoint,
+                   include_cash, projection_id=None, benchmark_ledger=None):
     checkpoint()
     if (type(include_cash) is not bool or options is not None
             and (not isinstance(options, dict) or options.keys() - PORTFOLIO_DEFAULTS.keys())):
@@ -284,15 +341,20 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
     identity = digest({
         "model": "native-etf-portfolio-v4", "execution": OBSERVED_EXECUTION,
-        "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
+        "projection": projection_id if projection_id is not None else digest(projection),
+        "start": panel.dates[0], "decision": decision.identity.to_json(),
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })
     runner.check_available()
     with decision.replay() as worker:
         candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count,
                             marked_bands=params.get("frequency") == "band")
-    monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
-    hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
+    if benchmark_ledger is None:
+        monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
+        hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
+    else:
+        monthly = benchmark_ledger(benchmark, benchmark == "monthly_equal_weight", members, panel, options)
+        hold = benchmark_ledger("buy_and_hold", False, members, panel, options)
     checkpoint()
     with_income = panel.income_proof and panel.income_proof["complete"]
     return {
