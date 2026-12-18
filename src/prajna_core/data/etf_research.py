@@ -34,6 +34,8 @@ def register(commands, single):
                                  help="New package only; omit to load existing Python")
             command.add_argument("--parameters", action=single, help="JSON parameter overrides")
             command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
+            command.add_argument("--dividends", choices=("reviewed",), action=single,
+                                 help="Use reviewed on-exchange cash distributions; incomplete coverage stays price-only")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
             command.add_argument("--inherit-cycle", action=single,
                                  help="Require a compatible earlier boundary; never inherit its read grant")
@@ -172,6 +174,14 @@ def _plan(roots, args):
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
                                    "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
+    if getattr(args, "dividends", None):
+        from prajna_core.data.etf_income import reviewed_income
+
+        plan["dividend_evidence"] = reviewed_income(symbols, plan["warmup"] + plan["development"])
+        complete = plan["dividend_evidence"]["complete"]
+        plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
+        if not complete:
+            plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
     renewal = getattr(args, "renew_from", None)
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
                                  "requested_warmup": args.warmup,
@@ -222,6 +232,13 @@ def _run(roots, args, view, selection, binding, plan, package):
     require_fresh(path)
     projection = view.observations(**selection)
     projection["share_events"] = events
+    if "dividend_evidence" in plan:
+        from prajna_core.data.etf_income import reviewed_income
+
+        evidence = reviewed_income(selection["symbols"], meta["warmup"] + meta["dev_calendar"])
+        if evidence != plan["dividend_evidence"]:
+            raise TrialError("ETF dividend evidence changed; preview again")
+        projection["dividend_evidence"] = evidence
     view.checkpoint()
     attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
     report = {

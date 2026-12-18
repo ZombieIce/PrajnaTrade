@@ -5,6 +5,7 @@ from fractions import Fraction
 from math import ceil, floor
 
 from prajna_core.data.etf_events import session_issue, share_events, validated_events
+from prajna_core.data.etf_income import DividendLedger, reviewed_income
 from prajna_core.data.etf_threshold import FixedPanel, daily_panel
 from prajna_core.data.etf_threshold_model import assumed_daily_cell
 from prajna_core.market.etf_valuation import UNUSUAL_MOVE
@@ -19,6 +20,10 @@ class PortfolioPanel(FixedPanel):
     events: dict
     opening_conflicts: set
     jumps: set
+    income_epochs: dict = field(default_factory=dict)
+    income_proof: dict | None = None
+    income: DividendLedger | None = None
+    distributions: dict = field(default_factory=dict)
     changes: list = field(default_factory=list)
     carried: dict = field(default_factory=dict)
     opening_marks: dict = field(default_factory=dict)
@@ -26,7 +31,8 @@ class PortfolioPanel(FixedPanel):
 
     def for_ledger(self):
         # A rounding residual belongs to one account, never to the shared market series.
-        return replace(self, changes=[], carried={}, opening_marks={}, unresolved=set(),
+        return replace(self, income=DividendLedger(self.income_proof, self.dates[0]) if self.income_proof else None,
+                       changes=[], carried={}, opening_marks={}, unresolved=set(),
                        flags={day: dict(rows) for day, rows in self.flags.items()})
 
     def openings(self, day):
@@ -72,6 +78,13 @@ class PortfolioPanel(FixedPanel):
                 if reference is not None:
                     reference *= Fraction(str(held)) / quantity
             if reference is not None:
+                if key in self.distributions:
+                    # Cash per registered OLD unit. Use the account's actual converted
+                    # quantity for the account reference (rounding can differ from market).
+                    reference -= self.distributions[key] * Fraction(str(held)) / Fraction(str(changed.get(symbol, held)))
+                if reference <= 0:
+                    self.opening_marks[key] = None
+                    continue
                 self.opening_marks[key] = float(reference)
                 if self.flags.get(day, {}).get(symbol) == "confirmed_halt":
                     self.carried[key] = reference
@@ -101,6 +114,8 @@ class PortfolioPanel(FixedPanel):
         key = day, symbol
         if not self.bars[key]["signal_eligible"] and self.flags.get(day, {}).get(symbol) != "confirmed_halt":
             return None
+        if self.income_epochs and self.income_epochs[key] != self.income_epochs[asof, symbol]:
+            return None  # A risk/lookback window must not bridge a missing ex-date quote.
         price = self.marks[key]["price"]
         if price is None or self.factors[key] == self.factors[asof, symbol]:
             return price
@@ -152,15 +167,20 @@ def portfolio_panel(projection, *, symbols, prehistory):
     raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real")
     status = {(r["session"], r["symbol"]): r for r in projection["observations"] if r["field"] == "suspended"}
     days = [*raw.prehistory, *raw.dates]
+    income = projection.get("dividend_evidence")
+    if income is not None and income != reviewed_income(symbols, days):
+        raise ValueError("Unverified ETF dividend evidence or coverage")
+    distributions = {(n["ex_date"], n["symbol"]): Fraction(n["amount"]) for n in income["notices"]
+                     } if income and income["complete"] else {}
     selected = validated_events(projection.get("share_events", []), symbols, days)
     if raw.modeled and selected != share_events(symbols, days, data_kind="real"):
         raise ValueError("Mismatch between reviewed public ETF terms and selected execution evidence")
     events = {(e["effective_date"], e["symbol"]): e for e in selected}
-    marks, flags, factors = {}, {}, {}
+    marks, flags, factors, epochs = {}, {}, {}, {}
     opening_conflicts, jumps = set(), set()
     for symbol in symbols:
         previous = source = age = None
-        factor = Fraction(1)
+        factor, epoch = Fraction(1), 0
         for day in days:
             key = day, symbol
             bar = raw.bars[key]
@@ -173,7 +193,6 @@ def portfolio_panel(projection, *, symbols, prehistory):
             )
             if event and not event.get("reason"):
                 factor *= Fraction(event["ratio"])
-            factors[key] = factor
             if event and (event.get("reason") or event["full_day_halt"]):
                 # Only a contemporaneous contradiction can alter the opening. A
                 # conflicting EOD report invalidates the close and subsequent units.
@@ -188,6 +207,15 @@ def portfolio_panel(projection, *, symbols, prehistory):
                                                 else "announced_full_day_halt")
             if event and not event.get("reason") and previous is not None:
                 previous = float(Fraction(str(previous)) / Fraction(event["ratio"]))
+            distribution = distributions.get(key, Fraction(0))
+            split = Fraction(event["ratio"]) if event and not event.get("reason") else Fraction(1)
+            per_new_unit = distribution / split
+            if previous is not None and distribution:
+                previous = float(Fraction(str(previous)) - per_new_unit)
+                if previous <= 0:
+                    if issue == "confirmed_halt":
+                        issue = "missing_quote"
+                    previous = None
             if issue in (None, "missing_open") and previous and abs(bar["close"] / previous - 1) > UNUSUAL_MOVE:
                 jumps.add(key)
                 issue = issue or "anomalous_price_jump"
@@ -198,6 +226,15 @@ def portfolio_panel(projection, *, symbols, prehistory):
             else:
                 previous = None if issue == "missing_event_evidence" else bar["close"]
                 source, age = (day, 0) if previous else (None, None)
+            if distribution:
+                if previous is None or previous <= 0 or (not bar["signal_eligible"] and issue != "confirmed_halt"):
+                    # No rescaling before the gap, no switch of policy for previous decisions.
+                    epoch += 1
+                else:
+                    factor *= 1 + per_new_unit / Fraction(str(previous))
+            if distributions:
+                epochs[key] = epoch
+            factors[key] = factor
             marks[key] = {"source_date": source, "age_observed_days": age, "price": previous, "adjusted_close": None}
     return PortfolioPanel(**vars(raw), marks=marks, flags=flags, events=events, factors=factors,
-                          opening_conflicts=opening_conflicts, jumps=jumps)
+                          opening_conflicts=opening_conflicts, jumps=jumps, income_proof=income, distributions=distributions, income_epochs=epochs)
