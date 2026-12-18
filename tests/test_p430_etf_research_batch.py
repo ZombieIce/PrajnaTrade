@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from cli_helpers import data_report
 from test_v2_etf_research_bridge import operator  # noqa: F401
-from test_v2_native_etf_cycle_plan import synthetic_release
+from test_v2_native_etf_cycle_plan import SESSIONS, synthetic_release
 from test_v2_native_etf_cycles import cycle_args
 from test_v2_native_threshold import FIELDS, bind, define
 from test_v2_observed_discovery import MACOS
@@ -23,14 +23,15 @@ FUNDS = ["511260", "513300", "518880"]
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 
-def _dividend_case(root, capsys):
+def _dividend_case(root, capsys, *, incomplete=False):
     define(root)
-    dates = [date(2025, 9, 15) + timedelta(days=i) for i in range(17)]
+    start = date(2026, 11, 23) if incomplete else date(2025, 9, 15)
+    dates = [start + timedelta(days=i) for i in range(17)]
     days = [d.isoformat() for d in dates if d.weekday() < 5]
     claims = {(s, d, f): {"lower": "09:30:00", "effective_at": d + "T09:30:00+08:00",
                           "kind": "exact", "upper": "09:30:00"}
               for s in FUNDS for d in days[:10] for f in ("etf_open", "suspended")}
-    prices = {(s, d): "8.64" if s == "511260" and d >= "2025-09-23" else "10" for s in FUNDS for d in days}
+    prices = {(s, d): "8.64" if not incomplete and s == "511260" and d >= "2025-09-23" else "10" for s in FUNDS for d in days}
     published, sources = synthetic_release(root, capsys, dates=dates, fields=FIELDS, closes=prices, opens=prices,
                                            claim_overrides=claims)
 
@@ -46,9 +47,9 @@ def _dividend_case(root, capsys):
     return (grant,), invoke(*cycle_args(build["build_id"], grant)), sources
 
 
-def _case(tmp_path, capsys, invoke_native, *, with_dividend=False):
+def _case(tmp_path, capsys, invoke_native, *, with_dividend=False, incomplete=False):
     if with_dividend:
-        request, cycle, sources = _dividend_case(tmp_path, capsys)
+        request, cycle, sources = _dividend_case(tmp_path, capsys, incomplete=incomplete)
     else:
         request, cycle, sources = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
     create_portfolio_package(tmp_path / "PrajnaStrategies", "alpha", FUNDS)
@@ -194,3 +195,58 @@ def test_batch_receipt_rejects_wrong_evidence_or_return_basis():
     for wrong in ({"dividend_evidence_id": "0" * 64}, {"return_basis": "gross_cash_distribution_total_return"}):
         with pytest.raises(batch.BatchError, match="exact planned return basis"):
             batch._verified_return_basis({**report, "execution_policy": {**report["execution_policy"], **wrong}}, support)
+
+
+@pytest.mark.isolation
+@MACOS
+def test_incomplete_reviewed_batch_compares_with_native_singles_but_not_price_only(tmp_path, capsys, operator):  # noqa: F811
+    call, rows, cycle, grant, allowed = _case(tmp_path, capsys, operator, with_dividend=True, incomplete=True)
+    dividend = ("--dividends", "reviewed")
+    reviewed = call(*dividend, rows=rows[:1])
+    assert reviewed["return_basis"] == "unadjusted_price_only" and reviewed["dividend_evidence_id"]
+    call(*dividend, "--preview-id", reviewed["batch_id"], rows=rows[:1], allowed=allowed)
+    anchor = ("--name", cycle["name"], "--research-grant", grant)
+    single = ("--strategy", "alpha", "--warmup", str(len(cycle["warmup"])))
+
+    def etf(verb, *args, opens=(), code=0):
+        return operator("etf", verb, *anchor, *args, allowed=set(opens), code=code, program="prajna-discovery")
+
+    for name, flags in (("single-incomplete", dividend), ("single-price", ())):
+        plan = etf("preview", *single, *flags)
+        actual = etf("run", *single, *flags, "--preview-id", plan["preview_id"], "--run", name, opens=allowed)
+        assert actual["execution_policy"]["return_basis"] == "unadjusted_price_only"
+    frozen = ("--cycle", cycle["cycle_id"], "--run", "monthly")
+    matching = etf("compare", *frozen, "single-incomplete")
+    assert matching["status"] == "completed"
+    assert all(t[key]["metrics"]["total_return"] is None for t in matching["trials"]
+               for key in ("candidate", "benchmark", "buy_hold"))
+    assert etf("compare", *frozen, "single-price", code=2)["status"] == "blocked"
+
+
+def test_batch_blocks_real_grant_before_source_headers_and_parses_matrix_first(tmp_path, capsys, monkeypatch):
+    from prajna_core.data import etf_research_builds
+    from prajna_core.discovery import main
+
+    request, cycle, _ = bind(tmp_path, capsys, lambda *a: data_report(tmp_path, capsys, *a))
+    calls = []
+
+    def pretend_real(*args, **kwargs):
+        calls.append("authenticated_owner_grant")
+        return {"data_kind": "real"}  # All on-disk fixtures remain synthetic. Do not link to real source evidence.
+
+    def no_source(*args, **kwargs):
+        pytest.fail("Batch tried to open source headers with a non-synthetic grant")
+
+    monkeypatch.setattr(etf_research_builds, "permitted", pretend_real)
+    monkeypatch.setattr(etf_research_builds, "read_field_handoff_headers", no_source)
+    route = ["etf", "--workspace", str(tmp_path), "batch", "--batch", "source-check", "--matrix"]
+    assert main([*route, "[{}]"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+    assert not calls
+    rows = json.dumps([{"run": "ok", "strategy": "alpha", "parameters": {}}])
+    assert main([*route, rows, "--name", cycle["name"], "--cycle", cycle["cycle_id"],
+                 "--research-grant", request[-1]]) == 2
+    assert main([*route, rows]) == 2
+    assert len(calls) == 2
+    assert all("status" in json.loads(line) and SESSIONS[-1] not in line
+               for line in capsys.readouterr().out.splitlines())

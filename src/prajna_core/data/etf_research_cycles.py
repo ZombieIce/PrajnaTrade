@@ -599,9 +599,8 @@ class NativeETFDiscovery:
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
                          portfolio=False):
     _check_name(name)
-    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
-    if access.grant["data_kind"] == "real" and allow_real_prices is not True:
-        raise ResearchBuildError("This consumer does not support personal ETF price exploration")
+    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio,
+                                       required_data_kind=None if allow_real_prices is True else "synthetic")
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.

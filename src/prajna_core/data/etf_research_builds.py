@@ -264,8 +264,10 @@ class ETFResearchAccess:
         return values
 
 
-def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False):
+def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False, required_data_kind=None):
     grant = permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
+    if required_data_kind is not None and grant["data_kind"] != required_data_kind:
+        raise ResearchBuildError("This research consumer does not support the authorized data kind")
 
     def authority():
         if permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio) != grant:

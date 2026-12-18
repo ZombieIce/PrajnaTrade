@@ -377,11 +377,10 @@ def _recover(roots, args):
         previous = frozenset(previous_portfolio_owners(roots))
         for key in discovery_grants(roots, _FIELDS, symbols=args.symbols, key=args.research_grant):
             try:
-                access = authorize_research_access(roots, key, portfolio=True)
+                access = authorize_research_access(roots, key, portfolio=True,
+                                                   required_data_kind="synthetic" if args.action == "batch" else None)
             except (ResearchBuildError, ETFHandoffError, FieldEvidencePermissionError):
                 failed_source = True
-                continue
-            if args.action == "batch" and access.grant["data_kind"] != "synthetic":
                 continue
             checked_grant = True
             owner = access.grant["workspace_ref"]
@@ -448,16 +447,19 @@ def dispatch(args):
     from prajna_core.data.etf_research_grants import IncompleteGrantRecord
 
     try:
-        roots = resolve_workspace(args.workspace)
-        continuing = _recover(roots, args)
         if args.action == "batch":
-            from prajna_core.data.etf_research_batch import BatchError
+            from prajna_core.data.etf_research_batch import BatchError, parse_matrix
             from prajna_core.data.etf_research_batch import dispatch as dispatch_batch
 
             try:
-                return dispatch_batch(roots, args)
+                matrix = parse_matrix(args)
+                roots = resolve_workspace(args.workspace)
+                _recover(roots, args)
+                return dispatch_batch(roots, args, matrix)
             except BatchError as error:
                 raise TrialError(str(error)) from None
+        roots = resolve_workspace(args.workspace)
+        continuing = _recover(roots, args)
         if args.action in ("resume", "compare"):
             return _deliver(roots, args, args.name, args.cycle)
         if args.warmup is None:

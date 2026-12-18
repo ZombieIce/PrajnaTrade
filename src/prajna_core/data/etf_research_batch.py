@@ -3,24 +3,17 @@
 import json
 import re
 from contextlib import ExitStack
-from importlib.metadata import distributions
 from pathlib import Path
-from sysconfig import get_path
 
 from prajna_core.contracts.schema import canonical_json, digest, number
+from prajna_core.data import etf_portfolio
 from prajna_core.data import etf_research_reports as reports
 from prajna_core.data.etf_events import share_events
 from prajna_core.data.etf_income import PRICE_RETURN_BASIS, income_return_basis, reviewed_income
-from prajna_core.data.etf_portfolio import portfolio_batch
 from prajna_core.data.etf_research_cycles import native_etf_discovery
 from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
 from prajna_core.data.etf_threshold_reports import require_fresh
-from prajna_core.registry.compute import (
-    _contents,
-    _runtime,
-    _workspace_stack,
-    prepare_environment,
-)
+from prajna_core.registry.compute import installed_strategy_runtime_identity, prepare_environment
 from prajna_core.registry.packages import load_package, strategies_root
 from prajna_core.registry.portfolio import portfolio_options, validate_allocation
 from prajna_core.registry.runner import IsolationUnavailable
@@ -44,7 +37,8 @@ def _unique(pairs):
     return fields
 
 
-def _matrix(args):
+def parse_matrix(args):
+    """Check the exact ordered request before any study or source lookup."""
     if not _NAME.fullmatch(args.batch) or len(args.matrix) > 128 * 1024:
         raise BatchError("Use a short batch name and a bounded ETF matrix.")
     if (args.resume and args.preview_id is None
@@ -67,30 +61,10 @@ def _matrix(args):
 
 
 def _runtime_pin():
-    # Hash recorded installed files, not the working tree or a possibly stale wheel-name.
-    root = {str(Path(get_path(key)).resolve()) for key in ("platlib", "purelib")}
-    candidates = [d for d in distributions(path=sorted(root)) if d.name == "prajnatrade"]
-    if len(candidates) != 1:
-        raise BatchError("Use the noneditable installed PrajnaTrade runtime.")
-    stack = {**_workspace_stack(), "prajnatrade": candidates[0]}
-    files = {}
-    for name, installed in stack.items():
-        if not installed.files or not installed.read_text("RECORD"):
-            raise BatchError("Use the noneditable installed PrajnaTrade runtime.")
-        for file in installed.files:
-            if (file.is_absolute() or ".." in file.parts or "__pycache__" in file.parts
-                    or file.suffix in (".pyc", ".pth")
-                    or file.name in {"RECORD", "INSTALLER", "REQUESTED", "direct_url.json", "uv_cache.json"}):
-                continue
-            path = Path(installed.locate_file(file))
-            if path.resolve() != path or not path.is_file():
-                raise BatchError("The installed ETF runtime could not be verified.")
-            files[f"{name}/{file.as_posix()}"] = path
-    if (files.get("prajnatrade/prajna_core/data/etf_research_batch.py") != Path(__file__).resolve()
-            or "prajnatrade/prajna_core/data/etf_portfolio.py" not in files):
-        raise BatchError("Use the noneditable installed PrajnaTrade runtime.")
-    return digest({"interpreter": _runtime(), "engine": _contents(files),
-                   "versions": {name: item.version for name, item in stack.items()}})
+    return installed_strategy_runtime_identity({
+        "prajna_core/data/etf_research_batch.py": Path(__file__),
+        "prajna_core/data/etf_portfolio.py": Path(etf_portfolio.__file__),
+    })
 
 
 def _variants(roots, rows, symbols, warmup):
@@ -204,7 +178,7 @@ def _execute(roots, args, view, selection, binding, common, requests, batch_id):
                 projection["share_events"] = common["share_events"]
                 if evidence is not None:
                     projection["dividend_evidence"] = evidence
-                run = stack.enter_context(portfolio_batch(projection, checkpoint=view.checkpoint))
+                run = stack.enter_context(etf_portfolio.portfolio_batch(projection, checkpoint=view.checkpoint))
             launches += 1
             try:
                 report = run(package, item["parameters"], options=item["options"], score_start=common["score_start"],
@@ -224,8 +198,7 @@ def _execute(roots, args, view, selection, binding, common, requests, batch_id):
     return results
 
 
-def dispatch(roots, args):
-    rows = _matrix(args)
+def dispatch(roots, args, rows):
     with native_etf_discovery(roots, args.name, args.cycle, args.research_grant, portfolio=True) as view:
         meta = view.metadata
         days = meta["warmup"] + meta["dev_calendar"]
@@ -234,8 +207,10 @@ def dispatch(roots, args):
         evidence = reviewed_income(symbols, days) if args.dividends == "reviewed" else None
         return_basis = income_return_basis(evidence)
         limitations = ["not_confirmed_fills", "no_open_status_proof"]
-        if return_basis == PRICE_RETURN_BASIS:
-            limitations = ["price_return_only", "no_dividends" if evidence is None else "dividend_coverage_incomplete", *limitations]
+        if evidence is None:
+            limitations[:0] = ["price_return_only", "no_dividends"]
+        elif return_basis == PRICE_RETURN_BASIS:
+            limitations += ["price_return_only", "dividend_coverage_incomplete"]
         binding = {"cycle_id": meta["cycle_id"], "grant_id": args.research_grant,
                    "evidence_id": view.evidence(**selection)["evidence_id"],
                    "version_id": meta["version_id"], "snapshot": meta["dev_snapshot_id"]}
