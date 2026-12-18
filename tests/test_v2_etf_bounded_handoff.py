@@ -13,7 +13,11 @@ from test_workspace_setup import platform as platform
 
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.etf_prepare import prepare_etf_discovery
-from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+from prajna_core.data.market_versions import (
+    archive_pack_receipt,
+    read_daily_version_header,
+    read_pack_receipt,
+)
 from prajna_core.workspace.roots import resolve_workspace
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
@@ -26,8 +30,9 @@ FIELDS = ("etf_close", "etf_open", "suspended")
 def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archives(
         tmp_path, capsys, transfers, operator, monkeypatch, platform, isolated):
     from test_v2_etf_builds import no_payload
+    from test_v2_etf_grant_upgrade import upgrade
     from test_v2_factor_fixed import record_workspace
-    from test_workspace_setup import initialize
+    from test_workspace_setup import initialize, publish_skills
 
     assert initialize(tmp_path, platform).returncode == 0
     roots = resolve_workspace(tmp_path)
@@ -88,6 +93,9 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
     derive = ("init-packs", "--derive-etf-date-view", *parents, *params)
     planned = operator(*derive, "--preview", allowed=set())
     operator("init-packs", "--derive-etf-date-view", parents[0], "a" * 64, *params, "--preview", code=2)
+    malformed = archive_pack_receipt(roots.data, {"scope": "etf_field_evidence_handoff_v1", "plan": []})
+    bad = operator("init-packs", "--derive-etf-date-view", parents[0], malformed, *params, "--preview", code=2)
+    assert malformed in bad["error"] and str(tmp_path) not in bad["error"]
     original_path = object_path("pack_receipts", parents[1])
     original_path.write_bytes(b"invalid parent publication")
     operator(*derive, "--execute", "--confirm-private-archive", planned["plan_id"], code=2)
@@ -114,6 +122,14 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
     grant = operator(*issue(id), *query_scope(basket, cutoff), allowed=set())["grant_id"]
     permission = ("--research-grant", grant)
     operator("build-daily", *permission, *query_scope(basket, cutoff), code=2)
+    old_history_read = ("etf-history", "--offline", "--personal-research", "--version", id, "--symbols", *basket,
+                        "--start", first, "--end", cutoff)
+    operator(*old_history_read, code=2)
+    legacy = ("build-daily", *query_scope(basket, cutoff), "--etf-handoff-version", id, "--purpose", "review",
+              "--expect-data-kind", "real", "--archive-reference", PERSONAL_ARCHIVE, "--grant-symbols", *basket,
+              "--grant-start", first, "--grant-end", cutoff, "--grant-fields", *FIELDS,
+              "--grant-as-of", cutoff + "T15:31:00+08:00")
+    operator(*legacy, code=2)
     build = operator("build-daily", "--cycle-reference", *permission, *query_scope(basket, cutoff),
                      allowed=set(), metadata_writes=("daily_builds",))
     operator("cycle-daily", "--name", "wrong", "--build", build["build_id"], "--warmup", "0", *permission, code=2)
@@ -143,3 +159,22 @@ def test_installed_bounded_handoff_inherits_original_cut_without_dirtying_archiv
     assert len(transfers) == len(basket)
     assert {id: object_path("pack_receipts", id).read_bytes() for id in parents} == source_receipts
     assert {group: sorted((lake / group).glob("*/*")) for group in native} == original_objects
+
+    # The current installation can authenticate an exact unchanged historical
+    # view after a genuine upgrade without issuing a new grant or opening prices.
+    upgrade(tmp_path, publish_skills(platform, "prajna-validation", "prajna-shadow"))
+    assert operator(*reopen, *params, allowed=set()) == applied
+    operator(*derive, "--execute", "--confirm-private-archive", planned["plan_id"], code=2)
+    resume = ("etf", "resume", "--name", "expanded", "--cycle", extended["cycle_id"], *permission)
+    if isolated:
+        assert operator(*resume, "--run", "bounded", program="prajna-discovery", allowed=set()) == completed
+    else:
+        assert operator(*resume, program="prajna-discovery", allowed=set())["cycle_id"] == extended["cycle_id"]
+    active = roots.state_path
+    old = active.read_bytes()
+    unbound = json.loads(old)
+    del unbound["previous_state_sha256"]
+    active.write_text(json.dumps(unbound))
+    operator(*reopen, *params, code=2)
+    operator(*resume, program="prajna-discovery", code=2)
+    active.write_bytes(old)

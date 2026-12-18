@@ -9,7 +9,7 @@ from prajna_core.contracts.schema import digest
 from prajna_core.data.daily_builds import daily_selection, read_build_manifest
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_evidence_refs import evidence_deadline
-from prajna_core.data.etf_handoff import read_field_handoff_headers
+from prajna_core.data.etf_handoff import check_date_view_owner, read_field_handoff_headers
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, scoped_sessions
 from prajna_core.data.etf_research_grants import (
     ResearchBuildError,
@@ -217,6 +217,8 @@ class ETFResearchAccess:
         if permitted(self.roots, self.key, source_deadline=self.deadline,
                      consumer_deadline=self.consumer_deadline, portfolio=self.portfolio) != self.grant:
             raise ResearchBuildError("ETF research authorization changed")
+        if view := self.stored["plan"].get("date_view"):
+            check_date_view_owner(self.roots, view["owner"])
         if self.boundary_authority is not None:
             self.boundary_authority.checkpoint()
 

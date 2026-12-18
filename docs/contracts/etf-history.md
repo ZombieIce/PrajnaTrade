@@ -104,6 +104,12 @@ payload and issue zero requests. They neither reverify the complete archive
 bytes today nor rewrite or copy the original archive. Loss or disagreement
 in parent evidence is an error, not a new download or a legacy replay.
 
+A formal upgrade in the same workspace can reopen the exact old view when
+the predecessor chain proves its owner. Missing or altered lineage and other
+workspaces cannot reopen it. New views are always published by the current
+owner; a pre-upgrade preview is not approval for a new publication.
+Legacy full-history and review readers do not accept date-view IDs.
+
 This owner-bound view is not a grant. Authorize only its permitted
 `etf_open`, `etf_close` and `suspended` fields for historical Discovery;
 use a reference-only Build and explicitly inherit the original freeze
