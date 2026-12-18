@@ -10,6 +10,27 @@ _COMMON = ("scope", "data_kind", "version_id", "cycle_id", "frozen_id", "symbols
 _ACCOUNTS = ("candidate", "benchmark", "buy_hold")
 
 
+class IncompatibleTrials(ValueError):
+    """Safe operator wording: labels only, never recorded values or private paths."""
+
+
+def _incompatible(expected, observed, *, policy=False):
+    names = (
+        ("execution_policy", "return basis or execution policy"),
+        ("execution_basis", "execution basis"),
+        ("benchmark_members", "control membership"),
+    ) if policy else (
+        ("version_id", "data version"),
+        ("dev_calendar", "scoring sessions"),
+        ("score_start", "scoring start"),
+        ("options", "costs or capital assumptions"),
+        ("cycle_id", "frozen study"),
+    )
+    differences = [label for field, label in names if expected.get(field) != observed.get(field)]
+    detail = ", ".join(differences) or "other frozen evidence or controls"
+    return IncompatibleTrials("ETF trials are not comparable: " + detail)
+
+
 def _summary(report):
     row = {k: report[k] for k in ("run_name", "label", "strategy_id", "parameters", "research_identity", "status")}
     row.update(validation_overlap_status=report.get("validation_overlap_status", "unknown"),
@@ -33,10 +54,21 @@ def _summary(report):
     return row
 
 
-def compare_trials(reports):
+def compare_trials(reports, *, robustness=False, frozen_scoring=None):
     """No cross-version ranking, survivor filtering, or reinterpretation of old fees."""
     common, policy, names, trials = None, None, set(), []
+    if robustness:
+        from prajna_core.data.etf_robustness import describe, describe_trial
+
+        observations = []
     for report in reports:
+        if robustness and frozen_scoring is not None and (
+            not report["dev_calendar"] or report["score_start"] != report["dev_calendar"][0]
+            or len(report["warmup"]) < frozen_scoring["warmup_sessions"]
+            or report["warmup"] + report["dev_calendar"] != frozen_scoring["calendar"]
+            or any(report[key] != frozen_scoring[key] for key in ("version_id", "data_kind", "frozen_id"))
+        ):
+            raise IncompatibleTrials("ETF receipt does not match the active frozen Development scope")
         basis = {key: report[key] for key in _COMMON}
         # Old trials can still be reopened and compared together, but have
         # no proof of which share events (if any) were applied.
@@ -44,20 +76,33 @@ def compare_trials(reports):
         if common is None:
             common = basis
         if report["run_name"] in names or common != basis:
+            if robustness:
+                if report["run_name"] in names:
+                    raise IncompatibleTrials("Name distinct saved trials to compare")
+                raise _incompatible(common, basis)
             raise ValueError("Compare distinct runs with matching frozen inputs, costs and controls")
         names.add(report["run_name"])
         if report["status"] != "failed":
             rules = {key: report[key] for key in ("execution_basis", "execution_policy", "benchmark_members")}
             if policy is not None and policy != rules:
+                if robustness:
+                    raise _incompatible(policy, rules, policy=True)
                 raise ValueError("Different ETF pricing assumptions or controls")
             policy = rules
-        trials.append(_summary(report))
+        row = _summary(report)
+        trials.append(row)
+        if robustness:
+            observations.append(describe_trial(row, report))
     if len(trials) < 2:
         raise ValueError("Compare at least two trials")
-    return {
+    comparison = {
         **common, **(policy or {}), "trials": trials, "formal_validation_eligible": False, "shadow_eligible": False,
         "status": "completed" if all(t["status"] == "completed" for t in trials) else "partial",
     }
+
+    if robustness:
+        comparison["parameter_robustness"] = describe(comparison, observations)
+    return comparison
 
 
 def trial_path(roots, cycle, name):

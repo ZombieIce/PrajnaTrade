@@ -153,6 +153,84 @@ def _trial_view(trial, columns):
             + (_meta(excess) if excess else "") + "</section>")
 
 
+def _robustness_periods(trial):
+    annual_rows, rolling_rows = [], []
+    for key, account in _ACCOUNTS:
+        if key not in trial.get("accounts", {}):
+            continue
+        periods = trial["accounts"][key]
+        annual_rows.extend(
+            (account, _text(row["year"]), _text(row["start"]), _text(row["through"]),
+             _text("Edge year" if row["coverage"] == "edge_year" else "Interior span"),
+             _number(row["return"], True), _text(row["reason"]) if row["reason"] else "—")
+            for row in periods["annual"]
+        )
+        for window in periods["rolling"]:
+            count = _text(window["window_sessions"])
+            if not window["observations"]:
+                rolling_rows.append((account, count, "—", "—", _MISSING, "Insufficient scored sessions"))
+            else:
+                rolling_rows.extend(
+                    (account, count, _text(row["start"]), _text(row["through"]),
+                     _number(row["return"], True), _text(row["reason"]) if row["reason"] else "—")
+                    for row in window["observations"]
+                )
+    label = f'<h3>{_text(trial["run_name"])}</h3>'
+    if not annual_rows and not rolling_rows:
+        return label + f'<p>Result: {_text(trial["status"])}; {_text(trial.get("reason"))}.</p>'
+    return (
+        label + "<h4>Annual returns (not annualized)</h4>"
+        + _table(("Account", "Year", "From", "Through", "Coverage", "Return", "Unavailable reason"), annual_rows)
+        + "<h4>20/60/120-session rolling returns at scored month ends</h4>"
+        + _table(("Account", "Sessions", "From", "Through", "Return", "Unavailable reason"), rolling_rows)
+    )
+
+
+def _robustness_grid(robustness):
+    measures = (
+        ("return", "Return", True), ("max_drawdown", "Maximum drawdown", True),
+        ("turnover", "Turnover", True), ("fees", "Commission (CNY)", False), ("slippage", "Slippage (CNY)", False),
+    )
+    rows = []
+    for number, family in enumerate(robustness["families"], start=1):
+        definition = family["definition"]
+        name = f'{number}. {_text(definition["strategy_id"])} ({_text(definition["template"])})'
+        rows.extend(
+            (name, _text(cell["window"]), _text(cell["frequency"]),
+             "Not observed" if cell["status"] == "not_observed" else _text(cell["status"]),
+             _members(cell["runs"]),
+             *(_number((cell["outcomes"] or {}).get(key), pct) for key, _, pct in measures))
+            for cell in family["cells"]
+        )
+    grid = _table(("Recorded family", "Window", "Frequency", "Result", "Named runs",
+                   *(label for _, label, _ in measures)), rows) if rows else "<p>No classified configurations.</p>"
+    ungrouped = robustness["ungrouped"]
+    if ungrouped:
+        grid += "<p>Outside the parameter grid: " + ", ".join(
+            f'{_text(row["run_name"])} ({_text(row["reason"])})' for row in ungrouped
+        ) + ".</p>"
+    return ("<h3>Parameter coverage</h3>" + grid
+            + "<p>Not observed means not included in this comparison. Parameter-only effects are unavailable: "
+              "the exact strategy worker runtime cannot be verified from saved receipts.</p>")
+
+
+def _robustness_view(robustness):
+    scoring = robustness["scoring"]
+    return (
+        '<section><h2>Recorded parameter robustness</h2>'
+        + _meta((
+            ("Scored calendar", f'{_text(scoring["start"])} to {_text(scoring["through"])} '
+                                f'({_text(scoring["sessions"])} sessions)'),
+            ("Compute-only warmup sessions", _text(scoring["compute_only_warmup_sessions"])),
+            ("Verified return basis", _text(robustness["return_basis"])),
+        ))
+        + "<p>Descriptive Discovery results, not rankings or a strategy recommendation.</p>"
+        + _robustness_grid(robustness)
+        + "".join(_robustness_periods(trial) for trial in robustness["observed_trials"])
+        + "</section>"
+    )
+
+
 def render(report, *, comparison):
     """Render an allowlisted operator view; do not embed the source JSON."""
     if (report["scope"] != "development" or report["data_kind"] not in ("real", "synthetic")
@@ -186,6 +264,8 @@ def render(report, *, comparison):
         detail = "".join(_trial_view(trial, columns) for trial in report["trials"])
         detail += ("<p>Comparison receipts contain summary metrics, not daily NAV. "
                    "Open a named trial to see its recorded chart.</p>")
+        if "parameter_robustness" in report:
+            detail += _robustness_view(report["parameter_robustness"])
     else:
         detail = _trial_view(report, columns) + _nav_chart(report)
     return (

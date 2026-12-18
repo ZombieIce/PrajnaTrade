@@ -8,6 +8,7 @@
 ```sh
 prajna-discovery etf resume --run band --format html
 prajna-discovery etf compare --run band quarterly --format html
+prajna-discovery etf compare --run band quarterly --robustness --format html
 ```
 
 命令输出到 stdout，不自动写文件、不打开网页、不联网。
@@ -29,6 +30,11 @@ prajna-discovery etf compare --run band quarterly --format html
 - 单次续读显示原计分区间、回执净值曲线、候选和两个对照、最大回撤、
   波动率、换手与费用。估值缺口断线，停牌标记等详细证据继续读原 JSON。
   比较显示同版本、同区间、同费用和同对照的摘要及失败项，原摘要没有每日净值。
+- 比较加 `--robustness` 时，HTML 呈现同一结构化分析的参数覆盖、年度分组收益和
+  月末采样的 20/60/120 个计分交易日滚动收益；不启用新扫描。预热不计分，边缘年份不
+  年化，不跨估值缺口，不混用价格收益与现金分配总回报。未观察、失败、重复参数格
+  及不足样本保留原状态；计算环境不能独立核实时不报告参数邻域效果。默认 JSON 保留
+  完整的分析字段和原因。
 - 缺失的回执指标标为 **Not recorded**；不把未知总回报、未记录的 Sharpe、
   归因或周期收益推算为既有结果。若记录有合格的现金分红总回报，单列总回报及
   同组成交的价格贡献；价格研究不能当总回报。
@@ -37,4 +43,4 @@ prajna-discovery etf compare --run band quarterly --format html
   因此它只是当时许可内的私有副本，不等于仍有权继续访问原研究。
 
 安装版合成回归核对净值与已录入的指标、部分与失败、同口径比较、撤销与
-输出前到期、字串转义及默认 JSON 不变。没有用本报告进行真实 M2 验收。
+输出前到期、字串转义、同源参数显示、分红口径冲突及默认 JSON 不变。没有用本报告进行真实 M2 验收。
