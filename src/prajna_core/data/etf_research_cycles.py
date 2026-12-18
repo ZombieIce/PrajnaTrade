@@ -23,6 +23,7 @@ from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_spli
 from prajna_core.data.etf_research_grants import (
     ResearchBuildError,
     grant_expiry,
+    permitted,
     research_grant_lock,
     verify_prior_grant,
 )
@@ -611,11 +612,10 @@ class NativeETFDiscovery:
             "exploration_only": document["exploration_only"],
         }
 
-    def observations(self, **selection):
-        narrowed, document, _, gaps, objects = self._plan(**selection)
-        values = self._access.materialize(objects)
+    def observations(self, *, prepared_events=None, **selection):
+        narrowed, document, admitted, gaps, objects = self._plan(**selection)
         report = self.metadata
-        return {
+        projection = {
             "scope": "native_etf_discovery_projection_v1", "status": "completed",
             "data_kind": report["data_kind"],
             **{key: report[key] for key in ("cycle_id", "frozen_id", "purpose", "build_id", "version_id", "clock")},
@@ -623,22 +623,40 @@ class NativeETFDiscovery:
                for key in ("dev_calendar", "warmup")},
             "exploration_only": document["exploration_only"], "selection": narrowed,
             "formal_validation_eligible": False, "shadow_eligible": False,
-            "observations": sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"])),
             "gaps": gaps,
         }
+        if prepared_events is None:
+            values = self._access.materialize(objects)
+            values.sort(key=lambda item: (item["session"], item["symbol"], item["field"]))
+        else:
+            from prajna_core.data.etf_prepared import observations
+
+            values = observations(self._access, projection, admitted, objects, prepared_events)
+        return {**projection, "observations": values}
 
 
 @contextmanager
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
                          portfolio=False):
     _check_name(name)
-    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
-    if access.grant["data_kind"] == "real" and allow_real_prices is not True:
+    def current_source():
+        return authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
+
+    # Preflight portfolio rights before creating/opening a market lock. The
+    # current source/placement/header proof used for replay is taken in-lock.
+    access = None if portfolio else current_source()
+    grant = (permitted(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=True)
+             if portfolio else access.grant)
+    if grant["data_kind"] == "real" and allow_real_prices is not True:
         raise ResearchBuildError("This consumer does not support personal ETF price exploration")
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
+        if portfolio:
+            access = current_source()
+            if access.grant != grant:
+                raise ResearchBuildError("ETF research authorization changed before opening its cycle")
         access.checkpoint()
         records = native_daily_records(lake, before_read=access.checkpoint)
         record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
