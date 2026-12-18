@@ -79,6 +79,27 @@ class SourceExpired(datetime):
 if os.environ.get("PRAJNA_TEST_SOURCE_EXPIRED") == "before":
     etf_research_grants.datetime = SourceExpired
 
+expire_between = os.environ.get("PRAJNA_TEST_SOURCE_EXPIRED") == "between_candidates"
+revoke_next = os.environ.get("PRAJNA_TEST_REVOKE_AFTER_FIRST")
+if expire_between or revoke_next:
+    from contextlib import redirect_stdout
+    from io import StringIO
+    native_execute = cli.execute_native_etf
+    def advance_after_completed_item(*args, **kwargs):
+        result = native_execute(*args, **kwargs)
+        if result["status"] == "completed" and not advance_after_completed_item.done:
+            advance_after_completed_item.done = True
+            if expire_between:
+                etf_research_grants.datetime = SourceExpired
+            if revoke_next:
+                with redirect_stdout(StringIO()):
+                    if cli.main(["revoke-authorization", "--workspace", os.getcwd(),
+                                 "--authorization-id", revoke_next, "--confirm"]):
+                        raise AssertionError("Synthetic operator revocation was not recorded")
+        return result
+    advance_after_completed_item.done = False
+    cli.execute_native_etf = advance_after_completed_item
+
 if os.environ.get("PRAJNA_TEST_SOURCE_EXPIRED") == "render":
     before_expiry = cli.daily_report_json
     def expire_after_render(result):
@@ -116,12 +137,10 @@ if lease_workspace := os.environ.get("PRAJNA_TEST_LEASE_WORKSPACE"):
 
 def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isolation=False, changed=None, lease=False,
                 program="prajna-validation", unproved=False, dependency_changed=False, source_expired=None,
-                deny_full_report=False, runner=None):
+                deny_full_report=False, revoke_after_first=None, runner=None):
     entry = bin_dir / program
     env = offline_env(root)
-    with (root / "sitecustomize.py").open("a", encoding="utf-8") as hook:
-        hook.write(DENIED_ACCESS_AUDIT)
-        hook.write(_LEASE_AND_RUNTIME_AUDIT)
+    (root / "sitecustomize.py").write_text(DENIED_ACCESS_AUDIT + _LEASE_AND_RUNTIME_AUDIT, encoding="utf-8")
     if unproved:
         env["PRAJNA_TEST_UNPROVEN_DISCOVERY_RUNTIME"] = "1"
     if deny_isolation:
@@ -134,6 +153,8 @@ def _run_validation(root, command, *args, bin_dir, allowed=(), code=0, deny_isol
         env["PRAJNA_TEST_CHANGED_DEPENDENCY"] = "1"
     if source_expired:
         env["PRAJNA_TEST_SOURCE_EXPIRED"] = source_expired
+    if revoke_after_first:
+        env["PRAJNA_TEST_REVOKE_AFTER_FIRST"] = revoke_after_first
     if lease:
         env["PRAJNA_TEST_LEASE_WORKSPACE"] = str(root)
     env.update(PRAJNA_TEST_DENIAL_LAKE=str(root / "PrajnaData" / "market_data"),
@@ -396,8 +417,21 @@ def test_installed_freeze_native_trial_does_not_open_held_out_rows(
     assert _validation(tmp_path, "run", *another, code=3)["status"] == "warning"
     assert _validation(tmp_path, "history", "--candidate", identity)["use_count"] == 1
 
-    # A mixed invalid batch is rejected before the first valid candidate uses
-    # protected data or spends an attempt.
+    # The same approved peer stops at its own live boundary, not at batch
+    # preflight. The settled receipt survives, and no peer use is reserved.
+    for override, stage in (({"source_expired": "between_candidates"}, "candidate_execution"),
+                            ({"deny_isolation": True}, "strategy_preflight")):
+        partial_result = _validation(tmp_path, "run", *inputs, *another, "--acknowledge-overlap", code=3, **override)
+        assert partial_result["status"] == "partial" and partial_result["data_kind"] == "synthetic"
+        assert partial_result["counts"] == {"success": 1, "failed": 1, "not_executed": 0}
+        settled, stopped = partial_result["results"]
+        assert settled["outcome"] == "success" and settled["validation_receipt_id"] == receipt
+        assert stopped["outcome"] == "failed" and stopped["stage"] == stage
+        assert "validation_receipt_id" not in stopped
+    assert _validation(tmp_path, "history", "--candidate", identity)["uses"] == history["uses"]
+
+    # An unapproved batch is rejected before an earlier valid candidate can
+    # use protected data or spend an attempt.
     bad_batch = (*another, "--candidate", identity, "--authorization-id", "never-authorized")
     _validation(tmp_path, "run", *bad_batch, "--acknowledge-overlap", code=2)
     assert _validation(tmp_path, "history", "--candidate", identity)["use_count"] == 1
@@ -632,7 +666,9 @@ def _verify_locked_native_batch(tmp_path, capsys, operator, installed_research_b
     locked.write_bytes(original + b"\n# changed frozen dependency\n")
     locked.chmod(0o400)
     try:
-        rejected = trace.call("reject_tampered_lock", _validation, tmp_path, "run", *pairs,
+        # Keep this exact single-candidate refusal in the private 25-stage
+        # recorder; native batch failure aggregation has its own tests.
+        rejected = trace.call("reject_tampered_lock", _validation, tmp_path, "run", *pairs[:4],
                               "--acknowledge-overlap", code=2)
         assert "Compute environment lock" in rejected["error"]
         assert trace.call("history_before_use", _validation, tmp_path, "history", "--candidate",
@@ -644,9 +680,23 @@ def _verify_locked_native_batch(tmp_path, capsys, operator, installed_research_b
     result = trace.call("run_batch", _validation, tmp_path, "run", *pairs, "--acknowledge-overlap",
                         allowed=allowed | _partitions(tmp_path, acquisitions, expected))
     assert result["status"] == "completed" and result["candidate_count"] == 2
+    assert result["data_kind"] == "synthetic"
+    assert result["counts"] == {"success": 2, "failed": 0, "not_executed": 0}
+    assert [row["outcome"] for row in result["results"]] == ["success", "success"]
     assert [entry["use_number"] for entry in result["results"]] == [1, 2]
     assert result["results"][1]["warnings"][0]["dates"] == expected
     assert trace.call("reuse_batch", _validation, tmp_path, "run", *pairs) == result
+    middle = ("--candidate", candidates[1]["candidate_digest"], "--authorization-id", "selected-middle")
+    assert _validation(tmp_path, "authorize", *middle, "--confirm")["status"] == "authorized"
+    partial_result = _validation(tmp_path, "run", *pairs[:4], *middle, *pairs[4:], code=3,
+                                 revoke_after_first=middle[-1], allowed=())
+    assert partial_result["status"] == "partial" and partial_result["data_kind"] == "synthetic"
+    assert partial_result["counts"] == {"success": 2, "failed": 1, "not_executed": 0}
+    before, denied, after = partial_result["results"]
+    assert [before, after] == result["results"]
+    assert denied["outcome"] == "failed" and denied["stage"] == "candidate_execution"
+    assert "validation_receipt_id" not in denied
+    assert "active operator authorization" in _validation(tmp_path, "run", *middle, code=2)["error"]
     history = trace.call("history_after_use", _validation, tmp_path, "history", "--candidate",
                          candidates[0]["candidate_digest"])
     assert history["recorded_local_candidate_count"] == history["use_count"] == 2

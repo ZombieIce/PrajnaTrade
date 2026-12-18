@@ -73,7 +73,15 @@ reading held-out prices or falling back to ordinary Validation. The legacy
 Validation paths are not changed.
 
 For a batch, repeat paired `--candidate` and `--authorization-id` arguments in
-matching order; all approvals must be valid before the first protected run.
+matching order. Use a distinct approval per item. The command checks every frozen
+identity, data kind, and approval before protected execution; a mixed real and
+synthetic batch is rejected without executing any item. Submit the two kinds separately.
+Execution is independent, not an all-or-nothing transaction. Each item rechecks
+its own current operator and source rights. Expiry, revocation, or isolation
+failure does not undo a settled peer or prevent later eligible items from running.
+Read `data_kind`, `counts`, and each ordered `outcome` (`success`, `failed`, or
+`not_executed`). Preflight rejection exits 2; a batch with any incomplete item
+after preflight exits 3 (`partial` or `blocked`). Only all-success exits 0.
 Use `--acknowledge-overlap` only after the operator reviews the disclosed
 overlap or unknown history coverage. Reusing the same approved use ID on
 retry or reread does not add a use. Revoke an exact approval with

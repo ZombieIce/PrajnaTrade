@@ -215,17 +215,6 @@ def check_native_source(roots, bundle):
         _check_source_pin(operator, bundle)
 
 
-def check_native_use(roots, store, identity, authorization, bundle):
-    """Batch preflight: a finished use needs custody, not an executable runtime."""
-    if store.cached_use_receipt(identity, authorization):
-        with native_report_lease(roots, bundle) as checkpoint:
-            store.require_authorization(identity, authorization)
-            checkpoint()
-    else:
-        check_native_source(roots, bundle)
-        _restore(roots, bundle)
-
-
 def native_result(bundle, package, authorization_id, operator, checkpoint, *, limits=None):
     """Produce only an operator-side report. The restricted worker sees normal daily point-in-time inputs."""
     summary = frozen_summary(bundle)
