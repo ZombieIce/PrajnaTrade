@@ -140,7 +140,12 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [Shadow Live](../.github/skills/prajna-shadow/SKILL.md) | `step` 按受检 Build 推进，`update` 同步或补跑，`report` 查模拟账户 | [历史回放和前向模拟](contracts/observed-shadow.md)分开记账，重复推进须避免重复记账。定时唤醒由外部安排，无券商下单 |
 | [Retro](../.github/skills/prajna-retro/SKILL.md) | 留下研究记录、复盘结论与修订建议 | 复盘 Skill 不会修改已冻结结果或自动扩大研究权限 |
 
-上述能力已有各自适用的入口。个人三 ETF 研究期间的 70/30 切分只划定数据边界，不代表已在后 30% 完成验证或已经开始前向跟踪。
+#417 的原生 ETF 组合复用 `prajna-validation freeze / run / history / report`：
+按原始 Discovery 回执冻结已选策略、计算依赖、原数据版本和原切分；留出读取需单独授权，冻结不打开留出。
+旧升级仅能恢复 Discovery 时，不能据此放宽验证的工作区权限或原安装运行时校验。
+普通路径按 L3 披露开盘价代理，只核算价格收益；严格缺证直接拒绝。已选分红证据的 Discovery 回执（包括因缺证退回价格收益的回执）仍可原样复读或生成本机 HTML，不得作为这条 Validation 路径的新候选。
+原生 ETF 批量提交仅接受同一数据类型，为每项绑定独立批准；先核对全部冻结身份和批准，拒绝混合真实与合成候选，再逐项复核权限并执行。运行期某项失败不回滚其他已结算结果，也不阻止后续合格项。摘要区分数据类型与逐项成功、失败、未执行；部分完成不算全批通过。
+当前逐项批量边界已有合成轻测，完整安装版隔离合成复验待完成。实际样本外验证和 M2 仍待用户裁决。
 
 ## 8. 安装、旧版兼容和工程保障
 
@@ -170,3 +175,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 本机报告与参数稳健性 | 同口径命名回执可另呈离线 HTML，并按需显示年度、滚动收益和参数覆盖；不改变许可、原切分或收益口径。仅合成工程验证，真实 M2 另验。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 原生 ETF 样本外验证 | 保留原冻结边界、显式授权、严格缺证及用量回执；同类候选按独立批准批量执行，已有合成轻测，当前安装版隔离合成复验待完成。兼容 Discovery 的分红和本机报告，Validation 不复用 Discovery 的分区头快路；未读取真实留出，不代表 M2 通过。 |

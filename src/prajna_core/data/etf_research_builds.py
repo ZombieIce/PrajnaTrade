@@ -259,13 +259,21 @@ class ETFResearchAccess:
     def eligible_objects(self, admitted):
         return _selected_objects(admitted, self.headers, self.receipts)
 
-    def materialize(self, objects):
-        self.checkpoint()
-        values = _read_cells(
-            self.roots.data, objects, self.checkpoint, self.grant["data_kind"],
-            discovery_cached_header=self.portfolio and self.grant["purpose"] == "historical_discovery",
-        )
-        self.checkpoint()
+    def materialize(self, objects, *, operator_checkpoint=None):
+        checkpoint = self.checkpoint
+        if operator_checkpoint is not None:
+            def checkpoint():
+                operator_checkpoint()
+                self.checkpoint()
+
+        # #432 applies only to Discovery. Operator reads must keep both
+        # independent authority checks even if a header is already indexed.
+        discovery_cached_header = (operator_checkpoint is None and self.portfolio
+                                   and self.grant["purpose"] == "historical_discovery")
+        checkpoint()
+        values = _read_cells(self.roots.data, objects, checkpoint, self.grant["data_kind"],
+                             discovery_cached_header=discovery_cached_header)
+        checkpoint()
         return values
 
 

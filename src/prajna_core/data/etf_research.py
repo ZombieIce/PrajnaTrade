@@ -199,6 +199,15 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
     from prajna_core.registry.compute import prepare_environment
     from prajna_core.registry.portfolio import create_portfolio_package
     from prajna_core.registry.runner import IsolationUnavailable
+    from prajna_core.workspace.installed_runtime import validation_runtime_pin
+
+    def runtime_evidence():
+        try:
+            return validation_runtime_pin(roots, projection["data_kind"])
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            # Discovery may still run, but cannot claim this installed
+            # runtime is proven for promotion to protected Validation.
+            return None
 
     if args.template:
         package = create_portfolio_package(roots.strategies, args.strategy, plan["symbols"],
@@ -208,9 +217,13 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
     try:
         if "requirements.txt" in package.sources:
             package, _ = prepare_environment(roots.root, package)
-        return run_portfolio(projection, package, plan["parameters"], options=plan["options"],
-                             score_start=plan["score_start"], checkpoint=checkpoint,
-                             include_cash=plan["benchmark_includes_cash"])
+        original_runtime = runtime_evidence() if "dividend_evidence" not in projection else None
+        result = run_portfolio(projection, package, plan["parameters"], options=plan["options"],
+                               score_start=plan["score_start"], checkpoint=checkpoint,
+                               include_cash=plan["benchmark_includes_cash"])
+        if original_runtime is not None and result["status"] == "completed" and runtime_evidence() == original_runtime:
+            result["validation_runtime_sha256"] = digest(original_runtime)
+        return result
     except (ValueError, ArithmeticError) as error:
         # Never persist worker output, arbitrary exception text or an expired grant.
         checkpoint()

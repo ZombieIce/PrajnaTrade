@@ -85,6 +85,15 @@ def test_installed_income_receipts_render_and_compare_without_crossing_basis(
     assert reviewed["score_start"] == price["score_start"]
     assert json_etf("resume", "--run", "reviewed", recover=True) == reviewed
     assert json_etf("resume", "--run", "price", "--format", "json") == price
+    assert "validation_runtime_sha256" not in reviewed
+    rejected = raw_operator("freeze", "--strategy", "compat", "--run", "reviewed",
+                            "--etf-cycle", cycle["cycle_id"], "--research-grant", grant,
+                            allowed=set(), program="prajna-validation")
+    assert rejected.returncode == 2, rejected.stderr or rejected.stdout
+    outcome = json.loads(rejected.stdout)
+    assert outcome["status"] == "error" and outcome["stage"] == "freeze"
+    assert "reviewed dividend evidence needs separate Validation support" in outcome["error"]
+    assert not {"candidate_digest", "authorization_id", "scoring_sessions"} & outcome.keys()
 
     rendered = etf("resume", "--run", "reviewed", "--format", "html", recover=True)
     assert rendered.returncode == 0, rendered.stderr or rendered.stdout

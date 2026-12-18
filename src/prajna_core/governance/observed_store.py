@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from prajna_core.adapters import legacy_v1
 from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
@@ -31,6 +32,16 @@ def _warnings(bundle, uses):
     return warnings
 
 
+def _use_counts(summary, uses):
+    lineage = summary["runtime_identity"].get("history_lineage")
+    if lineage is None:
+        return {"use_count": len(uses)}
+    return {
+        "history_lineage": lineage, "use_count": len(uses) if lineage == "known" else None,
+        "recorded_local_use_count": len(uses),
+        "recorded_local_candidate_count": len({use["candidate_digest"] for use in uses}),
+    }
+
 class ObservedStore:
     def __init__(self, data: Path):
         root = data.resolve(strict=True) / "trusted_store"
@@ -48,6 +59,12 @@ class ObservedStore:
                 CREATE TABLE IF NOT EXISTS frozen (
                     candidate_digest TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, bundle TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS operator_authorizations (
+                    authorization_id TEXT PRIMARY KEY, candidate_digest TEXT NOT NULL REFERENCES frozen(candidate_digest)
+                );
+                CREATE TABLE IF NOT EXISTS authorization_revocations (
+                    authorization_id TEXT PRIMARY KEY REFERENCES operator_authorizations(authorization_id)
+                );
                 CREATE TABLE IF NOT EXISTS uses (
                     authorization_id TEXT PRIMARY KEY,
                     candidate_digest TEXT NOT NULL REFERENCES frozen(candidate_digest),
@@ -57,6 +74,10 @@ class ObservedStore:
                     authorization_id TEXT PRIMARY KEY REFERENCES uses(authorization_id),
                     receipt_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS use_events (
+                    authorization_id TEXT NOT NULL REFERENCES uses(authorization_id),
+                    event TEXT NOT NULL, recorded_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS releases (
                     release_id TEXT PRIMARY KEY,
                     candidate_digest TEXT UNIQUE NOT NULL REFERENCES frozen(candidate_digest),
@@ -64,11 +85,16 @@ class ObservedStore:
                     admission_id TEXT UNIQUE NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL
                 );
             """)
-            for table in ("frozen", "uses", "reports", "releases"):
+            for table in ("frozen", "uses", "reports", "releases", "operator_authorizations",
+                          "authorization_revocations", "use_events"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
                                   BEGIN SELECT RAISE(ABORT, 'Immutable Validation record'); END;""")
+
+    def serialized_use(self):
+        """Cross-process boundary shared by operator replay, disclosure and revocation."""
+        return legacy_v1.writer_lock(self.path.parent)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -104,6 +130,56 @@ class ObservedStore:
             raise ValueError("Frozen candidate failed its identity check")
         return bundle
 
+    def authorize(self, identity, authorization_id, *, confirm):
+        """Record an explicit operator decision for one exact native candidate/use."""
+        text(authorization_id, "authorization_id")
+        if confirm is not True:
+            raise ValueError("Explicit operator authorization required: --confirm")
+        if "native_split" not in self.bundle(identity):
+            raise ValueError("Use the original operator authorization procedure for this candidate")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM uses WHERE authorization_id = ? AND candidate_digest <> ?",
+                          (authorization_id, identity)).fetchone():
+                raise ValueError("Authorization already used for another frozen candidate")
+            db.execute("INSERT OR IGNORE INTO operator_authorizations VALUES (?, ?)", (authorization_id, identity))
+            self._require_authorization(db, identity, authorization_id)
+        return {"status": "authorized", "candidate_digest": identity, "authorization_id": authorization_id}
+
+    def revoke_authorization(self, authorization_id, *, confirm):
+        text(authorization_id, "authorization_id")
+        if confirm is not True:
+            raise ValueError("Explicit operator revocation required: --confirm")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM operator_authorizations WHERE authorization_id = ?",
+                              (authorization_id,)).fetchone():
+                raise ValueError("Unknown ETF Validation authorization")
+            db.execute("INSERT OR IGNORE INTO authorization_revocations VALUES (?)", (authorization_id,))
+        return {"status": "revoked", "authorization_id": authorization_id}
+
+    @staticmethod
+    def _require_authorization(db, identity, authorization_id):
+        row = db.execute("""
+            SELECT candidate_digest FROM operator_authorizations LEFT JOIN authorization_revocations USING(authorization_id)
+            WHERE authorization_id = ? AND authorization_revocations.authorization_id IS NULL
+        """, (authorization_id,)).fetchone()
+        if row != (identity,):
+            raise ValueError("An active operator authorization for this exact ETF candidate is required")
+
+    def require_authorization(self, identity, authorization_id):
+        with closing(self.connect()) as db:
+            self._require_authorization(db, identity, authorization_id)
+
+    def record_attempt(self, identity, authorization_id, outcome):
+        if outcome not in ("started", "failed"):
+            raise ValueError("Unknown ETF Validation attempt outcome")
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_authorization(db, identity, authorization_id)
+            db.execute("INSERT INTO use_events VALUES (?, ?, ?)",
+                       (authorization_id, outcome, datetime.now(UTC).isoformat()))
+
     def _uses(self, db, summary):
         """Only the selected strategy's operator records; no market or report payloads."""
         rows = db.execute("""
@@ -111,10 +187,10 @@ class ObservedStore:
                    r.receipt_id, json_extract(r.payload, '$.status')
             FROM uses u JOIN frozen f USING(candidate_digest)
             LEFT JOIN reports r USING(authorization_id)
-            WHERE json_extract(f.bundle, '$.strategy_id') = ?
+            WHERE (? OR json_extract(f.bundle, '$.strategy_id') = ?)
               AND json_extract(f.bundle, '$.candidate.runtime_identity.data_kind') = ?
             ORDER BY u.rowid
-        """, (summary["strategy_id"], summary["data_kind"]))
+        """, ("history_lineage" in summary["runtime_identity"], summary["strategy_id"], summary["data_kind"]))
         candidates = {}
         for number, (authorization, identity, started_at, receipt, status) in enumerate(rows, 1):
             if identity not in candidates:
@@ -130,6 +206,13 @@ class ObservedStore:
             }
             if receipt:
                 use["validation_receipt_id" if status == "completed" else "report_id"] = receipt
+            if "history_lineage" in summary["runtime_identity"]:
+                use["attempts"] = [dict(event=event, recorded_at=entered) for event, entered in db.execute(
+                    "SELECT event, recorded_at FROM use_events WHERE authorization_id = ? ORDER BY rowid",
+                    (authorization,),
+                )]
+                if not status and use["attempts"] and use["attempts"][-1]["event"] == "failed":
+                    use["status"] = "failed"
             yield use
 
     def history(self, identity):
@@ -137,10 +220,11 @@ class ObservedStore:
         summary = frozen_summary(bundle)
         with closing(self.connect()) as db:
             uses = list(self._uses(db, summary))
+        history = _use_counts(summary, uses)
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
-            "use_count": len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
+            **history, "uses": uses, "warnings": _warnings(bundle, uses),
         }
 
     def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
@@ -149,6 +233,11 @@ class ObservedStore:
         identity = summary["candidate_digest"]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if "native_split" in bundle:
+                self._require_authorization(db, identity, authorization_id)
+            elif db.execute("SELECT 1 FROM operator_authorizations WHERE authorization_id = ?",
+                            (authorization_id,)).fetchone():
+                raise ValueError("Authorization already belongs to a different operator candidate")
             selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
                                   (authorization_id,)).fetchone()
             if selected and selected[0] != identity:
@@ -161,23 +250,52 @@ class ObservedStore:
                     }
                 previous.append(use)
             warnings = _warnings(bundle, previous)
-            if warnings and not acknowledge_overlap:
+            history = _use_counts(summary, previous)
+            if (warnings or history["use_count"] is None) and not acknowledge_overlap:
                 return None, {
                     "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
-                    "candidate_digest": identity, "use_count": len(previous), "warnings": warnings,
+                    "candidate_digest": identity, **history, "warnings": warnings,
                     "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
                 }
             db.execute("INSERT INTO uses VALUES (?, ?, ?)",
                        (authorization_id, identity, datetime.now(UTC).isoformat()))
             return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
-    def publish(self, report):
+    def publish(self, report, *, require_authorization=False, before_write=None):
         receipt = digest(report)
         authorization_id = report["authorization_id"]
+        payload = canonical_json(report)
         with closing(self.connect()) as db, db:
+            if require_authorization:
+                db.execute("BEGIN IMMEDIATE")
+                self._require_authorization(db, report["candidate_digest"], authorization_id)
+            if before_write is not None:
+                before_write()
             db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
-                       (authorization_id, receipt, canonical_json(report)))
+                       (authorization_id, receipt, payload))
+            if before_write is not None:
+                before_write()
         return self.report(receipt)
+
+    def cached_use_receipt(self, identity, authorization_id):
+        """Return an existing receipt without preflighting, charging or reopening market data."""
+        with closing(self.connect()) as db:
+            self._require_authorization(db, identity, authorization_id)
+            row = db.execute("""
+                SELECT receipt_id FROM reports JOIN uses USING(authorization_id)
+                WHERE authorization_id = ? AND candidate_digest = ?
+            """, (authorization_id, identity)).fetchone()
+        return row[0] if row else None
+
+    def report_reference(self, receipt):
+        """Read only the bindings; verify current source access before loading report bytes."""
+        sha256_text(receipt, "Validation receipt")
+        with closing(self.connect()) as db:
+            row = db.execute("""SELECT candidate_digest, authorization_id FROM reports
+                                JOIN uses USING(authorization_id) WHERE receipt_id = ?""", (receipt,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown Validation receipt")
+        return row
 
     def report(self, receipt):
         sha256_text(receipt, "Validation receipt")
@@ -187,6 +305,8 @@ class ObservedStore:
         if row is None:
             raise ValueError("Unknown Validation receipt")
         report = json.loads(row[2])
+        if "history_lineage" in report.get("runtime_identity", {}):
+            self.require_authorization(row[1], row[0])
         if (digest(report) != receipt or row[:2] != (report["authorization_id"], report["candidate_digest"])):
             raise ValueError("Invalid Validation receipt")
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
@@ -216,7 +336,8 @@ class ObservedStore:
         }
         return StrategyRelease(release_id=digest(fields), **fields)
 
-    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool,
+              before_write=None) -> StrategyRelease:
         if confirm is not True:
             raise ValueError("Explicit human approval required: --confirm")
         with closing(self.connect()) as db, db:
@@ -231,11 +352,15 @@ class ObservedStore:
                 return self.release(row[0])
             now = datetime.now(UTC).isoformat()
             release = self._release(identity, receipt, admission_id, approved_by, now)
+            if before_write is not None:
+                before_write()
             db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
                        (release.release_id, identity, receipt, admission_id, approved_by, now))
+            if before_write is not None:
+                before_write()
             return release
 
-    def release(self, release_id) -> StrategyRelease:
+    def _release_row(self, release_id):
         sha256_text(release_id, "release_id")
         with closing(self.connect()) as db:
             row = db.execute("""
@@ -244,7 +369,13 @@ class ObservedStore:
             """, (release_id,)).fetchone()
         if row is None:
             raise ValueError("Unknown approved release")
-        release = self._release(*row)
+        return row
+
+    def release_reference(self, release_id):
+        return self._release_row(release_id)[1]
+
+    def release(self, release_id) -> StrategyRelease:
+        release = self._release(*self._release_row(release_id))
         if release.release_id != release_id:
             raise ValueError("Invalid release identity")
         return release

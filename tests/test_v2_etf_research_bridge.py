@@ -37,7 +37,8 @@ def audit_denial(event, args):
         path = Path(os.fsdecode(name)).absolute()
         if os.environ.get("PRAJNA_TEST_DENY_CYCLE_AND_RESULT") and event == "open" and (
                 path.parent == root / "daily_cycles" / "native-etf"
-                or path.parent == root.parent / "factor_studies" / "receipts"):
+                or path.parent == root.parent / "factor_studies" / "receipts"
+                or path.is_relative_to(Path(os.environ["PRAJNA_TEST_DENIAL_PORTFOLIO_REPORTS"]))):
             sys.stderr.write("Denied request attempted cycle or result open")
             os._exit(87)
         if not path.is_relative_to(root) or path == root:
@@ -81,19 +82,20 @@ def _audited_operator(tmp_path, *, raw=False):
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
                blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False,
-               timeout_seconds=60):
-        entry = Path(sys.executable).with_name(program)
+               bin_dir=Path(sys.executable).parent, timeout_seconds=60, runner=None):
+        entry = bin_dir / program
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
         if forbid_cycle_and_result:
             current["PRAJNA_TEST_DENY_CYCLE_AND_RESULT"] = "1"
+            current["PRAJNA_TEST_DENIAL_PORTFOLIO_REPORTS"] = str(workspace / ".prajna/etf-portfolio-reports")
         if code != 0 or allowed is not None:
             current["PRAJNA_TEST_DENIAL_LAKE"] = str(lake)
         if allowed is not None:
             current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
         current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
         current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
-        run = subprocess.run(
+        run = (runner or subprocess.run)(
             [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
             cwd=workspace, env=current, capture_output=True, text=True, timeout=timeout_seconds,
         )
@@ -112,7 +114,7 @@ def _audited_operator(tmp_path, *, raw=False):
             return None
         report = json.loads(run.stdout)
         if code == 2:
-            if program == "prajna-data":
+            if program in {"prajna-data", "prajna-validation"}:
                 assert report["status"] == "error" and report["stage"] == options[0]
             else:
                 assert report["status"] == "blocked"

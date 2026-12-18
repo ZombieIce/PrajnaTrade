@@ -287,6 +287,13 @@ def test_legacy_upgrade_recovers_original_grant_without_backfill(tmp_path, capsy
     assert plan["validation_overlap_status"] == "unknown" and plan["validation_overlap_count"] is None
     assert active.read_bytes() == before and previous.read_bytes() == original_bytes
 
+    # The previous-owner grant can resume personal Discovery, but cannot
+    # authorize a Validation freeze or open cycles, results or market rows.
+    refused = operator("freeze", "--strategy", "mix", "--run", "selected",
+                       "--etf-cycle", cycle["cycle_id"], "--research-grant", original,
+                       program="prajna-validation", allowed=set(), forbid_cycle_and_result=True, code=2)
+    assert "belongs to another workspace" in refused["error"]
+
     # A copied grant cannot match a different physical workspace, even when
     # it points at the same data and uses the exact basket and original name.
     from shutil import copytree

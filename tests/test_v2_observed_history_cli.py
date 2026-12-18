@@ -250,26 +250,53 @@ def test_observed_archive_reuses_across_strategies_extends_and_rebuilds_old_byte
     assert provider.requests == 0
 
 
+_FIRST_FACTOR_GATE = """
+from pathlib import Path
+from time import monotonic, sleep
+
+from prajna_core.data.acquisition_progress import AcquisitionTask
+
+original_begin = AcquisitionTask.begin
+gate = Path(__file__).parent
+
+def gated_begin(self, symbol, source, bounds, retry=0):
+    original_begin(self, symbol, source, bounds, retry)
+    if (symbol, source) == ("513300", "sina"):
+        # The current task item is durable but no provider socket is open.
+        (gate / "ready").touch(exist_ok=False)
+        until = monotonic() + 45
+        while not (gate / "release").exists():
+            if monotonic() >= until:
+                raise AssertionError("Observed cancellation test did not release the factor gate")
+            sleep(0.01)
+
+AcquisitionTask.begin = gated_begin
+"""
+
+
 def test_cancel_observed_sync_and_resume_verified_windows_in_another_session(observed_workspace):
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
+    from os import pathsep
+    from time import monotonic, sleep
 
     workspace, provider = observed_workspace
-    reached, release = Event(), Event()
-    original = provider.market.factor_response
-
-    def pause_first_factor(code, kind):
-        reached.set()
-        release.wait(12)
-        return original(code, kind)
-
-    provider.market.factor_response = pause_first_factor
+    gate = workspace / "cancel-window"
+    gate.mkdir()
+    (gate / "sitecustomize.py").write_text(_FIRST_FACTOR_GATE, encoding="utf-8")
     kwargs = {"cwd": workspace, "env": provider.env()}
+    sync_env = {**kwargs["env"], "PYTHONPATH": pathsep.join((kwargs["env"]["PYTHONPATH"], str(gate)))}
     args = ("--strategy", "etf_daily", "--date-axis", "observed_union", "--start", FIRST, "--end", END)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        first = pool.submit(module_cli, DATA, "sync", *args, "--collected-at", COLLECTED, **kwargs)
+        first = pool.submit(module_cli, DATA, "sync", *args, "--collected-at", COLLECTED,
+                            cwd=workspace, env=sync_env)
         try:
-            assert reached.wait(15)
+            until = monotonic() + 15
+            while not (gate / "ready").exists():
+                if first.done():
+                    failed = first.result()
+                    pytest.fail(f"Acquisition exited before the factor gate: {failed.stdout or failed.stderr}")
+                assert monotonic() < until, "Acquisition did not reach the first factor gate"
+                sleep(0.01)
             active = module_cli(DATA, "progress", **kwargs)
             assert active.returncode == 0, active.stderr
             task, = json.loads(active.stdout)["tasks"]
@@ -284,9 +311,11 @@ def test_cancel_observed_sync_and_resume_verified_windows_in_another_session(obs
                 "513300", "tencent", FIRST, END, 6,
             )
             cancel = module_cli(DATA, "cancel", "--task", task_id, **kwargs)
+            assert cancel.returncode == 0, cancel.stderr
             assert json.loads(cancel.stdout)["status"] == "cancel_requested"
+            assert provider.requests == 1  # Only the first Tencent window; Sina remains gated.
         finally:
-            release.set()
+            (gate / "release").touch()
         interrupted = first.result()
     assert interrupted.returncode == 3 and provider.requests == 2
     receipt = json.loads(interrupted.stdout)

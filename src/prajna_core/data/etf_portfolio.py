@@ -20,17 +20,17 @@ _FIELDS = {"etf_close", "etf_open", "suspended"}
 _MAX_RETRIES = 3
 
 
-def _prepare(projection, package, params, score_start):
+def _prepare(projection, package, params, score_start, scope):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
-    if (projection["scope"] != "native_etf_discovery_projection_v1"
-            or projection["purpose"] != "historical_discovery" or projection["status"] != "completed"
+    if (projection["scope"] != f"native_etf_{scope}_projection_v1"
+            or projection["purpose"] != f"historical_{scope}" or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
             or projection["formal_validation_eligible"] is not False or projection["shadow_eligible"] is not False
             or projection["clock"] != observed_signal_clock()
             or observed_signal_clock(manifest.schedule_policy) != projection["clock"]):
-        raise ValueError("Expected a frozen Shanghai 15:31 ETF Discovery projection")
+        raise ValueError(f"Expected a frozen Shanghai 15:31 ETF {scope.capitalize()} projection")
     if (requirement.market != "cn_etf" or requirement.frequency != "1d"
             or requirement.price_basis != "unadjusted" or requirement.date_axis != "authority"
             or manifest.execution_policy != "actual-open-lot-v1" or manifest.benchmark != default_benchmark(symbols)
@@ -266,7 +266,29 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
 
 def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
                   include_cash=False):
-    """Caller must hold the active native_etf_discovery view through report delivery."""
+    """Run under the active native ETF Discovery lease."""
+    return _run_portfolio(projection, package, parameters, options, score_start, checkpoint, include_cash,
+                          scope="discovery", runner=None)
+
+
+def run_validation_portfolio(projection, package, parameters, *, options, checkpoint, include_cash, runner):
+    """Run the price-only ledger under an already checked operator-only Validation grant."""
+    if "dividend_evidence" in projection:
+        raise ValueError("Native ETF Validation has no reviewed dividend execution model")
+    return _run_portfolio(projection, package, parameters, options, None, checkpoint, include_cash,
+                          scope="validation", runner=runner)
+
+
+def portfolio_research_identity(projection, strategy_identity, options, start, members):
+    """Reconstruct a locked Discovery run's exact identity without running its decision."""
+    return digest({
+        "model": "native-etf-portfolio-v4", "execution": OBSERVED_EXECUTION,
+        "projection": digest(projection), "start": start, "decision": strategy_identity,
+        "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
+    })
+
+
+def _run_portfolio(projection, package, parameters, options, score_start, checkpoint, include_cash, *, scope, runner):
     checkpoint()
     if (type(include_cash) is not bool or options is not None
             and (not isinstance(options, dict) or options.keys() - PORTFOLIO_DEFAULTS.keys())):
@@ -277,16 +299,12 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     ):
         raise ValueError("Invalid ETF cash settings")
     params = package.normalized_parameters(parameters)
-    package, panel, count = _prepare(projection, package, params, score_start)
-    runner = RestrictedRunner()
+    package, panel, count = _prepare(projection, package, params, score_start, scope)
+    runner = runner if runner is not None else RestrictedRunner()
     decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
     benchmark = "monthly_equal_weight" if len(panel.symbols) > 1 else "buy_and_hold"
-    identity = digest({
-        "model": "native-etf-portfolio-v4", "execution": OBSERVED_EXECUTION,
-        "projection": digest(projection), "start": panel.dates[0], "decision": decision.identity.to_json(),
-        "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
-    })
+    identity = portfolio_research_identity(projection, decision.identity.to_json(), options, panel.dates[0], members)
     runner.check_available()
     with decision.replay() as worker:
         candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count,
@@ -296,7 +314,8 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     checkpoint()
     with_income = panel.income_proof and panel.income_proof["complete"]
     return {
-        "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
+        "scope": "development" if scope == "discovery" else "validation",
+        "data_kind": projection["data_kind"], "research_identity": identity,
         "status": "completed" if all(item["settled"] for item in (candidate, monthly, hold)) else "partial",
         "candidate": candidate, "benchmark": monthly, "buy_hold": hold, "benchmark_includes_cash": include_cash,
         "benchmark_members": members, "options": options, "score_start": panel.dates[0],

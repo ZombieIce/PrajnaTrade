@@ -15,6 +15,7 @@ from prajna_core.contracts import (
 )
 from prajna_core.contracts.schema import digest
 from prajna_core.data.development import OBSERVED_LIMITS
+from prajna_core.governance.native_etf import is_native_etf
 from prajna_core.governance.observed_freeze import restore_package
 from prajna_core.governance.observed_store import ObservedStore
 from prajna_core.governance.observed_validation import validation_panel
@@ -86,10 +87,16 @@ class ShadowAccount:
 
     def __init__(self, roots, release_id, mode):
         store = ObservedStore(roots.data)
+        receipt = store.release_reference(release_id)
+        identity, _ = store.report_reference(receipt)
+        self.bundle = store.bundle(identity)
+        if is_native_etf(self.bundle):
+            # Native Validation authorization/admission does not enable a
+            # Shadow account. Reject before loading its private report.
+            raise ValueError("Native ETF Validation releases are not supported by Shadow")
         self.release = store.release(release_id)
         if mode not in ("forward", "replay") or (mode == "forward" and self.release.data_kind != "real"):
             raise ValueError("Forward tracking requires real data and the trusted clock")
-        self.bundle = store.bundle(self.release.candidate_digest)
         self.root, self.lake = roots.root, roots.data.resolve() / "market_data"
         self.mode = mode
         kind = self.release.data_kind if mode == "forward" else "replay"
