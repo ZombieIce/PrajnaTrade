@@ -149,7 +149,8 @@ def _live_parent(roots, base, grant, workspace, now):
 def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portfolio=False):
     """Use one instant for owner, source, and any narrower delegated expiry."""
     workspace = _workspace(roots)
-    record = _read(_directory(roots), key)
+    base = _directory(roots)
+    record = _read(base, key)
     grant = record["grant"]
     if not portfolio or not _portfolio_owner(roots, grant, workspace):
         _owner(record, workspace)
@@ -157,7 +158,7 @@ def permitted(roots, key, *, source_deadline=None, consumer_deadline=None, portf
     expiry = grant_expiry(grant)
     if record["revoked"] or (expiry is not None and now >= expiry):
         raise ResearchBuildError("ETF research grant expired or revoked")
-    _live_parent(roots, _directory(roots), grant, workspace, now)
+    _live_parent(roots, base, grant, workspace, now)
     require_current_evidence(source_deadline, now)
     if consumer_deadline is not None and now >= consumer_deadline:
         raise ResearchBuildError("Expired dependent ETF grant")
