@@ -96,7 +96,7 @@ def shadow_plan():
     number = os.getenv("CI_PR_NUMBER", "")
     # Only the closed policy and exact event admission can propose a shared key.
     eligible = result["eligible"]
-    return dict(execute="full", reason=result["reason"], selected=result["selected"],
+    return dict(scope="offline-shadow", execute="full", reason=result["reason"], selected=result["selected"],
                 omitted_count=len(result["omitted"]), would_select=eligible,
                 group_suffix=f"pr-{number}" if eligible else None)
 
