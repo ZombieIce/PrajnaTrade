@@ -75,8 +75,10 @@ and `storage restore --from <backup> --sha256 <snapshot_sha256>` into a new
 private data root; repeat the pinned offline read there. A backup is not
 a grant. Re-authorize a new workspace separately.
 
-Extend the exact interval outwards; do not shorten it across an existing
-physical shard. A conflicting listing, revision or damaged reference must
+A logical interval can intersect a longer physical shard. Keep its immutable
+reference and verify the complete physical header; only licensed session
+objects within the selected logical interval reach Discovery. Never trim or
+replace the original shard. A conflicting listing, revision or damaged reference must
 be investigated and the original evidence restored, never silently replaced.
 An absent status and bar on an open day is an actual gap, not a holiday.
 Repeat the original request to fill just those sessions with complementary,

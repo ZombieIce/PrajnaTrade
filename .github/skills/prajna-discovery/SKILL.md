@@ -416,3 +416,14 @@ prajna-discovery etf resume "${saved[@]}" --run band
 - 从私有报告的 `equity_curve`、`metrics`、`fills`、`signals`、`order_attempts` 给出净值、价格收益、
   回撤、波动、成本、成交和未完成原因，说明相对基准和买持的差异。退出码 3 的缺口、失败和部分结果一并展示，
   不只选赢家；退出码 2 表示受阻。缺数不补零。仅 Discovery，不转正式 Validation、Shadow 或交易。
+
+
+### 扩池、缩池与共同区间比较（#438）
+
+在原本机研究和许可内用 `etf preview --symbols CODE ... --strategy NAME`
+选择新组合；可用 `--from-study STUDY` 指定原研究，无需填写内部 ID。保留原切点，
+核对预热、计分区间及 `window.reasons`；晚上市仅在选中时影响共同起点。
+预览不下载、不授予权限、不覆盖原报告。歧义、断链、日历不一致或不足时停并解释。
+可用 `etf compare --study-run FIVE/RUN --study-run THIRTEEN/RUN --format html`
+查看同源旧报告的共同计分区间和各自基准，不重跑、不用错位全期收益比较。
+合成工程回归不等于十三 ETF 真实体验，也不放行正式 Validation 或模拟账户。

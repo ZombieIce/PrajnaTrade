@@ -9,8 +9,12 @@ SOURCES = {"real": ("baostock-public-daily", PERSONAL_ARCHIVE), "synthetic": ("s
 PERSONAL_FIELDS = ("etf_close", "etf_open", "suspended")
 
 
+class ETFPreferenceError(ValueError):
+    """Operator-safe explanation of why existing preference cannot be reused."""
+
+
 def scope_gap(reason):
-    return ValueError(
+    return ETFPreferenceError(
         "Previous scope: confirmed personal ETF Discovery on the same source and owner only. "
         f"Requested scope differs or cannot be verified: {reason}. "
         "Check the source and current research permission; explicitly record the changed scope if permitted."

@@ -1110,8 +1110,8 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
     operator(*preview, *basket, **options, code=2)
     operator(*preview, *basket, "--inherit-cycle", original["cycle_id"], **options, code=2)
     with no_payload(monkeypatch):
-        with pytest.raises(ValueError):
-            preview_etf_discovery(roots, **{**request, "research_grant": earlier})
+        # A shorter current grant neither moves the original cut nor grants the missing tail.
+        assert preview_etf_discovery(roots, **{**request, "research_grant": earlier})["development"] == sessions[123:134]
         with pytest.raises(ValueError):
             preview_etf_discovery(resolve_workspace(other, data_root=roots.data),
                                   **{**request, "research_grant": foreign})
@@ -1278,7 +1278,7 @@ def test_expanded_grant_inherits_only_the_original_boundary_with_later_listing(
             preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key)
         assert len(list(directory.glob("*.json"))) == 2
 
-        with pytest.raises(ValueError, match="Incompatible ETF boundary source"):
+        with pytest.raises(ValueError, match="revoked"):
             preview_etf_discovery(upgraded, name="upgraded-expanded", research_grant=upgraded_key,
                                   inherit_cycle=original["cycle_id"])
         # Revocation of the original is not natural expiry. A coincidental

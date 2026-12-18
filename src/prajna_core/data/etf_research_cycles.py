@@ -16,6 +16,7 @@ from prajna_core.data.daily_cycles import (
     protect_legacy_replay,
     protected_sessions,
 )
+from prajna_core.data.etf_basket_windows import inherited_sessions
 from prajna_core.data.etf_events import session_issue, share_events
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
@@ -49,7 +50,9 @@ def _check_name(name):
 
 
 def _authorization(access, manifest, build_id, selection, warmup, inherit_cycle=None):
-    if selection["symbols"] != access.stored["plan"]["etf_symbols"]:
+    if (not selection["symbols"] or (selection["symbols"] != access.stored["plan"]["etf_symbols"]
+            and not (inherit_cycle and access.grant["purpose"] == "historical_discovery"
+                     and set(selection["symbols"]) <= set(access.grant["selection"]["symbols"])))):
         raise ResearchBuildError("A native ETF cycle requires all authorized basket symbols")
     return {
         "build_id": build_id, "version_id": manifest["version_id"], "grant_id": access.key,
@@ -63,7 +66,8 @@ def _authorization(access, manifest, build_id, selection, warmup, inherit_cycle=
 
 def _axis(auth):
     selection = auth["selection"]
-    return (auth["workspace_ref"], auth["version_id"], selection["start"], selection["end"], selection["as_of"])
+    return (auth["workspace_ref"], auth["version_id"], selection["start"], selection["end"], selection["as_of"],
+            tuple(selection["symbols"]))
 
 
 def _protect(days, protected):
@@ -129,28 +133,46 @@ def _boundary(access, auth, records, protected):
         raise CycleProtectionError("Cannot verify the requested ETF boundary")
     prior = original["authorization"]
     old, new = prior["selection"], auth["selection"]
+    owners = {auth["workspace_ref"]}
+    if access.portfolio:
+        owners.update(previous_overlap_owners(access.roots) or ())
     if (original["scope"] != NATIVE_CYCLE or original["data_kind"] != access.grant["data_kind"]
-            or prior["workspace_ref"] != auth["workspace_ref"] or prior["purpose"] != auth["purpose"]
-            or prior["calendar_sha256"] != auth["calendar_sha256"] or old["end"] != new["end"]
-            or prior["grant_id"] == auth["grant_id"] or not set(old["symbols"]) < set(new["symbols"])
-            or auth["warmup_sessions"] < len(original["warmup"]) or "inherit_cycle" in prior):
+            or prior["workspace_ref"] not in owners or prior["purpose"] != auth["purpose"]
+            or old == new and prior["version_id"] == auth["version_id"]
+            or auth["warmup_sessions"] < len(original["warmup"])):
         raise CycleProtectionError("Incompatible ETF boundary source")
     source = authorize_research_access(access.roots, prior["grant_id"], portfolio=access.portfolio)
     manifest = source.read_build(prior["build_id"], cycle_reference=True)
     selected = source.selection(manifest["selection"], **old)
-    if (prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]))
-            or not set(source.stored["plan"]["versions"]) <= set(access.stored["plan"]["versions"])):
+    if prior != _authorization(source, manifest, prior["build_id"], selected, len(original["warmup"]),
+                               prior.get("inherit_cycle")):
         raise CycleProtectionError("Inconsistent original ETF history")
+    # A new handoff must share the original physical references for common members.
+    # A new suffix or additional members need not belong to the old version.
+    linked = set(source.stored["plan"]["etf_symbols"]) & set(access.stored["plan"]["etf_symbols"])
+    required = {s["version_id"] for s in source.stored["shards"] if linked.intersection(s["securities"])
+                and source.headers[s["version_id"]]["interval"]["end"] >= new["start"]
+                and source.headers[s["version_id"]]["interval"]["start"] <= new["end"]}
+    if not required or not required <= set(access.stored["plan"]["versions"]):
+        raise CycleProtectionError("Inconsistent original ETF versions")
     approved = original["warmup"] + original["development"]
-    _protect(approved, protected)
-    _current_projection(source, original)
-    calendar = checked_calendar(access.stored, access.headers)
-    authorized = scoped_sessions(calendar, new)
     reserved = original["validation"]
-    if not reserved or authorized[-len(reserved):] != reserved:
-        raise CycleProtectionError("Incompatible ETF calendar end")
+    _protect(approved, protected)
+    if "inherit_cycle" in prior:
+        # Only preceding records may be ancestors. This also bounds recursion
+        # and rejects cycles or substitutions of subsequently written records.
+        available, protected_cut, source = _boundary(source, prior, records[:records.index(original)], protected)
+        if not approved or approved != available[-len(approved):] or reserved != protected_cut:
+            raise CycleProtectionError("Inherited ETF boundary differs from its source")
+        # A later listing in the parent did not revoke already-open root dates.
+        # A subset can price these using its *own* current grant and holdings.
+        approved = available
+    _current_projection(source, original)
+    original_calendar = checked_calendar(source.stored, source.headers)
+    current_calendar = checked_calendar(access.stored, access.headers)
+    admitted = inherited_sessions(original_calendar, current_calendar, approved, new)
     source.checkpoint()
-    return [day for day in approved if day >= new["start"]], reserved, _with_boundary_authority(access, source)
+    return admitted, reserved, _with_boundary_authority(access, source)
 
 
 def _verify_inheritance(access, record, records, protected):
@@ -213,7 +235,9 @@ def _exact_renewal(access, auth, records, protected, *, allow_upgrade, renew_fro
         return previous, access
     source = authorize_research_access(access.roots, prior["grant_id"])
     lifetime = {"issued_at", "expires_at"}
-    if any(source.grant[k] != access.grant[k] for k in access.grant.keys() - lifetime):
+    if source.grant.keys() != access.grant.keys() or any(
+        source.grant[k] != access.grant[k] for k in access.grant.keys() - lifetime
+    ):
         raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
     reference = source.read_build(prior["build_id"], cycle_reference=True)
     if prior != _authorization(source, reference, prior["build_id"], auth["selection"], len(previous["warmup"])):
@@ -546,6 +570,7 @@ class NativeETFDiscovery:
     _access: object
     _record: dict
     _selection: dict
+    _origin_cycle: str
 
     @property
     def metadata(self):
@@ -556,6 +581,7 @@ class NativeETFDiscovery:
             "purpose": auth["purpose"], "build_id": auth["build_id"], "version_id": auth["version_id"],
             "clock": auth["clock"], "dev_calendar": record["development"], "warmup": record["warmup"],
             "dev_snapshot_id": record["dev_snapshot_id"], "evidence_plan_id": auth["evidence_plan_id"],
+            "origin_cycle": self._origin_cycle,
             "calendar_sha256": auth["calendar_sha256"], "selection": self._selection,
         }
 
@@ -625,7 +651,11 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         if portfolio:
             _require_boundary_source(access, auth, records[:records.index(record)], reopening=True)
         access = _verify_inheritance(access, record, records, protected)
-        yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days))
+        ancestors = {r["cycle_id"]: r for r in records}
+        origin = record
+        while parent := origin["authorization"].get("inherit_cycle"):
+            origin = ancestors[parent]  # _verify_inheritance checked every preceding record
+        yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days), origin["cycle_id"])
 
 
 def project_native_etf_cycle(roots, args, selection):
