@@ -89,11 +89,15 @@ def test_public_mac_check_requires_successful_jobs_and_current_attempt_artifacts
     for job_id in (*gate["needs"], "test-isolation"):
         job = jobs[job_id]
         steps = job["steps"]
-        assert job["runs-on"] == ("ubuntu-latest" if job is gate else "macos-latest")
+        if job_id == "mac_plan":
+            opt_in = job["env"]["MAC_ADAPTIVE"]
+            assert job["runs-on"] == opt_in[:-3] + " && 'ubuntu-latest' || 'macos-latest' }}"
+        else:
+            assert job["runs-on"] == ("ubuntu-latest" if job is gate else "macos-latest")
         assert any(s.get("run") == "python -I scripts/ci_mac.py" and "if" not in s for s in steps)
         if job_id in ("mac_a", "mac_b"):
             assert job["needs"] == "mac_plan"
-            assert job["if"] == "${{ needs.mac_plan.outputs.route == 'pair' }}"
+            assert job["if"] == "${{ needs.mac_plan.outputs.route == 'pair' || needs.mac_plan.outputs.route == 'adaptive' }}"
         for step in steps:
             if "-artifact@" in step.get("uses", ""):
                 key = step["with"].get("name") or step["with"]["pattern"]

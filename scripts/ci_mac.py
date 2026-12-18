@@ -32,7 +32,7 @@ def validate_jobs(needs, route, binding):
     planner = needs["mac_plan"]
     require(planner["result"] == "success" and planner["outputs"]["binding"] == binding
             and planner["outputs"]["route"] == route, "wrong plan or attempt")
-    expected = "success" if route == "pair" else "skipped"
+    expected = "success" if route in {"pair", "adaptive"} else "skipped"
     require(all(needs[job]["result"] == expected for job in ARMS), "incomplete isolation route")
 
 
@@ -184,6 +184,16 @@ def main():
     directory.mkdir(exist_ok=True)
     decision = ci.plan()
     route = choose_route(decision, attempt, os.getenv("MAC_MODE", ""))
+    if os.getenv("MAC_ADAPTIVE") == "true":
+        from scripts import ci_adaptive
+
+        require(route == "pair", "unsupported adaptive plan")
+        ci_adaptive.verify_source(os.environ, decision)
+        binding = digest([decision, "adaptive", os.environ["GITHUB_RUN_ID"], attempt,
+                          os.environ["GITHUB_WORKFLOW_SHA"]])
+        ci_adaptive.run(job, binding, tested, sys.argv[1:] == ["prepare"])
+        return
+    require(not sys.argv[1:], "unexpected producer step")
     if route == "full":
         decision = dict(decision, eligible=False, execute="full", selected=["all"],
                         omitted=[], reason="single Mac recovery")

@@ -128,7 +128,7 @@ def read(path, *, expected_sha256=None):
     return json.loads(raw, object_pairs_hook=unique_map)
 
 
-def identity(engine_fixture):
+def identity(engine_fixture, *, after=False):
     root = Path.cwd().resolve()
     require(Path(__file__).resolve() == root / "scripts/ci_isolation.py", "unexpected test root")
     for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONHOME", "PYTHONPATH",
@@ -145,8 +145,8 @@ def identity(engine_fixture):
                 "incomplete hosted macOS identity")
         require(os.getenv("CI_ISOLATION_INSTALL_PROFILE") == HOSTED_INSTALL,
                 "missing comparable cold install profile")
-    exact = ci.evidence("mac")
-    ci.verify_checkout(tested)
+    exact = ci.evidence("mac", after=after)
+    ci.verify_checkout(tested, after=after)
     context = {
         "scope": (HOSTED_CLAIM if hosted else
                   LOCAL_ENGINE if engine_fixture or sys.platform != "darwin" else "local-macos"),
