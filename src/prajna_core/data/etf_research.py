@@ -22,6 +22,7 @@ def register(commands, single):
         ("run", "Execute the exact preview, storing a new private trial"),
         ("compare", "Compare named trials without rerunning strategies"),
         ("resume", "List trials or reopen one without rerunning strategies"),
+        ("batch", "Preview, run or resume a synthetic parameter batch on a frozen ETF study"),
     ):
         command = actions.add_parser(action, allow_abbrev=False, help=help_text)
         command.add_argument("--name", action=single, help="Study name; omit to recover a unique frozen study")
@@ -47,6 +48,13 @@ def register(commands, single):
             command.add_argument("--run", action=single)
         if action == "compare":
             command.add_argument("--run", required=True, nargs="+", action=single)
+        if action == "batch":
+            command.add_argument("--batch", required=True, action=single)
+            command.add_argument("--matrix", required=True, action=single, help="JSON list of exact strategy variants")
+            command.add_argument("--preview-id", action=single, help="Confirm the whole batch once")
+            command.add_argument("--max-new", type=int, action=single, help="Stage at most this many new attempts")
+            command.add_argument("--resume", action="store_true")
+            command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
 
 
 _FIELDS = list(PORTFOLIO_DISCOVERY_FIELDS)
@@ -351,7 +359,7 @@ def _recover(roots, args):
     from prajna_core.data.market_versions import market_lake
     from prajna_core.workspace.setup import owner_workspace_reference, previous_portfolio_owners
 
-    restoring = args.action in ("resume", "compare")
+    restoring = args.action in ("resume", "compare", "batch")
     explicit = (restoring and args.cycle is not None) or (not restoring and args.cycle is None)
     if args.research_grant is not None and args.name is not None and explicit:
         if args.symbols is not None:
@@ -370,6 +378,8 @@ def _recover(roots, args):
                 access = authorize_research_access(roots, key, portfolio=True)
             except (ResearchBuildError, ETFHandoffError, FieldEvidencePermissionError):
                 failed_source = True
+                continue
+            if args.action == "batch" and access.grant["data_kind"] != "synthetic":
                 continue
             checked_grant = True
             owner = access.grant["workspace_ref"]
@@ -438,6 +448,14 @@ def dispatch(args):
     try:
         roots = resolve_workspace(args.workspace)
         continuing = _recover(roots, args)
+        if args.action == "batch":
+            from prajna_core.data.etf_research_batch import BatchError
+            from prajna_core.data.etf_research_batch import dispatch as dispatch_batch
+
+            try:
+                return dispatch_batch(roots, args)
+            except BatchError as error:
+                raise TrialError(str(error)) from None
         if args.action in ("resume", "compare"):
             return _deliver(roots, args, args.name, args.cycle)
         if args.warmup is None:
