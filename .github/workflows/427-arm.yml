@@ -1,0 +1,125 @@
+name: 427 isolated arm
+on:
+  workflow_call:
+    inputs:
+      slot: {required: true, type: string}
+      mode: {required: true, type: string}
+    outputs:
+      route:
+        value: ${{ jobs.audit.outputs.route }}
+permissions: {}
+env:
+  MODE: ${{ inputs.mode }}
+  SLOT: ${{ inputs.slot }}
+  PREFIX: pilot427-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.slot }}
+  CI_ISOLATION_INSTALL_PROFILE: pip-no-cache-v1
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  admit:
+    runs-on: ubuntu-latest
+    permissions: {contents: read, actions: read}
+    timeout-minutes: 5
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Check competing Mac work
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci_346_gate.py
+
+  mac_a:
+    needs: admit
+    permissions: {contents: read, actions: read}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    outputs: &digests
+      ready_digest: ${{ steps.prepare.outputs.ready_digest }}
+      result_digest: ${{ steps.execute.outputs.result_digest }}
+    steps: &producer
+      - *checkout
+      - &setup
+        name: Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with: {python-version: '3.12'}
+      - name: Cold install
+        shell: bash
+        run: |
+          if ! python -m pip install --no-cache-dir -e '.[test]' >/dev/null 2>&1; then
+            echo 'Cold install failed'; exit 1
+          fi
+      - name: Prepare native identity
+        id: prepare
+        run: python -I scripts/ci_427.py prepare
+      - name: Publish preflight
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.PREFIX }}-${{ github.job }}-ready
+          path: ${{ runner.temp }}/adaptive/${{ github.job }}.ready.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Bounded peer rendezvous
+        if: inputs.mode != 'single'
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PEER: ${{ steps.prepare.outputs.peer }}
+        shell: bash
+        run: |
+          set -eu
+          for i in {1..40}; do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$PREFIX-$PEER-ready" --jq '.total_count' 2>/dev/null) || { echo 'stage=mac_preflight category=artifact_lookup'; exit 1; }
+            if [ "$count" = 1 ]; then exit 0; fi
+            test "$count" = 0
+            sleep 3
+          done
+          echo 'Peer not ready'; exit 1
+      - name: Read peer identity
+        if: inputs.mode != 'single'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ env.PREFIX }}-${{ steps.prepare.outputs.peer }}-ready
+          path: ${{ runner.temp }}/adaptive
+      - name: Native execution
+        id: execute
+        env:
+          OWN: ${{ steps.prepare.outputs.ready_digest }}
+        run: python -I scripts/ci_427.py execute
+      - name: Publish outcome
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ env.PREFIX }}-${{ github.job }}-done
+          path: ${{ runner.temp }}/adaptive/${{ github.job }}.done.json
+          if-no-files-found: error
+          retention-days: 3
+  mac_b:
+    needs: admit
+    if: inputs.mode != 'single'
+    permissions: {contents: read, actions: read}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    outputs: *digests
+    steps: *producer
+
+  audit:
+    needs: [admit, mac_a, mac_b]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {contents: read}
+    outputs:
+      route: ${{ steps.audit.outputs.route }}
+    steps:
+      - *checkout
+      - *setup
+      - name: Read this arm only
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ${{ env.PREFIX }}-*
+          path: ${{ runner.temp }}/adaptive
+          merge-multiple: true
+      - name: Require exact phase and JUnit coverage
+        id: audit
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: python -I scripts/ci_427.py audit
