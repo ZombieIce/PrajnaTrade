@@ -3,6 +3,7 @@
 import pytest
 from cli_helpers import data_report
 from test_v2_etf_builds import no_payload
+from test_v2_etf_history import history, transfers  # noqa: F401
 from test_v2_etf_prepare import PRICES, granted
 from test_v2_etf_research_bridge import operator  # noqa: F401
 from test_v2_native_etf_cycle_plan import SESSIONS
@@ -188,3 +189,74 @@ def test_new_boundary_won_between_build_and_cycle_does_not_get_overwritten(tmp_p
         etf_prepare.prepare_etf_cut(roots, **request, split=SPLIT, preview_id=early["preview_id"])
     assert len(committed) == len(_records(roots)) == len(_builds(roots)) == 1
     assert committed[0]["status"] == "recorded"
+
+
+def test_native_short_confirmation_cannot_issue_token_or_append_to_existing_build(tmp_path, capsys, monkeypatch):
+    from argparse import Namespace
+
+    from prajna_core.data.etf_research_builds import authorize_research_access
+    from prajna_core.data.etf_research_cycles import freeze_native_etf_cycle, preview_native_etf_cycle
+
+    roots, request = granted(tmp_path, capsys)
+    key = request["research_grant"]
+    build = data_report(tmp_path, capsys, *registration(key, fields=PRICES))["build_id"]
+    access = authorize_research_access(roots, key, portfolio=True)
+    selected = access.selection(access.grant["selection"], fields=PRICES)
+    before = _builds(roots)
+    split = {"discovery_end": SESSIONS[3]}  # One scoring session after common anchor and warmup.
+    with no_payload(monkeypatch):
+        preview, _ = preview_native_etf_cycle(access, request["name"], selected, request["warmup"],
+                                              split=split, confirm_cut=True)
+        result = freeze_native_etf_cycle(roots, Namespace(**request, build=build, signal_cutoff=None), {},
+                                         portfolio=True, reuse_alias=True, split=split, preview_id="a" * 64)
+    assert preview == {"status": "partial", "reason": "insufficient_discovery_after_warmup"}
+    assert result["status"] == "partial" and result["reason"] == preview["reason"]
+    assert not _records(roots) and _builds(roots) == before
+
+
+@pytest.mark.parametrize("flag, amount, cutoff", [
+    ("--discovery-percent", "20", "2024-04-05"),
+    ("--holdout-years", "1", "2023-01-12"),
+])
+def test_installed_percentage_and_years_freeze_exact_verified_date(
+    tmp_path, capsys, operator, transfers, flag, amount, cutoff,  # noqa: F811
+):
+    if flag == "--holdout-years":
+        from datetime import date, timedelta
+        from prajna_core.workspace.roots import resolve_workspace
+        from test_v2_factor_fixed import record_workspace
+        from test_v2_native_etf_cycles import grant_args
+
+        record_workspace(tmp_path)
+        first, last = date(2023, 1, 2), date(2024, 1, 12)
+        def populated(packet):
+            start, end, (code,) = transfers[-1]
+            low, high = date.fromisoformat(start), date.fromisoformat(end)
+            dates = [low + timedelta(days=i) for i in range((high - low).days + 1)]
+            packet["calendar"]["rows"] = [[d.isoformat(), str(int(d.weekday() < 5))] for d in dates]
+            packet["directory"][code]["rows"] = [[code, "invented", first.isoformat(), "", "5", "1"]]
+            packet["bars"][code]["rows"] = [
+                [d.isoformat(), code, "10", "11", "8", "9", "9", "100", "950", "3", "1"]
+                for d in dates if d.weekday() < 5
+            ]
+
+        transfers.amend = populated
+        publication = history(tmp_path, capsys, "--execute", "--personal-research",
+                              start=first.isoformat(), end=last.isoformat())
+        args = list(grant_args(publication, fields=PRICES))
+        for flag_name, value in (("--start", first), ("--end", last), ("--as-of", f"{last}T15:31:00+08:00")):
+            args[args.index(flag_name) + 1] = str(value)
+        key = data_report(tmp_path, capsys, *args)["grant_id"]
+        roots, request = resolve_workspace(tmp_path), {"name": "preview", "research_grant": key, "warmup": 2}
+    else:
+        roots, request = granted(tmp_path, capsys)
+    args = _options(request)[:-2]
+    opts = dict(program="prajna-discovery", allowed=set())
+    by_date = operator(*args, "--discovery-end", cutoff, **opts)
+    preview = operator(*args, flag, amount, **opts)
+    assert preview["window"] == by_date["window"] and preview["window"]["score_end"] == cutoff
+    assert preview["scoring_sessions"] == by_date["scoring_sessions"]
+    assert preview["preview_id"] != by_date["preview_id"] and not _records(roots)
+    result = operator(*args, flag, amount, "--preview-id", preview["preview_id"],
+                      **{**opts, "metadata_writes": ("daily_builds", "daily_cycles")})
+    assert result["status"] == "recorded" and result["window"] == preview["window"] and len(_records(roots)) == 1

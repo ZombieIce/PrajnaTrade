@@ -466,6 +466,7 @@ def _cut_confirmation(name, auth, split, document, previous_cycle_id):
 
 def _require_cut_confirmation(record, name, auth, split, preview_id):
     if (preview_id is None or record["name"] != name or auth != record["authorization"]
+            or len(record["development"]) < 2
             or record.get("split_confirmation") != preview_id
             or _cut_confirmation(name, auth, split, record["projection_reference"],
                                  record["previous_cycle_id"]) != preview_id):
@@ -525,6 +526,9 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
         if schedule["status"] != "planned":
             access.checkpoint()
             return schedule, access.checkpoint
+        if confirm_cut and len(schedule["development"]) < 2:
+            access.checkpoint()
+            return {"status": "partial", "reason": "insufficient_discovery_after_warmup"}, access.checkpoint
         _protect_new(access.roots.data, schedule, records, legacy)
         document = _projection_plan(access, auth, schedule, coverage=coverage)
         confirmation = ({"preview_id": _cut_confirmation(name, auth, split, document,
@@ -597,6 +601,10 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}
+            if split and len(schedule["development"]) < 2:
+                access.checkpoint()
+                return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], "status": "partial",
+                        "reason": "insufficient_discovery_after_warmup"}
             _protect_new(roots.data, schedule, records, legacy)
             document = _projection_plan(access, auth, schedule)
         previous_cycle_id = records[-1]["cycle_id"] if records else None

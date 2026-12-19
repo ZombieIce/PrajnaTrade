@@ -112,12 +112,16 @@ def prepare_etf_cut(roots, *, name, research_grant, warmup=120, split, preview_i
                   window={"warmup_start": plan["warmup"][0] if plan["warmup"] else None,
                           "score_start": days[0], "score_end": days[-1]},
                   warmup_sessions=len(plan["warmup"]), scoring_sessions=len(days))
+    recorded = {"advisory": "Frozen cut recorded; no strategy ran. Use etf preview, then etf run, to run separately."}
     if plan["status"] == "recorded":
         checkpoint()
-        return {**report, "cycle_id": plan["cycle_id"], "reused_cycle": True}
+        return {**report, **recorded, "cycle_id": plan["cycle_id"], "reused_cycle": True}
     if preview_id is None:
-        return {**report, "preview_id": plan["preview_id"],
-                "advisory": "Confirm these Discovery dates, basket and warmup to freeze the cut. No strategy will run."}
+        return {**report, "preview_id": plan["preview_id"], "advisory": (
+            "Check this authorized data version, ETF basket, warmup and actual Discovery start and end. "
+            "Stop if any item cannot be independently verified. To freeze this cut without running a strategy, "
+            "repeat the same freeze-cut request with its preview ID. To run later, use etf preview and etf run separately."
+        )}
     if plan["preview_id"] != preview_id:
         raise ResearchBuildError("ETF cut changed; preview again before freezing")
     manifest = access.manifest(selected, cycle_reference=True)
@@ -129,7 +133,7 @@ def prepare_etf_cut(roots, *, name, research_grant, warmup=120, split, preview_i
     if result["status"] != "recorded":
         raise ResearchBuildError("ETF cut not recorded; preview again")
     checkpoint()
-    return {**report, "status": "recorded", **{k: result[k] for k in ("cycle_id", "reused_cycle")}}
+    return {**report, **recorded, "status": "recorded", **{k: result[k] for k in ("cycle_id", "reused_cycle")}}
 
 
 def _window_summary(access, selected, coverage, days, count, inherited):
