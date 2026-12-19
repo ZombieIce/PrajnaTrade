@@ -114,3 +114,53 @@ def test_total_return_requires_complete_basket_specific_evidence_and_safe_offlin
     reports[1]["dividend_evidence"]["complete"] = False
     with pytest.raises(IncompatibleTrials, match="dividend evidence"):
         compare_baskets(reports)
+
+
+def test_compares_recorded_dataset_windows_without_treating_alignment_as_a_new_cut():
+    reports = pair()
+    reports[1].update(
+        warmup=["2023-12-29", DAYS[0]],
+        frozen_warmup=["2023-12-29"],
+        frozen_development=DAYS,
+        window={"reasons": ["bounded_by_original_open_scope", "compute_only_warmup", "<span>private</span>"]},
+    )
+    original = deepcopy(reports)
+    comp = compare_baskets(reports)
+    assert comp["common_window"] == {"start": DAYS[1], "end": DAYS[3], "sessions": 3}
+    early, late = comp["trials"]
+    assert early["version_id"] == "early-version" and late["version_id"] == "late-version"
+    assert early["recorded_window"] == {
+        "score_start": DAYS[0], "score_end": DAYS[3], "score_sessions": 4,
+        "before_common_sessions": 1, "after_common_sessions": 0, "warmup": None, "reasons": [],
+    }
+    assert late["recorded_window"] == {
+        "score_start": DAYS[1], "score_end": DAYS[4], "score_sessions": 4,
+        "before_common_sessions": 0, "after_common_sessions": 1,
+        "warmup": {"start": "2023-12-29", "end": DAYS[0], "sessions": 2},
+        "reasons": ["bounded_by_original_open_scope", "compute_only_warmup"],
+    }
+    assert reports == original
+    html = render_cross_baskets(comp)
+    assert "Recorded data inputs" in html and "late-version" in html and "early-version" in html
+    assert "2023-12-29 to 2024-01-02 (2 sessions)" in html and "not recorded" in html
+    assert "<span>private</span>" not in html and "private&lt;" not in html
+
+
+@pytest.mark.parametrize("recorded, expected", [
+    ({}, None),
+    ({"warmup": []}, None),
+    ({"warmup": [], "frozen_warmup": [], "frozen_development": DAYS},
+     {"start": None, "end": None, "sessions": 0}),
+    ({"warmup": ["2024-01-01"], "frozen_warmup": [], "frozen_development": DAYS}, None),
+    ({"warmup": ["2024-01-09"], "frozen_warmup": ["2024-01-09"], "frozen_development": DAYS}, None),
+    ({"warmup": ["private/non-date"], "frozen_warmup": ["private/non-date"], "frozen_development": DAYS}, None),
+])
+def test_warmup_visibility_requires_a_reconciled_recorded_prefix(recorded, expected):
+    reports = pair()
+    # Make both scores use the entire same calendar so older warmup can be tested separately.
+    reports[0] = receipt("early", ["A", "B"], DAYS, [100, 103, 104, 105, 108], True)
+    reports[0].update(recorded)
+    comp = compare_baskets(reports)
+    assert comp["trials"][0]["recorded_window"]["warmup"] == expected
+    assert "private/non-date" not in render_cross_baskets(comp)
+    assert comp["scored_calendar"] == DAYS[1:]
