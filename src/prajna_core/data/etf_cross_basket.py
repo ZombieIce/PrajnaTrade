@@ -9,6 +9,13 @@ from prajna_core.data.etf_research_reports import IncompatibleTrials
 
 _ACCOUNTS = ("candidate", "benchmark", "buy_hold")
 _RETURN_FIELDS = {"unadjusted_price_only": "raw_price_return", "gross_cash_distribution_total_return": "total_return"}
+_WINDOW_REASONS = {
+    "selected_member_listing": "selected member listed later",
+    "first_joint_eligible_session_within_original_open_scope": "first jointly eligible session in the original open range",
+    "bounded_by_original_open_scope": "bounded by the original open range",
+    "end_limited_by_frozen_or_available_sessions": "end limited by the freeze or available sessions",
+    "compute_only_warmup": "pre-scoring sessions used only for warmup",
+}
 
 
 def _require(condition, reason):
@@ -59,6 +66,42 @@ def _calendar(report):
     return days[days.index(report["score_start"]):]
 
 
+def _warmup_window(report, scored):
+    """Only show the recorded prefix when it reconciles with the receipt's frozen dates."""
+    warmup, frozen_warmup, frozen_development = (
+        report.get(k) for k in ("warmup", "frozen_warmup", "frozen_development")
+    )
+    if (not all(isinstance(axis, list) for axis in (warmup, frozen_warmup, frozen_development))
+            or warmup + scored != frozen_warmup + frozen_development):
+        return None
+    try:
+        for day in warmup:
+            session(day, "recorded warmup session")
+    except ValueError:
+        return None
+    if warmup and (warmup != sorted(set(warmup)) or warmup[-1] >= scored[0]):
+        return None
+    return {"start": warmup[0] if warmup else None, "end": warmup[-1] if warmup else None, "sessions": len(warmup)}
+
+
+def _recorded_window(report, scored, common):
+    window = report.get("window")
+    reasons = window.get("reasons") if isinstance(window, dict) else None
+    reasons = [r for r in _WINDOW_REASONS if r in reasons] if isinstance(reasons, list) else []
+    limiting = window.get("listing_limiting_members") if "selected_member_listing" in reasons else None
+    warmup = _warmup_window(report, scored)
+    warmup_status = "not_recorded"
+    if "warmup" in report:
+        warmup_status = "verified" if warmup is not None else "unverified"
+    return {
+        "score_start": scored[0], "score_end": scored[-1], "score_sessions": len(scored),
+        "before_common_sessions": scored.index(common[0]),
+        "after_common_sessions": len(scored) - scored.index(common[-1]) - 1,
+        "warmup": warmup, "warmup_status": warmup_status, "reasons": reasons,
+        "listing_limiting_members": [s for s in report["symbols"] if s in limiting] if isinstance(limiting, list) else [],
+    }
+
+
 def _interval_account(account, days, common, initial, field):
     _require(account.get("settled") is True and _finite(account.get("metrics", {}).get(field)),
              "account not settled or recorded return basis unavailable")
@@ -102,6 +145,7 @@ def compare_baskets(reports: Sequence[dict]) -> dict:
                  "benchmark membership not verified")
         row = {k: r[k] for k in ("run_name", "cycle_id", "version_id", "frozen_id", "research_identity", "symbols",
                                  "score_start", "benchmark_members", "benchmark_includes_cash")}
+        row["recorded_window"] = _recorded_window(r, days, common)
         for role in _ACCOUNTS:
             row[role] = _interval_account(r[role], days, common, basis["costs or initial cash"]["initial_cash"],
                                           _RETURN_FIELDS[basis["return basis"]])
@@ -109,10 +153,39 @@ def compare_baskets(reports: Sequence[dict]) -> dict:
     return {
         "status": "completed", "scope": "development", "data_kind": basis["data kind"],
         "comparison_type": "cross_basket_saved_nav", "scored_calendar": common, "trials": trials,
+        "common_window": {"start": common[0], "end": common[-1], "sessions": len(common)},
         "options": basis["costs or initial cash"], "return_basis": basis["return basis"],
         "execution_basis": basis["price execution basis"], "execution_policy": basis["execution policy"],
         "limitations": basis["limits"], "formal_validation_eligible": False, "shadow_eligible": False,
     }
+
+
+def _dataset_rows(trials):
+    for trial in trials:
+        window = trial["recorded_window"]
+        warmup = window["warmup"]
+        warmup_text = "not recorded" if window["warmup_status"] == "not_recorded" else "not verifiable"
+        if warmup is not None:
+            warmup_text = (f"{warmup['start']} to {warmup['end']} ({warmup['sessions']} sessions)"
+                           if warmup["sessions"] else "0 sessions")
+        reasons = "; ".join(_WINDOW_REASONS[r] for r in window["reasons"]) or "not recorded"
+        if limiting := window["listing_limiting_members"]:
+            reasons += "; limiting member: " + ", ".join(limiting)
+        yield (
+            trial["cycle_id"], trial["run_name"], trial["version_id"], ", ".join(trial["symbols"]), warmup_text,
+            f"{window['score_start']} to {window['score_end']} ({window['score_sessions']} sessions)",
+            f"{window['before_common_sessions']} before, {window['after_common_sessions']} after",
+            reasons,
+        )
+
+
+def _table(headers, rows):
+    return (
+        "<table><thead><tr>" + "".join(f"<th>{escape(h)}</th>" for h in headers)
+        + "</tr></thead><tbody>"
+        + "".join("<tr>" + "".join(f"<td>{escape(str(v))}</td>" for v in cells) + "</tr>" for cells in rows)
+        + "</tbody></table>"
+    )
 
 
 def render_cross_baskets(report: dict) -> str:
@@ -127,8 +200,10 @@ def render_cross_baskets(report: dict) -> str:
             members = trial["symbols"] if role == "candidate" else trial["benchmark_members"]
             cells = [trial["cycle_id"], trial["run_name"], ", ".join(members), role, obs["variant"],
                      f"{obs['return']:.2%}", obs["baseline"]]
-            rows.append("<tr>" + "".join(f"<td>{label(v)}</td>" for v in cells) + "</tr>")
+            rows.append(cells)
     headers = ("Study cycle", "Trial", "Members", "Account", "Variant", "Common-window return", "Baseline")
+    dataset_headers = ("Study cycle", "Trial", "Data version", "Members", "Warmup", "Recorded scoring",
+                       "Sessions outside common interval", "Recorded window reasons")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -140,6 +215,7 @@ def render_cross_baskets(report: dict) -> str:
         f'<p>Return basis: {label(report["return_basis"])}; execution: {label(report["execution_basis"])}. '
         f'Initial cash: {label(options["initial_cash"])} CNY; commission: {label(options["transaction_cost_bps"])} bps; '
         f'slippage: {label(options["slippage_bps"])} bps. Each control belongs to its own basket.</p>'
-        '<table><thead><tr>' + "".join(f"<th>{h}</th>" for h in headers) + '</tr></thead><tbody>'
-        + "".join(rows) + '</tbody></table></main></body></html>'
+        '<h2>Recorded data inputs</h2><p>Alignment does not change any saved trial or freeze.</p>'
+        + _table(dataset_headers, _dataset_rows(report["trials"]))
+        + '<h2>Common-window results</h2>' + _table(headers, rows) + '</main></body></html>'
     )

@@ -360,6 +360,10 @@ skip isolation or change a frozen lock to fix a timeout. See the
    交 [Data](../prajna-data/SKILL.md) 优先复用本机固定版本，仅在明确许可内补缺。
    需要同一篮子下 `etf_close`、`etf_open`、`suspended` 的有效历史研究许可。
    核对[数据契约](../../../docs/contracts/etf-history.md)，缺权就停；周期、报告和工作区不授予许可。
+   首次独立建周期前，用[切分建议与确认](etf-split-guidance.md)展示选项。普通 `etf preview` 的自定义选项只作建议，
+   无可用 `preview_id`。自定义切分应另走 `etf freeze-cut`：先做只读预检，核实实际 Discovery 日期、资产、版本、预热与范围，
+   请用户确认一次，再用此次预检的 ID 原样提交。不降级为默认 70/30，不同时执行策略。首次默认冻结也先确认实际日期和范围；
+   续研沿用已核实、明确匹配的原周期，不重新确认原切点。
 3. **预览。** 在 [Define](../prajna-define/SKILL.md) 核对研究意图后，由下面的入口生成或读取外部
    Python 包，不再另建通用空仓示例。报告中文名、短名、真实或合成、代码、覆盖缺口、共同预热和计分区间、
    固定版本、基准是否含 CASH、费用与假设。留出重叠只展示已核实的总数，未知不当作零，不显示留出日期。
@@ -427,5 +431,6 @@ prajna-discovery etf resume "${saved[@]}" --run band
 核对预热、计分区间及 `window.reasons`；晚上市仅在选中时影响共同起点。
 预览不下载、不授予权限、不覆盖原报告。歧义、断链、日历不一致或不足时停并解释。
 可用 `etf compare --study-run FIVE/RUN --study-run THIRTEEN/RUN --format html`
-查看同源旧报告的共同计分区间和各自基准，不重跑、不用错位全期收益比较。
+查看同源旧报告的共同计分区间和各自原基准。不重跑、不新建共同基准，不用错位全期收益比较。
+JSON 和 HTML 同时披露原计分区间、可核实的预热及可见窗口原因；未记录或无法验证的预热不填零。不把对比当作资产分散贡献归因。
 合成工程回归不等于十三 ETF 真实体验，也不放行正式 Validation 或模拟账户。

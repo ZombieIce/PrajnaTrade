@@ -7,6 +7,7 @@ publish an atomic native cycle. A retry after interruption reuses those identiti
 
 from argparse import Namespace
 
+from prajna_core.contracts.schema import sha256_text
 from prajna_core.data.etf_research_builds import authorize_research_access
 from prajna_core.data.etf_research_cycles import freeze_native_etf_cycle, preview_native_etf_cycle
 from prajna_core.data.etf_research_grants import ResearchBuildError
@@ -15,9 +16,11 @@ from prajna_core.data.market_versions import archive_build
 _FIELDS = ("etf_close", "etf_open", "suspended")
 
 
-def preview_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None, symbols=None):
+def preview_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None,
+                          symbols=None, split=None):
     """Return only authorized Discovery bounds. No Build, grant or cycle creation."""
-    return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=False)
+    return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=False,
+                    split=split)
 
 
 def prepare_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None, symbols=None):
@@ -25,7 +28,11 @@ def prepare_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cy
     return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=True)
 
 
-def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, publish):
+def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, publish, split=None):
+    # A preview option cannot authorize publishing. The existing writer
+    # archives the Build before separately acquiring the cycle lock.
+    if split and publish:
+        raise ResearchBuildError("A proposed ETF split is read-only")
     if type(warmup) is not int or warmup < 0:
         raise ResearchBuildError("Expected a nonnegative common ETF warmup")
     access = authorize_research_access(roots, key, portfolio=True)
@@ -34,11 +41,14 @@ def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, pu
         raise ResearchBuildError("Expected historical ETF Discovery authority")
     selected = access.selection(grant["selection"], fields=_FIELDS, symbols=symbols)
     renewal = {"renew_from": renew_from} if renew_from is not None else {}
-    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle, **renewal)
+    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle, **renewal,
+                                                **({"split": split} if split else {}))
     report = {
         "scope": "etf_discovery_preparation_v1", "data_kind": grant["data_kind"],
         "version_id": grant["version_id"], "formal_validation_eligible": False, "shadow_eligible": False,
     }
+    if split:
+        report.update(split_preview_only=True, advisory="Preview only. This cut is not frozen and cannot be run.")
     if plan["status"] != "planned":
         return {**report, **plan}
     original = plan["warmup"]
@@ -76,6 +86,54 @@ def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, pu
     checkpoint()
     return {**report, "status": "recorded",
             **{k: plan[k] for k in ("build_id", "cycle_id", "frozen_id", "dev_snapshot_id")}}
+
+
+def prepare_etf_cut(roots, *, name, research_grant, warmup=120, split, preview_id=None):
+    """Preview or confirm one exact new cut. Build and Cycle are independent publications."""
+    if type(warmup) is not int or warmup < 0 or not split:
+        raise ResearchBuildError("Expected a split and nonnegative common ETF warmup")
+    if preview_id is not None:
+        sha256_text(preview_id, "ETF cut preview ID")
+    access = authorize_research_access(roots, research_grant, portfolio=True)
+    grant = access.grant
+    if grant["purpose"] != "historical_discovery":
+        raise ResearchBuildError("Expected historical ETF Discovery authority")
+    selected = access.selection(grant["selection"], fields=_FIELDS)
+    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup,
+                                                split=split, confirm_cut=True, preview_id=preview_id)
+    report = {"scope": "etf_cut_preparation_v1", "data_kind": grant["data_kind"], "version_id": grant["version_id"],
+              "formal_validation_eligible": False, "shadow_eligible": False}
+    if plan["status"] == "partial":
+        return {**report, "status": "partial", "reason": plan["reason"]}
+    days = plan["development"]
+    if len(days) < 2:
+        return {**report, "status": "partial", "reason": "insufficient_discovery_after_warmup"}
+    report.update(status=plan["status"], name=plan["name"], symbols=selected["symbols"],
+                  window={"warmup_start": plan["warmup"][0] if plan["warmup"] else None,
+                          "score_start": days[0], "score_end": days[-1]},
+                  warmup_sessions=len(plan["warmup"]), scoring_sessions=len(days))
+    recorded = {"advisory": "Frozen cut recorded; no strategy ran. Use etf preview, then etf run, to run separately."}
+    if plan["status"] == "recorded":
+        checkpoint()
+        return {**report, **recorded, "cycle_id": plan["cycle_id"], "reused_cycle": True}
+    if preview_id is None:
+        return {**report, "preview_id": plan["preview_id"], "advisory": (
+            "Check this authorized data version, ETF basket, warmup and actual Discovery start and end. "
+            "Stop if any item cannot be independently verified. To freeze this cut without running a strategy, "
+            "repeat the same freeze-cut request with its preview ID. To run later, use etf preview and etf run separately."
+        )}
+    if plan["preview_id"] != preview_id:
+        raise ResearchBuildError("ETF cut changed; preview again before freezing")
+    manifest = access.manifest(selected, cycle_reference=True)
+    # Exactly the existing, independent Build publisher and authority checkpoint.
+    # A complete Build remains reusable if the subsequent cycle cannot be recorded.
+    build = archive_build(roots.data, manifest, before_write=checkpoint)
+    args = Namespace(name=name, research_grant=research_grant, build=build, warmup=warmup, signal_cutoff=None)
+    result = freeze_native_etf_cycle(roots, args, {}, reuse_alias=True, portfolio=True, split=split, preview_id=preview_id)
+    if result["status"] != "recorded":
+        raise ResearchBuildError("ETF cut not recorded; preview again")
+    checkpoint()
+    return {**report, **recorded, "status": "recorded", **{k: result[k] for k in ("cycle_id", "reused_cycle")}}
 
 
 def _window_summary(access, selected, coverage, days, count, inherited):

@@ -1,11 +1,12 @@
 """Pure calendar/first-anchor split from already authenticated native metadata."""
 
 from bisect import bisect_left, bisect_right
+from calendar import monthrange
 from collections import Counter
 from datetime import date, timedelta
 
 from prajna_core.contracts.data import DateRange
-from prajna_core.contracts.schema import digest
+from prajna_core.contracts.schema import digest, session
 from prajna_core.data.calendar_preview import settlement_bound
 from prajna_core.data.development import research_cut
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -69,13 +70,72 @@ def scoped_sessions(calendar, selection):
     ]
 
 
-def plan_split(days, required, *, warmup, evidence, inherited_validation=None):
-    """Inspect only the ordered metadata prefix needed to find the first joint eligible anchor."""
-    if type(warmup) is not int or warmup < 0 or not required or sorted(set(days)) != list(days):
-        raise ValueError("Invalid ETF cycle calendar, expected fields or warmup")
+def _ordered_sessions(days):
+    for index, day in enumerate(days):
+        session(day, "ETF calendar session")
+        if index and day <= days[index - 1]:
+            raise ValueError("ETF calendar must have unique, ordered sessions")
+
+
+def _date_split(days, discovery_end, holdout_years):
+    if discovery_end is not None:
+        end = session(discovery_end, "Discovery end")
+    elif holdout_years is not None:
+        if type(holdout_years) is not int or holdout_years < 1:
+            raise ValueError("Holdout years must be a positive integer")
+        if not days:
+            return 0
+        last = date.fromisoformat(days[-1])
+        year = last.year - holdout_years
+        if year < 1:
+            return 0
+        end = date(year, last.month, min(last.day, monthrange(year, last.month)[1])).isoformat()
+    else:
+        return None
+    return bisect_right(days, end)
+
+
+def plan_split(days, required, *, warmup, evidence, inherited_validation=None,
+               discovery_end=None, holdout_years=None, discovery_percent=None):
+    """Plan a new split using only verified dates and evidence up to the first common anchor.
+
+    Choose at most one: inclusive Discovery end (previous session on holidays),
+    trailing calendar years from the last verified session (anniversary included in
+    Discovery, February 29 clips to February 28), or integer Discovery percentage
+    floored after the actual warmup. Default is the original 70/30; a referenced
+    boundary is never resplit. A plan with no scoring or held-out session is partial.
+    """
+    if type(warmup) is not int or warmup < 0 or not required:
+        raise ValueError("Invalid ETF cycle expected fields or warmup")
+    controls = sum(value is not None for value in (discovery_end, holdout_years, discovery_percent))
+    if controls > 1:
+        raise ValueError("Choose just one ETF cycle split control")
+    if controls and inherited_validation is not None:
+        raise ValueError("Cannot choose a new split for an inherited ETF boundary")
+    if discovery_percent is not None and (type(discovery_percent) is not int or not 0 < discovery_percent < 100):
+        raise ValueError("Discovery percentage must be an integer from 1 to 99")
+    _ordered_sessions(days)
+    if inherited_validation is not None:
+        _ordered_sessions(inherited_validation)
+        if not inherited_validation or (days and days[-1] >= inherited_validation[0]):
+            raise ValueError("Invalid inherited ETF boundary")
+
+    date_cut = _date_split(days, discovery_end, holdout_years)
+    if date_cut is not None:
+        if date_cut <= warmup:
+            return {"status": "partial", "reason": "insufficient_discovery_sessions"}
+        if date_cut == len(days):
+            return {"status": "partial", "reason": "no_holdout_sessions"}
+
     blocking = []
     consecutive = 0
     for index, day in enumerate(days):
+        if date_cut is not None and index >= date_cut:
+            break  # No anchor search or warmup probe in explicitly held-out sessions.
+        if discovery_percent is not None:
+            earliest_score = index + max(0, warmup - consecutive)
+            if (len(days) - earliest_score) * discovery_percent < 100:
+                return {"status": "partial", "reason": "insufficient_discovery_sessions"}
         prior = days[index - 1] if consecutive else None
         admitted, issues = evidence(day, prior)
         missing = required - admitted
@@ -101,11 +161,14 @@ def plan_split(days, required, *, warmup, evidence, inherited_validation=None):
         if inherited_validation is not None:
             # Caller supplies only authenticated, jointly visible Discovery
             # sessions. Never split that shortened intersection a second time.
-            if not inherited_validation or remainder[-1] >= inherited_validation[0]:
-                raise ValueError("Invalid inherited ETF boundary")
             return {"status": "planned", "warmup": days[index - warmup:index],
                     "development": remainder, "validation": inherited_validation}
-        cut = research_cut(remainder)
+        if date_cut is not None:
+            cut = date_cut - index
+        elif discovery_percent not in (None, 70):
+            cut = len(remainder) * discovery_percent // 100
+        else:
+            cut = research_cut(remainder)
         return {
             "status": "planned", "warmup": days[index - warmup:index], "development": remainder[:cut],
             "validation": remainder[cut:],
