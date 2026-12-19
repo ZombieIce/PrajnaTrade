@@ -22,8 +22,16 @@ def register(commands, single):
         ("run", "Execute the exact preview, storing a new private trial"),
         ("compare", "Compare named trials without rerunning strategies"),
         ("resume", "List trials or reopen one without rerunning strategies"),
+        ("freeze-cut", "Preview or explicitly confirm a new custom ETF cut without running a strategy"),
     ):
         command = actions.add_parser(action, allow_abbrev=False, help=help_text)
+        if action == "freeze-cut":
+            command.add_argument("--name", required=True, action=single)
+            command.add_argument("--research-grant", required=True, action=single)
+            command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
+            command.add_argument("--preview-id", action=single, help="Confirm the exact cut from this action's preview")
+            _register_split(command, single, required=True)
+            continue
         command.add_argument("--name", action=single, help="Study name; omit to recover a unique frozen study")
         command.add_argument("--research-grant", action=single, help="Explicit local authority; omit to recover")
         command.add_argument("--symbols", nargs="+", action=single, help="Exact ETF basket for recovery")
@@ -42,11 +50,7 @@ def register(commands, single):
                                  help="Require a compatible earlier boundary; never inherit its read grant")
             command.add_argument("--label", action=single, help="Human-readable study name")
         if action == "preview":
-            split = command.add_mutually_exclusive_group()
-            split.add_argument("--discovery-end", action=single, help="Preview an inclusive Discovery cutoff (YYYY-MM-DD)")
-            split.add_argument("--holdout-years", type=int, action=single, help="Preview N recent calendar years reserved")
-            split.add_argument("--discovery-percent", type=int, action=single,
-                               help="Preview Discovery percentage of post-warmup sessions (1–99)")
+            _register_split(command, single)
         if action == "run":
             command.add_argument("--preview-id", required=True, action=single)
             command.add_argument("--run", required=True, action=single)
@@ -61,6 +65,19 @@ def register(commands, single):
         if action in ("resume", "compare"):
             command.add_argument("--format", choices=("json", "html"), action=single,
                                  help="Print a private offline HTML report or the original JSON")
+
+
+def _register_split(command, single, *, required=False):
+    split = command.add_mutually_exclusive_group(required=required)
+    split.add_argument("--discovery-end", action=single, help="Preview an inclusive Discovery cutoff (YYYY-MM-DD)")
+    split.add_argument("--holdout-years", type=int, action=single, help="Preview N recent calendar years reserved")
+    split.add_argument("--discovery-percent", type=int, action=single,
+                       help="Preview Discovery percentage of post-warmup sessions (1–99)")
+
+
+def _split_options(args):
+    return {key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
+            if (value := getattr(args, key, None)) is not None}
 
 
 _FIELDS = list(PORTFOLIO_DISCOVERY_FIELDS)
@@ -152,8 +169,7 @@ def _plan(roots, args):
 
     if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
         raise TrialError("Use a lower-case strategy ID")
-    split = {key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
-             if (value := getattr(args, key, None)) is not None}
+    split = _split_options(args)
     if split and args.cycle is not None:
         raise TrialError("Split previews apply only to new ETF cycles. Omit split options to reuse the frozen cut.")
     schedule = preview_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
@@ -571,13 +587,18 @@ def _cross_basket(roots, args):
 def dispatch(args):
     from prajna_core.data.daily_cycles import CycleProtectionError
     from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
-    from prajna_core.data.etf_prepare import prepare_etf_discovery
+    from prajna_core.data.etf_prepare import prepare_etf_cut, prepare_etf_discovery
     from prajna_core.data.etf_research_grants import IncompleteGrantRecord
 
     try:
         if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
             raise TrialError("Name one saved run to generate an HTML report")
         roots = resolve_workspace(args.workspace)
+        if args.action == "freeze-cut":
+            report = prepare_etf_cut(roots, name=args.name, research_grant=args.research_grant,
+                                     warmup=120 if args.warmup is None else args.warmup, split=_split_options(args), preview_id=args.preview_id)
+            print(canonical_json(report))
+            return 3 if report["status"] == "partial" else 0
         if args.action == "compare" and getattr(args, "study_run", None):
             return _cross_basket(roots, args)
         continuing = _recover(roots, args)

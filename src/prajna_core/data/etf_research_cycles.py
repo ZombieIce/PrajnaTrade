@@ -457,9 +457,27 @@ def _cycle_report(record):
     }
 
 
-def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None, split=None):
+def _cut_confirmation(name, auth, split, document, previous_cycle_id):
+    return digest({
+        "scope": "etf_cut_confirmation_v1", "name": name, "authorization": auth,
+        "split_choice": split, "snapshot": digest(document), "previous_cycle_id": previous_cycle_id,
+    })
+
+
+def _require_cut_confirmation(record, name, auth, split, preview_id):
+    if (preview_id is None or record["name"] != name or auth != record["authorization"]
+            or record.get("split_confirmation") != preview_id
+            or _cut_confirmation(name, auth, split, record["projection_reference"],
+                                 record["previous_cycle_id"]) != preview_id):
+        raise CycleProtectionError("A new split cannot replace an existing frozen ETF boundary")
+
+
+def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None, split=None,
+                             confirm_cut=False, preview_id=None):
     """Authenticate a proposed reference without publishing a Build or opening price objects."""
     _check_name(name)
+    if confirm_cut and not split:
+        raise ResearchBuildError("Expected an exact cut selection")
     if split and (inherit_cycle is not None or renew_from is not None):
         raise CycleProtectionError("A new split cannot replace an inherited ETF boundary")
     selected = access.selection(access.grant["selection"], **selected)
@@ -480,7 +498,7 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
                                  and r["authorization"]["selection"] == selected), None)
         if existing is not None:
             if split:
-                raise CycleProtectionError("A new split cannot replace an existing frozen ETF boundary")
+                _require_cut_confirmation(existing, name, auth, split, preview_id if confirm_cut else None)
             if renew_from is not None:
                 source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
                                                 renew_from=renew_from)
@@ -493,6 +511,9 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
             _require_boundary_source(access, auth, records[:records.index(existing)], reopening=access.portfolio)
             access = _verify_inheritance(access, existing, records, protected)
             _current_projection(access, existing, coverage=coverage)
+            if confirm_cut:
+                return ({"status": "recorded", "warmup": existing["warmup"], "development": existing["development"],
+                         "name": name, "cycle_id": existing["cycle_id"]}, access.checkpoint)
             return ({
                 **{k: existing[k] for k in ("name", "cycle_id", "frozen_id", "dev_snapshot_id", "warmup", "development")},
                 **_overlap_summary(access.roots, records, existing, portfolio=access.portfolio),
@@ -505,7 +526,10 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
             access.checkpoint()
             return schedule, access.checkpoint
         _protect_new(access.roots.data, schedule, records, legacy)
-        _projection_plan(access, auth, schedule, coverage=coverage)
+        document = _projection_plan(access, auth, schedule, coverage=coverage)
+        confirmation = ({"preview_id": _cut_confirmation(name, auth, split, document,
+                                                          records[-1]["cycle_id"] if records else None)}
+                        if confirm_cut else {})
         # The actual overlap guard above still runs. Speculative cut choices
         # do not receive an inventory of prior protected usage.
         summary = ({"validation_overlap_status": "unknown", "validation_overlap_count": None} if split
@@ -513,13 +537,16 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
         access.checkpoint()
         return ({
             "status": "planned", "name": name, "warmup": schedule["warmup"], "coverage": coverage,
-            "development": schedule["development"], "reuses_boundary": renewal, **summary,
+            "development": schedule["development"], "reuses_boundary": renewal, **summary, **confirmation,
         }, access.checkpoint)
 
 
 def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inherit_cycle=None, portfolio=False,
-                            renew_from=None):
+                            renew_from=None, split=None, preview_id=None):
     _check_name(args.name)
+    if (bool(split) != (preview_id is not None)
+            or split and (not portfolio or inherit_cycle is not None or renew_from is not None)):
+        raise ResearchBuildError("Expected a confirmed new ETF cut under the current owner")
     warmup = 0 if args.warmup is None else args.warmup
     if warmup < 0 or args.signal_cutoff not in (None, "15:31"):
         raise ResearchBuildError("Native ETF cycles require the original Shanghai 15:31 boundary and nonnegative warmup")
@@ -542,6 +569,8 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             raise ResearchBuildError("ETF cycle name is already frozen")
         alias = same_name or next((r for r in records if r["authorization"] == auth), None)
         if alias is not None:
+            if split:
+                _require_cut_confirmation(alias, args.name, auth, split, preview_id)
             if renew_from is not None:
                 source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
                                                 renew_from=renew_from)
@@ -553,6 +582,9 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             access = _verify_inheritance(access, alias, records, protected)
             document = _current_projection(access, alias)
             if same_name is not None or reuse_alias:
+                if split:
+                    access.checkpoint()
+                    return {"status": "recorded", "cycle_id": alias["cycle_id"], "reused_cycle": True}
                 summary = _overlap_summary(roots, records, alias, portfolio=access.portfolio)
                 access.checkpoint()
                 return _cycle_report(alias | summary)
@@ -560,13 +592,16 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             _protect_new(roots.data, schedule, records, legacy)
         else:
             access, auth, schedule, _ = _new_cycle_plan(
-                access, auth, records, protected, allow_renewal=reuse_alias, renew_from=renew_from,
+                access, auth, records, protected, allow_renewal=reuse_alias, renew_from=renew_from, split=split,
             )
             if schedule["status"] != "planned":
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], **schedule}
             _protect_new(roots.data, schedule, records, legacy)
             document = _projection_plan(access, auth, schedule)
+        previous_cycle_id = records[-1]["cycle_id"] if records else None
+        if split and _cut_confirmation(args.name, auth, split, document, previous_cycle_id) != preview_id:
+            raise ResearchBuildError("ETF cut changed before publication; preview again")
         snapshot = digest(document)
         overlap = _overlap(roots, records, auth, access.grant["data_kind"], schedule["validation"])
         record = append_cycle(directory, records, {
@@ -574,10 +609,13 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
             "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": access.grant["data_kind"],
             "authorization": auth, "dev_snapshot_id": snapshot, "frozen_id": document["frozen_id"],
             "projection_reference": document,
-            "previous_cycle_id": records[-1]["cycle_id"] if records else None,
+            "previous_cycle_id": previous_cycle_id,
+            **({"split_confirmation": preview_id} if split else {}),
             **overlap, "exploration_only": document["exploration_only"],
             "formal_validation_eligible": False, "shadow_eligible": False,
         }, before_write=access.checkpoint)
+        if split:
+            return {"status": "recorded", "cycle_id": record["cycle_id"], "reused_cycle": False}
         return _cycle_report(record)
 
 
