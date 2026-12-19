@@ -12,9 +12,10 @@ from test_v2_etf_research_bridge import operator  # noqa: F401
 from test_v2_factor_fixed import record_workspace
 from test_v2_observed_discovery import MACOS
 
-from prajna_core.contracts import TargetAllocationIntent
+from prajna_core.adapters.observed_replay import run_observed
+from prajna_core.contracts import MonthlyEqualWeightBenchmark, TargetAllocationIntent
+from prajna_core.contracts.schema import digest
 from prajna_core.data.etf_events import share_events
-from prajna_core.data.etf_portfolio import _equal, _ledger
 from prajna_core.data.etf_valuation import portfolio_panel
 from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
 from prajna_core.registry.portfolio import preview_portfolio_package
@@ -87,7 +88,20 @@ def test_installed_preview_uses_the_original_split_notice_for_strategy_and_contr
         assert plan["share_events"] == [TERMS], plan["preview_id"]
         assert plan["benchmark_name"] == "buy_and_hold"
     assert preview("strategy", "permanent") == plans[0]
-    assert len(transfers) == 1  # Invented SDK capture once; previews open no market payload.
+
+    # The original b1630c7 envelope used the same canonical ID inputs but
+    # had no 513500 event. Construct that old request without an old install.
+    old_plan = {k: v for k, v in plans[0].items() if k != "preview_id"}
+    old_plan["share_events"] = []
+    stale_id = digest({"plan": old_plan, "grant": grant, "template": "permanent", "requested_warmup": 0})
+    assert stale_id != plans[0]["preview_id"]
+    rejected = operator(
+        "etf", "run", "--name", "split_check", "--research-grant", grant, "--strategy", "strategy",
+        "--template", "permanent", "--warmup", "0", "--preview-id", stale_id, "--run", "stale",
+        program="prajna-discovery", allowed=set(), code=2,
+    )
+    assert rejected["error"] == "Plan, package or assumptions changed. Preview the current request again."
+    assert len(transfers) == 1  # Invented SDK capture once; no market payload opened.
 
 
 def _invented_projection(symbols=(SYMBOL,), days=DAYS, *, resumed="5.5"):
@@ -150,27 +164,34 @@ def test_split_candidate_and_both_controls_keep_registered_economic_exposure():
 
 
 
-def _native_account(data, name, initial_cash, decision, *, cost=0):
-    # Exercise PrajnaTrade's trusted observed ledger with fixture intents or the
-    # product's built-in controls; this does not exercise a strategy worker.
-    members = data["selection"]["symbols"]
-    panel = portfolio_panel(data, symbols=members, prehistory=[])
-    opts = {"initial_cash": initial_cash, "transaction_cost_bps": cost, "slippage_bps": 0}
-    return _ledger(name, panel, opts, decision, lambda: None)
+def _native_account(data, initial_cash, *, decision=None, benchmark=None, cost=0, **options):
+    # The shared public observed replay accepts a trusted fixture callback or
+    # its own built-in benchmark. No strategy worker is involved here.
+    panel = portfolio_panel(data, symbols=data["selection"]["symbols"], prehistory=[]).for_ledger()
+    result = run_observed(panel, decision=decision, benchmark=benchmark, history_counts={}, schedule={},
+                          initial_cash=initial_cash, transaction_cost_bps=cost, slippage_bps=0,
+                          trading_cost_policy=None, **options)
+    return result, panel.changes
 
 
 def test_monthly_equity_control_and_buy_hold_diverge_only_after_the_monthly_signal():
     other = "513300"
+    symbols = (other, SYMBOL)
     days = [*DAYS, "2022-04-01", "2022-04-06"]
-    data = _invented_projection((other, SYMBOL), days, resumed="5.3")
+    data = _invented_projection(symbols, days, resumed="5.3")
     for day in days[-2:]:
         for field in ("etf_open", "etf_close"):
             cell(data, other, day, field)["value"] = "9.4"
-    monthly = _native_account(data, "monthly_equal_weight", 100_000, _equal([other, SYMBOL], True))
-    hold = _native_account(data, "buy_and_hold", 100_000, _equal([other, SYMBOL], False))
-    assert monthly["settled"] and hold["settled"]
-    assert monthly["equity_curve"][:-1] == hold["equity_curve"][:-1]
-    assert monthly["share_changes"] == hold["share_changes"] == [{
+
+    def hold_equal(context, invested, *, history):
+        return TargetAllocationIntent(weights=None if invested else dict.fromkeys(symbols, 0.5)), True
+
+    monthly, monthly_changes = _native_account(data, 100_000, benchmark=MonthlyEqualWeightBenchmark(constituents=symbols))
+    hold, hold_changes = _native_account(data, 100_000, decision=hold_equal)
+    assert monthly["metrics"]["raw_price_return"] is not None and hold["metrics"]["raw_price_return"] is not None
+    for row_a, row_b in zip(monthly["equity_curve"][:-1], hold["equity_curve"][:-1], strict=True):
+        assert (row_a["nav"], row_a["shares"]) == (row_b["nav"], row_b["shares"])
+    assert monthly_changes == hold_changes == [{
         "session": SPLIT, "symbol": SYMBOL, "old_shares": 5000,
         "new_shares": 10000, "ratio": "2", "rounding": "floor",
     }]
@@ -188,30 +209,31 @@ def test_sale_completed_on_record_date_leaves_no_units_to_convert():
         weights = {days[0]: {SYMBOL: 1}, DAYS[0]: {SYMBOL: 0, "CASH": 1}}.get(context.signal_date)
         return TargetAllocationIntent(weights=weights), state
 
-    ledger = _native_account(_invented_projection(days=days), "record_sale", 1100, intents, cost=10)
+    ledger, changes = _native_account(_invented_projection(days=days), 1100, decision=intents, cost=10)
     assert [(f["date"], f["side"], f["quantity"]) for f in ledger["fills"]] == [
         (DAYS[0], "buy", 100), (RECORD, "sell", 100),
     ]
-    assert ledger["share_changes"] == []
+    assert changes == []
     assert ledger["equity_curve"][2]["shares"][SYMBOL] == ledger["equity_curve"][3]["shares"][SYMBOL] == 0
     assert ledger["equity_curve"][2]["nav"] == ledger["equity_curve"][-1]["nav"] == 1098
-    assert ledger["metrics"]["fees"] == 2
+    assert sum(f["fee"] for f in ledger["fills"]) == 2
 
 
 def test_record_close_buy_stays_pending_on_halt_and_sizes_at_actual_resume_open():
-    def intents(context, state, *, history):
-        weights = {SYMBOL: 1} if context.signal_date == RECORD else None
-        return TargetAllocationIntent(weights=weights), state
-
-    ledger = _native_account(_invented_projection(), "pending_buy", 1210, intents, cost=10)
+    other = "513300"
+    symbols = (other, SYMBOL)
+    ledger, changes = _native_account(
+        _invented_projection(symbols), 2420, benchmark=MonthlyEqualWeightBenchmark(constituents=symbols),
+        cost=10, score_start=SPLIT, monthly_max_retries=3,
+    )
     halted, resumed = ledger["order_attempts"]
     assert not halted["batch_complete"] and halted["date"] == SPLIT
-    assert halted["fills"] == [] and SYMBOL not in halted["opening_prices"]
-    assert halted["cash"] == 1210 and ledger["share_changes"] == []
+    assert [fill["symbol"] for fill in halted["fills"]] == [other] and SYMBOL not in halted["opening_prices"]
+    assert halted["cash"] == 1419 and changes == []
     assert resumed["batch_complete"] and resumed["date"] == RESUME
-    fill, = ledger["fills"]
+    fill, = [f for f in ledger["fills"] if f["symbol"] == SYMBOL]
     assert fill["date"] == RESUME and fill["quantity"] == 200 and float(fill["raw_open"]) == 5.5
-    assert ledger["metrics"]["fees"] == pytest.approx(1.1)
+    assert fill["fee"] == pytest.approx(1.1)
 
 
 @pytest.mark.isolation
