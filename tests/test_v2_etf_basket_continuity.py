@@ -88,7 +88,8 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
     # The durable preference is already recorded. No second approval or manual internal IDs.
     mid = sync(FIVE, OLD)
     assert mid["discovery_registration"]["status"] in {"recorded", "reused"}
-    five, first = run(FIVE, "five", mid)
+    five_name = () if execute else ("--name", "five_reference")
+    five, first = run(FIVE, "five", mid, *five_name)
     assert five["development"] == base["development"]
     wide = sync(THIRTEEN, NEW)
     assert wide["discovery_registration"]["status"] in {"recorded", "reused"}
@@ -112,8 +113,30 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
         compared = discover("compare", "--study-run", five["name"] + "/first",
                             "--study-run", thirteen["name"] + "/first", allowed=set())
         assert compared["status"] == "completed" and compared["scored_calendar"] == thirteen["development"]
+    else:
+        # Each operator invocation starts a separate console process. Recompose
+        # the original five from the wider data version without shifting the cut.
+        restored, second = run(FIVE, "five_again", wide, "--from-study", thirteen["name"],
+                               "--name", "five_from_thirteen")
+        assert restored["version_id"] == wide["etf_handoff_version"] != five["version_id"]
+        assert second["cycle_id"] != first["cycle_id"]
+        for field in ("warmup", "score_start", "development"):
+            assert restored[field] == five[field]
+
+        ambiguous = discover("resume", "--symbols", *FIVE, allowed=set(), code=2)
+        assert {row["study"] for row in ambiguous["choices"]} == {"five_reference", "five_from_thirteen"}
+        for expected, pinned in ((five, first), (restored, second)):
+            reopened = discover("resume", "--name", expected["name"], allowed=set())
+            assert reopened["cycle_id"] == pinned["cycle_id"]
+            new_preview = preview(FIVE, "later_strategy", "--name", expected["name"])
+            for field in ("version_id", "warmup", "score_start", "development"):
+                assert new_preview[field] == expected[field]
+
     operator("revoke-etf-research", "--research-grant", grant["grant_id"])
     discover("resume", "--symbols", *FIVE, "--run", "first", allowed=set(), code=2)
+    if not execute:
+        for name in ("five_reference", "five_from_thirteen"):
+            discover("resume", "--name", name, allowed=set(), code=2, forbid_cycle_and_result=True)
     assert len(transfers) == n
 
 
