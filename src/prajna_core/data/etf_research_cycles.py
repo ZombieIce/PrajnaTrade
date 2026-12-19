@@ -506,7 +506,10 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
             return schedule, access.checkpoint
         _protect_new(access.roots.data, schedule, records, legacy)
         _projection_plan(access, auth, schedule, coverage=coverage)
-        summary = _overlap(access.roots, records, auth, access.grant["data_kind"], schedule["validation"])
+        # The actual overlap guard above still runs. Speculative cut choices
+        # do not receive an inventory of prior protected usage.
+        summary = ({"validation_overlap_status": "unknown", "validation_overlap_count": None} if split
+                   else _overlap(access.roots, records, auth, access.grant["data_kind"], schedule["validation"]))
         access.checkpoint()
         return ({
             "status": "planned", "name": name, "warmup": schedule["warmup"], "coverage": coverage,

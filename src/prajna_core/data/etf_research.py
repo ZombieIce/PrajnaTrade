@@ -122,6 +122,24 @@ def _allocation_errors(template):
         raise TrialError(hint) from None
 
 
+def _split_advisory(schedule):
+    """Serialize only a prospective Discovery window, never a run or protected history."""
+    keys = ("status", "data_kind", "version_id", "formal_validation_eligible", "shadow_eligible",
+            "split_preview_only", "advisory")
+    report = {"scope": "development", **{key: schedule[key] for key in keys}}
+    if schedule["status"] == "partial":
+        return {**report, "reason": schedule["reason"]}
+    window = schedule["window"]
+    return {
+        **report, "name": schedule["name"], "symbols": sorted(schedule["coverage"]),
+        "window": {key: window[key] for key in ("warmup_start", "score_start", "score_end", "reasons")},
+        "warmup_sessions": len(schedule["warmup"]), "scoring_sessions": len(schedule["development"]),
+        "coverage": {sym: {key: value[key] for key in ("sessions", "complete_sessions", "missing_fields")}
+                     for sym, value in schedule["coverage"].items()},
+        **{key: schedule[key] for key in _OVERLAP},
+    }
+
+
 def _plan(roots, args):
     from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_prepare import preview_etf_discovery
@@ -144,7 +162,7 @@ def _plan(roots, args):
                                      **({"split": split} if split else {}),
                                      **({"symbols": args.selected_basket} if getattr(args, "selected_basket", None) else {}))
     if schedule["status"] == "partial":
-        return schedule, None
+        return (_split_advisory(schedule) if split else schedule), None
     if schedule["status"] != "planned":
         raise TrialError("No authorized research plan")
     symbols = sorted(schedule["selection"]["symbols"])
@@ -172,6 +190,9 @@ def _plan(roots, args):
         required = parameters["window"]
     if required > len(schedule["warmup"]):
         raise TrialError("Insufficient fixed warmup. Use one shared compute-only prefix for every comparison.")
+    if split:
+        portfolio_options(roots.root, package)  # Keep package/options validation even without an execution preview.
+        return _split_advisory(schedule), None
     plan = {
         "scope": "development", "status": "planned", "name": schedule["name"],
         "strategy_id": args.strategy, "label": args.label or args.strategy, "symbols": symbols,
@@ -204,8 +225,6 @@ def _plan(roots, args):
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
         if not complete:
             plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
-    if split:
-        return {**plan, "split_preview_only": True, "advisory": schedule["advisory"]}, package
     renewal = getattr(args, "renew_from", None)
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
                                  "requested_warmup": args.warmup,

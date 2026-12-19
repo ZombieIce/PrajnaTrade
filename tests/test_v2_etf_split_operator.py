@@ -20,16 +20,23 @@ def test_installed_split_preview_is_prospective_and_never_writes(tmp_path, capsy
     before = set(roots.data.rglob("*"))
     preview = _args(request, "preview")
     default = operator(*preview, **options)
-    by_date = operator(*preview, "--discovery-end", "2024-04-06", **options)
+    by_date = operator(*preview, "--discovery-end", "2024-04-06", "--dividends", "reviewed", **options)
     by_percent = operator(*preview, "--discovery-percent", "20", **options)
     assert default["development"][-1] > "2024-04-05"
+    assert default["validation_overlap_status"] == "known" and default["validation_overlap_count"] == 0
     for plan in (by_date, by_percent):
-        assert plan["development"] == SESSIONS[3:5]
-        assert plan["warmup"] == SESSIONS[1:3]
+        assert plan["window"]["score_start"] == SESSIONS[3]
+        assert plan["window"]["score_end"] == SESSIONS[4]
+        assert plan["window"]["warmup_start"] == SESSIONS[1]
+        assert plan["scoring_sessions"] == plan["warmup_sessions"] == 2
+        assert "authorized_interval" not in plan["window"]
+        assert all("session_issues" not in row for row in plan["coverage"].values())
         assert plan["split_preview_only"] and not plan["formal_validation_eligible"]
-        assert not {"preview_id", "validation", "validation_boundary"} & plan.keys()
+        assert plan["validation_overlap_status"] == "unknown" and plan["validation_overlap_count"] is None
+        assert not {"preview_id", "validation", "validation_boundary", "development", "warmup",
+                    "share_events", "dividend_evidence", "package", "parameters"} & plan.keys()
     short = operator(*preview, "--holdout-years", "1", **options, code=3)
-    assert short["status"] == "partial" and short["split_preview_only"]
+    assert short["status"] == "partial" and short["split_preview_only"] and "blocking" not in short
     assert set(roots.data.rglob("*")) == before
 
 
