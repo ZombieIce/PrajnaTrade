@@ -122,7 +122,8 @@ def test_compares_recorded_dataset_windows_without_treating_alignment_as_a_new_c
         warmup=["2023-12-29", DAYS[0]],
         frozen_warmup=["2023-12-29"],
         frozen_development=DAYS,
-        window={"reasons": ["bounded_by_original_open_scope", "compute_only_warmup", "<span>private</span>"]},
+        window={"reasons": ["selected_member_listing", "bounded_by_original_open_scope", "compute_only_warmup",
+                            "<span>private</span>"], "listing_limiting_members": ["C", "outside-basket"]},
     )
     original = deepcopy(reports)
     comp = compare_baskets(reports)
@@ -132,17 +133,21 @@ def test_compares_recorded_dataset_windows_without_treating_alignment_as_a_new_c
     assert early["recorded_window"] == {
         "score_start": DAYS[0], "score_end": DAYS[3], "score_sessions": 4,
         "before_common_sessions": 1, "after_common_sessions": 0, "warmup": None, "reasons": [],
+        "warmup_status": "not_recorded", "listing_limiting_members": [],
     }
     assert late["recorded_window"] == {
         "score_start": DAYS[1], "score_end": DAYS[4], "score_sessions": 4,
         "before_common_sessions": 0, "after_common_sessions": 1,
         "warmup": {"start": "2023-12-29", "end": DAYS[0], "sessions": 2},
-        "reasons": ["bounded_by_original_open_scope", "compute_only_warmup"],
+        "warmup_status": "verified",
+        "reasons": ["selected_member_listing", "bounded_by_original_open_scope", "compute_only_warmup"],
+        "listing_limiting_members": ["C"],
     }
     assert reports == original
     html = render_cross_baskets(comp)
     assert "Recorded data inputs" in html and "late-version" in html and "early-version" in html
     assert "2023-12-29 to 2024-01-02 (2 sessions)" in html and "not recorded" in html
+    assert "limiting member: C" in html and "outside-basket" not in html
     assert "<span>private</span>" not in html and "private&lt;" not in html
 
 
@@ -161,6 +166,12 @@ def test_warmup_visibility_requires_a_reconciled_recorded_prefix(recorded, expec
     reports[0] = receipt("early", ["A", "B"], DAYS, [100, 103, 104, 105, 108], True)
     reports[0].update(recorded)
     comp = compare_baskets(reports)
-    assert comp["trials"][0]["recorded_window"]["warmup"] == expected
-    assert "private/non-date" not in render_cross_baskets(comp)
+    window = comp["trials"][0]["recorded_window"]
+    assert window["warmup"] == expected
+    assert window["warmup_status"] == ("verified" if expected is not None else
+                                        "unverified" if "warmup" in recorded else "not_recorded")
+    html = render_cross_baskets(comp)
+    assert "private/non-date" not in html
+    if expected is None and "warmup" in recorded:
+        assert "not verifiable" in html
     assert comp["scored_calendar"] == DAYS[1:]

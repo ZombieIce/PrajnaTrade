@@ -87,12 +87,18 @@ def _warmup_window(report, scored):
 def _recorded_window(report, scored, common):
     window = report.get("window")
     reasons = window.get("reasons") if isinstance(window, dict) else None
+    reasons = [r for r in _WINDOW_REASONS if r in reasons] if isinstance(reasons, list) else []
+    limiting = window.get("listing_limiting_members") if "selected_member_listing" in reasons else None
+    warmup = _warmup_window(report, scored)
+    warmup_status = "not_recorded"
+    if "warmup" in report:
+        warmup_status = "verified" if warmup is not None else "unverified"
     return {
         "score_start": scored[0], "score_end": scored[-1], "score_sessions": len(scored),
         "before_common_sessions": scored.index(common[0]),
         "after_common_sessions": len(scored) - scored.index(common[-1]) - 1,
-        "warmup": _warmup_window(report, scored),
-        "reasons": [r for r in _WINDOW_REASONS if r in reasons] if isinstance(reasons, list) else [],
+        "warmup": warmup, "warmup_status": warmup_status, "reasons": reasons,
+        "listing_limiting_members": [s for s in report["symbols"] if s in limiting] if isinstance(limiting, list) else [],
     }
 
 
@@ -158,11 +164,13 @@ def _dataset_rows(trials):
     for trial in trials:
         window = trial["recorded_window"]
         warmup = window["warmup"]
-        warmup_text = "not recorded"
+        warmup_text = "not recorded" if window["warmup_status"] == "not_recorded" else "not verifiable"
         if warmup is not None:
             warmup_text = (f"{warmup['start']} to {warmup['end']} ({warmup['sessions']} sessions)"
                            if warmup["sessions"] else "0 sessions")
         reasons = "; ".join(_WINDOW_REASONS[r] for r in window["reasons"]) or "not recorded"
+        if limiting := window["listing_limiting_members"]:
+            reasons += "; limiting member: " + ", ".join(limiting)
         yield (
             trial["cycle_id"], trial["run_name"], trial["version_id"], ", ".join(trial["symbols"]), warmup_text,
             f"{window['score_start']} to {window['score_end']} ({window['score_sessions']} sessions)",
