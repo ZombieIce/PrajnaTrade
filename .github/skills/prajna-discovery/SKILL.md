@@ -360,6 +360,7 @@ skip isolation or change a frozen lock to fix a timeout. See the
    交 [Data](../prajna-data/SKILL.md) 优先复用本机固定版本，仅在明确许可内补缺。
    需要同一篮子下 `etf_close`、`etf_open`、`suspended` 的有效历史研究许可。
    核对[数据契约](../../../docs/contracts/etf-history.md)，缺权就停；周期、报告和工作区不授予许可。
+   首次独立建周期前，用[只读切分建议](etf-split-guidance.md)展示选项，请用户确认一次。续研沿用明确匹配的原周期。
 3. **预览。** 在 [Define](../prajna-define/SKILL.md) 核对研究意图后，由下面的入口生成或读取外部
    Python 包，不再另建通用空仓示例。报告中文名、短名、真实或合成、代码、覆盖缺口、共同预热和计分区间、
    固定版本、基准是否含 CASH、费用与假设。留出重叠只展示已核实的总数，未知不当作零，不显示留出日期。
