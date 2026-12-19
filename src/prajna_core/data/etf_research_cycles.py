@@ -254,11 +254,13 @@ def _exact_renewal(access, auth, records, protected, *, allow_upgrade, renew_fro
     return previous, _with_boundary_authority(access, source)
 
 
-def _new_cycle_plan(access, auth, records, protected, *, allow_renewal, renew_from=None):
+def _new_cycle_plan(access, auth, records, protected, *, allow_renewal, renew_from=None, split=None):
     if access.portfolio and auth["workspace_ref"] != owner_workspace_reference(access.roots):
         raise CycleProtectionError("A prior ETF grant can only reopen its original frozen study")
     renewed = _exact_renewal(access, auth, records, protected, allow_upgrade=allow_renewal, renew_from=renew_from)
     if renewed is not None:
+        if split:
+            raise CycleProtectionError("A new split cannot replace an existing ETF renewal boundary")
         previous, access = renewed
         original_warmup = len(previous["warmup"])
         if not allow_renewal and auth["warmup_sessions"] != original_warmup:
@@ -271,14 +273,16 @@ def _new_cycle_plan(access, auth, records, protected, *, allow_renewal, renew_fr
     if "inherit_cycle" in auth:
         days, reserved, access = _boundary(access, auth, records, protected)
         boundary = (days, reserved)
-    return access, auth, _schedule(access, auth, records, protected, boundary=boundary), False
+    return access, auth, _schedule(access, auth, records, protected, boundary=boundary, split=split), False
 
 
-def _schedule(access, auth, records, protected, *, boundary=None):
+def _schedule(access, auth, records, protected, *, boundary=None, split=None):
     selected = auth["selection"]
     warmup = auth["warmup_sessions"]
     required = {(symbol, field) for symbol in selected["symbols"] for field in selected["fields"]}
     previous = next((r for r in records if _axis(r["authorization"]) == _axis(auth)), None)
+    if split and (previous is not None or boundary is not None):
+        raise CycleProtectionError("A new split cannot replace a frozen ETF boundary")
 
     def admitted(day):
         _protect((day,), protected)
@@ -333,7 +337,7 @@ def _schedule(access, auth, records, protected, *, boundary=None):
         return {key: previous[key] for key in ("warmup", "development", "validation")} | {"status": "planned"}
     calendar = checked_calendar(access.stored, access.headers)
     days = scoped_sessions(calendar, selected)
-    return plan_split(days, required, warmup=warmup, evidence=evidence)
+    return plan_split(days, required, warmup=warmup, evidence=evidence, **(split or {}))
 
 
 def _discovery_bounds(selected, days):
@@ -453,9 +457,11 @@ def _cycle_report(record):
     }
 
 
-def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None):
+def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None, *, renew_from=None, split=None):
     """Authenticate a proposed reference without publishing a Build or opening price objects."""
     _check_name(name)
+    if split and (inherit_cycle is not None or renew_from is not None):
+        raise CycleProtectionError("A new split cannot replace an inherited ETF boundary")
     selected = access.selection(access.grant["selection"], **selected)
     coverage = {}
     manifest = access.manifest(selected, cycle_reference=True)
@@ -473,6 +479,8 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
         existing = same or next((r for r in records if r["authorization"]["build_id"] == auth["build_id"]
                                  and r["authorization"]["selection"] == selected), None)
         if existing is not None:
+            if split:
+                raise CycleProtectionError("A new split cannot replace an existing frozen ETF boundary")
             if renew_from is not None:
                 source, access = _exact_renewal(access, auth, records, protected, allow_upgrade=True,
                                                 renew_from=renew_from)
@@ -491,7 +499,7 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
                 "build_id": auth["build_id"], "status": "planned", "coverage": coverage,
             }, access.checkpoint)
         access, auth, schedule, renewal = _new_cycle_plan(
-            access, auth, records, protected, allow_renewal=True, renew_from=renew_from,
+            access, auth, records, protected, allow_renewal=True, renew_from=renew_from, split=split,
         )
         if schedule["status"] != "planned":
             access.checkpoint()

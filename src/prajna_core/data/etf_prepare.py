@@ -15,9 +15,11 @@ from prajna_core.data.market_versions import archive_build
 _FIELDS = ("etf_close", "etf_open", "suspended")
 
 
-def preview_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None, symbols=None):
+def preview_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None,
+                          symbols=None, split=None):
     """Return only authorized Discovery bounds. No Build, grant or cycle creation."""
-    return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=False)
+    return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=False,
+                    split=split)
 
 
 def prepare_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cycle=None, renew_from=None, symbols=None):
@@ -25,7 +27,11 @@ def prepare_etf_discovery(roots, *, name, research_grant, warmup=120, inherit_cy
     return _prepare(roots, name, research_grant, warmup, inherit_cycle, renew_from, symbols, publish=True)
 
 
-def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, publish):
+def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, publish, split=None):
+    # A preview option cannot authorize publishing. The existing writer
+    # archives the Build before separately acquiring the cycle lock.
+    if split and publish:
+        raise ResearchBuildError("A proposed ETF split is read-only")
     if type(warmup) is not int or warmup < 0:
         raise ResearchBuildError("Expected a nonnegative common ETF warmup")
     access = authorize_research_access(roots, key, portfolio=True)
@@ -34,11 +40,14 @@ def _prepare(roots, name, key, warmup, inherit_cycle, renew_from, symbols, *, pu
         raise ResearchBuildError("Expected historical ETF Discovery authority")
     selected = access.selection(grant["selection"], fields=_FIELDS, symbols=symbols)
     renewal = {"renew_from": renew_from} if renew_from is not None else {}
-    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle, **renewal)
+    plan, checkpoint = preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle, **renewal,
+                                                **({"split": split} if split else {}))
     report = {
         "scope": "etf_discovery_preparation_v1", "data_kind": grant["data_kind"],
         "version_id": grant["version_id"], "formal_validation_eligible": False, "shadow_eligible": False,
     }
+    if split:
+        report.update(split_preview_only=True, advisory="Preview only. This cut is not frozen and cannot be run.")
     if plan["status"] != "planned":
         return {**report, **plan}
     original = plan["warmup"]

@@ -41,6 +41,12 @@ def register(commands, single):
             command.add_argument("--inherit-cycle", action=single,
                                  help="Require a compatible earlier boundary; never inherit its read grant")
             command.add_argument("--label", action=single, help="Human-readable study name")
+        if action == "preview":
+            split = command.add_mutually_exclusive_group()
+            split.add_argument("--discovery-end", action=single, help="Preview an inclusive Discovery cutoff (YYYY-MM-DD)")
+            split.add_argument("--holdout-years", type=int, action=single, help="Preview N recent calendar years reserved")
+            split.add_argument("--discovery-percent", type=int, action=single,
+                               help="Preview Discovery percentage of post-warmup sessions (1–99)")
         if action == "run":
             command.add_argument("--preview-id", required=True, action=single)
             command.add_argument("--run", required=True, action=single)
@@ -128,9 +134,14 @@ def _plan(roots, args):
 
     if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
         raise TrialError("Use a lower-case strategy ID")
+    split = {key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
+             if (value := getattr(args, key, None)) is not None}
+    if split and args.cycle is not None:
+        raise TrialError("Split previews apply only to new ETF cycles. Omit split options to reuse the frozen cut.")
     schedule = preview_etf_discovery(roots, name=args.name, research_grant=args.research_grant,
                                      warmup=args.warmup, inherit_cycle=args.inherit_cycle,
                                      renew_from=getattr(args, "renew_from", None),
+                                     **({"split": split} if split else {}),
                                      **({"symbols": args.selected_basket} if getattr(args, "selected_basket", None) else {}))
     if schedule["status"] == "partial":
         return schedule, None
@@ -193,6 +204,8 @@ def _plan(roots, args):
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
         if not complete:
             plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
+    if split:
+        return {**plan, "split_preview_only": True, "advisory": schedule["advisory"]}, package
     renewal = getattr(args, "renew_from", None)
     plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
                                  "requested_warmup": args.warmup,
