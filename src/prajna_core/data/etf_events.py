@@ -13,6 +13,14 @@ _SHARE_TERMS = (
         "source": ("https://www.sse.com.cn/disclosure/fund/announcement/c/new/"
                    "2022-08-24/512100_20220824_1_x5QccCZk.pdf"),
     },
+    {
+        "symbol": "513500", "record_date": "2022-03-28", "effective_date": "2022-03-29",
+        "known_on": "2022-03-18", "ratio": "2",  # two new units per registered old unit
+        # Integer units double exactly; the existing rounding step is a no-op.
+        "rounding": "floor", "full_day_halt": True,
+        "source": ("https://www.sse.com.cn/disclosure/fund/announcement/c/new/"
+                   "2022-03-18/513500_20220318_1_ZwC16pmA.pdf"),
+    },
 )
 
 
