@@ -117,7 +117,7 @@ def test_refuse_other_study_day_symbol_and_expiry_before_payload(tmp_path, capsy
         for invalid in ({"symbol": "600000"}, {"end": SESSIONS[2]}, {"end": SESSIONS[10]},
                         {"expiry": "2001-01-01T00:00:00Z"}):
             authorize(factor, req, research, code=2, **invalid)
-        authorize(factor, request(factor, cycle, name="etf_returns"), research, code=2)
+        authorize(factor, request(factor, cycle, name="etf_reversal"), research, code=2)
         fit = authorize(factor, req, research)
         factor("study-etf", *request(factor, cycle, days=2), "--grant", fit["grant_id"], code=2)
         factor("study-etf", *req, "--grant", fit["grant_id"], "--verify", "../forbidden", code=2)
@@ -186,6 +186,9 @@ def test_mock_personal_source_requires_opt_in_and_keeps_no_effect(
     req = request(factor, cycle)
     with no_payload(monkeypatch):
         authorize(factor, req, research, end=SESSIONS[8], code=2)
+        extension = request(factor, cycle, name="etf_trend")
+        forbidden = authorize(factor, (*extension, "--personal-research"), research, end=SESSIONS[8], code=2)
+        assert "synthetic engineering" in forbidden["error"]
         grant = authorize(factor, (*req, "--personal-research"), research, end=SESSIONS[8])
     report = factor("study-etf", *req, "--grant", grant["grant_id"])
     assert report["data_kind"] == "real" and report["contains_l3_evidence"] and report["exploration_only"]
