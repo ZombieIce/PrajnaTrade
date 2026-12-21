@@ -2,12 +2,96 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
+import time
+import weakref
 from collections import defaultdict
 from pathlib import Path
 
 import pytest
+from scripts import ci
 from scripts.ci import MISSING_ML4T, SKIP_REASONS
 from scripts.ci_isolation import COLLECTION_SKIP_FILES, PUBLIC_ITEM
+
+
+def command_kind(argv):
+    if type(argv) not in (list, tuple) or not argv or not isinstance(argv[0], (str, Path)):
+        return "unknown"
+    program = Path(argv[0]).name
+    pos = 1
+    if program in {"python", "python3", "python3.12"} and len(argv) >= 3 and argv[1] == "-m":
+        modules = {"prajna_core.workspace": "prajna-setup", "prajna_core.data": "prajna-data",
+                   "prajna_core.discovery": "prajna-discovery"}
+        program = modules.get(argv[2], "") if type(argv[2]) is str else ""
+        pos = 3
+    # Fixed-position enum comparisons only. Never interpret shell strings, options,
+    # paths, names of datasets/strategies, or arbitrary exception messages.
+    if pos >= len(argv) or type(argv[pos]) is not str:
+        return "unknown"
+    key = (program, argv[pos])
+    if key == ("prajna-discovery", "etf") and len(argv) > pos + 1 and type(argv[pos + 1]) is str:
+        return {"run": "etf_run", "preview": "etf_preview", "resume": "etf_resume",
+                "compare": "etf_compare"}.get(argv[pos + 1], "unknown")
+    return {("prajna-setup", "init"): "setup_init", ("prajna-setup", "upgrade"): "setup_upgrade",
+            ("prajna-setup", "verify"): "setup_verify", ("prajna-data", "etf-history"): "etf_history",
+            ("prajna-data", "etf-dataset"): "etf_dataset"}.get(key, "unknown")
+
+
+def bounded(value, maximum):
+    return round(value) if type(value) in (float, int) and 0 <= value <= maximum else None
+
+
+def cpu():
+    # Worker + reaped children (not a per-child or whole-host measurement).
+    values = os.times()
+    return values.user + values.system + values.children_user + values.children_system
+
+
+class NativeTiming:
+    def __init__(self):
+        self.start, self.cpu = time.monotonic(), cpu()
+        self.wall = {}
+        self.timed_out = None
+
+    def run(self, original, args, kwargs):
+        argv = args[0] if args else kwargs.get("args")
+        command = command_kind(argv)
+        phase = ci.NATIVE_PHASES.get(command)
+        start, start_cpu = time.monotonic(), cpu()
+        try:
+            return original(*args, **kwargs)
+        except subprocess.TimeoutExpired as exc:
+            if exc.cmd is argv:
+                raw = kwargs.get("timeout")
+                budget = None
+                if type(raw) in (float, int) and 1 <= raw <= ci.RUN_TIMEOUT_SECONDS and raw == int(raw):
+                    budget = int(raw)
+                self.timed_out = (weakref.ref(exc), command, budget,
+                                  bounded(time.monotonic() - start, ci.RUN_TIMEOUT_SECONDS),
+                                  bounded(cpu() - start_cpu, ci.RUN_TIMEOUT_SECONDS * 16))
+            raise
+        finally:
+            if phase is not None:
+                self.wall[phase] = self.wall.get(phase, 0) + (time.monotonic() - start)
+
+    def summary(self, exc):
+        command, budget, exit_kind = "unknown", None, "unknown"
+        cmd_wall_s = interval_cpu_s = None
+        if isinstance(exc, subprocess.TimeoutExpired):
+            command, exit_kind = command_kind(exc.cmd), "timeout"
+            # communicate() can report time remaining, not the configured timeout.
+            # Only an observation of this exact exception at the helper has the budget.
+            if self.timed_out is not None and self.timed_out[0]() is exc:
+                _, command, budget, cmd_wall_s, interval_cpu_s = self.timed_out
+        return {"command": command, "budget_s": budget, "exit": exit_kind,
+                "cmd_wall_s": cmd_wall_s, "interval_cpu_s": interval_cpu_s,
+                "wall_s": bounded(time.monotonic() - self.start, ci.RUN_TIMEOUT_SECONDS),
+                "cpu_s": bounded(cpu() - self.cpu, ci.RUN_TIMEOUT_SECONDS * 16),
+                "phase_wall_s": {phase: bounded(seconds, ci.RUN_TIMEOUT_SECONDS) for phase, seconds in self.wall.items()}}
+
+
+_TIMING = pytest.StashKey[NativeTiming]()
 
 
 def item_identity(nodeid):
@@ -39,6 +123,30 @@ class Observer:
         self.assignment = None
         if source := config.option.isolation_assignment:
             self.assignment = set(json.loads(source.read_text()))
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item, nextitem):
+        # All fixture and teardown calls run unchanged. Only helpers already
+        # present in this worker receive an optional timing observation.
+        timing = item.stash[_TIMING] = NativeTiming()
+        hook = getattr(sys.modules.get("cli_helpers"), "native_command_observation", None)
+        token = hook.set(timing.run) if hook is not None else None
+        try:
+            return (yield)
+        finally:
+            if token is not None:
+                hook.reset(token)
+            del item.stash[_TIMING]
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        if (call.when == "call" and report.failed and call.excinfo is not None
+                and isinstance(call.excinfo.value, (TimeoutError, subprocess.TimeoutExpired))):
+            summary = item.stash[_TIMING].summary(call.excinfo.value)
+            # xdist forwards item properties in the final teardown report.
+            item.user_properties.append(("native_timeout_v1", json.dumps(summary, separators=(",", ":"))))
+        return report
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_collection_modifyitems(self, config, items):

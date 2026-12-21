@@ -7,13 +7,12 @@ path. Its native trial case requires an actual successful isolation preflight.
 """
 import json
 import os
-import subprocess
 from datetime import date, timedelta
 from hashlib import sha256
 from stat import S_ISDIR
 
 import pytest
-from cli_helpers import offline_env, repo_root
+from cli_helpers import observed_run, offline_env, repo_root
 from test_v2_etf_basket_continuity import THIRTEEN
 from test_v2_etf_research_bridge import DENIED_ACCESS_AUDIT
 from test_v2_observed_discovery import MACOS
@@ -76,7 +75,7 @@ def installed_console(workspace, audit):
             configured.update(PRAJNA_TEST_DENIAL_LAKE=str(workspace / "PrajnaData" / "market_data"),
                               PRAJNA_TEST_ALLOWED_PARTITIONS=",".join(sorted(allowed)),
                               PRAJNA_TEST_ALLOWED_METADATA_WRITES=",".join(metadata_writes))
-        call = subprocess.run([workspace / ".venv/bin" / program, command, "--workspace", workspace, *map(str, args)],
+        call = observed_run([workspace / ".venv/bin" / program, command, "--workspace", workspace, *map(str, args)],
                               cwd=workspace, env=configured, capture_output=True, text=True,
                               timeout=timeout, check=False)
         assert call.returncode == expect, call.stdout or call.stderr

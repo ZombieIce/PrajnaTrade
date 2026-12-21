@@ -666,13 +666,9 @@ def _unique_trace_object(items):
     return result
 
 
-def _native_etf_failure_trace(case, cases):
-    """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
-    matches = sum(
-        c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases
-    )
+def _failed_property(case, name):
     status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
-    if matches != 1 or status not in (["failure"], ["error"]):
+    if status not in (["failure"], ["error"]):
         return None
     # Only accept the flat pytest xunit2 shape. A contradictory status or
     # nested property must never enable the optional public projection.
@@ -695,7 +691,7 @@ def _native_etf_failure_trace(case, cases):
         if (prop.tag != "property" or len(prop) or prop.text is not None or (prop.tail or "").strip()
                 or set(prop.attrib) != {"name", "value"}):
             return None
-        if prop.get("name") == _NATIVE_ETF_TRACE_PROPERTY:
+        if prop.get("name") == name:
             props.append(prop.get("value"))
     if len(props) != 1:
         return None
@@ -703,9 +699,48 @@ def _native_etf_failure_trace(case, cases):
     if not text or len(text) > 4096 or not text.isascii():
         return None
     try:
-        rows = json.loads(text, object_pairs_hook=_unique_trace_object)
+        return json.loads(text, object_pairs_hook=_unique_trace_object)
     except (ValueError, RecursionError):
         return None
+
+
+NATIVE_PHASES = {"setup_init": "installation", "setup_upgrade": "installation", "setup_verify": "preflight",
+                 "etf_history": "data", "etf_dataset": "data", "etf_preview": "preparation", "etf_run": "strategy",
+                 "etf_resume": "readback", "etf_compare": "readback"}
+
+
+def _public_native_timeout(case):
+    row = _failed_property(case, "native_timeout_v1")
+    if type(row) is not dict or row.keys() != {
+        "command", "budget_s", "exit", "wall_s", "cpu_s", "cmd_wall_s", "interval_cpu_s", "phase_wall_s",
+    }:
+        return None
+
+    def valid(value, maximum, low=0):
+        return value is None or (type(value) is int and low <= value <= maximum)
+
+    command, exit_kind, phases = row["command"], row["exit"], row["phase_wall_s"]
+    if (type(command) is not str or command not in (*NATIVE_PHASES, "unknown")
+            or exit_kind not in ("timeout", "unknown")
+            or (exit_kind == "unknown" and (command != "unknown"
+                or any(row[k] is not None for k in ("budget_s", "cmd_wall_s", "interval_cpu_s"))))
+            or not valid(row["budget_s"], RUN_TIMEOUT_SECONDS, 1) or not valid(row["wall_s"], RUN_TIMEOUT_SECONDS)
+            or not valid(row["cpu_s"], RUN_TIMEOUT_SECONDS * 16)
+            or not valid(row["cmd_wall_s"], RUN_TIMEOUT_SECONDS)
+            or not valid(row["interval_cpu_s"], RUN_TIMEOUT_SECONDS * 16) or type(phases) is not dict
+            or not phases.keys() <= set(NATIVE_PHASES.values())
+            or not all(valid(v, RUN_TIMEOUT_SECONDS) for v in phases.values())):
+        return None
+    return {"command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
+            "cpu_s": row["cpu_s"], "cmd_wall_s": row["cmd_wall_s"], "interval_cpu_s": row["interval_cpu_s"],
+            "phase_wall_s": {key: phases[key] for key in sorted(phases)}}
+
+
+def _native_etf_failure_trace(case, cases):
+    """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
+    if sum(c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases) != 1:
+        return None
+    rows = _failed_property(case, _NATIVE_ETF_TRACE_PROPERTY)
     if type(rows) is not list or not 1 <= len(rows) <= len(_NATIVE_ETF_TRACE_STAGES):
         return None
 
@@ -755,6 +790,8 @@ def checked_cases(report, code, lane, sdk=None):
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
                   f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)
+            if code and lane == "mac" and (category, stage) == ("timeout", "call") and (hint := _public_native_timeout(case)):
+                print("native_timeout_v1=" + json.dumps(hint, separators=(",", ":")), file=sys.stderr)
             if (code and lane == "mac" and name == _NATIVE_ETF_BATCH_CASE
                     and (trace := _native_etf_failure_trace(case, cases))):
                 print("native_etf_cli_failure_v1=" + json.dumps(trace, separators=(",", ":")), file=sys.stderr)

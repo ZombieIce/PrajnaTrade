@@ -34,8 +34,20 @@ import subprocess
 import sys
 import threading
 import traceback
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
+
+# Set only while the native CI observer is active in this test context.
+native_command_observation = ContextVar("native_command_observation", default=None)
+
+
+def observed_run(*args, **kwargs):
+    callback = native_command_observation.get()
+    if callback is None:
+        return subprocess.run(*args, **kwargs)
+    return callback(subprocess.run, args, kwargs)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_PATH = REPO_ROOT / "src"
@@ -104,7 +116,7 @@ def module_cli(
     prefix = str(SRC_PATH)
     if child.get("PYTHONPATH", "").split(os.pathsep)[0] != prefix:
         child["PYTHONPATH"] = os.pathsep.join((prefix, child.get("PYTHONPATH", "")))
-    return subprocess.run(
+    return observed_run(
         [*launcher, sys.executable, "-m", module, *map(os.fspath, args)],
         cwd=cwd, env=child, capture_output=True, text=True, timeout=timeout,
     )
@@ -258,7 +270,7 @@ with ExitStack() as stack:
             child_env["PYTHONPATH"] = (
                 os.pathsep.join((str(SRC_PATH), parent_path)) if parent_path else str(SRC_PATH)
             )
-        return subprocess.run(
+        return observed_run(
             [*command, *args],
             capture_output=True,
             text=True,
