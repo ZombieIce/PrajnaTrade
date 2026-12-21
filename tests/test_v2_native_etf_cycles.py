@@ -357,6 +357,14 @@ def test_double_deadline_at_final_atomic_commit_leaves_no_reference(tmp_path, ca
 
 
 def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, capsys, monkeypatch):
+    check_expiry_at_index_open(tmp_path, capsys, monkeypatch, issue=False)
+
+
+def test_grant_issue_checks_source_expiry_before_cycle_metadata(tmp_path, capsys, monkeypatch):
+    check_expiry_at_index_open(tmp_path, capsys, monkeypatch, issue=True)
+
+
+def check_expiry_at_index_open(tmp_path, capsys, monkeypatch, *, issue):
     from datetime import UTC, datetime
 
     from prajna_core.data import etf_research_grants
@@ -390,7 +398,8 @@ def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, ca
 
     monkeypatch.setattr(type(tmp_path), "glob", enumerate_files)
     monkeypatch.setattr(type(tmp_path), "open", guard)
-    data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+    args = grant_args(publication) if issue else project_args(cycle, grant)
+    data_report(tmp_path, capsys, *args, code=2)
     assert reached
 
 

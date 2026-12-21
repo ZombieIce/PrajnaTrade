@@ -17,16 +17,14 @@ from prajna_core.data.etf_research_grants import (
     record_grant,
     require_handoff_fields,
     revoke,
+    verify_legacy_cycle_scope,
 )
 from prajna_core.data.market_versions import (
     ETF_RESEARCH_BUILD_SCHEMA,
     archive_build,
     read_native_etf_partition,
 )
-from prajna_core.data.native_cycle_guard import (
-    dedicated_personal_dataset_lake,
-    shared_native_cycle_records,
-)
+from prajna_core.data.native_cycle_guard import dedicated_personal_dataset_lake
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
 
 
@@ -37,22 +35,7 @@ def manage_research_grants(roots, args):
     if dedicated_personal_dataset_lake(roots.data):
         raise ResearchBuildError("Select a named ETF dataset in its original managed workspace")
 
-    def inspect(roots, version, before_read):
-        source = read_field_handoff_headers(roots, version, before_read)
-        _verify_legacy_cycle_scope(roots, before_read=before_read)
-        return source
-
-    return record_grant(roots, args, inspect)
-
-
-def _verify_legacy_cycle_scope(roots, *, before_read=None):
-    """Reject a corrupt or incomplete shared index after checking operator scope."""
-    from prajna_core.data.market_versions import market_lake
-
-    try:
-        shared_native_cycle_records(market_lake(roots.data), before_read=before_read)
-    except (ValueError, OSError, KeyError, TypeError, AttributeError):
-        raise ResearchBuildError("Cannot verify current ETF research scope") from None
+    return record_grant(roots, args, read_field_handoff_headers)
 
 
 def _bounds(selection):
@@ -302,10 +285,15 @@ class ETFResearchAccess:
         return values
 
 
-def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False):
+def check_legacy_research_grant(roots, key, *, consumer_deadline=None, portfolio=False):
+    """Reject a missing or foreign grant before opening the cycle lock or shared metadata."""
     if dedicated_personal_dataset_lake(roots.data):
         raise ResearchBuildError("Select a named ETF dataset in its original managed workspace")
-    grant = permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
+    return permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
+
+
+def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False):
+    grant = check_legacy_research_grant(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
 
     def authority():
         if permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio) != grant:
@@ -314,7 +302,6 @@ def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=F
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
-    _verify_legacy_cycle_scope(roots, before_read=authority)
     require_handoff_fields(stored["plan"], grant["purpose"], grant["selection"]["fields"])
     if any(grant[key] != stored["plan"][key] for key in ("data_kind", "archive_reference")):
         raise ResearchBuildError("ETF research grant no longer matches the source")
@@ -326,6 +313,7 @@ def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=F
     access = ETFResearchAccess(roots, key, grant, stored, headers, receipts, evidence_deadline(receipts.values()),
                                consumer_deadline=consumer_deadline, portfolio=portfolio)
     access.checkpoint()
+    verify_legacy_cycle_scope(roots, before_read=access.checkpoint)
     return access
 
 

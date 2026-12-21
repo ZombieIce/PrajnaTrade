@@ -15,7 +15,10 @@ from prajna_core.data.daily_cycles import (
 )
 from prajna_core.data.etf_basket_windows import inherited_sessions
 from prajna_core.data.etf_events import session_issue, share_events
-from prajna_core.data.etf_research_builds import authorize_research_access
+from prajna_core.data.etf_research_builds import (
+    authorize_research_access,
+    check_legacy_research_grant,
+)
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
 from prajna_core.data.etf_research_grants import (
     ResearchBuildError,
@@ -699,14 +702,14 @@ class NativeETFDiscovery:
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
                          portfolio=False):
     _check_name(name)
-    access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
-    if access.grant["data_kind"] == "real" and allow_real_prices is not True:
+    grant = check_legacy_research_grant(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
+    if grant["data_kind"] == "real" and allow_real_prices is not True:
         raise ResearchBuildError("This consumer does not support personal ETF price exploration")
     lake = market_lake(roots.data)
     # The market lock keeps new protection declarations from racing the
     # verified bounds. Individual owner/source liveness is checked per open.
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
-        access.checkpoint()
+        access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
         shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
         records = [r for r in shared if r.get("scope") != PERSONAL_DATASET_CYCLE]
         record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id

@@ -11,9 +11,15 @@ from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data import etf_research_preferences as pref
 from prajna_core.data.daily_builds import daily_fields, daily_selection
 from prajna_core.data.daily_package import package_instant
-from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
+from prajna_core.data.etf_evidence_refs import (
+    FieldEvidencePermissionError,
+    evidence_deadline,
+    require_current_evidence,
+)
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_versions import market_lake
+from prajna_core.data.native_cycle_guard import shared_native_cycle_records
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import (
     owner_workspace_reference,
@@ -275,6 +281,16 @@ def require_handoff_fields(plan, purpose, fields):
         raise ResearchBuildError("ETF date view authorizes only its recorded Discovery fields")
 
 
+def verify_legacy_cycle_scope(roots, *, before_read):
+    """Validate the shared index without reclassifying a liveness denial as corruption."""
+    try:
+        shared_native_cycle_records(market_lake(roots.data), before_read=before_read)
+    except (ResearchBuildError, FieldEvidencePermissionError):
+        raise
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise ResearchBuildError("Cannot verify current ETF research scope") from None
+
+
 def record_grant(roots, args, inspect):
     workspace = _workspace(roots)
     aim = args.research_purpose
@@ -314,6 +330,7 @@ def record_grant(roots, args, inspect):
 
     stored, headers, receipts = inspect(roots, version, checkpoint)
     deadline = evidence_deadline(receipts.values())
+    verify_legacy_cycle_scope(roots, before_read=checkpoint)
     if ongoing and (args.expires_at is not None or deadline is not None or not headers
                     or any(h["license"] != {"reference": PERSONAL_ARCHIVE, "scope": "private_research_and_archive"}
                            for h in headers.values())):
