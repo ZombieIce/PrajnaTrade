@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import pytest
-from scripts import ci
+from scripts import ci, ci_etf_stages
 from scripts.ci import MISSING_ML4T, SKIP_REASONS
 from scripts.ci_isolation import COLLECTION_SKIP_FILES, PUBLIC_ITEM
 
@@ -66,6 +66,7 @@ class NativeTiming:
         self.start, self.cpu = _observe(time.monotonic), _observe(cpu)
         self.wall = {}
         self.timed_out = None
+        self.etf_stages = None
 
     def _completed_stage(self, command, start):
         phase = ci.NATIVE_PHASES.get(command)
@@ -86,13 +87,19 @@ class NativeTiming:
     def run(self, original, args, kwargs):
         argv = args[0] if args else kwargs.get("args")
         command = _observe(command_kind, argv) or "unknown"
+        channel = _observe(ci_etf_stages.channel, kwargs) if command == "etf_run" else None
+        if channel is not None:
+            stream, kwargs = channel
         start, start_cpu = _observe(time.monotonic), _observe(cpu)
         try:
             return original(*args, **kwargs)
         except subprocess.TimeoutExpired as exc:
+            self.etf_stages = _observe(lambda: ci_etf_stages.snapshot(os.pread(stream.fileno(), ci_etf_stages.SIZE, 0))) if channel else None
             _observe(self._timeout, exc, argv, command, kwargs, start, start_cpu)
             raise
         finally:
+            if channel:
+                _observe(stream.close)
             _observe(self._completed_stage, command, start)
 
     def summary(self, exc):
@@ -104,7 +111,10 @@ class NativeTiming:
             # Only an observation of this exact exception at the helper has the budget.
             if self.timed_out is not None and self.timed_out[0]() is exc:
                 _, command, budget, cmd_wall_s, interval_cpu_s = self.timed_out
-        return {"command": command, "budget_s": budget, "exit": exit_kind,
+        extra = {}
+        if command == "etf_run" and budget is not None and self.etf_stages is not None:
+            extra["etf_stages"] = self.etf_stages
+        return {**extra, "command": command, "budget_s": budget, "exit": exit_kind,
                 "cmd_wall_s": cmd_wall_s, "interval_cpu_s": interval_cpu_s,
                 "wall_s": _observe(lambda: bounded(time.monotonic() - self.start, ci.RUN_TIMEOUT_SECONDS)),
                 "cpu_s": _observe(lambda: bounded(cpu() - self.cpu, ci.RUN_TIMEOUT_SECONDS * 16)),

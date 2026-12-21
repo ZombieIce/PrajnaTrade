@@ -229,3 +229,19 @@ An unavailable observation never substitutes for an execution or its exception. 
 intervals suppress the hint: individual subspans cannot exceed their matching case totals;
 the sum of separately rounded phase wall times gets a rounding allowance. CPU may exceed wall
 time, so those two clocks are not cross-validated.
+
+For an instrumented synthetic installed ETF run, the optional `etf_stages` field
+reports only fixed operator-side stage buckets. Each pair is [calls entered,
+exclusive elapsed milliseconds up to the last observed transition]. Nested
+integrity checks, history construction and worker exchanges are not charged
+twice; exchange measures operator wait, not child CPU. The three ledger labels
+follow the operator's fixed candidate → monthly comparator → hold comparator
+order, not strategy names. Sealing and persisted result reads have separate
+buckets. The named and legacy access guards remain in place on every call;
+counts describe instrumented invocations, not distinct permission decisions.
+`active` is the last unfinished stage (if any); uninstrumented intervals and
+the unfinished tail are not imputed. Absence is unknown, never zero or a pass.
+Only the two existing synthetic operator fixtures opt in. A private temporary
+counter buffer is published after each transition; the operator consumes and
+closes its descriptor at startup, before creating any restricted worker. No
+arguments, path, return value or traceback is sampled or serialized.

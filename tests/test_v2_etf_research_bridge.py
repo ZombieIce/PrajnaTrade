@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from cli_helpers import observed_run, offline_env, repo_root
+from cli_helpers import observed_native, observed_run, offline_env, repo_root
 
 FUNDS = ("511260", "513300", "518880")
 FIRST, LAST = "2024-04-29", "2024-04-30"
@@ -83,7 +83,7 @@ def raw_operator(tmp_path):
 def audited_operator(tmp_path, *, raw=False):
     ws = tmp_path.resolve()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
-    env.update(offline_env(ws))
+    env.update(offline_env(ws, stage_observation=observed_native()))
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 

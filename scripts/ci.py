@@ -711,7 +711,7 @@ NATIVE_PHASES = {"setup_init": "installation", "setup_upgrade": "installation", 
 
 def _public_native_timeout(case):
     row = _failed_property(case, "native_timeout_v1")
-    if type(row) is not dict or row.keys() != {
+    if type(row) is not dict or row.keys() - {"etf_stages"} != {
         "command", "budget_s", "exit", "wall_s", "cpu_s", "cmd_wall_s", "interval_cpu_s", "phase_wall_s",
     }:
         return None
@@ -743,7 +743,12 @@ def _public_native_timeout(case):
             or any(exceeds(span, wall) for span in measured)
             or (wall is not None and sum(measured) > wall + (len(measured) + 1) // 2)):
         return None
-    return {"command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
+    extra = {}
+    if "etf_stages" in row and command == "etf_run" and exit_kind == "timeout" and row["budget_s"] is not None:
+        from scripts.ci_etf_stages import public
+        if stages := public(row["etf_stages"], cmd_wall):
+            extra["etf_stages"] = stages
+    return {**extra, "command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
             "cpu_s": row["cpu_s"], "cmd_wall_s": row["cmd_wall_s"], "interval_cpu_s": row["interval_cpu_s"],
             "phase_wall_s": {key: phases[key] for key in sorted(phases)}}
 

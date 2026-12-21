@@ -12,7 +12,7 @@ from hashlib import sha256
 from stat import S_ISDIR
 
 import pytest
-from cli_helpers import observed_run, offline_env, repo_root
+from cli_helpers import observed_native, observed_run, offline_env, repo_root
 from test_v2_etf_basket_continuity import THIRTEEN
 from test_v2_etf_research_bridge import DENIED_ACCESS_AUDIT
 from test_v2_observed_discovery import MACOS
@@ -65,7 +65,7 @@ def installed_console(workspace, audit):
     audit.mkdir()
     env = {key: value for key, value in os.environ.items()
            if key in {"PATH", "LANG", "TMPDIR"}}
-    env.update(offline_env(audit), HOME=str(audit), UV_OFFLINE="1", UV_NO_INDEX="1")
+    env.update(offline_env(audit, stage_observation=observed_native()), HOME=str(audit), UV_OFFLINE="1", UV_NO_INDEX="1")
     with (audit / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
