@@ -11,9 +11,15 @@ from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data import etf_research_preferences as pref
 from prajna_core.data.daily_builds import daily_fields, daily_selection
 from prajna_core.data.daily_package import package_instant
-from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
+from prajna_core.data.etf_evidence_refs import (
+    FieldEvidencePermissionError,
+    evidence_deadline,
+    require_current_evidence,
+)
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
 from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_versions import market_lake
+from prajna_core.data.native_cycle_guard import shared_native_cycle_records
 from prajna_core.data.standard_selection import selected_etf_symbols
 from prajna_core.workspace.setup import (
     owner_workspace_reference,
@@ -275,7 +281,18 @@ def require_handoff_fields(plan, purpose, fields):
         raise ResearchBuildError("ETF date view authorizes only its recorded Discovery fields")
 
 
-def record_grant(roots, args, inspect):
+def verify_legacy_cycle_scope(roots, *, before_read):
+    """Validate the shared index without reclassifying a liveness denial as corruption."""
+    try:
+        shared_native_cycle_records(market_lake(roots.data), before_read=before_read)
+    except (ResearchBuildError, FieldEvidencePermissionError):
+        raise
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise ResearchBuildError("Cannot verify current ETF research scope") from None
+
+
+def record_grant(roots, args, inspect, *, verify_scope=None):
+    """Issue from trusted evidence. The product adapter binds its physical cycle index here."""
     workspace = _workspace(roots)
     aim = args.research_purpose
     ongoing = getattr(args, "confirm_source_until_revoked", False) is True
@@ -332,6 +349,8 @@ def record_grant(roots, args, inspect):
     source = pref.source_scope(plan, headers, fields, aim) if remember or reuse else None
     if not reuse:
         grant_expiry(grant)
+        if verify_scope is not None:
+            verify_scope(roots, before_read=checkpoint)
     base = _directory(roots, create=True)
     with legacy_v1.writer_lock(base), workspace_state_lock(roots):
         checkpoint()
@@ -339,6 +358,12 @@ def record_grant(roots, args, inspect):
             intent = {"source": source, "parent": None}
             if reuse:
                 intent, expiry, prior = _reuse_registration(roots, base, workspace, grant, source, deadline)
+                # Revocation is serialized by the owner lock. The bound expiry includes
+                # the anchor, exact constraint and source; check it before every open.
+                if verify_scope is not None:
+                    checkpoint()
+                    verify_scope(roots, before_read=checkpoint)
+                    checkpoint()
                 if prior is not None:
                     return prior
                 grant["expires_at"] = expiry.isoformat() if expiry else None

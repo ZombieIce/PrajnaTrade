@@ -5,20 +5,26 @@ description: Declare V2 Strategy Package data requirements, route authorized dat
 
 # V2 data requirements
 
-For **ETF portfolio Discovery** (永久组合、全天候、逆波动、风险平价), first check
-the user's authorized codes, existing private version, research grant and
-[Discovery preview](../prajna-discovery/SKILL.md#etf-portfolio-preview).
-An existing authorized run needs no market sync. Only if needed and
-permitted, preview `prajna-data etf-history --symbols <codes...> --start
-<date> --end <settled-date> --preview`; keep the same symbols for execution
-or offline reuse. A new basket still needs its own current scope. A previously
-recorded same-owner, same-source Discovery preference lets authorized sync
-register that scope automatically; check `discovery_registration`. Without
-such a preference, use an explicit current grant. Neither an inherited boundary
-nor a previous download grants new access.
-Use the existing frozen study for offline continuation. Natural expiry does
-not move its cut or confer read rights. Check the [grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle)
-before issuing a new grant; never extend one on the user's behalf.
+For **personal ETF portfolio Discovery in a fresh managed workspace**, start
+with an existing named dataset if one matches. Its source permission and
+freeze are checked on use; do not request a separate study Grant, silently
+migrate an old workspace or download again to start a new strategy.
+For a new dataset, preview coverage with `prajna-data etf-history --preview
+--symbols <codes...> --start <date> --end <settled-date>`. With source
+permission for local retention, repeat the exact request using `--execute
+--personal-research --dataset NAME`. Record the version, reuse and missing
+coverage; an acquisition receipt is not a frozen dataset. Follow the
+[named-dataset contract](../../../docs/contracts/etf-personal-dataset.md) for
+`etf-dataset --name NAME` cut preview/confirmation and the
+[Discovery workflow](../prajna-discovery/SKILL.md#etf-portfolio-preview).
+A confirmed sibling cut is not permission to access another source.
+
+For **existing grant-bound studies** only, continue through their original
+frozen study and current grant; do not convert their records into personal
+datasets. A recorded same-owner, same-source preference can register the
+permitted scope during sync; check `discovery_registration`. Otherwise
+use the explicit current grant. Natural expiry does not move its cut; see
+the [legacy grant terms](../../../docs/contracts/etf-history.md#reference-build-and-fixed-cycle).
 
 For **the default private daily history of 511260, 513300 and 518880** use the installed
 `prajna-data etf-history --start <date> --end <settled-date> --preview`.

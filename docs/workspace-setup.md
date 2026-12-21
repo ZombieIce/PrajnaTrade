@@ -42,18 +42,20 @@ outer workspace/                 # outside Git; never initialize Git here
     research_receipts/
     knowledge/store/
     knowledge/published/
-  .venv/                         # actual locked runtime, including the ml4t extra
+  .venv/                         # locked runtime and managed extras
   .agents/skills/<skill>/         # Codex project skill links
   .github/skills/<skill>/         # Copilot project skill links
   .prajna/workspace.json          # roots, repository/SHA, installation evidence
 ```
 
-Setup actually executes `uv sync --locked --no-default-groups --no-editable
---extra ml4t`, explicitly selecting the outer `.venv` instead of an active
-environment or `PrajnaTrade/.venv`. It then invokes that Python with `-I` to check
-its prefix, package location, Python version and installed distribution inventory.
-It records lock/project hashes and the successful installation's inventory.
-Test tooling is not installed into the research environment.
+Managed setup runs `uv sync --locked --no-default-groups --no-editable` into
+the managed `.venv`, not an arbitrary active environment or `PrajnaTrade/.venv`.
+Fresh installations and explicitly staged upgrades include the `ml4t` extra
+and also `source` if the pinned target declares it. The current source extra
+installs BaoStock 0.9.4; installing the client does not fetch or authorize market
+data. Setup invokes the installed Python with `-I` to check its prefix, package
+location, version and distribution inventory. It records the selected extras,
+lock/project hashes and exact installed inventory. It does not install test tools.
 
 For an existing workspace, supply `--strategies-root` and `--data-root` on first
 initialization to reuse compatible assets. Relative overrides are relative to
@@ -66,7 +68,10 @@ diagnostics show both commits. Only an explicit upgrade activates a new pin.
 
 Run `prajna-setup init` again to fill missing infrastructure and resynchronize
 the locked environment. It uses recorded roots and pins and preserves strategy,
-data and unrelated user files. It never replaces conflicting skill directories.
+data and unrelated user files. Repeating init at the same recorded pin preserves
+its existing extras, including older `ml4t`-only installations whose platform
+already declares `source`. Do not manually add packages to that installation.
+It never replaces conflicting skill directories.
 Current V2 releases register only `prajna-define`, `prajna-data`, `prajna-universe`, `prajna-factor`, `prajna-discovery`,
 `prajna-validation` and `prajna-shadow` in both clients. Pass `--with-retro` to
 include `prajna-retro`. Older pins may predate both operator skills. Native
@@ -86,7 +91,10 @@ or automatic migration of existing packages is required.
 ## Explicit release upgrade (#215)
 
 Stop active workspace jobs first. Run from a **reviewed checkout that supports
-upgrade**, outside the private workspace. Supply its full target SHA and the
+upgrade**, outside the private workspace. To install the managed source extra
+on the new generation, the upgrade runner itself must include the source-extra
+setup support, not merely point an older runner at a newer target.
+Supply the full target SHA and the
 existing outer workspace. Preview does not clone, sync, write, or contact the
 repository; it describes the intended activation, not proof of target availability.
 
@@ -110,8 +118,14 @@ never changes a package. Existing explicit choices, immutable releases and
 old receipts are not migrated. A changed axis may need a new Build and freeze;
 it never reinterprets an archived split or merges incompatible caches.
 
-Confirmation installs in a **new** private `.prajna/releases/<sha>-<generation>/`
-checkout and environment using the recorded repository and locked dependencies.
+Confirmation pairs a new checkout and predecessor receipt under
+`.prajna/releases/<sha>-<generation>/` with a new owner-only environment under
+`.prajna-runtimes/<sha>-<generation>/.venv`, using the recorded repository and
+locked dependencies. Run confirmation with the reviewed setup runner that
+supports this layout. The split keeps the installed Python and source SDK
+outside protected setup metadata and market data; it does not change source
+worker isolation. Existing generations that recorded both checkout and
+environment under `.prajna/releases/` remain readable and are not relocated.
 The original checkout, Python scripts with their absolute prefixes, uv.lock,
 strategy compute locks, Builds and trusted receipts stay in place. A previously
 managed retro registration is retained. In the preview, `discovery.current`
@@ -152,7 +166,7 @@ costs, environment and policy. A different plan is rejected. For a completed
 run, inspect its original receipt; do not overwrite it or invent a cycle for
 a pre-cycle archive. Neither lookup nor resume authorizes Validation or Shadow.
 
-Follow `previous_state` in the receipt for the old full revision, runtime and
+Follow `previous_state` in the checkout generation for the old full revision, runtime and
 data roots. It points to the original metadata bytes (including earlier links
 to preceding generations). `previous_strategies`, when present, is a private
 registry root with sealed pre-edit sources for the selected packages. Use

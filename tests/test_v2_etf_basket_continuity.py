@@ -16,7 +16,7 @@ START, OLD, NEW = "2026-11-02", "2026-12-15", "2026-12-17"
 LATE = "2026-11-12"
 
 
-def _invent(calls):
+def invented_basket_history(calls):
     sample = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_text())
     def populate(packet):
         start, end, codes = calls[-1]
@@ -42,7 +42,7 @@ def test_b1_installed_continuity(tmp_path, capsys, transfers, platform, operator
 
     assert initialize(tmp_path, platform).returncode == 0
     data_root = tmp_path / "PrajnaData"
-    _invent(transfers)
+    invented_basket_history(transfers)
     roots = resolve_workspace(tmp_path)
     def sync(symbols, end):
         return history(tmp_path, capsys, "--execute", "--personal-research", "--symbols", *symbols, start=START, end=end)

@@ -357,6 +357,14 @@ def test_double_deadline_at_final_atomic_commit_leaves_no_reference(tmp_path, ca
 
 
 def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, capsys, monkeypatch):
+    check_expiry_at_index_open(tmp_path, capsys, monkeypatch, issue=False)
+
+
+def test_grant_issue_checks_source_expiry_before_cycle_metadata(tmp_path, capsys, monkeypatch):
+    check_expiry_at_index_open(tmp_path, capsys, monkeypatch, issue=True)
+
+
+def check_expiry_at_index_open(tmp_path, capsys, monkeypatch, *, issue):
     from datetime import UTC, datetime
 
     from prajna_core.data import etf_research_grants
@@ -390,8 +398,56 @@ def test_live_source_rights_rechecked_at_each_inline_reference_open(tmp_path, ca
 
     monkeypatch.setattr(type(tmp_path), "glob", enumerate_files)
     monkeypatch.setattr(type(tmp_path), "open", guard)
-    data_report(tmp_path, capsys, *project_args(cycle, grant), code=2)
+    args = grant_args(publication) if issue else project_args(cycle, grant)
+    data_report(tmp_path, capsys, *args, code=2)
     assert reached
+
+
+@pytest.mark.parametrize("denial", ["revoked", "expired", "expires_during_open"])
+def test_preference_must_still_be_live_before_opening_any_cycle(tmp_path, capsys, monkeypatch, denial):
+    from datetime import UTC, datetime
+
+    from prajna_core.data import etf_research_grants
+
+    record_workspace(tmp_path)
+    publication, _ = synthetic_release(tmp_path, capsys)
+    initial = data_report(tmp_path, capsys, *grant_args(publication))["grant_id"]
+    build = data_report(tmp_path, capsys, *registration(initial))["build_id"]
+    data_report(tmp_path, capsys, *cycle_args(build, initial))
+    options = ("authorize-etf-research", "--etf-handoff-version", publication["etf_handoff_version"],
+               "--research-purpose", "historical_discovery", "--allow-l3",
+               *selection(etf_research_grants.PORTFOLIO_DISCOVERY_FIELDS))
+    parent = data_report(tmp_path, capsys, *options, "--remember-etf-discovery-preference",
+                         "--expires-at", "2050-01-01T00:00:00+08:00")["grant_id"]
+    reuse = (*options, "--reuse-etf-discovery-preference")
+
+    class AfterExpiry:
+        @staticmethod
+        def now(zone):
+            return datetime(2050, 1, 2, tzinfo=UTC).astimezone(zone)
+
+    if denial == "revoked":
+        data_report(tmp_path, capsys, "revoke-etf-research", "--research-grant", parent)
+    elif denial == "expired":
+        monkeypatch.setattr(etf_research_grants, "datetime", AfterExpiry)
+    else:
+        original_glob = type(tmp_path).glob
+
+        def expire_at_enumeration(path, pattern):
+            if path.name == "native-etf":
+                monkeypatch.setattr(etf_research_grants, "datetime", AfterExpiry)
+            return original_glob(path, pattern)
+
+        monkeypatch.setattr(type(tmp_path), "glob", expire_at_enumeration)
+    opened = type(tmp_path).open
+
+    def guard(path, *args, **kwargs):
+        assert path.parent.name != "native-etf", "A denied preference opened a cycle record"
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "open", guard)
+    refused = data_report(tmp_path, capsys, *reuse, code=2)
+    assert "grant_id" not in refused and ("revoked" in refused["error"] or "expired" in refused["error"])
 
 
 def test_native_cycle_lock_order_pins_revocation_and_checks_when_revocation_wins(tmp_path, capsys, monkeypatch):

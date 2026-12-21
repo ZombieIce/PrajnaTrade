@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .roots import STATE_PATH, read_workspace_state, resolve_workspace
-from .upgrade import safe_directory
+from .upgrade import RUNTIME_DIRECTORY, safe_directory
 
 
 def _locations():
@@ -17,13 +17,15 @@ def _locations():
         selected = resolve_workspace()
         if selected.state_path.is_file():
             return [selected.root]
-        # Check only the two setup-defined installation layouts, never arbitrary
+        # Check only the setup-defined installation layouts, never arbitrary
         # ancestors of a development interpreter or another user's collection.
         prefix = Path(sys.prefix).resolve()
         generation = prefix.parent
         if prefix.name == ".venv":
             owner = (generation.parents[2] if generation.parent.name == "releases"
                      and generation.parent.parent.name == ".prajna" else generation)
+            if generation.parent.name == RUNTIME_DIRECTORY:
+                owner = generation.parent.parent
             if (owner / STATE_PATH).is_file():
                 if resolve_workspace(owner).environment.resolve() != prefix:
                     raise ValueError("Current installation is not the registered active generation")

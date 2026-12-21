@@ -766,21 +766,28 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
 def archive_build(data_root: Path, manifest: dict, *, before_write=None) -> str:
     """Publish a private read list with the same atomicity and identity as version evidence."""
     lake = market_lake(data_root)
-    build_id = digest(manifest)
     with legacy_v1.writer_lock(lake):
-        if before_write is not None:
-            before_write()
-        _archive(lake, _key("daily_builds", build_id), canonical_json(manifest).encode("ascii"))
+        return archive_build_locked(lake, manifest, before_write=before_write)
+
+
+def archive_build_locked(lake: Path, manifest: dict, *, before_write=None) -> str:
+    """Publish the read list while the caller holds the market writer lock."""
+    build_id = digest(manifest)
+    if before_write is not None:
+        before_write()
+    _archive(lake, _key("daily_builds", build_id), canonical_json(manifest).encode("ascii"))
     return build_id
 
 
 ETF_BUILD_SCHEMA = "cn-etf-handoff-build-v1"
 ETF_RESEARCH_BUILD_SCHEMA = "cn-etf-research-build-v1"
+ETF_DATASET_BUILD_SCHEMA = "cn-etf-personal-dataset-build-v1"
 
 
 def load_build(data_root: Path, build_id: str) -> dict:
     manifest = json.loads(_checked(market_lake(data_root), "daily_builds", build_id))
-    if (not isinstance(manifest, dict) or manifest.get("schema") not in ("cn-daily-build-v1", ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA)
+    if (not isinstance(manifest, dict) or manifest.get("schema") not in (
+            "cn-daily-build-v1", ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA, ETF_DATASET_BUILD_SCHEMA)
             or manifest.get("scope") != "daily_build"):
         raise ValueError("Expected a daily Build")
     return manifest

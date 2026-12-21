@@ -372,6 +372,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("actions-daily", "Explain one ex-date against pinned daily closes (operator only)"),
                        ("version", "Verify one pinned market data version offline"),
                        ("etf-history", "Sync or inspect private daily histories for 1–16 authorized ETFs"),
+                       ("etf-dataset", "Preview, freeze or withdraw the source of a fresh personal ETF dataset"),
                        ("minimal-etf", "Acquire selected ETFs by date, import one package or inspect a pinned version"),
                        ("storage", "Inspect and maintain private daily market storage offline"),
                        ("plan", "Preview automatic history; no writes or fetches"),
@@ -396,7 +397,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         route = "run" if discovery_only and name == "discover" else name
         command = commands.add_parser(route, help=text)
         command.set_defaults(command=name)
-        protected_options = {"etf-history", "acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
+        protected_options = {"etf-history", "etf-dataset", "acquire-daily", "diagnose", "membership", "import-membership", "import-daily", "version", "minimal-etf",
                              "revision-impact", "recalculate-daily", "storage", "init-packs", "update-packs", "update-jobs",
                              "actions-daily", "directory", "capital", "indicators", "authorize-etf-research",
                              "revoke-etf-research"}
@@ -409,6 +410,20 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.etf_history import add_options
 
             add_options(command, root_option)
+            continue
+        if name == "etf-dataset":
+            command.allow_abbrev = False
+            command.add_argument("--name", required=True, action=root_option)
+            command.add_argument("--source-version", action=root_option)
+            command.add_argument("--warmup", type=int, action=root_option)
+            command.add_argument("--confirm", metavar="PREVIEW_ID", action=root_option)
+            choose = command.add_mutually_exclusive_group(required=True)
+            choose.add_argument("--discovery-end", action=root_option)
+            choose.add_argument("--holdout-years", type=int, action=root_option)
+            choose.add_argument("--discovery-percent", type=int, action=root_option)
+            choose.add_argument("--withdraw-source", action="store_true")
+            choose.add_argument("--fixture", metavar="RECIPE", action=root_option,
+                                help="Record only the named vendor-independent synthetic ETF fixture")
             continue
         if name == "acquire-daily":
             from prajna_core.data.acquisition import add_options
@@ -757,12 +772,35 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             from prajna_core.data.etf_history import history
 
             report = history(roots, args)
-            if (args.mode == "execute" and args.personal_research and report["status"] in {"recorded", "completed"}
+            if (args.dataset is None and args.mode == "execute" and args.personal_research
+                    and report["status"] in {"recorded", "completed"}
                     and report.get("etf_handoff_version")):
                 from prajna_core.data.etf_prepare import register_remembered_history
 
                 if entry := register_remembered_history(roots, report, args.start, args.end):
                     report["discovery_registration"] = entry
+        elif args.command == "etf-dataset":
+            from prajna_core.data.etf_personal_dataset import (
+                DatasetIntakeError,
+                prepare_personal_dataset_cut,
+                record_personal_dataset_fixture,
+                withdraw_personal_dataset_source,
+            )
+
+            if args.fixture is not None:
+                if any(value is not None for value in (args.source_version, args.confirm, args.warmup)):
+                    raise DatasetIntakeError("Synthetic fixture intake cannot be combined with source or cut options")
+                report = record_personal_dataset_fixture(roots, args.name, args.fixture)
+            elif args.withdraw_source:
+                if args.confirm is not None or args.warmup is not None:
+                    raise DatasetIntakeError("Source withdrawal cannot be combined with cut options")
+                report = withdraw_personal_dataset_source(roots, args.name, source_version=args.source_version)
+            else:
+                split = {key: value for key in ("discovery_end", "holdout_years", "discovery_percent")
+                         if (value := getattr(args, key)) is not None}
+                warmup = 120 if args.warmup is None else args.warmup
+                report = prepare_personal_dataset_cut(roots, args.name, confirm=args.confirm,
+                                                      source_version=args.source_version, warmup=warmup, split=split)
         elif args.command in {"import-membership", "membership"}:
             from prajna_core.data.market_storage import validate_market_roots
             from prajna_core.data.membership import import_membership, read_membership
@@ -1114,7 +1152,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             if coverage_only:
                 report["request_scope"] = "shared_data_only"
     except (KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
-        if (args.command not in {"etf-history", "authorize-etf-research", "revoke-etf-research"}
+        if (args.command not in {"etf-history", "etf-dataset", "authorize-etf-research", "revoke-etf-research"}
                 and (args.command not in {"build-daily", "read-build", "cycle-daily", "project-daily"} or args.research_grant is None)):
             raise
         report = {"status": "error", "stage": args.command, "error": "Invalid ETF research scope or evidence"}
@@ -1130,6 +1168,10 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             reason = (error.issue.value if isinstance(error, AcquisitionRejected)
                       else str(error) if isinstance(error, (HistoryError, ResearchBuildError))
                       else "Invalid ETF history scope, storage or evidence")
+        elif args.command == "etf-dataset":
+            from prajna_core.data.etf_personal_dataset import DatasetIntakeError
+
+            reason = str(error) if isinstance(error, DatasetIntakeError) else "Cannot verify the personal ETF dataset or cut"
         elif acquisition or sourced_run:
             from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 

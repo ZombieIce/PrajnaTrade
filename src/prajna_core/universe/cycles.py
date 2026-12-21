@@ -17,7 +17,6 @@ from prajna_core.data.daily_cycles import (
     check_shared_cycle_schedule,
     daily_records,
     guard_legacy_read,
-    native_daily_records,
     protected_sessions,
     publish_daily_cycle,
 )
@@ -33,6 +32,7 @@ from prajna_core.data.market_versions import (
     read_market_version,
 )
 from prajna_core.data.membership import load_snapshots
+from prajna_core.data.native_cycle_guard import shared_native_cycle_records
 from prajna_core.market.pit import available_by, observed_signal_clock, observed_signal_cutoff
 from prajna_core.universe.definitions import read_definition, registry
 from prajna_core.universe.history import history_rows
@@ -205,7 +205,7 @@ def bind_universe(roots: WorkspaceRoots, universe, version, name, build_id, sign
     selection = daily_selection(build)
     lake = market_lake(roots.data)
     with legacy_v1.writer_lock(lake):
-        native = native_daily_records(lake)
+        native = shared_native_cycle_records(lake)
         guard_legacy_read(roots.data, build, protected_sessions(native))
         return _bind_locked(
             roots, lake, native, definition, universe, version, name, build, build_id, selection, clock,

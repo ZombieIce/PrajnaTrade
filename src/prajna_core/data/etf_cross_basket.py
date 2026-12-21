@@ -160,6 +160,10 @@ def compare_baskets(reports: Sequence[dict]) -> dict:
     }
 
 
+def _dataset_name(trial):
+    return (trial["dataset_name"],) if "dataset_name" in trial else ()
+
+
 def _dataset_rows(trials):
     for trial in trials:
         window = trial["recorded_window"]
@@ -172,7 +176,7 @@ def _dataset_rows(trials):
         if limiting := window["listing_limiting_members"]:
             reasons += "; limiting member: " + ", ".join(limiting)
         yield (
-            trial["cycle_id"], trial["run_name"], trial["version_id"], ", ".join(trial["symbols"]), warmup_text,
+            *_dataset_name(trial), trial["cycle_id"], trial["run_name"], trial["version_id"], ", ".join(trial["symbols"]), warmup_text,
             f"{window['score_start']} to {window['score_end']} ({window['score_sessions']} sessions)",
             f"{window['before_common_sessions']} before, {window['after_common_sessions']} after",
             reasons,
@@ -198,11 +202,14 @@ def render_cross_baskets(report: dict) -> str:
         for role in _ACCOUNTS:
             obs = trial[role]
             members = trial["symbols"] if role == "candidate" else trial["benchmark_members"]
-            cells = [trial["cycle_id"], trial["run_name"], ", ".join(members), role, obs["variant"],
+            cells = [*_dataset_name(trial), trial["cycle_id"], trial["run_name"], ", ".join(members), role, obs["variant"],
                      f"{obs['return']:.2%}", obs["baseline"]]
             rows.append(cells)
-    headers = ("Study cycle", "Trial", "Members", "Account", "Variant", "Common-window return", "Baseline")
-    dataset_headers = ("Study cycle", "Trial", "Data version", "Members", "Warmup", "Recorded scoring",
+    named = ("Dataset",) if all("dataset_name" in r for r in report["trials"]) else ()
+    frequency_note = (f'Candidate rebalance frequency: {label(report["rebalance_frequency"])}. '
+                      if "rebalance_frequency" in report else "")
+    headers = (*named, "Study cycle", "Trial", "Members", "Account", "Variant", "Common-window return", "Baseline")
+    dataset_headers = (*named, "Study cycle", "Trial", "Data version", "Members", "Warmup", "Recorded scoring",
                        "Sessions outside common interval", "Recorded window reasons")
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -212,7 +219,7 @@ def render_cross_baskets(report: dict) -> str:
         '<h1>Cross-basket Discovery comparison</h1><p>Private local report; not for publication.</p>'
         f'<p>{label(report["data_kind"])} Development: {label(days[0])} to {label(days[-1])}, {len(days)} sessions. '
         'Recorded NAV only; earlier holdings are not reset. This is not a new backtest or a ranking.</p>'
-        f'<p>Return basis: {label(report["return_basis"])}; execution: {label(report["execution_basis"])}. '
+        f'<p>{frequency_note}Return basis: {label(report["return_basis"])}; execution: {label(report["execution_basis"])}. '
         f'Initial cash: {label(options["initial_cash"])} CNY; commission: {label(options["transaction_cost_bps"])} bps; '
         f'slippage: {label(options["slippage_bps"])} bps. Each control belongs to its own basket.</p>'
         '<h2>Recorded data inputs</h2><p>Alignment does not change any saved trial or freeze.</p>'

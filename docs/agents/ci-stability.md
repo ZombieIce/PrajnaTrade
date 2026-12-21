@@ -208,3 +208,24 @@ image,packages，planner 20261207.0551.1、两片 20261215.0569.1。
 超时或网络异常直接拒绝。瞬时错位仅输出固定状态和数量方向，禁止输出 URL、
 响应或令牌。此机制只控制隔离试验，不能启动、重试或取消任何 workflow。
 回滚可撤回此守卫修复，恢复单次快照拒绝。试验期间仍须独立监控后续竞争。
+
+### Native timeout diagnostics
+
+An observed Mac isolation run may print `native_timeout_v1` alongside the existing failed
+check **only** for a pytest call timeout. Neither the hint nor its absence changes the verdict:
+a failed case or missing coverage receipt still blocks. No additional workflow, retry or budget
+is introduced. Raw JUnit, command lines, test names, results and paths are not published.
+
+The fixed command category and original integer timeout budget identify only what was observed;
+unknown commands use `unknown`, unavailable numbers use `null`. The participating fixture
+helpers accumulate wall seconds for installation, setup preflight, data, preview/preparation,
+strategy and result readback; absent phases mean **unobserved**, not zero. These are whole
+command spans, not internal sandbox-only or engine-only measurements. `wall_s` / `cpu_s`
+cover the test worker from setup until the failure; `cmd_wall_s` / `interval_cpu_s` measure
+the original timed-out helper invocation when available. CPU includes the worker and children
+reaped during the interval, not exact per-child accounting. Whole seconds are bounded (wall:
+1,800; CPU: 28,800); an out-of-range measurement is unknown, not a larger allowed budget.
+An unavailable observation never substitutes for an execution or its exception. Inconsistent
+intervals suppress the hint: individual subspans cannot exceed their matching case totals;
+the sum of separately rounded phase wall times gets a rounding allowance. CPU may exceed wall
+time, so those two clocks are not cross-validated.

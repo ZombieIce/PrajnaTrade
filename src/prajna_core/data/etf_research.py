@@ -33,7 +33,10 @@ def register(commands, single):
             _register_split(command, single, required=True)
             continue
         command.add_argument("--name", action=single, help="Study name; omit to recover a unique frozen study")
-        command.add_argument("--research-grant", action=single, help="Explicit local authority; omit to recover")
+        authority = command.add_mutually_exclusive_group()
+        authority.add_argument("--research-grant", action=single, help="Explicit local authority; omit to recover")
+        authority.add_argument("--dataset", action=single, help="Name of an authorized frozen personal ETF dataset")
+        command.add_argument("--dataset-version", action=single, help="Require this exact personal dataset version")
         command.add_argument("--symbols", nargs="+", action=single, help="Exact ETF basket for recovery")
         command.add_argument("--cycle", action=single, help="Exact cycle returned by a prior study selection")
         if action in ("preview", "run"):
@@ -61,6 +64,7 @@ def register(commands, single):
                                  help="Report period returns and recorded parameter coverage")
             which = command.add_mutually_exclusive_group(required=True)
             which.add_argument("--run", nargs="+", action=single)
+            which.add_argument("--dataset-run", action="append", help="Compare saved named dataset/run pairs; repeat 2–20 times")
             which.add_argument("--study-run", action="append", help="Compare saved baskets by study/run; repeat 2–20 times")
         if action in ("resume", "compare"):
             command.add_argument("--format", choices=("json", "html"), action=single,
@@ -158,14 +162,7 @@ def _split_advisory(schedule):
 
 
 def _plan(roots, args):
-    from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_prepare import preview_etf_discovery
-    from prajna_core.registry.packages import load_package, strategies_root
-    from prajna_core.registry.portfolio import (
-        portfolio_options,
-        preview_portfolio_package,
-        validate_allocation,
-    )
 
     if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
         raise TrialError("Use a lower-case strategy ID")
@@ -177,6 +174,21 @@ def _plan(roots, args):
                                      renew_from=getattr(args, "renew_from", None),
                                      **({"split": split} if split else {}),
                                      **({"symbols": args.selected_basket} if getattr(args, "selected_basket", None) else {}))
+    renewal = getattr(args, "renew_from", None)
+    pin = {"grant": args.research_grant, **({"renew_from": renewal} if renewal is not None else {})}
+    return _plan_for_schedule(roots, args, schedule, split, pin)
+
+
+def _plan_for_schedule(roots, args, schedule, split, pin):
+    """Build the strategy plan from a trusted scope, not from a caller-supplied authority claim."""
+    from prajna_core.data.etf_events import share_events
+    from prajna_core.registry.packages import load_package, strategies_root
+    from prajna_core.registry.portfolio import (
+        portfolio_options,
+        preview_portfolio_package,
+        validate_allocation,
+    )
+
     if schedule["status"] == "partial":
         return (_split_advisory(schedule) if split else schedule), None
     if schedule["status"] != "planned":
@@ -241,10 +253,8 @@ def _plan(roots, args):
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
         if not complete:
             plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
-    renewal = getattr(args, "renew_from", None)
-    plan["preview_id"] = digest({"plan": plan, "grant": args.research_grant, "template": args.template,
-                                 "requested_warmup": args.warmup,
-                                 **({"renew_from": renewal} if renewal is not None else {})})
+    plan["preview_id"] = digest({"plan": plan, **pin, "template": args.template,
+                                 "requested_warmup": args.warmup})
     return plan, package
 
 
@@ -275,19 +285,18 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
         })}
 
 
-def _run(roots, args, view, selection, binding, plan, package):
+def _run(roots, args, view, meta, selection, binding, plan, package):
     from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_threshold_reports import require_fresh
 
-    meta = view.metadata
-    if (plan["warmup"] + plan["development"] != meta["warmup"] + meta["dev_calendar"]
+    if (plan["warmup"] + plan["development"] != list(meta["warmup"]) + list(meta["dev_calendar"])
             or plan["version_id"] != meta["version_id"] or plan["symbols"] != selection["symbols"]
             or plan["data_kind"] != meta["data_kind"]):
         raise TrialError("Frozen ETF inputs differ from the preview")
     events = share_events(selection["symbols"], meta["warmup"] + meta["dev_calendar"], data_kind=meta["data_kind"])
     if events != plan["share_events"]:
         raise TrialError("ETF share event evidence changed; preview again")
-    path = reports.trial_path(roots, meta["cycle_id"], args.run)
+    path = _trial_path(roots, meta["cycle_id"], args.run, binding)
     require_fresh(path)
     projection = view.observations(**selection)
     projection["share_events"] = events
@@ -325,54 +334,67 @@ def _portfolio_view(roots, name, cycle, key):
         yield view, meta, selection, binding
 
 
-def _trial_names(roots, cycle):
-    directory = reports.trial_path(roots, cycle, "index").parent
+def _trial_path(roots, cycle, run, binding=None):
+    if binding is not None and "dataset_id" in binding:
+        return reports.personal_trial_path(roots, cycle, run, **{
+            key: binding[key] for key in ("dataset_id", "frozen_id", "snapshot")
+        })
+    return reports.trial_path(roots, cycle, run)
+
+
+def _trial_names(roots, cycle, binding=None):
+    directory = _trial_path(roots, cycle, "index", binding).parent
     return sorted(p.name for p in directory.glob("*") if p.is_dir() and not p.name.startswith("."))
 
 
 def _deliver(roots, args, name, cycle, plan=None, package=None):
-    with _portfolio_view(roots, name, cycle, args.research_grant) as (view, meta, selection, binding):
-        if args.action == "run":
-            report = _run(roots, args, view, selection, binding, plan, package)
-        elif args.action == "compare":
-            if not 2 <= len(args.run) <= 20:
-                raise TrialError("Name 2–20 trials to compare")
-            rows = (reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint)
-                    for run in args.run)
-            frozen_scoring = {
-                "calendar": meta["warmup"] + meta["dev_calendar"], "warmup_sessions": len(meta["warmup"]),
-                **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
-            } if args.robustness else None
-            try:
-                report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
-            except reports.IncompatibleTrials as error:
-                if args.robustness:
-                    raise TrialError(str(error)) from None
-                raise
-        elif args.run:
-            report = reports.restore(reports.trial_path(roots, cycle, args.run), binding, view.checkpoint)
-        else:
-            names = _trial_names(roots, cycle)
-            from prajna_core.data.etf_trial_identity import recorded_identity
+    with _portfolio_view(roots, name, cycle, args.research_grant) as active:
+        return _consume_discovery(roots, args, name, cycle, *active, plan=plan, package=package)
 
-            try:
-                trials = [recorded_identity(reports.restore(reports.trial_path(roots, cycle, run), binding, view.checkpoint))
-                          for run in names]
-            except (ValueError, OSError, KeyError, TypeError) as error:
-                raise TrialError("Original ETF receipt incomplete, unreadable, or no longer authorized; "
-                                 "restore its original registration and permission.") from error
-            report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
-                      "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
-                      "history_status": "verified_receipts" if trials else "no_recorded_trials"}
-        if getattr(args, "format", "json") == "html":
-            from prajna_core.data.etf_research_html import render
 
-            raw = render(report, comparison=args.action == "compare")
-        else:
-            raw = canonical_json(report)
-        view.checkpoint()
-        print(raw)
-        return 0 if report["status"] == "completed" else 3
+def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding, *, plan=None, package=None):
+    """Consume an entered, authenticated Development view; never construct authority here."""
+    if args.action == "run":
+        report = _run(roots, args, view, meta, selection, binding, plan, package)
+    elif args.action == "compare":
+        if not 2 <= len(args.run) <= 20:
+            raise TrialError("Name 2–20 trials to compare")
+        rows = (reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint)
+                for run in args.run)
+        frozen_scoring = {
+            "calendar": meta["warmup"] + meta["dev_calendar"], "warmup_sessions": len(meta["warmup"]),
+            **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
+        } if args.robustness else None
+        try:
+            report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
+        except reports.IncompatibleTrials as error:
+            if args.robustness:
+                raise TrialError(str(error)) from None
+            raise
+    elif args.run:
+        report = reports.restore(_trial_path(roots, cycle, args.run, binding), binding, view.checkpoint)
+    else:
+        names = _trial_names(roots, cycle, binding)
+        from prajna_core.data.etf_trial_identity import recorded_identity
+
+        try:
+            trials = [recorded_identity(reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint))
+                      for run in names]
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            raise TrialError("Original ETF receipt incomplete, unreadable, or no longer authorized; "
+                             "restore its original registration and permission.") from error
+        report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
+                  "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
+                  "history_status": "verified_receipts" if trials else "no_recorded_trials"}
+    if getattr(args, "format", "json") == "html":
+        from prajna_core.data.etf_research_html import render
+
+        raw = render(report, comparison=args.action == "compare")
+    else:
+        raw = canonical_json(report)
+    view.checkpoint()
+    print(raw)
+    return 0 if report["status"] == "completed" else 3
 
 
 def _study_choice(roots, row, record):
@@ -411,7 +433,6 @@ def _study_choice(roots, row, record):
 def _recover(roots, args):
     """Resolve an existing study, never infer authority or create a new split."""
     from prajna_core.adapters import legacy_v1
-    from prajna_core.data.daily_cycles import native_daily_records
     from prajna_core.data.etf_basket_windows import parent_candidates
     from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
     from prajna_core.data.etf_handoff import ETFHandoffError
@@ -423,6 +444,7 @@ def _recover(roots, args):
         verify_prior_grant,
     )
     from prajna_core.data.market_versions import market_lake
+    from prajna_core.data.native_cycle_guard import native_daily_records
     from prajna_core.data.standard_selection import selected_etf_symbols
     from prajna_core.workspace.setup import (
         owner_workspace_reference,
@@ -584,6 +606,46 @@ def _cross_basket(roots, args):
 
 
 
+def _dataset_discovery(roots, args):
+    """Run, reopen, or compare an explicitly selected first-party dataset."""
+    if (args.name or args.cycle or args.symbols or getattr(args, "from_study", None)
+            or getattr(args, "inherit_cycle", None) or getattr(args, "study_run", None)
+            or getattr(args, "warmup", None) is not None or (args.action == "preview" and _split_options(args))):
+        raise TrialError("A personal dataset already fixes its basket, warmup and dates. Use only --dataset.")
+
+    from prajna_core.data.etf_personal_comparison import personal_view_inputs
+    from prajna_core.data.etf_personal_dataset import open_personal_discovery
+
+    with open_personal_discovery(roots, args.dataset, version_id=args.dataset_version) as view:
+        meta, selection, binding = personal_view_inputs(view)
+        name, cycle = meta["name"], meta["cycle_id"]
+        if args.action in ("resume", "compare"):
+            return _consume_discovery(roots, args, name, cycle, view, meta, selection, binding)
+        if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
+            raise TrialError("Use a lower-case strategy ID")
+        schedule = {
+            "status": "planned", "name": name, "selection": meta["selection"],
+            "coverage": meta["coverage"], "data_kind": meta["data_kind"], "version_id": meta["version_id"],
+            "warmup": list(meta["warmup"]), "development": list(meta["dev_calendar"]),
+            "score_start": meta["dev_calendar"][0], "reused_cycle": True,
+            "boundary_source": "personal_dataset", "inherited_cycle_id": None,
+            **{key: meta[key] for key in _OVERLAP},
+        }
+        pin = {"personal_dataset": binding}
+        plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
+        plan.update(dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
+        if args.action == "preview":
+            view.checkpoint()
+            print(canonical_json(plan))
+            return 0
+        if args.preview_id != plan["preview_id"]:
+            raise TrialError("Plan, package or assumptions changed. Preview the current request again.")
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", args.run):
+            raise TrialError("Use a distinct lower-case trial name")
+        return _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
+                                  plan=plan, package=package)
+
+
 def dispatch(args):
     from prajna_core.data.daily_cycles import CycleProtectionError
     from prajna_core.data.etf_evidence_refs import FieldEvidencePermissionError
@@ -599,6 +661,17 @@ def dispatch(args):
                                      warmup=120 if args.warmup is None else args.warmup, split=_split_options(args), preview_id=args.preview_id)
             print(canonical_json(report))
             return 3 if report["status"] == "partial" else 0
+        if args.action == "compare" and getattr(args, "dataset_run", None):
+            from prajna_core.data.etf_personal_comparison import print_personal_comparison
+
+            try:
+                return print_personal_comparison(roots, args)
+            except reports.IncompatibleTrials as exc:
+                raise TrialError(str(exc)) from None
+        if getattr(args, "dataset", None) is not None:
+            return _dataset_discovery(roots, args)
+        if getattr(args, "dataset_version", None) is not None:
+            raise TrialError("--dataset-version requires --dataset.")
         if args.action == "compare" and getattr(args, "study_run", None):
             return _cross_basket(roots, args)
         continuing = _recover(roots, args)

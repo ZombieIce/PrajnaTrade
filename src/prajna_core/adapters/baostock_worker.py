@@ -15,9 +15,11 @@ from pathlib import Path
 
 _ENDPOINT = ("public-api.baostock.com", 10030)
 _PY_TREE = "0d4165e1bb0234dfba477be925db107186f6620dbf5c2688c5f307b684e5ca08"
+_QUERY_PAUSE = 0.2
 _POLICY_STOPS = {"rate_limit", "source_policy_stop"}
 _TRANSPORT_STOPS = {"socket_timeout", "timeout", "source_query_bound", "response_too_large"}
 _BROKEN_STREAM = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
+_DIAGNOSTIC_SDK_CODES = frozenset({"429", "10001005", "10001011", "10002004", "10002008", "10004001", "10004016"})
 
 
 class _Progress:
@@ -39,9 +41,11 @@ class _Progress:
 
 
 class _Blocked(Exception):
-    def __init__(self, reason, *, broken_stream=False):
+    def __init__(self, reason, *, broken_stream=False, sdk_role=None, sdk_code=None):
         super().__init__(reason)
         self.broken_stream = broken_stream
+        self.sdk_role = sdk_role
+        self.sdk_code = sdk_code
 
 
 def _bootstrap():
@@ -392,7 +396,7 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
             if counter["requests"] >= queries:
                 raise _Blocked("source_query_bound")
             _io_timeout(deadline)
-        time.sleep(0.2)
+        time.sleep(_QUERY_PAUSE)
         if permit is not None:
             _io_timeout(deadline)
         counter["requests"] += 1
@@ -426,23 +430,28 @@ def _query(counter, progress, role, func, columns, *, daily=False, paged_stream=
         on_page_issue=record_page_issue,
     )
     if reason:
+        if reason in {"rate_limit", "source_policy_stop", "disconnected", "source_rejected"}:
+            raise _Blocked(reason, sdk_role=role, sdk_code=result.error_code)
         raise _Blocked(reason)
     return capture
 
 
-def _collect(bs, plan, counter, progress, transport, *, permit=None, closed_calendar=False):
+def _collect(bs, plan, counter, progress, transport, *, permit=None, closed_calendar=False, components=None):
+    reuse = components or {}
+    if reuse and (permit is not None or plan["asset"] != "etf" or len(plan["codes"]) != 1):
+        raise _Blocked("worker_failure")
     query = _query if permit is None else partial(_query, permit=permit, governed_stream=transport)
     start, end = plan["interval"]["start"], plan["interval"]["end"]
     columns = plan["columns"]
-    calendar = query(
-        counter,
-        progress,
-        "calendar",
-        bs.query_trade_dates,
-        columns["calendar"],
-        start_date=start,
-        end_date=end,
-    )
+    def component(role, call, cols, **filters):
+        if role in reuse:
+            # Preserve the original pacing slots before the next native call.
+            time.sleep(_QUERY_PAUSE)
+            return reuse[role]["table"]
+        return query(counter, progress, "security_directory" if role == "directory" else role,
+                     call, cols, **filters)
+
+    calendar = component("calendar", bs.query_trade_dates, columns["calendar"], start_date=start, end_date=end)
     # Validate *before* turning a response into new requests.
     days = []
     cursor = date.fromisoformat(start)
@@ -463,14 +472,7 @@ def _collect(bs, plan, counter, progress, transport, *, permit=None, closed_cale
     directory, bars = {}, {}
     if plan["asset"] == "etf":
         for code in plan["codes"]:
-            directory[code] = query(
-                counter,
-                progress,
-                "security_directory",
-                bs.query_stock_basic,
-                columns["directory"],
-                code=code,
-            )
+            directory[code] = component("directory", bs.query_stock_basic, columns["directory"], code=code)
             bars[code] = query(
                 counter,
                 progress,
@@ -503,7 +505,8 @@ def _collect(bs, plan, counter, progress, transport, *, permit=None, closed_cale
                 daily=True,
                 date=day,
             )
-    return {"calendar": calendar, "directory": directory, "bars": bars}
+    return {"calendar": calendar, "directory": directory, "bars": bars,
+            **({"reused_components": {role: item["ref"] for role, item in reuse.items()}} if reuse else {})}
 
 
 def _main(transfer, progress):
@@ -543,11 +546,14 @@ def _main(transfer, progress):
             if permit is not None:
                 transport.verify_exchange(login)
             if reason := _status_reason(login):
-                raise _Blocked(reason, broken_stream=transport.failure == "disconnected")
+                raise _Blocked(reason, broken_stream=transport.failure == "disconnected",
+                               sdk_role="login", sdk_code=login.error_code)
             stop = False
             try:
                 if permit is None and request.get("closed_calendar") is True:
-                    capture = _collect(bs, plan, header, progress, transport, closed_calendar=True)
+                    capture = _collect(bs, plan, header, progress, transport, closed_calendar=True,
+                                       **({"components": request["verified_components"]}
+                                          if "verified_components" in request else {}))
                 elif permit is None:
                     capture = _collect(bs, plan, header, progress, transport)
                 else:
@@ -567,7 +573,7 @@ def _main(transfer, progress):
                     # Ordinary logout may itself signal a policy stop. It
                     # outranks both an earlier failure and a completed capture.
                     if logout is not None and (reason := _status_reason(logout)) in _POLICY_STOPS:
-                        raise _Blocked(reason)
+                        raise _Blocked(reason, sdk_role="logout", sdk_code=logout.error_code)
         encoded = json.dumps(
             capture, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("ascii")
@@ -577,6 +583,12 @@ def _main(transfer, progress):
         header.update(size=len(raw), sha256=sha256(raw).hexdigest(), plan_id=request["plan_id"])
     except _Blocked as error:
         header["error"] = str(error)
+        if request.get("etf_diagnostics") is True and not governed and error.sdk_role is not None:
+            # Do not serialize vendor messages or arbitrary numeric strings.
+            header["sdk_role"] = error.sdk_role
+            code = error.sdk_code
+            if isinstance(code, str) and code in _DIAGNOSTIC_SDK_CODES:
+                header["sdk_code"] = code
         # SDK network status alone includes idle timeouts and decoding
         # failures. Only this exchange's socket evidence can allow a retry.
         if request.get("deadline") is not None and str(error) == "disconnected" and error.broken_stream:

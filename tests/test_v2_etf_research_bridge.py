@@ -2,7 +2,6 @@
 
 import json
 import os
-import subprocess
 import sys
 from datetime import datetime, time
 from hashlib import sha256
@@ -10,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from cli_helpers import offline_env, repo_root
+from cli_helpers import observed_run, offline_env, repo_root
 
 FUNDS = ("511260", "513300", "518880")
 FIRST, LAST = "2024-04-29", "2024-04-30"
@@ -63,16 +62,16 @@ sys.addaudithook(audit_denial)
 
 @pytest.fixture
 def operator(tmp_path):
-    return _audited_operator(tmp_path)
+    return audited_operator(tmp_path)
 
 
 @pytest.fixture
 def raw_operator(tmp_path):
     """Capture a CompletedProcess under the same payload and offline audit."""
-    return _audited_operator(tmp_path, raw=True)
+    return audited_operator(tmp_path, raw=True)
 
 
-def _audited_operator(tmp_path, *, raw=False):
+def audited_operator(tmp_path, *, raw=False):
     ws = tmp_path.resolve()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
     env.update(offline_env(ws))
@@ -93,7 +92,7 @@ def _audited_operator(tmp_path, *, raw=False):
             current["PRAJNA_TEST_ALLOWED_PARTITIONS"] = ",".join(sorted(allowed))
         current["PRAJNA_TEST_ALLOWED_REFERENCES"] = ",".join(sorted(references))
         current["PRAJNA_TEST_ALLOWED_METADATA_WRITES"] = ",".join(sorted(metadata_writes))
-        run = subprocess.run(
+        run = observed_run(
             [entry, options[0], "--workspace", str(workspace), *map(str, options[1:])],
             cwd=workspace, env=current, capture_output=True, text=True, timeout=timeout_seconds,
         )

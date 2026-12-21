@@ -29,14 +29,21 @@ def report_path(roots, cycle_id, run):
     return operator_trial_path(roots, cycle_id, run, portfolio=False)
 
 
-def operator_trial_path(roots, cycle_id, run, *, portfolio):
+def operator_trial_path(roots, cycle_id, run, *, portfolio, personal_scope=None):
     """Resolve an exact, owner-bound trial without enumerating generic runs."""
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", run):
         raise ValueError("Use a distinct lower-case ETF trial name")
     validate_market_roots(roots)
     metadata = roots.state_path.parent
-    operator = metadata / ("etf-portfolio-reports" if portfolio else "etf-threshold-reports")
-    parent = operator / sha256_text(cycle_id, "ETF cycle")
+    cycle_id = sha256_text(cycle_id, "ETF cycle")
+    if personal_scope is not None:
+        if not portfolio:
+            raise ValueError("Personal datasets only support portfolio reports")
+        operator = metadata / "etf-personal-dataset-reports"
+        parent = operator / sha256_text(personal_scope, "ETF personal trial scope")
+    else:
+        operator = metadata / ("etf-portfolio-reports" if portfolio else "etf-threshold-reports")
+        parent = operator / cycle_id
     safe_directory(parent)
     for directory in (metadata, operator, parent):
         validate_private_directory(directory)

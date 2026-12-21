@@ -1,0 +1,125 @@
+# Fresh local ETF dataset intake and Development freeze
+
+Use an independent, fresh workspace initialized by `prajna-setup` with its
+own default private `PrajnaData`. This workflow does not open, upgrade,
+migrate, or reuse other workspaces' studies, grants, freezes or results. It does
+not change the existing grant-bound commands in their original workspaces.
+
+For a target revision declaring the `source` extra, fresh managed setup or
+an explicit upgrade with a supporting setup runner installs and records it
+alongside `ml4t` from the same lockfile. Repeating init at the same recorded pin
+preserves its original extras. The pinned BaoStock
+client is a dependency, not permission to access or retain market data.
+Do not add it manually to a previously recorded environment: package
+verification still requires an exact match.
+
+1. Preview coverage with the ordinary `prajna-data etf-history --preview`
+   first. With source permission for private local research, execute the
+   exact requested symbols and dates using `etf-history --execute
+   --personal-research --dataset NAME`. This action binds the named source
+   to the active managed workspace and its exact native version, retaining
+   the source receipt, contents, scope and rights. It does not create a
+   study Grant, place prices in a Discovery worker or silently select a cut.
+   Existing archive state cannot be used to bootstrap the dedicated
+   workspace. A retained authorized source can be reused without a new
+   transfer; the intake and initial freeze are distinct.
+2. Use `prajna-data etf-dataset --name NAME --warmup N` with exactly one
+   `--discovery-end YYYY-MM-DD`, `--holdout-years N`, or
+   `--discovery-percent P` (including 70). Check the actual visible
+   warmup/Development window and its available name and source version.
+   Repeat the exact choice with `--confirm PREVIEW_ID` after the operator
+   confirms it. A short/no-anchor window that cannot form a usable cut
+   remains partial; the command never reads price payloads or runs a
+   strategy. An exact repeat returns the same frozen Build, without
+   changing the cut or protected dates.
+3. Source withdrawal is explicit:
+   `prajna-data etf-dataset --name NAME --withdraw-source` (resolve an
+   ambiguous source before taking that action). It blocks all versions using
+   affected source shards without deleting evidence or reopening dates.
+   A protected Build/cycle, missing pin, changed source, or invalid
+   workspace prevents data issuance. Dates outside Development and warmup
+   never go to the scoped view. Use the approved Discovery execution
+   workflow; having a dataset is not proof that a strategy can run or an
+   entitlement to Formal Validation or Shadow Live.
+
+The managed origin keeps the confirmed freeze's identity independently
+of the market cycle and its pin. Missing or conflicting commitments stop
+both reuse and another freeze, even if the last market record and its
+pin are both lost. A source withdrawal is committed locally before its
+receipt and checked before any named archive reuse or refresh; affected
+symbols and dates remain blocked under another name. Do not repair either
+record by recreating it from a preview. An interrupted freeze stays closed
+unless the exact confirmed pair of cycle and pin is already intact. A
+missing origin with an existing dataset directory or remaining freeze pin
+does not return the lake to the legacy grant or Build workflow. If an
+interruption leaves a record absent or inconsistent, stop and retain the
+workspace for diagnosis; a retry must not clear a pending withdrawal or
+freeze. These checks detect incomplete local restores; there is no
+independent external witness that proves a
+coordinated rollback of all local state has not occurred. An archive-only
+custody operation is not permission to register or use a withdrawn source
+for Discovery.
+
+An explicitly installed, hash-bound setup generation in the same physical
+workspace can resume the original named dataset using its original owner
+identity and data lake. The complete strict generation chain must prove
+that owner; a missing or altered predecessor, a different workspace or
+lake, or missing or expired source rights does not qualify. The upgrade
+does not rewrite the origin, source receipts, withdrawals or existing
+freeze. A new preview still computes missing windows from verified custody.
+
+The first confirmed personal dataset fixes one protective boundary for the
+physical lake. Another independently registered, authorized basket can inherit
+that boundary: repeat the normal `etf-dataset --name OTHER --warmup N
+--discovery-end DATE` preview/confirmation flow. Use the founding cutoff (or
+its actual last Discovery session if the first split used a percentage or
+holdout years). Do not calculate a second 70/30 split. Every basket must use
+the same warmup count, original archive interval and exact archived versions
+of the securities shared with the founding basket. A disjoint basket cannot
+prove that lineage here and is refused rather than granted access. Its own first eligible
+session, coverage, Build, data version and results remain independent. The
+last Discovery session and the entire Validation calendar must match.
+A mismatch, a changed source under an existing frozen name, or a missing
+commitment is an error; it must not advance the index. Repeating an exact
+recorded selection reopens it without changing any pin.
+
+The managed origin binds the latest member of the content-linked cycle index;
+each member retains its own pin, and each successor names the founding cycle.
+One missing link stops the family; a new basket cannot recover a damaged
+index or confer source rights. The first basket remains independently
+reopenable. This mechanism does not reclassify previously observed data as
+blind or enable Formal Validation.
+
+### Recover and compare saved Discovery results
+
+In a new session in the same managed workspace, use
+`prajna-discovery etf resume --dataset NAME [--run RUN]`. This is a
+read-only operation, not another trial. Keep the same dataset and strategy
+when changing parameters, preview again, and choose a fresh run name.
+Compare two parameter variants within a basket using
+`etf compare --dataset NAME --run RUN_A RUN_B`. Compare **different**
+named baskets using repeated `--dataset-run NAME/RUN` and, optionally,
+`--format html`. Both receipts must pass their own current source checks
+and demonstrate the same frozen origin, effective candidate frequency,
+costs, return basis and compatible scored calendars. A common interval
+is rebased on prior saved NAV (or initial cash at the original start);
+holdings and cash are not reset. It is not a per-asset attribution or a
+new backtest. A price-only receipt does not establish total return.
+
+### Scoped source calls in a single intake
+
+During one named history command, a previously recorded native calendar table
+can substitute for a second request with the exact same date bounds, provider,
+adapter and calendar semantics. The complete directory record for an exact
+symbol can likewise be reused within that command. Each retained capture
+identifies the exact original private version and capture checksum for reused
+components. Reuse does not turn a directory observation into historical
+publication evidence and does not fill missing rows or infer closed days.
+
+The operator still uses confirmed listing dates and verified archive coverage
+to plan remaining windows. History rows are requested per missing native
+window, serially, with the original pacing and worker/login boundaries. The
+first source failure still stops the command, leaving completed windows
+available for a later authorized continuation. Reported source counts exclude
+borrowed components. No new session reuse, retries, retention permission,
+market-data publication, or access for Discovery workers is introduced.

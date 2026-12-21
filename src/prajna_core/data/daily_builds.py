@@ -9,14 +9,21 @@ from prajna_core.data.acquisition import acquire_daily, plan_archive_permission
 from prajna_core.data.daily_package import check_publication_origin, daily_units, package_instant
 from prajna_core.data.market_versions import (
     ETF_BUILD_SCHEMA,
+    ETF_DATASET_BUILD_SCHEMA,
     ETF_RESEARCH_BUILD_SCHEMA,
     acquired_version_id,
     archive_build,
     field_clock,
     load_build,
+    market_lake,
     read_daily_version_header,
     read_market_version,
     reject_etf_precision_outside_history,
+)
+from prajna_core.data.native_cycle_guard import (
+    CycleProtectionError,
+    dedicated_personal_dataset_lake,
+    guard_personal_dataset_dates,
 )
 from prajna_core.market.pit import observed_signal_cutoff
 
@@ -56,7 +63,13 @@ def daily_columns(fields, *, verify_only=False):
 
 def _check_single_version(data_root, version_id):
     """Validate every native pin before reading it, regardless of claimed profile."""
+    if dedicated_personal_dataset_lake(data_root):
+        raise DailyBuildScopeError("Selection outside daily Build")
     meta = read_daily_version_header(data_root, version_id)
+    try:
+        guard_personal_dataset_dates(market_lake(data_root), **meta["interval"])
+    except CycleProtectionError:
+        raise DailyBuildScopeError("Selection outside daily Build") from None
     reject_etf_precision_outside_history(meta)
     if "acquisition" not in meta:
         return
@@ -173,7 +186,7 @@ def project_daily_rows(rows, symbols, fields, interval, cutoff, signal_clock):
 
 def daily_selection(manifest: dict, *, symbols=None, fields=None, start=None, end=None, as_of=None) -> dict:
     """Normalize a grant against a checked Build before opening any market partitions."""
-    if manifest.get("schema") in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA):
+    if manifest.get("schema") in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA, ETF_DATASET_BUILD_SCHEMA):
         raise DailyBuildScopeError("ETF handoff Builds require current operator authority")
     allowed = manifest["universe"]["symbols"]
     bounds = manifest["interval"]

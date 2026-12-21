@@ -68,6 +68,18 @@ shard. Inspect `securities`, `exchange_sessions`, `units`, `price_basis`
 and the receipt clocks. Missing daily rows, suspensions and zero-volume
 rows are distinct; no synthetic fills. Top-level `requests` and
 `transfers` describe this call; `receipts` describe the pinned inputs.
+A stopped intake also reports the committed `completed_intervals`, the
+remaining plan's `missing_intervals`, and whether the source requested a
+`paused` stop. These are shard windows, not a claim of complete prices on
+every session. Its `failure` separates the closed reason category from a
+verified stage (or `unknown`), a recognized numeric SDK code (or null), and
+the existing retry classification. A count not supported by the worker
+envelope and progress frames is null, never inferred from the planned calls.
+SDK messages, connection details and
+rows do not appear in these diagnostics. A bounded transport policy is not
+permission for an operator to retry. A new read-only preview recomputes
+missing windows from retained receipts; it can differ from a failed plan's
+unprocessed tail without redownloading accepted windows.
 A hit or offline read must have zero requests. Do not claim a fresh fetch
 from a hit. Keep exact version, grants, private dates and all rows local.
 For migration use `prajna-data storage backup --to <private-destination>`
@@ -129,14 +141,22 @@ fall back to another version, full-shard replay, a new split or a transfer.
 Use the unchanged history workflow when complete present-day archive
 verification is required and all affected dates may be read.
 
-Only the original 511260, 513300 and 518880 have a rounding exception,
-and only under the native BaoStock daily contract.
-For a positive volume and positive whole-yuan amount, an absolute excess
-below low × volume or above high × volume of at most 0.50 CNY is admitted
-with a `baostock_etf_whole_yuan_rounding` precision warning. No value, unit,
-clock or reported provenance is changed; a warning is not a missing row.
-The exception does not apply to other products, sources, adjusted bars,
-invalid units or any other validation failure. Other contradictions are
+For authorized, privately archived, unadjusted native BaoStock ETF daily bars
+in CNY and fund units, use exact decimal arithmetic: `D = max(0, low ×
+volume − amount, amount − high × volume)`. A valid in-range fractional
+amount passes normally. For positive volume and a positive, numerically
+integral amount (including decimal spellings such as `2000.0000`),
+`0 < D ≤ 0.50` CNY is retained with `baostock_etf_amount_precision_v2`.
+This is an observed precision allowance, not a provider rounding guarantee.
+It applies by source, instrument type and units, not an ETF code list.
+A relative excess (D divided by the breached price × volume boundary)
+may help describe scale when the denominator is positive; it is not an
+admission criterion. It can be derived privately from the preserved inputs;
+it is not a new receipt field. No value, clock or provenance is changed.
+Zero-volume/zero-amount placeholders remain nontradeable. Different sources,
+stocks, mixed stock/ETF envelopes, adjusted prices, invalid units and
+other quality failures do not receive this allowance.
+Other contradictions are
 quarantined as `amount_volume_inconsistent`. Keep the original local source evidence and trading calendar,
 but exclude both suspect prices from valuation, order simulation and research.
 A reusable reference may be issued **with partial coverage** (CLI exit 3,
@@ -146,9 +166,13 @@ Report affected dates, fields, reason and study impact privately. Do not
 relabel an excluded date as a suspension, change a boundary to avoid it, or
 call the record a complete sample. Publication is not user acceptance.
 
-For an already retained three-ETF version, run
+For an already retained ETF version, run
 `prajna-data etf-history --start "$S" --end "$E" --personal-research --offline --replay-precision "$VERSION"`
-with the original inclusive interval and authorization. This uses only the
+with the original inclusive interval, symbol set (pass `--symbols …` for a custom basket)
+and authorization. Historical `baostock_etf_whole_yuan_rounding` warnings
+keep their original identity and cannot be reinterpreted outside the original
+511260/513300/518880 envelope. That read-only v1 guard does not constrain new
+v2 acquisitions. This uses only the
 original SDK result tables, reports zero requests and creates a distinct
 version only if a quarantined row can be admitted under the rule above.
 Warnings, the exact original acquisition receipt and unchanged source receipt

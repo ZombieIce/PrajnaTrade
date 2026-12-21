@@ -17,8 +17,10 @@ _PRICES = {"open", "high", "low", "close", "previous_close"}
 _BAR = _PRICES | {"volume", "amount", "turnover"}
 _FLAGS = {"st", "suspended"}
 _PRECISION_FIELDS = ["amount", "volume", "low", "high"]
-_PRECISION_REASON = "baostock_etf_whole_yuan_rounding"
-_PRECISION_SYMBOLS = frozenset({"511260", "513300", "518880"})
+_PRECISION_REASON = "baostock_etf_amount_precision_v2"
+_LEGACY_PRECISION_REASON = "baostock_etf_whole_yuan_rounding"
+# Immutable v1 readback contract, never used to select ETFs for a new publication.
+_V1_RECEIPT_SECURITIES = frozenset({"511260", "513300", "518880"})
 
 
 class DailyValidationError(ValueError):
@@ -236,9 +238,9 @@ def _bar(row, etf, available, *, precision=False):
     amount = daily_decimal(row["amount"], "amount")
     with localcontext() as context:
         context.prec = 50  # 30 price digits x up to 19 integer volume digits
-        outside = max(price["low"] * volume - amount, amount - price["high"] * volume)
+        outside = max(Decimal(0), price["low"] * volume - amount, amount - price["high"] * volume)
         if outside > 0 and not (
-            precision and etf and row["symbol"] in _PRECISION_SYMBOLS and volume > 0 and amount > 0
+            precision and etf and volume > 0 and amount > 0
             and amount == amount.to_integral_value() and outside <= Decimal("0.50")
         ):
             raise DailyValidationError(
@@ -254,12 +256,30 @@ def _precision_fact(row, reason):
     return {"symbol": row["symbol"], "session": row["date"], "fields": _PRECISION_FIELDS, "reason": reason}
 
 
+def recorded_precision_policy(warnings):
+    """Reread the policy bound into this shard, never restamp a historical receipt."""
+    if not warnings:
+        return False
+    reasons = {w["reason"] for w in warnings}
+    if len(reasons) != 1 or not reasons <= {_PRECISION_REASON, _LEGACY_PRECISION_REASON}:
+        raise ValueError("Unknown or mixed ETF precision policies")
+    return reasons.pop()
+
+
+def _check_precision_envelope(reason, securities):
+    if reason == _LEGACY_PRECISION_REASON and not set(securities) <= _V1_RECEIPT_SECURITIES:
+        raise ValueError("Outside the legacy ETF precision receipt scope")
+
+
 def isolate_etf_amount_conflicts(candidate, *, precision=False):
     """Keep values intact; distinguish admitted source precision from excluded conflicts."""
     good, isolated, warnings = [], [], []
+    reason = _PRECISION_REASON if precision is True else precision
+    _check_precision_envelope(reason, candidate["securities"])
     for row in candidate["daily"]:
         try:
-            rounded = _bar(row, True, package_instant(row["available_at"], "available_at"), precision=precision)
+            rounded = _bar(row, candidate["securities"][row["symbol"]]["security_type"] == "etf",
+                           package_instant(row["available_at"], "available_at"), precision=precision)
         except DailyValidationError as error:
             if error.issue != AcquisitionIssue.AMOUNT_VOLUME_INCONSISTENT:
                 raise
@@ -267,7 +287,7 @@ def isolate_etf_amount_conflicts(candidate, *, precision=False):
         else:
             good.append(row)
             if rounded:
-                warnings.append(_precision_fact(row, _PRECISION_REASON))
+                warnings.append(_precision_fact(row, reason))
     # Status remains independent of suspect prices.
     candidate["daily"] = good
     return isolated, sorted(warnings, key=lambda w: (w["symbol"], w["session"]))
@@ -278,6 +298,8 @@ def _records(package, name, collected, *, allow_empty=False, precision_warnings=
     if not isinstance(records, list) or (not records and not allow_empty):
         raise ValueError(f"Expected nonempty {name} records")
     seen, matched = {}, []
+    reason = recorded_precision_policy(precision_warnings)
+    _check_precision_envelope(reason, package["securities"])
     fields = _BAR if name == "daily" else _FLAGS
     if name == "status" and "directory_basis" in package:
         fields = fields | {"delisting_period"}
@@ -301,9 +323,9 @@ def _records(package, name, collected, *, allow_empty=False, precision_warnings=
             raise ValueError("Availability later than collected_at")
         etf = item["security_type"] == "etf"
         if name == "daily":
-            rounded = _bar(row, etf, available, precision=bool(precision_warnings))
+            rounded = _bar(row, etf, available, precision=bool(reason))
             if rounded:
-                matched.append(_precision_fact(row, _PRECISION_REASON))
+                matched.append(_precision_fact(row, reason))
         else:
             for flag in sorted(fields):
                 if row[flag] is not None and (type(row[flag]) is not bool or (etf and flag == "st")):
@@ -330,7 +352,7 @@ def decode_daily(raw: bytes, *, precision_warnings=()) -> tuple[dict, dict]:
     if precision_warnings and (
         package["source"] != "baostock-public-daily" or package["data_kind"] != "real"
         or package["license"]["reference"] != "baostock-personal-daily-v1"
-        or not set(package["securities"]) <= _PRECISION_SYMBOLS
+        or any(item["security_type"] != "etf" for item in package["securities"].values())
     ):
         raise ValueError("ETF rounding is restricted to native personal BaoStock history")
     rows = _daily_rows(package, collected, precision_warnings=precision_warnings)

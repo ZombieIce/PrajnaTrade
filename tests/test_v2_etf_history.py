@@ -1,6 +1,9 @@
 """Offline fault injection at the SDK boundary. Not evidence of real transfers or rights."""
 
 import json
+from contextlib import nullcontext
+from io import BytesIO, StringIO
+from types import SimpleNamespace
 
 import pytest
 from cli_helpers import data_report, repo_root
@@ -49,7 +52,17 @@ def transfers(monkeypatch):
             table["rows"] = [r for r in table["rows"] if start <= r[0] <= end]
         if calls.amend:
             calls.amend(packet)
-        report.update(requests=1 if set(packet) == {"calendar"} else 1 + len(plan["codes"]) * 2, attempts=1)
+        reused = report.get("_verified_components", {})
+        if reused:
+            for role, item in reused.items():
+                if role == "calendar":
+                    assert packet[role] == item["table"]
+                else:
+                    code, = plan["codes"]
+                    assert packet[role][code] == item["table"]
+            packet["reused_components"] = {role: item["ref"] for role, item in reused.items()}
+        report.update(requests=(1 if set(packet) == {"calendar"} else 1 + len(plan["codes"]) * 2) - len(reused),
+                      attempts=1)
         return json.dumps(packet).encode(), report["requests"], None
 
     monkeypatch.setattr(acquisition, "collect_sdk", local_sdk)
@@ -75,6 +88,205 @@ def test_local_sdk_double_records_one_exploratory_version(tmp_path, capsys, tran
     assert field["effective_at"].endswith("T09:30:00+08:00")
     assert evidence["collected_at"] > field["cutoff"]
     assert first["formal_validation_eligible"] is False and first["shadow_eligible"] is False
+
+
+@pytest.mark.parametrize(("reason", "roles", "sdk_role", "code", "expected"), [
+    ("source_rejected", [], "login", "10004001", ("login", "10004001", "not_automatic", False, 3)),
+    ("source_rejected", ["calendar"], "calendar", "10004001",
+     ("calendar", "10004001", "not_automatic", False, 4)),
+    ("source_rejected", ["calendar", "security_directory"], "security_directory", "10004001",
+     ("directory", "10004001", "not_automatic", False, 5)),
+    ("rate_limit", ["calendar", "security_directory", "selected_etf_daily"], "selected_etf_daily", "429",
+     ("quote", "429", "wait_for_operator", True, 6)),
+    ("source_rejected", ["calendar", "security_directory"], "selected_etf_daily", "10004001",
+     ("unknown", None, "not_automatic", False, None)),
+    ("source_rejected", ["calendar", "security_directory"], "security_directory", "private-message-10004001",
+     ("unknown", None, "not_automatic", False, None)),
+    ("source_rejected", ["calendar", "security_directory"], "security_directory", "429",
+     ("directory", None, "not_automatic", False, 5)),
+    ("source_rejected", ["calendar", "security_directory"], "legacy", None,
+     ("unknown", None, "not_automatic", False, None)),
+    ("source_rejected", ["calendar"], "duplicate", "10004001",
+     ("unknown", None, "not_automatic", False, None)),
+    ("source_rejected", ["calendar"], "contradictory_error", "10004001",
+     ("unknown", None, "not_automatic", False, None)),
+    ("source_rejected", ["calendar"], "malformed", None,
+     ("unknown", None, "not_automatic", False, None)),
+    ("invalid_calendar", [], "no_sdk", None,
+     ("unknown", None, "not_automatic", False, None)),
+    ("no_open_session", ["calendar", "security_directory"], "no_sdk", None,
+     ("unknown", None, "not_automatic", False, None)),
+    ("invalid_calendar", ["calendar"], "no_sdk", None,
+     ("calendar", None, "not_automatic", False, 4)),
+    ("source_policy_stop", ["calendar", "security_directory", "selected_etf_daily"], "logout", "10001011",
+     ("unknown", None, "wait_for_operator", True, 6)),
+])
+def test_history_only_discloses_proven_and_sanitized_failure_and_keeps_completed_shard(
+    tmp_path, capsys, transfers, monkeypatch, reason, roles, sdk_role, code, expected,
+):
+    from prajna_core.adapters import baostock_collector as collector
+    from prajna_core.data import acquisition
+
+    synthetic_success = acquisition.collect_sdk
+    launched = []
+
+    def route(roots, report):
+        if report["plan"]["codes"] == ["sh.511260"]:
+            return synthetic_success(roots, report)
+        return collector.collect_sdk(roots, report)
+
+    def reply(request):
+        assert request["etf_diagnostics"] is True
+        launched.append(request["plan"]["codes"])
+        header = {"error": reason, "requests": len(roles), "sdk_role": sdk_role, "sdk_code": code}
+        lines = ["resolve_connect 0 0", "login 0 0"]
+        lines.extend(f"{role} 1 {i}" for i, role in enumerate(roles, 1))
+        if roles:
+            lines.append(f"terminal 0 {len(roles)}")
+        encoded = json.dumps(header)
+        if sdk_role in {"legacy", "no_sdk"}:
+            encoded = json.dumps({k:header[k] for k in ("error", "requests")})
+            if sdk_role == "legacy":
+                lines = []
+        elif sdk_role == "duplicate":
+            encoded = '{"requests":3,' + json.dumps({**header, "sdk_role": "calendar"})[1:]
+        elif sdk_role == "contradictory_error":
+            encoded = '{"error":"rate_limit","requests":1,"error":"disconnected"}'
+        elif sdk_role == "malformed":
+            encoded = 'not_json_with_private-message'
+        return SimpleNamespace(returncode=0, stdout=(encoded + "\n").encode(),
+                               stderr="".join(f"prajna-acquire-progress-v1 {line}\n" for line in lines).encode())
+
+    monkeypatch.setattr(collector, "_launch", reply)
+    monkeypatch.setattr(acquisition, "collect_sdk", route)
+    failed = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    stage, sdk_code, retryability, paused, requests = expected
+    category = {"malformed": "worker_envelope_invalid", "duplicate": "worker_count_invalid",
+                "contradictory_error": "worker_transfer_rejected"}.get(sdk_role, reason)
+    assert failed["failure"] == {"stage": stage, "category": category, "sdk_code": sdk_code,
+                                 "retryability": retryability}
+    assert failed["paused"] is paused and failed["requests"] == requests
+    assert failed["completed_intervals"] == [{"start": START, "end": END, "symbols": ["511260"]}]
+    assert launched == [["sh.513300"]] and len(transfers) == 1
+    assert "private-message" not in json.dumps(failed) and "sdk_role" not in json.dumps(failed)
+    preview = history(tmp_path, capsys, "--preview", "--personal-research")
+    assert preview["requests"] == 0 and preview["missing_intervals"] == failed["missing_intervals"]
+    assert preview["missing_intervals"] == [
+        {"start": START, "end": END, "symbols": [symbol]} for symbol in FUNDS[1:]
+    ]
+
+
+def test_legacy_personal_worker_errors_keep_bounded_retry_without_inventing_telemetry(tmp_path, capsys, monkeypatch):
+    from prajna_core.adapters import baostock_collector as collector
+
+    called = []
+
+    def reply(request):
+        called.append(request["plan"]["codes"])
+        reason = "disconnected" if len(called) == 1 else "source_rejected"
+        body = (json.dumps({"error": reason, "requests": 0}) + "\n").encode()
+        return SimpleNamespace(returncode=0, stdout=body, stderr=b"")
+
+    monkeypatch.setattr(collector, "_launch", reply)
+    report = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert called == [["sh.511260"], ["sh.511260"]]
+    assert report["reason"] == "source_rejected" and report["requests"] is None
+    assert report["failure"] == {"stage": "unknown", "category": "source_rejected",
+                                 "sdk_code": None, "retryability": "not_automatic"}
+
+
+@pytest.mark.parametrize(("stage", "category"), [
+    ("parse", "normalization_rejected"), ("archive", "archive_rejected"),
+])
+def test_history_reports_local_failure_without_claiming_the_shard(tmp_path, capsys, transfers, monkeypatch, stage, category):
+    from prajna_core.data import acquisition
+
+    def fail(*args, **kwargs):
+        if stage == "archive":
+            raise OSError("private path that must not reach the CLI")
+        raise ValueError("private payload that must not reach the CLI")
+
+    monkeypatch.setattr(acquisition, "normalize_sdk" if stage == "parse" else "archive_pack_receipt", fail)
+    if stage == "archive":
+        # Existing quarantine metadata must not replace the actual archive failure.
+        def conflict(packet):
+            packet["bars"]["sh.511260"]["rows"][0][8] = "0"
+        transfers.amend = conflict
+    report = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert report["requests"] == 3 and len(transfers) == 1
+    assert report["failure"] == {"stage": stage, "category": category, "sdk_code": None,
+                                 "retryability": "not_automatic"}
+    assert report["completed_intervals"] == [] and len(report["missing_intervals"]) == 3
+    assert report["paused"] is False and "etf_handoff_version" not in report
+    assert bool(report["quarantined"]) == (stage == "archive")
+    assert "private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("fault", "stage", "category"), [
+    ("parse", "parse", "normalization_rejected"),
+    ("write", "archive", "archive_rejected"),
+    ("readback", "archive", "archive_rejected"),
+])
+def test_closed_calendar_failures_preserve_verified_requests_and_previous_window(
+    tmp_path, capsys, transfers, monkeypatch, fault, stage, category,
+):
+    from prajna_core.data import acquisition, etf_history
+
+    existing = acquisition.collect_sdk
+    archive = acquisition.archive_pack_receipt
+    seen = []
+
+    def closed_or_open(roots, report):
+        codes = report["plan"]["codes"]
+        seen.extend(codes)
+        if codes == ["sh.511260"]:
+            return existing(roots, report)
+        calendar = {"error_code": "0", "fields": ["calendar_date", "is_trading_day"],
+                    "rows": [[START, "0"], [END, "0"]]}
+        report.update(requests=1, attempts=1)
+        return json.dumps({"calendar": calendar}).encode(), 1, None
+
+    def broken(*args, **kwargs):
+        raise ValueError("private fixture failure")
+
+    def write(roots, receipt):
+        return broken() if receipt["scope"] == "etf_calendar_closed_v1" else archive(roots, receipt)
+
+    monkeypatch.setattr(acquisition, "collect_sdk", closed_or_open)
+    if fault == "parse":
+        monkeypatch.setattr(acquisition, "confirmed_closure", broken)
+    elif fault == "write":
+        monkeypatch.setattr(acquisition, "archive_pack_receipt", write)
+    else:
+        monkeypatch.setattr(etf_history, "verified_closed_interval", broken)
+    report = history(tmp_path, capsys, "--execute", "--personal-research", code=3)
+    assert report["requests"] == 4 and seen == ["sh.511260", "sh.513300"]
+    assert report["failure"] == {"stage": stage, "category": category, "sdk_code": None,
+                                 "retryability": "not_automatic"}
+    assert report["completed_intervals"] == [{"start": START, "end": END, "symbols": ["511260"]}]
+    assert len(report["missing_intervals"]) == 2 and report["paused"] is False
+    assert "etf_handoff_version" not in report and "private fixture" not in json.dumps(report)
+
+
+@pytest.mark.parametrize(("numeric", "exposed"), [
+    ("10004001", "10004001"), ("100040015123", None), ("path-private-token", None),
+])
+def test_personal_worker_pipe_sanitizes_sdk_failure_before_operator_receives_it(monkeypatch, numeric, exposed):
+    from prajna_core.adapters import baostock_worker as worker
+
+    wire, progress = BytesIO(), BytesIO()
+    request = {"plan": {"asset": "etf"}, "etf_diagnostics": True}
+    sdk = SimpleNamespace(login=lambda: SimpleNamespace(error_code=numeric, error_msg="secret-provider-text"))
+    monkeypatch.setattr(worker.sys, "stdin", StringIO(json.dumps(request)))
+    monkeypatch.setattr(worker, "_bootstrap", lambda: None)
+    monkeypatch.setattr(worker, "_open_public", lambda _: nullcontext(None))
+    monkeypatch.setattr(worker, "_restrict", lambda *args: None)
+    monkeypatch.setattr(worker, "_provider", lambda *args: sdk)
+    worker._main(wire, worker._Progress(progress))
+    out = json.loads(wire.getvalue())
+    expected = {"error": "source_rejected", "requests": 0, "sdk_role": "login"}
+    assert out == (expected if exposed is None else {**expected, "sdk_code": exposed})
+    assert b"secret-provider-text" not in wire.getvalue() + progress.getvalue()
 
 
 def test_repeat_and_pin_are_zero_transfer_extension_only_fetches_difference(tmp_path, capsys, transfers):
@@ -573,7 +785,7 @@ def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, tra
     transfers.amend = precision
     result = history(tmp_path, capsys, '--execute', '--personal-research', code=0 if admitted else 3)
     expected = [{'symbol': '511260', 'session': START, 'fields': ['amount', 'volume', 'low', 'high'],
-                 'reason': 'baostock_etf_whole_yuan_rounding'}] if admitted else []
+                 'reason': 'baostock_etf_amount_precision_v2'}] if admitted else []
     assert result.get('precision_warnings', []) == expected
     if admitted:
         assert result['coverage_status'] == 'complete' and result['quarantined'] == []
@@ -592,6 +804,78 @@ def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, tra
             pytest.fail('missing source shard')
     else:
         assert result['quarantined'][0]['reason'] == 'amount_volume_inconsistent'
+
+
+def test_new_etf_precision_offline_replay_and_old_pin(tmp_path, capsys, transfers, monkeypatch):
+    """Invented captures; a new ETF and strict pre-upgrade quarantine, no external I/O."""
+    from prajna_core.data import acquisition
+    from prajna_core.data.market_versions import read_market_version, read_pack_receipt
+    from test_v2_factor_fixed import record_workspace
+
+    record_workspace(tmp_path)
+    scope = ("--personal-research", "--symbols", "515080")
+
+    def amend(packet):
+        fixture = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_bytes())
+        for name, column in (("directory", 0), ("bars", 1)):
+            item = fixture[name]["sh.511260"]
+            for row in item["rows"]:
+                row[column] = "sh.515080"
+            packet[name] = {"sh.515080": item}
+        a, b = packet["bars"]["sh.515080"]["rows"]
+        a[2:6], a[7:9] = ["2.00020"] * 4, ["1000", "2000.0000"]
+        b[2:6], b[7:9] = ["2", "2.01", "2", "2"], ["1000", "2001.235"]
+
+    transfers.amend = amend
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as old_engine:
+        old_engine.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        old = history(tmp_path, capsys, "--execute", *scope, code=3)
+    old_id = old["etf_handoff_version"]
+    root = tmp_path / "PrajnaData"
+    prior = read_pack_receipt(root, old_id)
+    before = len(transfers)
+    new = history(tmp_path, capsys, "--offline", *scope, "--replay-precision", old_id)
+    new_id = new["etf_handoff_version"]
+    assert new_id != old_id and new["requests"] == 0 and new["transfers"] == []
+    assert new["quarantined"] == [] and new["coverage_status"] == "complete"
+    assert new["precision_warnings"] == [{"symbol": "515080", "session": START,
+        "fields": ["amount", "volume", "low", "high"], "reason": "baostock_etf_amount_precision_v2"}]
+    new_ref, = read_pack_receipt(root, new_id)["plan"]["field_references"]
+    old_ref, = prior["plan"]["field_references"]
+    receipt = read_pack_receipt(root, new_ref["receipt_id"])
+    assert receipt["precision_parent_receipt"] == old_ref["receipt_id"]
+    assert receipt["precision_replay_of"] == old_ref["version_id"]
+    assert receipt["capture_sha256"] == read_pack_receipt(root, old_ref["receipt_id"])["capture_sha256"]
+    _, rows = read_market_version(root, new_ref["version_id"], use_threads=False, allow_personal_precision=True)
+    assert [(r["low"], r["amount"]) for r in rows["daily"]] == [("2.00020", "2000.0000"), ("2", "2001.235")]
+    assert history(tmp_path, capsys, "--offline", *scope, "--version", new_id) == new
+    assert history(tmp_path, capsys, "--offline", *scope, "--replay-precision", old_id) == new
+    assert history(tmp_path, capsys, "--offline", *scope, "--version", old_id, code=3)["quarantined"] == old["quarantined"]
+    assert read_pack_receipt(root, old_id) == prior and len(transfers) == before
+
+
+def test_legacy_precision_receipt_keeps_its_warning_and_identity(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import acquisition
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6], row[7:9] = ["2.00050"] * 4, ["1000", "2000.00"]
+
+    transfers.amend = rounding
+    scope = ("--personal-research",)
+    normalize = acquisition.normalize_sdk
+    legacy = "baostock_etf_whole_yuan_rounding"
+    with monkeypatch.context() as previous:
+        previous.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": legacy})))
+        original = history(tmp_path, capsys, "--execute", *scope)
+    assert original["precision_warnings"][0]["reason"] == legacy
+    pin = original["etf_handoff_version"]
+    expected = {**original, "requests": 0, "transfers": []}
+    assert history(tmp_path, capsys, "--offline", *scope, "--version", pin) == expected
+    assert history(tmp_path, capsys, "--offline", *scope, "--replay-precision", pin) == expected
+    assert len(transfers) == 3
 
 
 def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch):
@@ -706,7 +990,7 @@ def test_precision_does_not_widen_source_scope_or_other_validation(tmp_path, cap
             transient_daily_rows(candidate)
         else:
             normalize_sdk(plan, json.dumps(packet).encode(), collected, personal=False, precision=True)
-    if fault in ("different_source", "different_fund"):
+    if fault == "different_source":
         # Even an internal caller requesting quarantine processing cannot expand the rule.
         _, coverage, _, _ = normalize_sdk(plan, json.dumps(packet).encode(), collected,
                                            personal=True, precision=True)
