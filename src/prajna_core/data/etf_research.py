@@ -6,7 +6,9 @@ from contextlib import contextmanager
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import etf_research_reports as reports
+from prajna_core.data.etf_income_intake import IncomeScopeError, resolve_income
 from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
+from prajna_core.data.etf_scoring_window import ScoringWindowError, window_spec
 from prajna_core.workspace.roots import resolve_workspace
 
 _TEMPLATES = ("permanent", "fixed", "all_weather", "inverse_volatility", "erc")
@@ -40,13 +42,17 @@ def register(commands, single):
         command.add_argument("--symbols", nargs="+", action=single, help="Exact ETF basket for recovery")
         command.add_argument("--cycle", action=single, help="Exact cycle returned by a prior study selection")
         if action in ("preview", "run"):
+            for bound in ("start", "end"):
+                command.add_argument(f"--score-{bound}", action=single,
+                                     help=f"Inclusive scoring {bound} session in the named frozen dataset")
             command.add_argument("--strategy", required=True, action=single, help="External Strategy Package ID")
             command.add_argument("--template", choices=_TEMPLATES, action=single,
                                  help="New package only; omit to load existing Python")
             command.add_argument("--parameters", action=single, help="JSON parameter overrides")
             command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
-            command.add_argument("--dividends", choices=("reviewed",), action=single,
-                                 help="Use reviewed on-exchange cash distributions; incomplete coverage stays price-only")
+            command.add_argument("--dividends", choices=("reviewed", "research"), action=single,
+                                 help="Choose strict reviewed or personal research income; incomplete coverage stays price-only")
+            command.add_argument("--income-version", action=single, help="Pinned prajna-data etf-income version for research")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
             command.add_argument("--from-study", action=single, help="Name a previous ETF study supplying only its frozen cut")
             command.add_argument("--inherit-cycle", action=single,
@@ -243,12 +249,15 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
         **{k: schedule[k] for k in ("data_kind", "version_id", "warmup", "development",
                                    "score_start", "reused_cycle", "boundary_source", "inherited_cycle_id", *_OVERLAP)},
     }
+    if "scoring_window" in schedule:
+        plan["scoring_window"] = schedule["scoring_window"]
     if "window" in schedule:
         plan["window"] = schedule["window"]
     if getattr(args, "dividends", None):
-        from prajna_core.data.etf_income import reviewed_income
-
-        plan["dividend_evidence"] = reviewed_income(symbols, plan["warmup"] + plan["development"])
+        plan["dividend_evidence"] = resolve_income(
+            roots, args.dividends, getattr(args, "income_version", None), symbols,
+            plan["warmup"] + plan["development"], plan["data_kind"],
+        )
         complete = plan["dividend_evidence"]["complete"]
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
         if not complete:
@@ -274,7 +283,9 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
             package, _ = prepare_environment(roots.root, package)
         return run_portfolio(projection, package, plan["parameters"], options=plan["options"],
                              score_start=plan["score_start"], checkpoint=checkpoint,
-                             include_cash=plan["benchmark_includes_cash"])
+                             include_cash=plan["benchmark_includes_cash"],
+                             **({"research_income": projection["dividend_evidence"]}
+                                if getattr(args, "dividends", None) == "research" else {}))
     except (ValueError, ArithmeticError) as error:
         # Never persist worker output, arbitrary exception text or an expired grant.
         checkpoint()
@@ -298,20 +309,27 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
         raise TrialError("ETF share event evidence changed; preview again")
     path = _trial_path(roots, meta["cycle_id"], args.run, binding)
     require_fresh(path)
-    projection = view.observations(**selection)
-    projection["share_events"] = events
     if "dividend_evidence" in plan:
-        from prajna_core.data.etf_income import reviewed_income
-
-        evidence = reviewed_income(selection["symbols"], meta["warmup"] + meta["dev_calendar"])
+        evidence = resolve_income(
+            roots, args.dividends, getattr(args, "income_version", None), selection["symbols"],
+            meta["warmup"] + meta["dev_calendar"], meta["data_kind"],
+        )
         if evidence != plan["dividend_evidence"]:
             raise TrialError("ETF dividend evidence changed; preview again")
+    projection = view.observations(**selection)
+    if "scoring_window" in plan:
+        if projection["warmup"] != plan["warmup"] or projection["dev_calendar"] != plan["development"]:
+            raise TrialError("Projected ETF sessions differ from the confirmed scoring window")
+        projection["scoring_window"] = plan["scoring_window"]
+    projection["share_events"] = events
+    if "dividend_evidence" in plan:
         projection["dividend_evidence"] = evidence
     view.checkpoint()
     attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
     report = {
         **plan, "run_name": args.run, "dev_calendar": plan["development"],
-        "frozen_warmup": meta["warmup"], "frozen_development": meta["dev_calendar"],
+        "frozen_warmup": meta.get("parent_warmup", meta["warmup"]),
+        "frozen_development": meta.get("parent_development", meta["dev_calendar"]),
         **{k: meta[k] for k in ("cycle_id", "dev_snapshot_id", "frozen_id", "build_id", "clock")},
         "gaps": projection["gaps"], "exploration_only": True, **attempt,
     }
@@ -354,17 +372,31 @@ def _deliver(roots, args, name, cycle, plan=None, package=None):
 
 def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding, *, plan=None, package=None):
     """Consume an entered, authenticated Development view; never construct authority here."""
+    def restore(run):
+        if "dataset_id" in binding:
+            from prajna_core.data.etf_personal_comparison import restore_personal_trial
+
+            return restore_personal_trial(roots, view, meta, selection, binding, run)
+        return reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint)
+
     if args.action == "run":
         report = _run(roots, args, view, meta, selection, binding, plan, package)
     elif args.action == "compare":
         if not 2 <= len(args.run) <= 20:
             raise TrialError("Name 2–20 trials to compare")
-        rows = (reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint)
-                for run in args.run)
+        rows = (restore(run) for run in args.run)
         frozen_scoring = {
             "calendar": meta["warmup"] + meta["dev_calendar"], "warmup_sessions": len(meta["warmup"]),
             **{key: meta[key] for key in ("version_id", "data_kind", "frozen_id")},
         } if args.robustness else None
+        if args.robustness and "dataset_id" in binding:
+            from itertools import chain
+
+            # restore() verifies the receipt's actual calendar against its parent;
+            # the other receipts must then meet the same independently verified scope.
+            first = next(rows)
+            frozen_scoring.update(calendar=first["warmup"] + first["development"], warmup_sessions=len(first["warmup"]))
+            rows = chain((first,), rows)
         try:
             report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
         except reports.IncompatibleTrials as error:
@@ -372,14 +404,13 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
                 raise TrialError(str(error)) from None
             raise
     elif args.run:
-        report = reports.restore(_trial_path(roots, cycle, args.run, binding), binding, view.checkpoint)
+        report = restore(args.run)
     else:
         names = _trial_names(roots, cycle, binding)
         from prajna_core.data.etf_trial_identity import recorded_identity
 
         try:
-            trials = [recorded_identity(reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint))
-                      for run in names]
+            trials = [recorded_identity(restore(run)) for run in names]
         except (ValueError, OSError, KeyError, TypeError) as error:
             raise TrialError("Original ETF receipt incomplete, unreadable, or no longer authorized; "
                              "restore its original registration and permission.") from error
@@ -623,6 +654,12 @@ def _dataset_discovery(roots, args):
             return _consume_discovery(roots, args, name, cycle, view, meta, selection, binding)
         if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
             raise TrialError("Use a lower-case strategy ID")
+        explicit = getattr(args, "score_start", None) is not None
+        if explicit:
+            view = view.for_scoring(args.score_start, args.score_end)
+            parent = meta
+            meta = dict(view.metadata, parent_warmup=parent["warmup"], parent_development=parent["dev_calendar"])
+            selection = meta["selection"]
         schedule = {
             "status": "planned", "name": name, "selection": meta["selection"],
             "coverage": meta["coverage"], "data_kind": meta["data_kind"], "version_id": meta["version_id"],
@@ -631,6 +668,8 @@ def _dataset_discovery(roots, args):
             "boundary_source": "personal_dataset", "inherited_cycle_id": None,
             **{key: meta[key] for key in _OVERLAP},
         }
+        if explicit:
+            schedule["scoring_window"] = window_spec(args.score_start, args.score_end)
         pin = {"personal_dataset": binding}
         plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
         plan.update(dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
@@ -655,6 +694,11 @@ def dispatch(args):
     try:
         if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
             raise TrialError("Name one saved run to generate an HTML report")
+        bounds = (getattr(args, "score_start", None), getattr(args, "score_end", None))
+        if any(value is not None for value in bounds) and (not all(bounds) or not args.dataset):
+            raise TrialError("Explicit scoring dates require --dataset and both --score-start and --score-end.")
+        if getattr(args, "income_version", None) is not None and args.dividends != "research":
+            raise TrialError("--income-version is only valid with --dividends research")
         roots = resolve_workspace(args.workspace)
         if args.action == "freeze-cut":
             report = prepare_etf_cut(roots, name=args.name, research_grant=args.research_grant,
@@ -705,7 +749,7 @@ def dispatch(args):
             raise TrialError("The cycle changed during preparation; preview again")
         return _deliver(roots, args, prepared["name"], prepared["cycle_id"], plan, package)
     except (ValueError, OSError, RuntimeError, KeyError, TypeError, ArithmeticError) as error:
-        if isinstance(error, (TrialError, IncompleteGrantRecord)):
+        if isinstance(error, (TrialError, IncompleteGrantRecord, IncomeScopeError, ScoringWindowError)):
             message = str(error)
         elif isinstance(error, CycleProtectionError):
             message = "The original ETF split or protected boundary could not be verified. No new split was created."

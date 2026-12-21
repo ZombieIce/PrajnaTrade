@@ -43,7 +43,7 @@ def _summary(report):
         row[key] = {
             "metrics": account["metrics"], "settled": account["settled"],
             "trades": len(account["fills"]), "attempts": len(account["order_attempts"]),
-            **{field: account[field] for field in ("reason", "valuation_issues", "risk_windows", "share_changes")
+            **{field: account[field] for field in ("reason", "valuation_issues", "risk_windows", "share_changes", "scope", "data_kind")
                if field in account},
         }
     basis = "total_return" if report.get("execution_policy", {}).get("return_basis") == "gross_cash_distribution_total_return" else "raw_price_return"

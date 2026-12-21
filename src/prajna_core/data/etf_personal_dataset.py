@@ -29,6 +29,7 @@ from prajna_core.data.etf_research_builds import (
 )
 from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
 from prajna_core.data.etf_research_cycles import native_etf_coverage, native_etf_planning_evidence
+from prajna_core.data.etf_scoring_window import ScoringWindowError, scoring_sessions
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
@@ -675,6 +676,25 @@ class PersonalDatasetView:
         selected = _narrow(self._selection, **requested)
         days = set(self._record["warmup"] + self._record["development"])
         return selected, _assessment(self._source, selected, days)
+
+    def for_scoring(self, start, end):
+        """Narrow this live projection; it cannot grant a day, replace a cut or read a quote."""
+        self.checkpoint()
+        r = self._record
+        warm, dev = scoring_sessions(r["warmup"], r["development"], start, end)
+        dates = warm + dev
+        selected, (admitted, _, _) = self._plan(start=dates[0], end=end, as_of=f"{end}T15:31:00+08:00")
+        coverage = native_etf_coverage(selected, admitted, dates, r["data_kind"])
+        # Reclassify from the *local* prefix. Do not borrow a prior mark from
+        # the parent portfolio or silently advance the first complete session.
+        issues = {(symbol, row["session"]): row["reason"] for symbol, stats in coverage.items()
+                  for row in stats.get("session_issues", [])}
+        seen = {(row["symbol"], row["session"], row["field"]) for row in admitted}
+        if any(issues.get((symbol, day)) != "confirmed_halt" and (
+                issues.get((symbol, day)) or any((symbol, day, field) not in seen for field in selected["fields"]))
+               for symbol in selected["symbols"] for day in dates):
+            raise ScoringWindowError("Requested ETF history lacks complete coverage or a confirmed marked halt.")
+        return replace(self, _selection=selected, _record={**r, "warmup": warm, "development": dev, "coverage": coverage})
 
     def evidence(self, **selection):
         _, (admitted, gaps, _) = self._plan(**selection)

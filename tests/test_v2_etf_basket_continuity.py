@@ -16,12 +16,12 @@ START, OLD, NEW = "2026-11-02", "2026-12-15", "2026-12-17"
 LATE = "2026-11-12"
 
 
-def invented_basket_history(calls):
+def invented_basket_history(calls, *, listed=None):
     sample = json.loads((repo_root() / "examples/sdk-daily-synthetic.json").read_text())
     def populate(packet):
         start, end, codes = calls[-1]
         code, = codes
-        listing = LATE if code.endswith(THIRTEEN[-1]) else START
+        listing = LATE if code.endswith(THIRTEEN[-1]) else (listed or START)
         dates = [date.fromisoformat(start) + timedelta(days=i)
                  for i in range((date.fromisoformat(end) - date.fromisoformat(start)).days + 1)]
         packet["calendar"]["rows"] = [[d.isoformat(), str(int(d.weekday() < 5))] for d in dates]

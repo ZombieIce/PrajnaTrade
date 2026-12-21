@@ -6,6 +6,7 @@ from math import isfinite
 
 from prajna_core.contracts.schema import session
 from prajna_core.data.etf_research_reports import IncompatibleTrials
+from prajna_core.data.etf_scoring_window import receipt_sessions
 
 _ACCOUNTS = ("candidate", "benchmark", "buy_hold")
 _RETURN_FIELDS = {"unadjusted_price_only": "raw_price_return", "gross_cash_distribution_total_return": "total_return"}
@@ -71,10 +72,16 @@ def _warmup_window(report, scored):
     warmup, frozen_warmup, frozen_development = (
         report.get(k) for k in ("warmup", "frozen_warmup", "frozen_development")
     )
-    if (not all(isinstance(axis, list) for axis in (warmup, frozen_warmup, frozen_development))
-            or warmup + scored != frozen_warmup + frozen_development):
+    if not all(isinstance(axis, list) for axis in (warmup, frozen_warmup, frozen_development)):
         return None
     try:
+        # Legacy baskets may have a longer compute-only prefix of the same
+        # full calendar. Preserve that established receipt interpretation.
+        if "scoring_window" not in report:
+            if warmup + scored != frozen_warmup + frozen_development:
+                return None
+        elif (warmup, scored) != receipt_sessions(frozen_warmup, frozen_development, report):
+            return None
         for day in warmup:
             session(day, "recorded warmup session")
     except ValueError:

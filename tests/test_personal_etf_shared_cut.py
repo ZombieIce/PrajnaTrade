@@ -84,6 +84,15 @@ def test_named_baskets_share_cut_without_sharing_scopes(
                 with pytest.raises(ValueError):
                     view.observations(start=FIRST_HELD, end=FIRST_HELD)
                 metadata[name] = meta
+    # Shared cut does not authorize the older basket's extra sessions for the newer one.
+    from prajna_core import discovery
+
+    with no_payload(monkeypatch):
+        for name, status in (("twelve", 0), ("thirteen", 2)):
+            assert discovery.main(["etf", "--workspace", str(ws), "preview", "--dataset", name,
+                                   "--strategy", "subwindow", "--template", "fixed", "--score-start", EXPECTED["twelve"][1],
+                                   "--score-end", "2026-11-06"]) == status
+            assert json.loads(capsys.readouterr().out)["status"] == ("planned" if status == 0 else "blocked")
     first, second = (metadata[name] for name in order)
     assert first["origin_cycle"] == second["origin_cycle"]
     assert first["dataset_id"] != second["dataset_id"] and first["build_id"] != second["build_id"]
