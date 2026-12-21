@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.ci_isolation import INSTRUMENTATION_FILES
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -17,10 +19,8 @@ def suite(tmp_path):
     root = tmp_path / "checkout"
     (root / "scripts").mkdir(parents=True)
     (root / "tests").mkdir()
-    for name in ("ci.py", "ci_isolation.py", "ci_isolation_probe.py"):
-        source = ROOT / "scripts" / name
-        if source.is_file():
-            shutil.copyfile(source, root / "scripts" / name)
+    for name in INSTRUMENTATION_FILES:
+        shutil.copyfile(ROOT / "scripts" / name, root / "scripts" / name)
     (root / "pytest.ini").write_text("[pytest]\nmarkers =\n    isolation: isolation checks\n")
     (root / "tests" / "test_native.py").write_text(
         "import pytest\npytestmark = pytest.mark.isolation\n"

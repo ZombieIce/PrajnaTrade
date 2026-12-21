@@ -19,6 +19,7 @@ if not __package__:
 from scripts import ci  # noqa: E402
 
 SCHEMA = 2
+INSTRUMENTATION_FILES = ("ci.py", "ci_isolation.py", "ci_isolation_probe.py", "ci_etf_stages.py")
 MAX_BYTES = 16 * 1024 * 1024
 COLLECT = ("-m", "isolation", "--collect-only", "-q")
 RUN = ("-m", "isolation", "-n", "auto", "--maxprocesses=4", "--dist", "worksteal", "-q", "--durations=25")
@@ -163,9 +164,8 @@ def identity(engine_fixture, *, after=False):
         "runner_os": exact["os"] if hosted else None, "runner_arch": exact["arch"] if hosted else None,
         "image": exact["image"] if hosted else None, "image_os": os.getenv("ImageOS") if hosted else None,
         "command": list(RUN),
-        "instrumentation": ci.digest([hashlib.sha256(path.read_bytes()).hexdigest() for path in (
-            root / "scripts/ci.py", root / "scripts/ci_isolation.py", root / "scripts/ci_isolation_probe.py",
-        )]),
+        "instrumentation": ci.digest([hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()
+                                      for name in INSTRUMENTATION_FILES]),
     }
     validate_identity(context)
     return context
