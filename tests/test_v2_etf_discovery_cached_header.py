@@ -115,6 +115,6 @@ def test_only_portfolio_discovery_materialization_opts_in(tmp_path, monkeypatch,
         return ["allowed-payload"]
 
     monkeypatch.setattr(builds.ETFResearchAccess, "checkpoint", lambda self: calls.append("checkpoint"))
-    monkeypatch.setattr(builds, "_read_cells", read)
+    monkeypatch.setattr(builds, "materialize_native_etf_cells", read)
     assert access.materialize(objects) == ["allowed-payload"]
     assert calls == ["checkpoint", expected, "checkpoint"]
