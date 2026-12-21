@@ -245,3 +245,11 @@ Only the two existing synthetic operator fixtures opt in. A private temporary
 counter buffer is published after each transition; the operator consumes and
 closes its descriptor at startup, before creating any restricted worker. No
 arguments, path, return value or traceback is sampled or serialized.
+
+The same synthetic instrumentation covers independent ETF resume and compare
+commands. `etf_completed_v1` merges exits with code zero from passing cases
+by command only (count, total wall milliseconds, and the same fixed stage
+counts/milliseconds). It does not identify cases, equate exit zero to research
+acceptance, establish a percentile or change any gate. A restore entry means
+the operator actually entered the persisted receipt reader, not merely that a
+resume was requested. A timeout still uses the separate failure-only hint.

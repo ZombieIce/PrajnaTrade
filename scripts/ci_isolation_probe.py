@@ -67,6 +67,7 @@ class NativeTiming:
         self.wall = {}
         self.timed_out = None
         self.etf_stages = None
+        self.completed = {}
 
     def _completed_stage(self, command, start):
         phase = ci.NATIVE_PHASES.get(command)
@@ -87,12 +88,22 @@ class NativeTiming:
     def run(self, original, args, kwargs):
         argv = args[0] if args else kwargs.get("args")
         command = _observe(command_kind, argv) or "unknown"
-        channel = _observe(ci_etf_stages.channel, kwargs) if command == "etf_run" else None
+        channel = _observe(ci_etf_stages.channel, kwargs) if command in ci_etf_stages.COMMANDS else None
         if channel is not None:
             stream, kwargs = channel
         start, start_cpu = _observe(time.monotonic), _observe(cpu)
         try:
-            return original(*args, **kwargs)
+            result = original(*args, **kwargs)
+            if channel:
+                def record_success():
+                    if result.returncode != 0:
+                        return
+                    info = ci_etf_stages.snapshot(os.pread(stream.fileno(), ci_etf_stages.SIZE, 0))
+                    if info and info["active"] is None:
+                        ms = int((time.monotonic() - start) * 1000)
+                        ci_etf_stages.accumulate(self.completed, command, 1, ms, info["stages"])
+                _observe(record_success)
+            return result
         except subprocess.TimeoutExpired as exc:
             self.etf_stages = _observe(lambda: ci_etf_stages.snapshot(os.pread(stream.fileno(), ci_etf_stages.SIZE, 0))) if channel else None
             _observe(self._timeout, exc, argv, command, kwargs, start, start_cpu)
@@ -112,7 +123,7 @@ class NativeTiming:
             if self.timed_out is not None and self.timed_out[0]() is exc:
                 _, command, budget, cmd_wall_s, interval_cpu_s = self.timed_out
         extra = {}
-        if command == "etf_run" and budget is not None and self.etf_stages is not None:
+        if command in ci_etf_stages.COMMANDS and budget is not None and self.etf_stages is not None:
             extra["etf_stages"] = self.etf_stages
         return {**extra, "command": command, "budget_s": budget, "exit": exit_kind,
                 "cmd_wall_s": cmd_wall_s, "interval_cpu_s": interval_cpu_s,
@@ -174,6 +185,12 @@ class Observer:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_makereport(self, item, call):
         report = yield
+        if call.when == "call" and report.passed:
+            def completed():
+                if totals := ci_etf_stages.completed_rows(item.stash[_TIMING].completed):
+                    item.user_properties.append(("etf_completed_v1", json.dumps(totals, separators=(",", ":"))))
+
+            _observe(completed)
         if (call.when == "call" and report.failed and call.excinfo is not None
                 and isinstance(call.excinfo.value, (TimeoutError, subprocess.TimeoutExpired))):
             def attach():

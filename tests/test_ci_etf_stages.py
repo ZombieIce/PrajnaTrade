@@ -1,6 +1,7 @@
 """Only invented time, bounded counters and synthetic subprocesses."""
 import json
 import os
+import selectors
 import subprocess
 import sys
 
@@ -8,6 +9,20 @@ import pytest
 from cli_helpers import offline_env, src_path
 from scripts import ci_etf_stages as stages
 from scripts.ci_isolation_probe import NativeTiming
+
+
+def timeout_after_fixture_ready(argv, *, timeout, capture_output, **kwargs):
+    """Separate the invented child startup budget from its intentional post-ready timeout."""
+    assert capture_output
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs) as child:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(child.stdout, selectors.EVENT_READ)
+                assert ready.select(30) and child.stdout.readline() == b"ready\n"
+            child.communicate(timeout=timeout)
+        finally:
+            child.kill()
+            child.communicate()
 
 
 def test_nested_intervals_count_only_exclusive_elapsed():
@@ -22,7 +37,8 @@ def test_nested_intervals_count_only_exclusive_elapsed():
     }
 
 
-def test_dead_synthetic_child_keeps_completed_stages_and_original_timeout(tmp_path, capsys):
+@pytest.mark.parametrize("action", ["run", "resume", "compare"])
+def test_dead_synthetic_child_keeps_completed_stages_and_original_timeout(tmp_path, capsys, action):
     from scripts import ci
     from test_ci_native_timeout import failed_junit
 
@@ -31,14 +47,14 @@ def test_dead_synthetic_child_keeps_completed_stages_and_original_timeout(tmp_pa
     env["PYTHONPATH"] += os.pathsep + str(src_path())
     exe.write_text(f"#!{sys.executable}\nfrom prajna_core.registry.runner import inject_history\n"
                    "try: inject_history(None,None,None)\nexcept AttributeError: pass\n"
-                   "import time\ntime.sleep(8)\n")
+                   "import time\nprint('ready', flush=True)\ntime.sleep(8)\n")
     exe.chmod(0o700)
     timing = NativeTiming()
-    argv = [exe, "etf", "--workspace", "PRIVATE", "run"]
+    argv = [exe, "etf", "--workspace", "PRIVATE", action]
     with pytest.raises(subprocess.TimeoutExpired) as killed:
-        timing.run(subprocess.run, (argv,), dict(env=env, timeout=2, capture_output=True))
+        timing.run(timeout_after_fixture_ready, (argv,), dict(env=env, timeout=2, capture_output=True))
     summary = timing.summary(killed.value)
-    assert summary["budget_s"] == 2 and summary["exit"] == "timeout"
+    assert summary["budget_s"] == 2 and summary["exit"] == "timeout" and summary["command"] == "etf_" + action
     stages_seen = summary["etf_stages"]
     assert stages_seen["stages"]["history"][0] == 1 and stages_seen["active"] is None
     assert "PRIVATE" not in json.dumps(stages_seen)
@@ -120,13 +136,54 @@ history.PortfolioPanel().decision_inputs()
 channel.ReplayChannel().exchange()
 reports.save()
 reports.restore()
+print("ready", flush=True)
 time.sleep(6)
 """)
     exe.chmod(0o700)
     timing = NativeTiming()
     env = offline_env(tmp_path, stage_observation=True)
     with pytest.raises(subprocess.TimeoutExpired) as killed:
-        timing.run(subprocess.run, ([exe, "etf", "run"],), dict(env=env, timeout=1, capture_output=True))
+        timing.run(timeout_after_fixture_ready, ([exe, "etf", "run"],), dict(env=env, timeout=1, capture_output=True))
     hint = timing.summary(killed.value)
     assert stages.public(hint["etf_stages"], hint["cmd_wall_s"]) == hint["etf_stages"]
     assert {k: v[0] for k, v in hint["etf_stages"]["stages"].items()} == dict.fromkeys(stages.STAGES, 1)
+
+
+def test_success_evidence_is_scoped_to_three_operator_commands():
+    import xml.etree.ElementTree as ET
+
+    from scripts import ci
+    from test_ci_native_timeout import body
+
+    summary = {"etf_resume": {"commands": 1, "wall_ms": 120, "stages": {"readback": [1, 80]}}}
+    node = ET.Element("testcase", name="SECRET")
+    props = ET.SubElement(node, "properties")
+    prop = ET.SubElement(props, "property", name="etf_completed_v1", value=json.dumps(summary))
+    assert ci.completed_etf_totals([node, node]) == {"etf_resume": {"commands": 2, "wall_ms": 240, "stages": {"readback": [2, 160]}}}
+    for invalid in ({"etf_run": body()}, {"SECRET": next(iter(summary.values()))},
+                    {"etf_resume": {"commands": 1, "wall_ms": 20, "stages": {"readback": [1, 2000]}}}):
+        prop.set("value", json.dumps(invalid))
+        assert ci.completed_etf_totals([node]) == {}
+
+
+def test_normal_processes_collect_separately_and_do_not_publish_failed_exits(tmp_path):
+    exe = tmp_path / "prajna-discovery"
+    env = offline_env(tmp_path, stage_observation=True)
+    exe.write_text(f"#!{sys.executable}\n" + """
+import sys, types
+m = types.ModuleType("prajna_core.data.etf_research_reports")
+sys.modules[m.__name__] = m
+exec("def save(): pass\\ndef restore(): pass", vars(m))
+if sys.argv[-1] == "run": m.save()
+else: m.restore()
+sys.exit(3 if sys.argv[-1] == "compare" else 0)
+""")
+    exe.chmod(0o700)
+    timing = NativeTiming()
+    for action in ("run", "resume", "compare"):
+        result = timing.run(subprocess.run, ([exe, "etf", action],), dict(env=env, timeout=15))
+        assert result.returncode == (3 if action == "compare" else 0)
+    summary = stages.completed_rows(timing.completed)
+    assert set(summary) == {"etf_run", "etf_resume"}
+    for cmd, field in (("etf_run", "seal"), ("etf_resume", "readback")):
+        assert summary[cmd]["commands"] == 1 and summary[cmd]["stages"][field][0] == 1

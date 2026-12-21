@@ -165,3 +165,35 @@ def public(summary, seconds):
     if sum(v[1] for v in rows.values()) > seconds * 1000 + 500:
         return None
     return {"active": active, "stages": {k: list(rows[k]) for k in STAGES if k in rows}}
+
+
+COMMANDS = ("etf_run", "etf_resume", "etf_compare")
+
+
+def accumulate(target, command, calls, wall_ms, rows):
+    dest = target.setdefault(command, {"commands": 0, "wall_ms": 0, "stages": {}})
+    dest["commands"] += calls
+    dest["wall_ms"] += wall_ms
+    for stage, (count, ms) in rows.items():
+        pair = dest["stages"].setdefault(stage, [0, 0])
+        pair[0] += count
+        pair[1] += ms
+
+
+def completed_rows(raw):
+    """Validate a single item's aggregates before combining; never pass input JSON through."""
+    if type(raw) is not dict or not raw.keys() <= set(COMMANDS):
+        return {}
+    safe = {}
+    for cmd, group in raw.items():
+        if type(group) is not dict or group.keys() != {"commands", "wall_ms", "stages"}:
+            return {}
+        n, ms, rows = group["commands"], group["wall_ms"], group["stages"]
+        if (type(n) is not int or not 1 <= n <= 256 or type(ms) is not int or not 0 <= ms <= 1_800_000 * n
+                or type(rows) is not dict or not rows or not rows.keys() <= set(STAGES)
+                or not all(type(v) is list and len(v) == 2 and all(type(x) is int for x in v)
+                           and 1 <= v[0] <= 10_000_000 * n and 0 <= v[1] for v in rows.values())
+                or sum(v[1] for v in rows.values()) > ms):
+            return {}
+        accumulate(safe, cmd, n, ms, rows)
+    return safe
