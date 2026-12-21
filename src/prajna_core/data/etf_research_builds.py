@@ -23,13 +23,36 @@ from prajna_core.data.market_versions import (
     archive_build,
     read_native_etf_partition,
 )
+from prajna_core.data.native_cycle_guard import (
+    dedicated_personal_dataset_lake,
+    shared_native_cycle_records,
+)
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff, session_cutoff
 
 
 def manage_research_grants(roots, args):
     if args.command == "revoke-etf-research":
+        # Removing an existing owner's authority must not depend on market metadata.
         return revoke(roots, args.research_grant)
-    return record_grant(roots, args, read_field_handoff_headers)
+    if dedicated_personal_dataset_lake(roots.data):
+        raise ResearchBuildError("Select a named ETF dataset in its original managed workspace")
+
+    def inspect(roots, version, before_read):
+        source = read_field_handoff_headers(roots, version, before_read)
+        _verify_legacy_cycle_scope(roots, before_read=before_read)
+        return source
+
+    return record_grant(roots, args, inspect)
+
+
+def _verify_legacy_cycle_scope(roots, *, before_read=None):
+    """Reject a corrupt or incomplete shared index after checking operator scope."""
+    from prajna_core.data.market_versions import market_lake
+
+    try:
+        shared_native_cycle_records(market_lake(roots.data), before_read=before_read)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        raise ResearchBuildError("Cannot verify current ETF research scope") from None
 
 
 def _bounds(selection):
@@ -65,8 +88,7 @@ def _price_assumption(fact, cutoff):
     return "evidence_not_timely_for_requested_cutoff" if cutoff < signal else None
 
 
-def _eligibility(fact, system, grant, cutoff):
-    purpose, allow_l3 = grant["purpose"], grant["allow_l3"]
+def _eligibility(fact, system, cutoff, *, data_kind, purpose, allow_l3):
     if not isinstance(fact["presence"], str) or not fact["presence"]:
         raise ResearchBuildError("Missing ETF observation state")
     if fact["presence"] not in ("present", "zero"):
@@ -82,7 +104,7 @@ def _eligibility(fact, system, grant, cutoff):
         if not isinstance(reason, str) or not reason:
             raise ResearchBuildError("Missing ETF evidence qualification")
         return reason
-    if grant["data_kind"] == "real":
+    if data_kind == "real":
         return _price_assumption(fact, cutoff)
     if (package_instant(fact["effective_at"], "economic effect") > cutoff
             or package_instant(fact["release"]["upper"], "release bound") > cutoff):
@@ -92,7 +114,8 @@ def _eligibility(fact, system, grant, cutoff):
     return None
 
 
-def _assess(stored, receipts, selected, grant):
+def assess_native_etf_facts(stored, receipts, selected, *, data_kind, purpose, allow_l3):
+    """Evaluate authenticated metadata; no source, partition, or receipt is opened here."""
     ceiling = package_instant(selected["as_of"], "Build availability cutoff")
     references = {ref["version_id"]: ref for ref in stored["plan"]["field_references"]}
     admitted, gaps = [], []
@@ -105,7 +128,7 @@ def _assess(stored, receipts, selected, grant):
                     or not selected["start"] <= day <= selected["end"]):
                 continue
             cutoff = min(ceiling, observed_signal_cutoff(day, body["clock"]))
-            reason = _eligibility(fact, system, grant, cutoff)
+            reason = _eligibility(fact, system, cutoff, data_kind=data_kind, purpose=purpose, allow_l3=allow_l3)
             row = {**references[version], "symbol": symbol, "session": day, "field": field, "unit": fact["unit"],
                    "cutoff": cutoff.isoformat(), "source": body["source"], "license": body["license"]}
             if reason is not None:
@@ -119,7 +142,7 @@ def _assess(stored, receipts, selected, grant):
                 if exploratory:
                     row["limitations"] = ["original_release_or_revision_chain_unverified"]
                 admitted.append(row)
-    if grant["data_kind"] == "real":
+    if data_kind == "real":
         # A supplemental capture can fill an absent session. Do not issue
         # a second missing-row gap alongside its authoritative observation.
         supplied = {(r["symbol"], r["session"], r["field"]) for r in admitted + gaps
@@ -133,7 +156,7 @@ def _table(field):
     return "status" if field == "suspended" else "daily"
 
 
-def _selected_objects(admitted, headers, receipts):
+def selected_native_etf_objects(admitted, headers, receipts):
     """Require authorization for every symbol and decoded column on a physical object."""
     requests = defaultdict(lambda: defaultdict(dict))
     for row in admitted:
@@ -171,7 +194,8 @@ def _selected_objects(admitted, headers, receipts):
     return requests
 
 
-def _read_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
+def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
+    """Materialize a trusted operator's physically closed selection, checking every open."""
     index = {}
     values = []
     read_options = {"discovery_cached_header": True} if discovery_cached_header else {}
@@ -243,7 +267,8 @@ class ETFResearchAccess:
         receipts = self.receipts
         if selected["start"] == selected["end"]:
             receipts = self._by_session.get(selected["start"], {})
-        return _assess(self.stored, receipts, selected, self.grant)
+        policy = {key: self.grant[key] for key in ("data_kind", "purpose", "allow_l3")}
+        return assess_native_etf_facts(self.stored, receipts, selected, **policy)
 
     def manifest(self, selected, *, cycle_reference=False):
         if self.grant["data_kind"] == "real" and not cycle_reference:
@@ -265,11 +290,11 @@ class ETFResearchAccess:
         return manifest
 
     def eligible_objects(self, admitted):
-        return _selected_objects(admitted, self.headers, self.receipts)
+        return selected_native_etf_objects(admitted, self.headers, self.receipts)
 
     def materialize(self, objects):
         self.checkpoint()
-        values = _read_cells(
+        values = materialize_native_etf_cells(
             self.roots.data, objects, self.checkpoint, self.grant["data_kind"],
             discovery_cached_header=self.portfolio and self.grant["purpose"] == "historical_discovery",
         )
@@ -278,6 +303,8 @@ class ETFResearchAccess:
 
 
 def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=False):
+    if dedicated_personal_dataset_lake(roots.data):
+        raise ResearchBuildError("Select a named ETF dataset in its original managed workspace")
     grant = permitted(roots, key, consumer_deadline=consumer_deadline, portfolio=portfolio)
 
     def authority():
@@ -287,6 +314,7 @@ def authorize_research_access(roots, key, *, consumer_deadline=None, portfolio=F
     # Source rights are checked using ONLY the authenticated grant, before
     # looking at any requested (possibly foreign/cached) Build metadata.
     stored, headers, receipts = read_field_handoff_headers(roots, grant["version_id"], authority)
+    _verify_legacy_cycle_scope(roots, before_read=authority)
     require_handoff_fields(stored["plan"], grant["purpose"], grant["selection"]["fields"])
     if any(grant[key] != stored["plan"][key] for key in ("data_kind", "archive_reference")):
         raise ResearchBuildError("ETF research grant no longer matches the source")

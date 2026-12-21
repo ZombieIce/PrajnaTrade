@@ -1,6 +1,6 @@
 """Private, grant-bound portfolio trials. Comparisons never replay or resplit."""
 
-from prajna_core.contracts.schema import sha256_text
+from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data import etf_threshold_reports as store
 
 _SCHEMA = "native_etf_portfolio_v1"
@@ -109,6 +109,14 @@ def compare_trials(reports, *, robustness=False, frozen_scoring=None):
 
 def trial_path(roots, cycle, name):
     return store.operator_trial_path(roots, cycle, name, portfolio=True)
+
+
+def personal_trial_path(roots, cycle, run, *, dataset_id, frozen_id, snapshot):
+    """Keep personal receipts disjoint from legacy and every other frozen dataset."""
+    scope = {name: sha256_text(value, name) for name, value in (
+        ("dataset_id", dataset_id), ("cycle_id", cycle), ("frozen_id", frozen_id), ("snapshot", snapshot),
+    )}
+    return store.operator_trial_path(roots, cycle, run, portfolio=True, personal_scope=digest(scope))
 
 
 def _verify(report, path, binding):

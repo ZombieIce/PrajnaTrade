@@ -12,6 +12,14 @@ from prajna_core.data.etf_field_evidence import (
     readback_observation,
     synthetic_field_scope,
 )
+from prajna_core.data.etf_personal_fixture import (
+    FIXTURE_ARCHIVE,
+    FIXTURE_END,
+    FIXTURE_EVIDENCE_PURPOSE,
+    FIXTURE_START,
+    FIXTURE_SYMBOLS,
+    is_fixture_plan,
+)
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     acquisition_link,
@@ -29,6 +37,11 @@ class FieldEvidencePermissionError(ValueError):
 
 
 def require_evidence_scope(purpose, selection):
+    if (purpose == FIXTURE_EVIDENCE_PURPOSE and selection["data_kind"] == "synthetic"
+            and selection["archive_reference"] == FIXTURE_ARCHIVE
+            and selection["interval"] == {"start": FIXTURE_START, "end": FIXTURE_END}
+            and selection["etf_symbols"] == list(FIXTURE_SYMBOLS) and len(selection.get("versions", ())) == 1):
+        return
     if (purpose != PURPOSE or (selection["data_kind"], selection["archive_reference"]) not in (
             ("synthetic", "fixture-v1"), ("real", PERSONAL_ARCHIVE))
             or (selection["data_kind"] == "synthetic" and selection["etf_symbols"] != ["511260", "513300", "518880"])):
@@ -52,11 +65,19 @@ def evidence_plan(base, purpose, refs):
     return {**base, "scope": SCOPE, "evidence_purpose": purpose, "field_references": pins}
 
 
-def _source_report(meta, ref):
+def _source_report(meta, ref, purpose=PURPOSE):
     binding = meta["acquisition"]
     kind, license_info = meta["data_kind"], meta["license"]
-    if not ((kind == "synthetic" and license_info["reference"] == "fixture-v1" and synthetic_field_scope(binding["plan"]))
-            or (kind == "real" and personal_field_scope(binding["plan"], license_info["reference"]))):
+    if purpose == FIXTURE_EVIDENCE_PURPOSE:
+        valid = (kind == "synthetic" and license_info["reference"] == FIXTURE_ARCHIVE
+                 and is_fixture_plan(binding["plan"]))
+    else:
+        valid = purpose == PURPOSE and (
+            (kind == "synthetic" and license_info["reference"] == "fixture-v1"
+             and synthetic_field_scope(binding["plan"]))
+            or (kind == "real" and personal_field_scope(binding["plan"], license_info["reference"]))
+        )
+    if not valid:
         raise ValueError("Expected native ETF evidence; no import fallback")
     return {
         **binding, "scope": "daily_acquisition", "status": "recorded", "data_kind": kind, "retention": license_info,
@@ -64,9 +85,9 @@ def _source_report(meta, ref):
     }
 
 
-def checked_evidence_receipt(meta, ref, receipt, instant):
+def checked_evidence_receipt(meta, ref, receipt, instant, *, purpose=PURPOSE):
     """Check trusted operator receipt pins, independently of research or payload access."""
-    expected = _source_report(meta, ref)
+    expected = _source_report(meta, ref, purpose)
     if (not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items())
             or type(receipt.get("requests")) is not int or receipt["requests"] < 0
             or (expected["data_kind"] == "synthetic" and receipt["requests"] != 0)
@@ -140,13 +161,13 @@ def evidence_receipts(root, plan, headers, before_read=None):
         if before_read is not None:
             before_read()
         receipts[version] = checked_evidence_receipt(
-            headers[version], ref, read_pack_receipt(root, ref["receipt_id"]), now,
+            headers[version], ref, read_pack_receipt(root, ref["receipt_id"]), now, purpose=plan["evidence_purpose"],
         )
     return receipts
 
 
-def evidence_summary(meta, ref, receipt, cells):
-    expected = _source_report(meta, ref)
+def evidence_summary(meta, ref, receipt, cells, *, purpose=PURPOSE):
+    expected = _source_report(meta, ref, purpose)
     if cells is None or digest(field_contract(expected, cells)) != ref["field_evidence_id"]:
         raise ValueError("Field evidence no longer matches the exact native capture")
     observation = receipt["field_evidence_observation"]

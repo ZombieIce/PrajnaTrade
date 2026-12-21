@@ -6,6 +6,7 @@ from datetime import time
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import daily_decimal, package_instant, require_columns
+from prajna_core.data.etf_personal_fixture import FIXTURE_NAME, is_fixture_plan
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
 PERSONAL_ARCHIVE = "baostock-personal-daily-v1"
@@ -268,10 +269,12 @@ def synthetic_field_cells(annotation, rows, candidate):
 
 def field_contract(report, cells):
     real = report["data_kind"] == "real"
+    rule = ("personal_daily_l3_v1" if real else FIXTURE_NAME if is_fixture_plan(report["plan"])
+            else "three_etf_f9_rehearsal_v1")
     return {
         "scope": "native_personal_etf_field_evidence_v1" if real else "native_synthetic_etf_field_evidence_v1",
         "data_kind": report["data_kind"],
-        "rule": "personal_daily_l3_v1" if real else "three_etf_f9_rehearsal_v1", "clock": dict(_CLOCK),
+        "rule": rule, "clock": dict(_CLOCK),
         "version_id": report["version_id"], "capture_sha256": report["capture_sha256"],
         "package_sha256": report["package_sha256"], "plan_id": report["plan_id"],
         "source": report["plan"]["source"], "price_basis": report["plan"]["price_basis"],

@@ -63,16 +63,16 @@ sys.addaudithook(audit_denial)
 
 @pytest.fixture
 def operator(tmp_path):
-    return _audited_operator(tmp_path)
+    return audited_operator(tmp_path)
 
 
 @pytest.fixture
 def raw_operator(tmp_path):
     """Capture a CompletedProcess under the same payload and offline audit."""
-    return _audited_operator(tmp_path, raw=True)
+    return audited_operator(tmp_path, raw=True)
 
 
-def _audited_operator(tmp_path, *, raw=False):
+def audited_operator(tmp_path, *, raw=False):
     ws = tmp_path.resolve()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
     env.update(offline_env(ws))

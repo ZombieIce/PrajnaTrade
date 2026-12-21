@@ -1,0 +1,773 @@
+"""Source intake for new personal ETF datasets; not authority to read observations."""
+
+import fcntl
+import json
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from functools import cached_property
+from unicodedata import normalize
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.data import DateRange
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data.daily_builds import daily_selection, read_build_manifest
+from prajna_core.data.daily_cycles import (
+    check_shared_cycle_schedule,
+    daily_records,
+    protect_legacy_replay,
+    protected_sessions,
+)
+from prajna_core.data.etf_evidence_refs import evidence_deadline, require_current_evidence
+from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
+from prajna_core.data.etf_handoff import read_field_handoff_headers
+from prajna_core.data.etf_research_builds import (
+    assess_native_etf_facts,
+    materialize_native_etf_cells,
+    selected_native_etf_objects,
+)
+from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_split, scoped_sessions
+from prajna_core.data.etf_research_cycles import native_etf_coverage, native_etf_planning_evidence
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_storage import validate_market_roots
+from prajna_core.data.market_versions import (
+    ETF_DATASET_BUILD_SCHEMA,
+    archive_build_locked,
+    market_lake,
+    read_pack_receipt,
+)
+from prajna_core.data.native_cycle_guard import (
+    PERSONAL_DATASET_CYCLE,
+    PERSONAL_DATASET_ORIGIN,
+    PERSONAL_DATASET_RECORDS,
+    CycleProtectionError,
+    append_personal_dataset_cycle,
+    inherited_personal_split,
+    personal_dataset_origin_record,
+    shared_native_cycle_records,
+)
+from prajna_core.data.standard_selection import selected_etf_symbols
+from prajna_core.market.pit import observed_signal_clock
+from prajna_core.workspace.roots import WorkspaceRoots, read_workspace_state
+from prajna_core.workspace.setup import (
+    owner_workspace_reference,
+    previous_overlap_owners,
+    verified_discovery_entry,
+    workspace_state_lock,
+)
+from prajna_core.workspace.storage import open_existing_directory, validate_private_directory
+
+_NEW_WORKSPACE = "Use a fresh managed workspace with its own private ETF data root"
+_SOURCE_SCHEMA = "personal_etf_dataset_source_v1"
+_SOURCE = "baostock-public-daily"
+_PURPOSE = "historical_discovery"
+_FIELDS = ("etf_close", "etf_open", "suspended")
+_CUT_SCOPE = "personal_etf_dataset_cut_v1"
+_NO_DATASET = "No unique verified personal ETF dataset matches this selection"
+
+
+class DatasetIntakeError(ValueError):
+    """A safe operator diagnostic, without file paths or private record details."""
+
+
+@dataclass(frozen=True)
+class _DatasetIntake:
+    roots: WorkspaceRoots
+    name: str
+    owner: str
+    lake: tuple[int, int]
+    symbols: tuple[str, ...]
+    dates: DateRange
+    data_kind: str = "real"
+    fixture_recipe: str | None = None
+
+    def origin(self):
+        return {"schema": PERSONAL_DATASET_ORIGIN, "owner": self.owner, "lake": list(self.lake),
+                "data_kind": self.data_kind, "fixture_recipe": self.fixture_recipe}
+
+
+def normalize_personal_dataset_name(value):
+    """Canonicalize a user-supplied personal basket name for every formal operator."""
+    name = normalize("NFC", value).strip()
+    if (not 1 <= len(name) <= 64 or not any(c.isalnum() for c in name)
+            or any(not (c.isalnum() or c in " .·_-") for c in name)):
+        raise DatasetIntakeError("Use a short ETF dataset name with letters, numbers or separators")
+    return name
+
+
+def _lake_identity(roots):
+    fd = open_existing_directory(market_lake(roots.data))
+    try:
+        stat = os.fstat(fd)
+        return stat.st_dev, stat.st_ino
+    finally:
+        os.close(fd)
+
+
+def _local_origin(request):
+    return request.roots.state_path.parent / PERSONAL_DATASET_RECORDS / "origin.json"
+
+
+def _origin_owner(roots, record, active, *, verify_installation=False):
+    if record["owner"] == active:
+        return active
+    # The origin is the stable dataset owner; a staged generation only
+    # supplies identity evidence. It does not grant source rights.
+    predecessors = previous_overlap_owners(roots)
+    if predecessors is None or record["owner"] not in predecessors:
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    if verify_installation:
+        verified_discovery_entry(roots, read_workspace_state(roots.root))
+    return record["owner"]
+
+
+def _check_origin(request):
+    roots = request.roots
+    validate_market_roots(roots)
+    active = owner_workspace_reference(roots)
+    if _lake_identity(roots) != request.lake or _legacy_research_exists(roots):
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    origin = _local_origin(request)
+    validate_private_directory(origin.parent)
+    record = personal_dataset_origin_record(market_lake(roots.data))
+    if (record is None or _origin_owner(roots, record, active) != request.owner
+            or any(record[key] != value for key, value in request.origin().items())):
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    return record
+
+
+def _withdrawals(request, origin):
+    folder = _local_origin(request).parent
+    expected = set(origin["withdrawals"])
+    observed = set()
+    entries = []
+    for path in folder.glob("withdrawn-*.json"):
+        record = json.loads(read_local_packet(path, "ETF source withdrawal", limit=131072))
+        key = digest(record)
+        if (key not in expected or path.name != f"withdrawn-{key}.json"
+                or record.get("scope") != "personal_etf_source_withdrawal_v1"
+                or record.get("owner") != request.owner):
+            raise DatasetIntakeError("Cannot verify ETF source withdrawals")
+        observed.add(key)
+        entries.append(record)
+    if observed != expected:
+        raise DatasetIntakeError("Cannot verify ETF source withdrawals")
+    return entries
+
+
+def _require_named_source_rights(request):
+    origin = _check_origin(request)
+    symbols = set(request.symbols)
+    for record in _withdrawals(request, origin):
+        for shard in record["shards"]:
+            bounds = DateRange(**shard["interval"])
+            if (symbols & set(shard["symbols"])
+                    and request.dates.start <= bounds.end and bounds.start <= request.dates.end):
+                raise DatasetIntakeError("ETF dataset source permission is not current")
+
+
+def _check_named_intake(request):
+    _require_named_source_rights(request)
+    shared_native_cycle_records(market_lake(request.roots.data))
+
+
+def verify_named_dataset_intake(request):
+    """Caller holds the existing history intake lock for the complete source operation."""
+    roots = request.roots
+    with legacy_v1.writer_lock(market_lake(roots.data)), workspace_state_lock(roots):
+        _check_named_intake(request)
+
+
+def _legacy_research_exists(roots):
+    # Presence only. Never open a legacy credential or receipt. The first
+    # reservation separately requires an empty market lake.
+    state = roots.state_path.parent
+    return any((state / name).exists() or (state / name).is_symlink()
+               for name in ("etf-research", "etf-portfolio-reports", "etf-threshold-reports"))
+
+
+def _write(path, body):
+    legacy_v1.write_text_atomic(path, canonical_json(body) + "\n", mode=0o600,
+                                reject_symlink=True, require_unlinked=True)
+
+
+@contextmanager
+def _intake_lock(lake):
+    fd = open_existing_directory(lake)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def begin_dataset_intake(roots, args, *, symbols):
+    """Bind an explicit official acquisition request to the live local owner before transfer."""
+    if (args.mode != "execute" or not args.personal_research or args.version is not None
+            or args.replay_precision is not None):
+        raise DatasetIntakeError("Use --dataset with an explicit --execute --personal-research request")
+    name = normalize_personal_dataset_name(args.dataset)
+    dates = DateRange(args.start, args.end)
+    if date.fromisoformat(dates.end) >= datetime.now(legacy_v1.CN_TZ).date():
+        raise DatasetIntakeError("Only settled history through yesterday is supported")
+    symbols = tuple(selected_etf_symbols(symbols))
+    return _begin_intake(roots, name, dates, symbols, data_kind="real", fixture_recipe=None)
+
+
+def _begin_intake(roots, name, dates, symbols, *, data_kind, fixture_recipe):
+    if roots.data != roots.root / "PrajnaData":
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    try:
+        owner = owner_workspace_reference(roots)
+        verified_discovery_entry(roots, read_workspace_state(roots.root))
+        request = _DatasetIntake(roots, name, owner, _lake_identity(roots), symbols, dates, data_kind, fixture_recipe)
+        origin = _local_origin(request)
+        lake = market_lake(roots.data)
+        # History and this origin reservation share the existing per-lake
+        # intake lock. No provider call is made while holding the setup lock.
+        with _intake_lock(lake), workspace_state_lock(roots):
+            if not origin.parent.exists() and not origin.parent.is_symlink():
+                if _legacy_research_exists(roots) or any(lake.iterdir()):
+                    raise DatasetIntakeError(_NEW_WORKSPACE)
+                origin.parent.mkdir(mode=0o700)
+                _write(origin, {**request.origin(), "freeze": None, "withdrawals": []})
+            else:
+                record = personal_dataset_origin_record(lake)
+                if record is None:
+                    raise DatasetIntakeError(_NEW_WORKSPACE)
+                request = replace(request, owner=_origin_owner(roots, record, owner_workspace_reference(roots)))
+            _check_origin(request)
+    except (ValueError, OSError, KeyError, RuntimeError) as exc:
+        raise DatasetIntakeError(_NEW_WORKSPACE) from exc
+    return request
+
+
+def record_personal_dataset_fixture(roots, name, recipe):
+    """Admit only the product's named deterministic engineering fixture."""
+    from prajna_core.data.etf_handoff import publish_personal_fixture
+    from prajna_core.data.etf_personal_fixture import (
+        FIXTURE_END,
+        FIXTURE_NAME,
+        FIXTURE_START,
+        FIXTURE_SYMBOLS,
+    )
+
+    if recipe != FIXTURE_NAME:
+        raise DatasetIntakeError("Select the supported personal ETF synthetic fixture recipe")
+    request = _begin_intake(roots, normalize_personal_dataset_name(name), DateRange(FIXTURE_START, FIXTURE_END), tuple(FIXTURE_SYMBOLS),
+                            data_kind="synthetic", fixture_recipe=FIXTURE_NAME)
+
+    def current():
+        _require_named_source_rights(request)
+
+    with _intake_lock(market_lake(roots.data)):
+        verify_named_dataset_intake(request)
+        retained = _fixture_source_version(request)
+        if retained is None:
+            result = publish_personal_fixture(roots, before_read=current)
+            if result["status"] != "recorded" or result["data_kind"] != "synthetic" or result["requests"] != 0:
+                raise DatasetIntakeError("Cannot verify the recorded personal ETF fixture")
+            retained = result["etf_handoff_version"]
+        source = record_dataset_source(request, retained)
+    return {"scope": "personal_etf_fixture_intake_v1", "status": "recorded", "data_kind": "synthetic",
+            "source_version_id": source["source_version_id"], "requests": 0, "dataset_source": source,
+            "formal_validation_eligible": False, "shadow_eligible": False}
+
+
+def _fixture_source_version(request):
+    origin = _check_origin(request)
+    versions = set()
+    for path in _local_origin(request).parent.glob("source-*.json"):
+        row = json.loads(read_local_packet(path, "dataset source", limit=16384))
+        if (path != _source_path(request, digest(row)) or row.get("schema") != _SOURCE_SCHEMA
+                or row.get("owner") != request.owner or row.get("data_kind") != "synthetic"):
+            raise DatasetIntakeError("Cannot verify the local ETF fixture sources")
+        versions.add(sha256_text(row["source_version_id"], "ETF fixture version"))
+    if len(versions) > 1 or (not versions and origin["freeze"] is not None):
+        raise DatasetIntakeError("Cannot verify the retained personal ETF fixture source")
+    # After any cut, reuse authenticated metadata only. Never run the source
+    # publisher's full archive verification on a repeated fixture command.
+    return next(iter(versions), None)
+
+
+def record_dataset_source(request, source_version_id):
+    """Pin only the version returned by the official named history intake."""
+    roots = request.roots
+    version = sha256_text(source_version_id, "ETF source version")
+    source = _verify_source(request, version)
+    key, body = source.key, source.body
+    path = _source_path(request, key)
+    with legacy_v1.writer_lock(market_lake(roots.data)), workspace_state_lock(roots):
+        _check_named_intake(request)
+        source.check_rights()
+        if path.exists() or path.is_symlink():
+            if json.loads(read_local_packet(path, "dataset source", limit=16384)) != body:
+                raise DatasetIntakeError("Cannot verify the existing dataset source record")
+        else:
+            _write(path, body)
+    return {
+        "scope": _SOURCE_SCHEMA, "status": "recorded", "name": request.name, "source": body["source"],
+        "data_kind": body["data_kind"], "source_id": key, "source_version_id": version, "symbols": list(request.symbols),
+        "ready_for_discovery": False,
+    }
+
+
+def _source_path(request, key):
+    return _local_origin(request).with_name(f"source-{sha256_text(key, 'ETF source record')}.json")
+
+
+def _verify_source(request, version):
+    def current():
+        _check_origin(request)
+
+    if request.data_kind == "synthetic":
+        stored, headers, receipts, source, archive = _verify_fixture_source(request, version, current)
+    elif request.data_kind == "real" and request.fixture_recipe is None:
+        stored, headers, receipts = read_field_handoff_headers(request.roots, version, current)
+        source, archive = _SOURCE, PERSONAL_ARCHIVE
+    else:
+        raise DatasetIntakeError("Cannot verify the personal ETF source kind")
+    plan = stored["plan"]
+    if (plan["data_kind"] != request.data_kind or plan["archive_reference"] != archive
+            or plan["interval"] != request.dates.to_json() or tuple(plan["etf_symbols"]) != request.symbols
+            or not headers or any(header["source"] != source or header["price_basis"] != "unadjusted"
+                                  or header["license"] != {"reference": archive,
+                                                           "scope": "private_research_and_archive"}
+                                  for header in headers.values())):
+        raise DatasetIntakeError("The verified history does not match this dataset source selection")
+    deadline = evidence_deadline(receipts.values())
+    body = {
+        "schema": _SOURCE_SCHEMA, "name": request.name, "owner": request.owner, "source": source,
+        "purpose": _PURPOSE, "source_version_id": version, "data_kind": request.data_kind,
+        "archive_reference": archive, "symbols": list(request.symbols),
+        "interval": plan["interval"], "evidence_plan_id": stored["plan_id"],
+        "calendar_sha256": stored["calendar_sha256"],
+        "source_deadline": deadline.isoformat() if deadline is not None else None,
+    }
+    return _PinnedSource(request, digest(body), body, stored, headers, receipts, deadline)
+
+
+def _verify_fixture_source(request, version, current):
+    from prajna_core.data.etf_personal_fixture import (
+        FIXTURE_ARCHIVE,
+        FIXTURE_END,
+        FIXTURE_EVIDENCE_PURPOSE,
+        FIXTURE_NAME,
+        FIXTURE_SOURCE,
+        FIXTURE_START,
+        FIXTURE_SYMBOLS,
+        is_fixture_plan,
+    )
+
+    if (request.fixture_recipe != FIXTURE_NAME or request.symbols != tuple(FIXTURE_SYMBOLS)
+            or request.dates != DateRange(FIXTURE_START, FIXTURE_END)):
+        raise DatasetIntakeError("Cannot verify the fixed personal ETF fixture selection")
+    stored, headers, receipts = read_field_handoff_headers(request.roots, version, current,
+                                                         purpose=FIXTURE_EVIDENCE_PURPOSE)
+    if any(not is_fixture_plan(header["acquisition"]["plan"]) for header in headers.values()):
+        raise DatasetIntakeError("Cannot verify the fixed personal ETF fixture source")
+    return stored, headers, receipts, FIXTURE_SOURCE, FIXTURE_ARCHIVE
+
+
+@dataclass(frozen=True)
+class _PinnedSource:
+    request: _DatasetIntake
+    key: str
+    body: dict
+    stored: dict
+    headers: dict
+    receipts: dict
+    deadline: datetime | None
+
+    def check_rights(self):
+        require_current_evidence(self.deadline)
+        # Withdrawal of a physical source shard applies to every alias or
+        # replacement that still depends on that shard.
+        _require_named_source_rights(self.request)
+
+    def checkpoint(self):
+        self.check_rights()
+        path = _source_path(self.request, self.key)
+        if json.loads(read_local_packet(path, "dataset source", limit=16384)) != self.body:
+            raise DatasetIntakeError("The original ETF dataset source changed")
+
+    @cached_property
+    def by_session(self):
+        indexed = {}
+        for version, receipt in self.receipts.items():
+            origin = receipt["field_evidence"]
+            for fact in origin["cells"]:
+                matches = indexed.setdefault(fact["session"], {})
+                shard = matches.setdefault(version, {**receipt, "field_evidence": {**origin, "cells": []}})
+                shard["field_evidence"]["cells"].append(fact)
+        return indexed
+
+    def assess(self, selection):
+        receipts = self.receipts
+        if selection["start"] == selection["end"]:
+            receipts = self.by_session.get(selection["start"], {})
+        return assess_native_etf_facts(self.stored, receipts, selection,
+                                       data_kind=self.body["data_kind"], purpose=_PURPOSE, allow_l3=True)
+
+
+def _checked_anchor(roots, name):
+    if roots.data != roots.root / "PrajnaData":
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    active = owner_workspace_reference(roots)
+    record = personal_dataset_origin_record(market_lake(roots.data))
+    if record is None:
+        raise DatasetIntakeError(_NEW_WORKSPACE)
+    owner = _origin_owner(roots, record, active, verify_installation=True)
+    anchor = _DatasetIntake(roots, name, owner, _lake_identity(roots), (), DateRange("2000-01-01", "2000-01-01"),
+                            record["data_kind"], record["fixture_recipe"])
+    _check_origin(anchor)
+    return anchor
+
+
+def _load_source(roots, name, *, version=None, key=None, withdrawn=False):
+    # Verify private ownership and the origin anchor before enumerating names.
+    anchor = _checked_anchor(roots, name)
+    owner = anchor.owner
+    folder = _local_origin(anchor).parent
+    if version is not None:
+        version = sha256_text(version, "ETF source version")
+    paths = [_source_path(anchor, key)] if key is not None else sorted(folder.glob("source-*.json"))
+    matches = []
+    for path in paths:
+        row = json.loads(read_local_packet(path, "dataset source", limit=16384))
+        source_key = digest(row)
+        if (path != _source_path(anchor, source_key) or row.get("schema") != _SOURCE_SCHEMA
+                or row.get("owner") != owner or row.get("data_kind") != anchor.data_kind):
+            raise DatasetIntakeError("Cannot verify the local ETF dataset source index")
+        if row["name"] == name and (version is None or version == row["source_version_id"]):
+            matches.append((source_key, row))
+    if len(matches) != 1:
+        raise DatasetIntakeError(_NO_DATASET)
+    key, row = matches[0]
+    request = _DatasetIntake(roots, name, owner, anchor.lake, tuple(selected_etf_symbols(row["symbols"])),
+                             DateRange(**row["interval"]), anchor.data_kind, anchor.fixture_recipe)
+    source = _verify_source(request, sha256_text(row["source_version_id"], "ETF source version"))
+    if source.key != key or source.body != row:
+        raise DatasetIntakeError("The original ETF dataset source changed")
+    if not withdrawn:
+        source.checkpoint()
+    return source
+
+
+def _initial_selection(source):
+    interval = source.body["interval"]
+    return {
+        "symbols": list(source.request.symbols), "fields": list(_FIELDS), **interval,
+        "as_of": f"{interval['end']}T15:31:00+08:00",
+    }
+
+
+def _narrow(original, **requested):
+    dimensions = {
+        "universe": {"symbols": original["symbols"]}, "fields": original["fields"],
+        "interval": {k: original[k] for k in ("start", "end")}, "as_of": original["as_of"],
+    }
+    return daily_selection(dimensions, **requested)
+
+
+def _assessment(source, selected, allowed):
+    source.checkpoint()
+    admitted, gaps = source.assess(selected)
+    if any(row["session"] not in allowed for row in admitted + gaps):
+        raise DatasetIntakeError("ETF dataset selection would leave its frozen Development window")
+    requests = selected_native_etf_objects(admitted, source.headers, source.receipts)
+    return admitted, gaps, requests
+
+
+def _plan_initial(source, selected, shared, legacy, warmup, split):
+    dates = scoped_sessions(checked_calendar(source.stored, source.headers), selected)
+    protected = protected_sessions(shared + legacy)
+
+    def admitted(day):
+        if day in protected:
+            raise CycleProtectionError("ETF dataset would cross a protected cycle")
+        return source.assess({**selected, "start": day, "end": day})[0]
+
+    required = {(symbol, field) for symbol in selected["symbols"] for field in selected["fields"]}
+    evidence = native_etf_planning_evidence(admitted, selected["symbols"], source.body["data_kind"])
+    return plan_split(dates, required, warmup=warmup, evidence=evidence, **split)
+
+
+def _check_shared_archive(source, first):
+    # The founding handoff is custody metadata, not a grant to read that basket's bars.
+    original = read_pack_receipt(source.request.roots.data, first["version_id"])
+    if original["plan"]["interval"] != source.stored["plan"]["interval"]:
+        raise DatasetIntakeError("An inherited ETF basket requires the original archive interval")
+
+    def versions(handoff):
+        result = {}
+        for shard in handoff["shards"]:
+            for symbol in shard["securities"]:
+                result.setdefault(symbol, set()).add(shard["version_id"])
+        return result
+
+    before, now = versions(original), versions(source.stored)
+    common = before.keys() & now.keys()
+    if not common or any(before[s] != now[s] for s in common):
+        raise DatasetIntakeError("An inherited ETF basket requires the same archived shared securities")
+
+
+def _frozen_parts(source, schedule):
+    warmup, development = schedule["warmup"], schedule["development"]
+    days = warmup + development
+    selected = _narrow(_initial_selection(source), start=days[0], end=days[-1],
+                       as_of=f"{days[-1]}T15:31:00+08:00")
+    admitted, gaps, _ = _assessment(source, selected, set(days))
+    coverage = native_etf_coverage(selected, admitted, days, source.body["data_kind"])
+    build = {
+        "schema": ETF_DATASET_BUILD_SCHEMA, "scope": "daily_build", "source_id": source.key,
+        "version_id": source.body["source_version_id"], "owner": source.request.owner,
+        "data_kind": source.body["data_kind"], "purpose": _PURPOSE, "selection": selected,
+        "clock": observed_signal_clock(), "evidence_plan_id": source.body["evidence_plan_id"],
+        "price_basis": "unadjusted", "formal_validation_eligible": False,
+    }
+    build_id = digest(build)
+    frozen_id = digest({key: schedule[key] for key in ("warmup", "development", "validation")}
+                       | {"calendar_sha256": source.body["calendar_sha256"]})
+    reference = {
+        "scope": "personal_etf_dataset_development_v1", "build_id": build_id, "frozen_id": frozen_id,
+        "warmup": warmup, "dev_calendar": development, "selection": selected,
+        "evidence_id": digest({"admitted": admitted, "gaps": gaps}),
+    }
+    snapshot = digest(reference)
+    dataset = digest({"name": source.request.name, "source_id": source.key, "development": snapshot})
+    return build, {
+        "source_id": source.key, "workspace_ref": source.request.owner, "version_id": source.body["source_version_id"],
+        "frozen_id": frozen_id, "dataset_id": dataset, "build_id": build_id, "dev_snapshot_id": snapshot,
+        "coverage": coverage, "projection_reference": reference,
+    }
+
+
+def _cut_report(source, record):
+    warmup, dev = record["warmup"], record["development"]
+    return {
+        "scope": _CUT_SCOPE, "status": record["status"], "dataset_name": source.request.name,
+        "dataset_id": record["dataset_id"], "source_version_id": source.body["source_version_id"],
+        "data_kind": source.body["data_kind"], "symbols": list(source.request.symbols),
+        "warmup": {"start": warmup[0] if warmup else None, "sessions": len(warmup)},
+        "development": {"start": dev[0], "end": dev[-1], "sessions": len(dev)},
+        "validation_overlap_status": "unknown", "validation_overlap_count": None,
+        "formal_validation_eligible": False, "shadow_eligible": False,
+    }
+
+
+def prepare_personal_dataset_cut(roots, name, *, warmup=120, split, source_version=None, confirm=None):
+    """Reference-only preview and one confirmation for the initial fresh dataset cut."""
+    name = normalize_personal_dataset_name(name)
+    if type(warmup) is not int or warmup < 0 or set(split) - {"discovery_end", "holdout_years", "discovery_percent"}:
+        raise DatasetIntakeError("Choose a supported ETF dataset split and nonnegative warmup")
+    if len(split) != 1:
+        raise DatasetIntakeError("Choose exactly one ETF dataset split")
+    if confirm is not None:
+        sha256_text(confirm, "ETF cut confirmation")
+    _checked_anchor(roots, name)
+    lake = market_lake(roots.data)
+    with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        source = _load_source(roots, name, version=source_version)
+        shared = shared_native_cycle_records(lake, before_read=source.checkpoint, confirming=confirm)
+        origin = _check_origin(source.request)
+        existing = [r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE]
+        founding = existing[0] if existing else None
+        matches = [r for r in existing if r["dataset_name"] == name or r["source_id"] == source.key]
+        if matches:
+            current, = matches
+            if (current["source_id"] != source.key or current["split"] != split
+                    or len(current["warmup"]) != warmup
+                    or confirm not in (None, current["split_confirmation"])):
+                raise DatasetIntakeError("The existing ETF cut is frozen; it cannot be replaced")
+            _verified_frozen_parts(roots, source, current, shared)
+            if origin["freeze"]["state"] == "pending":
+                _write(_local_origin(source.request), {**origin, "freeze": {**origin["freeze"], "state": "recorded"}})
+            return _cut_report(source, current)
+        if founding:
+            if split != inherited_personal_split(founding) or warmup != len(founding["warmup"]):
+                raise DatasetIntakeError("The existing ETF cut is frozen; inherit the exact boundary and warmup")
+            _check_shared_archive(source, founding)
+        legacy = daily_records(lake)
+        schedule = _plan_initial(source, _initial_selection(source), shared, legacy, warmup, split)
+        if schedule["status"] != "planned" or len(schedule["development"]) < 2:
+            return {"scope": _CUT_SCOPE, "status": "partial", "data_kind": source.body["data_kind"],
+                    "reason": schedule.get("reason", "insufficient_discovery_after_warmup")}
+        if founding and (schedule["development"][-1] != founding["development"][-1]
+                         or schedule["validation"] != founding["validation"]):
+            raise DatasetIntakeError("The ETF basket does not share the original Validation boundary and sessions")
+        check_shared_cycle_schedule(schedule, shared + legacy)
+        protect_legacy_replay(roots.data, legacy, schedule["validation"])
+        build, parts = _frozen_parts(source, schedule)
+        previous = shared[-1]["cycle_id"] if shared else None
+        token = digest({"scope": _CUT_SCOPE, "source_id": source.key, "dataset": parts["dataset_id"],
+                        "split": split, "prior_cycle": previous})
+        if confirm is None:
+            return {**_cut_report(source, {**schedule, **parts}), "preview_id": token}
+        if token != confirm:
+            raise DatasetIntakeError("ETF dataset cut changed; preview again before freezing")
+        body = {
+            **parts, **{part: schedule[part] for part in ("warmup", "development", "validation")},
+            "scope": PERSONAL_DATASET_CYCLE, "name": "dataset_" + parts["dataset_id"][:20],
+            "dataset_name": source.request.name, "data_kind": source.body["data_kind"],
+            "status": "recorded", "previous_cycle_id": previous, "split": split,
+            "split_confirmation": token, "formal_validation_eligible": False, "shadow_eligible": False,
+        }
+        if founding:
+            body["origin_cycle_id"] = founding["cycle_id"]
+        key = archive_build_locked(lake, build, before_write=source.checkpoint)
+        if key != parts["build_id"]:
+            raise DatasetIntakeError("ETF dataset Build identity changed")
+        commitment = {"cycle_id": digest(body), "confirmation": token, "state": "pending"}
+        _write(_local_origin(source.request), {**origin, "freeze": commitment})
+        frozen = append_personal_dataset_cycle(lake, shared, body, before_write=source.checkpoint)
+        _write(_local_origin(source.request), {**origin, "freeze": {**commitment, "state": "recorded"}})
+        return _cut_report(source, frozen)
+
+
+def _verified_frozen_parts(roots, source, record, shared):
+    if (record["workspace_ref"] != source.request.owner or record["dataset_name"] != source.request.name
+            or record["source_id"] != source.key or record["data_kind"] != source.body["data_kind"]):
+        raise DatasetIntakeError("ETF dataset freeze is not bound to the current workspace and source")
+    days = set(record["warmup"] + record["development"])
+    protected = protected_sessions(shared + daily_records(market_lake(roots.data)))
+    if days.intersection(protected):
+        raise CycleProtectionError("ETF dataset would cross a protected cycle")
+    build, parts = _frozen_parts(source, record)
+    if (any(record[key] != value for key, value in parts.items())
+            or read_build_manifest(roots.data, record["build_id"]) != build):
+        raise DatasetIntakeError("Cannot verify the original frozen ETF dataset and Build")
+    return build["selection"]
+
+
+@dataclass(frozen=True)
+class PersonalDatasetView:
+    """An owner-bound Development-only view, alive only under its operator locks."""
+
+    _source: _PinnedSource
+    _record: dict
+    _selection: dict
+    _live: list
+
+    @property
+    def metadata(self):
+        self.checkpoint()
+        from copy import deepcopy
+
+        r, s = self._record, self._source.body
+        return deepcopy({
+            **{key: r[key] for key in ("name", "dataset_name", "dataset_id", "cycle_id", "frozen_id",
+                                       "version_id", "build_id", "dev_snapshot_id", "data_kind", "coverage", "warmup")},
+            "source_version_id": s["source_version_id"], "origin_cycle": r.get("origin_cycle_id", r["cycle_id"]),
+            "purpose": _PURPOSE, "clock": observed_signal_clock(), "dev_calendar": r["development"],
+            "selection": self._selection, "validation_overlap_status": "unknown", "validation_overlap_count": None,
+            "calendar_sha256": s["calendar_sha256"], "evidence_plan_id": s["evidence_plan_id"],
+        })
+
+    def checkpoint(self):
+        if not self._live:
+            raise DatasetIntakeError("The ETF dataset scope is no longer open")
+        self._source.checkpoint()
+
+    def _plan(self, **requested):
+        self.checkpoint()
+        selected = _narrow(self._selection, **requested)
+        days = set(self._record["warmup"] + self._record["development"])
+        return selected, _assessment(self._source, selected, days)
+
+    def evidence(self, **selection):
+        _, (admitted, gaps, _) = self._plan(**selection)
+        return {"evidence_id": digest({"admitted": admitted, "gaps": gaps}),
+                "exploration_only": any(row["grade"] == "L3" for row in admitted)}
+
+    def observations(self, **selection):
+        selected, (admitted, gaps, objects) = self._plan(**selection)
+        r = self._record
+        values = materialize_native_etf_cells(self._source.request.roots.data, objects, self.checkpoint,
+                                              r["data_kind"], discovery_cached_header=True)
+        self.checkpoint()
+        return {
+            "scope": "native_etf_discovery_projection_v1", "status": "completed",
+            **{key: r[key] for key in ("cycle_id", "frozen_id", "build_id", "version_id", "data_kind")},
+            "purpose": _PURPOSE, "clock": observed_signal_clock(), "selection": selected,
+            "warmup": [day for day in r["warmup"] if selected["start"] <= day <= selected["end"]],
+            "dev_calendar": [day for day in r["development"] if selected["start"] <= day <= selected["end"]],
+            "exploration_only": any(row["grade"] == "L3" for row in admitted),
+            "formal_validation_eligible": False, "shadow_eligible": False,
+            "observations": sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"])),
+            "gaps": gaps,
+        }
+
+
+@contextmanager
+def _personal_views(roots, versions):
+    for name in versions:
+        _checked_anchor(roots, name)
+    lake = market_lake(roots.data)
+    with legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        shared = shared_native_cycle_records(lake)
+        live, views = [True], {}
+        try:
+            for name, version in versions.items():
+                owner = _checked_anchor(roots, name).owner
+                records = [r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE
+                           and r["workspace_ref"] == owner and r["dataset_name"] == name
+                           and version in (None, r["dataset_id"])]
+                if len(records) != 1:
+                    raise DatasetIntakeError(_NO_DATASET)
+                record, = records
+                source = _load_source(roots, name, key=record["source_id"])
+                selection = _verified_frozen_parts(roots, source, record, shared)
+                views[name] = PersonalDatasetView(source, record, selection, live)
+            yield views
+        finally:
+            live.clear()
+
+
+@contextmanager
+def open_personal_discovery(roots, dataset_name, *, version_id=None):
+    """Never grant the strategy process a source root, holdout data, or raw file path."""
+    name = normalize_personal_dataset_name(dataset_name)
+    if version_id is not None:
+        sha256_text(version_id, "ETF dataset version")
+    with _personal_views(roots, {name: version_id}) as views:
+        yield views[name]
+
+
+@contextmanager
+def open_personal_discoveries(roots, dataset_names):
+    """Hold all named authorizations simultaneously; no cross-basket grant is inferred."""
+    if not isinstance(dataset_names, (list, tuple)):
+        raise DatasetIntakeError("Select distinct named ETF datasets")
+    names = [normalize_personal_dataset_name(n) for n in dataset_names]
+    if not names or len(set(names)) != len(names):
+        raise DatasetIntakeError("Select distinct named ETF datasets")
+    with _personal_views(roots, dict.fromkeys(names)) as views:
+        if len({view.metadata["origin_cycle"] for view in views.values()}) != 1:
+            raise DatasetIntakeError("The selected ETF datasets do not belong to one frozen research cycle")
+        yield views
+
+
+def withdraw_personal_dataset_source(roots, name, *, source_version=None):
+    """Revoke the identified source shards across aliases without erasing any records."""
+    name = normalize_personal_dataset_name(name)
+    _checked_anchor(roots, name)
+    lake = market_lake(roots.data)
+    with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        source = _load_source(roots, name, version=source_version, withdrawn=True)
+        origin_path = _local_origin(source.request)
+        origin = _check_origin(source.request)
+        _withdrawals(source.request, origin)
+        shards = [
+            {"version": version, "interval": header["interval"],
+             "symbols": sorted(code[3:] for code in header["acquisition"]["plan"]["codes"])}
+            for version, header in sorted(source.headers.items())
+        ]
+        body = {"scope": "personal_etf_source_withdrawal_v1", "owner": source.request.owner, "shards": shards}
+        key = digest(body)
+        if key not in origin["withdrawals"]:
+            path = origin_path.with_name(f"withdrawn-{key}.json")
+            _write(origin_path, {**origin, "withdrawals": sorted([*origin["withdrawals"], key])})
+            _write(path, body)
+        return {"scope": "personal_etf_source_withdrawal_v1", "status": "completed", "dataset_name": name}

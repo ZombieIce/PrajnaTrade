@@ -339,6 +339,20 @@ skip isolation or change a frozen lock to fix a timeout. See the
 在外部工作区核对 `prajna-setup verify --require-isolation` 和 `prajna-discovery etf --help`。
 命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
 
+**独立个人工作区优先按数据集恢复。** 已知数据集名时先用
+`prajna-discovery etf resume --dataset NAME`，需要一份旧结果则加 `--run RUN`。
+同名或同来源多解时核对版本，不猜最新。尚无冻结数据集时，按
+[个人数据集契约](../../../docs/contracts/etf-personal-dataset.md)预览并确认边界；不申请单独研究 Grant。
+月度或季度等权使用 `--template fixed`（不把现金当成分），参数分别为
+`{"frequency":"monthly"}`、`{"frequency":"quarterly"}`。先 `etf preview --dataset NAME
+--strategy ID` 核对成员、预热、计分区间、参数和实际费用；首次建策略同时指定模板，
+正式 `etf run` 重用相同参数和预览 ID、另取运行名。已有策略省略 `--template`。
+复读不重跑。篮内改参用 `etf compare --dataset NAME --run A B`；不同篮子只比较同频的已保存结果：
+`etf compare --dataset-run NAME_A/RUN_A --dataset-run NAME_B/RUN_B --format html`。
+共同窗口不是重新建仓的独立回测；不把价格收益说成含息总收益。以上命令均不启动 Validation。
+
+**以下为已有 Grant／命名研究的原入口**，不要用它补发个人数据集权限。
+
 1. **先恢复。** “用之前下载的三 ETF 行情继续研究永久组合”：要查旧结果先用下方 `resume`；
    若在普通项目的新会话，从已安装的 `prajna-setup locate-etf --asset-count 5`（按请求改数量或用 `--symbols`）开始。
    只检查已指定工作区、当前安装所属登记，或私人集合（默认 `~/.prajna-etf`，可由操作者配置 `PRAJNA_ETF_WORKSPACES_DIR`）；

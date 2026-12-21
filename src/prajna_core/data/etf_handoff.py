@@ -29,6 +29,14 @@ from prajna_core.data.etf_evidence_refs import (
     verify_precision_parent,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
+from prajna_core.data.etf_personal_fixture import (
+    FIXTURE_ARCHIVE,
+    FIXTURE_END,
+    FIXTURE_EVIDENCE_PURPOSE,
+    FIXTURE_START,
+    FIXTURE_SYMBOLS,
+    fixture_sha256,
+)
 from prajna_core.data.etf_research_preferences import PERSONAL_FIELDS
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.data.market_versions import (
@@ -359,7 +367,9 @@ def _compose(roots, plan, before_read):
         with _native_view_check(plan, pin):
             cells = verify_minimal_capture(roots.data, pin.meta)
         if pin.version in refs:
-            field_summaries.append(evidence_summary(pin.meta, refs[pin.version], evidence[pin.version], cells))
+            field_summaries.append(evidence_summary(
+                pin.meta, refs[pin.version], evidence[pin.version], cells, purpose=plan["evidence_purpose"],
+            ))
     for pin in pins:
         version, symbols = pin.version, pin.symbols
         meta = pin.meta
@@ -539,20 +549,22 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     return plan["versions"]
 
 
-def read_field_handoff_headers(roots, version, before_read):
+def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
     stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
     if "date_view" in stored["plan"]:
+        if purpose != FIELD_EVIDENCE_PURPOSE:
+            raise ETFHandoffError("Expected the exact bundled ETF fixture handoff")
         return _read_date_view_headers(roots, stored, before_read)
-    return _read_recorded_headers(roots, stored, before_read)
+    return _read_recorded_headers(roots, stored, before_read, purpose=purpose)
 
 
-def _read_recorded_headers(roots, stored, before_read):
+def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE):
     plan = stored["plan"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                           archive_reference=plan["archive_reference"])
-    expected = evidence_plan(_plan(plan["versions"], selected), FIELD_EVIDENCE_PURPOSE, plan.get("field_references"))
+    expected = evidence_plan(_plan(plan["versions"], selected), purpose, plan.get("field_references"))
     expected = _with_closures(expected, plan.get("closed_calendar_refs"))
     if (stored["scope"] != FIELD_HANDOFF_SCOPE or stored["data_kind"] != plan["data_kind"] or plan != expected
             or stored["status"] != "recorded" or stored["gaps"] != []
@@ -580,7 +592,8 @@ def _read_recorded_headers(roots, stored, before_read):
         _check_shard_header(pin, shard, identities)
     receipts = evidence_receipts(roots.data, plan, bare, before_read)
     references = {ref["version_id"]: ref for ref in plan["field_references"]}
-    summaries = [evidence_summary(bare[key], references[key], receipts[key], receipts[key]["field_evidence"]["cells"])
+    summaries = [evidence_summary(bare[key], references[key], receipts[key], receipts[key]["field_evidence"]["cells"],
+                                  purpose=purpose)
                  for key in bare]
     if digest(summaries) != digest(stored["field_evidence"]):
         raise ETFHandoffError("Frozen ETF evidence summaries do not match their references")
@@ -782,6 +795,8 @@ def initialize_etf_handoff(roots, args, emit, *, before_read=None):
     if getattr(args, "derive_etf_date_view", None) is not None:
         return _initialize_date_view(roots, args, _selection(**scope), before_read)
     purpose = getattr(args, "etf_evidence_purpose", None)
+    if purpose == FIXTURE_EVIDENCE_PURPOSE:
+        raise ETFHandoffError("Use the named personal ETF fixture intake")
     field_refs = getattr(args, "etf_field_references", None)
     if args.etf_handoff_version is not None:
         if not args.offline or args.confirm_private_archive is not None or field_refs is not None:
@@ -832,3 +847,28 @@ def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):
     if report["status"] == "recorded":
         report["etf_handoff_version"] = archive_pack_receipt(roots.data, report)
     return report
+
+
+def publish_personal_fixture(roots, *, before_read):
+    """Publish only the package's bundled synthetic data after the owner's intake checks."""
+    before_read()
+    options = Namespace(
+        mode="preview", asset="etf", profile="minimal", market=None, symbols=list(FIXTURE_SYMBOLS),
+        start=FIXTURE_START, end=FIXTURE_END, synthetic_sha256=fixture_sha256(),
+        synthetic_sdk=None, bundled_personal_etf_fixture=True, archive_reference=None, confirm_private_archive=None,
+    )
+    planned = acquire_daily(roots, options)
+    options.mode = "execute"
+    options.archive_reference = FIXTURE_ARCHIVE
+    options.confirm_private_archive = planned["plan_id"]
+    captured = acquire_daily(roots, options)
+    if (captured["status"] != "recorded" or captured["data_kind"] != "synthetic" or captured["requests"] != 0):
+        raise ETFHandoffError("Bundled ETF fixture did not complete its offline acquisition")
+    ref = {key: captured[key] for key in ("version_id", "receipt_id", "field_evidence_id")}
+    selected = _selection(FIXTURE_SYMBOLS, FIXTURE_START, FIXTURE_END, "synthetic", FIXTURE_ARCHIVE)
+    plan = evidence_plan(_plan([ref["version_id"]], selected), FIXTURE_EVIDENCE_PURPOSE, [ref])
+    report = _compose(roots, plan, before_read)
+    if report["status"] != "recorded":
+        raise ETFHandoffError("Bundled ETF fixture did not complete its offline handoff")
+    before_read()
+    return {**report, "etf_handoff_version": archive_pack_receipt(roots.data, report)}

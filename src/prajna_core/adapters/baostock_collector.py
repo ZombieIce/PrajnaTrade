@@ -60,6 +60,11 @@ _FAILURES = {
     "sdk_pin_required",
     "response_too_large",
 }
+_ETF_SDK_CATEGORY = {
+    "429": "rate_limit", "10001005": "rate_limit", "10004016": "rate_limit",
+    "10001011": "source_policy_stop", "10002004": "disconnected", "10002008": "disconnected",
+    "10004001": "source_rejected",
+}
 
 
 _PROGRESS_RE = re.compile(
@@ -86,9 +91,9 @@ _PAGE_ISSUES = frozenset(
 )
 
 
-def _call_paths(plan):
+def _call_paths(plan, reused=()):
     """Bounded possible data-call schedules; telemetry never chooses a query."""
-    calendar = [("calendar", 1)]
+    calendar = [] if "calendar" in reused else [("calendar", 1)]
     start, end = (date.fromisoformat(plan["interval"][edge]) for edge in ("start", "end"))
     # The worker never accepts a weekend as open. Weekdays only bound the
     # possible sessions; this does not assert a holiday calendar.
@@ -98,9 +103,8 @@ def _call_paths(plan):
     if not possible_sessions:
         return [calendar]
     if plan["asset"] == "etf":
-        return [
-            calendar + [("security_directory", 1), ("selected_etf_daily", 1)] * len(plan["codes"])
-        ]
+        funds = ([] if "directory" in reused else [("security_directory", 1)]) + [("selected_etf_daily", 1)]
+        return [calendar + funds * len(plan["codes"])]
     daily = [("all_a_date_slice", 1)] * possible_sessions
     return [
         calendar + [("security_directory", page) for page in range(1, last + 1)] + daily
@@ -108,7 +112,7 @@ def _call_paths(plan):
     ]
 
 
-def _progress_summary(stderr, plan, query_limit, final_count=None, *, governed=False):
+def _progress_summary(stderr, plan, query_limit, final_count=None, *, governed=False, reused=()):
     """Summarize progress, attribution and compatible directory depth privately."""
     unavailable = {"last_observation": None}
     rejected = unavailable, False, frozenset()
@@ -118,7 +122,7 @@ def _progress_summary(stderr, plan, query_limit, final_count=None, *, governed=F
         return rejected
     if final_count is not None and final_count > query_limit:
         return rejected
-    paths = _call_paths(plan)
+    paths = _call_paths(plan, reused)
     # Early stop is possible at any prefix, but the final SDK count must
     # be representable on at least one path compatible with the markers.
     if final_count is not None:
@@ -321,12 +325,56 @@ def _governed_error(response, plan, progress):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
 
 
+def _etf_failure_site(header, stderr, plan, query_limit, response, reused=()):
+    """Attribute only a complete matching worker trace, never a fragment."""
+    count = response["requests"]
+    roles = {"login": "login", "calendar": "calendar",
+             "security_directory": "directory", "selected_etf_daily": "quote"}
+    unknown = {"stage": "unknown", "sdk_code": None, "count_trusted": False}
+    pairs = json.loads(header, object_pairs_hook=list)
+    keys = set(response) - {"requests", "error"}
+    sdk_role, sdk_code = response.get("sdk_role"), response.get("sdk_code")
+    if (len(pairs) != len(response) or keys - {"sdk_role", "sdk_code", "page_issue"}
+            or ("page_issue" in keys and (keys != {"page_issue"} or response["error"] != "invalid_page"))
+            or ("sdk_role" in keys and (not isinstance(sdk_role, str) or sdk_role not in {*roles, "logout"}
+                                        or response["error"] not in {
+                                            "source_rejected", "rate_limit", "source_policy_stop", "disconnected",
+                                        }))
+            or ("sdk_code" in keys and ("sdk_role" not in keys or not isinstance(sdk_code, str)
+                                        or sdk_code not in _ETF_SDK_CATEGORY))):
+        return unknown
+    strict, proven, _ = _progress_summary(stderr, plan, query_limit, count, governed=True, reused=reused)
+    last = strict["last_observation"]
+    role = last["role"] if last else None
+    login = count == 0 and stderr == (
+        b"prajna-acquire-progress-v1 resolve_connect 0 0\nprajna-acquire-progress-v1 login 0 0\n"
+    )
+    in_result = {"invalid_page", "response_echo_mismatch", "columns_changed", "invalid_calendar", "no_open_session"}
+    if not (proven or login):
+        return unknown
+    if response["error"] in {"invalid_calendar", "no_open_session"} and (role, count) != ("calendar", 1):
+        return unknown
+    if "page_issue" in keys and (not proven or not _page_issue_matches(response["page_issue"], last, plan["asset"])):
+        return unknown
+    if sdk_role == "logout" and (not proven or response["error"] not in {"rate_limit", "source_policy_stop"}):
+        return unknown
+    if sdk_role is not None and sdk_role not in {role, "logout"}:
+        return unknown
+    coarse = {**unknown, "count_trusted": True}
+    # A stop returned during logout must not be attributed to the preceding data call.
+    if role not in roles or (sdk_role != role and not (sdk_role is None and response["error"] in in_result)):
+        return coarse
+    code = sdk_code if sdk_role == role and _ETF_SDK_CATEGORY.get(sdk_code) == response["error"] else None
+    return {**coarse, "stage": roles[role], "sdk_code": code}
+
+
 def _attempt(request, query_limit):
     plan = request["plan"]
+    reused = request.get("verified_components", {})
     try:
         result = _launch(request)
     except subprocess.TimeoutExpired as exc:
-        progress, _, _ = _progress_summary(exc.stderr, plan, query_limit)
+        progress, _, _ = _progress_summary(exc.stderr, plan, query_limit, reused=reused)
         return "timeout", None, None, progress, False
     header, separator, raw = result.stdout.partition(b"\n")
     if result.returncode or not separator or len(header) > 512 or len(raw) > 32 * 1024 * 1024:
@@ -340,6 +388,14 @@ def _attempt(request, query_limit):
     count = response.get("requests")
     if type(count) is not int or not 0 <= count <= 33:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+    if request.get("etf_diagnostics") is True:
+        # Do not let JSON's last-key-wins conceal a contradictory protocol
+        # decision. Well-formed legacy errors below retain their old policy.
+        etf_pairs = json.loads(header, object_pairs_hook=list)
+        if sum(key == "requests" for key, _ in etf_pairs) != 1:
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
+        if sum(key == "error" for key, _ in etf_pairs) > 1:
+            raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     governed = "data_query_limit" in request
     if governed:
         pairs = json.loads(header, object_pairs_hook=list)
@@ -348,7 +404,7 @@ def _attempt(request, query_limit):
         if len(pairs) != len(response):
             raise AcquisitionRejected(AcquisitionIssue.WORKER_TRANSFER_REJECTED)
     progress, proven, directory_depths = _progress_summary(
-        result.stderr, plan, query_limit, count, governed=governed,
+        result.stderr, plan, query_limit, count, governed=governed, reused=reused,
     )
     if governed and (not directory_depths or (count > 0 and not proven)):
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
@@ -363,6 +419,8 @@ def _attempt(request, query_limit):
             if _page_issue_matches(issue, last, plan["asset"]):
                 progress["page_issue"] = issue
                 progress["failure_site"] = {k: last[k] for k in ("role", "page")}
+        if request.get("etf_diagnostics") is True:
+            progress["etf_failure_site"] = _etf_failure_site(header, result.stderr, plan, query_limit, response, reused)
         broken_stream = (
             error == "disconnected"
             and count <= query_limit
@@ -454,6 +512,12 @@ def _collect_sdk(roots, report, *, probe, shared_budget):
         }
         if report.get("closed_calendar") is True and shared_budget is None:
             request["closed_calendar"] = True
+            if report["plan"]["asset"] == "etf":
+                request["etf_diagnostics"] = True
+        if components := report.get("_verified_components"):
+            if probe or shared_budget is not None or report["plan"]["asset"] != "etf" or len(report["plan"]["codes"]) != 1:
+                raise AcquisitionRejected(AcquisitionIssue.PLAN_REJECTED)
+            request["verified_components"] = components
         if probe:
             try:
                 return _probe(request)

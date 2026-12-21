@@ -8,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -37,8 +38,10 @@ from .upgrade import (
     discovery_upgrade,
     registrations,
     release_directory,
+    runtime_directory,
     safe_directory,
     stage,
+    staged_generation,
 )
 
 DEFAULT_REPOSITORY = "https://github.com/ZombieIce/PrajnaTrade.git"
@@ -86,14 +89,7 @@ def _validate_placement(roots: WorkspaceRoots) -> None:
             raise ValueError(f"Private assets must be outside the platform: {path}")
     if any((parent / ".git").exists() for parent in (roots.data, *roots.data.parents)):
         raise ValueError(f"Shared Data Lake must be outside Git: {roots.data}")
-    generation = roots.environment.parent
-    staged = (
-        generation.parent == roots.state_path.parent / "releases"
-        and re.fullmatch(r"[0-9a-f]{40}-[a-z0-9_]+", generation.name)
-        and roots.platform == generation / "PrajnaTrade"
-        and roots.environment.name == ".venv"
-    )
-    if not staged and roots.environment.resolve() != (roots.root / ".venv").resolve():
+    if staged_generation(roots) is None and roots.environment.resolve() != (roots.root / ".venv").resolve():
         raise ValueError(f"Workspace environment must be {roots.root / '.venv'}")
 
 
@@ -263,12 +259,12 @@ def _previous_owner_references(roots: WorkspaceRoots, *, legacy_hints=False) -> 
                 raise ValueError("Invalid generation roots")
             _validate_placement(current)
         initial = current.environment == roots.root / ".venv"
-        generation = current.environment.parent
+        generation = staged_generation(current)
         if initial:
             if ("previous_state" in state or "previous_state_sha256" in state
                     or current.platform.is_relative_to(releases)):
                 raise ValueError("Invalid initial workspace generation")
-        elif (generation.parent != releases or not generation.name.startswith(revision + "-")):
+        elif (generation is None or generation.parent != releases or not generation.name.startswith(revision + "-")):
             raise ValueError("Invalid workspace generation path")
         if current != roots:
             yield _physical_reference(roots.root, fingerprint)
@@ -421,7 +417,13 @@ def _scan(roots: WorkspaceRoots) -> dict:
 
 def _install(
     roots: WorkspaceRoots, repository: str, revision: str, names: tuple[str, ...], interpreter: str | None,
+    *, extras: list[str] | None = None,
 ) -> tuple[dict, dict]:
+    if extras is None:
+        project = tomllib.loads((roots.platform / "pyproject.toml").read_text(encoding="utf-8"))
+        optional = project["project"].get("optional-dependencies", {})
+        # Older targets without a source extra keep their original installation contract.
+        extras = ["ml4t", "source"] if "source" in optional else ["ml4t"]
     env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(roots.environment)}
     env.pop("VIRTUAL_ENV", None)
     _run(
@@ -432,8 +434,7 @@ def _install(
             "--locked",
             "--no-default-groups",
             "--no-editable",
-            "--extra",
-            "ml4t",
+            *(flag for extra in extras for flag in ("--extra", extra)),
             "--project",
             str(roots.platform),
             "--python",
@@ -453,7 +454,7 @@ def _install(
             "lock_sha256": _hash(roots.platform / "uv.lock"),
             "project_sha256": _hash(roots.platform / "pyproject.toml"),
             "packages": python["packages"],
-            "extras": ["ml4t"],
+            "extras": extras,
             "skills": list(names),
         },
     }
@@ -482,6 +483,10 @@ def initialize(args: argparse.Namespace) -> dict:
             f"Workspace pin mismatch: required={state['revision']}; requested={revision}; "
             "use prajna-setup upgrade to review a version change",
         )
+    # Reinitializing a recorded pin repairs that installation, not its dependency scope.
+    extras = state.get("installation", {}).get("extras", ["ml4t"]) if state else None
+    if state and extras not in (["ml4t"], ["ml4t", "source"]):
+        raise ValueError("Recorded workspace has unsupported installation extras")
     roots.root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not roots.platform.exists():
         _run(
@@ -494,7 +499,7 @@ def initialize(args: argparse.Namespace) -> dict:
     storage = private_storage(roots, repair=True)
     strategies = _scan(roots)
     previous = state
-    state, python = _install(roots, repository, revision, names, args.python)
+    state, python = _install(roots, repository, revision, names, args.python, extras=extras)
     for key in ("previous_state", "previous_state_sha256", "previous_strategies"):
         if key in previous:
             state[key] = previous[key]
@@ -667,41 +672,46 @@ def upgrade(args: argparse.Namespace) -> dict:
         "discovery": discovery_upgrade(roots, changes),
         "preserve": roots.to_json(),
         "new_generation_under": str(release_directory(roots)),
+        "new_runtime_under": str(runtime_directory(roots)),
         "repair_storage": list(map(str, pending)),
         "strategies": strategies,
         "grant_revocation": _grant_revocation_status(roots, state),
     }
     if not args.confirm:
         return receipt
-    staged = stage(roots, args.revision)
-    saved = staged.platform.parent / "previous.json"
-    atomic_write(saved, before)
-    _run(["git", "clone", "--no-local", "--no-checkout", "--", repository, str(staged.platform)],
-         cwd=roots.root)
-    _git(staged.platform, "checkout", "--detach", args.revision)
-    _platform_check(staged, repository, args.revision)
-    _check_sources(staged.platform / ".github/skills", names)
-    new, _ = _install(staged, repository, args.revision, names, args.python)
-    new["previous_state"] = str(saved)
-    new["previous_state_sha256"] = hashlib.sha256(before).hexdigest()
-    if edits:
-        archive = saved.parent / "previous_strategies"
-        for edit in edits:
-            edit.archive(archive)
-        new["previous_strategies"] = receipt["previous_strategies"] = str(archive)
-    _platform_check(staged, repository, args.revision)
-    private_storage(roots, repair=True)
-    _snapshots(roots)
-    after = (json.dumps(new, indent=2, sort_keys=True) + "\n").encode()
-    with workspace_state_lock(roots):
-        if _generation_packet(saved) != before:
-            raise ValueError("Previous setup snapshot changed before activation")
-        activate(roots, staged, changes, before, after, edits)
-    return {
-        **receipt, "status": "ready", "previous_state": str(saved),
-        "roots": staged.to_json(), "python": str(staged.python),
-        "grant_revocation": _grant_revocation_status(staged, new),
-    }
+    with stage(roots, args.revision) as (staged, check_runtime_binding):
+        saved = staged.platform.parent / "previous.json"
+        atomic_write(saved, before)
+        _run(["git", "clone", "--no-local", "--no-checkout", "--", repository, str(staged.platform)],
+             cwd=roots.root)
+        _git(staged.platform, "checkout", "--detach", args.revision)
+        _platform_check(staged, repository, args.revision)
+        _check_sources(staged.platform / ".github/skills", names)
+        check_runtime_binding()
+        new, _ = _install(staged, repository, args.revision, names, args.python)
+        check_runtime_binding(installed=True)
+        new["previous_state"] = str(saved)
+        new["previous_state_sha256"] = hashlib.sha256(before).hexdigest()
+        if edits:
+            archive = saved.parent / "previous_strategies"
+            for edit in edits:
+                edit.archive(archive)
+            new["previous_strategies"] = receipt["previous_strategies"] = str(archive)
+        _platform_check(staged, repository, args.revision)
+        check_runtime_binding(installed=True)
+        private_storage(roots, repair=True)
+        _snapshots(roots)
+        after = (json.dumps(new, indent=2, sort_keys=True) + "\n").encode()
+        with workspace_state_lock(roots):
+            check_runtime_binding(installed=True)
+            if _generation_packet(saved) != before:
+                raise ValueError("Previous setup snapshot changed before activation")
+            activate(roots, staged, changes, before, after, edits)
+        return {
+            **receipt, "status": "ready", "previous_state": str(saved),
+            "roots": staged.to_json(), "python": str(staged.python),
+            "grant_revocation": _grant_revocation_status(staged, new),
+        }
 
 
 def main(argv: list[str] | None = None, *, locate_etf=None) -> int:

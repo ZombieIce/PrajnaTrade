@@ -8,11 +8,8 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_builds import read_build_manifest
 from prajna_core.data.daily_cycles import (
-    CycleProtectionError,
     check_shared_cycle_schedule,
     daily_records,
-    native_cycle_index,
-    native_daily_records,
     protect_legacy_replay,
     protected_sessions,
 )
@@ -29,6 +26,12 @@ from prajna_core.data.etf_research_grants import (
 from prajna_core.data.market_versions import (
     market_lake,
 )
+from prajna_core.data.native_cycle_guard import (
+    PERSONAL_DATASET_CYCLE,
+    native_cycle_index,
+    shared_native_cycle_records,
+)
+from prajna_core.data.native_cycle_guard import CycleProtectionError as CycleProtectionError
 from prajna_core.data.research_cycles import append_cycle
 from prajna_core.market.pit import observed_signal_clock
 from prajna_core.workspace.setup import (
@@ -292,30 +295,9 @@ def _schedule(access, auth, records, protected, *, boundary=None, split=None):
     def eligible(day):
         return {(row["symbol"], row["field"]) for row in admitted(day)}
 
-    marks = {}
     uses_marks = auth["purpose"] == "historical_discovery" and set(selected["fields"]) == _DISCOVERY_FIELDS
-
-    def evidence(day, prior):
-        rows = admitted(day)
-        found = {(row["symbol"], row["field"]) for row in rows}
-        if not uses_marks:
-            return found, {}
-        # No observations beyond the still-candidate prefix. If that prefix
-        # broke, the resulting new warmup would not contain the prior date.
-        if prior is None:
-            marks.clear()
-        terms = share_events(selected["symbols"], [prior, day] if prior else [day],
-                            data_kind=access.grant["data_kind"])
-        events = {e["symbol"]: e for e in terms if e["effective_date"] == day}
-        current = {symbol: {} for symbol in selected["symbols"]}
-        for row in rows:
-            current[row["symbol"]][row["field"]] = row["value_sha256"]
-        issues = {}
-        for symbol, cells in current.items():
-            issue, marks[symbol] = _session_state(cells, events.get(symbol), marks.get(symbol, False))
-            if issue is not None:
-                issues[symbol] = issue
-        return found, issues
+    evidence = native_etf_planning_evidence(admitted, selected["symbols"], access.grant["data_kind"],
+                                           uses_marks=uses_marks)
 
     if boundary is not None and previous is None:
         days, reserved = boundary
@@ -351,7 +333,33 @@ def _assessment(access, selected, allowed):
     return admitted, gaps
 
 
-def _coverage(selected, admitted, days, data_kind):
+def native_etf_planning_evidence(admitted, symbols, data_kind, *, uses_marks=True):
+    """Compose calendar anchor evidence solely from the authorized prefix facts."""
+    marks = {}
+
+    def evidence(day, prior):
+        rows = admitted(day)
+        found = {(row["symbol"], row["field"]) for row in rows}
+        if not uses_marks:
+            return found, {}
+        if prior is None:
+            marks.clear()
+        terms = share_events(symbols, [prior, day] if prior else [day], data_kind=data_kind)
+        events = {e["symbol"]: e for e in terms if e["effective_date"] == day}
+        current = {symbol: {} for symbol in symbols}
+        for row in rows:
+            current[row["symbol"]][row["field"]] = row["value_sha256"]
+        issues = {}
+        for symbol, cells in current.items():
+            issue, marks[symbol] = _session_state(cells, events.get(symbol), marks.get(symbol, False))
+            if issue is not None:
+                issues[symbol] = issue
+        return found, issues
+
+    return evidence
+
+
+def native_etf_coverage(selected, admitted, days, data_kind):
     """Only count already admitted fields. This is not a claim of tradability."""
     present = {s: {f: {} for f in selected["fields"]} for s in selected["symbols"]}
     for row in admitted:
@@ -384,7 +392,7 @@ def _projection_plan(access, authorization, schedule, *, coverage=None):
     access.eligible_objects(admitted)  # Prove physical closure without opening any object.
     if coverage is not None:
         # Operator-only summary; do not change any prior frozen identity.
-        coverage.update(_coverage(selected, admitted, days, access.grant["data_kind"]))
+        coverage.update(native_etf_coverage(selected, admitted, days, access.grant["data_kind"]))
     return {
         "scope": _PROJECTION, "data_kind": access.grant["data_kind"], "authorization": authorization,
         "frozen_id": digest({key: schedule[key] for key in ("warmup", "development", "validation")}
@@ -488,9 +496,10 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
     lake = market_lake(access.roots.data)
     with legacy_v1.writer_lock(lake), research_grant_lock(access.roots):
         access.checkpoint()
-        records = native_daily_records(lake, before_read=access.checkpoint)
+        shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
+        records = [r for r in shared if r.get("scope") != PERSONAL_DATASET_CYCLE]
         legacy = daily_records(lake)
-        protected = protected_sessions(records + legacy)
+        protected = protected_sessions(shared + legacy)
         # A different run name must not manufacture an alias or another split.
         # Reuse only a Build on this exact grant, selection and source.
         same = next((r for r in records if r["name"] == name
@@ -529,10 +538,10 @@ def preview_native_etf_cycle(access, name, selected, warmup, inherit_cycle=None,
         if confirm_cut and len(schedule["development"]) < 2:
             access.checkpoint()
             return {"status": "partial", "reason": "insufficient_discovery_after_warmup"}, access.checkpoint
-        _protect_new(access.roots.data, schedule, records, legacy)
+        _protect_new(access.roots.data, schedule, shared, legacy)
         document = _projection_plan(access, auth, schedule, coverage=coverage)
         confirmation = ({"preview_id": _cut_confirmation(name, auth, split, document,
-                                                          records[-1]["cycle_id"] if records else None)}
+                                                          shared[-1]["cycle_id"] if shared else None)}
                         if confirm_cut else {})
         # The actual overlap guard above still runs. Speculative cut choices
         # do not receive an inventory of prior protected usage.
@@ -564,9 +573,10 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
     with legacy_v1.writer_lock(lake), research_grant_lock(roots), workspace_state_lock(roots):
         access.checkpoint()
         directory = native_cycle_index(lake)
-        records = native_daily_records(lake, before_read=access.checkpoint)
+        shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
+        records = [r for r in shared if r.get("scope") != PERSONAL_DATASET_CYCLE]
         legacy = daily_records(lake)
-        protected = protected_sessions(records + legacy)
+        protected = protected_sessions(shared + legacy)
         same_name = next((r for r in records if r["name"] == args.name
                           and r["authorization"]["workspace_ref"] == auth["workspace_ref"]), None)
         if same_name is not None and same_name["authorization"] != auth:
@@ -593,7 +603,7 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
                 access.checkpoint()
                 return _cycle_report(alias | summary)
             schedule = {key: alias[key] for key in ("warmup", "development", "validation")}
-            _protect_new(roots.data, schedule, records, legacy)
+            _protect_new(roots.data, schedule, shared, legacy)
         else:
             access, auth, schedule, _ = _new_cycle_plan(
                 access, auth, records, protected, allow_renewal=reuse_alias, renew_from=renew_from, split=split,
@@ -605,14 +615,14 @@ def freeze_native_etf_cycle(roots, args, selection, *, reuse_alias=False, inheri
                 access.checkpoint()
                 return {"scope": NATIVE_CYCLE, "data_kind": access.grant["data_kind"], "status": "partial",
                         "reason": "insufficient_discovery_after_warmup"}
-            _protect_new(roots.data, schedule, records, legacy)
+            _protect_new(roots.data, schedule, shared, legacy)
             document = _projection_plan(access, auth, schedule)
-        previous_cycle_id = records[-1]["cycle_id"] if records else None
+        previous_cycle_id = shared[-1]["cycle_id"] if shared else None
         if split and _cut_confirmation(args.name, auth, split, document, previous_cycle_id) != preview_id:
             raise ResearchBuildError("ETF cut changed before publication; preview again")
         snapshot = digest(document)
         overlap = _overlap(roots, records, auth, access.grant["data_kind"], schedule["validation"])
-        record = append_cycle(directory, records, {
+        record = append_cycle(directory, shared, {
             **{key: schedule[key] for key in ("warmup", "development", "validation")},
             "scope": NATIVE_CYCLE, "status": "recorded", "name": args.name, "data_kind": access.grant["data_kind"],
             "authorization": auth, "dev_snapshot_id": snapshot, "frozen_id": document["frozen_id"],
@@ -697,7 +707,8 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
     # verified bounds. Individual owner/source liveness is checked per open.
     with legacy_v1.writer_lock(lake), research_grant_lock(roots):
         access.checkpoint()
-        records = native_daily_records(lake, before_read=access.checkpoint)
+        shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
+        records = [r for r in shared if r.get("scope") != PERSONAL_DATASET_CYCLE]
         record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
                        and r["authorization"]["grant_id"] == access.key), None)
@@ -710,7 +721,7 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
                                   auth.get("inherit_cycle")):
             raise ResearchBuildError("ETF cycle authorization no longer matches its Build")
         days = record["warmup"] + record["development"]
-        protected = protected_sessions(records + daily_records(lake))
+        protected = protected_sessions(shared + daily_records(lake))
         _protect(days, protected)
         if portfolio:
             _require_boundary_source(access, auth, records[:records.index(record)], reopening=True)

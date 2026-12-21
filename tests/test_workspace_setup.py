@@ -695,6 +695,128 @@ def publish_skills(platform, *names, historical=False):
     return repository, revision.strip(), env
 
 
+def publish_source_extra(platform):
+    repository, _, env = platform
+    wheelhouse = repository.parent / "source-wheelhouse"
+    wheelhouse.mkdir()
+    metadata = "baostock-0.9.4.dist-info/"
+    # This inert wheel exercises uv's locked extras selection with no provider code or network.
+    files = {
+        "baostock/__init__.py": "",
+        metadata + "METADATA": "Metadata-Version: 2.3\nName: baostock\nVersion: 0.9.4\n",
+        metadata + "WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    with ZipFile(wheelhouse / "baostock-0.9.4-py3-none-any.whl", "w") as wheel:
+        for path, data in files.items():
+            wheel.writestr(path, data)
+        wheel.writestr(metadata + "RECORD", "".join(f"{path},,\n" for path in (*files, metadata + "RECORD")))
+    project = repository / "pyproject.toml"
+    project.write_text(project.read_text() + 'source = ["baostock==0.9.4"]\n')
+    env = {**env, "UV_NO_INDEX": "1", "UV_FIND_LINKS": str(wheelhouse)}
+    subprocess.run(["uv", "--no-config", "lock", "--python", sys.executable],
+                   cwd=repository, env=env, check=True)
+    return publish_skills((repository, None, env), "prajna-validation", "prajna-shadow")
+
+
+def check_source_install(receipt, dependencies):
+    assert dependencies["extras"] == ["ml4t", "source"]
+    assert receipt["packages"]["baostock"] == "0.9.4"
+    result = subprocess.run(
+        [receipt["executable"], "-I", "-c", 'import baostock; from importlib.metadata import version; print(version("baostock"))'],
+        check=True, capture_output=True, text=True,
+    )
+    assert result.stdout.strip() == "0.9.4"
+
+
+def test_managed_init_installs_and_records_the_locked_source_extra(tmp_path, platform):
+    release = publish_source_extra(platform)
+    workspace = tmp_path / "research"
+    result = initialize(workspace, release)
+    assert result.returncode == 0, result.stdout
+    setup = json.loads(result.stdout)
+    check_source_install(setup["python"], setup["dependencies"])
+    checked = command("verify", "--workspace", workspace, env=release[2])
+    assert checked.returncode == 0, checked.stdout
+    checks = json.loads(checked.stdout)["checks"]
+    check_source_install(checks["python"], checks["dependencies"])
+
+
+def test_same_revision_init_preserves_a_legacy_environment_on_a_source_capable_pin(tmp_path, platform):
+    release = publish_source_extra(platform)
+    workspace = tmp_path / "research"
+    original = initialize(workspace, release)
+    assert original.returncode == 0, original.stdout
+    initial = json.loads(original.stdout)
+    env = {**release[2], "UV_PROJECT_ENVIRONMENT": str(workspace / ".venv")}
+    checkout = workspace / "PrajnaTrade"
+    # Reproduce the historical setup receipt and its matching locked runtime.
+    subprocess.run(
+        ["uv", "--no-config", "sync", "--locked", "--no-default-groups", "--no-editable", "--extra", "ml4t",
+         "--python", sys.executable],
+        cwd=checkout, env=env, check=True,
+    )
+    state = workspace / ".prajna/workspace.json"
+    legacy = json.loads(state.read_text())
+    legacy["installation"]["extras"] = ["ml4t"]
+    legacy["installation"]["packages"].pop("baostock")
+    state.write_text(json.dumps(legacy, indent=2, sort_keys=True) + "\n")
+    before = state.read_bytes()
+    repeated = command("init", "--workspace", workspace, env=release[2])
+    assert repeated.returncode == 0, repeated.stdout
+    updated = json.loads(repeated.stdout)
+    assert updated["python"]["prefix"] == initial["python"]["prefix"]
+    assert updated["dependencies"]["extras"] == ["ml4t"]
+    assert "baostock" not in updated["python"]["packages"]
+    assert state.read_bytes() == before
+
+
+def test_invalid_recorded_extras_stop_init_before_restoring_a_missing_checkout(tmp_path, platform):
+    workspace = tmp_path / "research"
+    state = workspace / ".prajna/workspace.json"
+    state.parent.mkdir(parents=True)
+    prior = {
+        "schema_version": 1,
+        "repository": str(platform[0]),
+        "revision": platform[1],
+        "roots": {k: str(workspace / leaf) for k, leaf in {
+            "platform": "PrajnaTrade", "strategies": "PrajnaStrategies",
+            "data": "PrajnaData", "environment": ".venv",
+        }.items()},
+        "installation": {"extras": ["ml4t", "test"]},
+    }
+    state.write_text(json.dumps(prior))
+    before = state.read_bytes()
+    rejected = command("init", "--workspace", workspace, env=platform[2])
+    assert rejected.returncode != 0
+    assert "unsupported installation extras" in json.loads(rejected.stdout)["error"]
+    assert state.read_bytes() == before
+    assert set(workspace.rglob("*")) == {state.parent, state}
+
+
+def test_managed_upgrade_adds_source_to_active_generation_and_preserves_legacy(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    state = workspace / ".prajna/workspace.json"
+    previous = state.read_bytes()
+    legacy = json.loads(previous)
+    assert legacy["installation"]["extras"] == ["ml4t"]
+    assert "baostock" not in legacy["installation"]["packages"]
+    release = publish_source_extra(platform)
+    upgrade = ("upgrade", "--workspace", workspace, "--revision", release[1])
+    preview = command(*upgrade, env=release[2])
+    assert preview.returncode == 0 and json.loads(preview.stdout)["status"] == "preview"
+    assert state.read_bytes() == previous
+    activated = command(*upgrade, "--confirm", env=release[2])
+    assert activated.returncode == 0, activated.stdout
+    receipt = json.loads(activated.stdout)
+    assert Path(receipt["previous_state"]).read_bytes() == previous
+    assert receipt["roots"]["environment"] != legacy["roots"]["environment"]
+    checked = command("verify", "--workspace", workspace, env=release[2])
+    assert checked.returncode == 0, checked.stdout
+    checks = json.loads(checked.stdout)["checks"]
+    check_source_install(checks["python"], checks["dependencies"])
+
+
 def test_workspace_only_registers_v2_skills_and_retro_is_opt_in(tmp_path, platform):
     release = publish_skills(platform, "prajna-validation", "prajna-shadow", "prajnatrade-research", "other")
     expected = {"prajna-factor", "prajna-universe", "prajna-define", "prajna-discovery", "prajna-data", "prajna-validation", "prajna-shadow"}
@@ -745,6 +867,8 @@ def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_resea
     assert all(link.is_symlink() for link in old_links)
     assert managed.is_symlink() and state.read_bytes() == before[state]
     assert not (workspace / ".prajna/releases").exists()
+    assert plan["new_runtime_under"] == str(workspace / ".prajna-runtimes")
+    assert not (workspace / ".prajna-runtimes").exists()
     result = command(*args, "--confirm", cwd=workspace, env=release[2])
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)
@@ -757,6 +881,16 @@ def test_upgrade_previews_and_retains_old_runtime_and_only_removes_managed_resea
     assert new["revision"] == release[1]
     for name in ("platform", "environment"):
         assert new["roots"][name] != legacy["roots"][name]
+    environment = Path(new["roots"]["environment"])
+    checkout = Path(new["roots"]["platform"])
+    assert environment == workspace / ".prajna-runtimes" / checkout.parent.name / ".venv"
+    assert Path(receipt["previous_state"]) == checkout.parent / "previous.json"
+    paths = subprocess.check_output(
+        [environment / "bin/python", "-I", "-c", 'import json,sysconfig; print(json.dumps(sysconfig.get_paths()))'],
+        text=True,
+    )
+    assert all(not Path(json.loads(paths)[kind]).is_relative_to(workspace / ".prajna")
+               for kind in ("stdlib", "platstdlib", "purelib", "platlib"))
     for pin in (legacy, new):
         executable = Path(pin["roots"]["environment"]) / "bin/synthetic-operator"
         clean = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
@@ -891,14 +1025,142 @@ def test_partial_legacy_retro_registration_is_restored_consistently(tmp_path, pl
     assert command("verify", cwd=workspace, env=release[2]).returncode == 0
 
 
-def test_release_staging_cannot_overlap_a_custom_private_root(tmp_path, platform):
+@pytest.mark.parametrize(("option", "relative"), [
+    ("--strategies-root", ".prajna/releases"),
+    ("--strategies-root", ".prajna-runtimes"),
+    ("--data-root", ".prajna-runtimes/PrajnaData"),
+])
+def test_release_staging_cannot_overlap_a_custom_private_root(tmp_path, platform, option, relative):
     workspace = tmp_path / "research"
-    assert initialize(workspace, platform, "--strategies-root", ".prajna/releases").returncode == 0
-    private = workspace / ".prajna/releases"
+    assert initialize(workspace, platform, option, relative).returncode == 0
+    private = workspace / relative
+    before = set(private.rglob("*"))
+    metadata = workspace / ".prajna/workspace.json"
+    original = metadata.read_bytes()
     release = publish_skills(platform, "prajna-validation", "prajna-shadow")
     result = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
     assert result.returncode == 1 and str(private) in json.loads(result.stdout)["error"]
-    assert not list(private.iterdir())
+    assert set(private.rglob("*")) == before and metadata.read_bytes() == original
+
+
+def test_upgrade_rejects_runtime_directory_alias_before_staging(tmp_path, platform):
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    runtime = workspace / ".prajna-runtimes"
+    data = workspace / "PrajnaData"
+    runtime.symlink_to(data, target_is_directory=True)
+    original = (workspace / ".prajna/workspace.json").read_bytes()
+    before = set(data.rglob("*"))
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    refusal = command("upgrade", "--revision", release[1], "--confirm", cwd=workspace, env=release[2])
+    assert refusal.returncode == 1 and str(runtime) in json.loads(refusal.stdout)["error"]
+    assert (workspace / ".prajna/workspace.json").read_bytes() == original and set(data.rglob("*")) == before
+    assert not (workspace / ".prajna/releases").exists() and runtime.readlink() == data
+
+
+@pytest.mark.parametrize("when", ["install", "activate", "installed_alias"])
+def test_upgrade_refuses_a_stale_runtime_binding_before_next_write(tmp_path, platform, capsys, monkeypatch, when):
+    from prajna_core.workspace import setup
+
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    release = publish_skills(platform, "prajna-validation", "prajna-shadow")
+    for key in ("UV_OFFLINE", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"):
+        monkeypatch.setenv(key, release[2][key])
+    state = workspace / ".prajna/workspace.json"
+    original = state.read_bytes()
+    links = {path: path.readlink() for path in workspace.glob(".*/skills/*")}
+    runtimes = workspace / ".prajna-runtimes"
+    checkout_checks, snapshots = setup._check_sources, setup._snapshots
+    replaced = []
+
+    def replace_empty_directory():
+        path = next(runtimes.iterdir()) if when == "install" else runtimes
+        retired = workspace / "unbound-test-directory"
+        path.rename(retired)
+        path.mkdir(mode=0o700)
+        replaced.append((path, retired))
+
+    def before_install(*args):
+        checkout_checks(*args)
+        replace_empty_directory()
+
+    def before_activation(roots):
+        report = snapshots(roots)
+        if when == "installed_alias":
+            environment = next(runtimes.iterdir()) / ".venv"
+            retained = environment.parent / "retained-test-environment"
+            environment.rename(retained)
+            environment.symlink_to(workspace / ".venv", target_is_directory=True)
+            replaced.append((environment, retained))
+        else:
+            replace_empty_directory()
+        return report
+
+    monkeypatch.setattr(setup, "_check_sources" if when == "install" else "_snapshots",
+                        before_install if when == "install" else before_activation)
+    rc = setup.main(["upgrade", "--workspace", str(workspace), "--revision", release[1], "--confirm"])
+    error = json.loads(capsys.readouterr().out)
+    expected = ("Managed Python environment must be a direct owner-managed directory" if when == "installed_alias"
+                else "Managed runtime directory changed during upgrade")
+    assert rc != 0 and expected in error["error"]
+    fresh, retired = replaced[0]
+    if when == "installed_alias":
+        assert fresh.is_symlink() and (retired / "bin/python").is_file()
+    else:
+        assert list(fresh.iterdir()) == []
+        if when == "install":
+            assert list(retired.iterdir()) == []
+        else:
+            assert any((entry / ".venv/bin/python").is_file() for entry in retired.iterdir())
+    assert state.read_bytes() == original
+    assert {path: path.readlink() for path in workspace.glob(".*/skills/*")} == links
+
+
+def test_upgrade_from_colocated_runtime_preserves_verified_lineage_and_locator(tmp_path, platform, capsys, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from tempfile import mkdtemp
+
+    from prajna_core.workspace import etf_locator, setup
+    from prajna_core.workspace.roots import resolve_workspace
+    from prajna_core.workspace.upgrade import release_directory
+
+    workspace = tmp_path / "research"
+    assert initialize(workspace, platform).returncode == 0
+    legacy = publish_skills(platform, "prajna-validation", "prajna-shadow")
+
+    @contextmanager
+    def colocated_stage(roots, revision):
+        releases = release_directory(roots)
+        releases.mkdir(mode=0o700)
+        generation = Path(mkdtemp(prefix=f"{revision}-", dir=releases))
+        yield replace(roots, platform=generation / "PrajnaTrade", environment=generation / ".venv"), lambda **_: None
+
+    with monkeypatch.context() as old_runner:
+        for key in ("UV_OFFLINE", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR"):
+            old_runner.setenv(key, legacy[2][key])
+        old_runner.setattr(setup, "stage", colocated_stage)
+        assert setup.main(["upgrade", "--workspace", str(workspace), "--revision", legacy[1], "--confirm"]) == 0
+    capsys.readouterr()
+    old = resolve_workspace(workspace)
+    old_owner = setup.owner_workspace_reference(old)
+    old_state = old.state_path.read_bytes()
+    assert old.environment == old.platform.parent / ".venv" and old.python.is_file()
+
+    target = publish_skills(legacy)
+    changed = command("upgrade", "--workspace", workspace, "--revision", target[1], "--confirm", env=target[2])
+    assert changed.returncode == 0, changed.stdout
+    receipt = json.loads(changed.stdout)
+    new = resolve_workspace(workspace)
+    assert new.environment == workspace / ".prajna-runtimes" / new.platform.parent.name / ".venv"
+    assert Path(receipt["previous_state"]).read_bytes() == old_state
+    assert old_owner in setup.previous_overlap_owners(new) and old.python.is_file()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PRAJNA_WORKSPACE_DIR", raising=False)
+    monkeypatch.delenv("PRAJNA_ETF_WORKSPACES_DIR", raising=False)
+    monkeypatch.setattr(sys, "prefix", str(new.environment))
+    assert etf_locator._locations() == [workspace]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="requires ordinary directory write permissions")
@@ -911,12 +1173,15 @@ def test_second_client_failure_rolls_back_first_client_and_same_revision_can_ret
     previous = state.read_bytes()
     links = {path: path.readlink() for path in workspace.glob(".*/skills/*")}
     directory = workspace / ".github/skills"
+    old_runtime = workspace / ".venv/bin/python"
+    assert old_runtime.is_file()
     directory.chmod(0o500)
     try:
         result = command(*arguments, cwd=workspace, env=release[2])
         assert result.returncode == 1 and str(directory) in json.loads(result.stdout)["error"]
         assert state.read_bytes() == previous
         assert {path: path.readlink() for path in workspace.glob(".*/skills/*")} == links
+        assert old_runtime.is_file()
     finally:
         directory.chmod(0o700)
     assert command("verify", cwd=workspace, env=release[2]).returncode == 0

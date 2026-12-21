@@ -47,12 +47,14 @@ def add_options(command, once):
         mode.add_argument("--" + name, dest="mode", action="store_const", const=name)
     command.add_argument("--personal-research", action="store_true",
                          help="Confirm permitted local private use of BaoStock result tables for this request")
+    command.add_argument("--dataset", action=once, metavar="NAME",
+                         help="Pin source evidence for a named new Discovery dataset in a fresh managed workspace")
     command.add_argument("--version", action=once, help="Exact published ETF history (offline only)")
     command.add_argument("--replay-precision", action=once, metavar="ORIGINAL_VERSION",
                          help="Offline: publish a precision successor from retained SDK results only")
 
 
-def _capture(roots, part, *, offline=False):
+def _capture(roots, part, *, offline=False, batch=None):
     args = Namespace(mode="preview", asset="etf", profile="minimal", market=None,
                      synthetic_sdk=None, synthetic_sha256=None, archive_reference=None,
                      confirm_private_archive=None, closed_calendar=True, **part)
@@ -60,7 +62,7 @@ def _capture(roots, part, *, offline=False):
     args.mode = "offline" if offline else "execute"
     args.archive_reference = PERSONAL_ARCHIVE
     args.confirm_private_archive = preview["plan_id"]
-    return acquire_daily(roots, args, personal_history=True)
+    return acquire_daily(roots, args, personal_history=True, batch=batch)
 
 
 def _view_coverage(values, physical, logical, sessions):
@@ -121,12 +123,29 @@ def _summary(report, release):
 
 def history(roots, args):
     try:
-        return _history(roots, args)
+        if getattr(args, "dataset", None) is None:
+            return _history(roots, args)
+
+        from prajna_core.data.etf_personal_dataset import (
+            DatasetIntakeError,
+            begin_dataset_intake,
+            record_dataset_source,
+            verify_named_dataset_intake,
+        )
+
+        try:
+            request = begin_dataset_intake(roots, args, symbols=FUNDS if args.symbols is None else args.symbols)
+            report = _history(roots, args, before_sync=lambda: verify_named_dataset_intake(request))
+            if report["status"] in {"recorded", "completed"} and report.get("etf_handoff_version"):
+                report["dataset_source"] = record_dataset_source(request, report["etf_handoff_version"])
+            return report
+        except DatasetIntakeError as exc:
+            raise HistoryError(str(exc)) from None
     except UnsafeETFDateView as exc:
         raise HistoryError(str(exc)) from None
 
 
-def _history(roots, args):
+def _history(roots, args, *, before_sync=None):
     replay = getattr(args, "replay_precision", None)
     if replay is not None:
         if args.mode != "offline" or args.version is not None:
@@ -151,6 +170,8 @@ def _history(roots, args):
     lock = open_existing_directory(market_lake(roots.data, create=args.mode == "execute"))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if before_sync is not None:
+            before_sync()
         if replay is not None:
             return _replay_precision(roots, interval, replay, symbols)
         return _sync(roots, args, interval, symbols)
@@ -331,6 +352,23 @@ def _history_report(interval, symbols):
     }
 
 
+def _interrupted_history(report, result, completed, missing):
+    isolated = result.get("coverage", {}).get("quarantined", [])
+    reason = result.get("reason", "incomplete_provider_response")
+    if isolated and result.get("etf_failure_stage") != "archive":
+        reason = "amount_volume_inconsistent"
+    attempts = result.get("source_progress") or ()
+    site = attempts[-1].get("etf_failure_site", {}) if attempts else {}
+    paused = result["status"] == "paused"
+    retryability = ("wait_for_operator" if paused else "bounded_transport_policy"
+                    if reason in {"timeout", "disconnected"} else "not_automatic")
+    stage = result.get("etf_failure_stage")
+    failure = {"stage": stage or site.get("stage", "unknown"), "category": reason,
+               "sdk_code": None if stage else site.get("sdk_code"), "retryability": retryability}
+    return {**report, "status": "partial", "reason": reason, "paused": paused, "failure": failure,
+            "quarantined": isolated, "completed_intervals": completed, "missing_intervals": missing}
+
+
 def _replay_precision(roots, interval, predecessor, symbols):
     prior = _read_release(roots, interval, predecessor, symbols)
     plan = prior["plan"]
@@ -386,8 +424,15 @@ def _sync(roots, args, interval, symbols):
     if args.mode == "offline":
         return {**report, "status": "partial", "reason": "missing_history" if missing else "pending_publication"}
     refs = list(versions.values())
+    completed = [{"start": max(start, interval.start), "end": min(end, interval.end), "symbols": [code]}
+                 for code, start, end in sorted(versions)]
     if refs and missing:
         preflight_personal_shards(roots, refs, interval.start, interval.end, symbols=symbols)
+    batch = None
+    if getattr(args, "dataset", None) is not None:
+        from prajna_core.data.etf_history_components import ETFHistoryBatch
+
+        batch = ETFHistoryBatch(roots.data)
     for index, part in enumerate(missing):
         code, = part["symbols"]
         if code in listings and part["end"] < listings[code]:
@@ -396,25 +441,36 @@ def _sync(roots, args, interval, symbols):
             part = {**part, "start": max(part["start"], listings[code])}
         if any(span.start <= part["start"] and span.end >= part["end"] for span in closed.values()):
             continue
-        result = _capture(roots, part)
-        counts = (report["requests"], result["requests"])
+        result = _capture(roots, part, **({"batch": batch} if batch is not None else {}))
+        trusted = all(p.get("etf_failure_site", {}).get("count_trusted", True)
+                      for p in result.get("source_progress", ()))
+        requests = result["requests"] if trusted else None
+        counts = (report["requests"], requests)
         report["requests"] = None if None in counts else sum(counts)
-        if result["requests"] != 0:
-            report["transfers"].append({**part, "requests": result["requests"], "attempts": result.get("attempts"),
+        if requests != 0:
+            report["transfers"].append({**part, "requests": requests, "attempts": result.get("attempts"),
                                         "rows": result.get("coverage", {}).get("upstream_daily_rows")})
         if "calendar_receipt" in result:
             key = result["calendar_receipt"]
-            closed[key] = verified_closed_interval(roots, key)
+            try:
+                closed[key] = verified_closed_interval(roots, key)
+            except (ValueError, OSError):
+                return _interrupted_history(report, {**result, "reason": "archive_rejected",
+                                                     "etf_failure_stage": "archive"}, completed, missing[index:])
             continue
         if result["status"] != "recorded":
-            isolated = result.get("coverage", {}).get("quarantined", [])
-            reason = "amount_volume_inconsistent" if isolated else result.get("reason", "incomplete_provider_response")
-            return {**report, "status": "partial", "reason": reason, "quarantined": isolated,
-                    "missing_intervals": missing[index:]}
+            return _interrupted_history(report, result, completed, missing[index:])
+        if batch is not None:
+            try:
+                batch.remember(result, warm=index + 1 < len(missing))
+            except (ValueError, OSError, TypeError, KeyError):
+                return _interrupted_history(report, {**result, "reason": "archive_rejected",
+                                                     "etf_failure_stage": "archive"}, completed, missing[index:])
         listing = result["coverage"]["personal_daily"]["listings"][code]
         if listings.setdefault(code, listing) != listing:
             raise HistoryError("Provider changed ETF listing dates; retain original history")
         refs.append({k: result[k] for k in ("version_id", "receipt_id", "field_evidence_id")})
+        completed.append(part)
     if not refs:
         return {**report, "status": "partial", "reason": "no_open_session", "missing_intervals": []}
     return _summary(report, publish_personal_history(roots, refs, interval.start, interval.end, closed, symbols=symbols))

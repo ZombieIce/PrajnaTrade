@@ -21,6 +21,7 @@ from prajna_core.data.etf_field_evidence import (
     synthetic_field_cells,
     synthetic_field_scope,
 )
+from prajna_core.data.etf_personal_fixture import fixture_capture, is_fixture_plan
 from prajna_core.data.pack_snapshot import snapshot_summary
 
 COLUMNS = {
@@ -200,13 +201,14 @@ def _without_halt_prices(candidate, rows, empty_halts):
     return len(placeholders), unknown
 
 
-def _check_successful_requests(plan, tables, calendar, requests):
+def _check_successful_requests(plan, tables, calendar, requests, reused):
     open_sessions = sum(bool(exchanges) for exchanges in calendar.values())
     if not open_sessions:
         raise AcquisitionRejected(AcquisitionIssue.WORKER_COUNT_INVALID)
     if plan["asset"] == "etf":
         directory_calls = len(plan["codes"])
-        expected = 1 + 2 * directory_calls  # Calendar and identity/history per fund.
+        directory_calls -= ("directory" in reused)
+        expected = 1 + directory_calls + len(plan["codes"]) - ("calendar" in reused)
     else:
         # The pinned SDK continues every full 2,000-row directory page,
         # even when the following terminal page is empty (at most 16 pages).
@@ -275,9 +277,14 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
                   personal=False, precision=False):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     has_evidence = isinstance(tables, dict) and "field_evidence" in tables
-    if has_evidence and not synthetic_field_scope(plan):
+    if has_evidence and not (synthetic_field_scope(plan) or (is_fixture_plan(plan) and capture == fixture_capture())):
         raise ValueError("Field claims are supported only by a native fixed-basket synthetic capture")
     evidence = tables.pop("field_evidence") if has_evidence else None
+    reused = {}
+    if isinstance(tables, dict) and "reused_components" in tables:
+        if not personal:
+            raise ValueError("Unexpected ETF batch response proof")
+        reused = tables.pop("reused_components")
     require_columns(tables, {"calendar", "directory", "bars"}, "capture")
     calendar = _calendar(tables["calendar"], plan["interval"])
     candidate = {
@@ -298,12 +305,12 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
             upstream = _funds(plan, tables, candidate)
             if personal:
                 isolated, warnings = isolate_etf_amount_conflicts(
-                    candidate, precision=precision and personal_field_scope(plan, PERSONAL_ARCHIVE),
+                    candidate, precision=personal_field_scope(plan, PERSONAL_ARCHIVE) and precision,
                 )
         else:
             upstream = _board(plan, tables, candidate, empty_halts)
         directory_calls = (
-            _check_successful_requests(plan, tables, calendar, successful_requests)
+            _check_successful_requests(plan, tables, calendar, successful_requests, reused)
             if successful_requests is not None else None
         )
         rows = transient_daily_rows(candidate, precision_warnings=warnings)

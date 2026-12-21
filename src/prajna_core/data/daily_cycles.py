@@ -20,6 +20,8 @@ from prajna_core.data.market_versions import (
     market_lake,
     read_daily_version_header,
 )
+from prajna_core.data.native_cycle_guard import CycleProtectionError as CycleProtectionError
+from prajna_core.data.native_cycle_guard import shared_native_cycle_records
 from prajna_core.data.research_cycles import append_cycle, read_cycle_index, validation_overlap
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 from prajna_core.workspace.upgrade import safe_directory
@@ -35,22 +37,8 @@ def daily_records(lake: Path) -> list[dict]:
     return read_cycle_index(_index(lake))
 
 
-def native_cycle_index(lake: Path) -> Path:
-    directory = _index(lake) / "native-etf"
-    safe_directory(directory)
-    return directory
-
-
-def native_daily_records(lake: Path, *, before_read=None) -> list[dict]:
-    return read_cycle_index(native_cycle_index(lake), before_read=before_read)
-
-
 def protected_sessions(records):
     return {day for record in records for day in record["validation"]}
-
-
-class CycleProtectionError(ValueError):
-    """A new declaration or payload access would break the shared frozen boundary."""
 
 
 def check_shared_cycle_schedule(schedule, prior):
@@ -117,7 +105,7 @@ def freeze_daily_cycle(data_root: Path, name: str, build_id: str, *, warmup=0,
     with legacy_v1.writer_lock(lake):
         directory = _index(lake)
         records = read_cycle_index(directory)
-        native = native_daily_records(lake)
+        native = shared_native_cycle_records(lake)
         build = read_build_manifest(data_root, build_id)
         selected = daily_selection(build, **selection)
         guard_legacy_read(data_root, build, protected_sessions(native))
