@@ -6,6 +6,7 @@ from prajna_core.contracts.schema import canonical_json
 from prajna_core.data import etf_research_reports as reports
 from prajna_core.data.etf_cross_basket import compare_baskets, render_cross_baskets
 from prajna_core.data.etf_research_grants import PORTFOLIO_DISCOVERY_FIELDS
+from prajna_core.data.etf_scoring_window import receipt_sessions
 
 
 def personal_view_inputs(view):
@@ -40,16 +41,18 @@ def _dataset_pairs(args):
     return pairs
 
 
-def _restore(roots, view, meta, selection, binding, run):
+def restore_personal_trial(roots, view, meta, selection, binding, run):
+    """Reopen a sealed run under its own live dataset and verify its actual scoring window."""
     path = reports.personal_trial_path(roots, meta["cycle_id"], run, **{
         key: binding[key] for key in ("dataset_id", "frozen_id", "snapshot")
     })
     row = reports.restore(path, binding, view.checkpoint)
     expected = {k: meta[k] for k in ("dataset_id", "cycle_id", "frozen_id", "build_id", "version_id",
-                                       "dev_snapshot_id", "data_kind", "warmup", "dev_calendar")}
-    expected.update(dataset=meta["dataset_name"], symbols=selection["symbols"], run_name=run,
+                                       "dev_snapshot_id", "data_kind")}
+    warm, dev = receipt_sessions(meta["warmup"], meta["dev_calendar"], row)
+    expected.update(warmup=warm, dev_calendar=dev, dataset=meta["dataset_name"], symbols=selection["symbols"], run_name=run,
                     frozen_warmup=meta["warmup"], frozen_development=meta["dev_calendar"],
-                    development=meta["dev_calendar"], score_start=meta["dev_calendar"][0])
+                    development=dev, score_start=dev[0])
     if any(row.get(k) != v for k, v in expected.items()):
         raise reports.IncompatibleTrials("ETF trial no longer matches its verified named dataset or scoring dates.")
     return row
@@ -81,7 +84,7 @@ def print_personal_comparison(roots, args):
         origins = {meta["origin_cycle"] for meta, _, _ in inputs.values()}
         if len(origins) != 1 or not all(origins):
             raise reports.IncompatibleTrials("The named datasets do not share one verified frozen boundary.")
-        rows = [_restore(roots, views[name], *inputs[name], run) for name, run in pairs]
+        rows = [restore_personal_trial(roots, views[name], *inputs[name], run) for name, run in pairs]
         frequency = _shared_frequency(rows)
         result = compare_baskets(rows)
         result.update(rebalance_frequency=frequency, window_accounting="carry_forward_saved_nav_no_reset")

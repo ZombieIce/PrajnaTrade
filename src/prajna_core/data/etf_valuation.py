@@ -163,12 +163,21 @@ def _status(row, cutoff, modeled):
     return None
 
 
-def portfolio_panel(projection, *, symbols, prehistory):
+def portfolio_panel(projection, *, symbols, prehistory, research_income=None):
     raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real")
     status = {(r["session"], r["symbol"]): r for r in projection["observations"] if r["field"] == "suspended"}
     days = [*raw.prehistory, *raw.dates]
     income = projection.get("dividend_evidence")
-    if income is not None and income != reviewed_income(symbols, days):
+    if research_income is not None:
+        from prajna_core.data.etf_income_research import SCOPE
+
+        if (research_income != income or income.get("tier") != "personal_research_only"
+                or income.get("scope") != SCOPE or income.get("data_kind") != projection["data_kind"]
+                or set(income.get("coverage", {})) != set(symbols)
+                or any((row.get("from"), row.get("through")) != (days[0], days[-1])
+                       for row in income["coverage"].values())):
+            raise ValueError("Invalid personal Discovery income binding")
+    if research_income is None and income is not None and income != reviewed_income(symbols, days):
         raise ValueError("Unverified ETF dividend evidence or coverage")
     distributions = {(n["ex_date"], n["symbol"]): Fraction(n["amount"]) for n in income["notices"]
                      } if income and income["complete"] else {}

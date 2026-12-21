@@ -143,6 +143,89 @@ Other observations:
 - Sina's `qfq.js` feed is **not stable between retrievals**. At ~22:52 +08:00 it returned 6 rows for `511260` (including a 2026-09-18 sentinel row with `u=0`) and 19 for `515080`; at ~23:25 the same URL returned 5 and 18 rows, with the latest sentinel row gone. The missing row makes the most recent dividend's ex-date unrecoverable from the factor alone ([Sina qfq.js for 511260](https://finance.sina.com.cn/realstock/company/sh511260/qfq.js)).
 - Consequence: derive the total-return series from **raw closes + official per-unit cash dividends**, reinvested at the ex-date close; never use `qfq`/`hfq` as the signal series or as proof that actions were captured.
 
+### 4.5 Earlier ETF comparison: cash-distribution inventory gaps (#416 P1)
+
+This section tracks **strict reviewed** inventory only. Personal Discovery may separately use pinned issuer reports under the [research-tier rules](etf-research-income.md), without extending the strict inventory.
+
+
+Official material reviewed on **2026-12-19 (Asia/Shanghai)**. This supplement
+does not replace the complete venue inventory behind §4.1–4.3. No price series
+were retrieved or studied.
+
+| Listed fund | Requested action-inventory dates (inclusive) | Corroborated reporting intervals (not an action inventory) | Current decision |
+| --- | --- | --- | --- |
+| 510360 广发沪深300 ETF | 2020-11-05–2025-02-18 | **2019-01-01–2021-12-31**: issuer-authored [2021 annual report, §3.3](https://pdf.dfcfw.com/pdf/H2_AN202203301555968769_1.pdf#page=9), preserved on a public mirror (not a second official directory). [Issuer publication notice](https://www.gffunds.com.cn/jjgg/zdsj/202203/P020220330360441935141.pdf) supports the release; the issuer-hosted complete annual PDF was not retrieved. [2021 interim report, p.29](https://www.gffunds.com.cn/jjgg/dqgg/202108/P020210830320851956614.pdf#page=29) also confirms no distributions for 2021 H1. The official [2022 annual, §3.3](https://static.cninfo.com.cn/finalpage/2023-03-30/1216288612.PDF#page=9) confirms no distributions over 2020–22; the [2023 annual, §3.3](https://static.cninfo.com.cn/finalpage/2024-03-29/1219454027.PDF#page=9) corroborates 2021–23. **2022-01-01–2024-12-31**: [2024 annual, §3.3](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-03-29/510360_20250329_BBFW.pdf#page=9). **2025-01-01–2025-06-30**: [2025 interim, §4.7](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-08-30/510360_20250830_QNER.pdf#page=13). The [manager product page](https://www.gffunds.com.cn/funds/?fundcode=510360) identifies the listed ETF; exclude its feeder. | **Incomplete.** Periodic reports corroborate zero across the target. Unfiltered venue and manager pagination, deduplication and amendment checks are not verified. |
+| 513500 博时标普500 ETF | 2020-11-05–2025-02-18 | **2020-01-01–2022-12-31**: [2022 annual, §3.3](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2023-03-30/513500_20230330_5HSM.pdf#page=9); **2023-01-01–2025-12-31**: [2025 annual, §3.3](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-03-31/513500_20260331_LQSH.pdf#page=9). Both report no distributions in their respective three-year sections. The [manager subscription/redemption file](https://www.bosera.com/fund/etfList.do?fundCode=513500) is not a dividend inventory. | **Incomplete.** Periodic reports corroborate zero across the target. Venue and manager itemized pages and corrections have not been reconciled. |
+| 511010 国泰上证5年期国债 ETF | 2020-11-05–2025-02-18 | **2019-01-01–2021-12-31**: [issuer 2021 annual, §3.3](https://st.gtfund.com/report_root/2022/03/%E4%B8%8A%E8%AF%815%E5%B9%B4%E6%9C%9F%E5%9B%BD%E5%80%BA%E4%BA%A4%E6%98%93%E5%9E%8B%E5%BC%80%E6%94%BE%E5%BC%8F%E6%8C%87%E6%95%B0%E8%AF%81%E5%88%B8%E6%8A%95%E8%B5%84%E5%9F%BA%E9%87%912021%E5%B9%B4%E5%B9%B4%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf#page=9). **2021-01-01–2023-12-31** and **2022-01-01–2024-12-31**: SSE [2023 annual, §3.3](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2024-03-29/511010_20240329_BM80.pdf#page=9) and [2024 annual, §3.3](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-03-29/511010_20250329_WA2S.pdf#page=9). **2025-01-01–2025-06-30**: [2025 interim, §6.4.11](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-08-30/511010_20250830_TLTO.pdf) corroborates no distributions. The official September 2025 announcement below calls its terms the first cash distribution of 2025. | **Incomplete.** The 2021 annual report closes the late-2020 report gap, and the September notice corroborates early 2025. Itemized pages and corrections are not verified; the September action is outside the window. |
+| 518880 华安黄金 ETF | 2020-11-05–2022-05-19 (extension only) | **2018-01-01–2020-12-31** and **2020-01-01–2022-12-31**: [issuer 2020 annual, §3.3](https://wap.huaan.com.cn/upload2010/2021/03/30/025440892_0201742d-fe1f-3422-b8d9-559036c1554b.pdf#page=9) and [2022 annual, §3.3](https://www.huaan.com.cn/upload2010/2023/03/30/015614512_de348cce-b9e2-3c3d-9f11-261dd4c19960.pdf#page=9). The manager's [history](https://www.huaan.com.cn/funds/518880/index.shtml) shows an excluded 2013 conversion, not cash. | **Incomplete for the extension.** The archived SSE 209-notice census in §4.1 does not expose its page boundaries for the added interval. The existing verified zero inventory from 2022-05-20 onward (within the legacy review window) is not changed. |
+
+Distinguish three cases:
+
+- **Verified action, outside the target:** the [511010 2025-09-18 implementation notice, §1–2](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2025-09-18/511010_20250918_FU3S.pdf#page=1) gives on-exchange record 2025-09-22, ex-date 2025-09-23, payable 2025-09-26 and gross CNY 1.45 per unit (14.50 per 10). This is source evidence, not a term added to the target or runtime.
+- **Verified zero:** requires a complete reconciled venue and manager inventory with no applicable events. Only the existing 518880 legacy interval is a verified-zero example among these four; do not extend it based on aggregate reports.
+- **Incomplete:** all four requested additions remain incomplete. An unavailable or unreconciled directory count is unknown, not zero. Report-based zero, a dated first-distribution statement, and a proven complete no-event inventory are distinct evidence levels.
+
+The [SSE announcement listing](https://www.sse.com.cn/disclosure/fund/announcement/)
+and its code-filtered official query in §4.1 are the preferred inventory source.
+The query did not open through search; a direct request failed during TLS
+before returning an HTTP page. Thus the number of pages and notices reconciled
+in this pass is **unknown, not zero**. Product-page summaries and search
+matches were not used to prove complete inventories. The [CSRC-designated
+fund disclosure site](https://eid.csrc.gov.cn/fund) is another official lead:
+its public home appears, but fund/date/page controls and target-corpus totals
+were not available through the public connector. Periodic report findings
+above are retrospective coverage evidence, not decision-time facts. This
+follow-up changes only local review documentation, not runtime terms or
+coverage decisions.
+
+To close each gap, enumerate the exact listed ETF in the exchange and fund
+manager catalogs without a narrow first-pass title filter. Record page and
+unique-document counts, terminal page, date bounds, filters and retrieval date.
+Reconcile linked corrections, reissues, cancellations, or postponed payments
+and check announcements outside the requested dates for dates or entitlements
+inside the window. Match the full fund identity, disregard feeder-fund
+notices, proposals, splits and identical duplicates, and verify the on-exchange
+record, ex and investor cash-payment dates and gross CNY amount per old unit.
+Treat a verified action, verified zero from complete reconciled inventories,
+and an unverified window as distinct. An unverified asset keeps the entire
+basket on the existing price-return basis.
+
+**Official identity and exclusion checks (not a complete inventory).**
+
+- 510360: the [manager's listed-name table](https://www.gffunds.com.cn/jjgg/zdsj/202003/t20200316_356494.shtml) identifies 广发300 and 沪深300ETF基金 as names for the same listed ETF. The [manager's June 2022 code migration](https://www.gffunds.com.cn/jjgg/zdsj/202206/t20220617_375594.shtml) maps the former creation/redemption code 510361 to 510360. Use these as catalog search aliases, not separate listed units or a cash event.
+- 513500: the [March 18 arrangement](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2022-03-18/513500_20220318_1_ZwC16pmA.pdf) and [March 30 result](https://www.sse.com.cn/disclosure/fund/announcement/c/new/2022-03-30/513500_20220330_2_VODYJTry.pdf) describe one 1:2 unit split: record March 28, split March 29. “Record date” alone does not imply a cash entitlement. Preserve the two distinct documents and their relationship; neither is a dividend or a cash correction. Excluding these from the **dividend inventory** does not establish split-adjusted returns.
+- 511010: the September implementation notice above is a positive control outside the window. Its record, ex and payment dates all fall after the end, so it supplies no entitlement for this target. A filing published outside the window with an entitlement or settlement inside it would instead need reconciliation.
+- 518880: the pre-window conversion is noncash. The dated verified-zero legacy interval is a separate decision; it cannot be carried backwards into the requested extension.
+
+These exclusions do not establish that no dividend notice was amended or superseded. No terminal-page and item reconciliation for both directories was obtained in this pass for any of the four requested additions. Under the strict reviewed census keep those four additions unverified. The separate personal income route may use scoped period evidence without directory enumeration; until each asset is covered, retain the price-only basket. A correction involving a payment already recorded must be linked to the original entitlement and only its difference considered, never a second full payment. No such *real in-window correction* is established here.
+
+Synthetic installation tests can exercise the shared ETF ledger with
+invented, explicitly linked corrections: a correction is visible only once
+published by the decision cutoff; a revised payment is cash only when settled;
+post-payment revisions move only the cash delta; duplicates do not credit twice; unlinked or conflicting changes cannot create
+a payment; a later-starting book cannot invent prior ownership. Passing
+these tests does not show that the ETF operator ingests correction notices:
+the reviewed ETF catalog currently emits implementation notices only, and
+the ETF account event summary does not emit separate adjustment details.
+Capture, reconciliation, adjustment reporting and any real case remain
+outside this evidence. No official cash term or old result is replaced here.
+
+The separate synthetic fixture contract also tests pinned notices, explicit
+closed-source fixture enumerations, reviewed dates per symbol, missing
+sessions, duplicate implementations and corrections, and incomplete scope.
+Date-only facts become available after their publication day. Before the ex
+session, a linked amount correction can supersede an amount; amounts first
+revised on or after ex remain pending from first availability, rather than
+changing historical signal inputs. Withdrawals and conflicting versions
+preserve the synthetic source references and mark the affected window
+incomplete; they do not become a verified zero or a cash fact. Coverage uses
+only notices visible at its cutoff. An incompatible implementation, document
+copy, or same-ex-session event does not invalidate earlier known terms before
+both sides are visible, and pending evidence excludes later notice references.
+Linked payment-date-only corrections after ex are accepted only when known
+before both the prior and revised payment dates. This is a synthetic fixture
+check, not a new operator intake or a production reviewed-income source.
+
 ## 5. Historical unadjusted prices
 
 ### 5.1 Sources probed

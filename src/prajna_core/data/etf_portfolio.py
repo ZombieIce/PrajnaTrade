@@ -20,7 +20,7 @@ _FIELDS = {"etf_close", "etf_open", "suspended"}
 _MAX_RETRIES = 3
 
 
-def _prepare(projection, package, params, score_start):
+def _prepare(projection, package, params, score_start, research_income=None):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
@@ -57,7 +57,7 @@ def _prepare(projection, package, params, score_start):
                                                     history_requirements={"bars": count}))
     if count > len(history):
         raise ValueError("Insufficient fixed warmup for this window; do not move the split")
-    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols)
+    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols, research_income=research_income)
     return package, panel, count
 
 
@@ -265,7 +265,7 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
 
 
 def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
-                  include_cash=False):
+                  include_cash=False, research_income=None):
     """Caller must hold the active native_etf_discovery view through report delivery."""
     checkpoint()
     if (type(include_cash) is not bool or options is not None
@@ -277,7 +277,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     ):
         raise ValueError("Invalid ETF cash settings")
     params = package.normalized_parameters(parameters)
-    package, panel, count = _prepare(projection, package, params, score_start)
+    package, panel, count = _prepare(projection, package, params, score_start, research_income)
     runner = RestrictedRunner()
     decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
@@ -294,6 +294,9 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
     hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
     checkpoint()
+    if research_income is not None:
+        for account in (candidate, monthly, hold):
+            account.update(scope=research_income["scope"], data_kind=projection["data_kind"])
     with_income = panel.income_proof and panel.income_proof["complete"]
     return {
         "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
@@ -309,7 +312,9 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
             "share_conversion": "announced_terms_on_registered_units", "cash_dividends": (
                 "issuer_record_ex_investor_pay_close" if with_income else "excluded"),
             **({"raw_price_return_basis": "same_fills_less_entitled_distributions" if with_income else "unadjusted_price",
-                "dividend_evidence_id": panel.income_proof["evidence_id"]} if panel.income_proof else {}),
+                "dividend_evidence_id": panel.income_proof["evidence_id"],
+                **({"dividend_evidence_tier": research_income["tier"], "dividend_scope": research_income["scope"],
+                   "dividend_data_kind": research_income["data_kind"]} if research_income is not None else {})} if panel.income_proof else {}),
         },
         "opening_evidence": list(panel.evidence.values()),
         "limits": [*([] if with_income else ["raw_price_only_no_dividend_or_adjustment"]), "no_price_band_or_fill_proof",

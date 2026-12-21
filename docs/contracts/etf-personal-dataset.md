@@ -90,6 +90,30 @@ index or confer source rights. The first basket remains independently
 reopenable. This mechanism does not reclassify previously observed data as
 blind or enable Formal Validation.
 
+### Run a new strategy on part of a frozen dataset
+
+For `prajna-discovery etf preview` and its confirming `run`, use the same
+`--dataset NAME --score-start YYYY-MM-DD --score-end YYYY-MM-DD`. Both dates
+must be distinct, ordered, inclusive sessions on **that dataset’s** frozen
+Development calendar. No snapping to a neighboring trading day and no
+crossing into Validation. The preceding compute-only prefix has exactly the
+frozen warmup length; it can include previously scored Development sessions
+but cannot borrow history from another basket. Insufficient usable coverage
+blocks the exact request rather than silently shortening it. A confirmed halt
+with a previous mark is not a new price or execution opportunity.
+
+The candidate and both controls start with the configured cash and zero
+positions, not the holdings at the same date of a prior run. Lots, fees,
+execution and dividend policies stay unchanged. The receipt identifies the
+parent frozen version, the selected sessions and the starting rule. Change a
+bound and obtain a new preview ID; use a fresh run name. Omitting both dates
+keeps the original full-dataset operation and its existing receipts. This
+method neither re-cuts data nor restores an old research grant. A requested
+strict dividend result still needs strict evidence for the actual dates.
+The manual installed [synthetic rehearsal](../../tests/acceptance_etf_scoring_window.py)
+checks a 120-session prefix and exact day-by-day NAV, cash, holdings, fills and
+costs for each ledger. It is not acceptance of a real strategy or data window.
+
 ### Recover and compare saved Discovery results
 
 In a new session in the same managed workspace, use

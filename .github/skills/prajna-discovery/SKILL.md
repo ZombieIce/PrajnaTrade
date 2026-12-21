@@ -347,6 +347,10 @@ skip isolation or change a frozen lock to fix a timeout. See the
 `{"frequency":"monthly"}`、`{"frequency":"quarterly"}`。先 `etf preview --dataset NAME
 --strategy ID` 核对成员、预热、计分区间、参数和实际费用；首次建策略同时指定模板，
 正式 `etf run` 重用相同参数和预览 ID、另取运行名。已有策略省略 `--template`。
+只想在冻结 Development 内的一段**重新建仓**时，在 preview 和 run 同时传
+`--score-start YYYY-MM-DD --score-end YYYY-MM-DD`。两端必须是该数据集的计分交易日；
+使用等长的冻结预热，从原始初始资金、零持仓开始。日期或覆盖不符就报阻塞，不替换为一个相近窗口。
+这不同于下述从已有净值对齐日期的比较。不传日期仍跑原全窗。
 复读不重跑。篮内改参用 `etf compare --dataset NAME --run A B`；不同篮子只比较同频的已保存结果：
 `etf compare --dataset-run NAME_A/RUN_A --dataset-run NAME_B/RUN_B --format html`。
 共同窗口不是重新建仓的独立回测；不把价格收益说成含息总收益。以上命令均不启动 Validation。

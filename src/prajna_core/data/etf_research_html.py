@@ -256,7 +256,13 @@ def render(report, *, comparison):
         ("Recorded limits", _members(report.get("limitations"))),
     ))
     warnings = "<p>Simulated execution only; opening-price proxies do not establish actual fills.</p>"
-    if report.get("dividend_evidence", {}).get("complete") is False:
+    income = report.get("dividend_evidence", {})
+    if income.get("tier") == "personal_research_only":
+        warnings += "<p>Personal research income, not strict reviewed evidence or Formal Validation. The two Sina sources are not independent.</p>"
+        for symbol, row in income["coverage"].items():
+            if row["status"] == "incomplete":
+                warnings += "<p>" + ": ".join((_text(symbol), _text(row["from"]), _text(row["through"]), _members(row["reasons"]))) + "</p>"
+    if income.get("complete") is False:
         warnings += "<p>Dividend evidence is incomplete; no total-return claim is made.</p>"
     if report.get("execution_policy", {}).get("return_basis") == "gross_cash_distribution_total_return":
         warnings += "<p>Price contribution uses the same fills less recorded entitlement, not a separate backtest.</p>"

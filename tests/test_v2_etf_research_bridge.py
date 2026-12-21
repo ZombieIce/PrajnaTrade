@@ -22,6 +22,15 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DENIED_ACCESS_AUDIT = """
 from pathlib import Path
 
+# Only parse list text, never cache an access decision, file contents or a grant.
+_permission_text = {}
+def permission_members(name):
+    text = os.environ.get(name, "")
+    previous = _permission_text.get(name)
+    if previous is None or previous[0] != text:
+        previous = _permission_text[name] = (text, frozenset(text.split(",")))
+    return previous[1]
+
 def audit_denial(event, args):
     if event not in {"open", "os.mkdir", "os.remove", "os.rename", "os.rmdir"}:
         return
@@ -44,9 +53,9 @@ def audit_denial(event, args):
         key = path.relative_to(root)
         protected = {"daily_sources", "daily_parquet", "daily_clocks", "daily_projections"}
         writes = event != "open" or args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-        allowed = os.environ.get("PRAJNA_TEST_ALLOWED_PARTITIONS", "").split(",")
-        references = os.environ.get("PRAJNA_TEST_ALLOWED_REFERENCES", "").split(",")
-        metadata = os.environ.get("PRAJNA_TEST_ALLOWED_METADATA_WRITES", "").split(",")
+        allowed = permission_members("PRAJNA_TEST_ALLOWED_PARTITIONS")
+        references = permission_members("PRAJNA_TEST_ALLOWED_REFERENCES")
+        metadata = permission_members("PRAJNA_TEST_ALLOWED_METADATA_WRITES")
         allowed_open = not writes and (
             (key.parts[0] == "daily_parquet" and path.name in allowed) or
             (key.parts[0] == "daily_projections" and (path.name in references or "daily_projections" in metadata))

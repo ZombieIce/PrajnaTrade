@@ -16,25 +16,33 @@ def require_external_original(path: Path) -> None:
             raise ValueError("Supply independent evidence outside the managed originals archive")
 
 
-def read_local_packet(path: Path, label: str, *, limit: int = _LIMIT) -> bytes:
-    """Bound the read before parsing. The caller must still verify the digest and kind."""
-    if not 0 < limit <= _LIMIT:
-        raise ValueError("Invalid packet limit")
-    path = path.absolute()
-    # A separate Path check can race replacement of a parent or the file.
+def read_local_packet_at(parent: int, name: str, label: str, *, limit: int = _LIMIT, private=False) -> bytes:
+    """Bound a direct child read under an already pinned directory."""
+    if not 0 < limit <= _LIMIT or name in ("", ".", "..") or "/" in name:
+        raise ValueError("Invalid named packet or limit")
     try:
-        parent = open_existing_directory(path.parent)
-        try:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(path.name, flags, dir_fd=parent), "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError
-                raw = stream.read(limit + 1)
-        finally:
-            os.close(parent)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or private and (
+                    info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600)):
+                raise ValueError
+            raw = stream.read(limit + 1)
     except (OSError, ValueError):
         raise ValueError(f"Expected a direct, unlinked local {label} file") from None
     if len(raw) > limit:
         raise ValueError(f"Invalid {label} size")
     return raw
+
+
+def read_local_packet(path: Path, label: str, *, limit: int = _LIMIT) -> bytes:
+    """Bound the read before parsing. The caller must still verify the digest and kind."""
+    path = path.absolute()
+    try:
+        parent = open_existing_directory(path.parent)
+    except OSError:
+        raise ValueError(f"Expected a direct, unlinked local {label} file") from None
+    try:
+        return read_local_packet_at(parent, path.name, label, limit=limit)
+    finally:
+        os.close(parent)
