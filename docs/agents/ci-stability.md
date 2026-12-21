@@ -225,3 +225,7 @@ cover the test worker from setup until the failure; `cmd_wall_s` / `interval_cpu
 the original timed-out helper invocation when available. CPU includes the worker and children
 reaped during the interval, not exact per-child accounting. Whole seconds are bounded (wall:
 1,800; CPU: 28,800); an out-of-range measurement is unknown, not a larger allowed budget.
+An unavailable observation never substitutes for an execution or its exception. Inconsistent
+intervals suppress the hint: individual subspans cannot exceed their matching case totals;
+the sum of separately rounded phase wall times gets a rounding allowance. CPU may exceed wall
+time, so those two clocks are not cross-validated.

@@ -731,6 +731,18 @@ def _public_native_timeout(case):
             or not phases.keys() <= set(NATIVE_PHASES.values())
             or not all(valid(v, RUN_TIMEOUT_SECONDS) for v in phases.values())):
         return None
+    def exceeds(part, whole):
+        return part is not None and whole is not None and part > whole
+
+    wall, cmd_wall = row["wall_s"], row["cmd_wall_s"]
+    measured = [v for v in phases.values() if v is not None]
+    # These synchronous helper spans do not overlap. Each rounded category
+    # and the rounded case may differ from its true value by up to 0.5s.
+    if (exceeds(cmd_wall, wall) or exceeds(row["interval_cpu_s"], row["cpu_s"])
+            or exceeds(cmd_wall, phases.get(NATIVE_PHASES.get(command)))
+            or any(exceeds(span, wall) for span in measured)
+            or (wall is not None and sum(measured) > wall + (len(measured) + 1) // 2)):
+        return None
     return {"command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
             "cpu_s": row["cpu_s"], "cmd_wall_s": row["cmd_wall_s"], "interval_cpu_s": row["interval_cpu_s"],
             "phase_wall_s": {key: phases[key] for key in sorted(phases)}}

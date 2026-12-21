@@ -31,8 +31,13 @@ def command_kind(argv):
         return "unknown"
     key = (program, argv[pos])
     if key == ("prajna-discovery", "etf") and len(argv) > pos + 1 and type(argv[pos + 1]) is str:
+        # The installed CLI helpers place --workspace VALUE before the action.
+        # Skip the value by position without ever inspecting it; do not scan options.
+        action = pos + (3 if argv[pos + 1] == "--workspace" else 1)
+        if action >= len(argv) or type(argv[action]) is not str:
+            return "unknown"
         return {"run": "etf_run", "preview": "etf_preview", "resume": "etf_resume",
-                "compare": "etf_compare"}.get(argv[pos + 1], "unknown")
+                "compare": "etf_compare"}.get(argv[action], "unknown")
     return {("prajna-setup", "init"): "setup_init", ("prajna-setup", "upgrade"): "setup_upgrade",
             ("prajna-setup", "verify"): "setup_verify", ("prajna-data", "etf-history"): "etf_history",
             ("prajna-data", "etf-dataset"): "etf_dataset"}.get(key, "unknown")
@@ -48,46 +53,61 @@ def cpu():
     return values.user + values.system + values.children_user + values.children_system
 
 
+def _observe(callback, *args):
+    """Only optional measurement/serialization goes here, never the command or pytest's hook chain."""
+    try:
+        return callback(*args)
+    except Exception:
+        return None
+
+
 class NativeTiming:
     def __init__(self):
-        self.start, self.cpu = time.monotonic(), cpu()
+        self.start, self.cpu = _observe(time.monotonic), _observe(cpu)
         self.wall = {}
         self.timed_out = None
 
+    def _completed_stage(self, command, start):
+        phase = ci.NATIVE_PHASES.get(command)
+        if phase is not None and start is not None:
+            self.wall[phase] = self.wall.get(phase, 0) + (time.monotonic() - start)
+
+    def _timeout(self, exc, argv, command, kwargs, start, start_cpu):
+        if exc.cmd is not argv:
+            return
+        raw = kwargs.get("timeout")
+        budget = None
+        if type(raw) in (float, int) and 1 <= raw <= ci.RUN_TIMEOUT_SECONDS and raw == int(raw):
+            budget = int(raw)
+        self.timed_out = (weakref.ref(exc), command, budget,
+                          _observe(lambda: bounded(time.monotonic() - start, ci.RUN_TIMEOUT_SECONDS)),
+                          _observe(lambda: bounded(cpu() - start_cpu, ci.RUN_TIMEOUT_SECONDS * 16)))
+
     def run(self, original, args, kwargs):
         argv = args[0] if args else kwargs.get("args")
-        command = command_kind(argv)
-        phase = ci.NATIVE_PHASES.get(command)
-        start, start_cpu = time.monotonic(), cpu()
+        command = _observe(command_kind, argv) or "unknown"
+        start, start_cpu = _observe(time.monotonic), _observe(cpu)
         try:
             return original(*args, **kwargs)
         except subprocess.TimeoutExpired as exc:
-            if exc.cmd is argv:
-                raw = kwargs.get("timeout")
-                budget = None
-                if type(raw) in (float, int) and 1 <= raw <= ci.RUN_TIMEOUT_SECONDS and raw == int(raw):
-                    budget = int(raw)
-                self.timed_out = (weakref.ref(exc), command, budget,
-                                  bounded(time.monotonic() - start, ci.RUN_TIMEOUT_SECONDS),
-                                  bounded(cpu() - start_cpu, ci.RUN_TIMEOUT_SECONDS * 16))
+            _observe(self._timeout, exc, argv, command, kwargs, start, start_cpu)
             raise
         finally:
-            if phase is not None:
-                self.wall[phase] = self.wall.get(phase, 0) + (time.monotonic() - start)
+            _observe(self._completed_stage, command, start)
 
     def summary(self, exc):
         command, budget, exit_kind = "unknown", None, "unknown"
         cmd_wall_s = interval_cpu_s = None
         if isinstance(exc, subprocess.TimeoutExpired):
-            command, exit_kind = command_kind(exc.cmd), "timeout"
+            command, exit_kind = _observe(command_kind, exc.cmd) or "unknown", "timeout"
             # communicate() can report time remaining, not the configured timeout.
             # Only an observation of this exact exception at the helper has the budget.
             if self.timed_out is not None and self.timed_out[0]() is exc:
                 _, command, budget, cmd_wall_s, interval_cpu_s = self.timed_out
         return {"command": command, "budget_s": budget, "exit": exit_kind,
                 "cmd_wall_s": cmd_wall_s, "interval_cpu_s": interval_cpu_s,
-                "wall_s": bounded(time.monotonic() - self.start, ci.RUN_TIMEOUT_SECONDS),
-                "cpu_s": bounded(cpu() - self.cpu, ci.RUN_TIMEOUT_SECONDS * 16),
+                "wall_s": _observe(lambda: bounded(time.monotonic() - self.start, ci.RUN_TIMEOUT_SECONDS)),
+                "cpu_s": _observe(lambda: bounded(cpu() - self.cpu, ci.RUN_TIMEOUT_SECONDS * 16)),
                 "phase_wall_s": {phase: bounded(seconds, ci.RUN_TIMEOUT_SECONDS) for phase, seconds in self.wall.items()}}
 
 
@@ -128,14 +148,17 @@ class Observer:
     def pytest_runtest_protocol(self, item, nextitem):
         # All fixture and teardown calls run unchanged. Only helpers already
         # present in this worker receive an optional timing observation.
-        timing = item.stash[_TIMING] = NativeTiming()
+        timing = _observe(NativeTiming)
+        if timing is None:
+            return (yield)
+        item.stash[_TIMING] = timing
         hook = getattr(sys.modules.get("cli_helpers"), "native_command_observation", None)
-        token = hook.set(timing.run) if hook is not None else None
+        token = _observe(hook.set, timing.run) if hook is not None else None
         try:
             return (yield)
         finally:
             if token is not None:
-                hook.reset(token)
+                _observe(hook.reset, token)
             del item.stash[_TIMING]
 
     @pytest.hookimpl(wrapper=True)
@@ -143,9 +166,12 @@ class Observer:
         report = yield
         if (call.when == "call" and report.failed and call.excinfo is not None
                 and isinstance(call.excinfo.value, (TimeoutError, subprocess.TimeoutExpired))):
-            summary = item.stash[_TIMING].summary(call.excinfo.value)
-            # xdist forwards item properties in the final teardown report.
-            item.user_properties.append(("native_timeout_v1", json.dumps(summary, separators=(",", ":"))))
+            def attach():
+                summary = item.stash[_TIMING].summary(call.excinfo.value)
+                # xdist forwards item properties in the final teardown report.
+                item.user_properties.append(("native_timeout_v1", json.dumps(summary, separators=(",", ":"))))
+
+            _observe(attach)
         return report
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)

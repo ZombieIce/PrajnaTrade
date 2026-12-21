@@ -11,7 +11,7 @@ from scripts import ci
 def test_subcommand_observer_preserves_timeout_and_does_not_record_arguments():
     from scripts.ci_isolation_probe import NativeTiming
 
-    cmd = [Path("/OWNER/SECRET_PATH/prajna-discovery"), "etf", "run", "--strategy", "SECRET_STRATEGY"]
+    cmd = [Path("/OWNER/SECRET_PATH/prajna-discovery"), "etf", "--workspace", "SECRET_OWNER_PATH", "run", "--strategy", "SECRET_STRATEGY"]
     exc = subprocess.TimeoutExpired(cmd, 60, output=b"SECRET_PAYLOAD")
 
     def expired(*args, **kwargs):
@@ -49,7 +49,7 @@ def failed_junit(path, payload):
 
 
 def body():
-    return dict(command="etf_run", budget_s=60, exit="timeout", wall_s=74, cpu_s=52, cmd_wall_s=61, interval_cpu_s=40, phase_wall_s={"strategy": 60})
+    return dict(command="etf_run", budget_s=60, exit="timeout", wall_s=74, cpu_s=52, cmd_wall_s=60, interval_cpu_s=40, phase_wall_s={"strategy": 60})
 
 
 @pytest.mark.parametrize("mutate", [
@@ -87,22 +87,26 @@ def test_valid_mac_timeout_is_redacted_and_still_refuses_coverage(tmp_path, caps
             assert json.loads(output.split("native_timeout_v1=")[-1]) == body()
 
 
-def test_native_worker_forwards_only_bounded_hint_through_junit(tmp_path, capsys):
+@pytest.mark.parametrize("broken_summary", (False, True))
+def test_native_worker_forwards_only_bounded_hint_through_junit(tmp_path, capsys, broken_summary):
     """Exercise the real xdist → JUnit → checked_cases path with invented CLI inputs only."""
     import os
     import sys
 
     root = Path(__file__).resolve().parents[1]
     program = tmp_path / "prajna-discovery"
-    program.write_text(f"#!{sys.executable}\nimport sys,time\nif sys.argv[2] == 'run': time.sleep(4)\n")
+    program.write_text(f"#!{sys.executable}\nimport sys,time\nif sys.argv[4] == 'run': time.sleep(4)\n")
     program.chmod(0o700)
     case = tmp_path / "test_synthetic.py"
     case.write_text(
         "from pathlib import Path\nfrom cli_helpers import observed_run\n"
-        "def test_private_canary():\n"
+        "from scripts.ci_isolation_probe import NativeTiming\n"
+        "def broken(*args): raise OSError('SECRET_CLOCK')\n"
+        "def test_private_canary(monkeypatch):\n"
+        f"    if {broken_summary}: monkeypatch.setattr(NativeTiming, 'summary', broken)\n"
         "    cmd = Path(__file__).with_name('prajna-discovery')\n"
-        "    observed_run([cmd, 'etf', 'resume'], timeout=10, check=True)\n"
-        "    observed_run([cmd, 'etf', 'run', 'SECRET_TOKEN'], timeout=1, check=True)\n"
+        "    observed_run([cmd, 'etf', '--workspace', 'SECRET_OWNER_PATH', 'resume'], timeout=10, check=True)\n"
+        "    observed_run([cmd, 'etf', '--workspace', 'SECRET_OWNER_PATH', 'run', 'SECRET_TOKEN'], timeout=1, check=True)\n"
     )
     junit = tmp_path / "local.xml"
     result = subprocess.run(
@@ -116,7 +120,11 @@ def test_native_worker_forwards_only_bounded_hint_through_junit(tmp_path, capsys
         ci.checked_cases(junit, result.returncode, "mac")
     output = capsys.readouterr().err
     assert denied.value.code == 1 and "no coverage receipt" in output
-    assert "native_timeout_v1=" in output and "SECRET" not in output and str(tmp_path) not in output
+    assert "category=timeout stage=call" in output and "SECRET" not in output and str(tmp_path) not in output
+    if broken_summary:
+        assert "native_timeout_v1=" not in output
+        return
+    assert "native_timeout_v1=" in output
     report = json.loads(output.split("native_timeout_v1=")[-1])
     assert report["command"] == "etf_run" and report["budget_s"] == 1
     assert set(report["phase_wall_s"]) == {"readback", "strategy"}
@@ -131,6 +139,11 @@ def test_native_worker_forwards_only_bounded_hint_through_junit(tmp_path, capsys
     (["prajna-data", "etf-dataset", "PRIVATE"], "etf_dataset"),
     (["prajna-discovery", "etf", "preview", "PRIVATE"], "etf_preview"),
     (["prajna-discovery", "etf", "compare", "PRIVATE"], "etf_compare"),
+    (["prajna-discovery", "etf", "--workspace", "SECRET", "preview"], "etf_preview"),
+    (["prajna-discovery", "etf", "--workspace", "run", "compare"], "etf_compare"),
+    (["prajna-discovery", "etf", "--workspace", "run"], "unknown"),
+    (["prajna-discovery", "etf", "--workspace=SECRET", "run"], "unknown"),
+    (["prajna-discovery", "etf", "--workspace", "SECRET", "--other", "run"], "unknown"),
     (["sh", "-c", "prajna-discovery etf run PRIVATE"], "unknown"),
     (["python", "-c", "exec(PRIVATE)", "etf", "run"], "unknown"),
     (["prajna-discovery", "etf", "PRIVATE", "run"], "unknown"),
@@ -162,3 +175,77 @@ def test_duplicate_json_and_unrelated_exception_are_not_timeout_evidence(tmp_pat
         ci.checked_cases(path, 1, "mac")
     output = capsys.readouterr().err
     assert "SECRET" not in output and "native_timeout_v1=" not in output
+
+
+@pytest.mark.parametrize("metric", ["cpu", "monotonic"])
+@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize("outcome", ["return", "exception", "timeout"])
+def test_optional_sampling_failure_never_changes_execution(monkeypatch, when, outcome, metric):
+    from types import SimpleNamespace
+
+    from scripts import ci_isolation_probe as probe
+
+    timing = probe.NativeTiming()
+    calls = []
+    cmd = ["prajna-discovery", "etf", "--workspace", "SECRET", "run"]
+    result = object()
+    exc = subprocess.TimeoutExpired(cmd, 5) if outcome == "timeout" else ValueError("ORIGINAL")
+
+    def failed_clock():
+        if bool(calls) == (when == "after"):
+            raise OSError("SECRET_CLOCK")
+        return 0.0
+
+    def original(*args, **kwargs):
+        calls.append(1)
+        if outcome != "return":
+            raise exc
+        return result
+
+    if metric == "cpu":
+        monkeypatch.setattr(probe, "cpu", failed_clock)
+    else:
+        monkeypatch.setattr(probe, "time", SimpleNamespace(monotonic=failed_clock))
+    if outcome == "return":
+        assert timing.run(original, (cmd,), {"timeout": 5}) is result
+    else:
+        with pytest.raises(type(exc)) as seen:
+            timing.run(original, (cmd,), {"timeout": 5})
+        assert seen.value is exc
+    assert calls == [1]
+
+
+@pytest.mark.parametrize(("changes", "publishes"), [
+    ({"wall_s": 1, "cpu_s": 1, "cmd_wall_s": 600, "interval_cpu_s": 400, "phase_wall_s": {"strategy": 900}}, False),
+    ({"wall_s": 74, "cmd_wall_s": 75}, False),
+    ({"cpu_s": 10, "interval_cpu_s": 11}, False),
+    ({"phase_wall_s": {"strategy": 60, "readback": 20}}, False),
+    ({"wall_s": 4, "cmd_wall_s": 2, "cpu_s": 15, "interval_cpu_s": 10,
+      "phase_wall_s": {"strategy": 2, "readback": 3}}, True),
+    ({"wall_s": None, "cpu_s": None}, True),
+])
+def test_only_coherent_accounting_is_published(tmp_path, capsys, changes, publishes):
+    summary = {**body(), **changes}
+    path = tmp_path / "failure.xml"
+    failed_junit(path, json.dumps(summary))
+    with pytest.raises(SystemExit) as denied:
+        ci.checked_cases(path, 1, "mac")
+    output = capsys.readouterr().err
+    assert denied.value.code == 1 and "no coverage receipt" in output
+    assert ("native_timeout_v1=" in output) is publishes and "SECRET" not in output
+
+
+def test_workspace_value_is_opaque_even_when_it_looks_like_an_action():
+    from scripts.ci_isolation_probe import command_kind
+
+    class NeverInspect:
+        def __getattribute__(self, name):
+            raise AssertionError("must not inspect workspace")
+
+        def __str__(self):
+            raise AssertionError("must not render workspace")
+
+        def __eq__(self, other):
+            raise AssertionError("must not compare workspace")
+
+    assert command_kind(["prajna-discovery", "etf", "--workspace", NeverInspect(), "resume"]) == "etf_resume"
