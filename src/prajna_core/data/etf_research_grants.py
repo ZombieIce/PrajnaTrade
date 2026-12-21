@@ -291,7 +291,8 @@ def verify_legacy_cycle_scope(roots, *, before_read):
         raise ResearchBuildError("Cannot verify current ETF research scope") from None
 
 
-def record_grant(roots, args, inspect):
+def record_grant(roots, args, inspect, *, verify_scope=None):
+    """Issue from trusted evidence. The product adapter binds its physical cycle index here."""
     workspace = _workspace(roots)
     aim = args.research_purpose
     ongoing = getattr(args, "confirm_source_until_revoked", False) is True
@@ -330,7 +331,6 @@ def record_grant(roots, args, inspect):
 
     stored, headers, receipts = inspect(roots, version, checkpoint)
     deadline = evidence_deadline(receipts.values())
-    verify_legacy_cycle_scope(roots, before_read=checkpoint)
     if ongoing and (args.expires_at is not None or deadline is not None or not headers
                     or any(h["license"] != {"reference": PERSONAL_ARCHIVE, "scope": "private_research_and_archive"}
                            for h in headers.values())):
@@ -349,6 +349,8 @@ def record_grant(roots, args, inspect):
     source = pref.source_scope(plan, headers, fields, aim) if remember or reuse else None
     if not reuse:
         grant_expiry(grant)
+        if verify_scope is not None:
+            verify_scope(roots, before_read=checkpoint)
     base = _directory(roots, create=True)
     with legacy_v1.writer_lock(base), workspace_state_lock(roots):
         checkpoint()
@@ -356,6 +358,12 @@ def record_grant(roots, args, inspect):
             intent = {"source": source, "parent": None}
             if reuse:
                 intent, expiry, prior = _reuse_registration(roots, base, workspace, grant, source, deadline)
+                # Revocation is serialized by the owner lock. The bound expiry includes
+                # the anchor, exact constraint and source; check it before every open.
+                if verify_scope is not None:
+                    checkpoint()
+                    verify_scope(roots, before_read=checkpoint)
+                    checkpoint()
                 if prior is not None:
                     return prior
                 grant["expires_at"] = expiry.isoformat() if expiry else None

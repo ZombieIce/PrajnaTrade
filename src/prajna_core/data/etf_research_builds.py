@@ -35,7 +35,7 @@ def manage_research_grants(roots, args):
     if dedicated_personal_dataset_lake(roots.data):
         raise ResearchBuildError("Select a named ETF dataset in its original managed workspace")
 
-    return record_grant(roots, args, read_field_handoff_headers)
+    return record_grant(roots, args, read_field_handoff_headers, verify_scope=verify_legacy_cycle_scope)
 
 
 def _bounds(selection):
