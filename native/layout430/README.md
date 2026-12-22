@@ -1,9 +1,14 @@
 # Frozen ETF layout writer
 
 Both pip and uv install the same package resource from the reviewed source.
-No private package name is resolved through an index. On macOS 26 arm64,
-CPython 3.12 with Darwin 25 or later uses PyArrow and Arrow C++ 26.0.1.
-Other targets do not run the helper or require a native build.
+No private package name is resolved through an index.
+On Darwin arm64 with CPython 3.12, both installers pin PyArrow 26.0.1.
+Its arm64 wheel requires macOS 12 or later. On macOS 11, ordinary pip
+can no longer select an older PyArrow wheel for this target.
+Installer markers avoid kernel version comparisons because Linux release
+strings such as `7.0.0-1024-azure` need not be valid package versions.
+The native writer additionally requires Darwin 25 or later and matching
+Arrow C++ 26.0.1 at runtime. Other targets do not run the helper.
 
 Setup verification and the writer check the pinned executable SHA-256.
 Only the verified bytes are staged in a private temporary directory with
