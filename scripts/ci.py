@@ -618,7 +618,15 @@ def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
         raise SystemExit("unsafe passed test identities")
 
 
-def failure_kind(case):
+# Exact built-in exception names only. These hints never determine a receipt or retry.
+_LINUX_FAILURE_HINTS = {
+    "ArithmeticError": "arithmetic", "AttributeError": "attribute", "IndexError": "lookup",
+    "KeyError": "lookup", "OSError": "io", "OverflowError": "arithmetic",
+    "RuntimeError": "runtime", "TypeError": "type", "ValueError": "value", "ZeroDivisionError": "arithmetic",
+}
+
+
+def failure_kind(case, *, linux_hints=False):
     """Diagnostic hints only. Never publish JUnit values or decide retry from them."""
     failure = case.find("failure")
     if failure is None:
@@ -642,6 +650,14 @@ def failure_kind(case):
         return "subprocess_exit", stage
     if kind in {"FileNotFoundError", "PermissionError", "ModuleNotFoundError", "ImportError"}:
         return "environment", stage
+    if linux_hints:
+        detail = failure if failure is not None else case.find("error")
+        structured = detail.get("type")
+        # Pytest xunit2 usually omits type. Only its exact leading "Name: " token
+        # (or the entire bare name) is eligible; never search the traceback.
+        token = (structured.removeprefix("builtins.") if structured is not None
+                 else message.partition(": ")[0])
+        return _LINUX_FAILURE_HINTS.get(token, "unknown"), stage
     return "unknown", stage
 
 
@@ -824,7 +840,7 @@ def checked_cases(report, code, lane, sdk=None):
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
             failed = hashlib.sha256(name.encode()).hexdigest()
-            category, stage = failure_kind(case)
+            category, stage = failure_kind(case, linux_hints=lane in {"fast", "ml4t"})
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
                   f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)

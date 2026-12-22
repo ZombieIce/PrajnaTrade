@@ -201,7 +201,12 @@ telemetry contains the phase, ordered argv digest (only the generated JUnit
 path is normalized; the interpreter stays bound), coarse elapsed time and
 exit code. The first failing JUnit case carries the SHA-256 of
 `classname::name`. Match that digest to a local JUnit report on the same
-candidate. Keep detailed local failure diagnostics private.
+candidate. Keep detailed local failure diagnostics private. On Linux only, a
+previously unclassified error may get a fixed value, type, lookup, attribute,
+arithmetic, I/O or runtime hint. The verifier recognizes exact approved JUnit
+exception types; only when no type is supplied does it consider an exact
+leading pytest exception token. Unknowns remain unknown. A hint is not a
+root-cause finding and never changes the exit, receipt or retry decision.
 
 On failure record the first failing job, step/test and affected paths on
 the PR and capability issue. Mirror in #317 before first integration.
@@ -302,3 +307,22 @@ See the [GitHub concurrency rules](https://docs.github.com/en/actions/how-tos/wr
 A disposable surrogate can check the scheduler mechanics only. It does not
 prove real label admission or six complete fixed checks; these remain separate
 from shadow-tool delivery.
+
+### Exclusive public legacy Grant group (paired native runs)
+Both paired routes keep the two runner limit and the pinned split. The runner
+called Mac A takes the original bucket containing the declared public
+`test_installed_legacy_owner_keeps_the_exact_frozen_five_to_thirteen_cut[isolated]`.
+It runs that case alone with one xdist worker (H), then its remaining cases
+with the original worker cap (A). Mac B runs the other original bucket (B).
+The single, selected and preflight-drift full/idle routes do not use this
+schedule. A group failure does not trigger a route change or retry.
+
+The plan, tested tree, runner identity, attempt, group order, exact assignment
+and command bind the three group receipts. Group JUnit, each worker's
+collection, skips, setup/call/teardown and native sentinel remain mandatory;
+all three nonempty groups must pass and their disjoint union must equal the
+independent full collection. The two serial invocations share the original
+pytest arm deadline. The original per-command 300 s budget and audit are
+unchanged. A measured 156.89 s local run of this public case motivates the
+experiment; it neither identifies an unnamed hosted timeout nor establishes
+hosted throughput or success.

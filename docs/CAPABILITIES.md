@@ -192,7 +192,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 - `prajna-setup` 负责 `init`、`verify`、`repair`、`upgrade`。平台、研究工作区和私有数据分开管理。用 `verify --require-isolation` 检查隔离能力。升级后旧授权不会自动变成新版读权限，撤销前代授权需要可信工作区链。
 - [架构说明](agents/architecture.md)与[旧版 CLI](legacy-v1-cli.md)保留 V1 的 `prajnatrade`、`prajnatrade-agent`、快照、研究批次、准入与跟踪路径。旧项目可查 [prajnatrade-research](../.github/skills/prajnatrade-research/SKILL.md)。新研究优先查本文的 V2 分阶段入口，旧项目记录不自动跨版本通用。
 - [ML4T 回测适用范围](acceptance/issue-152-ml4t-backtest-verdict.md)限相应研究场景。依赖可用和正式策略验证是两项不同的判断。
-- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。
+- [CI 规则](agents/ci.md)覆盖基础和 ML4T 环境、导入、代码检查、原生 macOS 隔离及分片汇总。[工程诊断](agents/ci-stability.md)记录脱敏错误类型和超时边界。可选依赖跳过项需按对应验收要求单独核实。CI 通过不能替代真实数据体验。Linux CI 失败时只补充固定类别的诊断提示；不公布异常原文，不改变放行条件或研究能力。
 
 ## 9. 如何保持清单与 main 一致
 
@@ -227,6 +227,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 研究含息 | opt-in；按区间固化来源、区分同源与独立核验，缺证降级；真实六标的与原生验收另列。 |
 | [#416](https://github.com/ZombieIce/PrajnaTrade/issues/416) · 分红公告证据合成合约 | 独立合成样本库区分确认事件、已核实的合成零分红和缺证；共享更正规则接入个人研究证据准备，合成库存本身仍不作真实数据源。不扩大真实事件覆盖，不改旧回执、严格分红口径或 M2 状态。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 组合投影热路径 | 功能与口径无变化；省掉同次组合 Discovery 的已验证分区头重复核验，继续在每次行情读取前核验权限和数据。 |
+| [#446](https://github.com/ZombieIce/PrajnaTrade/pull/446) · Linux CI 失败提示 | 内部诊断，不改变入库、研究运行或回执。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · CI 诊断 | 功能无变化。核对测试入口、原生隔离、失败诊断及执行时限，未启用自动回退或 main 选测。 |
 | [#427](https://github.com/ZombieIce/PrajnaTrade/issues/427) · Mac 预检候选 | 功能无变化。核对隔离测试、逐项覆盖和异常拒绝。自适应回退默认关闭，演练和生产验收分开。 |
 | [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 本机 ETF 组合续接 | 长期偏好、归档逻辑日期复用（含数据端零行情读取的已验证归档视图）、跨版本冻结续接和共同计分比较。合成安装版为工程证据；B2 十三 ETF 真实体验仍待验。 |
@@ -237,3 +238,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 命名历史同批查询复用（候选） | 日历、上市身份和原始源引用按原权限复用，序列、错误停机和行情粒度不变；合成结果不可当真实数据。 |
 | 主线 CI 原生 ETF 超时诊断（内部） | 产品能力不变。仅合成 CI 汇总通过用例中正常退出的 run、resume、compare 命令次数及阶段耗时、调用数；超时另附受限失败阶段提示；不改变真实研究入口、授权、隔离、预算或放行证据。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 布局验收分流 | 产品、权限和日常研究操作不变。跨平台测试区分支持写入与拒绝写入；原生列布局及安装版撤销有[独立合成验收命令](agents/testing.md#430-etf-layout-and-installed-scope-acceptance)，未执行不算通过。 |
+| #446 · 公开旧 Grant 隔离测试排班 | 仅双 Mac 完整测试路线将预先声明的公开重型项独占运行；三组证据共同覆盖全部库存。研究入口、数据及授权不变，托管耗时未验。 |

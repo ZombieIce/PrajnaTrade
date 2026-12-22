@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 if not __package__:
@@ -12,6 +11,7 @@ if not __package__:
 
 from scripts import ci  # noqa: E402
 from scripts import ci_isolation as isolation  # noqa: E402
+from scripts import ci_native_groups as groups  # noqa: E402
 from scripts.ci_isolation import require  # noqa: E402
 
 ARMS = {"mac_a": "0", "mac_b": "1"}
@@ -87,8 +87,10 @@ def output(key, value):
 
 
 def verified_plan(path, expected, tested):
-    plan = read_bound(path, expected)
-    isolation.validate_plan(plan)
+    packet = read_bound(path, expected)
+    isolation.exact_keys(packet, {"manifest", "groups"}, "unbound native group plan")
+    plan = packet["manifest"]
+    require(packet["groups"] == groups.frozen(plan), "different native group assignment")
     identity = plan["identity"]
     require(identity["scope"] == isolation.HOSTED_CLAIM and identity["tested"] == tested
             and identity["tree"] == ci.git("rev-parse", "HEAD^{tree}").strip()
@@ -103,7 +105,10 @@ def plan_or_run(directory, decision, route, binding):
     if route == "pair":
         path = directory / "mac_plan.json"
         isolation.collect(path, HISTORY, HISTORY_SHA, False)
-        output("checksum", digest(isolation.read(path)))
+        plan = isolation.read(path)
+        packet = dict(manifest=plan, groups=groups.frozen(plan))
+        isolation.write(path, packet)
+        output("checksum", digest(packet))
     else:
         require(sys.platform == "darwin", "macOS required")
         ci.run_tests("mac", decision)
@@ -137,41 +142,30 @@ def shard(directory, tested, job, binding):
     plan = verified_plan(directory / "mac_plan.json", expected, tested)
     context = isolation.identity(False)
     check_runtime(plan["identity"], context)
-    assigned = isolation.validate_plan(plan)[ARMS[job]]
-    with tempfile.TemporaryDirectory() as tmp:
-        xml = Path(tmp) / "report.xml"
-        report, elapsed = isolation.probe(
-            (*isolation.RUN, f"--junitxml={xml}"), assignment=assigned,
-        )
-        _, passed, skipped, details = ci.checked_cases(xml, report["exit"], "mac")
-    isolation.validate_execution(plan, report, assigned)
-    expected_skips = collection_skips(plan)
-    junit_ids = junit_node_ids(passed, assigned)
-    require(sorted(skipped) == expected_skips
-            and all(detail == ("untyped", "missing_ml4t") for detail in details),
-            "JUnit and observer disagree")
-    ci.verify_checkout(tested, after=True)
-    payload = dict(job=job, binding=binding, plan=expected, identity=context, report=report,
-                   junit_ids=junit_ids, junit_digest=ci.digest(passed))
+    rows = groups.execute(plan, job, context, binding, junit_node_ids)
+    require(isolation.identity(False, after=True) == context, "post-test runtime drift")
+    payload = dict(job=job, binding=binding, plan=expected, identity=context, groups=rows)
     isolation.write(directory / (job + ".json"), payload)
     output("checksum", digest(payload))
-    print(json.dumps(dict(passed=len(passed), passed_ids_sha256=ci.digest(passed),
-                          skipped=skipped, skip_details=details, elapsed_ms=elapsed // 1000)))
 
 
 def reconcile(directory, needs, tested, binding):
     expected = needs["mac_plan"]["outputs"]["checksum"]
     plan = verified_plan(directory / "mac_plan.json", expected, tested)
-    reports = {}
-    for job, arm in ARMS.items():
+    outcomes = {}
+    for job in ARMS:
         item = read_bound(directory / (job + ".json"), needs[job]["outputs"]["checksum"])
         require(item["job"] == job and item["binding"] == binding and item["plan"] == expected,
                 "foreign shard")
         check_runtime(plan["identity"], item["identity"])
-        require(item["junit_ids"] == sorted(plan["shards"][int(arm)])
-                and isolation.matches(isolation.HEX, item["junit_digest"]), "wrong JUnit shard")
-        reports[arm] = item["report"]
-    print(json.dumps(coverage(plan, reports)), flush=True)
+        isolation.exact_keys(item, {"job", "binding", "plan", "identity", "groups"}, "invalid native shard")
+        observed = groups.verify(plan, job, item["identity"], binding, item["groups"])
+        require(outcomes.keys().isdisjoint(observed), "duplicate shard coverage")
+        outcomes.update(observed)
+    require(set(outcomes) == set(plan["inventory"]), "incomplete isolation coverage")
+    skips = collection_skips(plan)
+    print(json.dumps(dict(passed=len(outcomes), nodeid_hashes_sha256=ci.digest(outcomes),
+                          skipped=skips, skip_details=[["untyped", "missing_ml4t"] for _ in skips])), flush=True)
 
 
 def main():
