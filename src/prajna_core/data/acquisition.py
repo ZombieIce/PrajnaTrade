@@ -31,7 +31,7 @@ from prajna_core.data.etf_field_evidence import (
     personal_metadata,
     readback_observation,
 )
-from prajna_core.data.etf_personal_fixture import fixture_capture, is_fixture_plan
+from prajna_core.data.etf_personal_fixture import fixture_capture, fixture_plan_recipe
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
@@ -46,6 +46,7 @@ from prajna_core.data.market_versions import (
     read_market_version,
     reject_etf_precision_outside_history,
     source_assurance,
+    version_report,
 )
 from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
 from prajna_core.workspace.roots import contains_root
@@ -190,9 +191,10 @@ def _plan(args):
 
 def _fixture(roots, args, plan):
     if getattr(args, "bundled_personal_etf_fixture", False):
-        if args.synthetic_sdk is not None or not is_fixture_plan(plan):
+        recipe = fixture_plan_recipe(plan)
+        if args.synthetic_sdk is not None or recipe is None:
             raise ValueError("Expected the exact bundled personal ETF fixture")
-        return fixture_capture()
+        return fixture_capture(**plan["interval"], recipe=recipe, symbols=tuple(code[3:] for code in plan["codes"]))
     if args.synthetic_sdk is None:
         raise ValueError("Missing synthetic fixture")
     protected = (
@@ -608,6 +610,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
                 expected_sha256=fingerprint,
                 acquisition=binding,
                 capture=raw,
+                personal_history=private_precision,
             )
         except (ValueError, OSError):
             if not personal_history or args.mode != "execute":
@@ -625,8 +628,11 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
     if cells is not None and write_receipt:
         try:
-            read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False,
-                                allow_personal_precision=private_precision)
+            if "etf_storage" in version:
+                version_report(roots.data, version["version_id"])
+            else:
+                read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False,
+                                    allow_personal_precision=private_precision)
         except (ValueError, OSError):
             if not personal_history or args.mode != "execute":
                 raise

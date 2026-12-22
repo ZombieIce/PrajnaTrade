@@ -24,7 +24,7 @@ def register(commands, single):
         ("run", "Execute the exact preview, storing a new private trial"),
         ("compare", "Compare named trials without rerunning strategies"),
         ("resume", "List trials or reopen one without rerunning strategies"),
-        ("freeze-cut", "Preview or explicitly confirm a new custom ETF cut without running a strategy"),
+        ("freeze-cut", "Legacy Grant only. Preview or confirm a first custom cut. Named datasets use prajna-data etf-dataset"),
     ):
         command = actions.add_parser(action, allow_abbrev=False, help=help_text)
         if action == "freeze-cut":
@@ -316,7 +316,8 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
         )
         if evidence != plan["dividend_evidence"]:
             raise TrialError("ETF dividend evidence changed; preview again")
-    projection = view.observations(**selection)
+    projection = (view.portfolio_projection(expected_layout=plan["data_layout"], **selection) if "dataset_id" in binding
+                  else view.observations(**selection))
     if "scoring_window" in plan:
         if projection["warmup"] != plan["warmup"] or projection["dev_calendar"] != plan["development"]:
             raise TrialError("Projected ETF sessions differ from the confirmed scoring window")
@@ -670,9 +671,10 @@ def _dataset_discovery(roots, args):
         }
         if explicit:
             schedule["scoring_window"] = window_spec(args.score_start, args.score_end)
-        pin = {"personal_dataset": binding}
+        layout = view.portfolio_layout()
+        pin = {"personal_dataset": binding, "data_layout": layout}
         plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
-        plan.update(dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
+        plan.update(data_layout=layout, dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
         if args.action == "preview":
             view.checkpoint()
             print(canonical_json(plan))

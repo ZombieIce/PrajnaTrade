@@ -6,7 +6,7 @@ from datetime import time
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.daily_package import daily_decimal, package_instant, require_columns
-from prajna_core.data.etf_personal_fixture import FIXTURE_NAME, is_fixture_plan
+from prajna_core.data.etf_personal_fixture import fixture_plan_recipe
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
 
 PERSONAL_ARCHIVE = "baostock-personal-daily-v1"
@@ -216,11 +216,14 @@ def _record(raw, collected, value, cell):
     return result
 
 
-def synthetic_field_cells(annotation, rows, candidate):
+def synthetic_field_cells(annotation, rows, candidate, *, bundled=False):
     """Bind assertions to the verified capture's normalized cells; never ingest a second price."""
     require_columns(annotation, {"schema", "records"}, "synthetic field evidence")
     records = annotation["records"]
-    if annotation["schema"] != _SCOPE or not isinstance(records, list) or len(records) > 1024:
+    # Only byte-identical bundled output, already authenticated by normalize_sdk,
+    # may use the fixed three claims per status cell. All other inputs keep their old limit.
+    if (annotation["schema"] != _SCOPE or not isinstance(records, list)
+            or (len(records) != 3 * len(rows["status"]) if bundled else len(records) > 1024)):
         raise ValueError("Expected bounded synthetic field records")
     daily, statuses = ({(r["symbol"], r["date"]): r for r in rows[table]} for table in ("daily", "status"))
     identities = {r["symbol"]: r for r in rows["securities"]}
@@ -269,8 +272,7 @@ def synthetic_field_cells(annotation, rows, candidate):
 
 def field_contract(report, cells):
     real = report["data_kind"] == "real"
-    rule = ("personal_daily_l3_v1" if real else FIXTURE_NAME if is_fixture_plan(report["plan"])
-            else "three_etf_f9_rehearsal_v1")
+    rule = ("personal_daily_l3_v1" if real else fixture_plan_recipe(report["plan"]) or "three_etf_f9_rehearsal_v1")
     return {
         "scope": "native_personal_etf_field_evidence_v1" if real else "native_synthetic_etf_field_evidence_v1",
         "data_kind": report["data_kind"],

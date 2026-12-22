@@ -1,5 +1,105 @@
 # Personal daily ETF history and Discovery preparation
 
+For a fresh [personal dataset](etf-personal-dataset.md), use named intake and
+confirm the boundary once. Grant issuance and study commands below apply
+only to the older study route.
+
+## Member files (#430 local candidate)
+
+Provider windows are acquisition units. At personal history publication Data
+joins verified daily and status rows by member and session, preserves capture
+clocks, and writes one sorted Parquet per distinct member content. One row
+group per day permits column reads without crossing a session boundary.
+An immutable index pins the footer and column byte ranges by digest. The
+handoff receipt commits all member indexes last. Failed stages may leave
+unreferenced objects for idempotent retry. Corrections with changed content
+get new objects. Historical receipts without indexes retain their old reader.
+
+An authorized `etf-history --execute --personal-research` hit on a complete
+original publication reuses verified source rows. For named intake retain
+`--dataset NAME` and its current owner and rights. A full hit makes no provider
+request. Execute can fetch missing coverage on a miss. Pinned
+`--offline --version` replay stays read-only. No study command converts data.
+
+For old receipts Data stages the files and indexes, then commits one binding
+from the original handoff to the content-addressed layout. The pinned receipt,
+source, freeze and study history remain unchanged. Retry verifies completed
+objects and reuses interrupted stages. Missing or damaged committed members
+stop the operation. Backup and restore carry the binding and payloads.
+A snapshot does not transfer permissions or move the freeze.
+
+The trusted reader uses positional reads for the statistics-free footer and
+only adjacent authorized column chunks. It verifies each chunk independently.
+Darwin disables descriptor read-ahead and Linux requests random access.
+Application byte traces cannot establish device-level reads.
+
+### Independent format rehearsal
+
+Only isolated tests select the candidate writer. No CLI option or environment
+variable enables it. The default still writes the daily partitions until the
+consumer and subset compatibility work is complete. No existing file is removed.
+
+A single-symbol personal acquisition marked `etf_storage=personal_etf_member_v1`
+retains the original capture, normalized package, calendar and security metadata.
+Its daily and status entries contain logical hashes of the table, date and rows.
+They never identify a second price file. Untagged sources still require every
+original partition. Unknown formats fail closed. An intake may resume from
+verified source evidence before the final member receipt exists.
+
+Owner-side pinned replay compares the member bytes, date and column index,
+daily values and clocks with authenticated captures. Backup checks mixed
+publications before copying. These full audits are separate from bounded
+Development reads. The frozen member API reads authorized chunks only.
+Consumers that only understand daily files must reject marked price sources.
+For a strict offline subset of one frozen personal basket, each selected
+source shard retains its own declared storage format. Daily sources must retain
+the original daily objects. For member-only sources, registration resolves the
+exact frozen parent indexes, verifies the admitted fields and clocks only in
+the inherited warmup and Development window, and stores references only.
+No file is recreated or copied. Missing files never signal a format change.
+The general metadata-only date view remains unchanged. Full consumer acceptance
+is pending before changing the writer policy. Twenty-day blocks remain historical evidence.
+
+### Offline organization of one existing named freeze
+
+For an explicitly authorized upgrade, the operator can issue the following
+once with the exact original source interval and symbols.
+
+```sh
+prajna-data etf-history --offline --personal-research --dataset NAME --symbols CODE... --start START --end END
+```
+
+This form without a version requires one existing named freeze. It does not
+register a new dataset. With an explicit parent version the command still
+derives a strict subset. Pinned history replay without a dataset stays read-only.
+
+The [locked writer](../../native/layout430/README.md) groups column chunks
+across the original warmup and Development days only. The operator checks
+current rights and the original evidence for open, close, suspension and the
+associated clocks. The derived files are keyed to the source, Build, dataset,
+freeze and projection snapshot. A final reference publishes the verified
+layout. A separate digest records that publication for loss detection.
+It grants no data rights. A lost reference with a retained commitment
+blocks research reads. The same offline intake may restore only that
+reference after comparing the original authorized observations to the
+committed files. Never replace conflicting or damaged objects.
+
+Preview and run report `data_layout` as `daily_partitions`, `member_file`
+or `frozen_columns`. A changed layout invalidates the preview. Without
+a binding or independent commitment, complete legacy archives retain their
+original read path. Member-only sources always require their member files.
+A subset may reuse the exact parent files under its inherited cut.
+Identical encoded members share storage by digest. Different authorized
+dates, clocks or values can produce different files.
+ Retry the same request after interruption. Existing daily files,
+receipts and cuts remain untouched. A bound reader rejects corruption.
+The independent single-write policy remains disabled by default.
+The frozen reader neither runs this encoder nor requires it to be installed.
+Physical changes produce new index and receipt hashes. Keep prior receipts
+and freezes intact.
+
+## Original operator workflow
+
 From an empty outer workspace, install PrajnaData including the pinned
 `source` extra. Use one owner-controlled local data root outside Git, shared
 only with other authorized workspaces of the same owner. The ordinary

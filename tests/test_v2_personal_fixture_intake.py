@@ -12,11 +12,11 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 def test_fixed_fixture_uses_a_distinct_origin_and_reopens_without_price_reads(tmp_path, capsys, monkeypatch,
                                                                              transfers, platform):
     from cli_helpers import data_report
-    from prajna_core.data.etf_personal_fixture import FIXTURE_NAME, FIXTURE_SYMBOLS
     from test_v2_etf_builds import no_payload
     from test_v2_etf_history import history
 
     from prajna_core.data.etf_personal_dataset import open_personal_discovery
+    from prajna_core.data.etf_personal_fixture import FIXTURE_NAME, FIXTURE_SYMBOLS
     from prajna_core.workspace.roots import resolve_workspace
 
     ws = tmp_path / "managed"
@@ -46,3 +46,57 @@ def test_fixed_fixture_uses_a_distinct_origin_and_reopens_without_price_reads(tm
             assert view.evidence()["exploration_only"] is False
         history(ws, capsys, "--execute", "--personal-research", "--dataset", "十三只", code=2)
     assert not transfers
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+@pytest.mark.parametrize("legacy", [True, False])
+def test_fixture_member_reopen(tmp_path, platform, capsys, monkeypatch, legacy):
+    from cli_helpers import data_report
+    from test_v2_etf_builds import no_payload
+
+    from prajna_core.data import etf_handoff, etf_members
+    from prajna_core.data.etf_personal_dataset import open_personal_discovery
+    from prajna_core.data.etf_personal_fixture import FIXTURE_NAME
+    from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+    from prajna_core.workspace.roots import resolve_workspace
+
+    ws = tmp_path / "fixture"
+    assert initialize(ws, platform).returncode == 0
+    roots = resolve_workspace(ws)
+    args = ("etf-dataset", "--name", "paired")
+    with monkeypatch.context() as prior:
+        if legacy:
+            archive = etf_handoff.archive_pack_receipt
+
+            def old(data, report):
+                return archive(data, {k: v for k, v in report.items() if k not in ("member_indexes", "coverage_status")})
+            prior.setattr(etf_handoff, "archive_pack_receipt", old)
+        first = data_report(ws, capsys, *args, "--fixture", FIXTURE_NAME)
+    version = first["source_version_id"]
+    report = read_pack_receipt(roots.data, version)
+    if legacy:
+        members = {}
+        key, = report["plan"]["versions"]
+        rows = etf_handoff._verified_rows(roots.data, read_daily_version_header(roots.data, key), None)
+        etf_members.collect(members, rows, report["plan"])
+        etf_members.organize(roots.data, version, members, lambda: None)
+    else:
+        assert report["coverage_status"] == "complete" and len(report["member_indexes"]) == 13
+    cut = (*args, "--warmup", "4", "--discovery-percent", "70")
+    preview = data_report(ws, capsys, *cut)
+    frozen = data_report(ws, capsys, *cut, "--confirm", preview["preview_id"])
+    with open_personal_discovery(roots, "paired", version_id=frozen["dataset_id"]) as view:
+        expected = view.observations()["observations"]
+    with no_payload(monkeypatch), open_personal_discovery(roots, "paired", version_id=frozen["dataset_id"]) as view:
+        assert view.member_observations() == expected
+        pins = etf_members.layout(roots.data, version) if legacy else report["member_indexes"]
+        pin = pins["510300"]
+        lake = roots.data / "market_data"
+        import json
+        index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
+        file = index["file"]
+        member = lake / "etf_members" / file[:2] / (file + ".parquet")
+        member.write_bytes(b"broken")
+        with pytest.raises(ValueError, match="Changed ETF object"):
+            view.member_observations()
+    assert read_pack_receipt(roots.data, version) == report

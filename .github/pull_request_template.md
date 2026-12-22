@@ -4,6 +4,13 @@ Describe the user task, existing path, change and remaining limitations.
 Link relevant issues with Refs. Separate synthetic checks, real use and human acceptance.
 Keep private data and local identifiers out of this PR.
 
+## 个人研究
+
+What does the researcher do differently with already-covered data? Distinguish
+one-time ingestion or updates from work repeated on each run. Report measured
+reuse, waiting time and safeguards, or say what is unverified. For internal
+changes, one sentence explaining why the research path is unchanged suffices.
+
 ## Main delivery
 
 - [ ] For main, update `docs/CAPABILITIES.md` and add one log entry, including scope if behavior is unchanged. For intermediate branches identify the main-bound PR responsible.

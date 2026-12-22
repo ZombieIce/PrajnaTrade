@@ -287,3 +287,17 @@ dependency-free wheel build/install. Run
 `PYTHONPATH=src python -m pytest -q tests/test_workspace_setup.py -m "not isolation"`.
 The separately marked host test requires the real macOS boundaries and must
 not be counted as passed from inside a nested agent sandbox.
+
+### Local ETF layout compatibility
+
+On the [supported platform](../native/layout430/README.md), the normal locked
+workspace installation includes the native writer. Check the target Python
+before activation. Preserve the previous checkout, environment and setup
+snapshot. The recorded repository must contain both target revisions.
+A failed activation restores the original managed links and state.
+To return to a compatible prior revision, use the standard upgrade preview
+and confirmation targeting its full revision in a fresh staged generation.
+Verify that revision can register the required skills and reopen the original
+sources before relying on this route. Repair does not switch releases.
+The [offline organization step](contracts/etf-history.md#offline-organization-of-one-existing-named-freeze)
+is separate from activation. It cannot change a cut.

@@ -1,5 +1,10 @@
 # V2 Architecture Overview
 
+See [personal ETF intake](../contracts/etf-personal-dataset.md) for named
+datasets and [ETF history](../contracts/etf-history.md) for the Data member-file
+candidate. Older partition and grant descriptions retain their original scope.
+Strategies receive only decision-time observations through Discovery.
+
 > Authoritative design rationale lives in [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md). For #196 observed daily only, apply [ADR 0005](../adr/0005-v2-observed-daily.md) and its [conflict index](../adr/README.md). Contracts live in [docs/contracts/README.md](../contracts/README.md). Legacy v1 internals (`src/prajnatrade/`) are documented in [docs/agents/architecture.md](../agents/architecture.md) and are **frozen**.
 
 ## 1. Three-Directory Physical Isolation & Process Identities
@@ -45,7 +50,7 @@
 | Subpackage | Responsibility | Reuse / Boundary |
 | --- | --- | --- |
 | `src/prajna_core/contracts/` | Pure schema & validation types (`DataRequirement`, `DataSnapshot` / `DevDataProjection`, `StrategyManifest`, `StrategyCodeIdentity`, `StrategyDecisionContract`, `CandidateDigest`, `ValidationReceipt`, `StrategyRelease`, `ShadowResult`) | Zero internal business logic; `RedactedEvidenceSummary` concrete vocabulary finalized in `P1-T6`; Batch 2 follows `#155` v0 |
-| `src/prajna_core/data/` | Pool union/dedup, incremental sync orchestration, quality checks, single-cut 70/30 Discovery 数据 projection | Separate observed Builds; Phase 1 providers reuse `local_data.py` Parquet Build & provenance kernel via `legacy_v1` |
+| `src/prajna_core/data/` | Pool union/dedup, incremental sync orchestration, quality checks, single-cut Discovery projection (70/30 for observed Builds) | Separate observed Builds; Phase 1 providers reuse `local_data.py` Parquet Build & provenance kernel via `legacy_v1` |
 | `src/prajna_core/adapters/` | `legacy_v1.py` (sole bridge into `src/prajnatrade/`), `a_stock_data.py`, `ml4t_research.py`, and runtime decision adapters (ML4T Backtest + PrajnaTrade A-share; Phase 6 ML4T Live) | **Hard wall:** only `legacy_v1.py` may import `prajnatrade.*`; `src/prajnatrade/` never imports `prajna_core.*` |
 | `src/prajna_core/market/` | Market-specific rules (A-share trading status, `ADR 0002`/`0003`, whole-lot rules; future Crypto rules) | Whole-lot sizing allowed for `cn_*` (including `cn_etf`), rejected for `crypto_*` |
 | `src/prajna_core/governance/` | Single-cut 70/30 Formal Trailing Validation gate, pre-validation `CandidateDigest` freeze, post-admission `StrategyRelease` freeze, observed overlap warnings or authority `(direction_id, trailing_sessions)` atomic quota, `E3/E4` redaction | Wraps/evolves `research_loop.py` + `plugins.py` without `Final Holdout`; forbids legacy `round detail` reuse; external plugins load/run in restricted identity |
@@ -179,7 +184,7 @@ real five-ETF acceptance result.
 | ML4T Workflow Stage | PrajnaTrade Stage & Tier | Access & Enforcement |
 | --- | --- | --- |
 | 1. Hypothesis | Discovery (`E0`) | Open to Agent + Human; recorded in Knowledge Base |
-| 2. Data | Shared Data Lake | One 70/30 cut per research cycle. Discovery sees only materialized Discovery 数据. |
+| 2. Data | Shared Data Lake | One cut per cycle. Named ETF datasets may choose 70/30 or another supported cut. Discovery sees only materialized Discovery 数据. |
 | 3. Features / 4. CV & Diagnostics / 5. Backtest | Discovery (`E1–E2`) | No Validation 数据, full Build or protected report access. |
 | Gate 5: OOS Holdout | Validation (`E3`, 30% Validation 数据) | Freeze the exact candidate before access. Authority retains its overlap quota; observed records use, warns on overlap and allows acknowledged repeats. Only the operator sees the full report. |
 | 6. Paper Trade | Human Admission → Shadow Live | Observed: both complete, explainable results and a receipt allow human approval without a performance gate. Each approved version has separate replay and forward ledgers. Replay is not forward evidence. |

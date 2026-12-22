@@ -60,7 +60,7 @@ def source_packet(root, *, tail_shift=0):
     return ("minimal-etf", *selection, "--synthetic-sha256", key), path
 
 
-def installed_console(workspace, audit):
+def installed_console(workspace, audit, *, bin_dir=None):
     """Invoke this workspace's installed programs with no sandbox bypass."""
     audit.mkdir()
     env = {key: value for key, value in os.environ.items()
@@ -75,7 +75,7 @@ def installed_console(workspace, audit):
             configured.update(PRAJNA_TEST_DENIAL_LAKE=str(workspace / "PrajnaData" / "market_data"),
                               PRAJNA_TEST_ALLOWED_PARTITIONS=",".join(sorted(allowed)),
                               PRAJNA_TEST_ALLOWED_METADATA_WRITES=",".join(metadata_writes))
-        call = observed_run([workspace / ".venv/bin" / program, command, "--workspace", workspace, *map(str, args)],
+        call = observed_run([(bin_dir or workspace / ".venv/bin") / program, command, "--workspace", workspace, *map(str, args)],
                               cwd=workspace, env=configured, capture_output=True, text=True,
                               timeout=timeout, check=False)
         assert call.returncode == expect, call.stdout or call.stderr

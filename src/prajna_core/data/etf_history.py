@@ -46,10 +46,11 @@ def add_options(command, once):
     for name in ("preview", "execute", "offline"):
         mode.add_argument("--" + name, dest="mode", action="store_const", const=name)
     command.add_argument("--personal-research", action="store_true",
-                         help="Confirm permitted local private use of BaoStock result tables for this request")
+                         help="Confirm local private use. Execute also indexes exact complete legacy hits. "
+                              "Offline version replay remains read-only")
     command.add_argument("--dataset", action=once, metavar="NAME",
-                         help="Pin source evidence for a named new Discovery dataset in a fresh managed workspace")
-    command.add_argument("--version", action=once, help="Exact published ETF history (offline only)")
+                         help="Pin a new source. Offline with exact symbols and dates organizes the existing frozen dataset. Add --version to derive a strict parent subset")
+    command.add_argument("--version", action=once, help="Exact published ETF history (offline); with --dataset, the frozen parent source")
     command.add_argument("--replay-precision", action=once, metavar="ORIGINAL_VERSION",
                          help="Offline: publish a precision successor from retained SDK results only")
 
@@ -129,11 +130,21 @@ def history(roots, args):
         from prajna_core.data.etf_personal_dataset import (
             DatasetIntakeError,
             begin_dataset_intake,
+            organize_named_history,
             record_dataset_source,
+            record_offline_subset,
             verify_named_dataset_intake,
         )
 
         try:
+            if args.mode == "offline" and args.version is None:
+                if not args.personal_research or not args.symbols or args.replay_precision is not None:
+                    raise HistoryError("Select the exact frozen ETF dataset, symbols and personal history interval")
+                return organize_named_history(roots, args.dataset, args.symbols, DateRange(args.start, args.end))
+            if args.mode == "offline" and args.version is not None:
+                if not args.personal_research or not args.symbols or args.replay_precision is not None:
+                    raise HistoryError("Choose explicit ETF symbols, --personal-research and the frozen parent --version")
+                return record_offline_subset(roots, args.dataset, args.version, args.symbols, DateRange(args.start, args.end))
             request = begin_dataset_intake(roots, args, symbols=FUNDS if args.symbols is None else args.symbols)
             report = _history(roots, args, before_sync=lambda: verify_named_dataset_intake(request))
             if report["status"] in {"recorded", "completed"} and report.get("etf_handoff_version"):
@@ -174,7 +185,7 @@ def _history(roots, args, *, before_sync=None):
             before_sync()
         if replay is not None:
             return _replay_precision(roots, interval, replay, symbols)
-        return _sync(roots, args, interval, symbols)
+        return _sync(roots, args, interval, symbols, checkpoint=before_sync)
     finally:
         os.close(lock)
 
@@ -394,14 +405,14 @@ def _replay_precision(roots, interval, predecessor, symbols):
     return _summary(_history_report(interval, symbols), new)
 
 
-def _read_release(roots, interval, version, symbols):
+def _read_release(roots, interval, version, symbols, *, legacy_members=None):
     return read_etf_handoff(
         roots, version, symbols=symbols, start=interval.start, end=interval.end, expected_data_kind="real",
-        archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE,
+        archive_reference=PERSONAL_ARCHIVE, evidence_purpose=PURPOSE, legacy_members=legacy_members,
     )
 
 
-def _sync(roots, args, interval, symbols):
+def _sync(roots, args, interval, symbols, *, checkpoint=None):
     report = _history_report(interval, symbols)
     versions, published, listings, absent, closed = {}, args.version, {}, set(), {}
     if not published and args.personal_research:
@@ -418,7 +429,16 @@ def _sync(roots, args, interval, symbols):
     if args.mode == "preview":
         return {**report, "status": "planned", "etf_handoff_version": published}
     if published:
-        return _summary(report, _read_release(roots, interval, published, symbols))
+        from prajna_core.data.etf_members import organize
+        from prajna_core.data.native_cycle_guard import PERSONAL_DATASET_RECORDS
+
+        managed = os.path.lexists(roots.state_path.parent / PERSONAL_DATASET_RECORDS)
+        convert = args.mode == "execute" and (checkpoint is not None or not managed)
+        members = {} if convert else None
+        release = _read_release(roots, interval, published, symbols, legacy_members=members)
+        if members and release["coverage_status"] == "complete":
+            organize(roots.data, published, members, checkpoint or (lambda: None))
+        return _summary(report, release)
     if not missing and not versions and closed:
         return {**report, "status": "partial", "reason": "no_open_session"}
     if args.mode == "offline":

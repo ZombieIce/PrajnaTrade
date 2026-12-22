@@ -3,6 +3,7 @@
 import json
 import re
 from decimal import Decimal, localcontext
+from hashlib import sha256
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
@@ -21,7 +22,7 @@ from prajna_core.data.etf_field_evidence import (
     synthetic_field_cells,
     synthetic_field_scope,
 )
-from prajna_core.data.etf_personal_fixture import fixture_capture, is_fixture_plan
+from prajna_core.data.etf_personal_fixture import is_fixture_plan
 from prajna_core.data.pack_snapshot import snapshot_summary
 
 COLUMNS = {
@@ -277,7 +278,8 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
                   personal=False, precision=False):
     tables = json.loads(capture.decode("utf-8"), object_pairs_hook=unique_sample_keys)
     has_evidence = isinstance(tables, dict) and "field_evidence" in tables
-    if has_evidence and not (synthetic_field_scope(plan) or (is_fixture_plan(plan) and capture == fixture_capture())):
+    bundled = has_evidence and is_fixture_plan(plan) and sha256(capture).hexdigest() == plan["fixture_sha256"]
+    if has_evidence and not (bundled or synthetic_field_scope(plan)):
         raise ValueError("Field claims are supported only by a native fixed-basket synthetic capture")
     evidence = tables.pop("field_evidence") if has_evidence else None
     reused = {}
@@ -337,7 +339,7 @@ def normalize_sdk(plan, capture, collected_at, *, successful_requests: int | Non
         coverage["precision_warnings"] = warnings
     if empty_halts:  # Preserve the exact coverage binding of existing archives.
         coverage["missing_volume_halt_rows"] = len(empty_halts)
-    cells = synthetic_field_cells(evidence, rows, candidate) if has_evidence else None
+    cells = synthetic_field_cells(evidence, rows, candidate, bundled=bundled) if has_evidence else None
     return candidate, coverage, directory_calls, cells
 
 

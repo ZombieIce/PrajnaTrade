@@ -1,6 +1,7 @@
 """Offline, operator-only maintenance of daily market evidence, never research grants."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -22,20 +23,23 @@ from prajna_core.data.market_versions import (
     acquisition_link,
     is_acquisition_receipt,
     market_lake,
+    member_source,
+    read_daily_version_header,
     read_pack_receipt,
     read_version_header,
     read_version_manifest,
     validate_market_file,
     validate_market_path,
+    verify_etf_source,
 )
 from prajna_core.data.research_cycles import read_cycle_index
 from prajna_core.workspace.roots import WorkspaceRoots, contains_root
-from prajna_core.workspace.setup import validate_workspace_roots
+from prajna_core.workspace.setup import RunWorkspaceBinding, validate_workspace_roots
 from prajna_core.workspace.upgrade import safe_directory
 
 # A prefix is not authority to copy or remove a user's files.
 _OBJECTS = frozenset({
-    "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
+    "etf_frozen_commits", "etf_frozen_links", "etf_layout_links", "etf_layouts", "etf_members", "etf_indexes", "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
     "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
 }) | ACQUISITION_BINDINGS
 
@@ -109,9 +113,12 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
             key = path.relative_to(lake)
             if re.fullmatch(r"tmp[a-z0-9_]{8}", path.name):
                 temporary[key] = fingerprint
+            elif (group.name == "etf_members" and path.name == fingerprint + ".parquet"
+                  and path.parent.name == fingerprint[:2]):
+                files[key] = fingerprint
             elif path.name == fingerprint and path.parent.name == fingerprint[:2]:
                 files[key] = fingerprint
-            elif (group.name in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", path.name)
+            elif (group.name in ACQUISITION_BINDINGS | {"etf_layout_links", "etf_frozen_links", "etf_frozen_commits"} and re.fullmatch("[0-9a-f]{64}", path.name)
                   and path.parent.name == path.name[:2]):
                 files[key] = fingerprint
             else:
@@ -136,6 +143,22 @@ def _clean(lake: Path, duplicates: dict[Path, str]) -> None:
         if _fingerprint(scratch.with_name(fingerprint)) != fingerprint or _fingerprint(scratch) != fingerprint:
             raise ValueError("Writer scratch or retained object changed; inspect storage")
         scratch.unlink()
+
+
+def _verify_member_publication(root, receipt):
+    """Validate committed member-only and mixed handoffs against their retained inputs."""
+    from prajna_core.data.etf_members import collect, verify_members
+
+    plan = receipt["plan"]
+    if "date_view" in plan:
+        return
+    headers = [read_daily_version_header(root, version) for version in plan["versions"]]
+    if not any(member_source(header) for header in headers):
+        return
+    members = {}
+    for header in headers:
+        collect(members, verify_etf_source(root, header), plan)
+    verify_members(root, receipt["member_indexes"], members)
 
 
 def _references(root: Path, files: dict[Path, str]) -> dict:
@@ -177,14 +200,47 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         if acquisitions.setdefault(request_id, target) != target:
             raise ValueError("Conflicting acquisition bindings")
 
+    def require_members(pins):
+        for symbol, pin in pins.items():
+            require("etf_indexes", pin)
+            index = json.loads((root / "market_data" / "etf_indexes" / pin[:2] / pin).read_bytes())
+            member = sha256_text(index["file"], "ETF member")
+            if (index["symbol"] != symbol
+                    or files.get(Path("etf_members", member[:2], member + ".parquet")) != member):
+                raise ValueError("Missing ETF member evidence")
+
     for key in files:
         group = key.parts[0]
+        if group == "etf_frozen_commits":
+            if files.get(Path("etf_frozen_links", key.parent.name, key.name)) != files[key]:
+                raise ValueError("Missing committed ETF layout")
+            continue
+        if group == "etf_frozen_links":
+            layout_id = require("etf_layouts", (root / "market_data" / key).read_text(encoding="ascii"))
+            frozen = json.loads((root / "market_data/etf_layouts" / layout_id[:2] / layout_id).read_bytes())
+            identity = frozen["binding"]
+            if frozen["schema"] != "etf_frozen_layout_v1" or identity["dataset_id"] != key.name:
+                raise ValueError("Invalid frozen member layout")
+            require("pack_receipts", identity["version_id"])
+            require("daily_builds", identity["build_id"])
+            require_members(frozen["member_indexes"])
+            continue
+        if group == "etf_layout_links":
+            from prajna_core.data.etf_members import layout
+
+            require("pack_receipts", key.name)
+            pins = layout(root, key.name)
+            if not pins or "member_indexes" in read_pack_receipt(root, key.name):
+                raise ValueError("Unexpected legacy ETF layout")
+            require_members(pins)
+            continue
         if group in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", key.name):
             bind(key.name, acquisition_link(root, group, key.name))
         if key.name != files[key]:  # Not a content-addressed publication.
             continue
         if key.parts[0] == "pack_receipts":
             receipt = read_pack_receipt(root, key.name)
+            require_members(receipt.get("member_indexes", {}))
             kinds.add(receipt["data_kind"])
             if is_acquisition_receipt(receipt):
                 bind(receipt["request_id"], receipt["version_id"])
@@ -221,6 +277,7 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 if (digest(plan) != receipt["plan_id"]
                         or evidence_plan(plan, plan["evidence_purpose"], refs) != plan):
                     raise ValueError("Invalid synthetic ETF field handoff reference plan")
+                _verify_member_publication(root, receipt)
                 for calendar in plan.get("closed_calendar_refs", []):
                     require("pack_receipts", calendar)
                 for ref in refs:
@@ -289,11 +346,15 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                 accepted.add(require("pack_receipts", version["share_approval_id"]))
             if "acquisition" in version:
                 claims[key.name] = sha256_text(version["acquisition"]["request_id"], "acquisition request")
+            logical = member_source(version)
+            if logical:
+                verify_etf_source(root, version)
             versions[key.name] = {
                 "source": require("daily_sources", version["package_sha256"]),
                 "sources": [require("daily_sources", item) for item in
                             version.get("source_sha256s", [version["package_sha256"]])],
-                "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]],
+                "partitions": [require("daily_parquet", part["sha256"]) for part in version["partitions"]
+                               if not logical or part["table"] not in ("daily", "status")],
                 "field_clocks": [require("daily_clocks", p["clock_id"])
                                  for p in version["partitions"] if "clock_id" in p],
             }
@@ -316,8 +377,20 @@ def validate_market_roots(roots: WorkspaceRoots) -> None:
     """All daily operator entry points must agree on maintainable roots."""
     validate_workspace_roots(roots)
     validate_market_path(roots.data)
+    _require_separate_data(roots)
+
+
+def _require_separate_data(roots):
     if contains_root(roots.state_path.parent, roots.data):
         raise ValueError("Data root must be outside workspace metadata")
+
+
+def current_market_owner_and_lake(binding: RunWorkspaceBinding) -> tuple[str, Path]:
+    """One current root sample for a scoped reader; never a source permission."""
+    owner = binding.current_owner()  # Includes full current workspace placement and state.
+    lake = market_lake(binding.roots.data)  # Includes validate_market_path and writer-lock file checks.
+    _require_separate_data(binding.roots)
+    return owner, lake
 
 
 def _paths(roots, operation, target, archive, expected):

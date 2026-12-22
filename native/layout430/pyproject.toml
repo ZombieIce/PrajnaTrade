@@ -1,0 +1,9 @@
+[build-system]
+requires = ["setuptools>=69", "pyarrow==26.0.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prajna-layout430"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["pyarrow==26.0.1"]

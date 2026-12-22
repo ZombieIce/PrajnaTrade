@@ -66,9 +66,10 @@ def test_staged_install_resumes_named_history_without_rebinding_origin_or_refetc
     tmp_path, capsys, platform, monkeypatch,
 ):
     from cli_helpers import data_report
+    from test_v2_etf_history_batch import provider
+
     from prajna_core.data import etf_handoff
     from prajna_core.data.etf_evidence_refs import require_current_evidence
-    from test_v2_etf_history_batch import provider
 
     previous = publish_skills(platform, "prajna-validation", "prajna-shadow")
     ws = tmp_path / "managed"
@@ -210,8 +211,9 @@ def test_managed_intake_does_not_select_existing_warehouse_data(tmp_path, capsys
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True])
 def test_frozen_personal_dataset_issues_only_development_and_checks_source_withdrawal(
-    tmp_path, capsys, monkeypatch, transfers, platform,
+    tmp_path, capsys, monkeypatch, transfers, platform, legacy,
 ):
     from concurrent.futures import ThreadPoolExecutor
     from datetime import date, timedelta
@@ -250,8 +252,22 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
         ]
 
     transfers.amend = invented_sdk
-    acquisition = history(ws, capsys, "--execute", "--personal-research", "--dataset", "十三只", "--symbols", *THIRTEEN,
-                          start="2024-04-15", end="2024-04-26")
+    from prajna_core.data import etf_handoff, etf_members
+
+    def acquire():
+        return history(ws, capsys, "--execute", "--personal-research", "--dataset", "十三只", "--symbols",
+                       *THIRTEEN, start="2024-04-15", end="2024-04-26")
+    with monkeypatch.context() as prior:
+        if legacy:
+            archive = etf_handoff.archive_pack_receipt
+
+            def original(root, report):
+                report.pop("member_indexes", None)
+                return archive(root, report)
+
+            prior.setattr(etf_members, "publish", lambda *args: {})
+            prior.setattr(etf_handoff, "archive_pack_receipt", original)
+        acquisition = acquire()
     assert len(transfers) == 13
     args = ("etf-dataset", "--name", "十三只", "--warmup", "2", "--discovery-percent", "60")
     date_args = ("etf-dataset", "--name", "十三只", "--warmup", "2", "--discovery-end", "2024-04-21")
@@ -293,6 +309,8 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
             assert view.evidence()["exploration_only"]
             with pytest.raises(ValueError, match="outside"):
                 view.observations(start="2024-04-22", end="2024-04-23")
+            with pytest.raises(ValueError, match="outside"):
+                view.member_observations(start="2024-04-22", end="2024-04-23")
         with pytest.raises(DatasetIntakeError, match="no longer open"):
             view.evidence()
 
@@ -327,6 +345,18 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
         discover("etf", "resume", *picker, **meta_only, code=2, forbid_cycle_and_result=False)
 
     source = read_pack_receipt(roots.data, acquisition["etf_handoff_version"])
+    pins = source.get("member_indexes")
+    if legacy:
+        assert not pins
+        version = acquisition["etf_handoff_version"]
+        frozen = {p: p.read_bytes() for base in (ws / ".prajna/etf-datasets", roots.data / "market_data/daily_cycles")
+                  for p in base.rglob("*") if p.is_file()}
+        assert frozen
+        assert acquire() == {**acquisition, "requests": 0, "transfers": []}
+        assert len(transfers) == 13
+        assert all(p.read_bytes() == body for p, body in frozen.items())
+        assert read_pack_receipt(roots.data, version) == source
+        pins = etf_members.layout(roots.data, version)
     dates = {"2024-04-15", "2024-04-16", *dev}
     allowed = {part["sha256"] for version in source["plan"]["versions"]
                for part in read_daily_version_header(roots.data, version)["partitions"]
@@ -344,6 +374,45 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
         patch.setattr(Path, "open", only_development)
         projection = view.observations()
         assert opened == allowed
+        assert view.member_observations() == projection["observations"]
+        narrowed = view.for_scoring(dev[-2], dev[-1])
+        reference = narrowed.observations()
+        approved = set(reference["warmup"] + reference["dev_calendar"])
+        assert approved < dates
+        import os
+
+        lake = roots.data / "market_data"
+        permitted = {}
+        for symbol, pin in pins.items():
+            index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
+            key = index["file"]
+            inode = (lake / "etf_members" / key[:2] / (key + ".parquet")).stat().st_ino
+            allowed_spans = {index["footer"]: index["size"]}
+            for row in reference["observations"]:
+                if row["symbol"] != symbol:
+                    continue
+                day = row["session"]
+                assert day in approved
+                col = row["field"].removeprefix("etf_")
+                for field in (col, "status_available_at" if col == "suspended" else "available_at"):
+                    start, end, _ = index["locations"][day][field]
+                    allowed_spans[start] = end
+            permitted[inode] = allowed_spans
+        pread = os.pread
+        seen = set()
+
+        def bounded(fd, size, offset):
+            inode = os.fstat(fd).st_ino
+            cursor = offset
+            while cursor < offset + size:
+                cursor = permitted[inode].pop(cursor)
+            assert cursor == offset + size
+            seen.add(inode)
+            return pread(fd, size, offset)
+
+        patch.setattr(os, "pread", bounded)
+        assert narrowed.member_observations() == reference["observations"]
+        assert seen == set(permitted) and not any(permitted.values())
         assert {row["session"] for row in projection["observations"]} == set(
             projection["warmup"] + projection["dev_calendar"]
         )

@@ -11,7 +11,7 @@ import sys
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .migration import migration_plan
@@ -93,7 +93,7 @@ def _validate_placement(roots: WorkspaceRoots) -> None:
         raise ValueError(f"Workspace environment must be {roots.root / '.venv'}")
 
 
-def validate_workspace_roots(roots: WorkspaceRoots) -> None:
+def _checked_workspace_state(roots: WorkspaceRoots, fingerprint: str | None = None) -> dict:
     _validate_placement(roots)
     safe_directory(roots.state_path.parent)
     if roots.state_path.is_symlink() or (
@@ -105,9 +105,32 @@ def validate_workspace_roots(roots: WorkspaceRoots) -> None:
         if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o022:
             raise ValueError(f"Review ownership and permissions of setup metadata: {roots.state_path}")
         # Older pins predate this drift check. Keep those records readable.
-        installation = read_workspace_state(roots.root).get("installation", {})
-        if "roots_sha256" in installation and installation["roots_sha256"] != _roots_hash(roots):
+        state = read_workspace_state(roots.root)
+        installation = state.get("installation", {})
+        if "roots_sha256" in installation and installation["roots_sha256"] != (fingerprint or _roots_hash(roots)):
             raise ValueError(f"Managed roots changed; restore the recorded paths: {roots.state_path}")
+        return state
+    return {}
+
+
+def validate_workspace_roots(roots: WorkspaceRoots) -> None:
+    _checked_workspace_state(roots)
+
+
+@dataclass(frozen=True)
+class RunWorkspaceBinding:
+    """Expected root names only. A physical sample is never retained between calls."""
+
+    roots: WorkspaceRoots
+    _fingerprint: str = field(init=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "_fingerprint", _roots_hash(self.roots))
+
+    def current_owner(self) -> str:
+        validate_private_directory(self.roots.state_path.parent)
+        state = _checked_workspace_state(self.roots, self._fingerprint)
+        return _owner_from_state(self.roots, state, self._fingerprint)
 
 
 def owner_workspace_reference(roots: WorkspaceRoots) -> str:
@@ -115,7 +138,10 @@ def owner_workspace_reference(roots: WorkspaceRoots) -> str:
     validate_private_directory(roots.state_path.parent)
     validate_workspace_roots(roots)
     state = read_workspace_state(roots.root)
-    fingerprint = _roots_hash(roots)
+    return _owner_from_state(roots, state, _roots_hash(roots))
+
+
+def _owner_from_state(roots, state, fingerprint):
     if state.get("roots") != roots.to_json() or state.get("installation", {}).get("roots_sha256") != fingerprint:
         raise ValueError("Fixed grants require the current recorded workspace roots")
     return _physical_reference(roots.root, fingerprint)
@@ -374,21 +400,50 @@ def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _python_check(roots: WorkspaceRoots) -> dict:
+def _layout_contract(platform: Path, revision: str) -> str:
+    """Only the verified target commit can declare a legacy release."""
+    module = "src/prajna_core/data/etf_layout_component.py"
+    if not _git(platform, "ls-tree", "--name-only", revision, "--", module):
+        return ""
+    blob = subprocess.run(["git", "--no-optional-locks", "-C", str(platform), "cat-file", "blob",
+                           f"{revision}:{module}"], capture_output=True, timeout=30)
+    if blob.returncode or not blob.stdout:
+        raise ValueError("Cannot verify target etf_layout_component.py")
+    return hashlib.sha256(blob.stdout).hexdigest()
+
+
+def _python_check(roots: WorkspaceRoots, revision: str) -> dict:
     if not roots.python.is_file() or not (roots.environment / "pyvenv.cfg").is_file():
         raise ValueError(f"Missing workspace Python environment: {roots.python}")
     source = """
-import importlib.metadata, json, pathlib, sys
+import hashlib, importlib.metadata, importlib.util, json, pathlib, sys, tempfile
 import prajna_core
+packages = {d.metadata["Name"].lower().replace("_", "-"): d.version
+            for d in importlib.metadata.distributions()}
+if sys.argv[1]:
+    path = pathlib.Path(prajna_core.__file__).resolve().parent / "data/etf_layout_component.py"
+    spec = importlib.util.find_spec("prajna_core.data.etf_layout_component") if path.is_file() else None
+    if (not spec or spec.origin != str(path) or not path.is_file() or path.is_symlink()
+            or not path.resolve().is_relative_to(pathlib.Path(sys.argv[2]).resolve())
+            or hashlib.sha256(path.read_bytes()).hexdigest() != sys.argv[1]):
+        raise ValueError("Installed etf_layout_component.py does not match the target revision")
+    # Do not execute an old bytecode cache in place of the checked source.
+    with tempfile.TemporaryDirectory() as cache:
+        sys.pycache_prefix = cache
+        from prajna_core.data.etf_layout_component import supported_target, verified_component
+        sys.pycache_prefix = None
+    if supported_target():
+        verified_component()
 print(json.dumps({
     "prefix": sys.prefix, "base_prefix": sys.base_prefix,
     "version": list(sys.version_info[:3]), "executable": sys.executable,
     "module": str(pathlib.Path(prajna_core.__file__).resolve()),
-    "packages": {d.metadata["Name"].lower().replace("_", "-"): d.version
-                 for d in importlib.metadata.distributions()},
+    "packages": packages,
 }))
 """
-    result = json.loads(_run([str(roots.python), "-I", "-B", "-c", source], cwd=roots.root))
+    expected = _layout_contract(roots.platform, revision)
+    result = json.loads(_run([str(roots.python), "-I", "-B", "-c", source, expected, str(roots.environment)],
+                             cwd=roots.root))
     if (
         Path(result["prefix"]).resolve() != roots.environment.resolve()
         or result["prefix"] == result["base_prefix"]
@@ -443,7 +498,7 @@ def _install(
         cwd=roots.platform,
         env=env,
     )
-    python = _python_check(roots)
+    python = _python_check(roots, revision)
     state = {
         "schema_version": 1,
         "repository": repository,
@@ -578,7 +633,7 @@ def _check_installation(roots, state, python):
 def verified_discovery_entry(roots: WorkspaceRoots, state: dict) -> Path:
     """Verify the recorded checkout and packages before returning its installed Discovery entry."""
     _platform_check(roots, state["repository"], state["revision"])
-    _check_installation(roots, state, _python_check(roots))
+    _check_installation(roots, state, _python_check(roots, state["revision"]))
     entry = roots.environment / "bin/prajna-discovery"
     if entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK):
         raise ValueError("Missing recorded Discovery executable; no fallback installation selected")
@@ -600,7 +655,10 @@ def verify(args: argparse.Namespace) -> dict:
             checks[name] = {"status": "failed", "error": str(error)}
 
     check("platform", lambda: _platform_check(roots, state["repository"], state["revision"]))
-    check("python", lambda: _python_check(roots))
+    if checks["platform"]["status"] == "passed":
+        check("python", lambda: _python_check(roots, state["revision"]))
+    else:
+        checks["python"] = {"status": "blocked", "error": "Verify the target revision first"}
 
     check("dependencies", lambda: _check_installation(roots, state, checks["python"]))
     check("storage", lambda: private_storage(roots, repair=False))

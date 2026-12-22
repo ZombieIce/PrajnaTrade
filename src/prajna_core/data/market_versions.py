@@ -132,6 +132,13 @@ def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
     return legacy_v1.checked_bytes(target, fingerprint, group)
 
 
+# Shared immutable market storage primitives. Callers must already hold the owner lock for writes.
+market_object = _object
+market_key = _key
+read_market_object = _checked
+archive_market_object = _archive
+
+
 def _verify(lake: Path, group: str, fingerprint: str) -> None:
     """Hash without materializing a source file or decoding an unselected partition."""
     path = _object(lake, _key(group, fingerprint))
@@ -170,6 +177,19 @@ def field_clock(row, field):
     return tuple(row.get("_clocks", {}).get(field, (row["available_at"], None)))
 
 
+def require_retained_parquet_refs(data_root, fingerprints):
+    """Check physical retention of scoped reference targets without opening market bytes."""
+    lake = market_lake(data_root)
+    for fingerprint in set(fingerprints):
+        path = _object(lake, _key("daily_parquet", fingerprint))
+        try:
+            size = path.lstat().st_size
+        except FileNotFoundError as exc:
+            raise MarketObjectIntegrityError("Missing daily partition") from exc
+        if size == 0:
+            raise MarketObjectIntegrityError("A referenced daily partition is not retained")
+
+
 def verify_dated_partitions(data_root, manifest):
     """Preflight an update before its candidate can recreate missing base objects."""
     lake = market_lake(data_root)
@@ -202,17 +222,47 @@ def _parquet(records: list[dict], data_kind: str) -> bytes:
     return buffer.getvalue().to_pybytes()
 
 
+# Disabled until the default consumer can use independently verified member files.
+# Only isolated synthetic rehearsals override this writer policy.
+WRITE_MEMBER_ONLY = False
+WRITE_CONTIGUOUS_MEMBERS = False
+_MEMBER_STORAGE = "personal_etf_member_v1"
+
+
+def member_source(manifest):
+    if "etf_storage" not in manifest:
+        return False
+    from prajna_core.data.etf_field_evidence import personal_field_scope
+
+    capture = manifest.get("acquisition")
+    if (manifest["etf_storage"] != _MEMBER_STORAGE or manifest["schema"] != "cn-daily-v1"
+            or not capture or "personal_daily" not in capture["coverage"]
+            or not personal_field_scope(capture["plan"], manifest["license"]["reference"])
+            or len(capture["plan"]["codes"]) != 1):
+        raise ValueError("Invalid ETF member storage scope")
+    return True
+
+
+def _logical_digest(name, day, records):
+    return digest({"storage": _MEMBER_STORAGE, "table": name, "date": day, "records": records})
+
+
 def verify_native_partitions(
     data_root: Path, manifest: dict, rows: dict, *, before_read: Callable[[], None] | None = None,
 ) -> None:
     """Match each original partition to its native rows; Parquet byte encodings may vary."""
     lake = market_lake(data_root)
+    logical = member_source(manifest)
     for part, (name, day, batch) in zip(manifest["partitions"], _partitions(rows), strict=True):
         if (part["table"] != name or part["date"] != day
                 or type(part["count"]) is not int or part["count"] != len(batch)):
             raise ValueError("Invalid native partition index")
         if before_read is not None:
             before_read()
+        if logical and name in ("daily", "status"):
+            if part["sha256"] != _logical_digest(name, day, batch):
+                raise ValueError("ETF row digest differs from the retained source")
+            continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
         actual = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=False)
         expected = _native_table(batch, manifest["data_kind"])
@@ -248,8 +298,25 @@ def read_daily_version_header(data_root: Path, version_id: str) -> dict:
 def _verify_payload(lake, manifest):
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _verify(lake, "daily_sources", source)
+    if member_source(manifest):
+        verify_etf_source(lake.parent, manifest)
+        return
     for part in manifest["partitions"]:
         _verify_part(lake, part)
+
+
+def verify_etf_source(data, manifest):
+    """Full owner-side custody check, including a staged source without a handoff."""
+    from prajna_core.data.acquisition import verify_minimal_capture
+
+    verify_minimal_capture(data, manifest)
+    raw = _checked(market_lake(data), "daily_sources", manifest["package_sha256"])
+    warnings = manifest["acquisition"]["coverage"].get("precision_warnings", ())
+    expected, rows = decode_daily(raw, precision_warnings=warnings)
+    if digest({k: manifest[k] for k in expected}) != digest(expected):
+        raise ValueError("ETF source metadata mismatch")
+    verify_native_partitions(data, manifest, rows)
+    return rows
 
 
 def read_version_manifest(data_root: Path, version_id: str) -> dict:
@@ -307,6 +374,8 @@ def read_market_version(
         raise ValueError("Expected a daily market data version")
     if not allow_personal_precision:
         reject_etf_precision_outside_history(manifest)
+    if member_source(manifest):
+        raise ValueError("Use the frozen member view for this ETF source")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         if before_read is not None:
             before_read()
@@ -693,7 +762,7 @@ def archive_original(data_root, raw, evidence, approval, source_id):
 
 
 def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
-                acquisition=None, capture=None, share_plan=None) -> dict:
+                acquisition=None, capture=None, share_plan=None, personal_history=False) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -711,6 +780,9 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
             raise PackRejected("Capture integrity mismatch")
         manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
+    if WRITE_MEMBER_ONLY and personal_history:
+        manifest["etf_storage"] = _MEMBER_STORAGE
+        member_source(manifest)
     approval = None
     if share_plan is not None:
         if name != "universe" or acquisition is not None:
@@ -724,6 +796,10 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
+        if member_source(manifest) and table in ("daily", "status"):
+            parts.append({"table": table, "date": day, "sha256": _logical_digest(table, day, records),
+                          "count": len(records)})
+            continue
         blob = _parquet(records, manifest["data_kind"])
         fingerprint = sha256(blob).hexdigest()
         blobs[fingerprint] = blob
@@ -1028,6 +1104,8 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
         if not check_header:
             before_read()  # Preserve authorization failure ahead of invalid-selection diagnostics.
         raise ValueError("Expected one authorized native ETF daily partition")
+    if member_source(header):
+        raise ValueError("Use the frozen member view for this ETF source")
     parts = partitions.get((table, day), [])
     if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
             or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):
