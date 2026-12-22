@@ -6,13 +6,23 @@ from datetime import date, timedelta
 from unittest.mock import patch
 
 import pytest
+from layout_test_host import native_layout_host
+from test_etf_independent import ARGS, assert_independent, independent
+from test_v2_etf_history import history
+from test_v2_etf_history import transfers as transfers
 
 from prajna_core.data import etf_members as m
 
 
-@pytest.mark.skipif(
-    os.getenv("PRAJNA_TEST_LAYOUT430") != "1", reason="local synthetic layout experiment"
-)
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
+
+@pytest.fixture(autouse=True)
+def native_writer_mode(monkeypatch):
+    assert native_layout_host(), "Requires the native macOS 26+ arm64 CPython 3.12 test host"
+    monkeypatch.setenv("PRAJNA_TEST_LAYOUT430", "1")
+
+
 def test_column_layout(tmp_path):
     lake = m.market_lake(tmp_path, create=True)
     days = {}
@@ -70,3 +80,24 @@ def test_column_layout(tmp_path):
         stream.write(bytes([byte[0] ^ 1]))
     with pytest.raises(ValueError, match="Damaged"):
         m._read_member(tmp_path, report, symbol, dict.fromkeys(dates, fields), lambda: None)
+
+
+def test_layout_recovery_without_second_transfer(tmp_path, capsys, transfers, monkeypatch):
+    from prajna_core.data import etf_layout_component
+
+    independent(monkeypatch)
+
+    def missing():
+        raise ValueError("missing layout wheel")
+
+    with monkeypatch.context() as absent:
+        absent.setattr(etf_layout_component, "verified_component", missing)
+        history(tmp_path, capsys, "--execute", *ARGS, code=2)
+    assert len(transfers) == 2
+    assert not list(tmp_path.rglob("*.parquet"))
+    report = history(tmp_path, capsys, "--execute", *ARGS)
+    assert report["requests"] == 0 and len(transfers) == 2
+    version = report["etf_handoff_version"]
+    assert_independent(tmp_path / "PrajnaData", version)
+    monkeypatch.setattr(etf_layout_component, "verified_component", missing)
+    assert history(tmp_path, capsys, "--offline", "--version", version, *ARGS)["requests"] == 0

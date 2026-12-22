@@ -193,25 +193,3 @@ def test_independent_missing_evidence_stops_replay_and_backup(tmp_path, capsys, 
     history(tmp_path, capsys, "--offline", "--version", version, *ARGS, code=2)
     data_report(tmp_path, capsys, "storage", "backup", "--to", tmp_path / "blocked", code=2)
     assert not path.exists() and not (tmp_path / "blocked").exists()
-
-
-@pytest.mark.skipif(os.getenv("PRAJNA_TEST_LAYOUT430") != "1", reason="optional native wheel")
-def test_layout_recovery_without_second_transfer(tmp_path, capsys, transfers, monkeypatch):
-    from prajna_core.data import etf_layout_component
-
-    independent(monkeypatch)
-
-    def missing():
-        raise ValueError("missing layout wheel")
-
-    with monkeypatch.context() as absent:
-        absent.setattr(etf_layout_component, "verified_component", missing)
-        history(tmp_path, capsys, "--execute", *ARGS, code=2)
-    assert len(transfers) == 2
-    assert not list(tmp_path.rglob("*.parquet"))
-    report = history(tmp_path, capsys, "--execute", *ARGS)
-    assert report["requests"] == 0 and len(transfers) == 2
-    version = report["etf_handoff_version"]
-    assert_independent(tmp_path / "PrajnaData", version)
-    monkeypatch.setattr(etf_layout_component, "verified_component", missing)
-    assert history(tmp_path, capsys, "--offline", "--version", version, *ARGS)["requests"] == 0

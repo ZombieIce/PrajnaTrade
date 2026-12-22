@@ -236,3 +236,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 全新本机个人数据集候选 | 增加命名来源、确认冻结、明确撤回及仅 Development 的 Discovery 选择；不迁移旧工作区。候选工程证据仅限测试替身与拒绝路径，不代表正式十三 ETF 完整验收。 |
 | [#438](https://github.com/ZombieIce/PrajnaTrade/issues/438) · 命名历史同批查询复用（候选） | 日历、上市身份和原始源引用按原权限复用，序列、错误停机和行情粒度不变；合成结果不可当真实数据。 |
 | 主线 CI 原生 ETF 超时诊断（内部） | 产品能力不变。仅合成 CI 汇总通过用例中正常退出的 run、resume、compare 命令次数及阶段耗时、调用数；超时另附受限失败阶段提示；不改变真实研究入口、授权、隔离、预算或放行证据。 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 布局验收分流 | 产品、权限和日常研究操作不变。跨平台测试区分支持写入与拒绝写入；原生列布局及安装版撤销有[独立合成验收命令](agents/testing.md#430-etf-layout-and-installed-scope-acceptance)，未执行不算通过。 |

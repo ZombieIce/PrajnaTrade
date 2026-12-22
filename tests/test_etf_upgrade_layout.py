@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from cli_helpers import offline_env, repo_root
+from layout_test_host import native_layout_host
 from packaging.requirements import Requirement
 from test_etf_offline_frozen_subset import retained_receipts
 from test_personal_etf_shared_cut import CUT, END
@@ -76,8 +77,8 @@ print(json.dumps(sorted(saved.values())))
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
 def test_named_offline(tmp_path, capsys, transfers, platform, monkeypatch):
-    if not etf_layout_component.supported_target():
-        pytest.skip("No packaged writer on this target")
+    native = native_layout_host()
+    assert etf_layout_component.supported_target() is native
     ws = tmp_path / "managed"
     platform = _generation(platform, legacy=True)
     assert initialize(ws, platform).returncode == 0
@@ -107,10 +108,10 @@ def invented(roots, report):
 acquisition.collect_sdk = invented
 """)
 
-    def installed_data(command, *arguments):
+    def installed_data(command, *arguments, code=0):
         process = subprocess.run([roots.python.with_name("prajna-data"), command, "--workspace", ws, *arguments],
                                  cwd=ws, env=env, capture_output=True, text=True, timeout=180)
-        assert process.returncode == 0, process.stdout + process.stderr
+        assert process.returncode == code, process.stdout + process.stderr
         return json.loads(process.stdout)
 
     scope = ("--personal-research", "--dataset", "long", "--symbols", *symbols, "--start", START, "--end", END)
@@ -131,6 +132,17 @@ acquisition.collect_sdk = invented
     assert len(saved) == 10
     state = ws / ".prajna/workspace.json"
     previous = state.read_bytes()
+
+    def owner_files():
+        dirs = (state.parent / "etf-datasets", state.parent / "etf-personal-dataset-reports",
+                roots.data / "market_data/daily_cycles/native-etf")
+        return {p.relative_to(ws): p.read_bytes() for directory in dirs for p in directory.rglob("*")
+                if p.is_file() and p.suffix in {".json", ".pin"}}
+
+    baseline = owner_files()
+    assert len([p for p in baseline if p.name == "comparison.json"]) == len(trials)
+    assert len([p for p in baseline if p.name == "authority.json"]) == len(trials)
+    assert any("native-etf" in p.parts and p.suffix == ".pin" for p in baseline)
     old_python = roots.python
     assert "prajna-layout430" not in json.loads(previous)["installation"]["packages"]
     lake = roots.data / "market_data"
@@ -214,6 +226,47 @@ sys.addaudithook(track)
     with open_personal_discovery(roots, "long") as old_view:
         assert old_view.portfolio_layout() == "daily_partitions"
         assert old_view.portfolio_projection() == before
+    if not native:
+        # Observe the original installed exception, not a replacement for the encoder or transport.
+        events = tmp_path / "encoder-events"
+        with (audit / "sitecustomize.py").open("a") as stream:
+            stream.write(f"events = {str(events)!r}\n")
+            stream.write("""
+def note(value):
+    with open(events, "a") as fp:
+        print(value, file=fp)
+
+def observe(frame, event, arg):
+    if event != "call":
+        return None
+    site = (frame.f_globals.get("__name__"), frame.f_code.co_name)
+    if site == ("prajna_core.adapters.baostock_collector", "collect_sdk"):
+        note("provider")
+    if site == ("prajna_core.data.etf_layout_component", "verified_component"):
+        def observe_encoder(frame, event, arg):
+            if event == "exception" and arg[0] is ValueError:
+                note(str(arg[1]))
+            return observe_encoder
+        return observe_encoder
+
+sys.settrace(observe)
+""")
+        refusal = installed_data("etf-history", "--offline", *scope, code=2)
+        assert refusal["stage"] == "etf-history" and refusal["status"] == "error"
+        assert refusal["error"] == "Invalid ETF history scope, storage or evidence"
+        assert events.read_text().splitlines() == [
+            "Missing or incompatible ETF layout component. Restore the matching installation."
+        ]
+        assert not {"layout", "etf_handoff_version"} & refusal.keys()
+        assert set(trace_file.read_text().splitlines()) == allowed
+        for group in ("etf_members", "etf_indexes", "etf_layouts", "etf_frozen_links", "etf_frozen_commits"):
+            assert not list((lake / group).glob("*/*"))
+        assert owner_files() == baseline and _installed_receipts(roots, trials) == saved
+        assert all((p.stat().st_mtime_ns, p.stat().st_ino) == stat for p, stat in old_files.items())
+        with open_personal_discovery(roots, "long", version_id=freeze["dataset_id"]) as view:
+            assert view.portfolio_layout() == "daily_partitions" and view.portfolio_projection() == before
+        assert len(transfers) == 2
+        return
     result = installed_data("etf-history", "--offline", *scope)
     assert result["layout"] == "etf_frozen_layout_v1"
     assert set(trace_file.read_text().splitlines()) == allowed

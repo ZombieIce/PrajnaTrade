@@ -1163,3 +1163,30 @@ the unchanged research cycle. No real market or forward evidence is produced.
 
 See [CI selection, replay and release gates](ci.md) for the #327 rollout state,
 local preflight, the six stable checks and the evidence required at merge time.
+
+### #430 ETF layout and installed-scope acceptance
+
+These are engineering checks using invented inputs and disposable owners. From the
+repository root, use a CPython 3.12 environment with the project and test dependencies
+installed and `uv` available. Never point these commands at a research workspace.
+
+* The default test collection includes `test_layout_install.py`, `test_etf_layout_binding.py`
+  and `test_etf_upgrade_layout.py`. On the supported macOS host they exercise the
+  real bundled writer, shared immutable objects and the full installed upgrade/reopen/
+  rollback flow. On other platforms they exercise refusal: no new member/index is
+  published; a real managed CLI upgrade still preserves the old freeze, ten invented
+  sealed reports and the daily projection. These tests use synthetic releases, not
+  a real vendor dataset or an actual previous production wheel. The operator CLI
+  exposes a generic intake error on unsupported platforms, not a specific repair diagnosis.
+* **Native writer acceptance** (macOS 26+ arm64, CPython 3.12, matching Arrow):
+  `python -m pytest -q tests/test_layout_install.py tests/test_etf_layout_binding.py tests/test_etf_upgrade_layout.py tests/acceptance_etf_layout_native.py`.
+  The final file explicitly enables the candidate writer only in its own test process.
+  Its two cases exercise contiguous range reads, integrity and recovery without a
+  second transfer. Calling it on an unsupported host fails; that is not a native pass.
+* **Installed lock/withdrawal acceptance**:
+  `python -m pytest -q tests/acceptance_etf_named_scope.py`. This boots a clean
+  installation and checks an actual two-process withdrawal against open and closed views.
+  Neither explicit file is collected by the default `test_*.py` pattern. A fast
+  run, a skip, or a collection-only run is not proof either acceptance ran.
+  Record the matching host, actual command and result separately. No changes to
+  standard CI selectors, macOS isolation assignment or receipt allowlists.

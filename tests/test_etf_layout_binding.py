@@ -1,6 +1,7 @@
 """Pinned metadata on a synthetic lake only."""
 
 import pytest
+from layout_test_host import native_layout_host
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.etf_frozen_layout import binding, frozen_layout
@@ -40,8 +41,6 @@ def test_identical_members_share_objects_across_baskets(tmp_path):
     from prajna_core.data.etf_layout_component import supported_target
     from prajna_core.data.etf_members import write_frozen_member
 
-    if not supported_target():
-        pytest.skip("No native layout component on this platform")
     lake = market_lake(tmp_path / "PrajnaData", create=True)
     days = {f"2025-01-0{i}": {"status": {"suspended": False, "available_at": "09:15"},
                              "daily": {"open": i, "close": i + 1, "available_at": "15:05"}}
@@ -54,6 +53,14 @@ def test_identical_members_share_objects_across_baskets(tmp_path):
     def files():
         return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for group in ("etf_indexes", "etf_members")
                 for p in (lake / group).glob("*/*")}
+
+    native = native_layout_host()
+    assert supported_target() is native
+    if not native:
+        with pytest.raises(ValueError, match="Missing or incompatible ETF layout component"):
+            publish("A", days)
+        assert files() == {}
+        return
 
     pin = publish("A", days)
     publish("B", days)

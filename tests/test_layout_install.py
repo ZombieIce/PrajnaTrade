@@ -4,6 +4,7 @@ from importlib import metadata
 
 import pyarrow as pa
 import pytest
+from layout_test_host import native_layout_host
 from packaging.requirements import Requirement
 
 from prajna_core.data import etf_layout_component as component
@@ -15,8 +16,14 @@ def test_no_private_distribution():
     assert hashlib.sha256(component.BINARY.read_bytes()).hexdigest() == component.EXPECTED
 
 
-@pytest.mark.skipif(not component.supported_target(), reason="macOS 26 arm64 CPython 3.12")
 def test_component_recovery(monkeypatch, tmp_path):
+    native = native_layout_host()
+    assert component.supported_target() is native
+    if not native:
+        monkeypatch.setattr(component.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected native encoder"))
+        with pytest.raises(ValueError, match="Missing or incompatible ETF layout component"):
+            component.reorder_columns(b"")
+        return
     binary, _ = component.verified_component()
     with monkeypatch.context() as conflict:
         conflict.setattr(pa, "__version__", "27.0.0")
