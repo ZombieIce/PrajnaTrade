@@ -245,7 +245,7 @@ def test_verified_offline_handoff_rechecks_exact_roster_share_approval_and_price
 
 
 def test_standard_offline_wrong_etf_type_does_not_read_its_bound_daily_payload(tmp_path, capsys, monkeypatch):
-    from prajna_core.data import acquisition, market_versions
+    from prajna_core.data import acquisition, capture_validation, market_versions
 
     _, _, _, reports, _ = selected(tmp_path, capsys)
     options = (
@@ -260,6 +260,7 @@ def test_standard_offline_wrong_etf_type_does_not_read_its_bound_daily_payload(t
 
     monkeypatch.setattr(market_versions, "_verify_payload", deny)
     monkeypatch.setattr(acquisition, "archived_pack", deny)
+    monkeypatch.setattr(capture_validation, "archived_pack", deny)
     result = data_report(tmp_path, capsys, *options, "--confirm-private-archive", plan["plan_id"],
                          "--etf-price-version", reports[0], "--offline", code=3)
     assert result["packages"]["etf"]["reason"] == "exact_reference_not_verified"

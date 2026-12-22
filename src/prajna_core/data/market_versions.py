@@ -1,9 +1,7 @@
 """Private operator publication. Only the final immutable manifest constitutes a version."""
 
 import json
-import os
 import re
-import stat
 from collections.abc import Callable
 from hashlib import file_digest, sha256
 from itertools import groupby
@@ -17,53 +15,24 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data.capture_validation import verify_minimal_capture
 from prajna_core.data.daily_package import check_local_origin, decode_daily
 from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_objects import MarketObjectIOError as MarketObjectIOError
+from prajna_core.data.market_objects import MarketObjectPathError as MarketObjectPathError
+from prajna_core.data.market_objects import archived_pack as archived_pack
+from prajna_core.data.market_objects import market_key as _key
+from prajna_core.data.market_objects import market_lake as market_lake
+from prajna_core.data.market_objects import market_object as _object
+from prajna_core.data.market_objects import read_daily_version_header as read_daily_version_header
+from prajna_core.data.market_objects import read_market_object as _checked
+from prajna_core.data.market_objects import read_pack_receipt as read_pack_receipt
+from prajna_core.data.market_objects import read_version_header as read_version_header
+from prajna_core.data.market_objects import validate_market_file as validate_market_file
+from prajna_core.data.market_objects import validate_market_path as validate_market_path
+from prajna_core.data.market_objects import version_header_at as _version_header
 from prajna_core.workspace.roots import contains_root
-from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
-
-
-def validate_market_path(data_root: Path) -> None:
-    """Path-only guard; operators additionally validate configured workspace roots."""
-    data = data_root.absolute()
-    reserved = {".prajna", "prajnastrategies", "prajnatrade", ".venv", ".."}
-    if any(part.casefold() in reserved for part in data.parts):
-        raise ValueError("Expected a direct data root outside workspace metadata and reserved assets")
-    lake = data / "market_data"
-    safe_directory(lake)
-    validate_private_directory(data)
-    validate_private_directory(lake)
-
-
-def validate_market_file(path: Path, *, missing_ok: bool = False) -> None:
-    """Same object boundary on publish, read, reuse and storage maintenance."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if missing_ok:
-            return
-        raise
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-        raise ValueError("Expected a private, unlinked ordinary market file")
-
-
-def market_lake(data_root: Path, *, create: bool = False) -> Path:
-    """Resolve the private daily store before any trusted operator access."""
-    validate_market_path(data_root)
-    data = legacy_v1.store_root(data_root, create=create)
-    lake = legacy_v1.store_root(data / "market_data", create=create)
-    validate_market_file(lake / ".writer.lock", missing_ok=True)
-    return lake
-
-
-def _key(group: str, fingerprint: str) -> str:
-    sha256_text(fingerprint, group)
-    return f"{group}/{fingerprint[:2]}/{fingerprint}"
-
-
-class MarketObjectPathError(ValueError):
-    """An individual market object's location failed the existing storage guards."""
 
 
 class ConcurrentMarketAcquisition(ValueError):
@@ -72,27 +41,6 @@ class ConcurrentMarketAcquisition(ValueError):
 
 class MarketObjectIntegrityError(ValueError):
     """The existing content-addressed object's bytes disagree with the write."""
-
-
-class MarketObjectIOError(OSError):
-    """I/O failed while locating or writing an individual market object."""
-
-    def __init__(self, error: OSError):
-        super().__init__(*error.args)
-        self.filename = error.filename
-        self.filename2 = error.filename2
-
-
-def _object(lake: Path, key: str) -> Path:
-    path = lake / key
-    try:
-        safe_directory(path.parent)
-        validate_market_file(path, missing_ok=True)
-    except ValueError as error:
-        raise MarketObjectPathError(str(error)) from error
-    except OSError as error:
-        raise MarketObjectIOError(error) from error
-    return path
 
 
 def _archive_disagrees(lake: Path, key: str, raw: bytes) -> bool:
@@ -125,11 +73,6 @@ def _archive(lake: Path, key: str, raw: bytes) -> None:
                 and _archive_disagrees(lake, key, raw)):
             raise MarketObjectIntegrityError(str(error)) from error
         raise
-
-
-def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
-    target = _object(lake, _key(group, fingerprint))
-    return legacy_v1.checked_bytes(target, fingerprint, group)
 
 
 # Shared immutable market storage primitives. Callers must already hold the owner lock for writes.
@@ -274,27 +217,6 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
-def _version_header(lake: Path, version_id: str) -> dict:
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
-    if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
-            or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
-        raise ValueError("Expected a daily market data version")
-    return manifest
-
-
-def read_version_header(data_root: Path, version_id: str) -> dict:
-    """Read the immutable manifest without dereferencing any of its objects."""
-    return _version_header(market_lake(data_root), version_id)
-
-
-def read_daily_version_header(data_root: Path, version_id: str) -> dict:
-    """Read only daily metadata for authorization; never read a bound payload."""
-    manifest = read_version_header(data_root, version_id)
-    if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
-        raise ValueError("Expected a daily market data version")
-    return manifest
-
-
 def _verify_payload(lake, manifest):
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _verify(lake, "daily_sources", source)
@@ -307,8 +229,6 @@ def _verify_payload(lake, manifest):
 
 def verify_etf_source(data, manifest):
     """Full owner-side custody check, including a staged source without a handoff."""
-    from prajna_core.data.acquisition import verify_minimal_capture
-
     verify_minimal_capture(data, manifest)
     raw = _checked(market_lake(data), "daily_sources", manifest["package_sha256"])
     warnings = manifest["acquisition"]["coverage"].get("precision_warnings", ())
@@ -707,12 +627,6 @@ class PackRejected(ValueError):
     """Only rejected candidates may trigger an alternate source, never corruption of a published version."""
 
 
-def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
-    lake = market_lake(data_root, create=True)
-    path = _object(lake, _key("daily_sources", package_sha256))
-    return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
-
-
 def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -> str:
     lake = market_lake(data_root, create=True)
     fingerprint = digest(receipt)
@@ -721,10 +635,6 @@ def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -
             before_write()
         _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
     return fingerprint
-
-
-def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
-    return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
 def share_approval(plan):

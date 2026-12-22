@@ -144,7 +144,7 @@ def test_one_incomplete_shard_never_advances_the_handoff(tmp_path, capsys):
 
 
 def test_wrong_authority_stale_clock_and_correction_stop_before_payload(tmp_path, capsys, monkeypatch):
-    from prajna_core.data import acquisition, etf_handoff
+    from prajna_core.data import acquisition, capture_validation, etf_handoff
 
     old = baseline(tmp_path, capsys)
     overlap = invented(tmp_path, capsys, END, "2024-04-04")
@@ -155,6 +155,7 @@ def test_wrong_authority_stale_clock_and_correction_stop_before_payload(tmp_path
         pytest.fail("Unauthorized update opened a payload")
 
     monkeypatch.setattr(acquisition, "archived_pack", denied)
+    monkeypatch.setattr(capture_validation, "archived_pack", denied)
     monkeypatch.setattr(etf_handoff, "archived_pack", denied)
     request = ("update-packs", "--base", old["etf_handoff_version"], "--pack", "etf", "--etf-handoff",
                "--as-of", clock, "--through", "2024-04-05", "--preview")
@@ -216,7 +217,7 @@ def test_rehashed_receipt_claims_rejected_before_any_market_read(tmp_path, capsy
     from copy import deepcopy
 
     from prajna_core.contracts.schema import digest
-    from prajna_core.data import acquisition, etf_handoff, market_versions
+    from prajna_core.data import acquisition, capture_validation, etf_handoff, market_versions
     from prajna_core.workspace.roots import resolve_workspace
 
     # Two distinct shards; a separately hashed receipt is not proof of either.
@@ -230,6 +231,7 @@ def test_rehashed_receipt_claims_rejected_before_any_market_read(tmp_path, capsy
 
     with monkeypatch.context() as patch:
         patch.setattr(acquisition, "archived_pack", denied)
+        patch.setattr(capture_validation, "archived_pack", denied)
         patch.setattr(etf_handoff, "archived_pack", denied)
         patch.setattr(market_versions, "read_market_version", denied)
         patch.setattr(etf_handoff, "verify_native_partitions", denied)

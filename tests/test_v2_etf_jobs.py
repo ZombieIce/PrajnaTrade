@@ -121,7 +121,7 @@ def test_explicit_schedule_survives_sleep_and_a_cancelled_manual_subscription(tm
 
 
 def test_deadline_is_bound_and_checked_again_before_payload_or_resume(tmp_path, capsys, wall_clock, monkeypatch):
-    from prajna_core.data import acquisition, etf_handoff
+    from prajna_core.data import acquisition, capture_validation, etf_handoff
 
     old = baseline(tmp_path, capsys)
     args = (tmp_path, capsys, old, END)
@@ -135,6 +135,7 @@ def test_deadline_is_bound_and_checked_again_before_payload_or_resume(tmp_path, 
         pytest.fail("Expired worker read a payload")
 
     monkeypatch.setattr(acquisition, "archived_pack", deny)
+    monkeypatch.setattr(capture_validation, "archived_pack", deny)
     monkeypatch.setattr(etf_handoff, "archived_pack", deny)
     assert job(tmp_path, capsys, "wake", code=3)["jobs"][0]["state"] == "error"
     report = job(tmp_path, capsys, "status", queued, code=2)
@@ -167,7 +168,7 @@ def test_conflicting_binding_blocks_one_job_without_stopping_its_neighbor(tmp_pa
 
 
 def test_simulated_grant_denial_after_admission_precedes_worker_reads(tmp_path, capsys, monkeypatch):
-    from prajna_core.data import acquisition, etf_handoff
+    from prajna_core.data import acquisition, capture_validation, etf_handoff
 
     old = baseline(tmp_path, capsys)
     args = (tmp_path, capsys, old, END, *UNTIL)
@@ -183,6 +184,7 @@ def test_simulated_grant_denial_after_admission_precedes_worker_reads(tmp_path, 
     with monkeypatch.context() as patch:
         patch.setattr(etf_handoff, "plan_archive_permission", revoke)
         patch.setattr(acquisition, "archived_pack", deny)
+        patch.setattr(capture_validation, "archived_pack", deny)
         patch.setattr(etf_handoff, "archived_pack", deny)
         assert job(tmp_path, capsys, "wake", code=3)["jobs"][0]["state"] == "error"
         refused = job(tmp_path, capsys, "status", queued, code=2)
@@ -290,7 +292,7 @@ def test_sleep_during_audit_cannot_publish_after_deadline(tmp_path, capsys, monk
 def test_timed_etf_stops_at_next_protected_operation(
     tmp_path, capsys, wall_clock, monkeypatch, operation, expiry_edge,
 ):
-    from prajna_core.data import acquisition, etf_handoff, market_versions
+    from prajna_core.data import acquisition, capture_validation, etf_handoff, market_versions
 
     old = baseline(tmp_path, capsys)
     through = "2024-04-05"
@@ -376,6 +378,7 @@ def test_timed_etf_stops_at_next_protected_operation(
     with monkeypatch.context() as patch:
         patch.setattr(etf_handoff, "read_daily_version_header", wrap_header(etf_handoff.read_daily_version_header))
         patch.setattr(acquisition, "archived_pack", capture)
+        patch.setattr(capture_validation, "archived_pack", capture)
         patch.setattr(etf_handoff, "archived_pack", track("normalized", etf_handoff.archived_pack))
         patch.setattr(market_versions, "_checked", partition)
         patch.setattr(market_versions, "_verify", source)
@@ -402,7 +405,7 @@ def test_timed_etf_stops_at_next_protected_operation(
 
 @pytest.mark.parametrize("cancel_after", ["capture", "partition"])
 def test_final_cancellation_stops_before_next_protected_read(tmp_path, capsys, monkeypatch, cancel_after):
-    from prajna_core.data import acquisition, etf_handoff, market_versions
+    from prajna_core.data import acquisition, capture_validation, etf_handoff, market_versions
 
     old = baseline(tmp_path, capsys)
     args = (tmp_path, capsys, old, END, *UNTIL)
@@ -438,6 +441,7 @@ def test_final_cancellation_stops_before_next_protected_read(tmp_path, capsys, m
     with monkeypatch.context() as patch:
         if cancel_after == "capture":
             patch.setattr(acquisition, "archived_pack", capture)
+            patch.setattr(capture_validation, "archived_pack", capture)
             patch.setattr(etf_handoff, "archived_pack", deny)
         else:
             patch.setattr(market_versions, "_checked", partition)

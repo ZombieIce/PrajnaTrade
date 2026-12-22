@@ -118,7 +118,7 @@ def test_disjoint_members_need_one_calendar_and_disclose_missing_vs_halts(tmp_pa
 
 
 def test_wrong_scope_kind_grant_and_local_lookalike_never_open_payload(tmp_path, capsys, monkeypatch):
-    from prajna_core.data import acquisition, market_versions
+    from prajna_core.data import acquisition, capture_validation, market_versions
 
     a = acquire(tmp_path, capsys, FIRST, FIRST)
     b = acquire(tmp_path, capsys, LAST, LAST)
@@ -135,6 +135,7 @@ def test_wrong_scope_kind_grant_and_local_lookalike_never_open_payload(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(market_versions, "_verify_payload", denied)
         patch.setattr(acquisition, "archived_pack", denied)
+        patch.setattr(capture_validation, "archived_pack", denied)
         for scope in (SCOPE[:-1], SCOPE[:3] + (FIRST,) + SCOPE[4:],
                       SCOPE[:5] + ("real",) + SCOPE[6:], SCOPE[:6] + SCOPE[8:],
                       SCOPE[:7] + ("QuArAnTiNeD",) + SCOPE[8:]):

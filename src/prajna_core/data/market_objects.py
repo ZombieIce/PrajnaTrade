@@ -1,0 +1,116 @@
+"""Private market object reads shared by capture and version validation."""
+
+import json
+import os
+import stat
+from pathlib import Path
+
+from prajna_core.adapters import legacy_v1
+from prajna_core.contracts.schema import sha256_text
+from prajna_core.workspace.storage import validate_private_directory
+from prajna_core.workspace.upgrade import safe_directory
+
+
+def validate_market_path(data_root: Path) -> None:
+    """Path-only guard; operators additionally validate configured workspace roots."""
+    data = data_root.absolute()
+    reserved = {".prajna", "prajnastrategies", "prajnatrade", ".venv", ".."}
+    if any(part.casefold() in reserved for part in data.parts):
+        raise ValueError("Expected a direct data root outside workspace metadata and reserved assets")
+    lake = data / "market_data"
+    safe_directory(lake)
+    validate_private_directory(data)
+    validate_private_directory(lake)
+
+
+def validate_market_file(path: Path, *, missing_ok: bool = False) -> None:
+    """Same object boundary on publish, read, reuse and storage maintenance."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        raise ValueError("Expected a private, unlinked ordinary market file")
+
+
+def market_lake(data_root: Path, *, create: bool = False) -> Path:
+    """Resolve the private daily store before any trusted operator access."""
+    validate_market_path(data_root)
+    data = legacy_v1.store_root(data_root, create=create)
+    lake = legacy_v1.store_root(data / "market_data", create=create)
+    validate_market_file(lake / ".writer.lock", missing_ok=True)
+    return lake
+
+
+def _key(group: str, fingerprint: str) -> str:
+    sha256_text(fingerprint, group)
+    return f"{group}/{fingerprint[:2]}/{fingerprint}"
+
+
+class MarketObjectPathError(ValueError):
+    """An individual market object's location failed the existing storage guards."""
+
+
+class MarketObjectIOError(OSError):
+    """I/O failed while locating or writing an individual market object."""
+
+    def __init__(self, error: OSError):
+        super().__init__(*error.args)
+        self.filename = error.filename
+        self.filename2 = error.filename2
+
+
+def _object(lake: Path, key: str) -> Path:
+    path = lake / key
+    try:
+        safe_directory(path.parent)
+        validate_market_file(path, missing_ok=True)
+    except ValueError as error:
+        raise MarketObjectPathError(str(error)) from error
+    except OSError as error:
+        raise MarketObjectIOError(error) from error
+    return path
+
+
+def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
+    target = _object(lake, _key(group, fingerprint))
+    return legacy_v1.checked_bytes(target, fingerprint, group)
+
+
+def _version_header(lake: Path, version_id: str) -> dict:
+    manifest = json.loads(_checked(lake, "daily_versions", version_id))
+    if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
+            or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
+def read_version_header(data_root: Path, version_id: str) -> dict:
+    """Read the immutable manifest without dereferencing any of its objects."""
+    return _version_header(market_lake(data_root), version_id)
+
+
+def read_daily_version_header(data_root: Path, version_id: str) -> dict:
+    """Read only daily metadata for authorization; never read a bound payload."""
+    manifest = read_version_header(data_root, version_id)
+    if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
+        raise ValueError("Expected a daily market data version")
+    return manifest
+
+
+def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
+    lake = market_lake(data_root, create=True)
+    path = _object(lake, _key("daily_sources", package_sha256))
+    return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
+
+
+def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
+    return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
+
+
+market_object = _object
+market_key = _key
+read_market_object = _checked
+version_header_at = _version_header

@@ -5,7 +5,7 @@ from hashlib import sha256
 
 from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
-from prajna_core.data.market_versions import (
+from prajna_core.data.market_objects import (
     archived_pack,
     read_daily_version_header,
     read_pack_receipt,

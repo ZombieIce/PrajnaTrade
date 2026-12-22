@@ -9,7 +9,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
-from cli_helpers import observed_run, offline_env, repo_root
+from cli_helpers import PreviewLayoutHint, observed_native, observed_run, offline_env, repo_root
 
 FUNDS = ("511260", "513300", "518880")
 FIRST, LAST = "2024-04-29", "2024-04-30"
@@ -83,9 +83,11 @@ def raw_operator(tmp_path):
 def audited_operator(tmp_path, *, raw=False):
     ws = tmp_path.resolve()
     env = {key: value for key, value in os.environ.items() if not key.startswith("PRAJNA_")}
-    env.update(offline_env(ws))
+    env.update(offline_env(ws, stage_observation=observed_native()))
     with (ws / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
+
+    hint = PreviewLayoutHint() if observed_native() else None
 
     def invoke(*options, code=0, shanghai_day=None, allowed=None, references=(), metadata_writes=(),
                blocked_group=None, program="prajna-data", workspace=ws, forbid_cycle_and_result=False,
@@ -93,6 +95,9 @@ def audited_operator(tmp_path, *, raw=False):
         entry = Path(sys.executable).with_name(program)
         lake = ws / "PrajnaData" / "market_data"
         current = dict(env)
+        current.pop("PRAJNA_TEST_ETF_LAYOUT", None)
+        if hint and program == "prajna-discovery" and options[:2] == ("etf", "run"):
+            current.update(hint.for_run(options[2:]))
         if forbid_cycle_and_result:
             current["PRAJNA_TEST_DENY_CYCLE_AND_RESULT"] = "1"
         if code != 0 or allowed is not None:
@@ -119,6 +124,8 @@ def audited_operator(tmp_path, *, raw=False):
                 assert f"mutation: {blocked_group}" in run.stderr
             return None
         report = json.loads(run.stdout)
+        if hint and code == 0 and program == "prajna-discovery" and options[:2] == ("etf", "preview"):
+            hint.remember(report)
         if code == 2:
             if program == "prajna-data":
                 assert report["status"] == "error" and report["stage"] == options[0]
