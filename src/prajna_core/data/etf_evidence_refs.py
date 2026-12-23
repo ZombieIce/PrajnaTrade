@@ -14,11 +14,13 @@ from prajna_core.data.etf_field_evidence import (
 )
 from prajna_core.data.etf_personal_fixture import (
     FIXTURE_ARCHIVE,
-    FIXTURE_END,
     FIXTURE_EVIDENCE_PURPOSE,
-    FIXTURE_START,
-    FIXTURE_SYMBOLS,
+    FIXTURE_NAMES,
+    fixture_shards,
+    fixture_symbols,
+    fixture_windows,
     is_fixture_plan,
+    verify_fixture_windows,
 )
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
@@ -38,10 +40,13 @@ class FieldEvidencePermissionError(ValueError):
 
 def require_evidence_scope(purpose, selection):
     if (purpose == FIXTURE_EVIDENCE_PURPOSE and selection["data_kind"] == "synthetic"
-            and selection["archive_reference"] == FIXTURE_ARCHIVE
-            and selection["interval"] == {"start": FIXTURE_START, "end": FIXTURE_END}
-            and selection["etf_symbols"] == list(FIXTURE_SYMBOLS) and len(selection.get("versions", ())) == 1):
-        return
+            and selection["archive_reference"] == FIXTURE_ARCHIVE):
+        for recipe in FIXTURE_NAMES:
+            windows = fixture_windows(recipe)
+            if (selection["etf_symbols"] == list(fixture_symbols(recipe))
+                    and selection["interval"] == {"start": windows[0][0], "end": windows[-1][1]}
+                    and len(selection.get("versions", ())) == len(fixture_shards(recipe))):
+                return
     if (purpose != PURPOSE or (selection["data_kind"], selection["archive_reference"]) not in (
             ("synthetic", "fixture-v1"), ("real", PERSONAL_ARCHIVE))
             or (selection["data_kind"] == "synthetic" and selection["etf_symbols"] != ["511260", "513300", "518880"])):
@@ -154,6 +159,10 @@ def evidence_receipts(root, plan, headers, before_read=None):
     """Bind all receipt metadata and present scope/liveness before opening a capture."""
     if "field_references" not in plan:
         return {}
+    if plan["evidence_purpose"] == FIXTURE_EVIDENCE_PURPOSE:
+        plans = [header["acquisition"]["plan"] for header in headers.values()]
+        if not any(verify_fixture_windows(recipe, plans) for recipe in FIXTURE_NAMES):
+            raise ValueError("Expected all fixed personal ETF fixture windows exactly once")
     now = datetime.now(UTC)
     receipts = {}
     for ref in plan["field_references"]:

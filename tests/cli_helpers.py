@@ -42,6 +42,10 @@ from pathlib import Path
 native_command_observation = ContextVar("native_command_observation", default=None)
 
 
+def observed_native():
+    return native_command_observation.get() is not None
+
+
 def observed_run(*args, **kwargs):
     callback = native_command_observation.get()
     if callback is None:
@@ -376,10 +380,44 @@ def round_validate_argv(
     ]
 
 
-def offline_env(tmp_path: Path) -> dict[str, str]:
+class PreviewLayoutHint:
+    """One successful synthetic preview per fixture; never emit its identifier."""
+    def __init__(self):
+        self.pin = None
+        self.layout = None
+
+    def remember(self, reply):
+        self.pin = self.layout = None
+        if type(reply) is not dict:
+            return
+        pin, layout = reply.get("preview_id"), reply.get("data_layout")
+        if type(pin) is str and HEX.fullmatch(pin) and type(layout) is str and layout in ("member_file", "frozen_columns"):
+            self.pin, self.layout = pin, layout
+
+    def for_run(self, options):
+        if self.pin is not None and options.count("--preview-id") == 1:
+            i = options.index("--preview-id") + 1
+            if i < len(options) and options[i] == self.pin:
+                return {"PRAJNA_TEST_ETF_LAYOUT": self.layout}
+        return {}
+
+
+def offline_env(tmp_path: Path, *, stage_observation=False) -> dict[str, str]:
     # A network attempt fails the process even if the CLI would catch the error.
     (tmp_path / "sitecustomize.py").write_text(
         "import os, sys\n"
         "sys.addaudithook(lambda event, args: os._exit(86) if event.startswith('socket.') else None)\n"
     )
-    return {"PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {"PYTHONPATH": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    if stage_observation:
+        try:
+            module = REPO_ROOT / "scripts" / "ci_etf_stages.py"
+            (tmp_path / "synthetic_etf_stages.py").write_bytes(module.read_bytes())
+            with (tmp_path / "sitecustomize.py").open("a") as script:
+                script.write("if 'PRAJNA_TEST_ETF_STAGE_FD' in os.environ:\n"
+                             "    try:\n        from synthetic_etf_stages import install\n        install()\n"
+                             "    except Exception:\n        pass\n")
+            env["PRAJNA_TEST_ETF_STAGE_CAPABLE"] = "1"
+        except OSError:
+            pass  # The pre-existing network refusal hook is already installed.
+    return env

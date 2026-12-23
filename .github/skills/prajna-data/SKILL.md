@@ -18,6 +18,13 @@ coverage; an acquisition receipt is not a frozen dataset. Follow the
 `etf-dataset --name NAME` cut preview/confirmation and the
 [Discovery workflow](../prajna-discovery/SKILL.md#etf-portfolio-preview).
 A confirmed sibling cut is not permission to access another source.
+The local #430 candidate indexes complete legacy hits during authorized
+intake. Execute may fetch gaps. Keep pinned offline replay read-only.
+For an authorized upgrade of an existing named freeze, use the exact source
+symbols and dates with `etf-history --offline --personal-research --dataset NAME`
+without a version. This publishes a derived layout for the original warmup
+and Development selection only. No registration or cut is needed.
+Never rerun intake merely to change parameters or shorten a scoring window.
 
 For **existing grant-bound studies** only, continue through their original
 frozen study and current grant; do not convert their records into personal
@@ -541,7 +548,9 @@ or provider fallbacks to research scripts.
   or trusted archive to Discovery.
 
 
-### 本机个人 ETF Discovery 续接（#438）
+### 仅旧 Grant 研究续接（#438）
+
+新个人命名数据集沿用文首流程。已有冻结直接复用，不签发以下授权。
 
 仅在用户已经明确同一来源、同一本机所有者和长期个人 Discovery 目的时，首次用
 `authorize-etf-research --remember-etf-discovery-preference` 连同明确的有效期，

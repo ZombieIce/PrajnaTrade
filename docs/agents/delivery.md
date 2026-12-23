@@ -54,9 +54,11 @@ assignments for #346, #350 and #400 ended. Their records are evidence only.
 
 Read [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414), the assigned
 capability, current native dependencies, owners and remote main before resuming.
-P0 [#415](https://github.com/ZombieIce/PrajnaTrade/issues/415) targets 1–2
-short PRs into main. No long-lived integration branch or separate review
-ticket. The later stages need their own assignments. Keep #413 Draft and
+Use the current [#218 order](https://github.com/ZombieIce/PrajnaTrade/issues/218)
+and the assigned issue for sequencing. #415 records preview delivery and
+outstanding evidence. Each review includes 个人研究 under #350, covering
+user steps, ingestion versus run work, checks performed and remaining gaps.
+No long-lived integration branch or separate review ticket. The later stages need their own assignments. Keep #413 Draft and
 out of this work. Do not infer any permission to download, retain, validate,
 trade or publish from the technical plan.
 

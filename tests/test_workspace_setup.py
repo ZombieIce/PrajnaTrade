@@ -13,9 +13,8 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-
 from cli_helpers import module_cli, repo_root
-from test_v2_etf_authority import authority  # noqa: F401 (pytest fixture)
+from test_v2_etf_authority import authority as authority
 
 
 def command(*args, cwd=None, env=None):
@@ -109,6 +108,8 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     if src.is_dir():
         for source in src.rglob("*.py"):
             files[source.relative_to(src).as_posix()] = source.read_text()
+        for component in src.rglob("layout430-macos26-arm64.bin"):
+            files[component.relative_to(src).as_posix()] = component.read_bytes()
         scripts = json.loads(src.with_name("scripts.json").read_text())
         for command, target in scripts.items():
             files[info + "entry_points.txt"] += command + " = " + target + chr(10)

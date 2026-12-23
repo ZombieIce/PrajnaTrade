@@ -410,6 +410,7 @@ requires-dist = [
     { name = "polars", specifier = ">=1.0" },
     { name = "polars", marker = "extra == 'ml4t'", specifier = ">=1.0" },
     { name = "pyarrow", specifier = ">=20" },
+    { name = "pyarrow", marker = "python_full_version == '3.12.*' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'", specifier = "==26.0.1" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8.0" },
     { name = "pytest-xdist", marker = "extra == 'test'", specifier = ">=3.6" },
     { name = "pyyaml", specifier = ">=6.0" },

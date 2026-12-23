@@ -19,6 +19,7 @@ if not __package__:
 from scripts import ci  # noqa: E402
 
 SCHEMA = 2
+INSTRUMENTATION_FILES = ("ci.py", "ci_isolation.py", "ci_isolation_probe.py", "ci_etf_stages.py", "ci_native_groups.py")
 MAX_BYTES = 16 * 1024 * 1024
 COLLECT = ("-m", "isolation", "--collect-only", "-q")
 RUN = ("-m", "isolation", "-n", "auto", "--maxprocesses=4", "--dist", "worksteal", "-q", "--durations=25")
@@ -163,9 +164,8 @@ def identity(engine_fixture, *, after=False):
         "runner_os": exact["os"] if hosted else None, "runner_arch": exact["arch"] if hosted else None,
         "image": exact["image"] if hosted else None, "image_os": os.getenv("ImageOS") if hosted else None,
         "command": list(RUN),
-        "instrumentation": ci.digest([hashlib.sha256(path.read_bytes()).hexdigest() for path in (
-            root / "scripts/ci.py", root / "scripts/ci_isolation.py", root / "scripts/ci_isolation_probe.py",
-        )]),
+        "instrumentation": ci.digest([hashlib.sha256((root / "scripts" / name).read_bytes()).hexdigest()
+                                      for name in INSTRUMENTATION_FILES]),
     }
     validate_identity(context)
     return context
@@ -182,7 +182,7 @@ def validate_collection(report):
     return inventory
 
 
-def probe(args, *, assignment=None):
+def probe(args, *, assignment=None, deadline=None):
     with tempfile.TemporaryDirectory() as directory:
         report = Path(directory) / "observed.json"
         # Before loading this plugin, pytest uses existing path-like arguments
@@ -199,9 +199,13 @@ def probe(args, *, assignment=None):
         # Hosted subprocess transcripts may contain private paths or parameters.
         collecting = "--collect-only" in args
         phase = "native_collect" if collecting else "native_run"
+        budget = 300 if collecting else ci.RUN_TIMEOUT_SECONDS
+        if deadline is not None:
+            budget = min(budget, int(deadline - time.monotonic()))
+            require(budget > 0, "native arm time budget exhausted")
         try:
             code, _ = ci.supervised_pytest(
-                command, env, phase=phase, timeout=300 if collecting else ci.RUN_TIMEOUT_SECONDS,
+                command, env, phase=phase, timeout=budget,
                 quiet=os.getenv("GITHUB_ACTIONS") == "true",
             )
         except OSError:

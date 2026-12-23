@@ -15,23 +15,23 @@ from prajna_core.adapters.baostock_collector import (
 from prajna_core.adapters.baostock_daily import COLUMNS, confirmed_closure, normalize_sdk
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
-from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.data.capture_validation import inspect_capture
+from prajna_core.data.capture_validation import normalized_input as _normalized_input
+from prajna_core.data.capture_validation import personal_cells as _personal_cells
+from prajna_core.data.capture_validation import verify_minimal_capture as verify_minimal_capture
 from prajna_core.data.daily_package import (
-    DailyValidationError,
     check_local_origin,
     daily_units,
     recorded_precision_policy,
-    transient_daily_rows,
 )
 from prajna_core.data.etf_field_evidence import (
     PERSONAL_ARCHIVE,
     field_contract,
-    personal_field_cells,
     personal_field_scope,
-    personal_metadata,
     readback_observation,
 )
-from prajna_core.data.etf_personal_fixture import fixture_capture, is_fixture_plan
+from prajna_core.data.etf_personal_fixture import fixture_capture, fixture_plan_recipe
 from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_versions import (
     acquired_version,
@@ -46,6 +46,7 @@ from prajna_core.data.market_versions import (
     read_market_version,
     reject_etf_precision_outside_history,
     source_assurance,
+    version_report,
 )
 from prajna_core.data.minimal_etf import minimal_etf, transient_etf_gaps
 from prajna_core.workspace.roots import contains_root
@@ -190,9 +191,10 @@ def _plan(args):
 
 def _fixture(roots, args, plan):
     if getattr(args, "bundled_personal_etf_fixture", False):
-        if args.synthetic_sdk is not None or not is_fixture_plan(plan):
+        recipe = fixture_plan_recipe(plan)
+        if args.synthetic_sdk is not None or recipe is None:
             raise ValueError("Expected the exact bundled personal ETF fixture")
-        return fixture_capture()
+        return fixture_capture(**plan["interval"], recipe=recipe, symbols=tuple(code[3:] for code in plan["codes"]))
     if args.synthetic_sdk is None:
         raise ValueError("Missing synthetic fixture")
     protected = (
@@ -249,21 +251,8 @@ def _checked(issue, check, *args, **kwargs):
 
 
 def _inspect(plan, raw, collected, *, successful_requests=None, board_range=None, personal=False, precision=False):
-    try:
-        return normalize_sdk(plan, raw, collected, successful_requests=successful_requests, board_range=board_range,
-                             **({"personal": True} if personal else {}), **({"precision": precision} if precision else {}))
-    except AcquisitionRejected:
-        raise
-    except ValueError as error:
-        if personal and isinstance(error, DailyValidationError):
-            raise AcquisitionRejected(error.issue) from None
-        raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
-    except Exception as error:
-        if plan["asset"] == "stock":
-            raise AcquisitionRejected(AcquisitionIssue.UNKNOWN) from None
-        if isinstance(error, (KeyError, TypeError, RecursionError, OverflowError)):
-            raise AcquisitionRejected(AcquisitionIssue.NORMALIZATION_REJECTED) from None
-        raise
+    return inspect_capture(plan, raw, collected, normalize=normalize_sdk, successful_requests=successful_requests,
+                           board_range=board_range, personal=personal, precision=precision)
 
 
 def _archive_failure(report):
@@ -312,60 +301,6 @@ def read_minimal_etf_handoff(roots, version, *, expected_plan_id=None, expected_
         return verified
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError("Expected an approved Minimal ETF acquisition") from exc
-
-
-def _personal_cells(candidate, coverage, capture):
-    rows = transient_daily_rows(candidate, precision_warnings=coverage.get("precision_warnings", ()))
-    return personal_field_cells(rows, candidate, capture, coverage.get("quarantined", ()))
-
-
-def _normalized_input(report, license_info, request_id, raw, candidate, coverage, *, precision_origin=None):
-    plan = report["plan"]
-    candidate.update(source=plan["source"], data_kind=plan["data_kind"], license=license_info)
-    check_local_origin(candidate, plan["source"], license_info["reference"], plan["data_kind"])
-    normalized = canonical_json(candidate).encode("ascii")
-    fingerprint = sha256(normalized).hexdigest()
-    binding = {
-        "plan": plan,
-        "request_id": request_id,
-        "plan_id": report["plan_id"],
-        "capture_bytes": len(raw),
-        "capture_sha256": sha256(raw).hexdigest(),
-        "coverage": coverage,
-        "normalized_bytes": len(normalized),
-    }
-    if precision_origin is not None:
-        binding.update(precision_replay_of=precision_origin["version_id"],
-                       precision_parent_receipt=precision_origin["receipt_id"])
-    if personal_field_scope(plan, license_info["reference"]):
-        cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
-        binding["coverage"] = {**coverage, "personal_daily": personal_metadata(candidate, cells)}
-    return normalized, fingerprint, binding
-
-
-def verify_minimal_capture(data_root, manifest):
-    """Authenticate the package from the permitted SDK capture; return its optional synthetic field facts."""
-    bound = manifest["acquisition"]
-    raw = archived_pack(data_root, bound["capture_sha256"])
-    if not raw or len(raw) != bound["capture_bytes"]:
-        raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    personal = personal_field_scope(bound["plan"], manifest["license"]["reference"])
-    if personal:
-        from prajna_core.data.etf_history_components import verify_components
-
-        verify_components(data_root, bound["plan"], raw)
-    candidate, coverage, _, cells = _inspect(
-        bound["plan"], raw, manifest["collected_at"], personal=personal,
-        precision=recorded_precision_policy(bound["coverage"].get("precision_warnings")),
-    )
-    _, fingerprint, expected = _normalized_input(
-        bound, manifest["license"], bound["request_id"], raw, candidate, coverage,
-        precision_origin={"version_id": bound["precision_replay_of"], "receipt_id": bound["precision_parent_receipt"]}
-        if "precision_replay_of" in bound else None,
-    )
-    if digest(expected) != digest(bound) or fingerprint != manifest["package_sha256"]:
-        raise AcquisitionRejected(AcquisitionIssue.ARCHIVE_REJECTED)
-    return _personal_cells(candidate, coverage, bound["capture_sha256"]) if personal else cells
 
 
 def replay_etf_precision(roots, origin, *, preflight_only=False, successor_manifests=None):
@@ -608,6 +543,7 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
                 expected_sha256=fingerprint,
                 acquisition=binding,
                 capture=raw,
+                personal_history=private_precision,
             )
         except (ValueError, OSError):
             if not personal_history or args.mode != "execute":
@@ -625,8 +561,11 @@ def _acquire_daily(roots, args, *, write_receipt, board_range, shared_budget=Non
         cells = _personal_cells(candidate, coverage, binding["capture_sha256"])
     if cells is not None and write_receipt:
         try:
-            read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False,
-                                allow_personal_precision=private_precision)
+            if "etf_storage" in version:
+                version_report(roots.data, version["version_id"])
+            else:
+                read_market_version(roots.data, version["version_id"], symbols=args.symbols, use_threads=False,
+                                    allow_personal_precision=private_precision)
         except (ValueError, OSError):
             if not personal_history or args.mode != "execute":
                 raise

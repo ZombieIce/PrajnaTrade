@@ -113,24 +113,21 @@ def test_complete_gate_checks_native_origin_shards_and_attempt(tmp_path, runtime
 
     monkeypatch.setattr(mac.ci, "git", lambda *args: runtime["tree"])
     monkeypatch.setenv("GITHUB_WORKFLOW_SHA", runtime["workflow"])
-    inventory = {engine.NATIVE_SENTINEL: "redacted", "9"*64: "redacted"}
-    plan = dict(schema=engine.SCHEMA, identity=runtime, inventory=inventory,
-                collection_skips={}, shards=engine.split(inventory, {}), known_weights=0,
-                history_sha256=mac.HISTORY_SHA)
-    engine.write(tmp_path / "mac_plan.json", plan)
-    needs = {"mac_plan": {"outputs": {"checksum": mac.digest(plan)}}}
-    for index, job in enumerate(["mac_a", "mac_b"]):
-        ids = plan["shards"][index]
-        report = dict(exit=0, errors=0, inventory=[], collection_skips={}, worker_collections=[ids],
-                      phases={ids[0]: [[p, "passed", 5, None] for p in engine.PHASES]})
-        receipt = dict(job=job, binding="current", identity=runtime, report=report, plan=mac.digest(plan),
-                       junit_ids=ids, junit_digest="1"*64)
+    from test_ci_native_groups import plan_for, sample
+
+    plan = plan_for(runtime)
+    packet = dict(manifest=plan, groups=mac.groups.frozen(plan))
+    engine.write(tmp_path / "mac_plan.json", packet)
+    needs = {"mac_plan": {"outputs": {"checksum": mac.digest(packet)}}}
+    for job in ["mac_a", "mac_b"]:
+        rows = sample(plan, job, runtime, "current")
+        receipt = dict(job=job, binding="current", identity=runtime, plan=mac.digest(packet), groups=rows)
         path = tmp_path / (job + ".json")
         engine.write(path, receipt)
         needs[job] = {"outputs": {"checksum": mac.digest(receipt)}}
     mac.reconcile(tmp_path, needs, runtime["tested"], "current")
-    assert json.loads(capsys.readouterr().out)["passed"] == 2
-    for change in ({"binding": "prior"}, {"job": "mac_a"}, {"plan": "foreign"}, {"junit_ids": []}):
+    assert json.loads(capsys.readouterr().out)["passed"] == len(plan["inventory"])
+    for change in ({"binding": "prior"}, {"job": "mac_a"}, {"plan": "foreign"}, {"groups": []}):
         wrong = dict(receipt, **change)
         path.write_text(engine.encoded(wrong))
         needs["mac_b"]["outputs"]["checksum"] = mac.digest(wrong)

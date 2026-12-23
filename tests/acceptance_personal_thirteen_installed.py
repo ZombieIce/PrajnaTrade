@@ -12,7 +12,7 @@ from hashlib import sha256
 from stat import S_ISDIR
 
 import pytest
-from cli_helpers import observed_run, offline_env, repo_root
+from cli_helpers import PreviewLayoutHint, observed_native, observed_run, offline_env, repo_root
 from test_v2_etf_basket_continuity import THIRTEEN
 from test_v2_etf_research_bridge import DENIED_ACCESS_AUDIT
 from test_v2_observed_discovery import MACOS
@@ -60,26 +60,33 @@ def source_packet(root, *, tail_shift=0):
     return ("minimal-etf", *selection, "--synthetic-sha256", key), path
 
 
-def installed_console(workspace, audit):
+def installed_console(workspace, audit, *, bin_dir=None):
     """Invoke this workspace's installed programs with no sandbox bypass."""
     audit.mkdir()
     env = {key: value for key, value in os.environ.items()
            if key in {"PATH", "LANG", "TMPDIR"}}
-    env.update(offline_env(audit), HOME=str(audit), UV_OFFLINE="1", UV_NO_INDEX="1")
+    env.update(offline_env(audit, stage_observation=observed_native()), HOME=str(audit), UV_OFFLINE="1", UV_NO_INDEX="1")
     with (audit / "sitecustomize.py").open("a", encoding="utf-8") as script:
         script.write(DENIED_ACCESS_AUDIT)
 
+    hint = PreviewLayoutHint() if observed_native() else None
+
     def invoke(program, command, *args, expect=0, allowed=None, metadata_writes=(), timeout=180):
         configured = dict(env)
+        if hint and (program, command, args[:1]) == ("prajna-discovery", "etf", ("run",)):
+            configured.update(hint.for_run(args[1:]))
         if allowed is not None:
             configured.update(PRAJNA_TEST_DENIAL_LAKE=str(workspace / "PrajnaData" / "market_data"),
                               PRAJNA_TEST_ALLOWED_PARTITIONS=",".join(sorted(allowed)),
                               PRAJNA_TEST_ALLOWED_METADATA_WRITES=",".join(metadata_writes))
-        call = observed_run([workspace / ".venv/bin" / program, command, "--workspace", workspace, *map(str, args)],
+        call = observed_run([(bin_dir or workspace / ".venv/bin") / program, command, "--workspace", workspace, *map(str, args)],
                               cwd=workspace, env=configured, capture_output=True, text=True,
                               timeout=timeout, check=False)
         assert call.returncode == expect, call.stdout or call.stderr
-        return json.loads(call.stdout)
+        reply = json.loads(call.stdout)
+        if hint and expect == 0 and (program, command, args[:1]) == ("prajna-discovery", "etf", ("preview",)):
+            hint.remember(reply)
+        return reply
 
     return invoke
 

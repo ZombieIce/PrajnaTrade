@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
                        ("cancel", "Request an observed acquisition or Discovery batch stop"),
                        ("receipt", "Read a frozen snapshot receipt without writing or fetching"),
                        ("rebuild", "Reproduce an archived automatic-history Build offline"),
-                       ("authorize-etf-research", "Issue a workspace-local ETF research grant"),
+                       ("authorize-etf-research", "Issue a legacy study Grant (not for named personal datasets)"),
                        ("revoke-etf-research", "Revoke a workspace-local ETF research grant"),
                        ("discover", "在隔离环境中仅使用 Discovery 数据进行研究")):
         if discovery_only:

@@ -229,3 +229,40 @@ An unavailable observation never substitutes for an execution or its exception. 
 intervals suppress the hint: individual subspans cannot exceed their matching case totals;
 the sum of separately rounded phase wall times gets a rounding allowance. CPU may exceed wall
 time, so those two clocks are not cross-validated.
+
+For an instrumented synthetic installed ETF run, the optional `etf_stages` field
+reports only fixed operator-side stage buckets. Each pair is [calls entered,
+exclusive elapsed milliseconds up to the last observed transition]. Nested
+integrity checks, history construction and worker exchanges are not charged
+twice; exchange measures operator wait, not child CPU. The three ledger labels
+follow the operator's fixed candidate → monthly comparator → hold comparator
+order, not strategy names. Sealing and persisted result reads have separate
+buckets. The named and legacy access guards remain in place on every call;
+counts describe instrumented invocations, not distinct permission decisions.
+`active` is the last unfinished stage (if any); uninstrumented intervals and
+the unfinished tail are not imputed. Absence is unknown, never zero or a pass.
+Only the two existing synthetic operator fixtures opt in. A private temporary
+counter buffer is published after each transition; the operator consumes and
+closes its descriptor at startup, before creating any restricted worker. No
+arguments, path, return value or traceback is sampled or serialized.
+
+The same synthetic instrumentation covers independent ETF resume and compare
+commands. `etf_completed_v1` merges exits with code zero from passing cases
+by command only (count, total wall milliseconds, and the same fixed stage
+counts/milliseconds). It does not identify cases, equate exit zero to research
+acceptance, establish a percentile or change any gate. A restore entry means
+the operator actually entered the persisted receipt reader, not merely that a
+resume was requested. A timeout still uses the separate failure-only hint.
+
+For #446, legacy and named projection entries are distinct. Reader buckets
+mean a call entered the daily or member reader, not a completed disk read.
+The two member layouts share a reader: only a matching successful synthetic
+preview in that fixture supplies the public layout label, after the normal
+run's layout check. No match means unclassified, not a fallback. Raw helper
+calls without a parsed preview likewise cannot infer a layout. Identifiers
+are never included in the observer environment or its bounded output.
+Exclusive integrity buckets distinguish Grant owner/record/parent checks,
+named rights, origin, directory binding, withdrawals, expiry and member
+target checks; the generic guard bucket now excludes those instrumented
+children. Neither older totals nor counts are directly comparable after
+splitting a bucket. Missing observations remain unknown.

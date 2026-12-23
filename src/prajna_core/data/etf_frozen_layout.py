@@ -1,0 +1,94 @@
+"""Owner-only projection of the authorized part of an existing named freeze."""
+import json
+import os
+
+from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.data.etf_members import materialize, write_frozen_member
+from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_versions import (
+    archive_market_object,
+    market_key,
+    market_lake,
+    market_object,
+    read_market_object,
+)
+
+
+def binding(record):
+    return {key: record[key] for key in ("dataset_id", "version_id", "build_id", "frozen_id", "dev_snapshot_id")}
+
+
+def _reference(lake, record, group):
+    path = market_object(lake, market_key(group, record["dataset_id"]))
+    if not os.path.lexists(path):
+        return None
+    return read_local_packet(path, "frozen ETF layout binding", limit=64).decode("ascii")
+
+
+def _pinned(lake, record, key):
+    body = json.loads(read_market_object(lake, "etf_layouts", key))
+    if (body["schema"] != "etf_frozen_layout_v1" or body["binding"] != binding(record)
+            or set(body["member_indexes"]) != set(record["projection_reference"]["selection"]["symbols"])):
+        raise ValueError("Invalid frozen ETF layout binding")
+    return body["member_indexes"]
+
+
+def frozen_layout(data, record):
+    lake = market_lake(data)
+    link = _reference(lake, record, "etf_frozen_links")
+    committed = _reference(lake, record, "etf_frozen_commits")
+    if committed is not None and link != committed:
+        raise ValueError("Missing or conflicting committed ETF layout link")
+    return None if link is None else _pinned(lake, record, link)
+
+
+def recovery_pins(data, record):
+    """Only Data intake can repair a missing reference. Never replace a conflicting one."""
+    lake = market_lake(data)
+    if _reference(lake, record, "etf_frozen_links") is not None:
+        return None
+    key = _reference(lake, record, "etf_frozen_commits")
+    return None if key is None else _pinned(lake, record, key)
+
+
+def commit_layout(data, record, pins, checkpoint):
+    lake = market_lake(data)
+    body = {"schema": "etf_frozen_layout_v1", "binding": binding(record), "member_indexes": pins}
+    key = digest(body)
+    checkpoint()
+    archive_market_object(lake, market_key("etf_layouts", key), canonical_json(body).encode("ascii"))
+    for group in ("etf_frozen_links", "etf_frozen_commits"):
+        checkpoint()
+        archive_market_object(lake, market_key(group, record["dataset_id"]), key.encode("ascii"))
+
+
+def _rows(values):
+    members = {}
+    for row in values:
+        field = row["field"].removeprefix("etf_")
+        if field not in {"open", "close", "suspended"}:
+            raise ValueError("Unexpected frozen field")
+        day = members.setdefault(row["symbol"], {}).setdefault(row["session"], {})
+        target = day.setdefault("status" if field == "suspended" else "daily", {})
+        clock = row["system"]["received_at"]
+        if field in target or target.setdefault("available_at", clock) != clock:
+            raise ValueError("Conflicting frozen observations")
+        target[field] = row["value"]
+    return members
+
+
+def publish_frozen(data, record, report, objects, values, checkpoint):
+    """Caller holds the lake writer and workspace locks. Publish the reference last."""
+    lake = market_lake(data)
+    members = _rows(values)
+    days = set(record["warmup"] + record["development"])
+    if (set(members) != set(record["projection_reference"]["selection"]["symbols"])
+            or any(set(series) != days or any("status" not in day for day in series.values())
+                   for series in members.values())):
+        raise ValueError("Incomplete frozen ETF coverage")
+    pins = {symbol: write_frozen_member(lake, symbol, series, checkpoint)
+            for symbol, series in sorted(members.items())}
+    actual = materialize(data, {**report, "member_indexes": pins}, objects, checkpoint)
+    if sorted(values, key=digest) != sorted(actual, key=digest):
+        raise ValueError("Frozen layout disagrees with source evidence")
+    commit_layout(data, record, pins, checkpoint)

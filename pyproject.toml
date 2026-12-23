@@ -13,6 +13,7 @@ dependencies = [
     "numpy>=2.0",
     "pandas>=2.2",
     "pyarrow>=20",
+    "pyarrow==26.0.1; python_full_version == '3.12.*' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
     "packaging>=24.2",
     "polars>=1.0",
     "scipy>=1.14",
@@ -46,3 +47,6 @@ markers = [
     "isolation: requires the real macOS sandbox_init boundary; excluded in nested/sandboxed sessions",
     "docker: requires a local Docker/Colima daemon and the issue 27 runner image; skipped when unavailable",
 ]
+
+[tool.setuptools.package-data]
+"prajna_core.data" = ["layout430-macos26-arm64.bin"]

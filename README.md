@@ -29,7 +29,7 @@ Built on **ML4T + a-stock-data + Prajna Core** — turning autonomous agent rese
 
 `Discovery (70% Discovery 数据)` → `Validation (30% Validation 数据, isolated)` → `Human Admission` → `Shadow Live (Isolated Per-Release Ledgers)`
 
-- **Single-cut 70/30 boundary:** Discovery uses only the materialized research projection. Strategy code (策略代码) runs in isolation. Daily updates never move a cycle's cut.
+- **Single cut (70/30 optional for personal ETFs):** Discovery uses only the materialized research projection. Strategy code (策略代码) runs in isolation. Daily updates never move a cycle's cut.
 - **Observed daily policy in this revision:** observations do not certify exchange coverage or opening eligibility. Record Validation usage and acknowledge repeats on overlap. Complete, explainable candidate and benchmark results plus a valid receipt allow human admission regardless of returns. Replay is not forward performance.
 - **Compatibility:** omitted archived date axes still mean `authority`, with original quotas, keys and calculations. [Verify your pin](docs/workspace-setup.md) before using the new workflow.
 - **Default skills:** `prajna-define`, `prajna-data`, `prajna-universe`, `prajna-factor`, `prajna-discovery`, `prajna-validation` and `prajna-shadow`. `prajna-retro` is optional. V1 has a separate entry point.
@@ -51,6 +51,16 @@ A [reproducible synthetic package](examples/define/etf_daily/manifest.yaml)
 demonstrates the public command and Registry handoff without market data.
 
 ### ETF portfolio research preview (P0)
+
+Start a [named dataset](docs/contracts/etf-personal-dataset.md) with
+`etf-history --dataset` and confirm its cut with `etf-dataset`. Reuse
+the freeze for parameter changes. Replay legacy studies with their original
+Grant. Main includes the 513500 split (#442), scoring windows and research
+income (#444). Real income acceptance is pending. The [member-file candidate](docs/contracts/etf-history.md)
+indexes complete legacy hits without downloads during intake. Pinned offline
+replay stays read-only. Only synthetic checks have run. On supported Apple silicon installations, the locked writer
+can organize an existing freeze offline. Portfolio reads reuse that layout.
+Personal research needs no compilation, download or new cut.
 
 In the [pinned workspace](docs/workspace-setup.md), check `prajna-setup verify --require-isolation`
 then see [ETF portfolio Discovery](.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)

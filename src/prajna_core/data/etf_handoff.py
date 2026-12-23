@@ -31,11 +31,12 @@ from prajna_core.data.etf_evidence_refs import (
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE, personal_field_scope
 from prajna_core.data.etf_personal_fixture import (
     FIXTURE_ARCHIVE,
-    FIXTURE_END,
     FIXTURE_EVIDENCE_PURPOSE,
-    FIXTURE_START,
-    FIXTURE_SYMBOLS,
+    FIXTURE_NAME,
     fixture_sha256,
+    fixture_shards,
+    fixture_symbols,
+    fixture_windows,
 )
 from prajna_core.data.etf_research_preferences import PERSONAL_FIELDS
 from prajna_core.data.market_storage import validate_market_roots
@@ -47,6 +48,7 @@ from prajna_core.data.market_versions import (
     acquisition_request,
     archive_pack_receipt,
     archived_pack,
+    member_source,
     read_daily_version_header,
     read_pack_receipt,
     reject_etf_precision_outside_history,
@@ -124,7 +126,8 @@ def _check_inventory(meta):
                    for k in ("capture_bytes", "normalized_bytes"))):
         raise ETFHandoffError("Expected only the native Minimal ETF capture and normalized package")
     # Updates, clock sidecars and reassembled histories have different provenance.
-    if (meta.keys() != {"schema", "scope", "interval", "frequency", "price_basis", "timezone", "data_kind",
+    extra = {"etf_storage"} if member_source(meta) else set()
+    if (meta.keys() != extra | {"schema", "scope", "interval", "frequency", "price_basis", "timezone", "data_kind",
                        "license", "source", "collected_at", "units", "counts", "package_sha256",
                        "source_sha256s", "acquisition", "partitions"}):
         raise ETFHandoffError("Expected an original Minimal ETF version, not a revision")
@@ -345,7 +348,7 @@ def _verified_rows(root, meta, before_read):
     return records
 
 
-def _compose(roots, plan, before_read):
+def _compose(roots, plan, before_read, *, members=None):
     pins = sorted(_preflight(roots, v, plan) for v in plan["versions"])
     closed = _closed_days(roots, plan, before_read)
     gaps = _holes(plan, pins, closed)
@@ -375,6 +378,9 @@ def _compose(roots, plan, before_read):
         meta = pin.meta
         with _native_view_check(plan, pin):
             rows = _verified_rows(roots.data, meta, checkpoint)
+        if members is not None:
+            from prajna_core.data.etf_members import collect
+            collect(members, rows, plan)
         local = []
         proof, days, active = audit_daily_rows(meta, rows, version, "etf", local)
         if _personal(plan):
@@ -419,8 +425,13 @@ def _compose(roots, plan, before_read):
     if gaps:
         return {**context, "status": "partial", "shards": shards, "selection": plan,
                 "recovery": "Verify missing prices independently and preview a new set of authorized versions"}
-    return {**context, "status": "recorded", "plan": plan, "plan_id": digest(plan),
-            "calendar_sha256": digest(calendar), "shards": shards}
+    result = {**context, "status": "recorded", "plan": plan, "plan_id": digest(plan),
+              "calendar_sha256": digest(calendar), "shards": shards}
+    if members is not None and plan.get("evidence_purpose") == FIXTURE_EVIDENCE_PURPOSE:
+        from prajna_core.data.etf_personal_fixture import fixture_member_coverage
+
+        result["coverage_status"] = fixture_member_coverage(result, headers, evidence)
+    return result
 
 
 def _stored_plan(roots, version, selection, evidence_purpose=None, *, stored=None):
@@ -585,6 +596,8 @@ def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE
                             or stored["coverage_status"] != ("partial" if _view_findings(pins, plan["interval"], "quarantined") else "complete")):
         raise ETFHandoffError("ETF calendar differs from native custody")
     bare = {pin.version: pin.meta for pin in pins}
+    if any(member_source(meta) for meta in bare.values()) and "member_indexes" not in stored:
+        raise ETFHandoffError("Missing ETF member publication")
     if _holes(plan, pins, _closed_days(roots, plan, before_read)) or [pin.version for pin in pins] != [item["version_id"] for item in stored["shards"]]:
         raise ETFHandoffError("Incomplete native ETF field handoff")
     identities = {}
@@ -738,6 +751,14 @@ def _read_date_view_headers(roots, stored, before_read):
     return report, headers, receipts
 
 
+def publish_frozen_subset_reference(roots, symbols, dates, parent, checkpoint):
+    """Only prior handoff metadata is used; no acquisition, repair or payload-read fallback."""
+    selected = _selection(symbols, **dates.to_json(), expected_data_kind="real", archive_reference=PERSONAL_ARCHIVE)
+    owner = owner_workspace_reference(roots)
+    report, _, _ = _derive_date_view(roots, selected, [parent], owner, checkpoint)
+    return archive_pack_receipt(roots.data, report, before_write=_date_view_checkpoint(roots, owner, checkpoint))
+
+
 def _initialize_date_view(roots, args, selection, before_read):
     if (not (args.preview or args.execute) or args.etf_evidence_purpose is not None or args.source is not None
             or args.etf_field_references is not None or (args.preview and args.confirm_private_archive is not None)):
@@ -753,7 +774,7 @@ def _initialize_date_view(roots, args, selection, before_read):
 
 
 def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind, archive_reference, before_read=None,
-                     evidence_purpose=None, allow_metadata_date_view=False):
+                     evidence_purpose=None, allow_metadata_date_view=False, legacy_members=None):
     """Verify the complete handoff, or explicitly reread an owner-local metadata view."""
 
     validate_market_roots(roots)
@@ -773,7 +794,15 @@ def read_etf_handoff(roots, version, *, symbols, start, end, expected_data_kind,
             expected, _, _ = _read_date_view_headers(roots, stored, before_read)
             return {**expected, "etf_handoff_version": version}
         plan, _ = _stored_plan(roots, version, selection, evidence_purpose, stored=stored)
-        expected = _compose(roots, plan, before_read)
+        members = {} if "member_indexes" in stored else legacy_members
+        expected = _compose(roots, plan, before_read, members=members)
+        if "member_indexes" in stored:
+            from prajna_core.data.etf_members import verify_members
+
+            verify_members(roots.data, stored["member_indexes"], members, before_read)
+            expected["member_indexes"] = stored["member_indexes"]
+        elif any(member_source(read_daily_version_header(roots.data, v)) for v in plan["versions"]):
+            raise ETFHandoffError("Missing ETF member publication")
         if digest(expected) != version:
             raise ETFHandoffError("ETF handoff no longer matches its verified evidence")
         return {**expected, "etf_handoff_version": version}
@@ -843,18 +872,23 @@ def publish_personal_history(roots, refs, start, end, closed=(), *, symbols):
     """Run the same physical and evidence checks as an approved manual handoff."""
     selected = _selection(symbols, start, end, "real", PERSONAL_ARCHIVE)
     plan = evidence_plan(_plan([r["version_id"] for r in refs], selected), FIELD_EVIDENCE_PURPOSE, refs)
-    report = _compose(roots, _with_closures(plan, sorted(closed)), None)
+    from prajna_core.data.etf_members import publish
+
+    members = {}
+    report = _compose(roots, _with_closures(plan, sorted(closed)), None, members=members)
     if report["status"] == "recorded":
+        from prajna_core.data import market_versions
+
+        contiguous = market_versions.WRITE_MEMBER_ONLY and market_versions.WRITE_CONTIGUOUS_MEMBERS
+        report["member_indexes"] = publish(roots.data, members, column_layout=contiguous)
         report["etf_handoff_version"] = archive_pack_receipt(roots.data, report)
     return report
 
 
-def publish_personal_fixture(roots, *, before_read):
-    """Publish only the package's bundled synthetic data after the owner's intake checks."""
-    before_read()
+def _acquire_fixture_window(roots, start, end, recipe, symbols):
     options = Namespace(
-        mode="preview", asset="etf", profile="minimal", market=None, symbols=list(FIXTURE_SYMBOLS),
-        start=FIXTURE_START, end=FIXTURE_END, synthetic_sha256=fixture_sha256(),
+        mode="preview", asset="etf", profile="minimal", market=None, symbols=list(symbols),
+        start=start, end=end, synthetic_sha256=fixture_sha256(start, end, recipe=recipe, symbols=symbols),
         synthetic_sdk=None, bundled_personal_etf_fixture=True, archive_reference=None, confirm_private_archive=None,
     )
     planned = acquire_daily(roots, options)
@@ -864,11 +898,30 @@ def publish_personal_fixture(roots, *, before_read):
     captured = acquire_daily(roots, options)
     if (captured["status"] != "recorded" or captured["data_kind"] != "synthetic" or captured["requests"] != 0):
         raise ETFHandoffError("Bundled ETF fixture did not complete its offline acquisition")
-    ref = {key: captured[key] for key in ("version_id", "receipt_id", "field_evidence_id")}
-    selected = _selection(FIXTURE_SYMBOLS, FIXTURE_START, FIXTURE_END, "synthetic", FIXTURE_ARCHIVE)
-    plan = evidence_plan(_plan([ref["version_id"]], selected), FIXTURE_EVIDENCE_PURPOSE, [ref])
-    report = _compose(roots, plan, before_read)
+    return {key: captured[key] for key in ("version_id", "receipt_id", "field_evidence_id")}
+
+
+def publish_personal_fixture(roots, *, before_read, recipe=FIXTURE_NAME):
+    """Publish only the package's fixed synthetic windows, under the owner's current rights."""
+    windows = fixture_windows(recipe)
+    refs = []
+    for start, end, symbols in fixture_shards(recipe):
+        before_read()
+        refs.append(_acquire_fixture_window(roots, start, end, recipe, symbols))
+    selected = _selection(fixture_symbols(recipe), windows[0][0], windows[-1][1], "synthetic", FIXTURE_ARCHIVE)
+    plan = evidence_plan(_plan([ref["version_id"] for ref in refs], selected), FIXTURE_EVIDENCE_PURPOSE, refs)
+    from prajna_core.data.etf_members import publish
+
+    members = {}
+    report = _compose(roots, plan, before_read, members=members)
     if report["status"] != "recorded":
         raise ETFHandoffError("Bundled ETF fixture did not complete its offline handoff")
+    before_read()
+    import os
+
+    from prajna_core.data.etf_personal_fixture import TWELVE_FIXTURE_NAME
+
+    experiment = recipe == TWELVE_FIXTURE_NAME and os.environ.get("PRAJNA_TEST_LAYOUT430") == "1"
+    report["member_indexes"] = publish(roots.data, members, column_layout=experiment)
     before_read()
     return {**report, "etf_handoff_version": archive_pack_receipt(roots.data, report)}

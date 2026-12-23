@@ -808,9 +808,10 @@ def test_whole_yuan_precision_is_bounded_in_each_direction(tmp_path, capsys, tra
 
 def test_new_etf_precision_offline_replay_and_old_pin(tmp_path, capsys, transfers, monkeypatch):
     """Invented captures; a new ETF and strict pre-upgrade quarantine, no external I/O."""
+    from test_v2_factor_fixed import record_workspace
+
     from prajna_core.data import acquisition
     from prajna_core.data.market_versions import read_market_version, read_pack_receipt
-    from test_v2_factor_fixed import record_workspace
 
     record_workspace(tmp_path)
     scope = ("--personal-research", "--symbols", "515080")
@@ -878,7 +879,8 @@ def test_legacy_precision_receipt_keeps_its_warning_and_identity(tmp_path, capsy
     assert len(transfers) == 3
 
 
-def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch):
+@pytest.mark.parametrize("single", [False, True])
+def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsys, transfers, monkeypatch, single):
     from prajna_core.data import acquisition
     from prajna_core.data.market_versions import read_pack_receipt
 
@@ -908,12 +910,18 @@ def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsy
     old_again = history(tmp_path, capsys, "--offline", "--personal-research", "--version", old, code=3)
     assert old_again == {**first, "requests": 0, "transfers": []}
     args = ("--offline", "--personal-research", "--replay-precision", old)
+    if single:
+        from prajna_core.data import market_versions
+
+        monkeypatch.setattr(market_versions, "WRITE_MEMBER_ONLY", True)
     new = history(tmp_path, capsys, *args)
     new_id = new["etf_handoff_version"]
     assert new_id != old and new["requests"] == 0 and new["transfers"] == []
     assert new["coverage_status"] == "complete" and not new["quarantined"]
     assert len(new["precision_warnings"]) == 1
     assert len(transfers) == 3
+    updated = read_pack_receipt(root, new_id)["member_indexes"]
+    assert {key for key in FUNDS if updated[key] != old_release["member_indexes"][key]} == {"511260"}
     assert read_pack_receipt(root, old) == old_release
     old_refs = old_release["plan"]["field_references"]
     new_refs = read_pack_receipt(root, new_id)["plan"]["field_references"]
@@ -921,6 +929,8 @@ def test_precision_replay_preserves_exact_old_version_and_source(tmp_path, capsy
     new_ref, = [ref for ref in new_refs if ref not in old_refs]
     old_source = read_pack_receipt(root, old_ref["receipt_id"])
     new_source = read_pack_receipt(root, new_ref["receipt_id"])
+    if single:
+        assert market_versions.member_source(market_versions.read_daily_version_header(root, new_ref["version_id"]))
     assert new_source["precision_replay_of"] == old_ref["version_id"]
     assert new_source["precision_parent_receipt"] == old_ref["receipt_id"]
     assert new_source["capture_sha256"] == old_source["capture_sha256"]

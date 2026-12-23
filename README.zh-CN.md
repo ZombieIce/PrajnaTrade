@@ -29,7 +29,7 @@
 
 `Discovery（70% Discovery 数据）` → `Validation（30% Validation 数据，隔离执行）` → `人工准入` → `Shadow Live（每版本独立模拟账本）`
 
-- **单次 70/30 边界：** 每个研究周期只切一次。研究阶段只能读取 Discovery 数据投影；策略代码在受限环境执行。增量更新不重切。
+- **单次切分（个人 ETF 可选 70/30）：** 每个研究周期只切一次。研究阶段只能读取 Discovery 数据投影；策略代码在受限环境执行。增量更新不重切。
 - **本版本的观测路径：** `observed_union` 不证明交易所历史完整或开盘可成交。Validation 记录使用情况，重叠时警告、确认后可继续。策略与基准全期结果可解释且回执有效后，由人决定是否准入该版本，不要求跑赢。历史回放不计入前向业绩。
 - **旧版兼容：** 归档省略日期轴仍按 `authority` 解释，其额度规则不变。保留原始字段、回执与计算口径。先[核对工作区版本](docs/workspace-setup.md)，不要据此假定旧版已升级。
 - **默认技能：** `prajna-define` → `prajna-data` → `prajna-universe` → `prajna-factor` → `prajna-discovery` → `prajna-validation` → `prajna-shadow`。`prajna-retro` 可选；V1 使用独立入口。
@@ -43,6 +43,11 @@
 初始资金 100 万元，单边手续费和滑点各 5 bps。逐项采用本次请求、策略、工作区、平台中最先设置的值，显式零费率有效。
 
 ### ETF 组合研究预览（P0）
+
+新个人命名数据集用 `etf-history --dataset` 入库、`etf-dataset` 确认切点。已有冻结直接改参，旧研究按原 Grant 复读。
+main 已含 #442 的 513500 份额拆分和 #444 的计分子窗、探索含息入口。真实含息验收待补。
+#430 本地候选已用合成旧档验证，原入库请求命中完整旧版本时零下载整理，固定版本离线复读仍只读。
+旧逐日分区保留。本机受支持的安装自动配套列布局组件。已有命名冻结可离线整理，组合研究直接复用，无需用户编译、重新下载、登记或切分。独立单写仍限合成核验。历史耗时不代表候选性能。
 
 进入[固定版本的研究工作区](docs/workspace-setup.md)，用 `prajna-setup verify --require-isolation`
 核对环境。从 [Discovery 的组合流程](.github/skills/prajna-discovery/SKILL.md#etf-portfolio-preview)

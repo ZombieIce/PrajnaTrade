@@ -13,7 +13,9 @@ no-change entry for internal work. Follow [delivery ownership](docs/agents/deliv
 For a delivery goal (e.g. “推进至 #247”), resumption or Dot handoff, start with
 [prajna-deliver](.agents/skills/prajna-deliver/SKILL.md). For implementation,
 review and PRs, read [project delivery rules](docs/agents/delivery.md) before
-using generic workflows.
+using generic workflows. In every plan and review (including re-review), state
+**个人研究**: what changes for the researcher, what happens at ingestion versus
+each run, and what the evidence proves or leaves unverified.
 
 ### Issue tracker
 GitHub Issues are the source of truth for specs and development tickets. See `docs/agents/issue-tracker.md`.

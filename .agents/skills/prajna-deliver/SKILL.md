@@ -13,9 +13,10 @@ Dot 是唯一执行协调方，负责第 2、3 步。子 Agent 只执行已核�
 
 ## ETF 稳定版交付
 
-- 先查 [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 和当批责任票。
-  #415 是 P0 Research Preview，目标 1–2 份短 PR 直达 main；#416–418 另行派单。
-  #218 的原体验安排与已有裁决留作历史证据，不套用原调度图。#350 的工程分工仍有效。
+- 从 [#218](https://github.com/ZombieIce/PrajnaTrade/issues/218) 查当前顺序，从
+  [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414) 查业务边界，再核对责任票。
+  #415 仅供查既有预览交付与待补证。沿用 #350 分工，每次评审写明「个人研究」的
+  操作变化、入库和运行分工、实证与缺口。
 - M1 研究预览、M2 稳定候选由用户分别在 #414 裁决。工程验收与体验分列；
   合成样例不替代真实产品验证，工程通过也不代签。按[验收证据](../../../docs/agents/review-acceptance.md)
   核实来源、留存、复用和回放。不得据此扩大权限。

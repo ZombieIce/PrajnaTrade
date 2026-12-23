@@ -12,16 +12,14 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
     "daily", "legacy_receipt", "incomplete", "unbound", "wrong_type", "wrong_request", "wrong_plan", "wrong_grant",
 ])
 def test_acquisition_reader_validates_metadata_before_payload(monkeypatch, tmp_path, case):
-    from types import SimpleNamespace
-
     from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
-    from prajna_core.contracts.schema import digest
+    from prajna_core.contracts.schema import canonical_json, digest
+    from prajna_core.data import market_objects as objects
     from prajna_core.data import market_versions as versions
 
     plan = {"asset": "stock"}
     grant = {"reference": "fixture"}
     request = digest({"plan": plan, "license": grant})
-    version = "a" * 64
     metadata = {
         "scope": "market_data_version", "schema": "cn-daily-v1", "license": grant,
         "acquisition": {"plan": plan, "plan_id": digest(plan), "request_id": request},
@@ -34,31 +32,63 @@ def test_acquisition_reader_validates_metadata_before_payload(monkeypatch, tmp_p
         metadata["acquisition"]["plan_id"] = "c" * 64
     elif case == "wrong_grant":
         metadata["license"] = {"reference": "different-fixture"}
-    reads = []
+
+    # Keep the real private store and immutable metadata checks in the new module.
+    version = digest(metadata)
+    lake = objects.market_lake(tmp_path, create=True)
+    key = objects.market_key("daily_versions", version)
+    target = lake / key
+    if case != "incomplete":
+        target.parent.mkdir(parents=True, mode=0o700)
+        target.write_bytes(canonical_json(metadata).encode("ascii"))
+
+    calls = []
+    original_lake, original_object, original_checked = versions.market_lake, versions._object, objects._checked
+
+    def resolve_lake(root):
+        calls.append(("lake", root))
+        return original_lake(root)
+
+    def locate_object(root, object_key):
+        calls.append(("object", root, object_key))
+        return original_object(root, object_key)
+
+    def read_metadata(root, group, fingerprint):
+        calls.append(("metadata", root, group, fingerprint))
+        return original_checked(root, group, fingerprint)
+
     indexed = case not in ("legacy_receipt", "unbound")
     monkeypatch.setattr(versions, "acquisition_link", lambda *args: version if indexed else None)
     monkeypatch.setattr(versions, "_receipt_binding", lambda *args: version if case == "legacy_receipt" else None)
-    monkeypatch.setattr(versions, "market_lake", lambda root: root)
-    monkeypatch.setattr(versions, "_object", lambda *args: SimpleNamespace(exists=lambda: case != "incomplete"))
-    monkeypatch.setattr(versions, "_version_header", lambda *args: metadata)
-    monkeypatch.setattr(versions, "_verify_payload", lambda lake, manifest: reads.append((lake, manifest)))
+    monkeypatch.setattr(versions, "market_lake", resolve_lake)
+    monkeypatch.setattr(versions, "_object", locate_object)
+    monkeypatch.setattr(objects, "_checked", read_metadata)
+    monkeypatch.setattr(versions, "_verify_payload", lambda root, manifest: calls.append(("payload", root, manifest)))
 
+    existence = [("lake", tmp_path), ("object", lake, key)]
+    read = [*existence, ("metadata", lake, "daily_versions", version)]
     if case in ("daily", "legacy_receipt"):
         assert versions.acquired_version(tmp_path, request)["version_id"] == version
-        assert reads == [(tmp_path, metadata)]
+        assert calls == [*read, ("payload", lake, metadata)]
     elif case == "unbound":
         assert versions.acquired_version(tmp_path, request) is None
-        assert not reads
+        assert not calls
     elif case == "incomplete":
         with pytest.raises(AcquisitionRejected) as error:
             versions.acquired_version(tmp_path, request)
         assert error.value.issue == AcquisitionIssue.PUBLICATION_INCOMPLETE
-        assert not reads
+        assert calls == existence
     else:
-        # In-memory metadata only: no fixture objects are changed or opened.
-        with pytest.raises(ValueError):
+        reason = {
+            "wrong_type": "Expected a daily market data version",
+            "wrong_request": "Acquisition binding points to a different request",
+            "wrong_plan": "Acquisition binding does not match its plan and grant",
+            "wrong_grant": "Acquisition binding does not match its plan and grant",
+        }[case]
+        with pytest.raises(ValueError, match=f"^{reason}$") as error:
             versions.acquired_version(tmp_path, request)
-        assert not reads
+        assert type(error.value) is ValueError
+        assert calls == read
 
 
 @pytest.fixture

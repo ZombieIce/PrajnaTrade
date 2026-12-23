@@ -335,6 +335,9 @@ skip isolation or change a frozen lock to fix a timeout. See the
 
 ## ETF portfolio preview
 
+An existing named freeze automatically reuses its committed column layout.
+Keep organization in Data intake. Never rebuild the layout during research.
+
 当用户说“研究永久组合”“加两只 ETF 比较风险平价”或“接着上次调参”时，优先走这一条。
 在外部工作区核对 `prajna-setup verify --require-isolation` 和 `prajna-discovery etf --help`。
 命令缺失先核对固定版本，不静默升级。以下变量是操作者本机引用，不让用户编写清单、手工 Build 或切分。
@@ -355,7 +358,7 @@ skip isolation or change a frozen lock to fix a timeout. See the
 `etf compare --dataset-run NAME_A/RUN_A --dataset-run NAME_B/RUN_B --format html`。
 共同窗口不是重新建仓的独立回测；不把价格收益说成含息总收益。以上命令均不启动 Validation。
 
-**以下为已有 Grant／命名研究的原入口**，不要用它补发个人数据集权限。
+**以下仅供旧 Grant 研究使用，包括下文的 freeze-cut**，不要用它补发个人数据集权限。
 
 1. **先恢复。** “用之前下载的三 ETF 行情继续研究永久组合”：要查旧结果先用下方 `resume`；
    若在普通项目的新会话，从已安装的 `prajna-setup locate-etf --asset-count 5`（按请求改数量或用 `--symbols`）开始。

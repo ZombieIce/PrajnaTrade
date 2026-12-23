@@ -150,7 +150,7 @@ def test_exact_offline_invalid_input_does_not_hide_healthy_sibling_or_repair(tmp
 @pytest.mark.parametrize("mismatch", ["grant", "span", "etf_selection"])
 def test_standard_checks_caller_scope_and_grants_before_opening_archive_payload(
         tmp_path, capsys, captures, monkeypatch, mismatch):
-    from prajna_core.data import acquisition, market_versions
+    from prajna_core.data import acquisition, capture_validation, market_versions
 
     args, paths = captures
     options = (*args, *FIXTURE_GRANTS)
@@ -186,6 +186,7 @@ def test_standard_checks_caller_scope_and_grants_before_opening_archive_payload(
     revised = data_report(tmp_path, capsys, *changes, "--preview")
     with monkeypatch.context() as patch:
         patch.setattr(acquisition, "archived_pack", trace_source)
+        patch.setattr(capture_validation, "archived_pack", trace_source)
         patch.setattr(market_versions, "_verify", trace_payload)
         patch.setattr(market_versions, "_checked", trace_partition)
         result = data_report(tmp_path, capsys, *changes, "--offline", "--confirm-private-archive", revised["plan_id"],

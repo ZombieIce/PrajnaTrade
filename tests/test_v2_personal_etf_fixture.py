@@ -65,3 +65,35 @@ def test_bundled_thirteen_uses_only_its_own_offline_evidence(tmp_path, monkeypat
     for plan in (binding["plan"], changed_plan):
         with pytest.raises(ValueError, match="fixed-basket synthetic capture"):
             normalize_sdk(plan, modified, datetime.now().astimezone().isoformat())
+
+
+def test_member_coverage_requires_exact_fixture_and_all_decision_fields(tmp_path):
+    from prajna_core.data.etf_personal_fixture import fixture_member_coverage
+
+    roots = resolve_workspace(tmp_path)
+    published = publish_personal_fixture(roots, before_read=lambda: None)
+    stored, headers, receipts = read_field_handoff_headers(
+        roots, published["etf_handoff_version"], lambda: None, purpose=FIXTURE_EVIDENCE_PURPOSE,
+    )
+    assert fixture_member_coverage(stored, headers, receipts) == "complete"
+    key, = headers
+    receipt = receipts[key]
+    for changed in ({"gaps": ["gap"]}, {"data_kind": "real"}, {"calendar_sha256": "0" * 64},
+                    {"quarantined": [1]}, {"plan": {**stored["plan"], "versions": ["0" * 64]}}):
+        with pytest.raises(ValueError):
+            fixture_member_coverage({**stored, **changed}, headers, receipts)
+    with pytest.raises(ValueError):
+        fixture_member_coverage(stored, headers, {key: {**receipt, "version_id": "0" * 64}})
+    evidence = receipt["field_evidence"]
+    cells = [cell for cell in evidence["cells"] if cell["field"] != "etf_close"]
+    with pytest.raises(ValueError, match="field coverage"):
+        fixture_member_coverage(stored, headers, {key: {**receipt, "field_evidence": {**evidence, "cells": cells}}})
+    for changed in ({"rule": "different"}, {"capture_sha256": "0" * 64}):
+        with pytest.raises(ValueError, match="coverage source"):
+            fixture_member_coverage(stored, headers, {key: {**receipt, "field_evidence": {**evidence, **changed}}})
+    cells = list(evidence["cells"])
+    index = next(i for i, cell in enumerate(cells) if cell["field"] == "etf_open")
+    for changed in ({"historical": {"grade": "L3"}}, {"presence": "missing_field"}):
+        cells[index] = {**evidence["cells"][index], **changed}
+        with pytest.raises(ValueError, match="field coverage"):
+            fixture_member_coverage(stored, headers, {key: {**receipt, "field_evidence": {**evidence, "cells": cells}}})

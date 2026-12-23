@@ -34,12 +34,9 @@ def test_route(context):
 
 def example(context, *, matched=False):
     from scripts import ci_adaptive as trial
+    from test_ci_native_groups import plan_for, sample
 
-    inventory = {engine.NATIVE_SENTINEL: "redacted", "9"*64: "redacted"}
-    weights = engine.history_weights(mac.HISTORY, mac.HISTORY_SHA)
-    plan = dict(schema=engine.SCHEMA, identity=context, inventory=inventory,
-                collection_skips={}, shards=engine.split(inventory, weights),
-                known_weights=len(set(weights) & set(inventory)), history_sha256=mac.HISTORY_SHA)
+    plan = plan_for(context)
     key = "5"*64
     ready = {"mac_a": dict(binding=key, job="mac_a", plan=plan, identity=context)}
     peer = context if matched else dict(context, packages="f"*64)
@@ -50,7 +47,10 @@ def example(context, *, matched=False):
         arm = trial.arm_for(job, decision["route"])
         payload = dict(job=job, decision=decision, identity=ready[job]["identity"], arm=arm,
                        report=None, junit_ids=[], junit_skips=[])
-        if arm != "idle":
+        if matched:
+            payload["report"] = sample(plan, job, ready[job]["identity"], key)
+            payload["junit_ids"] = sorted(i for row in payload["report"] for i in row["junit_ids"])
+        elif arm != "idle":
             ids = engine.validate_plan(plan)[arm]
             payload["junit_ids"] = sorted(ids)
             payload["report"] = dict(exit=0, errors=0, inventory=[], collection_skips={},
@@ -69,7 +69,7 @@ def test_complete_recovery_or_nothing(context):
         return trial.audit(items, receipts, key, context["tested"], context["tree"], context["workflow"])
 
     result = verify(ready, done)
-    assert result["route"] == "fallback" and result["passed"] == 2
+    assert result["route"] == "fallback" and result["passed"] == len(ready["mac_a"]["plan"]["inventory"])
     for change in ("exit", "teardown", "missing", "stale", "junit", "decision", "identity", "extra"):
         bad = copy.deepcopy(done)
         a = bad["mac_a"]
@@ -185,20 +185,26 @@ def test_producer_does_not_retry_or_attest_failure(context, tmp_path, monkeypatc
         current = ready[job]["identity"]
         return dict(current, packages="0"*64) if after and failure == "drift" else current
 
-    def probe(args, *, assignment):
+    def probe(args, *, assignment, deadline=None):
         active.append(job)
-        assert args[:-1] == engine.RUN and args[-1].startswith("--junitxml=")
-        assert assignment == (ready["mac_a"]["plan"]["shards"][int(mac.ARMS[job])] if matched else None)
+        assert args[-1].startswith("--junitxml=")
+        if matched:
+            i = active.count(job) - 1
+            row = done[job]["report"][i]
+            assert args[:-1] == tuple(row["command"]) and sorted(assignment) == row["junit_ids"] and deadline is not None
+        else:
+            assert args[:-1] == engine.RUN and assignment is None and deadline is None
         if failure == "timeout":
             raise SystemExit(124)
-        report = done[job]["report"]
+        report = row["report"] if matched else done[job]["report"]
         return dict(report, exit=int(failure == "assertion")), 1000
 
     def check(xml, exit_code, lane):
         assert lane == "mac"
         if exit_code or failure == "missing":
             raise SystemExit(exit_code or 1)
-        return None, done[job]["junit_ids"], [], []
+        ids = done[job]["report"][active.count(job)-1]["junit_ids"] if matched else done[job]["junit_ids"]
+        return None, ids, [], []
 
     monkeypatch.setattr(engine, "identity", identity)
     monkeypatch.setattr(engine, "probe", probe)
@@ -208,13 +214,13 @@ def test_producer_does_not_retry_or_attest_failure(context, tmp_path, monkeypatc
     if failure != "none":
         with pytest.raises(ValueError if failure == "drift" else SystemExit):
             candidate.produce(tmp_path, job, ready, inputs)
-        assert active == ["mac_a"] and not replies and not list(tmp_path.iterdir())
+        assert active == (["mac_a", "mac_a"] if matched and failure == "drift" else ["mac_a"]) and not replies and not list(tmp_path.iterdir())
         return
     for job in ("mac_a", "mac_b"):
         candidate.produce(tmp_path, job, ready, inputs)
         assert engine.read(tmp_path / f"{job}.done.json") == done[job]
         assert replies[-1] == ("result_digest", mac.digest(done[job]))
-    assert active == (["mac_a", "mac_b"] if matched else ["mac_a"])
+    assert active == (["mac_a", "mac_a", "mac_b"] if matched else ["mac_a"])
 
 
 def test_opt_in_job_contract():

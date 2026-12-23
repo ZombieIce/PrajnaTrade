@@ -618,7 +618,15 @@ def verify_case_ids(lane, passing, skipped, *, sdk=None, details=()):
         raise SystemExit("unsafe passed test identities")
 
 
-def failure_kind(case):
+# Exact built-in exception names only. These hints never determine a receipt or retry.
+_LINUX_FAILURE_HINTS = {
+    "ArithmeticError": "arithmetic", "AttributeError": "attribute", "IndexError": "lookup",
+    "KeyError": "lookup", "OSError": "io", "OverflowError": "arithmetic",
+    "RuntimeError": "runtime", "TypeError": "type", "ValueError": "value", "ZeroDivisionError": "arithmetic",
+}
+
+
+def failure_kind(case, *, linux_hints=False):
     """Diagnostic hints only. Never publish JUnit values or decide retry from them."""
     failure = case.find("failure")
     if failure is None:
@@ -642,6 +650,14 @@ def failure_kind(case):
         return "subprocess_exit", stage
     if kind in {"FileNotFoundError", "PermissionError", "ModuleNotFoundError", "ImportError"}:
         return "environment", stage
+    if linux_hints:
+        detail = failure if failure is not None else case.find("error")
+        structured = detail.get("type")
+        # Pytest xunit2 usually omits type. Only its exact leading "Name: " token
+        # (or the entire bare name) is eligible; never search the traceback.
+        token = (structured.removeprefix("builtins.") if structured is not None
+                 else message.partition(": ")[0])
+        return _LINUX_FAILURE_HINTS.get(token, "unknown"), stage
     return "unknown", stage
 
 
@@ -666,9 +682,10 @@ def _unique_trace_object(items):
     return result
 
 
-def _failed_property(case, name):
+def _diagnostic_property(case, name, *, passed=False):
     status = [child.tag for child in case if child.tag in ("failure", "error", "skipped")]
-    if status not in (["failure"], ["error"]):
+    allowed = ([],) if passed else (["failure"], ["error"])
+    if status not in allowed:
         return None
     # Only accept the flat pytest xunit2 shape. A contradictory status or
     # nested property must never enable the optional public projection.
@@ -710,8 +727,8 @@ NATIVE_PHASES = {"setup_init": "installation", "setup_upgrade": "installation", 
 
 
 def _public_native_timeout(case):
-    row = _failed_property(case, "native_timeout_v1")
-    if type(row) is not dict or row.keys() != {
+    row = _diagnostic_property(case, "native_timeout_v1")
+    if type(row) is not dict or row.keys() - {"etf_stages"} != {
         "command", "budget_s", "exit", "wall_s", "cpu_s", "cmd_wall_s", "interval_cpu_s", "phase_wall_s",
     }:
         return None
@@ -743,7 +760,16 @@ def _public_native_timeout(case):
             or any(exceeds(span, wall) for span in measured)
             or (wall is not None and sum(measured) > wall + (len(measured) + 1) // 2)):
         return None
-    return {"command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
+    extra = {}
+    if "etf_stages" in row and command in ("etf_run", "etf_resume", "etf_compare") and exit_kind == "timeout" and row["budget_s"] is not None:
+        try:
+            from scripts.ci_etf_stages import public
+        except ImportError:
+            pass
+        else:
+            if stages := public(row["etf_stages"], cmd_wall):
+                extra["etf_stages"] = stages
+    return {**extra, "command": command, "budget_s": row["budget_s"], "exit": exit_kind, "wall_s": row["wall_s"],
             "cpu_s": row["cpu_s"], "cmd_wall_s": row["cmd_wall_s"], "interval_cpu_s": row["interval_cpu_s"],
             "phase_wall_s": {key: phases[key] for key in sorted(phases)}}
 
@@ -752,7 +778,7 @@ def _native_etf_failure_trace(case, cases):
     """Rebuild one known-case diagnostic; never forward arbitrary JUnit content."""
     if sum(c.get("classname", "") + "::" + c.get("name", "") == _NATIVE_ETF_BATCH_CASE for c in cases) != 1:
         return None
-    rows = _failed_property(case, _NATIVE_ETF_TRACE_PROPERTY)
+    rows = _diagnostic_property(case, _NATIVE_ETF_TRACE_PROPERTY)
     if type(rows) is not list or not 1 <= len(rows) <= len(_NATIVE_ETF_TRACE_STAGES):
         return None
 
@@ -782,6 +808,19 @@ def _native_etf_failure_trace(case, cases):
     return result
 
 
+def completed_etf_totals(cases):
+    try:
+        from scripts import ci_etf_stages
+    except ImportError:
+        return {}  # Optional diagnostic; direct isolated-script invocations may lack the helper.
+    totals = {}
+    for case in cases:
+        sample = _diagnostic_property(case, "etf_completed_v1", passed=True)
+        for cmd, group in ci_etf_stages.completed_rows(sample).items():
+            ci_etf_stages.accumulate(totals, cmd, group["commands"], group["wall_ms"], group["stages"])
+    return totals
+
+
 def checked_cases(report, code, lane, sdk=None):
     if not report.is_file():
         print("missing pytest report; no coverage receipt", file=sys.stderr)
@@ -791,6 +830,9 @@ def checked_cases(report, code, lane, sdk=None):
     except (OSError, ET.ParseError, LookupError, ValueError):
         print("unreadable pytest report; no coverage receipt", file=sys.stderr)
         raise SystemExit(code or 1) from None
+    # Diagnostic only, across passing cases, never associated with a case identifier.
+    if lane == "mac" and (summary := completed_etf_totals(cases)):
+        print("etf_completed_v1=" + json.dumps(summary, separators=(",", ":")), file=sys.stderr)
     passing = []
     skipped = []
     details = []
@@ -798,7 +840,7 @@ def checked_cases(report, code, lane, sdk=None):
         name = case.get("classname", "") + "::" + case.get("name", "")
         if case.find("failure") is not None or case.find("error") is not None:
             failed = hashlib.sha256(name.encode()).hexdigest()
-            category, stage = failure_kind(case)
+            category, stage = failure_kind(case, linux_hints=lane in {"fast", "ml4t"})
             print(f"pytest reported a case failure or error; first_failed_id_sha256={failed}; "
                   f"category={category} stage={stage}; "
                   "no coverage receipt", file=sys.stderr)

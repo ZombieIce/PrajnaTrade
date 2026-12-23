@@ -1,9 +1,7 @@
 """Private operator publication. Only the final immutable manifest constitutes a version."""
 
 import json
-import os
 import re
-import stat
 from collections.abc import Callable
 from hashlib import file_digest, sha256
 from itertools import groupby
@@ -17,53 +15,24 @@ from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.acquisition import AcquisitionIssue, AcquisitionRejected
 from prajna_core.contracts.data import DateRange
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.data.capture_validation import verify_minimal_capture
 from prajna_core.data.daily_package import check_local_origin, decode_daily
 from prajna_core.data.local_evidence import read_local_packet
+from prajna_core.data.market_objects import MarketObjectIOError as MarketObjectIOError
+from prajna_core.data.market_objects import MarketObjectPathError as MarketObjectPathError
+from prajna_core.data.market_objects import archived_pack as archived_pack
+from prajna_core.data.market_objects import market_key as _key
+from prajna_core.data.market_objects import market_lake as market_lake
+from prajna_core.data.market_objects import market_object as _object
+from prajna_core.data.market_objects import read_daily_version_header as read_daily_version_header
+from prajna_core.data.market_objects import read_market_object as _checked
+from prajna_core.data.market_objects import read_pack_receipt as read_pack_receipt
+from prajna_core.data.market_objects import read_version_header as read_version_header
+from prajna_core.data.market_objects import validate_market_file as validate_market_file
+from prajna_core.data.market_objects import validate_market_path as validate_market_path
+from prajna_core.data.market_objects import version_header_at as _version_header
 from prajna_core.workspace.roots import contains_root
-from prajna_core.workspace.storage import validate_private_directory
 from prajna_core.workspace.upgrade import safe_directory
-
-
-def validate_market_path(data_root: Path) -> None:
-    """Path-only guard; operators additionally validate configured workspace roots."""
-    data = data_root.absolute()
-    reserved = {".prajna", "prajnastrategies", "prajnatrade", ".venv", ".."}
-    if any(part.casefold() in reserved for part in data.parts):
-        raise ValueError("Expected a direct data root outside workspace metadata and reserved assets")
-    lake = data / "market_data"
-    safe_directory(lake)
-    validate_private_directory(data)
-    validate_private_directory(lake)
-
-
-def validate_market_file(path: Path, *, missing_ok: bool = False) -> None:
-    """Same object boundary on publish, read, reuse and storage maintenance."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if missing_ok:
-            return
-        raise
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-        raise ValueError("Expected a private, unlinked ordinary market file")
-
-
-def market_lake(data_root: Path, *, create: bool = False) -> Path:
-    """Resolve the private daily store before any trusted operator access."""
-    validate_market_path(data_root)
-    data = legacy_v1.store_root(data_root, create=create)
-    lake = legacy_v1.store_root(data / "market_data", create=create)
-    validate_market_file(lake / ".writer.lock", missing_ok=True)
-    return lake
-
-
-def _key(group: str, fingerprint: str) -> str:
-    sha256_text(fingerprint, group)
-    return f"{group}/{fingerprint[:2]}/{fingerprint}"
-
-
-class MarketObjectPathError(ValueError):
-    """An individual market object's location failed the existing storage guards."""
 
 
 class ConcurrentMarketAcquisition(ValueError):
@@ -72,27 +41,6 @@ class ConcurrentMarketAcquisition(ValueError):
 
 class MarketObjectIntegrityError(ValueError):
     """The existing content-addressed object's bytes disagree with the write."""
-
-
-class MarketObjectIOError(OSError):
-    """I/O failed while locating or writing an individual market object."""
-
-    def __init__(self, error: OSError):
-        super().__init__(*error.args)
-        self.filename = error.filename
-        self.filename2 = error.filename2
-
-
-def _object(lake: Path, key: str) -> Path:
-    path = lake / key
-    try:
-        safe_directory(path.parent)
-        validate_market_file(path, missing_ok=True)
-    except ValueError as error:
-        raise MarketObjectPathError(str(error)) from error
-    except OSError as error:
-        raise MarketObjectIOError(error) from error
-    return path
 
 
 def _archive_disagrees(lake: Path, key: str, raw: bytes) -> bool:
@@ -127,9 +75,11 @@ def _archive(lake: Path, key: str, raw: bytes) -> None:
         raise
 
 
-def _checked(lake: Path, group: str, fingerprint: str) -> bytes:
-    target = _object(lake, _key(group, fingerprint))
-    return legacy_v1.checked_bytes(target, fingerprint, group)
+# Shared immutable market storage primitives. Callers must already hold the owner lock for writes.
+market_object = _object
+market_key = _key
+read_market_object = _checked
+archive_market_object = _archive
 
 
 def _verify(lake: Path, group: str, fingerprint: str) -> None:
@@ -170,6 +120,19 @@ def field_clock(row, field):
     return tuple(row.get("_clocks", {}).get(field, (row["available_at"], None)))
 
 
+def require_retained_parquet_refs(data_root, fingerprints):
+    """Check physical retention of scoped reference targets without opening market bytes."""
+    lake = market_lake(data_root)
+    for fingerprint in set(fingerprints):
+        path = _object(lake, _key("daily_parquet", fingerprint))
+        try:
+            size = path.lstat().st_size
+        except FileNotFoundError as exc:
+            raise MarketObjectIntegrityError("Missing daily partition") from exc
+        if size == 0:
+            raise MarketObjectIntegrityError("A referenced daily partition is not retained")
+
+
 def verify_dated_partitions(data_root, manifest):
     """Preflight an update before its candidate can recreate missing base objects."""
     lake = market_lake(data_root)
@@ -202,17 +165,47 @@ def _parquet(records: list[dict], data_kind: str) -> bytes:
     return buffer.getvalue().to_pybytes()
 
 
+# Disabled until the default consumer can use independently verified member files.
+# Only isolated synthetic rehearsals override this writer policy.
+WRITE_MEMBER_ONLY = False
+WRITE_CONTIGUOUS_MEMBERS = False
+_MEMBER_STORAGE = "personal_etf_member_v1"
+
+
+def member_source(manifest):
+    if "etf_storage" not in manifest:
+        return False
+    from prajna_core.data.etf_field_evidence import personal_field_scope
+
+    capture = manifest.get("acquisition")
+    if (manifest["etf_storage"] != _MEMBER_STORAGE or manifest["schema"] != "cn-daily-v1"
+            or not capture or "personal_daily" not in capture["coverage"]
+            or not personal_field_scope(capture["plan"], manifest["license"]["reference"])
+            or len(capture["plan"]["codes"]) != 1):
+        raise ValueError("Invalid ETF member storage scope")
+    return True
+
+
+def _logical_digest(name, day, records):
+    return digest({"storage": _MEMBER_STORAGE, "table": name, "date": day, "records": records})
+
+
 def verify_native_partitions(
     data_root: Path, manifest: dict, rows: dict, *, before_read: Callable[[], None] | None = None,
 ) -> None:
     """Match each original partition to its native rows; Parquet byte encodings may vary."""
     lake = market_lake(data_root)
+    logical = member_source(manifest)
     for part, (name, day, batch) in zip(manifest["partitions"], _partitions(rows), strict=True):
         if (part["table"] != name or part["date"] != day
                 or type(part["count"]) is not int or part["count"] != len(batch)):
             raise ValueError("Invalid native partition index")
         if before_read is not None:
             before_read()
+        if logical and name in ("daily", "status"):
+            if part["sha256"] != _logical_digest(name, day, batch):
+                raise ValueError("ETF row digest differs from the retained source")
+            continue
         raw = _checked(lake, "daily_parquet", part["sha256"])
         actual = pq.ParquetFile(pa.BufferReader(raw)).read(use_threads=False)
         expected = _native_table(batch, manifest["data_kind"])
@@ -224,32 +217,26 @@ def read_import_rejection(data_root: Path, rejection_id: str) -> dict:
     return json.loads(_checked(market_lake(data_root), "daily_rejections", rejection_id))
 
 
-def _version_header(lake: Path, version_id: str) -> dict:
-    manifest = json.loads(_checked(lake, "daily_versions", version_id))
-    if (not isinstance(manifest, dict) or manifest.get("scope") != "market_data_version"
-            or manifest.get("schema") not in {"cn-daily-v1", "cn-fields-v1"}):
-        raise ValueError("Expected a daily market data version")
-    return manifest
-
-
-def read_version_header(data_root: Path, version_id: str) -> dict:
-    """Read the immutable manifest without dereferencing any of its objects."""
-    return _version_header(market_lake(data_root), version_id)
-
-
-def read_daily_version_header(data_root: Path, version_id: str) -> dict:
-    """Read only daily metadata for authorization; never read a bound payload."""
-    manifest = read_version_header(data_root, version_id)
-    if manifest["schema"] != "cn-daily-v1" or {"share_approval_id", "share_directory_version"} & manifest.keys():
-        raise ValueError("Expected a daily market data version")
-    return manifest
-
-
 def _verify_payload(lake, manifest):
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         _verify(lake, "daily_sources", source)
+    if member_source(manifest):
+        verify_etf_source(lake.parent, manifest)
+        return
     for part in manifest["partitions"]:
         _verify_part(lake, part)
+
+
+def verify_etf_source(data, manifest):
+    """Full owner-side custody check, including a staged source without a handoff."""
+    verify_minimal_capture(data, manifest)
+    raw = _checked(market_lake(data), "daily_sources", manifest["package_sha256"])
+    warnings = manifest["acquisition"]["coverage"].get("precision_warnings", ())
+    expected, rows = decode_daily(raw, precision_warnings=warnings)
+    if digest({k: manifest[k] for k in expected}) != digest(expected):
+        raise ValueError("ETF source metadata mismatch")
+    verify_native_partitions(data, manifest, rows)
+    return rows
 
 
 def read_version_manifest(data_root: Path, version_id: str) -> dict:
@@ -307,6 +294,8 @@ def read_market_version(
         raise ValueError("Expected a daily market data version")
     if not allow_personal_precision:
         reject_etf_precision_outside_history(manifest)
+    if member_source(manifest):
+        raise ValueError("Use the frozen member view for this ETF source")
     for source in manifest.get("source_sha256s", [manifest["package_sha256"]]):
         if before_read is not None:
             before_read()
@@ -638,12 +627,6 @@ class PackRejected(ValueError):
     """Only rejected candidates may trigger an alternate source, never corruption of a published version."""
 
 
-def archived_pack(data_root: Path, package_sha256: str) -> bytes | None:
-    lake = market_lake(data_root, create=True)
-    path = _object(lake, _key("daily_sources", package_sha256))
-    return legacy_v1.checked_bytes(path, package_sha256, "pack source") if path.exists() else None
-
-
 def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -> str:
     lake = market_lake(data_root, create=True)
     fingerprint = digest(receipt)
@@ -652,10 +635,6 @@ def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -
             before_write()
         _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
     return fingerprint
-
-
-def read_pack_receipt(data_root: Path, receipt_id: str) -> dict:
-    return json.loads(_checked(market_lake(data_root), "pack_receipts", receipt_id))
 
 
 def share_approval(plan):
@@ -693,7 +672,7 @@ def archive_original(data_root, raw, evidence, approval, source_id):
 
 
 def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_sha256, expected_sha256,
-                acquisition=None, capture=None, share_plan=None) -> dict:
+                acquisition=None, capture=None, share_plan=None, personal_history=False) -> dict:
     from prajna_core.data.pack_snapshot import decode_pack
 
     if len(raw) > 32 * 1024 * 1024 or sha256(raw).hexdigest() != expected_sha256:
@@ -711,6 +690,9 @@ def import_pack(data_root: Path, raw: bytes, *, name, source, data_kind, scope_s
         if capture_id != acquisition["capture_sha256"] or len(capture) != acquisition["capture_bytes"]:
             raise PackRejected("Capture integrity mismatch")
         manifest.update(acquisition=acquisition, source_sha256s=sorted({capture_id, expected_sha256}))
+    if WRITE_MEMBER_ONLY and personal_history:
+        manifest["etf_storage"] = _MEMBER_STORAGE
+        member_source(manifest)
     approval = None
     if share_plan is not None:
         if name != "universe" or acquisition is not None:
@@ -724,6 +706,10 @@ def _publish(data_root, lake, raw, manifest, rows, *, capture=None, approval=Non
     parts = []
     blobs = {}
     for table, day, records in _partitions(rows):
+        if member_source(manifest) and table in ("daily", "status"):
+            parts.append({"table": table, "date": day, "sha256": _logical_digest(table, day, records),
+                          "count": len(records)})
+            continue
         blob = _parquet(records, manifest["data_kind"])
         fingerprint = sha256(blob).hexdigest()
         blobs[fingerprint] = blob
@@ -1028,6 +1014,8 @@ def read_native_etf_partition(data_root, version_id, day, table, symbols, column
         if not check_header:
             before_read()  # Preserve authorization failure ahead of invalid-selection diagnostics.
         raise ValueError("Expected one authorized native ETF daily partition")
+    if member_source(header):
+        raise ValueError("Use the frozen member view for this ETF source")
     parts = partitions.get((table, day), [])
     if (len(parts) != 1 or "clock_id" in parts[0] or parts[0]["count"] != len(symbols)
             or not set(symbols) <= {code[3:] for code in header["acquisition"]["plan"]["codes"]}):

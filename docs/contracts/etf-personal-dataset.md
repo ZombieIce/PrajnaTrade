@@ -1,5 +1,18 @@
 # Fresh local ETF dataset intake and Development freeze
 
+The [member-file candidate](etf-history.md) changes no cut or permission.
+A live PersonalDatasetView can call `for_scoring(start, end)` then
+`member_observations(**selection)` for sorted admitted cells including
+the selected warmup. The operator retains the view, checks current rights
+and validates receipt clocks and values. Missing indexes fail closed.
+A converted legacy source resolves its exact handoff binding inside this view.
+No new dataset registration or cut is needed for an existing frozen source.
+The [offline organization operation](etf-history.md#offline-organization-of-one-existing-named-freeze)
+creates a separate binding to the exact original snapshot. An inherited
+subset can use that parent layout after checking its own scope and cut.
+A narrowed scoring window does not replace the original binding.
+The standard `observations` route still serves existing studies.
+
 Use an independent, fresh workspace initialized by `prajna-setup` with its
 own default private `PrajnaData`. This workflow does not open, upgrade,
 migrate, or reuse other workspaces' studies, grants, freezes or results. It does

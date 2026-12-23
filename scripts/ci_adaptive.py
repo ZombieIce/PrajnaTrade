@@ -8,6 +8,7 @@ from pathlib import Path
 from scripts import ci
 from scripts import ci_isolation as engine
 from scripts import ci_mac as mac
+from scripts import ci_native_groups as groups
 from scripts.ci_isolation import require
 
 A, B = "mac_a", "mac_b"
@@ -45,7 +46,10 @@ def preflight(ready, key, tested, tree, workflow):
             and plan["shards"] == engine.split(plan["inventory"], weights)
             and plan["known_weights"] == len(set(plan["inventory"]) & set(weights)), "different split")
     route, fields = choose(identity, ready[B]["identity"])
-    return dict(binding=key, route=route, fields=fields,
+    # The decision is derived and bound independently on both actual runners
+    # before execution; do not expand opaque per-case assignments in public logs.
+    group_plan = {"group_plan": mac.digest(groups.frozen(plan))} if route == "pair" else {}
+    return dict(**group_plan, binding=key, route=route, fields=fields,
                 origins={job: mac.digest(entry) for job, entry in ready.items()})
 
 
@@ -72,11 +76,14 @@ def audit(ready, done, *inputs):
             require(item["report"] is None and item["junit_ids"] == [] and item["junit_skips"] == [],
                     "unexpected second execution")
             continue
-        expected = splits[arm]
-        require(item["junit_ids"] == sorted(expected) and item["junit_skips"] == mac.collection_skips(plan),
+        if decision["route"] == "pair":
+            observed = groups.verify(plan, job, item["identity"], decision["binding"], item["report"])
+            workers[job] = {g["group"]: len(g["report"]["worker_collections"]) for g in item["report"]}
+        else:
+            observed = engine.validate_execution(plan, item["report"], splits[arm])
+            workers[job] = len(item["report"]["worker_collections"])
+        require(item["junit_ids"] == sorted(observed) and item["junit_skips"] == mac.collection_skips(plan),
                 "wrong JUnit cases")
-        observed = engine.validate_execution(plan, item["report"], expected)
-        workers[job] = len(item["report"]["worker_collections"])
         require(not passed.keys() & observed.keys(), "duplicate phase evidence")
         passed.update(observed)
     require(set(passed) == set(plan["inventory"]), "incomplete union")
@@ -91,7 +98,12 @@ def produce(root, job, ready, inputs):
     require(engine.identity(False) == identity, "pre-test drift")
     print(json.dumps(dict(route=decision["route"], fields=decision["fields"], arm=arm)), flush=True)
     report, ids, skips = None, [], []
-    if arm != "idle":
+    if decision["route"] == "pair":
+        plan = ready[A]["plan"]
+        report = groups.execute(plan, job, identity, decision["binding"], mac.junit_node_ids)
+        ids = sorted(i for row in report for i in row["junit_ids"])
+        skips = mac.collection_skips(plan)
+    elif arm != "idle":
         plan = ready[A]["plan"]
         expected = engine.validate_plan(plan)[arm]
         with tempfile.TemporaryDirectory() as tmp:
