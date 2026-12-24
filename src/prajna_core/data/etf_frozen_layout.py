@@ -1,6 +1,7 @@
 """Owner-only projection of the authorized part of an existing named freeze."""
 import json
 import os
+from dataclasses import dataclass
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data.etf_members import materialize, write_frozen_member
@@ -33,13 +34,37 @@ def _pinned(lake, record, key):
     return body["member_indexes"]
 
 
-def frozen_layout(data, record):
+@dataclass(frozen=True)
+class FrozenLayout:
+    """The exact checked index set and publication state for a single plan."""
+    key: str
+    committed: bool
+    indexes: tuple[tuple[str, str], ...]
+
+    def proof(self):
+        return {"frozen_layout": self.key, "committed": self.committed}
+
+    def check(self, data, record):
+        if observe_frozen_layout(data, record) != self:
+            raise ValueError("Changed ETF plan layout")
+
+
+def observe_frozen_layout(data, record):
+    """Read both references and authenticate the object selected by those same references."""
     lake = market_lake(data)
     link = _reference(lake, record, "etf_frozen_links")
     committed = _reference(lake, record, "etf_frozen_commits")
     if committed is not None and link != committed:
         raise ValueError("Missing or conflicting committed ETF layout link")
-    return None if link is None else _pinned(lake, record, link)
+    if link is None:
+        return None
+    indexes = _pinned(lake, record, link)
+    return FrozenLayout(link, committed is not None, tuple(sorted(indexes.items())))
+
+
+def frozen_layout(data, record):
+    layout = observe_frozen_layout(data, record)
+    return None if layout is None else dict(layout.indexes)
 
 
 def recovery_pins(data, record):

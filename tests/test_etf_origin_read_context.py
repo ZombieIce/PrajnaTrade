@@ -55,7 +55,7 @@ def test_root_identity_is_observed_again_after_directory_replacement(tmp_path):
     assert bound.current_owner() != before
 
 
-def _scope(tmp_path):
+def invented_scope(tmp_path):
     from prajna_core.contracts.data import DateRange
     from prajna_core.contracts.schema import canonical_json
     from prajna_core.data import etf_personal_dataset as etf
@@ -75,7 +75,7 @@ def _scope(tmp_path):
 def test_run_and_original_observe_same_invented_origin_and_refuse_its_replacement(tmp_path, monkeypatch):
     from prajna_core.data import etf_personal_dataset as etf
 
-    request, expected = _scope(tmp_path)
+    request, expected = invented_scope(tmp_path)
     roots = request.roots
     lake = roots.data / "market_data"
     context = etf._RunReadContext(setup.RunWorkspaceBinding(roots), b"")
@@ -105,7 +105,7 @@ def test_each_checkpoint_reopens_immutable_source_and_keeps_existing_json_semant
     from prajna_core.contracts.schema import canonical_json, digest
     from prajna_core.data import etf_personal_dataset as etf
 
-    request, _ = _scope(tmp_path)
+    request, _ = invented_scope(tmp_path)
     body = {"dataset": "invented", "kind": "synthetic"}
     raw = (canonical_json(body) + "\n").encode("ascii")
     key = digest(body)

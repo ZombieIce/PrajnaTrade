@@ -131,6 +131,32 @@ continue to require separate approval. Prior usage remains unknown where
 unrecorded; passing invented fixtures is not real data or deployment
 acceptance.
 
+### Whole-window price Discovery on committed frozen columns
+
+Preview and execution acquire separate leases and verify the current owner,
+installation lineage, source and parent headers, registration, withdrawals,
+deadline and protected boundary. No lease or permission crosses confirmation.
+For a real-source named freeze with matching layout link and commitment, the
+plan binds the layout digest and publication state. An intact recorded Build,
+exact selection, calendar, complete coverage (including confirmed halts) and
+frozen evidence identity permit a metadata-only preview. Execution rederives
+the full facts, checks the frozen binding and reuses those facts only for the
+identical selection within that lease. Actual reads still check the authorized
+ranges, times and integrity. Each scoring window has its own assessment.
+
+For an existing strategy without extra requirements, only the in-memory
+calculation inside each of the three accounts can use narrower checks.
+The parent checks the live scope and deadline, private directory and control
+identities, original control contents and withdrawal entries around decisions.
+A previously recorded withdrawal retains full checks. A withdrawal waiting
+for the lock takes effect when committed. Storage access, ledger boundaries
+and publication retain full checks. The strategy worker receives only the
+permitted decision input. Temporary installation changes that never affect
+in-memory work and disappear between full checks are not continuously
+monitored. A detected control failure blocks publication, including a saved
+strategy failure. The publisher rechecks the installation and package.
+This does not grant Validation, change dividend handling or rewrite prior runs.
+
 ### Run a new strategy on part of a frozen dataset
 
 For `prajna-discovery etf preview` and its confirming `run`, use the same

@@ -1,5 +1,6 @@
 """Stable ETF Discovery on the native frozen projection and observed whole-lot executor."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from fractions import Fraction
 from math import fsum, sqrt
@@ -280,14 +281,17 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
 
 
 def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
-                  include_cash=False, research_income=None):
+                  include_cash=False, research_income=None, decision_scope=None):
     """Caller must hold the active native_etf_discovery view through report delivery."""
     return _run_portfolio(projection, package, parameters, options=options, score_start=score_start,
-                          checkpoint=checkpoint, include_cash=include_cash, research_income=research_income)
+                          checkpoint=checkpoint, include_cash=include_cash, research_income=research_income,
+                          decision_scope=decision_scope)
 
 
 def _run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
-                   include_cash=False, research_income=None, validation=False):
+                   include_cash=False, research_income=None, validation=False, decision_scope=None):
+    if decision_scope and (validation or research_income is not None or "dividend_evidence" in projection):
+        raise ValueError("Scoped decisions require price-only Discovery")
     checkpoint()
     if (type(include_cash) is not bool or options is not None
             and (not isinstance(options, dict) or options.keys() - PORTFOLIO_DEFAULTS.keys())):
@@ -309,11 +313,22 @@ def _run_portfolio(projection, package, parameters=None, *, options=None, score_
         "options": options, "benchmark_members": members, "max_retries": _MAX_RETRIES,
     })
     runner.check_available()
+
+    def account(variant, decide, history_count=0, *, marked_bands=False):
+        with (decision_scope() if decision_scope else nullcontext(checkpoint)) as current:
+            def checked_decision(*args, **kwargs):
+                result = decide(*args, **kwargs)
+                current()
+                return result
+
+            return _ledger(variant, panel, options, checked_decision if decision_scope else decide,
+                           current, history_count, marked_bands=marked_bands)
+
+    # Only enter after the restricted worker has loaded the approved package.
     with decision.replay() as worker:
-        candidate = _ledger(package.manifest.strategy_id, panel, options, worker, checkpoint, count,
-                            marked_bands=params.get("frequency") == "band")
-    monthly = _ledger(benchmark, panel, options, _equal(members, benchmark == "monthly_equal_weight"), checkpoint)
-    hold = _ledger("buy_and_hold", panel, options, _equal(members, False), checkpoint)
+        candidate = account(package.manifest.strategy_id, worker, count, marked_bands=params.get("frequency") == "band")
+    monthly = account(benchmark, _equal(members, benchmark == "monthly_equal_weight"))
+    hold = account("buy_and_hold", _equal(members, False))
     checkpoint()
     if research_income is not None:
         for account in (candidate, monthly, hold):
