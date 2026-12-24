@@ -690,18 +690,31 @@ def _extract_labeled_date(normalized: str, label: str) -> str | None:
     return parse_iso_date(iso.group(1)) if iso else None
 
 
+# The supported issuer table grammar: optional venue prefix/suffix on headings
+# and adjacent Chinese/ISO date cells, optionally qualified by venue.
+_DIVIDEND_VENUE = r"场\s*([内外])(?:\s*(?:基金\s*)?份额)?"
+_DIVIDEND_DATE_LABEL = r"(?:权益登记日|除息日|(?:现金\s*)?红利发放日)"
+_DIVIDEND_HEADING_PREFIX = r"(?:" + _DIVIDEND_VENUE + r"\s*)?"
+_DIVIDEND_HEADING_SUFFIX = r"(?:\s*[（(]\s*" + _DIVIDEND_VENUE + r"\s*[)）])?"
+_DIVIDEND_FIELD_HEADING = re.compile(_DIVIDEND_HEADING_PREFIX + _DIVIDEND_DATE_LABEL)
 _DIVIDEND_DATE_CELL = re.compile(
     r"\s*[:：]?\s*(?:(\d{4})年(\d{1,2})月(\d{1,2})日|(\d{4}-\d{2}-\d{2})(?!\d))"
-    r"(?:\s*[（(]\s*(场内|场外)\s*[)）])?"
+    + _DIVIDEND_HEADING_SUFFIX
 )
-_UNPARSED_DATE_QUALIFIER = re.compile(r"\s*(?:[（(]|场[内外](?!权益登记日|除息日|(?:现金)?红利发放日))")
 _DIVIDEND_CELL_SEPARATOR = re.compile(r"\s*[,，、/;；]?\s*")
+_UNPARSED_DATE_CONTINUATION = re.compile(
+    r"(?:[（(]|场\s*[内外]|或|至|到|[—–~～-]|以及|与|及|\d)"
+)
+# A further date with an unrecognized separator is not another independent
+# field unless a field boundary is identifiable in the intervening text.
+_UNPARSED_DATE_IN_CELL = re.compile(r"[^。；;\n:：]*?(?:\d{4}年|\d{4}-\d{1,2}-)")
 
 
 def _listed_dividend_date(text: str, label: str) -> str | None:
     """Only read adjacent table cells; never borrow a date from another label."""
     dates = set()
-    for heading in re.finditer(r"(场内|场外)?(?:" + label + r")(?:\s*[（(]\s*(场内|场外)\s*[)）])?", text):
+    heading_pattern = _DIVIDEND_HEADING_PREFIX + "(?:" + label + ")" + _DIVIDEND_HEADING_SUFFIX
+    for heading in re.finditer(heading_pattern, text):
         if heading[1] and heading[2] and heading[1] != heading[2]:
             return None
         venue = heading[1] or heading[2]
@@ -710,12 +723,17 @@ def _listed_dividend_date(text: str, label: str) -> str | None:
             year, month, day, iso, suffix = match.groups()
             if venue and suffix and venue != suffix:
                 return None
-            if _UNPARSED_DATE_QUALIFIER.match(text, match.end()):
-                return None
-            if (suffix or venue) != "场外":
+            if (suffix or venue) != "外":
                 value = parse_iso_date(iso) if iso else _format_ymd(year, month, day)
                 dates.add(value)
             pos = _DIVIDEND_CELL_SEPARATOR.match(text, match.end()).end()
+            if _DIVIDEND_FIELD_HEADING.match(text, pos):
+                break
+            if _DIVIDEND_DATE_CELL.match(text, pos):
+                continue
+            if _UNPARSED_DATE_CONTINUATION.match(text, pos) or _UNPARSED_DATE_IN_CELL.match(text, pos):
+                return None
+            break
     return dates.pop() if len(dates) == 1 else None
 
 
@@ -732,7 +750,7 @@ def parse_etf_dividend_pdf(
     normalized = _normalize_zh_text(text)
     ex_date = _listed_dividend_date(normalized, "除息日")
     record_date = _listed_dividend_date(normalized, "权益登记日")
-    pay_date = _listed_dividend_date(normalized, "(?:现金)?红利发放日")
+    pay_date = _listed_dividend_date(normalized, r"(?:现金\s*)?红利发放日")
 
     scheme_match = re.search(
         r"本次分红方案[^0-9A-Za-z\n]{0,6}[（(]?\s*单位[:：]?\s*元\s*/\s*(10\s*份|份)[^)）\n]{0,12}[)）]?",
