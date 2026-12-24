@@ -154,3 +154,39 @@ def test_incomplete_or_revised_three_book_replay_never_commits_partial_day(tmp_p
             accounts(tmp_path).step(DAYS[1], *clocks(DAYS[1]), invalid)
         assert accounts(tmp_path).report() == one
     assert accounts(tmp_path).step(DAYS[1], *clocks(DAYS[1]), economics)["sessions"] == 2
+
+
+def test_receipt_1529_queryability_1530_vs_1532_never_backfills_forward_order(tmp_path):
+    timely_root = tmp_path / "timely"
+    late_root = tmp_path / "late"
+    timely_root.mkdir()
+    late_root.mkdir()
+    day = DAYS[0]
+    inputs, job = clocks(day, "15:29")
+    key = f"{ETF}/close"
+    effect, received, _ = inputs[key]
+    timely = {**inputs, key: (effect, received, datetime.fromisoformat(f"{day}T15:30:00+08:00"))}
+    late = {**inputs, key: (effect, received, datetime.fromisoformat(f"{day}T15:32:00+08:00"))}
+
+    valid = accounts(timely_root)
+    ready = valid.step(day, timely, job, economics)
+    assert ready["status"] == "forward_drill" and ready["accounts"]["candidate"]["pending"]
+    assert valid.history()[0]["timing"]["input_status"][key] == "timely"
+    next_day = valid.step(DAYS[1], *clocks(DAYS[1]), economics)
+    assert next_day["accounts"]["candidate"]["fills"]
+
+    missed = accounts(late_root)
+    def forbidden(*args):
+        pytest.fail("A late quote must not reach the simulated order engine")
+    blocked = missed.step(day, late, job, forbidden)
+    assert blocked["status"] == "missed" and blocked["accounts"] == {}
+    assert missed.history()[0]["timing"]["input_status"][key] == "queryability_not_proven_by_cutoff"
+    assert missed.history()[0]["observation_clocks"][key] == {
+        "effective_at": effect.isoformat(), "received_at": received.isoformat(),
+        "queryable_observed_by": late[key][2].isoformat(),
+    }
+    reopened = accounts(late_root)
+    assert reopened.step(day, timely, job, forbidden) == blocked
+    assert reopened.history()[0]["accounts"] is None
+    with pytest.raises(ValueError, match="missed"):
+        reopened.step(DAYS[1], *clocks(DAYS[1]), forbidden)
