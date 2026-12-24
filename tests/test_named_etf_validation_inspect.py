@@ -95,9 +95,21 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     release = console("prajna-validation", "admit", *approval, "--confirm", allowed=set())
     assert release["data_kind"] == "synthetic"
     assert console("prajna-validation", "release", "--release", release["release_id"], allowed=set()) == release
+    before_shadow = output_metadata(workspace)
+    shadow = ("--release", release["release_id"], "--candidate", candidate["candidate_digest"])
+    accepted = console("prajna-shadow", "inspect-release", *shadow, "--mode", "replay", allowed=set())
+    assert accepted["status"] == "release_verified_not_started" and accepted["account_authorized"] is False
+    assert accepted["candidate_digest"] == candidate["candidate_digest"] and accepted["validation_receipt_id"] == receipt
+    assert console("prajna-shadow", "inspect-release", *shadow, "--mode", "forward", expect=2, allowed=set())["status"] == "error"
+    assert console("prajna-shadow", "inspect-release", "--release", release["release_id"], "--candidate", "0" * 64,
+                   "--mode", "replay", expect=2, allowed=set())["status"] == "error"
+    assert output_metadata(workspace) == before_shadow
     assert console("prajna-validation", "revoke-release", "--release", release["release_id"], allowed=set())["status"] == "revoked"
     assert console("prajna-validation", "release", "--release", release["release_id"], expect=2, allowed=set())["status"] == "error"
     assert console("prajna-validation", "admit", *approval, "--confirm", expect=2, allowed=set())["status"] == "error"
+    after_revoke = output_metadata(workspace)
+    assert console("prajna-shadow", "inspect-release", *shadow, "--mode", "replay", expect=2, allowed=set())["status"] == "error"
+    assert output_metadata(workspace) == after_revoke
     # A saved result is not permission to open or disclose an expired source.
     # Keep the original run grant live until after this cached-read refusal.
     withdrawal = console("prajna-data", "etf-dataset", "--name", "thirteen-rehearsal",
