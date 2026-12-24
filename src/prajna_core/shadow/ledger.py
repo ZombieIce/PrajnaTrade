@@ -1,7 +1,8 @@
-"""A trusted, append-only pair of simulated daily accounts per approved release and mode."""
+"""Append-only, atomic daily records for admitted releases or separate synthetic engineering fixtures."""
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
@@ -11,13 +12,60 @@ from prajna_core.contracts.schema import canonical_json, digest
 
 class ShadowLedger:
     def __init__(self, data, identity):
+        self._open_namespace(data, identity, "shadow_ledgers", identity["release_id"])
+
+    @classmethod
+    def for_rehearsal(cls, data, identity):
+        # Fixture journals deliberately have no release_id and never occupy the release-account namespace.
+        if identity.get("data_kind") != "synthetic" or "release_id" in identity:
+            raise ValueError("Expected an independent synthetic fixture journal, not a release")
+        ledger = cls.__new__(cls)
+        ledger._open_namespace(data, identity, "shadow_rehearsals", identity["fixture_key"])
+        return ledger
+
+    @classmethod
+    def for_named_account(cls, data, identity, *, create=False):
+        if identity.get("data_kind") != "synthetic" or identity.get("mode") != "replay":
+            raise ValueError("Only named synthetic replay accounts are supported")
+        ledger = cls.__new__(cls)
+        ledger._open_namespace(data, identity, "shadow_named_accounts", "authority", create=create,
+                               owner=identity["account_id"])
+        if not create and not ledger.path.is_file():
+            raise ValueError("Unknown named account")
+        return ledger
+
+    @classmethod
+    def for_named_retirement(cls, data, account_id):
+        """Read stored synthetic identity for revocation only, even after release expiry/revocation."""
+        if not isinstance(account_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", account_id):
+            raise ValueError("Invalid named account ID")
+        ledger = cls.for_named_account(data, {"strategy_id": "retirement", "account_id": account_id,
+                                              "mode": "replay", "data_kind": "synthetic"})
+        with closing(sqlite3.connect(ledger.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            row = db.execute("SELECT fingerprint, payload FROM named_account_identity").fetchone()
+        if row is None:
+            raise ValueError("Missing stored named account identity")
+        identity = json.loads(row[1])
+        if (row[0] != digest(identity) or identity["account_id"] != account_id or identity["mode"] != "replay"
+                or identity["data_kind"] != "synthetic"):
+            raise ValueError("Invalid stored named synthetic account identity")
+        ledger.identity = identity
+        ledger.account_approval()  # independently bind identity to immutable original approval
+        return ledger
+
+    def _open_namespace(self, data, identity, namespace, key, *, create=True, owner=None):
         self.identity = identity
+        self._named_controls = namespace == "shadow_named_accounts"
+        self._rehearsal_controls = namespace in ("shadow_rehearsals", "shadow_named_accounts")
         directory = data.resolve(strict=True)
-        for name in ("shadow_ledgers", identity["strategy_id"], identity["release_id"], identity["mode"]):
+        for name in (namespace, owner or identity["strategy_id"], key, identity["mode"]):
             if not name or "/" in name or name in (".", ".."):
                 raise ValueError("Invalid Shadow ledger identity")
             directory /= name
-            directory.mkdir(mode=0o700, exist_ok=True)
+            if create:
+                directory.mkdir(mode=0o700, exist_ok=True)
+            elif not directory.exists():
+                raise ValueError("Unknown named account")
             info = directory.lstat()
             if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700:
                 raise ValueError("Expected private Shadow directory; check prajna-setup verify")
@@ -29,6 +77,7 @@ class ShadowLedger:
     @contextmanager
     def open(self):
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            db.execute("PRAGMA recursive_triggers=ON")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     day TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
@@ -38,7 +87,159 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_erase BEFORE DELETE ON sessions
                 BEGIN SELECT RAISE(ABORT, 'Immutable Shadow day'); END;
             """)
+            if self._rehearsal_controls:
+                db.execute("""CREATE TABLE IF NOT EXISTS control (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), paused INTEGER NOT NULL CHECK (paused IN (0,1))
+                )""")
+            if self._named_controls:
+                db.executescript("""CREATE TABLE IF NOT EXISTS account_approval (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS named_account_identity (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS no_identity_rewrite BEFORE UPDATE ON named_account_identity
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account identity'); END;
+                CREATE TRIGGER IF NOT EXISTS no_identity_erase BEFORE DELETE ON named_account_identity
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account identity'); END;
+                CREATE TABLE IF NOT EXISTS named_shadow_grant (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS named_shadow_grant_revoked (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), payload TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS no_grant_rewrite BEFORE UPDATE ON named_shadow_grant
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow data grant'); END;
+                CREATE TRIGGER IF NOT EXISTS no_grant_erase BEFORE DELETE ON named_shadow_grant
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow data grant'); END;
+                CREATE TRIGGER IF NOT EXISTS no_grant_revocation_rewrite BEFORE UPDATE ON named_shadow_grant_revoked
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow data grant revocation'); END;
+                CREATE TRIGGER IF NOT EXISTS no_grant_revocation_erase BEFORE DELETE ON named_shadow_grant_revoked
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow data grant revocation'); END;
+                CREATE TRIGGER IF NOT EXISTS no_approval_rewrite BEFORE UPDATE ON account_approval
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account approval'); END;
+                CREATE TRIGGER IF NOT EXISTS no_approval_erase BEFORE DELETE ON account_approval
+                BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account approval'); END;
+                """)
             yield db
+
+    def record_account_approval(self, approval, *, checkpoint=None):
+        if not self._named_controls:
+            raise ValueError("Account approval is only available for named synthetic accounts")
+        fingerprint = digest([self.identity, approval])
+        with self.open() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT fingerprint, payload FROM account_approval").fetchone()
+            identity_row = (digest(self.identity), canonical_json(self.identity))
+            if prior:
+                if (prior != (fingerprint, canonical_json(approval)) or
+                        db.execute("SELECT fingerprint, payload FROM named_account_identity").fetchone() != identity_row):
+                    raise ValueError("Named account already bound to an immutable approval")
+            else:
+                db.execute("INSERT INTO named_account_identity VALUES (1, ?, ?)", identity_row)
+                db.execute("INSERT INTO account_approval VALUES (1, ?, ?)", (fingerprint, canonical_json(approval)))
+            if checkpoint:
+                checkpoint()
+        return approval
+
+    def account_approval(self):
+        if not self._named_controls or not self.path.is_file():
+            raise ValueError("Unknown named account")
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            row = db.execute("SELECT fingerprint, payload FROM account_approval").fetchone()
+        if row is None:
+            raise ValueError("Missing account approval")
+        approval = json.loads(row[1])
+        if row[0] != digest([self.identity, approval]):
+            raise ValueError("Named account identity or approval differs from recorded approval")
+        return approval
+
+    def record_named_data_grant(self, grant, *, approval, checkpoint=None):
+        if not self._named_controls:
+            raise ValueError("Expected named synthetic account authority")
+        fingerprint = digest([self.identity, approval, grant])
+        with self.open() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone():
+                raise ValueError("Named Shadow data grant has been revoked")
+            if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (
+                digest([self.identity, approval]), canonical_json(approval)
+            ):
+                raise ValueError("Grant differs from immutable account approval")
+            if db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
+                raise ValueError("Named Shadow account is paused")
+            prior = db.execute("SELECT fingerprint, payload FROM named_shadow_grant").fetchone()
+            if prior:
+                original = json.loads(prior[1])
+                if (prior[0] != digest([self.identity, approval, original])
+                        or {k: v for k, v in original.items() if k != "approved_at"}
+                        != {k: v for k, v in grant.items() if k != "approved_at"}):
+                    raise ValueError("Named Shadow account already has an immutable data grant")
+                return original
+            db.execute("INSERT INTO named_shadow_grant VALUES (1, ?, ?)", (fingerprint, canonical_json(grant)))
+            if checkpoint:
+                checkpoint()
+        return grant
+
+    def named_data_grant(self, *, approval):
+        if not self._named_controls or not self.path.is_file():
+            raise ValueError("Unknown named Shadow account")
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            if db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone():
+                raise ValueError("Named Shadow data grant has been revoked")
+            row = db.execute("SELECT fingerprint, payload FROM named_shadow_grant").fetchone()
+        if row is None:
+            raise ValueError("Independent named Shadow data authorization not recorded")
+        grant = json.loads(row[1])
+        if row[0] != digest([self.identity, approval, grant]):
+            raise ValueError("Named Shadow grant differs from its immutable account approval")
+        return grant
+
+    def named_data_grant_status(self, *, approval):
+        """Historical grant summary; not a current authorization decision."""
+        if not self._named_controls or not self.path.is_file():
+            raise ValueError("Unknown named Shadow account")
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            row = db.execute("SELECT fingerprint, payload FROM named_shadow_grant").fetchone()
+            revoked = db.execute("SELECT payload FROM named_shadow_grant_revoked").fetchone()
+        if row is None:
+            return None
+        grant = json.loads(row[1])
+        if row[0] != digest([self.identity, approval, grant]):
+            raise ValueError("Named Shadow grant differs from its immutable account approval")
+        return {"grant": grant, "revocation": json.loads(revoked[0]) if revoked else None}
+
+    def revoke_named_data_grant(self, grant_id, revocation, *, approval):
+        if not self._named_controls:
+            raise ValueError("Expected named synthetic account authority")
+        with self.open() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (
+                digest([self.identity, approval]), canonical_json(approval)
+            ):
+                raise ValueError("Revocation differs from the stored immutable account approval")
+            row = db.execute("SELECT fingerprint, payload FROM named_shadow_grant").fetchone()
+            if (row is None or row[0] != digest([self.identity, approval, json.loads(row[1])])
+                    or json.loads(row[1])["data_authorization_id"] != grant_id):
+                raise ValueError("Unknown named Shadow data authorization")
+            db.execute("INSERT OR IGNORE INTO named_shadow_grant_revoked VALUES (1, ?)",
+                       (canonical_json(revocation),))
+
+    def is_paused(self):
+        if not self._rehearsal_controls or not self.path.exists():
+            return False
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            return bool(db.execute("SELECT 1 FROM control WHERE singleton=1 AND paused=1").fetchone())
+
+    def set_paused(self, paused):
+        if not self._rehearsal_controls:
+            raise ValueError("Pause controls not installed for admitted accounts")
+        if not isinstance(paused, bool):
+            raise ValueError("Expected a boolean Shadow pause state")
+        with self.open() as db, db:
+            db.execute("INSERT INTO control VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET paused=excluded.paused",
+                       (int(paused),))
+        return paused
 
     def days(self):
         result = []
@@ -60,8 +261,49 @@ class ShadowLedger:
         fingerprint = digest([prior, row])
         with self.open() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if self._named_controls:
+                raise ValueError("Named account advancement requires an independent Shadow data authorization")
+            if self._rehearsal_controls and db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
+                raise ValueError("Shadow account is paused; no day committed")
             last = db.execute("SELECT day, fingerprint FROM sessions ORDER BY day DESC LIMIT 1").fetchone()
             if (last and row["date"] <= last[0]) or (last[1] if last else digest(self.identity)) != prior:
                 raise ValueError("Another Shadow update committed; retry from the current ledger")
             db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (row["date"], fingerprint, canonical_json(row)))
+        return fingerprint
+
+    def commit_named_session(self, prior, row, *, approval, checkpoint):
+        """Commit one three-book row while the independent Data context is held.
+
+        This is a trusted operator seam. Do not expose the checkpoint as a
+        caller-provided command-line value. A final failing check rolls back.
+        """
+        if not self._named_controls:
+            raise ValueError("Named session cannot be added to another ledger namespace")
+        if row["authority"]["prior_head"] != prior or row["snapshot"]["date"] != row["date"]:
+            raise ValueError("Named session differs from its verified daily prefix")
+        fingerprint = digest([prior, row])
+        with self.open() as db, db:
+            db.execute("PRAGMA cache_spill=OFF")
+            db.execute("BEGIN IMMEDIATE")
+            bound = db.execute("SELECT fingerprint, payload FROM account_approval").fetchone()
+            if bound != (digest([self.identity, approval]), canonical_json(approval)):
+                raise ValueError("Named session does not match the immutable account approval")
+            if db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
+                raise ValueError("Named Shadow account is paused; no day committed")
+            if db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone():
+                raise ValueError("Named Shadow data grant has been revoked")
+            data_grant = db.execute("SELECT fingerprint, payload FROM named_shadow_grant").fetchone()
+            if not data_grant or data_grant[0] != digest([self.identity, approval, json.loads(data_grant[1])]):
+                raise ValueError("Independent Shadow data grant required before commit")
+            grant = json.loads(data_grant[1])
+            if (grant["data_authorization_id"] != row["authority"]["data_authorization_id"]
+                    or grant["source_digest"] != row["authority"]["source_digest"]):
+                raise ValueError("Session differs from the admitted Shadow data grant")
+            last = db.execute("SELECT day, fingerprint FROM sessions ORDER BY day DESC LIMIT 1").fetchone()
+            if (last and row["date"] <= last[0]) or (last[1] if last else digest(self.identity)) != prior:
+                raise ValueError("Another Shadow update committed; retry from the current ledger")
+            db.execute("INSERT INTO sessions VALUES (?, ?, ?)", (row["date"], fingerprint, canonical_json(row)))
+            # Data/source locks remain held. Read-only verifier sees the
+            # previous committed account head until this transaction commits.
+            checkpoint()
         return fingerprint

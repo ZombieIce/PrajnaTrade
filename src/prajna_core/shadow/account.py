@@ -90,6 +90,8 @@ class ShadowAccount:
         if mode not in ("forward", "replay") or (mode == "forward" and self.release.data_kind != "real"):
             raise ValueError("Forward tracking requires real data and the trusted clock")
         self.bundle = store.bundle(self.release.candidate_digest)
+        if self.bundle["candidate"]["runtime_identity"]["engine"] != "prajna-observed-validation-v1":
+            raise ValueError("Use the named ETF release inspection; the legacy two-account tracker cannot open it")
         self.root, self.lake = roots.root, roots.data.resolve() / "market_data"
         self.mode = mode
         kind = self.release.data_kind if mode == "forward" else "replay"

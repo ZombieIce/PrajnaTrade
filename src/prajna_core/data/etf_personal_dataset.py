@@ -969,6 +969,205 @@ def open_personal_discovery(roots, dataset_name, *, version_id=None):
         yield views[name]
 
 
+def _validation_reference(view):
+    view.checkpoint()
+    source, record = view._source, view._record
+    cut = {key: list(record[key]) for key in ("warmup", "development", "validation")}
+    calendar_id = source.body["calendar_sha256"]
+    days = cut["warmup"] + cut["development"] + cut["validation"]
+    calendar = scoped_sessions(checked_calendar(source.stored, source.headers), _initial_selection(source))
+    if (not days or not cut["validation"] or days !=
+            [day for day in calendar if days[0] <= day <= days[-1]]
+            or digest({**cut, "calendar_sha256": calendar_id}) != record["frozen_id"]):
+        raise DatasetIntakeError("Cannot verify the original frozen ETF Validation calendar")
+    return {
+        "scope": "personal_etf_validation_reference_v1", "owner": source.request.owner,
+        "dataset_name": source.request.name, "dataset_id": record["dataset_id"], "source_id": source.key,
+        "source_version_id": source.body["source_version_id"], "cycle_id": record["cycle_id"],
+        "origin_cycle_id": record.get("origin_cycle_id", record["cycle_id"]),
+        "frozen_id": record["frozen_id"], "build_id": record["build_id"],
+        "calendar_sha256": calendar_id, "dev_snapshot_id": record["dev_snapshot_id"],
+        "data_kind": record["data_kind"], "symbols": list(source.request.symbols), **cut,
+    }
+
+
+def _shard_members(source):
+    members = {}
+    for shard in source.stored["shards"]:
+        for symbol in shard["securities"]:
+            members.setdefault(symbol, set()).add(shard["version_id"])
+    return members
+
+
+def _verify_validation_inheritance(child, parent, child_ref, parent_ref):
+    if (parent_ref["cycle_id"] != parent_ref["origin_cycle_id"]
+            or child_ref["origin_cycle_id"] != parent_ref["cycle_id"]
+            or child_ref["cycle_id"] == parent_ref["cycle_id"]
+            or child_ref["owner"] != parent_ref["owner"] or child_ref["data_kind"] != parent_ref["data_kind"]
+            or not set(child_ref["symbols"]) < set(parent_ref["symbols"])
+            or child._source.request.dates != parent._source.request.dates
+            or child_ref["calendar_sha256"] != parent_ref["calendar_sha256"]
+            or child_ref["development"][-1] != parent_ref["development"][-1]
+            or child_ref["validation"] != parent_ref["validation"]
+            or len(child_ref["warmup"]) != len(parent_ref["warmup"])):
+        raise DatasetIntakeError("ETF Validation child does not inherit the exact original parent cut")
+    child_members, parent_members = _shard_members(child._source), _shard_members(parent._source)
+    if (set(child_members) != set(child_ref["symbols"])
+            or any(child_members[s] != parent_members.get(s) for s in child_ref["symbols"])):
+        raise DatasetIntakeError("ETF Validation child does not retain the original parent source objects")
+
+
+@contextmanager
+def _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id):
+    name = normalize_personal_dataset_name(dataset_name)
+    version = sha256_text(version_id, "exact ETF dataset version")
+    if (parent_dataset_name is None) != (parent_version_id is None):
+        raise DatasetIntakeError("Supply both exact parent ETF identities or neither")
+    requested = {name: version}
+    if parent_dataset_name is not None:
+        parent_name = normalize_personal_dataset_name(parent_dataset_name)
+        parent_version = sha256_text(parent_version_id, "exact parent ETF dataset version")
+        if parent_name == name or parent_version == version:
+            raise DatasetIntakeError("Name distinct exact child and original parent freezes")
+        requested[parent_name] = parent_version
+    with _personal_views(roots, requested) as views:
+        view = views[name]
+        reference = _validation_reference(view)
+        if reference["dataset_id"] != version:
+            raise DatasetIntakeError("Validation must name the exact selected ETF freeze")
+        if parent_dataset_name is None:
+            if reference["origin_cycle_id"] != reference["cycle_id"]:
+                raise DatasetIntakeError("Validation of a child requires both exact child and original parent identities")
+        else:
+            parent = views[parent_name]
+            parent_ref = _validation_reference(parent)
+            if parent_ref["dataset_id"] != parent_version:
+                raise DatasetIntakeError("Validation must name the exact original parent ETF freeze")
+            _verify_validation_inheritance(view, parent, reference, parent_ref)
+            reference["parent"] = parent_ref
+
+        def checkpoint():
+            for pinned in views.values():
+                pinned.checkpoint()
+
+        checkpoint()
+        yield view, reference, checkpoint
+        checkpoint()
+
+
+@contextmanager
+def open_personal_validation_reference(roots, dataset_name, *, version_id,
+                                       parent_dataset_name=None, parent_version_id=None):
+    """Operator-only original freeze or verified strict child; no quote access."""
+    with _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id) as (
+            _, reference, checkpoint):
+        yield reference, checkpoint
+
+
+def _validation_projection(roots, view, reference, binding, checkpoint):
+    from prajna_core.data.etf_events import share_events
+
+    count = len(reference["warmup"])
+    previous = reference["development"][-count:] if count else []
+    if (len(previous) != count or binding["warmup"] != previous
+            or binding["validation"] != reference["validation"]):
+        raise DatasetIntakeError("Validation requires the original adjacent warmup and exact frozen scoring calendar")
+    days = previous + reference["validation"]
+    if days != sorted(set(days)):
+        raise DatasetIntakeError("Invalid exact ETF Validation sessions")
+    source = view._source
+    selected = _narrow(_initial_selection(source), start=days[0], end=days[-1], as_of=f"{days[-1]}T15:31:00+08:00")
+    kind = reference["data_kind"]
+    if selected["symbols"] != reference["symbols"] or selected["fields"] != list(_FIELDS):
+        raise DatasetIntakeError("Validation ETF members or fields differ from the confirmed parent selection")
+    checkpoint()
+    admitted, gaps = assess_native_etf_facts(
+        source.stored, source.receipts, selected, data_kind=kind, purpose="historical_validation",
+        allow_l3=kind == "real",
+    )
+    allowed_days = set(days)
+    if any(row["session"] not in allowed_days for row in admitted + gaps):
+        raise DatasetIntakeError("Validation ETF assessment leaves the authorized dates")
+    coverage = native_etf_coverage(selected, admitted, days, kind)
+    if any(issue["reason"] != "confirmed_halt" for row in coverage.values()
+           for issue in row.get("session_issues", ())):
+        raise DatasetIntakeError("Validation ETF evidence incomplete: missing quote, status or share-event terms")
+    if any(member_source(source.headers[version]) for version in {row["version_id"] for row in admitted}):
+        raise DatasetIntakeError("Validation requires retained native daily partitions; compact-only layout unsupported")
+    requests = selected_native_etf_objects(admitted, source.headers, source.receipts)
+    fingerprints = []
+    for version, day, table in requests:
+        header = source.headers[version]
+        parts = [p for p in header["partitions"] if p["date"] == day and p["table"] == table]
+        if len(parts) != 1:
+            raise DatasetIntakeError("Validation ETF daily partition metadata incomplete")
+        fingerprints.append(parts[0]["sha256"])
+    checkpoint()
+    require_retained_parquet_refs(roots.data, fingerprints)
+    checkpoint()
+    values = []
+    # Exactly one physical payload per inner invocation: its native source
+    # checkpoint runs before open, and this outer check also follows the
+    # verified decode/hash, before another object or any strategy execution.
+    for key, fields in sorted(requests.items()):
+        checkpoint()
+        rows = materialize_native_etf_cells(roots.data, {key: fields}, checkpoint, kind)
+        checkpoint()
+        values.extend({**row, "restriction": "ordinary_validation_price_proxy_only"}
+                      if row["grade"] == "L3" else row for row in rows)
+    events = share_events(reference["symbols"], days, data_kind=kind)
+    checkpoint()
+    return {
+        "scope": "native_etf_validation_projection_v1", "status": "completed",
+        "purpose": "historical_validation", "data_kind": kind, "clock": observed_signal_clock(),
+        **{key: reference[key] for key in ("cycle_id", "frozen_id", "build_id", "source_version_id")},
+        "version_id": reference["source_version_id"], "selection": selected,
+        "warmup": previous, "dev_calendar": reference["validation"],
+        "observations": sorted(values, key=lambda row: (row["session"], row["symbol"], row["field"])),
+        "gaps": gaps, "share_events": events, "formal_validation_eligible": False, "shadow_eligible": False,
+        "candidate_digest": binding["candidate_digest"], "authorization_id": binding["authorization_id"],
+    }
+
+
+@contextmanager
+def read_personal_validation_projection(roots, authority):
+    """Reserved governance operator read; never called by the Discovery view.
+
+    The governance owner verifies the actual active reservation and operator;
+    this function accepts no caller-supplied dates, reference or checkpoint.
+    Hold the original source locks throughout replay and report disclosure.
+    """
+    from copy import deepcopy
+
+    from prajna_core.governance.named_authority import require_named_authority
+
+    binding = deepcopy(require_named_authority(roots, authority))
+    if (binding.keys() != {"reference", "warmup", "validation", "candidate_digest", "authorization_id",
+                           "operator", "mode", "data_kind"}
+            or binding["mode"] not in ("ordinary", "personal_validation")
+            or binding["data_kind"] not in ("real", "synthetic")
+            or binding["mode"] == "ordinary" and binding["data_kind"] != "synthetic"):
+        raise DatasetIntakeError("Only verified synthetic ordinary or personal ETF Validation authority is supported")
+    ref = binding["reference"]
+    if ref["scope"] != "personal_etf_validation_reference_v1" or ref["data_kind"] != binding["data_kind"]:
+        raise DatasetIntakeError("Validation authority differs from the verified ETF data reference")
+    parent = ref.get("parent", {})
+    with _validation_views(roots, ref["dataset_name"], ref["dataset_id"],
+                           parent.get("dataset_name"), parent.get("dataset_id")) as (view, reference, current):
+        if reference != ref:
+            raise DatasetIntakeError("Validation authority differs from the current frozen ETF parent or child")
+
+        def checkpoint():
+            if require_named_authority(roots, authority) != binding:
+                raise DatasetIntakeError("ETF Validation authority changed or is no longer reserved")
+            current()
+
+        checkpoint()
+        projection = _validation_projection(roots, view, reference, binding, checkpoint)
+        yield projection, checkpoint
+        checkpoint()
+
+
 @contextmanager
 def open_personal_discoveries(roots, dataset_names):
     """Hold all named authorizations simultaneously; no cross-basket grant is inferred."""

@@ -98,6 +98,12 @@ evidence check. All isolation test execution stays on macOS. Check the
 native producers as well as the six stable results. Internal shard jobs
 are intentionally skipped only when the planner itself ran the tests.
 
+On macOS, each execution through the native isolation probe gives pytest
+a fresh child of a private temporary directory under the system temporary
+root at `/private/tmp`. The parent is unique per probe and removed on exit.
+Only synthetic fixture paths are shorter. Ancestor observations, worker
+separation, budgets, collection, assignment and observer storage are unchanged.
+
 * On an eligible L1 change, `mac_plan` runs the original selected suite
   with its mapped-ID audit. It does not start shards.
 * For full first attempts, including `ci:full`, `mac_plan` independently

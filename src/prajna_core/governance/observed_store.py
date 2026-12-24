@@ -12,6 +12,7 @@ from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
 from .observed_freeze import frozen_summary
+from .release_lock import named_release_guard
 
 
 def _warnings(bundle, uses):
@@ -32,17 +33,23 @@ def _warnings(bundle, uses):
 
 
 class ObservedStore:
-    def __init__(self, data: Path):
+    def __init__(self, data: Path, *, read_only=False):
         root = data.resolve(strict=True) / "trusted_store"
         if any((parent / ".git").exists() for parent in (root, *root.parents)):
             raise ValueError("Validation records must stay outside Git")
-        root.mkdir(mode=0o700, exist_ok=True)
+        if not read_only:
+            root.mkdir(mode=0o700, exist_ok=True)
         info = root.lstat()
         if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700:
             raise ValueError("Expected a direct private trusted_store; check prajna-setup verify")
         self.path = root / "observed-validation.sqlite3"
         if any(item.is_symlink() for item in root.glob(self.path.name + "*")):
             raise ValueError("Unsafe Validation store link")
+        self.read_only = read_only
+        if read_only:
+            if not self.path.is_file():
+                raise ValueError("Named operator store unavailable")
+            return
         with closing(self.connect()) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS frozen (
@@ -57,6 +64,9 @@ class ObservedStore:
                     authorization_id TEXT PRIMARY KEY REFERENCES uses(authorization_id),
                     receipt_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS named_release_revocations (
+                    release_id TEXT PRIMARY KEY, revoked_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS releases (
                     release_id TEXT PRIMARY KEY,
                     candidate_digest TEXT UNIQUE NOT NULL REFERENCES frozen(candidate_digest),
@@ -64,33 +74,40 @@ class ObservedStore:
                     admission_id TEXT UNIQUE NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL
                 );
             """)
-            for table in ("frozen", "uses", "reports", "releases"):
+            for table in ("frozen", "uses", "reports", "releases", "named_release_revocations"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
                                   BEGIN SELECT RAISE(ABORT, 'Immutable Validation record'); END;""")
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=30)
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30) if self.read_only else sqlite3.connect(self.path, timeout=30)
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA recursive_triggers = ON")
         return db
 
-    def freeze(self, bundle):
+    def stage_freeze(self, db, bundle):
+        """Stage a checked candidate in the caller's transaction; never read a separate connection."""
         identity = bundle["candidate"]["identity"]
         fingerprint = digest(bundle)
-        with closing(self.connect()) as db, db:
-            db.execute("INSERT INTO frozen VALUES (?, ?, ?) ON CONFLICT(candidate_digest) DO NOTHING",
-                       (identity, fingerprint, canonical_json(bundle)))
-        # Equal economic inputs do not imply the same Discovery evidence.
-        bound = self.bundle(identity)
-        if digest(bound) != fingerprint:
+        db.execute("INSERT INTO frozen VALUES (?, ?, ?) ON CONFLICT(candidate_digest) DO NOTHING",
+                   (identity, fingerprint, canonical_json(bundle)))
+        recorded, raw = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
+        bound = json.loads(raw)
+        if recorded != fingerprint or digest(bound) != fingerprint:
             raise ValueError(
                 f"Candidate {identity} already frozen from run {bound['research_run']!r} "
                 f"(variant {bound['variant']!r}, comparison {bound['comparison_digest']}); "
                 "cannot replace the original binding"
             )
+        candidate = dict(bound["candidate"])
+        if candidate.pop("identity") != identity or digest(candidate) != identity:
+            raise ValueError("Frozen candidate failed its identity check")
         return frozen_summary(bound)
+
+    def freeze(self, bundle):
+        with closing(self.connect()) as db, db:
+            return self.stage_freeze(db, bundle)
 
     def bundle(self, identity):
         sha256_text(identity, "candidate_digest")
@@ -135,46 +152,130 @@ class ObservedStore:
     def history(self, identity):
         bundle = self.bundle(identity)
         summary = frozen_summary(bundle)
+        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
         with closing(self.connect()) as db:
             uses = list(self._uses(db, summary))
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if named and {"named_attempt_events", "named_revocations"} <= tables:
+                for use in uses:
+                    auth = use["authorization_id"]
+                    attempts = db.execute("SELECT attempt,state,occurred_at FROM named_attempt_events WHERE authorization_id=? ORDER BY event_id",
+                                          (auth,)).fetchall()
+                    use["attempt_events"] = [{"attempt": a, "state": s, "occurred_at": t} for a, s, t in attempts]
+                    revoked = db.execute("SELECT revoked_at FROM named_revocations WHERE authorization_id=?", (auth,)).fetchone()
+                    if revoked:
+                        use["authorization_revoked_at"] = revoked[0]
+                        if use["status"] == "reserved":
+                            use["status"] = "revoked"
+                    elif attempts and use["status"] == "reserved":
+                        use["status"] = attempts[-1][1]
+        personal = named and summary["execution_rules"].get("validation_mode") == "personal_validation"
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
+            **({"assessment_kind": "personal_historical_validation", "historical_runtime_status": "unknown",
+                "independence_verified": False} if personal else {}),
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
-            "use_count": len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
+            "use_count": None if named else len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
+            **({"use_history": {"status": "unknown", "known_record_count": len(uses)}} if named else {}),
         }
 
     def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
-        """Check exposure and reserve atomically. A retry keeps its original position and warnings."""
-        summary = frozen_summary(bundle)
-        identity = summary["candidate_digest"]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
-                                  (authorization_id,)).fetchone()
-            if selected and selected[0] != identity:
-                raise ValueError("Authorization already bound to another frozen candidate")
-            previous = []
-            for use in self._uses(db, summary):
-                if use["authorization_id"] == authorization_id:
-                    return use.get("validation_receipt_id") or use.get("report_id"), {
-                        "use_number": use["use_number"], "warnings": _warnings(bundle, previous),
-                    }
-                previous.append(use)
-            warnings = _warnings(bundle, previous)
-            if warnings and not acknowledge_overlap:
-                return None, {
-                    "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
-                    "candidate_digest": identity, "use_count": len(previous), "warnings": warnings,
-                    "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
+            return self.stage_reserve(db, bundle, authorization_id, acknowledge_overlap=acknowledge_overlap)
+
+    def stage_reserve(self, db, bundle, authorization_id, *, acknowledge_overlap, named_roots=None):
+        """Stage an exact reservation in an existing operator transaction."""
+        identity = sha256_text(bundle["candidate"]["identity"], "candidate_digest")
+        record = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
+        if record is None or record[0] != digest(bundle) or json.loads(record[1]) != bundle:
+            raise ValueError("Reservation does not match the immutable frozen candidate")
+        # Never let the caller choose an admission policy by changing the engine.
+        bundle = json.loads(record[1])
+        summary = frozen_summary(bundle)
+        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+        if named:
+            from .named_grant_check import NamedValidationAuthority, check_record
+
+            if named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path:
+                raise ValueError("Named reservation requires its checked operator workspace")
+            check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
+        selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
+                              (authorization_id,)).fetchone()
+        if selected and selected[0] != identity:
+            raise ValueError("Authorization already bound to another frozen candidate")
+        previous = []
+        for use in self._uses(db, summary):
+            if use["authorization_id"] == authorization_id:
+                return use.get("validation_receipt_id") or use.get("report_id"), {
+                    "use_number": use["use_number"], "warnings": _warnings(bundle, previous),
                 }
-            db.execute("INSERT INTO uses VALUES (?, ?, ?)",
-                       (authorization_id, identity, datetime.now(UTC).isoformat()))
-            return None, {"use_number": len(previous) + 1, "warnings": warnings}
+            previous.append(use)
+        warnings = _warnings(bundle, previous)
+        if warnings and not acknowledge_overlap:
+            return None, {
+                "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
+                "candidate_digest": identity, "use_count": None if named else len(previous), "warnings": warnings,
+                **({"known_record_count": len(previous), "history_status": "unknown"} if named else {}),
+                "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
+            }
+        if named:
+            check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
+        db.execute("INSERT INTO uses VALUES (?, ?, ?)",
+                   (authorization_id, identity, datetime.now(UTC).isoformat()))
+        return None, {"use_number": len(previous) + 1, "warnings": warnings}
+
+    @staticmethod
+    def _publishing_bundle(db, report):
+        """Classify only the actual immutable reservation, inside the write transaction."""
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT u.candidate_digest,f.fingerprint,f.bundle
+                            FROM uses u JOIN frozen f USING(candidate_digest)
+                            WHERE u.authorization_id=?""", (report.get("authorization_id"),)).fetchone()
+        if row is None or report.get("candidate_digest") != row[0]:
+            raise ValueError("Validation report does not match its actual reserved candidate")
+        bundle = json.loads(row[2])
+        candidate = dict(bundle["candidate"])
+        if digest(bundle) != row[1] or candidate.pop("identity") != row[0] or digest(candidate) != row[0]:
+            raise ValueError("Validation report reservation candidate failed its identity check")
+        return bundle
+
+    def stage_publish(self, db, report, *, named_roots=None):
+        bundle = self._publishing_bundle(db, report)
+        candidate = bundle["candidate"]
+        if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+            from .named_grant_check import NamedValidationAuthority, check_record
+
+            if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
+                    or report.get("assessment_kind") != "personal_historical_validation"
+                    or report.get("independence_verified") is not False or report.get("formal_validation_eligible") is not False
+                    or report.get("shadow_eligible") is not False or report.get("historical_runtime_status") != "unknown"
+                    or report.get("use_count") is not None or report.get("status") not in {"completed", "blocked"}
+                    or any(report.get(key) != value for key, value in frozen_summary(bundle).items() if key != "status")):
+                raise ValueError("Personal Validation report requires its exact reserved candidate and explicit limitations")
+            check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], report["authorization_id"]),
+                         bundle, reserved=True)
+        receipt = digest(report)
+        authorization_id = report["authorization_id"]
+        db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
+                   (authorization_id, receipt, canonical_json(report)))
+        stored, payload = db.execute("SELECT receipt_id,payload FROM reports WHERE authorization_id=?",
+                                     (authorization_id,)).fetchone()
+        if stored != receipt or digest(json.loads(payload)) != receipt:
+            raise ValueError("Authorization already bound to different report")
+        key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
+        return {**report, key: receipt}
 
     def publish(self, report):
         receipt = digest(report)
         authorization_id = report["authorization_id"]
         with closing(self.connect()) as db, db:
+            candidate = self._publishing_bundle(db, report)["candidate"]
+            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+                raise ValueError("Personal Validation requires the dedicated reserved reporting entry")
             db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
                        (authorization_id, receipt, canonical_json(report)))
         return self.report(receipt)
@@ -200,8 +301,22 @@ class ObservedStore:
             report[key] != value for key, value in summary.items() if key != "status"
         ):
             raise ValueError("Human admission requires a completed Validation receipt for this candidate")
-        for name in ("candidate", "benchmark"):
+        names = ("candidate", "benchmark")
+        if summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            from .named_grant_check import named_validation_profile
+
+            mode, kind, assessment = named_validation_profile(self.bundle(identity))
+            if (kind != "synthetic" or report.get("assessment_kind") != assessment
+                    or (mode == "personal_validation" and (report.get("independence_verified") is not False
+                        or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
+                    or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
+                raise ValueError("Named release requires the exact three-account synthetic rehearsal")
+            names += ("buy_hold",)
+        for name in names:
             side = report[name]
+            if len(names) == 3 and (side["variant"] != summary["execution_rules"]["account_roles"][name]["variant"]
+                                    or side.get("settled") is not True):
+                raise ValueError("Human admission requires matching settled accounts")
             if (side["metrics"]["complete_interval"] is not True
                     or [point["date"] for point in side["equity_curve"]] != summary["scoring_sessions"]
                     or any(point["nav"] is None for point in side["equity_curve"])):
@@ -216,26 +331,46 @@ class ObservedStore:
         }
         return StrategyRelease(release_id=digest(fields), **fields)
 
-    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+    def stage_admit(self, db, identity, receipt, *, admission_id, approved_by, confirm, personal_validation=False):
+        """Stage immutable operator consent; named users must keep their checked source lease live."""
         if confirm is not True:
             raise ValueError("Explicit human approval required: --confirm")
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""
-                SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by FROM releases
-                WHERE candidate_digest = ? OR admission_id = ?
-            """, (identity, admission_id)).fetchone()
-            if row:
-                if row[1:] != (identity, receipt, admission_id, approved_by):
-                    raise ValueError("Candidate or admission ID is already bound to another approval")
-                return self.release(row[0])
-            now = datetime.now(UTC).isoformat()
-            release = self._release(identity, receipt, admission_id, approved_by, now)
-            db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
-                       (release.release_id, identity, receipt, admission_id, approved_by, now))
-            return release
+        bundle = self.bundle(identity)
+        if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            from .named_grant_check import named_validation_profile
 
-    def release(self, release_id) -> StrategyRelease:
+            mode, kind, _ = named_validation_profile(bundle)
+            if kind != "synthetic" or (mode == "personal_validation") != personal_validation:
+                raise ValueError("Named admission requires matching explicit synthetic Validation mode")
+        elif personal_validation:
+            raise ValueError("Personal Validation admission requires a named candidate")
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""
+            SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at FROM releases
+            WHERE candidate_digest = ? OR admission_id = ?
+        """, (identity, admission_id)).fetchone()
+        if row:
+            if row[1:5] != (identity, receipt, admission_id, approved_by):
+                raise ValueError("Candidate or admission ID is already bound to another approval")
+            if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
+                raise ValueError("Revoked release cannot be re-admitted under the old identity")
+            release = self._release(*row[1:])
+            if release.release_id != row[0]:
+                raise ValueError("Invalid release identity")
+            return release
+        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat())
+        db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
+                   (release.release_id, identity, receipt, admission_id, approved_by, release.admission_record["approved_at"]))
+        return release
+
+    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+        if self.bundle(identity)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            raise ValueError("Named Validation requires the dedicated checked admission entry")
+        with closing(self.connect()) as db, db:
+            return self.stage_admit(db, identity, receipt, admission_id=admission_id, approved_by=approved_by, confirm=confirm)
+
+    def release_record(self, release_id) -> StrategyRelease:
+        """Restore historical admission identity, not permission to start a named account."""
         sha256_text(release_id, "release_id")
         with closing(self.connect()) as db:
             row = db.execute("""
@@ -248,3 +383,22 @@ class ObservedStore:
         if release.release_id != release_id:
             raise ValueError("Invalid release identity")
         return release
+
+
+    def release(self, release_id) -> StrategyRelease:
+        release = self.release_record(release_id)
+        if self.bundle(release.candidate_digest)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            raise ValueError("Named release requires dedicated current verification")
+        return release
+
+    def revoke_named_release(self, release_id):
+        # Keep normal revocation serialized with the public read lease.
+        with named_release_guard(self.path.parent, exclusive=True):
+            release = self.release_record(release_id)
+            bundle = self.bundle(release.candidate_digest)
+            if bundle["candidate"]["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1":
+                raise ValueError("Expected a named Validation release")
+            with closing(self.connect()) as db, db:
+                db.execute("INSERT OR IGNORE INTO named_release_revocations VALUES (?,?)",
+                           (release_id, datetime.now(UTC).isoformat()))
+        return {"status": "revoked", "release_id": release_id}

@@ -97,6 +97,13 @@ def _compare(panel, package, bundle, runner, authorization_id):
 def validate(roots, store, identity, authorization_id, *, limits=None, acknowledge_overlap=False):
     text(authorization_id, "authorization_id")
     bundle = store.bundle(identity)
+    if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+        from .named_validation import execute_named_validation
+
+        if limits:
+            raise ValueError("Named Validation does not support budget overrides")
+        return execute_named_validation(roots, store, identity, authorization_id,
+                                        acknowledge_overlap=acknowledge_overlap)
     package = restore_package(roots.root, bundle)
     defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
     runner = RestrictedRunner(replace(defaults, **(limits or {})))

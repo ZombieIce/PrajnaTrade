@@ -102,3 +102,140 @@ be used as a simulated clock against production sources.
   Accounting continues with `committed_with_anomalies`; this is not a release
   lifecycle change. The platform neither imposes a retry limit on other
   strategies nor applies this warning to the benchmark.
+
+
+## Named ETF release inspection (#418)
+
+The old two-account commands accept only observed-validation releases. The named
+ETF operator preflight, when the #417 verification entry point is installed,
+is read-only:
+
+```sh
+prajna-shadow inspect-release --workspace "$WORKSPACE" --release "$RELEASE" \
+  --candidate "$CANDIDATE" --mode replay
+```
+
+Supply the exact user-approved release and candidate identities; verify the
+same immutable candidate, completed Validation receipt, and authoritative
+admission status through governance. Rejections and unavailable verification
+are blockers, not invitations to infer approval from Discovery or to substitute
+a legacy two-book release. Synthetic releases cannot pass forward-mode
+inspection. A passing preflight only reports verification, never opens or
+authorizes a simulated account or fetches a Build. A new account, actual market
+access and scheduling each need their own authorization. Named ETF replay and
+actual forward execution remain separately gated until the supported
+three-account runtime is delivered. Internal synthetic rehearsal journals are
+not releases, not stored under the existing Shadow account namespace, and
+cannot be resumed as live simulated accounts.
+
+
+### Separate synthetic account approval
+
+An operator can confirm a named **synthetic historical replay account** only
+after release verification. A separate approval binds the precise account,
+candidate, original three roles, source reference digest, prior Validation scoring sessions (reference only),
+costs, approved-by, approval time and expiry. Example for an invented fixture:
+
+```sh
+prajna-shadow open-account --workspace "$SYNTHETIC_WORKSPACE" --release "$RELEASE" \
+  --candidate "$CANDIDATE" --mode replay --account-id example \
+  --approval-id separate-fixture-approval --approved-by "Synthetic fixture operator" \
+  --expires-at "$AWARE_EXPIRY" --confirm
+```
+
+The approval records only independently funded empty accounts. `account-report`,
+`pause-account`, and `resume-account` use the same workspace, release, candidate,
+mode and account arguments and recheck governance and approval expiry. They do
+not retrieve a market Build. Re-opening cannot alter the original account
+approval or inherit positions. The account journal is separate from both
+observed accounts and independent engineering drill journals. Approval does
+**not** confer data use. The operator may independently confirm a published
+synthetic source with `authorize-replay-data` and a distinct data authorization
+ID, approved-by and expiry no later than the account approval. Its purpose,
+source digest, exact calendar, owner, R/C/V and account approval remain immutable;
+`revoke-replay-data` records revocation in the account ledger. `step-account`
+requires this active grant and a unique advance ID. It accepts no caller date,
+arbitrary market records or consumed Validation authority; a repeated advance ID
+does not rebook. The reader selects the next authorized observed day and stays
+open through native-prefix verification and atomic three-book commit.
+Any missing grant, reader, late/missing inputs or changed committed prefix blocks
+advancement. The only supported data mode is synthetic historical replay.
+Actual forward execution remains unavailable. Joint installation requires separate
+governed synthetic acceptance. Admission
+cannot create an account; an account cannot create access rights.
+
+
+The synthetic named [independent Data contract](named-shadow-replay-data.md)
+uses the lock order independent Shadow Data directory lease, governance R lease,
+original source/workspace custody, and then the account transaction. The short
+governance lease is taken only after in-memory native computation. Inside it the
+Data verifier reuses the matching active R lease rather than acquire the original
+source lock recursively. Normal revoke/withdraw operations serialize with these
+leases. Actual input reads and the final staged transaction use full packet
+verification; calculation-only callbacks check current authority without rereading
+market bodies. The account opener retains the short R/source lease through recording the
+immutable approval. The separate grant issuer inspects the independent source,
+releases its directory lock, then records the dormant approval under the short
+R/source lease without acquiring that directory lock again. Only the reader
+can establish that the previously identified source remains currently usable.
+Historical grant retirement validates the stored owner/account/grant identity
+and does not demand a current release, active account, or fresh data permission:
+pause, expiry and release withdrawal never prevent a narrowing-only revocation.
+This does not restore the historical release or permit another read.
+
+The final checkpoint precedes immediate commit; no new calculation
+runs in this short window. This is a synthetic operator path, not a general
+cross-store distributed transaction or a real forward guarantee.
+
+
+### Separately admitted personal synthetic candidate
+
+The personal historical Validation tier is not strict certification and its
+report keeps `formal_validation_eligible=false`, `shadow_eligible=false` and
+`independence_verified=false`. Only an explicit, separate synthetic human
+admission may create its release. Shadow obtains the immutable validation mode
+from governance and calls exactly that tier's verifier, short lease and package
+restore. It never retries another tier on denial, accepts a caller mode as
+admission, or treats a personal report alone as a release.
+
+The existing synthetic account scope is unchanged; a personal synthetic
+account additionally stores `validation_mode=personal_validation` and
+`assessment_kind=personal_historical_validation` as immutable identity fields.
+Ordinary accounts retain their original identity keys and bytes. Source
+authorization binds the entire account identity; the independent fixed
+synthetic observations, three-book native engine, time gate, data authorization,
+pause/recovery and daily transaction semantics are unchanged. A short installed
+synthetic liaison requires a genuinely admitted personal version, separate
+account and data approvals, a first observed replay day and report, and refusal
+after revocation. Real personal release, real account and actual forward
+execution remain unavailable.
+
+
+### Personal named ETF historical Validation (explicit mode)
+
+`prajna-validation inspect|freeze --dataset NAME --run RUN --personal-validation`
+selects an existing completed price-only named Discovery receipt. A named child
+requires both original parent identifiers. It checks full original Development
+calendar, package source/parameter identity, all three accounts, benchmark
+roles, original valuation, fees and share-event rules. The initial supported
+strategy has no additional declared compute environment. A genuinely missing
+original dependency identity or incompatible rule is blocked, not guessed.
+The current ordinary managed installation is pinned and checked again before
+and after strategy replay. This is not an attestation of the old interpreter
+or a replacement for strict contemporaneous execution evidence.
+
+The distinct `personal_validation` candidate requires `authorize --personal-validation
+--confirm --acknowledge-unknown`. Only the exact active operator reservation
+permits the separate Data source to read the frozen Validation sessions and
+adjacent original Development prefix; ordinary Discovery cannot request these
+quotes. Uses and attempts are retained, and same-ID resume returns its sealed
+report while the original named source remains valid. The account engine is
+the existing ETF portfolio engine with an explicit Validation projection,
+not a renamed Discovery result or another trading model. Reports carry
+`personal_historical_validation`, unknown historical usage/runtime, and false
+independence/Formal/Shadow eligibility. This is not a first independent blind
+validation. Real formal admission or real Shadow is unavailable. An explicitly
+confirmed separate synthetic personal admission uses `admit --personal-validation
+--confirm` for engineering replay only and its own checked release/restore
+entry; default strict admission refuses it. The old strict mode retains its
+original requirements and does not silently upgrade or downgrade candidates.

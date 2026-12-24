@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import ExitStack
 from pathlib import Path
 
 if not __package__:
@@ -18,6 +19,7 @@ if not __package__:
 
 from scripts import ci  # noqa: E402
 
+MAC_TEMP = "/private/tmp"
 SCHEMA = 2
 INSTRUMENTATION_FILES = ("ci.py", "ci_isolation.py", "ci_isolation_probe.py", "ci_etf_stages.py", "ci_native_groups.py")
 MAX_BYTES = 16 * 1024 * 1024
@@ -183,7 +185,7 @@ def validate_collection(report):
 
 
 def probe(args, *, assignment=None, deadline=None):
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as cleanup:
         report = Path(directory) / "observed.json"
         # Before loading this plugin, pytest uses existing path-like arguments
         # to pick its root/config. Bind external artifact paths to their option
@@ -198,6 +200,11 @@ def probe(args, *, assignment=None, deadline=None):
         start = time.monotonic()
         # Hosted subprocess transcripts may contain private paths or parameters.
         collecting = "--collect-only" in args
+        if not collecting and sys.platform == "darwin":
+            # Workspace ownership observes each ancestor on every real read.
+            # pytest may erase its basetemp, so only give it a new private child.
+            private = cleanup.enter_context(tempfile.TemporaryDirectory(dir=MAC_TEMP))
+            command.append(f"--basetemp={private}/work")
         phase = "native_collect" if collecting else "native_run"
         budget = 300 if collecting else ci.RUN_TIMEOUT_SECONDS
         if deadline is not None:
