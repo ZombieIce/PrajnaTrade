@@ -35,4 +35,3 @@ def reserved_named_binding(roots, authority):
         "candidate_digest": identity, "authorization_id": authority.authorization_id,
         "operator": record["approved_by"], "mode": mode, "data_kind": ref["data_kind"],
     }
-

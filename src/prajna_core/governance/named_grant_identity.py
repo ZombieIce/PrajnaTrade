@@ -76,4 +76,3 @@ def check_record_for_routing(db, roots, authority, bundle, *, reserved):
         if read_workspace_state(roots.root)["revision"] != bundle["candidate"]["runtime_identity"]["revision"]:
             raise ValueError("Named Validation candidate runtime revision differs")
     return record
-
