@@ -16,15 +16,45 @@ from test_workspace_setup import platform as platform
 
 from prajna_core import discovery
 from prajna_core.contracts.data import DateRange
+from prajna_core.data import etf_layout_component, etf_members, etf_research
 from prajna_core.data import etf_personal_dataset as datasets
-from prajna_core.data import etf_research
 from prajna_core.data.etf_personal_comparison import personal_view_inputs
 from prajna_core.workspace.roots import resolve_workspace
+
+# CI runs the native encoder on the macOS lane and the portable reader on Linux.
+if native_layout_host():
+    pytestmark = pytest.mark.isolation
+
+
+def _organize(roots, symbols, monkeypatch):
+    def organize():
+        return datasets.organize_named_history(roots, "child", symbols, DateRange(START, END))
+
+    native = native_layout_host()
+    assert etf_layout_component.supported_target() is native
+    if native:
+        return organize()
+
+    lake = roots.data / "market_data"
+    with pytest.raises(ValueError, match="Missing or incompatible ETF layout component"):
+        organize()
+    for group in ("etf_layouts", "etf_frozen_links", "etf_frozen_commits"):
+        assert not list((lake / group).glob("*/*"))
+
+    # Only the reader fixture uses ordinary row groups. Never claim column contiguity here.
+    encode = etf_members._encode
+
+    def portable(symbol, days, *, column_layout):
+        assert column_layout
+        return encode(symbol, days)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(etf_members, "_encode", portable)
+        return organize()
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
 @pytest.mark.usefixtures("isolated_market_roots")
-@pytest.mark.skipif(not native_layout_host(), reason="requires bundled frozen column encoder")
 def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers, monkeypatch):
     ws = tmp_path / "managed"
     assert initialize(ws, platform).returncode == 0
@@ -50,10 +80,12 @@ def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers
 
     parent = freeze("parent", "--execute", symbols)
     freeze("child", "--offline", symbols[:2], "--version", parent)
-    datasets.organize_named_history(roots, "child", symbols[:2], DateRange(START, END))
     with datasets.open_personal_discovery(roots, "child") as view:
         original = personal_view_inputs(view)
         expected = view.portfolio_projection(**original[1])
+    report = _organize(roots, symbols[:2], monkeypatch)
+    assert report["status"] == "recorded" and report["requests"] == 0
+    assert report["dataset_id"] == original[0]["dataset_id"]
     counts = []
     assess = datasets.assess_native_etf_facts
 
