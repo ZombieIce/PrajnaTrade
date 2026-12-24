@@ -844,6 +844,8 @@ class PersonalDatasetView:
         self._source.checkpoint()
         if self._layout is not None:
             self._layout.check(self._source.request.roots.data, self._record)
+            self.check_control_binding()
+            require_current_evidence(self._source.deadline)
 
     def layout_proof(self):
         self.checkpoint()
@@ -859,7 +861,6 @@ class PersonalDatasetView:
     def decision_checkpoint(self):
         """Authorization failures must leave the trial unpublished even if the next check succeeds."""
         try:
-            self.check_control_binding()
             self.checkpoint()
         except (ValueError, OSError) as error:
             raise DecisionStopped("Cannot confirm the ETF decision boundary") from error

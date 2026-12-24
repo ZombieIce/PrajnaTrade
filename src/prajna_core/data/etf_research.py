@@ -384,7 +384,6 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
             if current.identity(plan["parameters"]).to_json() != plan["package"]:
                 raise TrialError("Strategy changed during execution")
             view.checkpoint()
-            view.check_control_binding()
 
     report = {
         **plan, "run_name": args.run, "dev_calendar": plan["development"],

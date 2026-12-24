@@ -1,4 +1,7 @@
 """Invented personal custody, including the offline subset path. No live data."""
+import json
+import os
+import shutil
 from datetime import UTC, datetime
 
 import pytest
@@ -11,8 +14,10 @@ from test_v2_etf_history import transfers as transfers
 from test_workspace_setup import initialize
 from test_workspace_setup import platform as platform
 
+from prajna_core import discovery
 from prajna_core.contracts.data import DateRange
 from prajna_core.data import etf_personal_dataset as datasets
+from prajna_core.data import etf_research
 from prajna_core.data.etf_personal_comparison import personal_view_inputs
 from prajna_core.workspace.roots import resolve_workspace
 
@@ -81,6 +86,51 @@ def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers
             view.checkpoint()
     with pytest.raises(ValueError):
         view.checkpoint()
+    with datasets.open_price_portfolio(roots, "child", preview=False) as active:
+        registration = datasets._source_path(active._source.request, active._source.key)
+        copy = tmp_path / "replaced"
+        copy.write_bytes(registration.read_bytes())
+        copy.chmod(0o600)
+        reads = []
+        pread = os.pread
+
+        def replace_after_footer(fd, size, start):
+            data = pread(fd, size, start)
+            reads.append(start)
+            if len(reads) == 1:
+                assert start + size == os.fstat(fd).st_size
+                os.replace(copy, registration)
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "pread", replace_after_footer)
+            with pytest.raises(datasets.DecisionStopped):
+                active.portfolio_projection(**original[1])
+        assert len(reads) == 1
+    command = ["etf", "--workspace", str(ws)]
+    params = ["--dataset", "child", "--strategy", "demo", "--template", "fixed"]
+    assert discovery.main([*command, "preview", *params]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    reads.clear()
+
+    def replace_directory(fd, size, start):
+        data = pread(fd, size, start)
+        reads.append(start)
+        if len(reads) == 1:
+            assert start + size == os.fstat(fd).st_size
+            saved = registration.parent.rename(tmp_path / "saved")
+            shutil.copytree(saved, registration.parent)
+            (saved / "withdrawn-test.json").write_text("{}")
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pread", replace_directory)
+        patch.setattr(etf_research, "_attempt", lambda *a, **kw: pytest.fail("strategy reached"))
+        assert discovery.main([*command, "run", *params, "--preview-id", plan["preview_id"],
+                               "--run", "refused"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "blocked"
+    assert len(reads) == 1
+    assert not list((ws / ".prajna").rglob("refused"))
     lake = roots.data / "market_data"
     commit, = (lake / "etf_frozen_commits").glob("*/*")
     with datasets.open_price_portfolio(roots, "child", preview=False) as active:
