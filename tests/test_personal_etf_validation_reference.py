@@ -19,7 +19,6 @@ def test_operator_reference_is_exact_original_parent_and_read_only(tmp_path, cap
         open_personal_validation_reference,
     )
     from prajna_core.data.etf_personal_fixture import FIXTURE_NAME, FIXTURE_SYMBOLS
-    from prajna_core.data.validation_reference_lease import require_active_validation_reference
     from prajna_core.workspace.roots import resolve_workspace
 
     ws = tmp_path / "managed"
@@ -48,49 +47,64 @@ def test_operator_reference_is_exact_original_parent_and_read_only(tmp_path, cap
                 "warmup", "development", "validation", "calendar_sha256",
             )})
             assert ref["frozen_id"] == ordinary["frozen_id"] and ref["build_id"] == ordinary["build_id"]
-            from contextvars import copy_context
-            from copy import deepcopy
-            from dataclasses import replace
-            from threading import Event, Thread
+            from prajna_core.data.etf_personal_dataset import require_no_personal_dataset_lease
+            from prajna_core.governance.named_validation import verified_named_forward_release
 
-            bound = deepcopy(ref)
-            require_active_validation_reference(roots, bound)
-            with pytest.raises(ValueError, match="active checked source lease"):
-                require_active_validation_reference(roots, {**bound, "dataset_id": "0" * 64})
-            with pytest.raises(ValueError, match="active checked source lease"):
-                require_active_validation_reference(replace(roots, root=tmp_path), bound)
-            with pytest.raises(ValueError, match="already active"):
+            with pytest.raises(ValueError, match="source lease is already active"):
+                require_no_personal_dataset_lease()
+            with pytest.raises(ValueError, match="source lease is already active"):
                 with open_personal_validation_reference(roots, "different", version_id="f" * 64):
-                    pytest.fail("nested reference must not acquire another source lock")
-            copied = copy_context()
-            denied = Event()
-
-            def cross_thread():
-                try:
-                    copied.run(require_active_validation_reference, roots, bound)
-                except ValueError:
-                    denied.set()
-
-            reader = Thread(target=cross_thread)
-            reader.start()
-            reader.join(timeout=1)
-            assert denied.is_set() and not reader.is_alive()
+                    pytest.fail("non-reentrant source must reject before another lock")
+            with pytest.raises(ValueError, match="source lease is already active"):
+                verified_named_forward_release(roots, "0" * 64)
             actual_validation = list(ref["validation"])
             ref["validation"].clear()
             checkpoint()
-            require_active_validation_reference(roots, bound)
-            with pytest.raises(ValueError, match="active checked source lease"):
-                require_active_validation_reference(roots, ref)
         with pytest.raises(ValueError, match="no longer open"):
             checkpoint()
-        with pytest.raises(ValueError, match="active checked source lease"):
-            require_active_validation_reference(roots, bound)
-        with pytest.raises(ValueError, match="no longer current"):
-            copied.run(require_active_validation_reference, roots, bound)
+        require_no_personal_dataset_lease()
         with open_personal_validation_reference(roots, "first", version_id=version) as (reopened, _):
             assert reopened["validation"] == actual_validation
         with open_personal_discovery(roots, "first", version_id=version) as view:
             assert view.metadata == ordinary
+        from prajna_core.data import etf_personal_dataset as datasets
+
+        # Existing synthetic source cannot authorize the real-only finalizer.
+        finalized = []
+        with pytest.raises(ValueError, match="real named source"):
+            with datasets.open_personal_validation_reference_for_admission(
+                    roots, "first", version_id=version, finalize=lambda: finalized.append(True)):
+                pytest.fail("synthetic source cannot admit a real version")
+        assert finalized == []
+
+        # Invent only the provenance label for this operator gate test. The
+        # actual Data locks, frozen metadata and no-payload checks still run.
+        reference = datasets._validation_reference
+        monkeypatch.setattr(datasets, '_validation_reference', lambda view: {**reference(view), 'data_kind': 'real'})
+        checkpoint_method = datasets.PersonalDatasetView.checkpoint
+        failing = [False]
+
+        def checked(self):
+            if failing[0]:
+                raise ValueError('Final invented source check failed')
+            checkpoint_method(self)
+
+        monkeypatch.setattr(datasets.PersonalDatasetView, 'checkpoint', checked)
+
+        def finalize():
+            with pytest.raises(ValueError, match="source lease is already active"):
+                datasets.require_no_personal_dataset_lease()
+            finalized.append(True)
+
+        with pytest.raises(ValueError, match='Final invented source check failed'):
+            with datasets.open_personal_validation_reference_for_admission(roots, "first", version_id=version, finalize=finalize):
+                failing[0] = True
+        assert finalized == []
+        failing[0] = False
+        with datasets.open_personal_validation_reference_for_admission(roots, "first", version_id=version, finalize=finalize):
+            assert finalized == []
+        assert finalized == [True]
+        datasets.require_no_personal_dataset_lease()
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)

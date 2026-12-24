@@ -44,7 +44,7 @@ def tracking(fixture, monkeypatch):  # noqa: F811
     source = {'available': True, 'checks': 0, 'opens': 0, 'checkpoint_limit': None}
 
     @contextmanager
-    def reference_only(actual_roots, name, version_id, parent_dataset_name, parent_version_id):
+    def reference_only(actual_roots, name, version_id, parent_dataset_name, parent_version_id, *, finalize=None):
         assert actual_roots == roots and name == reference['dataset_name'] and version_id == reference['dataset_id']
         source['opens'] += 1
 
@@ -55,10 +55,11 @@ def tracking(fixture, monkeypatch):  # noqa: F811
                 raise ValueError('Invented source no longer authorized')
         yield None, reference, checkpoint
         checkpoint()
+        if finalize is not None:
+            finalize()
 
     monkeypatch.setattr(etf_personal_dataset, '_validation_views', reference_only)
     monkeypatch.setattr(named_validation.RestrictedRunner, 'check_available', lambda self: None)
-    monkeypatch.setattr(named_tracking_policy, 'personal_validation_runtime', named_validation.personal_validation_runtime)
     return roots, store, identity, published, source, expires
 
 
@@ -97,9 +98,20 @@ def test_invented_real_personal_report_requires_separate_immutable_admission(tra
                           personal_validation=True)
     policy = named_tracking_policy.tracking_policy(roots, store.bundle(candidate), expires_at=expires,
                                                    acknowledge_unknown=True)
-    with closing(store.connect()) as db, db, pytest.raises(ValueError, match='active checked source lease'):
-        store.stage_personal_tracking_admit(db, roots, candidate, receipt, admission_id='bypass',
-                                            approved_by='Fixture', confirm=True, policy=policy)
+    # The previous public stage could be invoked with an invented lease or
+    # while holding a real source lease alone. It no longer exists.
+    assert not hasattr(store, 'stage_personal_tracking_admit')
+    artifact = store.personal_tracking_release_artifact(candidate, receipt, admission_id='bypass',
+                                                         approved_by='Fixture', approved_at=datetime.now(UTC).isoformat(),
+                                                         policy=policy)
+    assert artifact.data_kind == 'real' and source['opens'] == 0
+    with pytest.raises(ValueError, match='Unknown approved release'):
+        store.release_record(artifact.release_id)
+    assert counts(store) == (1, 1, 0, 0)
+    with etf_personal_dataset.open_personal_validation_reference(roots, 'invented', version_id='f' * 64):
+        with closing(store.connect()) as db, db, pytest.raises(ValueError, match='synthetic'):
+            store.stage_admit(db, candidate, receipt, admission_id='bare-stage', approved_by='Fixture',
+                              confirm=True, personal_validation=True)
     assert counts(store) == (1, 1, 0, 0)
     # The historical Validation use is over. It cannot be reused as the new
     # permission; a separately confirmed version can still be considered.
@@ -140,6 +152,20 @@ def test_real_release_live_lease_does_not_survive_owner_source_expiry_or_revoke(
         with pytest.raises(ValueError):
             named_validation.verified_personal_named_release(roots, release.release_id)
         check()
+        from threading import Event, Thread
+
+        denied = Event()
+
+        def foreign_checkpoint():
+            try:
+                check()
+            except ValueError:
+                denied.set()
+
+        reader = Thread(target=foreign_checkpoint)
+        reader.start()
+        reader.join(timeout=1)
+        assert denied.is_set() and not reader.is_alive()
     with pytest.raises(ValueError, match='no longer active'):
         check()
     source['available'] = False
@@ -172,10 +198,123 @@ def test_bad_receipt_and_final_source_failure_leave_zero_admissions(tracking):
         named_validation.admit_named(roots, store, candidate, '0' * 64, admission_id='wrong-receipt',
                                     approved_by='Fixture', confirm=True, personal_validation=True,
                                     real_market_simulation=True, acknowledge_unknown=True, expires_at=expires)
-    source['checkpoint_limit'] = source['checks'] + 2
+    # Fail specifically the Data context's final close check, once both rows
+    # are staged. The transaction finalizer must not execute in that case.
+    source['checkpoint_limit'] = source['checks'] + 3
     with pytest.raises(ValueError, match='source'):
         admission(tracking)
     assert counts(store) == (1, 1, 0, 0)
+
+
+def test_actual_isolation_and_runtime_fail_closed_before_admission(tracking, monkeypatch):
+    _, store, _, _, source, _ = tracking
+
+    def unavailable(self):
+        raise ValueError('Native isolation unavailable')
+
+    with monkeypatch.context() as changed:
+        changed.setattr(named_validation.RestrictedRunner, 'check_available', unavailable)
+        with pytest.raises(ValueError, match='isolation'):
+            admission(tracking)
+        assert source['opens'] == 0 and counts(store) == (1, 1, 0, 0)
+    original = named_validation.personal_validation_runtime
+    calls = []
+
+    def changes_before_commit(roots):
+        calls.append(True)
+        return original(roots) if len(calls) == 1 else {**original(roots), 'revision': 'different'}
+
+    monkeypatch.setattr(named_validation, 'personal_validation_runtime', changes_before_commit)
+    with pytest.raises(ValueError, match='runtime'):
+        admission(tracking)
+    assert len(calls) == 2 and counts(store) == (1, 1, 0, 0)
+
+
+@pytest.mark.parametrize('failure', ('expiry', 'owner'))
+def test_final_admission_policy_failure_rolls_back_both_tables(tracking, monkeypatch, failure):
+    _, store, _, _, source, _ = tracking
+    original = named_validation.personal_validation_runtime
+    calls = []
+
+    class Future(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(days=1)
+
+    def changed_at_finalization(roots):
+        calls.append(True)
+        if len(calls) == 2:
+            if failure == 'expiry':
+                monkeypatch.setattr(named_tracking_policy, 'datetime', Future)
+            else:
+                monkeypatch.setattr(named_tracking_policy, 'owner_workspace_reference', lambda roots: '0' * 64)
+        return original(roots)
+
+    monkeypatch.setattr(named_validation, 'personal_validation_runtime', changed_at_finalization)
+    with pytest.raises(ValueError, match='owner or expiry'):
+        admission(tracking)
+    assert len(calls) == 2 and source['opens'] == 1 and counts(store) == (1, 1, 0, 0)
+
+
+def test_real_admit_refuses_nested_source_before_release_guard(tracking, monkeypatch):
+    from prajna_core.governance import release_lock
+
+    _, store, _, _, source, _ = tracking
+
+    def nested():
+        raise ValueError('Already held source lease')
+
+    monkeypatch.setattr(etf_personal_dataset, 'require_no_personal_dataset_lease', nested)
+    monkeypatch.setattr(release_lock, 'named_release_guard', lambda *a, **k: pytest.fail('R guard acquired out of order'))
+    with pytest.raises(ValueError, match='source lease'):
+        admission(tracking)
+    assert source['opens'] == 0 and counts(store) == (1, 1, 0, 0)
+
+
+def test_reader_wait_past_actual_expiry_cannot_publish(tracking, monkeypatch):
+    import sqlite3
+    import time
+    from threading import Event, Thread
+
+    _, store, _, _, source, _ = tracking
+    reader_ready, exclusive_attempt = Event(), Event()
+    expires = datetime.now(UTC) + timedelta(seconds=0.8)
+    attempted = []
+    released = []
+    original = store.connect
+
+    def trace(sql):
+        if sql == 'BEGIN EXCLUSIVE':
+            attempted.append(datetime.now(UTC))
+            exclusive_attempt.set()
+
+    def traced_connection():
+        connection = original()
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(store, 'connect', traced_connection)
+
+    def reader():
+        with closing(sqlite3.connect(store.path)) as db:
+            db.execute('BEGIN')
+            db.execute('SELECT COUNT(*) FROM releases').fetchone()
+            reader_ready.set()
+            if exclusive_attempt.wait(timeout=4):
+                time.sleep(max(0, (expires - datetime.now(UTC)).total_seconds()) + 0.08)
+            db.commit()
+            released.append(datetime.now(UTC))
+
+    holder = Thread(target=reader)
+    holder.start()
+    try:
+        assert reader_ready.wait(timeout=2)
+        with pytest.raises(ValueError, match='expiry'):
+            admission(tracking, expires_at=expires.isoformat())
+    finally:
+        holder.join(timeout=5)
+    assert not holder.is_alive() and attempted[0] < expires < released[0]
+    assert source['opens'] == 1 and counts(store) == (1, 1, 0, 0)
 
 
 def test_cli_real_release_requires_both_explicit_modes(tracking, capsys):

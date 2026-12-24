@@ -7,9 +7,10 @@ import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from datetime import UTC, datetime
 from threading import get_ident
 
-from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.etf_events import share_events
 from prajna_core.data.etf_portfolio import run_validation_portfolio
 from prajna_core.registry.compute import prepare_environment
@@ -31,7 +32,6 @@ from .named_grant_check import named_validation_profile
 from .named_tracking_policy import (
     PERSONAL_TRACKING,
     check_tracking_policy,
-    require_tracking_admission_source,
     tracking_policy,
 )
 from .observed_freeze import frozen_summary
@@ -232,13 +232,18 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
     """
     from contextlib import closing
 
-    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+    from prajna_core.data.etf_personal_dataset import (
+        open_personal_validation_reference,
+        require_no_personal_dataset_lease,
+    )
 
     from .observed_store import ObservedStore
     from .release_lock import named_release_guard
 
     if _ACTIVE_NAMED_RELEASE.get() is not None:
         raise ValueError("A named release lease already holds the non-reentrant source locks")
+    if expected_mode == PERSONAL_TRACKING:
+        require_no_personal_dataset_lease()
     sha256_text(release_id, "release_id")
     sha256_text(candidate_digest, "candidate_digest")
     store = ObservedStore(roots.data, read_only=True)
@@ -268,10 +273,13 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
             if actual != ref:
                 raise ValueError("The exact named source and original parent no longer match")
             live = True
+            creator_thread, creator_roots = get_ident(), _lease_roots(roots)
 
             def checkpoint():
                 if not live:
                     raise ValueError("The named release lease is no longer active")
+                if kind == "real" and (get_ident() != creator_thread or _lease_roots(roots) != creator_roots):
+                    raise ValueError("Real named release lease belongs to a different thread or owner")
                 source_current()
                 if (store.release_record(release_id) != release or store.bundle(candidate_digest) != bundle
                         or store.report(release.validation_receipt_id) != report):
@@ -330,6 +338,10 @@ def _verified_named_release(roots, release_id, expected_mode):
     active = _current_named_lease(roots, release_id, expected_mode)
     if active is not None:
         return active
+    if expected_mode == PERSONAL_TRACKING:
+        from prajna_core.data.etf_personal_dataset import require_no_personal_dataset_lease
+
+        require_no_personal_dataset_lease()
     release = ObservedStore(roots.data, read_only=True).release_record(release_id)
     with _open_named_release_lease(roots, release_id, release.candidate_digest, expected_mode) as (checked, bundle, report, _):
         return checked, bundle, report
@@ -417,33 +429,88 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
 
 
 def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, approved_by, confirm, policy):
-    """Commit the real version consent only while exact source and release guards hold."""
+    """Sole real version-admission writer; no externally callable storage stage."""
     from contextlib import closing
 
-    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+    from prajna_core.data.etf_personal_dataset import (
+        open_personal_validation_reference_for_admission,
+        require_no_personal_dataset_lease,
+    )
 
+    from .observed_store import ObservedStore
     from .release_lock import named_release_guard
 
+    require_no_personal_dataset_lease()
+    if confirm is not True or ObservedStore(roots.data, read_only=True).path != store.path:
+        raise ValueError("Real personal admission requires explicit operator confirmation in this workspace")
     _package(roots, bundle)
     RestrictedRunner().check_available()
     identity = bundle["candidate"]["identity"]
-    reference = bundle["named_reference"]
-    parent = reference.get("parent")
+    ref = bundle["named_reference"]
+    parent = ref.get("parent")
     options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
-    with named_release_guard(store.path.parent, exclusive=True):
-        with open_personal_validation_reference(roots, reference["dataset_name"], version_id=reference["dataset_id"],
-                                               **options) as (actual, _):
-            if actual != reference:
-                raise ValueError("Named parent/source custody differs")
-            with closing(store.connect()) as db, db:
-                release = store.stage_personal_tracking_admit(db, roots, identity, receipt, admission_id=admission_id,
-                                                               approved_by=approved_by, confirm=confirm, policy=policy)
-                _package(roots, bundle)
-                require_tracking_admission_source(roots, bundle, policy)
-                check_tracking_policy(bundle, policy, release.admission_record["approved_at"], roots=roots)
-            # Commit linearizes under the held release/source locks. A later
-            # source failure denies current verification, not the historical act.
+    with named_release_guard(store.path.parent, exclusive=True), closing(store.connect()) as db:
+        release, committed = None, False
+        creator_thread, creator_roots = get_ident(), _lease_roots(roots)
+
+        def finalize():
+            nonlocal committed
+            if (committed or release is None or not db.in_transaction
+                    or get_ident() != creator_thread or _lease_roots(roots) != creator_roots):
+                raise ValueError("No exact staged personal tracking transaction")
+            # Data has completed its final checkpoint and still holds both
+            # source locks; release revocation also remains serialized.
+            _package(roots, bundle)
+            check_tracking_policy(bundle, policy, release.admission_record["approved_at"], roots=roots)
+            db.commit()
+            committed = True
+
+        try:
+            with open_personal_validation_reference_for_admission(
+                    roots, ref["dataset_name"], version_id=ref["dataset_id"], finalize=finalize, **options) as (actual, checkpoint):
+                if actual != ref:
+                    raise ValueError("Named parent/source custody differs")
+                checkpoint()
+                approved_at = datetime.now(UTC).isoformat()
+                check_tracking_policy(bundle, policy, approved_at, roots=roots)
+                selection = """SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at
+                               FROM releases WHERE candidate_digest=? OR admission_id=?"""
+                row = db.execute(selection, (identity, admission_id)).fetchone()
+                if row:
+                    if row[1:5] != (identity, receipt, admission_id, approved_by):
+                        raise ValueError("Candidate or admission ID is already bound to another approval")
+                    release = store.release_record(row[0])
+                    if release.to_json()["admission_record"].get("personal_tracking_policy") != policy:
+                        raise ValueError("Personal tracking admission already bound to another policy")
+                else:
+                    release = store.personal_tracking_release_artifact(identity, receipt, admission_id=admission_id,
+                                                                      approved_by=approved_by, approved_at=approved_at,
+                                                                      policy=policy)
+                # Build from immutable C/V before taking EXCLUSIVE, since the
+                # evidence reader uses its own connection. In the existing
+                # rollback-journal store, obtaining EXCLUSIVE here means the
+                # subsequent final checkpoint/commit cannot wait for a reader.
+                # If we had to wait, expiry/source are checked *after* waiting.
+                if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    raise ValueError("Real personal admission requires the existing DELETE journal mode")
+                db.execute("BEGIN EXCLUSIVE")
+                if db.execute(selection, (identity, admission_id)).fetchone() != row:
+                    raise ValueError("Admission binding changed before the transaction")
+                if row and db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
+                    raise ValueError("Revoked release cannot be re-admitted under the old identity")
+                check_tracking_policy(bundle, policy, approved_at, roots=roots)
+                checkpoint()
+                if row is None:
+                    db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
+                               (release.release_id, identity, receipt, admission_id, approved_by, approved_at))
+                    db.execute("INSERT INTO personal_tracking_admissions VALUES (?,?)",
+                               (release.release_id, canonical_json(policy)))
+            if not committed:
+                raise ValueError("Personal tracking source did not finalize the transaction")
             return release
+        finally:
+            if db.in_transaction:
+                db.rollback()
 
 
 def read_named_report(roots, store, receipt):

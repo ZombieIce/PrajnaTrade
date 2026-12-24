@@ -359,29 +359,7 @@ class ObservedStore:
                 raise ValueError("Named admission requires matching explicit synthetic Validation mode")
         elif personal_validation:
             raise ValueError("Personal Validation admission requires a named candidate")
-        return self._stage_admission(db, identity, receipt, admission_id, approved_by)
-
-    def stage_personal_tracking_admit(self, db, roots, identity, receipt, *, admission_id, approved_by, confirm, policy):
-        """Stage real-only consent inside the operator's live exact source/release lease."""
-        from .named_tracking_policy import check_tracking_policy, require_tracking_admission_source
-
-        if confirm is not True or ObservedStore(roots.data, read_only=True).path != self.path:
-            raise ValueError("Real personal admission requires explicit operator confirmation in this workspace")
-        bundle = self.bundle(identity)
         db.execute("BEGIN IMMEDIATE")
-        require_tracking_admission_source(roots, bundle, policy)
-        check_tracking_policy(bundle, policy, datetime.now(UTC).isoformat(), roots=roots)
-        return self._stage_admission(db, identity, receipt, admission_id, approved_by, tracking=policy, started=True)
-
-    def _tracking_policy(self, db, release_id):
-        row = db.execute("SELECT policy FROM personal_tracking_admissions WHERE release_id=?", (release_id,)).fetchone()
-        if row is None:
-            raise ValueError("Real named release requires separate personal tracking admission")
-        return json.loads(row[0])
-
-    def _stage_admission(self, db, identity, receipt, admission_id, approved_by, *, tracking=None, started=False):
-        if not started:
-            db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
             SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at FROM releases
             WHERE candidate_digest = ? OR admission_id = ?
@@ -391,18 +369,26 @@ class ObservedStore:
                 raise ValueError("Candidate or admission ID is already bound to another approval")
             if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
                 raise ValueError("Revoked release cannot be re-admitted under the old identity")
-            if tracking is not None and self._tracking_policy(db, row[0]) != tracking:
-                raise ValueError("Personal tracking admission already bound to another policy")
-            release = self._release(*row[1:], tracking=tracking)
+            release = self._release(*row[1:])
             if release.release_id != row[0]:
                 raise ValueError("Invalid release identity")
             return release
-        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat(), tracking=tracking)
+        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat())
         db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
                    (release.release_id, identity, receipt, admission_id, approved_by, release.admission_record["approved_at"]))
-        if tracking is not None:
-            db.execute("INSERT INTO personal_tracking_admissions VALUES (?,?)", (release.release_id, canonical_json(tracking)))
         return release
+
+    def personal_tracking_release_artifact(self, identity, receipt, *, admission_id, approved_by, approved_at, policy):
+        """Construct and verify evidence only. This cannot persist or authorize a release."""
+        if policy is None:
+            raise ValueError("Real personal tracking requires independent admission policy")
+        return self._release(identity, receipt, admission_id, approved_by, approved_at, tracking=policy)
+
+    def _tracking_policy(self, db, release_id):
+        row = db.execute("SELECT policy FROM personal_tracking_admissions WHERE release_id=?", (release_id,)).fetchone()
+        if row is None:
+            raise ValueError("Real named release requires separate personal tracking admission")
+        return json.loads(row[0])
 
     def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
         if self.bundle(identity)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":

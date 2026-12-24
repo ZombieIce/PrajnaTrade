@@ -4,8 +4,6 @@ import os
 from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import digest
-from prajna_core.data.validation_reference_lease import require_active_validation_reference
-from prajna_core.workspace.installed_runtime import personal_validation_runtime
 from prajna_core.workspace.setup import owner_workspace_reference
 
 from .named_grant_check import expiry, named_validation_profile
@@ -23,7 +21,7 @@ def check_tracking_policy(bundle, policy, approved_at, *, roots=None):
                 "purpose", "owner", "operator_uid", "reference_digest", "expires_at", "acknowledge_unknown"}
             or policy["purpose"] != PERSONAL_TRACKING or policy["acknowledge_unknown"] is not True
             or type(policy["operator_uid"]) is not int or policy["operator_uid"] < 0
-            or policy["owner"] != reference["owner"] or policy["owner"] != runtime["workspace_ref"]
+            or policy["owner"] != runtime["workspace_ref"]
             or policy["reference_digest"] != digest(reference)
             or expiry(policy["expires_at"]) <= expiry(approved_at)):
         raise ValueError("Invalid real personal tracking admission policy")
@@ -41,13 +39,3 @@ def tracking_policy(roots, bundle, *, expires_at, acknowledge_unknown):
               "expires_at": expiry(expires_at).isoformat(), "acknowledge_unknown": True}
     check_tracking_policy(bundle, policy, datetime.now(UTC).isoformat(), roots=roots)
     return policy
-
-
-
-def require_tracking_admission_source(roots, bundle, policy):
-    """Require the Data-owned exact live reference and current managed runtime."""
-    check_tracking_policy(bundle, policy, datetime.now(UTC).isoformat(), roots=roots)
-    runtime = bundle["candidate"]["runtime_identity"]
-    if any(runtime.get(key) != value for key, value in personal_validation_runtime(roots).items()):
-        raise ValueError("Current personal tracking installation differs")
-    require_active_validation_reference(roots, bundle["named_reference"])
