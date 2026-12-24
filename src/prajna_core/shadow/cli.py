@@ -16,6 +16,8 @@ from .update import update_account
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-shadow", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    inspect = commands.add_parser("inspect-release", help="Check a named ETF release without opening a Shadow account")
+    inspect.add_argument("--candidate", required=True, help="Exact approved immutable candidate digest")
     step = commands.add_parser("step")
     update = commands.add_parser("update", help="Run once, catching up all outstanding observations")
     step.add_argument("--build", required=True, help="Checked observed market Build, not a new research cycle")
@@ -25,7 +27,7 @@ def main(argv=None):
     for command in (step, update):
         command.add_argument("--through", help="Historical replay only: inclusive simulated date")
         command.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
-    for command in (step, update, commands.add_parser("report")):
+    for command in (inspect, step, update, commands.add_parser("report")):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
         command.add_argument("--mode", required=True, choices=("replay", "forward"))
@@ -34,6 +36,10 @@ def main(argv=None):
     provenance = {}
     try:
         roots = resolve_workspace(args.workspace)
+        if args.command == "inspect-release":
+            from .named_release import inspect_release
+            print(canonical_json(inspect_release(roots, args.release, args.candidate, args.mode)))
+            return 0
         account = ShadowAccount(roots, args.release, args.mode)
         provenance = {key: account.identity[key] for key in ("scope", "data_kind", "mode", "release_id")}
         if args.command == "report":

@@ -102,3 +102,28 @@ be used as a simulated clock against production sources.
   Accounting continues with `committed_with_anomalies`; this is not a release
   lifecycle change. The platform neither imposes a retry limit on other
   strategies nor applies this warning to the benchmark.
+
+
+## Named ETF release inspection (#418)
+
+The old two-account commands accept only observed-validation releases. The named
+ETF operator preflight, when the #417 verification entry point is installed,
+is read-only:
+
+```sh
+prajna-shadow inspect-release --workspace "$WORKSPACE" --release "$RELEASE" \
+  --candidate "$CANDIDATE" --mode replay
+```
+
+Supply the exact user-approved release and candidate identities; verify the
+same immutable candidate, completed Validation receipt, and authoritative
+admission status through governance. Rejections and unavailable verification
+are blockers, not invitations to infer approval from Discovery or to substitute
+a legacy two-book release. Synthetic releases cannot pass forward-mode
+inspection. A passing preflight only reports verification, never opens or
+authorizes a simulated account or fetches a Build. A new account, actual market
+access and scheduling each need their own authorization. Named ETF replay and
+actual forward execution remain separately gated until the supported
+three-account runtime is delivered. Internal synthetic rehearsal journals are
+not releases, not stored under the existing Shadow account namespace, and
+cannot be resumed as live simulated accounts.
