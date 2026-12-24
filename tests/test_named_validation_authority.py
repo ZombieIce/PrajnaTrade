@@ -69,6 +69,12 @@ def test_exact_reserve_and_final_rollback_and_retries(scenario):
     forged["strategy_id"] = "different"
     with pytest.raises(ValueError, match="immutable frozen"):
         staged(roots, store, authority, forged)
+    forged["candidate"]["runtime_identity"]["engine"] = "prajna-observed-validation-v1"
+    with pytest.raises(ValueError, match="immutable frozen"):
+        store.reserve(forged, authority.authorization_id, acknowledge_overlap=True)
+    with pytest.raises(ValueError, match="immutable frozen"):
+        staged(roots, store, authority, forged)
+    assert store.history(authority.candidate_digest)["uses"] == []
     with pytest.raises(ValueError, match="final checkpoint"):
         staged(roots, store, authority, bundle, fail_at_end=True)
     assert store.history(authority.candidate_digest)["uses"] == []

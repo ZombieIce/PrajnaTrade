@@ -176,25 +176,25 @@ class ObservedStore:
         }
 
     def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
-        if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
-            raise ValueError("Named reservation requires the dedicated source-checked operator path")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             return self.stage_reserve(db, bundle, authorization_id, acknowledge_overlap=acknowledge_overlap)
 
     def stage_reserve(self, db, bundle, authorization_id, *, acknowledge_overlap, named_roots=None):
         """Stage an exact reservation in an existing operator transaction."""
+        identity = sha256_text(bundle["candidate"]["identity"], "candidate_digest")
+        record = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
+        if record is None or record[0] != digest(bundle) or json.loads(record[1]) != bundle:
+            raise ValueError("Reservation does not match the immutable frozen candidate")
+        # Never let the caller choose an admission policy by changing the engine.
+        bundle = json.loads(record[1])
         summary = frozen_summary(bundle)
-        identity = summary["candidate_digest"]
         named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
         if named:
             from .named_grant_check import NamedValidationAuthority, check_record
 
             if named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path:
                 raise ValueError("Named reservation requires its checked operator workspace")
-            record = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
-            if record is None or record[0] != digest(bundle) or json.loads(record[1]) != bundle:
-                raise ValueError("Named reservation does not match the immutable frozen candidate")
             check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
         selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
                               (authorization_id,)).fetchone()

@@ -112,9 +112,13 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     assert output_metadata(workspace) == after_revoke
     # A saved result is not permission to open or disclose an expired source.
     # Keep the original run grant live until after this cached-read refusal.
+    pending = ("--candidate", candidate["candidate_digest"], "--authorization-id", "synthetic-unreserved")
+    assert console("prajna-validation", "authorize", *pending, "--approved-by", "Synthetic fixture operator",
+                   "--expires-at", expiry, "--confirm", "--acknowledge-unknown", allowed=set())["status"] == "authorized"
     withdrawal = console("prajna-data", "etf-dataset", "--name", "thirteen-rehearsal",
                          "--source-version", frozen["source_version_id"], "--withdraw-source", allowed=set())
     assert withdrawal["status"] == "completed"
+    assert console("prajna-validation", "run", *pending, "--acknowledge-overlap", expect=2, allowed=set())["status"] == "error"
     refused = console("prajna-validation", "run", *run, expect=2, allowed=set())
     assert refused["status"] == "error"
     assert console("prajna-validation", "report", "--receipt", receipt, expect=2, allowed=set())["status"] == "error"

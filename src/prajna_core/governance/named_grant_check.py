@@ -45,4 +45,3 @@ def check_record(db, roots, authority, bundle, *, reserved):
             or digest(bundle["named_reference"]) != record["reference_digest"] or expiry(record["expires_at"]) <= datetime.now(UTC)):
         raise ValueError("Named Validation authorization no longer covers these inputs")
     return record
-
