@@ -177,7 +177,7 @@ def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conve
     dividend = _sse_notice(
         responses, "基金分红公告", "2025-01-03",
         "基金代码：560001 本次分红方案（单位：元/10份）0.5\n"
-        "权益登记日2025年1月6日 除息日2025年1月7日 现金红利发放日2025年1月8日",
+        "权益登记日2025年1月6日 除息日2025年1月7日 现金红利发放日2025年1月8日（场内）",
     )
     split = _sse_notice(
         responses, "基金份额拆分公告", "2025-01-03",
@@ -198,6 +198,7 @@ def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conve
     cash, = [item for item in evidence if item.metadata["kind"] == "dividend_announcement"]
     shares, = [item for item in evidence if item.metadata["kind"] == "share_adjustment_announcement"]
     assert cash.metadata["source_role"] == "issuer_announcement"
+    assert cash.payload["record_date"] == "2025-01-06"
     assert cash.payload["ex_date"] == "2025-01-07"
     assert cash.payload["pay_date"] == "2025-01-08"
     assert cash.payload["amount"] == 0.5 and cash.payload["amount_unit"] == "per_10_shares"
@@ -667,7 +668,7 @@ def test_explicit_history_scopes_dividend_economics_not_archived_evidence(author
         responses, "基金分红公告", "2025-01-02",
         "基金代码：560001 本次分红方案（单位：元/10份）0.5\n"
         f"权益登记日2025年1月{2 if ex_date.endswith('03') else 6}日 "
-        f"除息日2025年1月{int(ex_date[-2:])}日 现金红利发放日2025年1月8日",
+        f"除息日2025年1月{int(ex_date[-2:])}日 现金红利发放日2025年1月8日（场内）",
     )
     strategies, data = tmp_path / "strategies", tmp_path / "data"
     strategies.mkdir()

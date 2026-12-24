@@ -678,20 +678,45 @@ def is_etf_dividend_title(title: str) -> bool:
     return any(token in title for token in ("分红", "收益分配", "派息"))
 
 
-def _extract_labeled_date(normalized: str, label: str, *, prefer_on_exchange: bool = False) -> str | None:
+def _extract_labeled_date(normalized: str, label: str) -> str | None:
     idx = normalized.find(label)
     if idx < 0:
         return None
     window = normalized[idx : idx + 240]
-    if prefer_on_exchange:
-        on_ex = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*[（(]场内[)）]", window)
-        if on_ex:
-            return _format_ymd(on_ex.group(1), on_ex.group(2), on_ex.group(3))
     match = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", window)
     if match:
         return _format_ymd(match.group(1), match.group(2), match.group(3))
     iso = re.search(r"(\d{4}-\d{2}-\d{2})", window)
     return parse_iso_date(iso.group(1)) if iso else None
+
+
+_DIVIDEND_DATE_CELL = re.compile(
+    r"\s*[:：]?\s*(?:(\d{4})年(\d{1,2})月(\d{1,2})日|(\d{4}-\d{2}-\d{2})(?!\d))"
+    r"(?:\s*[（(]\s*(场内|场外)\s*[)）])?"
+)
+_UNPARSED_DATE_QUALIFIER = re.compile(r"\s*(?:[（(]|场[内外](?!权益登记日|除息日|(?:现金)?红利发放日))")
+_DIVIDEND_CELL_SEPARATOR = re.compile(r"\s*[,，、/;；]?\s*")
+
+
+def _listed_dividend_date(text: str, label: str) -> str | None:
+    """Only read adjacent table cells; never borrow a date from another label."""
+    dates = set()
+    for heading in re.finditer(r"(场内|场外)?(?:" + label + r")(?:\s*[（(]\s*(场内|场外)\s*[)）])?", text):
+        if heading[1] and heading[2] and heading[1] != heading[2]:
+            return None
+        venue = heading[1] or heading[2]
+        pos = heading.end()
+        while match := _DIVIDEND_DATE_CELL.match(text, pos):
+            year, month, day, iso, suffix = match.groups()
+            if venue and suffix and venue != suffix:
+                return None
+            if _UNPARSED_DATE_QUALIFIER.match(text, match.end()):
+                return None
+            if (suffix or venue) != "场外":
+                value = parse_iso_date(iso) if iso else _format_ymd(year, month, day)
+                dates.add(value)
+            pos = _DIVIDEND_CELL_SEPARATOR.match(text, match.end()).end()
+    return dates.pop() if len(dates) == 1 else None
 
 
 def parse_etf_dividend_pdf(
@@ -705,11 +730,9 @@ def parse_etf_dividend_pdf(
     if symbol not in text:
         return None
     normalized = _normalize_zh_text(text)
-    ex_date = _extract_labeled_date(normalized, "除息日")
-    record_date = _extract_labeled_date(normalized, "权益登记日", prefer_on_exchange=True)
-    pay_date = _extract_labeled_date(normalized, "现金红利发放日", prefer_on_exchange=True)
-    if pay_date is None:
-        pay_date = _extract_labeled_date(normalized, "红利发放日", prefer_on_exchange=True)
+    ex_date = _listed_dividend_date(normalized, "除息日")
+    record_date = _listed_dividend_date(normalized, "权益登记日")
+    pay_date = _listed_dividend_date(normalized, "(?:现金)?红利发放日")
 
     scheme_match = re.search(
         r"本次分红方案[^0-9A-Za-z\n]{0,6}[（(]?\s*单位[:：]?\s*元\s*/\s*(10\s*份|份)[^)）\n]{0,12}[)）]?",
