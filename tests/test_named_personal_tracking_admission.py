@@ -340,6 +340,27 @@ def test_journal_mode_switch_between_precheck_and_begin_cannot_publish(tracking,
     assert switched == [('wal',)] and source['opens'] == 1 and counts(store) == (1, 1, 0, 0)
 
 
+def test_direct_coordinator_can_only_load_actual_immutable_candidate(tracking, monkeypatch):
+    roots, store, identity, report, source, expires = tracking
+    actual = store.bundle(identity)
+    forged = deepcopy(actual)
+    original_runtime = named_validation.personal_validation_runtime
+    replacement = 'a' * 40
+    assert replacement != actual['candidate']['runtime_identity']['revision']
+    monkeypatch.setattr(named_validation, 'personal_validation_runtime',
+                        lambda roots: {**original_runtime(roots), 'revision': replacement})
+    forged['candidate']['runtime_identity']['revision'] = replacement
+    policy = named_tracking_policy.tracking_policy(roots, actual, expires_at=expires, acknowledge_unknown=True)
+    fields = {'admission_id': 'bypass', 'approved_by': 'Fixture', 'confirm': True, 'policy': policy}
+    with pytest.raises(ValueError, match='Frozen installed runtime'):
+        admission(tracking)
+    with pytest.raises(ValueError):
+        named_validation._admit_personal_tracking(roots, store, forged, report['validation_receipt_id'], **fields)
+    with pytest.raises(ValueError, match='Frozen installed runtime'):
+        named_validation._admit_personal_tracking(roots, store, identity, report['validation_receipt_id'], **fields)
+    assert store.bundle(identity) == actual and source['opens'] == 0 and counts(store) == (1, 1, 0, 0)
+
+
 def test_cli_real_release_requires_both_explicit_modes(tracking, capsys):
     roots, store, candidate, report, _, expires = tracking
     cmd = ['admit', '--workspace', str(roots.root), '--candidate', candidate,

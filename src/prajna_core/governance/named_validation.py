@@ -2,6 +2,7 @@
 
 import base64
 import fcntl
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -403,7 +404,7 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
         if not personal_validation or mode != "personal_validation" or kind != "real":
             raise ValueError("Real market simulation requires a real personal Validation candidate")
         policy = tracking_policy(roots, bundle, expires_at=expires_at, acknowledge_unknown=acknowledge_unknown)
-        return _admit_personal_tracking(roots, store, bundle, receipt, admission_id=admission_id,
+        return _admit_personal_tracking(roots, store, identity, receipt, admission_id=admission_id,
                                         approved_by=approved_by, confirm=confirm, policy=policy)
     if acknowledge_unknown or expires_at is not None or kind != "synthetic" or (mode == "personal_validation") != personal_validation:
         raise ValueError("Named admission requires matching explicit mode and synthetic rehearsal; real release requires separate approval")
@@ -426,7 +427,7 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
         return release
 
 
-def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, approved_by, confirm, policy):
+def _admit_personal_tracking(roots, store, identity, receipt, *, admission_id, approved_by, confirm, policy):
     """Sole real version-admission writer; no externally callable storage stage."""
     from contextlib import closing
 
@@ -439,11 +440,16 @@ def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, app
     from .release_lock import named_release_guard
 
     require_no_personal_dataset_lease()
-    if confirm is not True or ObservedStore(roots.data, read_only=True).path != store.path:
+    if (confirm is not True or type(store) is not ObservedStore
+            or ObservedStore(roots.data, read_only=True).path != store.path):
         raise ValueError("Real personal admission requires explicit operator confirmation in this workspace")
+    identity = sha256_text(identity, "exact frozen candidate for personal tracking")
+    receipt = sha256_text(receipt, "exact personal Validation receipt")
+    bundle = store.bundle(identity)
+    policy = deepcopy(policy)
+    check_tracking_policy(bundle, policy, datetime.now(UTC).isoformat(), roots=roots)
     _package(roots, bundle)
     RestrictedRunner().check_available()
-    identity = bundle["candidate"]["identity"]
     ref = bundle["named_reference"]
     parent = ref.get("parent")
     options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
@@ -466,8 +472,8 @@ def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, app
         try:
             with open_personal_validation_reference_for_admission(
                     roots, ref["dataset_name"], version_id=ref["dataset_id"], finalize=finalize, **options) as (actual, checkpoint):
-                if actual != ref:
-                    raise ValueError("Named parent/source custody differs")
+                if actual != ref or store.bundle(identity) != bundle:
+                    raise ValueError("Named parent/source custody or immutable candidate differs")
                 checkpoint()
                 approved_at = datetime.now(UTC).isoformat()
                 check_tracking_policy(bundle, policy, approved_at, roots=roots)
@@ -499,6 +505,12 @@ def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, app
                 db.execute("PRAGMA busy_timeout=0")
                 if db.execute(selection, (identity, admission_id)).fetchone() != row:
                     raise ValueError("Admission binding changed before the transaction")
+                frozen = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
+                recorded = db.execute("""SELECT uses.candidate_digest, reports.payload FROM reports
+                                         JOIN uses USING(authorization_id) WHERE receipt_id=?""", (receipt,)).fetchone()
+                if (frozen != (digest(bundle), canonical_json(bundle)) or recorded is None
+                        or recorded[0] != identity or digest(json.loads(recorded[1])) != receipt):
+                    raise ValueError("Actual immutable candidate or Validation receipt differs in the transaction")
                 if row and db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
                     raise ValueError("Revoked release cannot be re-admitted under the old identity")
                 check_tracking_policy(bundle, policy, approved_at, roots=roots)
