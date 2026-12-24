@@ -225,23 +225,38 @@ class ObservedStore:
                    (authorization_id, identity, datetime.now(UTC).isoformat()))
         return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
-    def stage_publish(self, db, report, *, named_roots=None):
-        if report.get("candidate_digest") is not None:
-            bundle = self.bundle(report["candidate_digest"])
-            candidate = bundle["candidate"]
-            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
-                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
-                from .named_grant_check import NamedValidationAuthority, check_record
+    @staticmethod
+    def _publishing_bundle(db, report):
+        """Classify only the actual immutable reservation, inside the write transaction."""
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT u.candidate_digest,f.fingerprint,f.bundle
+                            FROM uses u JOIN frozen f USING(candidate_digest)
+                            WHERE u.authorization_id=?""", (report.get("authorization_id"),)).fetchone()
+        if row is None or report.get("candidate_digest") != row[0]:
+            raise ValueError("Validation report does not match its actual reserved candidate")
+        bundle = json.loads(row[2])
+        candidate = dict(bundle["candidate"])
+        if digest(bundle) != row[1] or candidate.pop("identity") != row[0] or digest(candidate) != row[0]:
+            raise ValueError("Validation report reservation candidate failed its identity check")
+        return bundle
 
-                if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
-                        or report.get("assessment_kind") != "personal_historical_validation"
-                        or report.get("independence_verified") is not False or report.get("formal_validation_eligible") is not False
-                        or report.get("shadow_eligible") is not False or report.get("historical_runtime_status") != "unknown"
-                        or report.get("use_count") is not None or report.get("status") not in {"completed", "blocked"}
-                        or any(report.get(key) != value for key, value in frozen_summary(bundle).items() if key != "status")):
-                    raise ValueError("Personal Validation report requires its exact reserved candidate and explicit limitations")
-                check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], report["authorization_id"]),
-                             bundle, reserved=True)
+    def stage_publish(self, db, report, *, named_roots=None):
+        bundle = self._publishing_bundle(db, report)
+        candidate = bundle["candidate"]
+        if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+            from .named_grant_check import NamedValidationAuthority, check_record
+
+            if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
+                    or report.get("assessment_kind") != "personal_historical_validation"
+                    or report.get("independence_verified") is not False or report.get("formal_validation_eligible") is not False
+                    or report.get("shadow_eligible") is not False or report.get("historical_runtime_status") != "unknown"
+                    or report.get("use_count") is not None or report.get("status") not in {"completed", "blocked"}
+                    or any(report.get(key) != value for key, value in frozen_summary(bundle).items() if key != "status")):
+                raise ValueError("Personal Validation report requires its exact reserved candidate and explicit limitations")
+            check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], report["authorization_id"]),
+                         bundle, reserved=True)
         receipt = digest(report)
         authorization_id = report["authorization_id"]
         db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
@@ -254,14 +269,13 @@ class ObservedStore:
         return {**report, key: receipt}
 
     def publish(self, report):
-        if report.get("candidate_digest") is not None:
-            candidate = self.bundle(report["candidate_digest"])["candidate"]
-            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
-                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
-                raise ValueError("Personal Validation requires the dedicated reserved reporting entry")
         receipt = digest(report)
         authorization_id = report["authorization_id"]
         with closing(self.connect()) as db, db:
+            candidate = self._publishing_bundle(db, report)["candidate"]
+            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+                raise ValueError("Personal Validation requires the dedicated reserved reporting entry")
             db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
                        (authorization_id, receipt, canonical_json(report)))
         return self.report(receipt)

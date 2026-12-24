@@ -145,3 +145,44 @@ def test_invented_real_mode_never_enters_strict_release(fixture):
     candidate["execution_rules"]["validation_mode"] = "ordinary"
     with pytest.raises(ValueError, match="real strict"):
         named_validation_profile(bundle)
+
+
+def test_personal_receipt_classification_uses_stored_reservation_not_caller(fixture):
+    roots, _, trial, bundle = fixture
+    store = ObservedStore(roots.data)
+    identity = bundle["candidate"]["identity"]
+    store.freeze(bundle)
+    strict = deepcopy(bundle)
+    strict_content = strict["candidate"]
+    strict_content.pop("identity")
+    strict_content["execution_rules"]["validation_mode"] = "ordinary"
+    strict_content["identity"] = digest(strict_content)
+    store.freeze(strict)
+    authorization = "personal-reserved"
+    grant_named(roots, store, identity, authorization, approved_by="Invented operator", confirm=True,
+                acknowledge_unknown=True, expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+                personal_validation=True)
+    with closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        store.stage_reserve(db, bundle, authorization, acknowledge_overlap=True, named_roots=roots)
+    replay = deepcopy(trial)
+    for account in ("candidate", "benchmark", "buy_hold"):
+        replay[account]["equity_curve"] = [{"date": day, "nav": 1000.0} for day in bundle["named_reference"]["validation"]]
+    replay["limits"] = []
+    report = named_validation._report(frozen_summary(bundle), {"warmup": [trial["development"][-1]], "gaps": []}, replay,
+                                      authorization, {"use_number": 1, "warnings": []})
+    omitted = {key: value for key, value in report.items() if key != "candidate_digest"}
+    replaced = {**report, "candidate_digest": strict_content["identity"]}
+    for invalid in (omitted, replaced):
+        with pytest.raises(ValueError, match="actual reserved candidate"):
+            store.publish(invalid)
+        with closing(store.connect()) as db, db, pytest.raises(ValueError, match="actual reserved candidate"):
+            store.stage_publish(db, invalid, named_roots=roots)
+    with pytest.raises(ValueError, match="dedicated reserved"):
+        store.publish(report)
+    revoke_named(store, authorization)
+    with closing(store.connect()) as db, db, pytest.raises(ValueError, match="revoked"):
+        store.stage_publish(db, report, named_roots=roots)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT count(*) FROM reports").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM uses").fetchone() == (1,)
