@@ -67,6 +67,28 @@ class ShadowLedger:
         ledger.account_approval()  # independently bind identity to immutable original approval
         return ledger
 
+    @classmethod
+    def for_forward_drill_retirement(cls, data, account_id):
+        """Retire a stored drill grant even if paused, expired or released no longer."""
+        if not isinstance(account_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", account_id):
+            raise ValueError("Invalid forward drill account ID")
+        ledger = cls.for_forward_drill(data, {
+            "strategy_id": "retirement", "account_id": account_id, "mode": "forward_drill",
+            "data_kind": "synthetic", "scope": "named_synthetic_forward_drill_account_v1",
+        })
+        with closing(sqlite3.connect(ledger.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            row = db.execute("SELECT fingerprint, payload FROM named_account_identity").fetchone()
+        if row is None:
+            raise ValueError("Missing stored forward drill account identity")
+        identity = json.loads(row[1])
+        if (row[0] != digest(identity) or identity["account_id"] != account_id
+                or identity["mode"] != "forward_drill" or identity["data_kind"] != "synthetic"
+                or identity["scope"] != "named_synthetic_forward_drill_account_v1"):
+            raise ValueError("Invalid stored synthetic forward drill account identity")
+        ledger.identity = identity
+        ledger.account_approval()
+        return ledger
+
     def _open_namespace(self, data, identity, namespace, key, *, create=True, owner=None):
         self.identity = identity
         self._forward_drill = namespace == "shadow_named_forward_drills"
@@ -256,6 +278,17 @@ class ShadowLedger:
     def record_named_data_grant(self, grant, *, approval, checkpoint=None):
         if self._forward_drill:
             raise ValueError("Separate forward drill Data grant path is not enabled")
+        return self._record_account_data_grant(grant, approval=approval, checkpoint=checkpoint)
+
+    def record_forward_drill_data_grant(self, grant, *, approval, checkpoint):
+        """Only independently issued synthetic forward drill data grants; never replay."""
+        if (not self._forward_drill or grant.get("scope") != "named_shadow_forward_drill_data_grant_v1"
+                or grant.get("purpose") != "synthetic_forward_drill_economic_rehearsal"
+                or grant.get("mode") != "forward_drill" or grant.get("data_kind") != "synthetic"):
+            raise ValueError("Expected independently authorized synthetic forward drill Data grant")
+        return self._record_account_data_grant(grant, approval=approval, checkpoint=checkpoint)
+
+    def _record_account_data_grant(self, grant, *, approval, checkpoint):
         if not self._named_controls:
             raise ValueError("Expected named synthetic account authority")
         fingerprint = digest([self.identity, approval, grant])
@@ -276,6 +309,8 @@ class ShadowLedger:
                         or {k: v for k, v in original.items() if k != "approved_at"}
                         != {k: v for k, v in grant.items() if k != "approved_at"}):
                     raise ValueError("Named Shadow account already has an immutable data grant")
+                if self._forward_drill:
+                    checkpoint()
                 return original
             db.execute("INSERT INTO named_shadow_grant VALUES (1, ?, ?)", (fingerprint, canonical_json(grant)))
             if checkpoint:

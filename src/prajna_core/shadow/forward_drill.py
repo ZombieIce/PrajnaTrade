@@ -8,19 +8,13 @@ from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import text
 
+from .forward_drill_state import FORWARD_DRILL_ACCOUNT_PURPOSE as _PURPOSE
+from .forward_drill_state import forward_drill_identity as _identity
+from .forward_drill_state import verify_forward_drill_approval as _verify_approval
 from .ledger import ShadowLedger
-from .named_account_state import account_expiry, account_identity
+from .named_account_state import account_expiry
 from .named_daily import project_accounts
 from .named_release import open_shadow_release_lease
-
-_PURPOSE = "synthetic_forward_drill_account_only"
-
-
-def _identity(roots, release_id, candidate_id, account_id):
-    identity = account_identity(roots, release_id, candidate_id, "replay", account_id)
-    if identity.get("validation_mode") != "personal_validation" or identity["data_kind"] != "synthetic":
-        raise ValueError("Forward drill requires a separately human-admitted synthetic personal release")
-    return {**identity, "scope": "named_synthetic_forward_drill_account_v1", "mode": "forward_drill"}
 
 
 def _summary(ledger, approval):
@@ -58,16 +52,6 @@ def open_forward_drill(roots, release_id, candidate_id, *, account_id, approval_
             approval = {**request, "approved_at": datetime.now(UTC).isoformat()}
         ledger.record_account_approval(approval, checkpoint=lambda: _check_approval(approval, checkpoint))
         return _summary(ledger, approval)
-
-
-def _verify_approval(approval):
-    expiry = datetime.fromisoformat(account_expiry(approval["expires_at"]))
-    approved = datetime.fromisoformat(approval["approved_at"])
-    if (approval["purpose"] != _PURPOSE or approved.utcoffset() is None
-            or approved > datetime.now(UTC) or approved >= expiry):
-        raise ValueError("Invalid independent synthetic forward drill account approval")
-    text(approval["id"], "forward drill account approval ID")
-    text(approval["approved_by"], "forward drill account approver")
 
 
 def _check_approval(approval, release_checkpoint):
