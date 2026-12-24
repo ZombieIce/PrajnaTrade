@@ -297,20 +297,26 @@ class ShadowLedger:
             raise ValueError("Separate forward drill Data grant path is not enabled")
         return self._record_account_data_grant(grant, approval=approval, checkpoint=checkpoint)
 
-    def record_forward_drill_data_grant(self, grant, *, approval, checkpoint):
+    def record_forward_drill_data_grant(self, grant, *, approval, expected_head, checkpoint):
         """Only independently issued synthetic forward drill data grants; never replay."""
         if (not self._forward_drill or grant.get("scope") != "named_shadow_forward_drill_data_grant_v1"
                 or grant.get("purpose") != "synthetic_forward_drill_economic_rehearsal"
                 or grant.get("mode") != "forward_drill" or grant.get("data_kind") != "synthetic"):
             raise ValueError("Expected independently authorized synthetic forward drill Data grant")
-        return self._record_account_data_grant(grant, approval=approval, checkpoint=checkpoint)
+        return self._record_account_data_grant(grant, approval=approval, checkpoint=checkpoint, expected_head=expected_head)
 
-    def _record_account_data_grant(self, grant, *, approval, checkpoint):
+    def _record_account_data_grant(self, grant, *, approval, checkpoint, expected_head=None):
         if not self._named_controls:
             raise ValueError("Expected named synthetic account authority")
         fingerprint = digest([self.identity, approval, grant])
         with self.open() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            if self._forward_drill:
+                self._begin_forward_drill_write(db)
+                last = db.execute("SELECT fingerprint FROM sessions ORDER BY day DESC LIMIT 1").fetchone()
+                if (last[0] if last else digest(self.identity)) != expected_head:
+                    raise ValueError("Forward drill account head changed before Data approval")
+            else:
+                db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone():
                 raise ValueError("Named Shadow data grant has been revoked")
             if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (

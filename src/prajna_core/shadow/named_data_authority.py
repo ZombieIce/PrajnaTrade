@@ -100,7 +100,7 @@ def authorize_named_forward_drill_data(roots, release_id, candidate_id, *, accou
     sha256_text(source_digest, "forward drill source digest")
     expires = data_grant_expiry(expires_at)
     state = verified_forward_drill_state(roots, release_id, candidate_id, account_id=account_id)
-    identity, approval, _, _ = state
+    identity, approval, _, head = state
     if expires > datetime.fromisoformat(approval["expires_at"]):
         raise ValueError("Forward drill Data grant cannot outlive the account approval")
     try:
@@ -110,10 +110,12 @@ def authorize_named_forward_drill_data(roots, release_id, candidate_id, *, accou
     source = inspect_shadow_forward_drill_source(roots, release_id, candidate_id, account_id=account_id,
                                                  source_digest=source_digest)
     binding = forward_drill_grant_binding(roots, identity, approval)
-    if any(source.get(key) != value for key, value in {
+    expected = {
         **binding, "scope": "named_shadow_forward_drill_source_reference_v1", "source_digest": source_digest,
         "symbols": identity["account_roles"]["candidate"]["members"],
-    }.items()):
+    }
+    if (set(source) != set(expected) | {"calendar", "source_metadata_digest"}
+            or any(source.get(k) != v for k, v in expected.items())):
         raise ValueError("Independent synthetic forward drill source differs from the exact governed account")
     verify_grant_calendar(identity, source["calendar"])
     sha256_text(source["source_metadata_digest"], "forward drill source metadata digest")
@@ -127,15 +129,20 @@ def authorize_named_forward_drill_data(roots, release_id, candidate_id, *, accou
     # of this dormant grant does not assert a current read. The Data reader
     # must independently re-bind the source under its live lease before reading.
     with open_shadow_release_lease(roots, release_id, candidate_id) as (_, _, _, release_checkpoint):
+        if verified_forward_drill_state(roots, release_id, candidate_id, account_id=account_id) != state:
+            raise ValueError("Forward drill account changed during source approval")
+
         def final_check():
-            if verified_forward_drill_state(roots, release_id, candidate_id, account_id=account_id) != state:
-                raise ValueError("Forward drill account changed during source approval")
+            # The ledger's EXCLUSIVE transaction checked the same account
+            # approval, pause state, revocation and prefix. Do not open a
+            # second connection against that exclusive writer.
             release_checkpoint()
             verify_forward_drill_approval(approval)
             data_grant_expiry(grant["expires_at"])
 
         ledger = ShadowLedger.for_forward_drill(roots.data, identity)
-        return ledger.record_forward_drill_data_grant(grant, approval=approval, checkpoint=final_check)
+        return ledger.record_forward_drill_data_grant(grant, approval=approval, expected_head=head,
+                                                      checkpoint=final_check)
 
 
 def revoke_named_forward_drill_data(roots, release_id, candidate_id, *, account_id, data_authorization_id,
