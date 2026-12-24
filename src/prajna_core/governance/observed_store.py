@@ -137,10 +137,12 @@ class ObservedStore:
         summary = frozen_summary(bundle)
         with closing(self.connect()) as db:
             uses = list(self._uses(db, summary))
+        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
-            "use_count": len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
+            "use_count": None if named else len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
+            **({"use_history": {"status": "unknown", "known_record_count": len(uses)}} if named else {}),
         }
 
     def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
@@ -200,8 +202,14 @@ class ObservedStore:
             report[key] != value for key, value in summary.items() if key != "status"
         ):
             raise ValueError("Human admission requires a completed Validation receipt for this candidate")
-        for name in ("candidate", "benchmark"):
+        names = ("candidate", "benchmark")
+        if summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            names += ("buy_hold",)
+        for name in names:
             side = report[name]
+            if len(names) == 3 and (side["variant"] != summary["execution_rules"]["account_roles"][name]["variant"]
+                                    or side.get("settled") is not True):
+                raise ValueError("Human admission requires matching settled accounts")
             if (side["metrics"]["complete_interval"] is not True
                     or [point["date"] for point in side["equity_curve"]] != summary["scoring_sessions"]
                     or any(point["nav"] is None for point in side["equity_curve"])):

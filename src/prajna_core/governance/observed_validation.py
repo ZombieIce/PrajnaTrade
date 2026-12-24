@@ -97,6 +97,8 @@ def _compare(panel, package, bundle, runner, authorization_id):
 def validate(roots, store, identity, authorization_id, *, limits=None, acknowledge_overlap=False):
     text(authorization_id, "authorization_id")
     bundle = store.bundle(identity)
+    if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+        return {"status": "blocked", "scope": "validation", "reason": "named_validation_reader_not_available"}
     package = restore_package(roots.root, bundle)
     defaults = RunnerLimits.compute_defaults() if package.environment else RunnerLimits()
     runner = RestrictedRunner(replace(defaults, **(limits or {})))

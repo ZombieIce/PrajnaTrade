@@ -53,6 +53,10 @@ def register(commands, single):
             command.add_argument("--dividends", choices=("reviewed", "research"), action=single,
                                  help="Choose strict reviewed or personal research income; incomplete coverage stays price-only")
             command.add_argument("--income-version", action=single, help="Pinned prajna-data etf-income version for research")
+            command.add_argument("--validation-original-run", action=single,
+                                 help="Require exactly reproduced ledgers from this selected prior named Development run")
+            command.add_argument("--validation-evidence", action="store_true",
+                                 help="Pin this newly executed named price-only Discovery for later inspection")
             command.add_argument("--include-cash", action="store_true", help="Include zero-interest CASH in controls")
             command.add_argument("--from-study", action=single, help="Name a previous ETF study supplying only its frozen cut")
             command.add_argument("--inherit-cycle", action=single,
@@ -262,6 +266,10 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
         if not complete:
             plan["limitations"].extend(["price_return_only", "dividend_coverage_incomplete"])
+    if getattr(args, "validation_evidence", False):
+        plan["requested_validation_evidence"] = True
+        if "validation_original" in pin:
+            plan["validation_original"] = pin["validation_original"]
     plan["preview_id"] = digest({"plan": plan, **pin, "template": args.template,
                                  "requested_warmup": args.warmup})
     return plan, package
@@ -281,11 +289,33 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
     try:
         if "requirements.txt" in package.sources:
             package, _ = prepare_environment(roots.root, package)
-        return run_portfolio(projection, package, plan["parameters"], options=plan["options"],
+        proof = None
+        if plan.get("requested_validation_evidence"):
+            from prajna_core.workspace.installed_runtime import validation_runtime_pin
+
+            package.verified_library()
+            proof = {
+                "schema": "named_etf_execution_proof_v1",
+                "runtime": validation_runtime_pin(roots, projection["data_kind"]),
+                "strategy_identity": package.identity(plan["parameters"]).to_json(),
+                "environment_lock": package.environment.key if package.environment is not None else None,
+            }
+        result = run_portfolio(projection, package, plan["parameters"], options=plan["options"],
                              score_start=plan["score_start"], checkpoint=checkpoint,
                              include_cash=plan["benchmark_includes_cash"],
                              **({"research_income": projection["dividend_evidence"]}
                                 if getattr(args, "dividends", None) == "research" else {}))
+        if proof is not None:
+            package.verified_library()
+            if (result["status"] != "completed"
+                    or validation_runtime_pin(roots, projection["data_kind"]) != proof["runtime"]):
+                raise TrialError("The selected run did not complete with the same installed runtime")
+            if "validation_original" in plan:
+                expected = plan["validation_original"]["accounts"]
+                if any(digest(result[key]) != expected[key] for key in ("candidate", "benchmark", "buy_hold")):
+                    raise TrialError("New Discovery differs from the original three account ledgers")
+            result["validation_execution_proof"] = proof
+        return result
     except (ValueError, ArithmeticError) as error:
         # Never persist worker output, arbitrary exception text or an expired grant.
         checkpoint()
@@ -665,12 +695,20 @@ def _dataset_discovery(roots, args):
             or getattr(args, "warmup", None) is not None or (args.action == "preview" and _split_options(args))):
         raise TrialError("A personal dataset already fixes its basket, warmup and dates. Use only --dataset.")
 
-    from prajna_core.data.etf_personal_comparison import personal_view_inputs
+    from prajna_core.data.etf_personal_comparison import (
+        personal_view_inputs,
+        restore_personal_trial,
+    )
     from prajna_core.data.etf_personal_dataset import open_personal_discovery
 
     with open_personal_discovery(roots, args.dataset, version_id=args.dataset_version) as view:
         meta, selection, binding = personal_view_inputs(view)
         name, cycle = meta["name"], meta["cycle_id"]
+        original_run = getattr(args, "validation_original_run", None)
+        original = restore_personal_trial(roots, view, meta, selection, binding, original_run) if original_run else None
+        if original is not None and (original["status"] != "completed"
+                                     or original["execution_policy"]["return_basis"] != "unadjusted_price_only"):
+            raise TrialError("Select a completed original price-only Discovery run")
         if args.action in ("resume", "compare"):
             return _consume_discovery(roots, args, name, cycle, view, meta, selection, binding)
         if not re.fullmatch("[a-z][a-z0-9_]*", args.strategy):
@@ -693,8 +731,19 @@ def _dataset_discovery(roots, args):
             schedule["scoring_window"] = window_spec(args.score_start, args.score_end)
         layout = view.portfolio_layout()
         pin = {"personal_dataset": binding, "data_layout": layout}
+        if original is not None:
+            pin["validation_original"] = {
+                "run": original_run, "receipt": digest(original),
+                "accounts": {key: digest(original[key]) for key in ("candidate", "benchmark", "buy_hold")},
+            }
         plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
         plan.update(data_layout=layout, dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
+        if original is not None:
+            fields = ("strategy_id", "package", "parameters", "symbols", "warmup", "development", "options",
+                      "share_events", "valuation_policy", "benchmark_name", "benchmark_includes_cash",
+                      "decision", "execution", "dataset_id", "cycle_id", "version_id")
+            if any(original[key] != plan[key] for key in fields):
+                raise TrialError("New Discovery does not use the original frozen strategy, rules and dates")
         if args.action == "preview":
             view.checkpoint()
             print(canonical_json(plan))
@@ -716,6 +765,10 @@ def dispatch(args):
     try:
         if args.action == "resume" and getattr(args, "format", None) == "html" and not args.run:
             raise TrialError("Name one saved run to generate an HTML report")
+        if getattr(args, "validation_original_run", None) and not getattr(args, "validation_evidence", False):
+            raise TrialError("--validation-original-run requires --validation-evidence")
+        if getattr(args, "validation_evidence", False) and (not args.dataset or args.dividends is not None):
+            raise TrialError("New Validation evidence requires an explicit named price-only Discovery")
         bounds = (getattr(args, "score_start", None), getattr(args, "score_end", None))
         if any(value is not None for value in bounds) and (not all(bounds) or not args.dataset):
             raise TrialError("Explicit scoring dates require --dataset and both --score-start and --score-end.")

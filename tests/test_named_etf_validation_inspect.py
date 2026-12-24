@@ -22,6 +22,14 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
                     "--run", "original", allowed=allowed)
     assert trial["status"] == "completed" and trial["data_kind"] == "synthetic"
 
+    checked_params = (*selector, "--strategy", "allocation", "--validation-evidence", "--validation-original-run", "original")
+    checked_plan = console("prajna-discovery", "etf", "preview", *checked_params, allowed=set())
+    assert checked_plan["requested_validation_evidence"] is True
+    fresh = console("prajna-discovery", "etf", "run", *checked_params, "--preview-id", checked_plan["preview_id"],
+                    "--run", "fresh", allowed=allowed)
+    assert fresh["status"] == "completed" and fresh["validation_execution_proof"]["schema"] == "named_etf_execution_proof_v1"
+    for key in ("candidate", "benchmark", "buy_hold"):
+        assert fresh[key] == trial[key]
     # Daily partition audit is already installed. Deny the new compact payload representation too;
     # neither a Developer grant nor a Validation grant is needed to inspect a historical receipt.
     with (workspace.parent / "operator-audit" / "sitecustomize.py").open("a") as audit:
@@ -44,6 +52,20 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
         assert result["authorization"] == "none" and "candidate_digest" not in result
         assert not any(day in str(result) for day in reserved)
         assert output_metadata(workspace) == before
+    verified = console("prajna-validation", "inspect", *selector, "--run", "fresh", allowed=set())
+    assert verified["status"] == "ready_to_freeze"
+    assert verified["validation_sessions"] == len(reserved)
+    assert output_metadata(workspace) == before
+    candidate = console("prajna-validation", "freeze", *selector, "--run", "fresh", allowed=set())
+    assert candidate["status"] == "frozen" and candidate["candidate_digest"] == verified["candidate_digest"]
+    assert candidate["scoring_sessions"] == list(reserved)
+    assert candidate["authorization"] == "none"
+    assert console("prajna-validation", "freeze", *selector, "--run", "fresh", allowed=set()) == candidate
+    blocked = console("prajna-validation", "run", "--candidate", candidate["candidate_digest"],
+                      "--authorization-id", "synthetic-attempt", expect=3, allowed=set())
+    assert blocked["reason"] == "named_validation_reader_not_available"
+    history = console("prajna-validation", "history", "--candidate", candidate["candidate_digest"], allowed=set())
+    assert history["use_count"] is None and history["uses"] == []
 
 
 @pytest.mark.parametrize("action", ["inspect", "freeze"])

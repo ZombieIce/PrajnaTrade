@@ -57,9 +57,10 @@ def main(argv=None):
             if args.dataset:
                 from .named_etf import inspect_named_trial
 
-                with inspect_named_trial(roots, args.dataset, args.run, version_id=args.dataset_version) as result:
+                with inspect_named_trial(roots, args.dataset, args.run, version_id=args.dataset_version,
+                                        freeze=args.command == "freeze") as result:
                     print(canonical_json(result))
-                return 3
+                return 0 if result["status"] in {"ready_to_freeze", "frozen"} else 3
             if args.dataset_version is not None:
                 raise ValueError("--dataset-version requires --dataset")
         store = ObservedStore(roots.data)

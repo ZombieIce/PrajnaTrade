@@ -185,7 +185,7 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [Shadow Live](../.github/skills/prajna-shadow/SKILL.md) | `step` 按受检 Build 推进，`update` 同步或补跑，`report` 查模拟账户 | [历史回放和前向模拟](contracts/observed-shadow.md)分开记账，重复推进须避免重复记账。定时唤醒由外部安排，无券商下单 |
 | [Retro](../.github/skills/prajna-retro/SKILL.md) | 留下研究记录、复盘结论与修订建议 | 复盘 Skill 不会修改已冻结结果或自动扩大研究权限 |
 
-命名 ETF 的操作者可用 `prajna-validation inspect --dataset 名称 --run 试验名` 复核既有 Development 回执；可加 `--dataset-version` 指定已登记的确切数据集。入库数据不重取、不重切。不读取留出行情、不消耗验证次数。对当时没有运行证明的已完成价格口径回执，`inspect` 与相同选择器的 `freeze` 均返回 `requires_discovery_rerun`（退出码 3）：这不是冻结成功，也不是重跑授权。须先具备支持的受检入口并另获同一 Discovery 范围的执行许可。历史用样不明与零次分开；无法匹配的输入不准入。目前不签发命名 ETF 正式候选、验证报告或模拟版本。
+命名 ETF 的操作者可用 `prajna-validation inspect --dataset 名称 --run 试验名` 复核既有 Development 回执；可加 `--dataset-version` 指定已登记的确切数据集。入库数据不重取、不重切。不读取留出行情、不消耗验证次数。对当时没有运行证明的已完成价格口径回执，`inspect` 与相同选择器的 `freeze` 均返回 `requires_discovery_rerun`（退出码 3）：这不是冻结成功，也不是重跑授权。须先具备支持的受检入口并另获同一 Discovery 范围的执行许可。历史用样不明与零次分开；无法匹配的输入不准入。采用明确的新 `--validation-evidence` 预览及运行（重现原研究时加 `--validation-original-run 原试验名`），在运行前后核实际安装及策略锁，原试验逐一复比三账。受检的新回执可在原父冻结元数据核对后锁定独立验证候选；这不授予 Validation 数据读取权限。命名留出运行入口暂未接通，不签发实际验证报告或模拟版本。
 
 上述能力已有各自适用的入口。个人三 ETF 研究期间的 70/30 切分只划定数据边界，不代表已在后 30% 完成验证或已经开始前向跟踪。
 
