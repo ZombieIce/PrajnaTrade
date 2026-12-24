@@ -241,7 +241,7 @@ entry; default strict admission refuses it. The old strict mode retains its
 original requirements and does not silently upgrade or downgrade candidates.
 
 
-### Real-forward preflight and independent synthetic forward drill (phase 1)
+### Real-forward preflight and independent synthetic forward drill
 
 The dedicated real personal simulation release is inspected only through
 governance's explicitly typed real release router and specialized verifier.
@@ -258,10 +258,44 @@ identity and namespace are distinct from existing replay accounts, even for
 the same account name. The three native roles and independent starting cash
 are inherited from the approved candidate; `forward-drill-report`,
 `pause-forward-drill` and `resume-forward-drill` never report actual forward
-performance. No Data authorization, native daily booking or schedules are
-enabled in this account-opening phase. `step-forward-drill` must refuse.
+performance. Opening alone grants no source read, daily booking or schedule.
+`step-forward-drill` refuses without a separate synthetic Data approval and
+an exact advance ID.
 
-Later synthetic daily engineering needs a separate Data authority, actual
+For an independent **synthetic economic drill**, prepare a fixed invented
+observation source with the Data owner fixture operator, then explicitly
+`authorize-forward-drill-data --release R --candidate C --account-id A
+--data-authorization-id G --source-digest S --approved-by OPERATOR
+--expires-at TIME --confirm`. This approval is distinct from the release
+and account approvals and binds the exact source, current account,
+original candidate/receipt, operator and workspace, scope, immutable calendar
+and future expiry. It authorizes only the new source through its independent
+reader, never historical replay, Validation or a real provider. Preparation
+is not authorization. A source withdrawal or grant retirement denies further
+reads; `revoke-forward-drill-data` narrows an existing exact grant even if
+the account is paused or expired.
+
+`step-forward-drill --release R --candidate C --account-id A
+--data-authorization-id G --advance-id N` obtains only the next independent
+synthetic observed prefix after the original Validation window, using the
+fixed warmup and live ledger head rather than a caller-supplied trading day.
+It checks the independently recorded opening receipt/query proof at 09:30
+and closing evidence by the decision cutoff. Its distinct synthetic native
+scope uses the existing three-account matcher, price-only costs, pending
+orders and strategy identity. Only a complete admitted prefix can commit
+one simulated session. A late or absent target input records a durable
+`missed` attempt with no economic session and no new order; this minimum
+drill stops the account rather than skipping or later inserting the date.
+A new drill requires a separate explicit account approval. Exact historical
+advance IDs return the existing result without a new read or a second
+booking; new attempts still require current rights. The report includes
+Chinese account/status labels and independent synthetic observation evidence;
+it always labels `actual_forward=false`, `schedule_enabled=false`.
+The installed full synthetic authority-to-economic-day workflow requires
+separate acceptance; this implementation alone is not evidence of a
+completed real or synthetic run.
+
+Synthetic daily engineering requires separate Data authority, actual
 invented receipt/query clocks and exact next-day state. The user's 15:31
 decision cutoff is not the 18:00 job time. A 21:00 retry must not convert late
 inputs or already missed dates into a timely decision; next-session 08:30
@@ -281,6 +315,10 @@ timing status in the drill report while all three economic accounts remain
 unadvanced. Even a `ready` assessment has
 `authority_granted=false`, `opening_eligibility_verified=false` and
 `actual_forward=false`; it cannot authorize orders or an economic day.
-This phase intentionally permits timing assessment of only one independent
-fixture session per account; a new session awaits separately authorized
-synthetic daily Data and engine integration.
+The pure metadata journal is limited to one invented session per account,
+rejects newly backdated IDs after a later job, and cannot be promoted into
+an economic account. New economic Data approvals require their own empty
+drill, which cannot later accept caller-supplied pure timing metadata.
+Both paths keep historical retries and durable missed states distinct from
+actual forward trading days. No schedule, real market data, or real account
+is authorized by this contract.
