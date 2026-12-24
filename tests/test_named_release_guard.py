@@ -1,6 +1,8 @@
 """Local owner-controlled lease serialization, without any market payload."""
 from threading import Event, Thread
 
+import pytest
+
 from prajna_core.governance.release_lock import named_release_guard
 
 
@@ -25,13 +27,12 @@ def test_release_revocation_writer_waits_for_short_read_lease(tmp_path):
     assert list(root.iterdir()) == []  # no creation on release inspection
 
 
-def test_active_same_thread_lease_scope_and_expiration(tmp_path):
+@pytest.mark.parametrize("mode", ("ordinary", "personal_validation"))
+def test_active_same_thread_lease_scope_and_expiration(tmp_path, mode):
     """Unit seam: an invented tuple tests private context behavior, not admission."""
     from contextvars import copy_context
     from threading import get_ident
     from types import SimpleNamespace
-
-    import pytest
 
     from prajna_core.governance import named_validation as named
 
@@ -40,7 +41,7 @@ def test_active_same_thread_lease_scope_and_expiration(tmp_path):
     roots = SimpleNamespace(root=tmp_path, to_json=lambda: {"root": str(tmp_path)})
     other = SimpleNamespace(root=other_path, to_json=lambda: {"root": str(other_path)})
     release = SimpleNamespace(release_id="invented-not-a-release")
-    bundle, report = {"test": []}, {"status": "invented"}
+    bundle, report = {"test": [], "candidate": {"execution_rules": {"validation_mode": mode}}}, {"status": "invented"}
     calls = []
     live = [True]
 
@@ -51,20 +52,22 @@ def test_active_same_thread_lease_scope_and_expiration(tmp_path):
 
     token = named._ACTIVE_NAMED_RELEASE.set((named._lease_roots(roots), get_ident(), release, bundle, report, checkpoint))
     try:
-        read = named._current_named_lease(roots, release.release_id)
+        read = named._current_named_lease(roots, release.release_id, mode)
         assert read[0] == release and calls == ["current"]
         read[1]["test"].append("cannot mutate held snapshot")
-        assert bundle == {"test": []}
+        assert bundle["test"] == []
+        with pytest.raises(ValueError, match="different Validation mode"):
+            named._current_named_lease(roots, release.release_id, "ordinary" if mode == "personal_validation" else "personal_validation")
         with pytest.raises(ValueError, match="another owner"):
-            named._current_named_lease(other, release.release_id)
+            named._current_named_lease(other, release.release_id, mode)
         with pytest.raises(ValueError, match="another owner"):
-            named._current_named_lease(roots, "wrong")
+            named._current_named_lease(roots, "wrong", mode)
         ctx = copy_context()
         denied = Event()
 
         def other_thread():
             try:
-                ctx.run(named._current_named_lease, roots, release.release_id)
+                ctx.run(named._current_named_lease, roots, release.release_id, mode)
             except ValueError:
                 denied.set()
 
@@ -77,7 +80,7 @@ def test_active_same_thread_lease_scope_and_expiration(tmp_path):
                 pass
         live[0] = False
         with pytest.raises(ValueError, match="Expired"):
-            named._current_named_lease(roots, release.release_id)
+            named._current_named_lease(roots, release.release_id, mode)
     finally:
         named._ACTIVE_NAMED_RELEASE.reset(token)
-    assert named._current_named_lease(roots, release.release_id) is None
+    assert named._current_named_lease(roots, release.release_id, mode) is None
