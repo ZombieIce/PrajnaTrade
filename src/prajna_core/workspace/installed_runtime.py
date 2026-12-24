@@ -108,3 +108,20 @@ def validation_runtime_pin(roots, data_kind):
         "runtime_sha256": _installed_runtime_digest(roots, synthetic=data_kind == "synthetic"),
         "revision": state["revision"], "workspace_ref": owner_workspace_reference(roots),
     }
+
+
+def personal_validation_runtime(roots):
+    """Current ordinary managed installation identity, not old execution proof."""
+    state = read_workspace_state(roots.root)
+    if Path(sys.prefix).resolve() != roots.environment.resolve():
+        raise ValueError("Run personal Validation from this workspace's pinned installation")
+    verified_discovery_entry(roots, state)
+    installation = state["installation"]
+    return {
+        "revision": state["revision"], "workspace_ref": owner_workspace_reference(roots),
+        "managed_dependency_lock": installation["lock_sha256"],
+        "managed_project": installation["project_sha256"],
+        "managed_package_versions": digest(installation["packages"]),
+        "execution_provenance": "current_managed_installation_only",
+        "historical_runtime_status": "unknown",
+    }

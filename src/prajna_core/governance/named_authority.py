@@ -9,7 +9,7 @@ from prajna_core.contracts.schema import canonical_json, digest, sha256_text, te
 from prajna_core.workspace.setup import owner_workspace_reference
 
 from .named_grant_check import NamedValidationAuthority as NamedValidationAuthority
-from .named_grant_check import check_record
+from .named_grant_check import check_record, named_validation_profile
 from .observed_store import ObservedStore
 
 
@@ -47,13 +47,15 @@ def _schema(store):
                                BEGIN SELECT RAISE(ABORT, 'Immutable named Validation authorization'); END;""")
 
 
-def grant_named(roots, store, identity, authorization_id, *, approved_by, expires_at, confirm, acknowledge_unknown):
+def grant_named(roots, store, identity, authorization_id, *, approved_by, expires_at, confirm, acknowledge_unknown,
+                personal_validation=False):
     if confirm is not True or acknowledge_unknown is not True:
         raise ValueError("Explicit use approval and acknowledgement of unknown historical independence required")
     bundle = store.bundle(identity)
     runtime = bundle["candidate"]["runtime_identity"]
-    if runtime["engine"] != "prajna-named-etf-validation-v1" or runtime["data_kind"] != "synthetic":
-        raise ValueError("Named Validation real authorization policy is not yet enabled")
+    mode, kind, purpose = named_validation_profile(bundle)
+    if (mode == "personal_validation") != personal_validation:
+        raise ValueError("Explicit personal Validation mode must match the frozen candidate")
     expires = _expiry(expires_at)
     if expires <= _now():
         raise ValueError("Authorization expiry must be in the future")
@@ -62,8 +64,9 @@ def grant_named(roots, store, identity, authorization_id, *, approved_by, expire
         "authorization_id": text(authorization_id, "authorization_id"), "candidate_digest": identity,
         "approved_by": text(approved_by, "approved_by"), "expires_at": expires.isoformat(),
         "owner": owner_workspace_reference(roots), "operator_uid": os.geteuid(),
-        "reference_digest": digest(bundle["named_reference"]), "data_kind": "synthetic",
-        "usage_history": "unknown", "purpose": "synthetic_validation_rehearsal",
+        "reference_digest": digest(bundle["named_reference"]), "data_kind": kind,
+        "usage_history": "unknown", "purpose": purpose,
+        **({"validation_mode": mode} if personal_validation else {}),
     }
     with closing(store.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -113,6 +116,7 @@ def require_named_authority(roots, authority):
     """Revalidate through the actual immutable operator grant and reserve before revealing scoped dates."""
     bundle = check_named_authority(roots, authority)
     ref = bundle["named_reference"]
+    mode, _, _ = named_validation_profile(bundle)
     count = bundle["candidate"]["execution_rules"]["warmup_sessions"]
     prior = ref["warmup"] + ref["development"]
     with closing(ObservedStore(roots.data, read_only=True).connect()) as db:
@@ -120,7 +124,7 @@ def require_named_authority(roots, authority):
     return {
         "reference": ref, "warmup": prior[-count:] if count else [], "validation": ref["validation"],
         "candidate_digest": authority.candidate_digest, "authorization_id": authority.authorization_id,
-        "operator": json.loads(raw)["approved_by"], "mode": "ordinary", "data_kind": ref["data_kind"],
+        "operator": json.loads(raw)["approved_by"], "mode": mode, "data_kind": ref["data_kind"],
     }
 
 

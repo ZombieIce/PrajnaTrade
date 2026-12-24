@@ -21,6 +21,23 @@ class NamedValidationAuthority:
     authorization_id: str
 
 
+def named_validation_profile(bundle):
+    """Select the immutable named mode; real is personal research only."""
+    candidate = bundle["candidate"]
+    runtime, rules = candidate["runtime_identity"], candidate["execution_rules"]
+    mode, kind = rules.get("validation_mode"), runtime.get("data_kind")
+    if runtime.get("engine") != "prajna-named-etf-validation-v1":
+        raise ValueError("Expected a named ETF Validation candidate")
+    if mode == "ordinary" and kind == "synthetic":
+        return mode, kind, "synthetic_validation_rehearsal"
+    if (mode == "personal_validation" and kind in ("synthetic", "real")
+            and runtime.get("historical_runtime_status") == "unknown"
+            and runtime.get("execution_provenance") == "current_managed_installation_only"
+            and "runtime_sha256" not in runtime):
+        return mode, kind, "personal_historical_validation"
+    raise ValueError("Unsupported named Validation profile; real strict authorization remains disabled")
+
+
 def check_record(db, roots, authority, bundle, *, reserved):
     """Read the grant under the caller's actual reservation transaction."""
     identity = sha256_text(authority.candidate_digest, "named Validation candidate")
@@ -32,16 +49,17 @@ def check_record(db, roots, authority, bundle, *, reserved):
     if row is None or revoked or row[0] != identity or (reserved and (use != (identity,) or completed)):
         raise ValueError("Named Validation authorization missing, revoked, or not reserved for this candidate")
     record = json.loads(row[2])
+    mode, kind, purpose = named_validation_profile(bundle)
     current_owner = owner_workspace_reference(roots)
     if (digest(record) != row[1] or record["candidate_digest"] != identity
             or record["authorization_id"] != authority.authorization_id
             or record["owner"] != current_owner or record["operator_uid"] != os.geteuid()
             or bundle["candidate"]["runtime_identity"]["workspace_ref"] != current_owner
             or bundle["named_reference"]["owner"] != current_owner
-            or bundle["candidate"]["runtime_identity"]["data_kind"] != "synthetic"
-            or bundle["candidate"]["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1"
-            or record["data_kind"] != "synthetic" or record["purpose"] != "synthetic_validation_rehearsal"
-            or bundle["candidate"]["execution_rules"]["validation_mode"] != "ordinary"
+            or record["data_kind"] != kind or record["purpose"] != purpose
+            or (mode == "personal_validation" and record.get("validation_mode") != mode)
+            or (mode == "ordinary" and "validation_mode" in record)
+            or bundle["named_reference"]["data_kind"] != kind
             or digest(bundle["named_reference"]) != record["reference_digest"] or expiry(record["expires_at"]) <= datetime.now(UTC)):
         raise ValueError("Named Validation authorization no longer covers these inputs")
     return record
