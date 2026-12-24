@@ -293,3 +293,50 @@ def test_native_collection_failure_has_a_private_stage(suite, monkeypatch, capsy
         engine.probe(engine.COLLECT)
     out, err = capsys.readouterr()
     assert "category=environment stage=native_collect" in err and "PRIVATE_MISSING" not in out + err
+
+
+@pytest.mark.parametrize("collecting,fail", [(True, False), (False, False), (False, True)])
+def test_mac_probe_private_workspaces_preserve_observer_and_assignment(tmp_path, monkeypatch, collecting, fail):
+    from types import SimpleNamespace
+
+    from scripts import ci_isolation as engine
+
+    if sys.platform != "darwin":
+        # Exercise the command builder only, never simulate native acceptance.
+        monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="darwin", executable=sys.executable))
+        monkeypatch.setattr(engine, "MAC_TEMP", str(tmp_path))
+    args = engine.COLLECT if collecting else engine.RUN
+    workspaces = []
+
+    def capture(command, env, *, phase, timeout, quiet):
+        assert command[6:6 + len(args)] == list(args)
+        assert timeout == (300 if collecting else engine.ci.RUN_TIMEOUT_SECONDS)
+        assert env.get("TMPDIR") == os.environ.get("TMPDIR")
+        report = Path(command[5].split("=", 1)[1])
+        options = [Path(x.split("=", 1)[1]) for x in command if x.startswith("--basetemp=")]
+        if collecting:
+            assert not options
+        else:
+            path, = options
+            assert path.parent.parent == Path(engine.MAC_TEMP)
+            assert not path.exists() and path.parent.stat().st_mode & 0o777 == 0o700
+            assert path.parent != report.parent
+            assignment, = [Path(x.split("=", 1)[1]) for x in command if x.startswith("--isolation-assignment=")]
+            assert json.loads(assignment.read_text()) == ["example"]
+            workspaces.append(path.parent)
+            path.mkdir()
+            (path / "sentinel").touch()
+            if fail:
+                raise TimeoutError
+        report.write_text('{"exit":0}')
+        return 0, ""
+
+    monkeypatch.setattr(engine.ci, "supervised_pytest", capture)
+    for _ in range(2):
+        if fail:
+            with pytest.raises(TimeoutError):
+                engine.probe(args, assignment={"example"})
+        else:
+            engine.probe(args, assignment=None if collecting else {"example"})
+    if not collecting:
+        assert len(set(workspaces)) == 2 and all(not p.exists() for p in workspaces)
