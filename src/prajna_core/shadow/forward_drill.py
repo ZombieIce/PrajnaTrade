@@ -55,20 +55,34 @@ def open_forward_drill(roots, release_id, candidate_id, *, account_id, approval_
             if {k: approval[k] for k in request} != request:
                 raise ValueError("Synthetic forward drill already bound to an immutable account approval")
         else:
-            approval = ledger.record_account_approval({**request, "approved_at": datetime.now(UTC).isoformat()},
-                                                      checkpoint=checkpoint)
+            approval = {**request, "approved_at": datetime.now(UTC).isoformat()}
+        ledger.record_account_approval(approval, checkpoint=lambda: _check_approval(approval, checkpoint))
         return _summary(ledger, approval)
+
+
+def _verify_approval(approval):
+    expiry = datetime.fromisoformat(account_expiry(approval["expires_at"]))
+    approved = datetime.fromisoformat(approval["approved_at"])
+    if (approval["purpose"] != _PURPOSE or approved.utcoffset() is None
+            or approved > datetime.now(UTC) or approved >= expiry):
+        raise ValueError("Invalid independent synthetic forward drill account approval")
+    text(approval["id"], "forward drill account approval ID")
+    text(approval["approved_by"], "forward drill account approver")
+
+
+def _check_approval(approval, release_checkpoint):
+    _verify_approval(approval)
+    release_checkpoint()
+    # The lease check may block or take time. Check the actual operator expiry
+    # again immediately before the account transaction commits.
+    _verify_approval(approval)
 
 
 def _load(roots, release_id, candidate_id, account_id):
     identity = _identity(roots, release_id, candidate_id, account_id)
     ledger = ShadowLedger.for_forward_drill(roots.data, identity)
     approval = ledger.account_approval()
-    expiry = datetime.fromisoformat(account_expiry(approval["expires_at"]))
-    approved = datetime.fromisoformat(approval["approved_at"])
-    if (approval["purpose"] != _PURPOSE or approved.utcoffset() is None
-            or approved > datetime.now(UTC) or approved >= expiry):
-        raise ValueError("Invalid independent synthetic forward drill account approval")
+    _verify_approval(approval)
     return ledger, approval
 
 
@@ -87,19 +101,25 @@ def record_forward_drill_timing(
         ledger.record_synthetic_forward_timing(
             approval, advance_id=advance_id, calendar=calendar, session=session, source_version=source_version,
             required=required, observations=observations, scheduled_phase=scheduled_phase, job_at=job_at,
-            checkpoint=checkpoint,
+            checkpoint=lambda: _check_approval(approval, checkpoint),
         )
         return _summary(ledger, approval)
 
 
 def read_forward_drill(roots, release_id, candidate_id, *, account_id, action="report"):
-    ledger, approval = _load(roots, release_id, candidate_id, account_id)
-    if action == "pause":
-        ledger.set_paused(True)
-    elif action == "resume":
-        ledger.set_paused(False)
-    elif action == "step":
-        raise ValueError("Independent synthetic forward drill Data authority and timing path not enabled; no market read")
-    elif action != "report":
-        raise ValueError("Unknown synthetic forward drill account action")
-    return _summary(ledger, approval)
+    with open_shadow_release_lease(roots, release_id, candidate_id) as (_, _, _, checkpoint):
+        ledger, approval = _load(roots, release_id, candidate_id, account_id)
+
+        def final_check():
+            _check_approval(approval, checkpoint)
+
+        if action in ("pause", "resume"):
+            ledger.set_forward_drill_paused(action == "pause", approval=approval, checkpoint=final_check)
+        elif action == "step":
+            raise ValueError("Independent synthetic forward drill Data authority and timing path not enabled; no market read")
+        elif action != "report":
+            raise ValueError("Unknown synthetic forward drill account action")
+        result = _summary(ledger, approval)
+        if action == "report":
+            final_check()
+        return result

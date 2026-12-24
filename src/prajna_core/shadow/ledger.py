@@ -6,6 +6,7 @@ import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
+from datetime import datetime
 
 from prajna_core.contracts.schema import canonical_json, digest
 
@@ -236,6 +237,12 @@ class ShadowLedger:
                 calendar=calendar, session=session, source_version=source_version, required=required,
                 observations=observations, scheduled_phase=scheduled_phase, job_at=job_at, prior_status=prior,
             )
+            # Only an exact historical advance ID may be replayed after a
+            # later job. In particular, a recovery-only job cannot be followed
+            # by a newly backdated decision from the previous trading day.
+            if any(datetime.fromisoformat(result["job_at"]) < datetime.fromisoformat(row["result"]["job_at"])
+                   for row in attempts):
+                raise ValueError("Synthetic forward timing job clock regressed")
             if (result["scope"] != "synthetic_forward_timing_rehearsal_v1" or result["data_kind"] != "synthetic"
                     or any(result[key] is not False for key in ("actual_forward", "authority_granted",
                                                                "opening_eligibility_verified"))):
@@ -333,6 +340,21 @@ class ShadowLedger:
         with self.open() as db, db:
             db.execute("INSERT INTO control VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET paused=excluded.paused",
                        (int(paused),))
+        return paused
+
+    def set_forward_drill_paused(self, paused, *, approval, checkpoint):
+        """Apply a drill control only under the same live account approval and release lease."""
+        if not self._forward_drill or not isinstance(paused, bool):
+            raise ValueError("Expected a boolean synthetic forward drill pause state")
+        with self.open() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (
+                digest([self.identity, approval]), canonical_json(approval)
+            ):
+                raise ValueError("Forward drill control differs from immutable account approval")
+            db.execute("INSERT INTO control VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET paused=excluded.paused",
+                       (int(paused),))
+            checkpoint()
         return paused
 
     def days(self):

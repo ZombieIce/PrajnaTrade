@@ -169,6 +169,9 @@ def test_synthetic_timing_journal_derives_missed_and_never_rebooks(tmp_path):
     assert retry["decision_status"] == "missed" and retry["prior_status"] == "missed"
     recovered = request("recovery", "recovery_0830", f"{next_day}T08:30:00+08:00", "15:30")
     assert recovered["decision_status"] == "recovery_only" and not recovered["may_compute_decision"]
+    # The original historical result remains idempotent even after a later
+    # recovery; only a new ID can be refused as backdated.
+    assert request("primary", "primary_18", f"{day}T18:00:00+08:00", "15:32") == late
     assert len(ledger.forward_timing_attempts(approval)) == 3
     assert not ledger.days()[0]
     assert all(not row["result"]["actual_forward"] for row in ledger.forward_timing_attempts(approval))
@@ -211,3 +214,112 @@ def test_timely_fixture_assessment_is_not_economic_authority_and_rolls_back(tmp_
         with pytest.raises(sqlite3.IntegrityError, match="Immutable synthetic forward timing"):
             db.execute("INSERT OR REPLACE INTO forward_timing_attempts VALUES (1,?,?,?)", ("timely", "bad", "{}"))
     assert len(ledger.forward_timing_attempts(approval)) == 1
+
+
+@pytest.mark.parametrize("recovery_time", ["08:30", "09:45"])
+def test_recovery_first_cannot_backdate_a_new_timing_attempt(tmp_path, recovery_time):
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    ledger = ShadowLedger.for_forward_drill(tmp_path, {
+        "strategy_id": "invented", "account_id": "clock", "scope": "named_synthetic_forward_drill_account_v1",
+        "data_kind": "synthetic", "mode": "forward_drill"}, create=True)
+    approval = ledger.record_account_approval({"id": "fixture"})
+    day, next_day, source, key = "2030-02-01", "2030-02-04", "1" * 64, "510300/etf_close"
+
+    def request(advance_id, phase, job):
+        return ledger.record_synthetic_forward_timing(
+            approval, advance_id=advance_id, calendar=[day, next_day], session=day,
+            source_version=source, required=[key], observations={key: {
+                "source_version": source, "packet_digest": "2" * 64, "fact_digest": "3" * 64,
+                "receipt_digest": "4" * 64, "query_digest": "5" * 64,
+                "effective_at": f"{day}T15:00:00+08:00", "received_at": f"{day}T15:29:00+08:00",
+                "queryable_observed_by": f"{day}T15:30:00+08:00",
+            }}, scheduled_phase=phase, job_at=datetime.fromisoformat(job), checkpoint=lambda: None,
+        )
+    recovery = request("recovery", "recovery_0830", f"{next_day}T{recovery_time}:00+08:00")
+    assert recovery["decision_status"] == "recovery_only" and recovery["may_compute_decision"] is False
+    assert recovery["recovery_late"] is (recovery_time == "09:45")
+    for phase, hour in (("primary_18", "18:00"), ("recheck_21", "21:00")):
+        with pytest.raises(ValueError, match="clock.*regressed"):
+            request("backdated-" + phase, phase, f"{day}T{hour}:00+08:00")
+    assert request("recovery", "recovery_0830", f"{next_day}T{recovery_time}:00+08:00") == recovery
+    assert len(ledger.forward_timing_attempts(approval)) == 1 and not ledger.days()[0]
+
+
+@pytest.mark.parametrize("stage", ["final_lease_check", "waiting_for_transaction"])
+def test_forward_drill_account_expiry_during_final_lease_check_rolls_back(tmp_path, monkeypatch, stage):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing, contextmanager
+    from threading import Event
+
+    from prajna_core.shadow import forward_drill, named_account_state
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    workspace = workspace_roots(tmp_path)
+    now = datetime.now(UTC)
+    deadline = now + timedelta(seconds=20)
+    clock = [now]
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(named_account_state, "datetime", FixtureClock)
+    monkeypatch.setattr(forward_drill, "datetime", FixtureClock)
+    identity = {"strategy_id": "invented", "account_id": "clock", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill"}
+    identity["cost_rules"] = {"initial_cash": 100_000}
+    monkeypatch.setattr(forward_drill, "_identity", lambda *_: identity)
+    ledger = ShadowLedger.for_forward_drill(workspace.data, identity, create=True)
+    approval = ledger.record_account_approval({
+        "id": "fixture", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+        "approved_at": (now - timedelta(seconds=20)).isoformat(), "expires_at": deadline.isoformat(),
+    })
+
+    @contextmanager
+    def fixture_lease(*_):
+        def checkpoint():
+            # Governance check itself may take time; expiry must be checked
+            # again after the last live authority check and before COMMIT.
+            if stage == "final_lease_check":
+                clock[0] = deadline
+        yield None, None, None, checkpoint
+
+    monkeypatch.setattr(forward_drill, "open_shadow_release_lease", fixture_lease)
+
+    def record():
+        return forward_drill.record_forward_drill_timing(
+            workspace, R, C, account_id="clock", advance_id="recovery", calendar=["2030-02-01", "2030-02-04"],
+            session="2030-02-01", source_version="1" * 64, required=["invented"], observations={},
+            scheduled_phase="recovery_0830", job_at=datetime.fromisoformat("2030-02-04T08:30:00+08:00"),
+        )
+
+    if stage == "waiting_for_transaction":
+        reached_writer = Event()
+        original_open = ShadowLedger.open
+
+        @contextmanager
+        def observed_open(self):
+            # _load passed before the worker reached the real SQLite writer.
+            reached_writer.set()
+            with original_open(self) as db:
+                yield db
+
+        monkeypatch.setattr(ShadowLedger, "open", observed_open)
+        with ThreadPoolExecutor(max_workers=1) as worker, closing(sqlite3.connect(ledger.path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            try:
+                future = worker.submit(record)
+                assert reached_writer.wait(timeout=5)
+                assert not future.done()
+                clock[0] = deadline
+            finally:
+                lock.rollback()
+            with pytest.raises(ValueError, match="Account approval expired"):
+                future.result(timeout=10)
+    else:
+        with pytest.raises(ValueError, match="Account approval expired"):
+            record()
+    assert ledger.forward_timing_attempts(approval) == [] and ledger.days()[0] == []
