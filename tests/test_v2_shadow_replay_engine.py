@@ -93,11 +93,22 @@ def test_native_shadow_prefix_and_continuous_month_boundary_match():
         before, changed = prefix[1]["accounts"][role], prefix[2]["accounts"][role]
         assert changed["equity"]["shares"][symbol] == before["equity"]["shares"][symbol] * 2
         assert not changed["fills"]
-    for role in ("candidate", "benchmark"):
-        assert prefix[3]["accounts"][role]["signal"]["purpose"] == "monthly"
-        assert prefix[4]["accounts"][role]["attempt"]["signal_date"] == DAYS[3]
-        assert symbol in prefix[4]["accounts"][role]["attempt"]["expired"]
-        assert prefix[4]["accounts"][role]["signal"] is not None
-        assert prefix[5]["accounts"][role]["attempt"] is not None
+    # The fixed strategy schedules monthly but emits the generic rebalance
+    # intent; the equal-weight benchmark uses its own monthly intent.
+    for role, purpose in (("candidate", "rebalance"), ("benchmark", "monthly")):
+        assert prefix[2]["accounts"][role]["signal"] is None
+        month_signal = prefix[3]["accounts"][role]["signal"]
+        assert month_signal["purpose"] == purpose
+        assert month_signal["decision_date"] == DAYS[3] == "2026-02-02"
+        assert month_signal["execution_date"] is None
+        attempt = prefix[4]["accounts"][role]["attempt"]
+        assert attempt["signal_date"] == DAYS[3] and attempt["date"] == DAYS[4]
+        assert attempt["purpose"] == purpose
+        assert symbol in attempt["expired"]
+        retry = prefix[4]["accounts"][role]["signal"]
+        assert retry["decision_date"] == DAYS[4] and retry["purpose"] == purpose
+        next_attempt = prefix[5]["accounts"][role]["attempt"]
+        assert next_attempt["signal_date"] == DAYS[4] and next_attempt["date"] == DAYS[5]
+        assert next_attempt["purpose"] == purpose
     assert prefix[3]["accounts"]["buy_hold"]["signal"] is None
     assert prefix[4]["accounts"]["buy_hold"]["attempt"] is None
