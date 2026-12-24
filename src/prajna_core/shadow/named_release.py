@@ -8,7 +8,7 @@ def _resolve(roots, release_id):
     try:
         # #417 is the sole authority. There is deliberately no fallback to the
         # observed two-book path, Discovery eligibility flags or caller JSON.
-        from prajna_core.governance.named_etf import verified_named_release
+        from prajna_core.governance.named_validation import verified_named_release
     except ImportError as error:
         raise ValueError("Named ETF admission verification is not installed; no Shadow account authorized") from error
     return verified_named_release(roots, release_id)
