@@ -1,7 +1,6 @@
 """Evidence for an installed research runtime, not an execution authorization."""
 
 import csv
-import os
 import sys
 from base64 import urlsafe_b64encode
 from hashlib import file_digest, sha256
@@ -102,43 +101,10 @@ def validation_runtime_pin(roots, data_kind):
     state = read_workspace_state(roots.root)
     if Path(sys.prefix).resolve() != roots.environment.resolve():
         raise ValueError("Run ETF Validation from this workspace's pinned installation")
-    if data_kind not in {"real", "synthetic"}:
-        raise ValueError("Unknown runtime provenance")
+    if data_kind != "synthetic":
+        raise ValueError("Real Validation execution evidence is not supported until installed import provenance is verified")
     verified_discovery_entry(roots, state)
-    if data_kind == "real":
-        _verify_current_process()
     return {
         "runtime_sha256": _installed_runtime_digest(roots, synthetic=data_kind == "synthetic"),
         "revision": state["revision"], "workspace_ref": owner_workspace_reference(roots),
     }
-
-
-def _verify_current_process():
-    """Refuse unmeasured real startup paths; synthetic audits are never substitutes."""
-    if not sys.flags.isolated or "sitecustomize" in sys.modules or "usercustomize" in sys.modules:
-        raise ValueError("Real evidence requires the isolated installed operator, without custom startup hooks")
-    # Python may import a valid-looking pre-existing .pyc even with -B.
-    # Require the dedicated operator launch to point all cache lookups at a
-    # path that does not exist, with bytecode writes disabled.
-    if (not sys.dont_write_bytecode or sys.pycache_prefix is None
-            or os.path.lexists(sys.pycache_prefix)):
-        raise ValueError("Real evidence requires a fresh unused bytecode prefix and disabled cache writes")
-    prefix = Path(sys.prefix).resolve()
-    standard = Path(get_path("stdlib")).resolve()
-    site_paths = {Path(get_path(key)).resolve() for key in ("purelib", "platlib")}
-    for path in site_paths:
-        for pth in path.glob("*.pth"):
-            if any(line.strip() and not line.lstrip().startswith("#") for line in pth.read_text().splitlines()):
-                raise ValueError("Unverified startup path or executable hook")
-    allowed = (*site_paths, standard)
-    for name, module in tuple(sys.modules.items()):
-        origin = getattr(module, "__file__", None)
-        if origin and name != "__main__":
-            location = Path(origin).resolve()
-            if not location.is_relative_to(prefix) and not any(location.is_relative_to(path) for path in allowed):
-                raise ValueError("Unexpected imported module outside the pinned installation")
-    for item in sys.path:
-        location = Path(item).resolve()
-        if not any(location.is_relative_to(path) for path in allowed) and not (
-                location.suffix == ".zip" and location.parent == standard.parent and not location.exists()):
-            raise ValueError("Unexpected real operator import path")

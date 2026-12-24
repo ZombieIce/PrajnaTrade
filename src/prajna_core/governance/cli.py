@@ -106,12 +106,23 @@ def main(argv=None):
                               acknowledge_overlap=args.acknowledge_overlap)
         elif args.command == "report":
             result = store.report(args.receipt)
+            if result["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+                from .named_validation import read_named_report
+
+                result = read_named_report(roots, store, args.receipt)
         else:
             if args.command == "admit":
-                release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
-                                      approved_by=args.approved_by, confirm=args.confirm)
+                bundle = store.bundle(args.candidate)
+                if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+                    from .named_validation import admit_named
+
+                    release = admit_named(roots, store, args.candidate, args.receipt, admission_id=args.admission_id,
+                                          approved_by=args.approved_by, confirm=args.confirm)
+                else:
+                    release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
+                                          approved_by=args.approved_by, confirm=args.confirm)
             else:
-                release = store.release(args.release)
+                release = store.release_record(args.release)
                 bundle = store.bundle(release.candidate_digest)
                 if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
                     from .named_validation import verified_named_release

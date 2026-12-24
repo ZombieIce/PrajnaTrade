@@ -203,6 +203,8 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
         return (_split_advisory(schedule) if split else schedule), None
     if schedule["status"] != "planned":
         raise TrialError("No authorized research plan")
+    if getattr(args, "validation_evidence", False) and schedule["data_kind"] != "synthetic":
+        raise TrialError("Real Validation execution proof is not enabled; preserve the original Discovery run")
     symbols = sorted(schedule["selection"]["symbols"])
     directory = strategies_root(roots.strategies) / args.strategy
     if directory.is_symlink():

@@ -151,9 +151,23 @@ class ObservedStore:
     def history(self, identity):
         bundle = self.bundle(identity)
         summary = frozen_summary(bundle)
+        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
         with closing(self.connect()) as db:
             uses = list(self._uses(db, summary))
-        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if named and {"named_attempt_events", "named_revocations"} <= tables:
+                for use in uses:
+                    auth = use["authorization_id"]
+                    attempts = db.execute("SELECT attempt,state,occurred_at FROM named_attempt_events WHERE authorization_id=? ORDER BY event_id",
+                                          (auth,)).fetchall()
+                    use["attempt_events"] = [{"attempt": a, "state": s, "occurred_at": t} for a, s, t in attempts]
+                    revoked = db.execute("SELECT revoked_at FROM named_revocations WHERE authorization_id=?", (auth,)).fetchone()
+                    if revoked:
+                        use["authorization_revoked_at"] = revoked[0]
+                        if use["status"] == "reserved":
+                            use["status"] = "revoked"
+                    elif attempts and use["status"] == "reserved":
+                        use["status"] = attempts[-1][1]
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
@@ -161,12 +175,19 @@ class ObservedStore:
             **({"use_history": {"status": "unknown", "known_record_count": len(uses)}} if named else {}),
         }
 
-    def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
+    def reserve(self, bundle, authorization_id, *, acknowledge_overlap, named_roots=None):
         """Check exposure and reserve atomically. A retry keeps its original position and warnings."""
         summary = frozen_summary(bundle)
         identity = summary["candidate_digest"]
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+            if named:
+                from .named_authority import NamedValidationAuthority, check_record
+
+                if named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path:
+                    raise ValueError("Named reservation requires its checked operator workspace")
+                check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
             selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
                                   (authorization_id,)).fetchone()
             if selected and selected[0] != identity:
@@ -182,7 +203,8 @@ class ObservedStore:
             if warnings and not acknowledge_overlap:
                 return None, {
                     "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
-                    "candidate_digest": identity, "use_count": len(previous), "warnings": warnings,
+                    "candidate_digest": identity, "use_count": None if named else len(previous), "warnings": warnings,
+                    **({"known_record_count": len(previous), "history_status": "unknown"} if named else {}),
                     "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
                 }
             db.execute("INSERT INTO uses VALUES (?, ?, ?)",
@@ -255,28 +277,37 @@ class ObservedStore:
         }
         return StrategyRelease(release_id=digest(fields), **fields)
 
-    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+    def stage_admit(self, db, identity, receipt, *, admission_id, approved_by, confirm):
+        """Stage immutable operator consent; named users must keep their checked source lease live."""
         if confirm is not True:
             raise ValueError("Explicit human approval required: --confirm")
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("""
-                SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by FROM releases
-                WHERE candidate_digest = ? OR admission_id = ?
-            """, (identity, admission_id)).fetchone()
-            if row:
-                if row[1:] != (identity, receipt, admission_id, approved_by):
-                    raise ValueError("Candidate or admission ID is already bound to another approval")
-                if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
-                    raise ValueError("Revoked release cannot be re-admitted under the old identity")
-                return self.release(row[0])
-            now = datetime.now(UTC).isoformat()
-            release = self._release(identity, receipt, admission_id, approved_by, now)
-            db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
-                       (release.release_id, identity, receipt, admission_id, approved_by, now))
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""
+            SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at FROM releases
+            WHERE candidate_digest = ? OR admission_id = ?
+        """, (identity, admission_id)).fetchone()
+        if row:
+            if row[1:5] != (identity, receipt, admission_id, approved_by):
+                raise ValueError("Candidate or admission ID is already bound to another approval")
+            if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
+                raise ValueError("Revoked release cannot be re-admitted under the old identity")
+            release = self._release(*row[1:])
+            if release.release_id != row[0]:
+                raise ValueError("Invalid release identity")
             return release
+        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat())
+        db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
+                   (release.release_id, identity, receipt, admission_id, approved_by, release.admission_record["approved_at"]))
+        return release
 
-    def release(self, release_id) -> StrategyRelease:
+    def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
+        if self.bundle(identity)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            raise ValueError("Named Validation requires the dedicated checked admission entry")
+        with closing(self.connect()) as db, db:
+            return self.stage_admit(db, identity, receipt, admission_id=admission_id, approved_by=approved_by, confirm=confirm)
+
+    def release_record(self, release_id) -> StrategyRelease:
+        """Restore historical admission identity, not permission to start a named account."""
         sha256_text(release_id, "release_id")
         with closing(self.connect()) as db:
             row = db.execute("""
@@ -291,8 +322,14 @@ class ObservedStore:
         return release
 
 
+    def release(self, release_id) -> StrategyRelease:
+        release = self.release_record(release_id)
+        if self.bundle(release.candidate_digest)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            raise ValueError("Named release requires dedicated current verification")
+        return release
+
     def revoke_named_release(self, release_id):
-        release = self.release(release_id)
+        release = self.release_record(release_id)
         bundle = self.bundle(release.candidate_digest)
         if bundle["candidate"]["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1":
             raise ValueError("Expected a named Validation release")

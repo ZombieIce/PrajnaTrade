@@ -70,6 +70,9 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     from datetime import UTC, datetime, timedelta
 
     expiry = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
+    unconfirmed = console("prajna-validation", "authorize", *run, "--approved-by", "Synthetic fixture operator",
+                          "--expires-at", expiry, "--acknowledge-unknown", expect=2, allowed=set())
+    assert unconfirmed["status"] == "error"
     grant = console("prajna-validation", "authorize", *run, "--approved-by", "Synthetic fixture operator",
                     "--expires-at", expiry, "--confirm", "--acknowledge-unknown", allowed=set())
     assert grant["status"] == "authorized" and grant["data_kind"] == "synthetic"
@@ -95,6 +98,13 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     denied = console("prajna-validation", "revoke-authorization", "--authorization-id", "synthetic-attempt", allowed=set())
     assert denied["status"] == "revoked"
     assert console("prajna-validation", "run", *run, expect=2, allowed=set())["status"] == "error"
+    history = console("prajna-validation", "history", "--candidate", candidate["candidate_digest"], allowed=set())
+    assert history["use_count"] is None and len(history["uses"]) == 1
+    assert [event["state"] for event in history["uses"][0]["attempt_events"]] == ["started", "completed"]
+    assert history["uses"][0]["authorization_revoked_at"]
+    assert console("prajna-validation", "revoke-release", "--release", release["release_id"], allowed=set())["status"] == "revoked"
+    assert console("prajna-validation", "release", "--release", release["release_id"], expect=2, allowed=set())["status"] == "error"
+    assert console("prajna-validation", "admit", *approval, "--confirm", expect=2, allowed=set())["status"] == "error"
 
 
 @pytest.mark.parametrize("action", ["inspect", "freeze"])

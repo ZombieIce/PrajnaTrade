@@ -3,6 +3,7 @@
 import base64
 import fcntl
 import os
+import sqlite3
 from contextlib import contextmanager
 
 from prajna_core.contracts.schema import digest
@@ -13,7 +14,13 @@ from prajna_core.registry.packages import package_from_sources
 from prajna_core.registry.runner import RestrictedRunner
 from prajna_core.workspace.installed_runtime import validation_runtime_pin
 
-from .named_authority import NamedValidationAuthority, check_named_authority
+from .named_authority import (
+    NamedValidationAuthority,
+    begin_attempt,
+    check_named_authority,
+    record_attempt,
+    record_failure,
+)
 from .observed_freeze import frozen_summary
 
 
@@ -80,13 +87,22 @@ def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=Fa
     summary = frozen_summary(bundle)
     package = _package(roots, bundle)
     RestrictedRunner().check_available()
-    cached, usage = store.reserve(bundle, authorization_id, acknowledge_overlap=acknowledge_overlap)
+    cached, usage = store.reserve(bundle, authorization_id, acknowledge_overlap=acknowledge_overlap, named_roots=roots)
     if usage.get("status") == "warning":
         return usage
     if cached:
         check_named_authority(roots, authority, reserved=False)
         return store.report(cached)
     check_named_authority(roots, authority)
+    attempt = begin_attempt(roots, store, authority, bundle)
+    try:
+        return _replay(roots, store, authority, bundle, package, summary, usage, attempt)
+    except (ArithmeticError, LookupError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, sqlite3.Error):
+        record_failure(store, authority, attempt)
+        raise
+
+
+def _replay(roots, store, authority, bundle, package, summary, usage, attempt):
     from contextlib import ExitStack, closing
 
     from prajna_core.data.etf_personal_validation import read_personal_validation_projection
@@ -107,10 +123,12 @@ def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=Fa
         trial = run_validation_portfolio(projection, package, summary["parameters"], options=summary["cost_rules"],
                                          score_start=summary["scoring_sessions"][0], checkpoint=checkpoint,
                                          include_cash=rules["include_cash"])
-        report = _report(summary, projection, trial, authorization_id, usage)
+        report = _report(summary, projection, trial, authority.authorization_id, {**usage, "attempt": attempt})
         _package(roots, bundle)
         checkpoint()
-        return store.stage_publish(db, report)
+        result = store.stage_publish(db, report)
+        record_attempt(db, authority.authorization_id, attempt, report["status"])
+        return result
 
 
 def verified_named_release(roots, release_id):
@@ -122,7 +140,7 @@ def verified_named_release(roots, release_id):
     from .observed_store import ObservedStore
 
     store = ObservedStore(roots.data, read_only=True)
-    release = store.release(release_id)
+    release = store.release_record(release_id)
     bundle = store.bundle(release.candidate_digest)
     report = store.report(release.validation_receipt_id)
     summary = frozen_summary(bundle)
@@ -142,3 +160,46 @@ def verified_named_release(roots, release_id):
                 raise ValueError("Named release has been revoked")
         checkpoint()
     return release, bundle, report
+
+
+def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, confirm):
+    """Sign only under current source custody and exact installed runtime."""
+    from contextlib import ExitStack, closing
+
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+
+    if not confirm:
+        raise ValueError("Explicit human approval required: --confirm")
+    bundle = store.bundle(identity)
+    _package(roots, bundle)
+    ref = bundle["named_reference"]
+    parent = ref.get("parent")
+    options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
+    with ExitStack() as transaction:
+        db = transaction.enter_context(closing(store.connect()))
+        db.execute("PRAGMA cache_spill=OFF")
+        transaction.enter_context(db)
+        actual, checkpoint = transaction.enter_context(open_personal_validation_reference(
+            roots, ref["dataset_name"], version_id=ref["dataset_id"], **options))
+        if actual != ref:
+            raise ValueError("Named parent/source custody differs")
+        release = store.stage_admit(db, identity, receipt, admission_id=admission_id, approved_by=approved_by, confirm=confirm)
+        _package(roots, bundle)
+        checkpoint()
+        return release
+
+
+def read_named_report(roots, store, receipt):
+    """Read a previously saved report only in its current owner/source scope."""
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+
+    report = store.report(receipt)
+    bundle = store.bundle(report["candidate_digest"])
+    ref = bundle["named_reference"]
+    parent = ref.get("parent")
+    options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
+    with open_personal_validation_reference(roots, ref["dataset_name"], version_id=ref["dataset_id"], **options) as (actual, checkpoint):
+        if actual != ref:
+            raise ValueError("Named report source and original parent differ")
+        checkpoint()
+    return report
