@@ -1,4 +1,4 @@
-"""A trusted, append-only pair of simulated daily accounts per approved release and mode."""
+"""Append-only, atomic daily records for admitted releases or separate synthetic engineering fixtures."""
 
 import json
 import os
@@ -11,9 +11,22 @@ from prajna_core.contracts.schema import canonical_json, digest
 
 class ShadowLedger:
     def __init__(self, data, identity):
+        self._open_namespace(data, identity, "shadow_ledgers", identity["release_id"])
+
+    @classmethod
+    def for_rehearsal(cls, data, identity):
+        # Fixture journals deliberately have no release_id and never occupy the release-account namespace.
+        if identity.get("data_kind") != "synthetic" or "release_id" in identity:
+            raise ValueError("Expected an independent synthetic fixture journal, not a release")
+        ledger = cls.__new__(cls)
+        ledger._open_namespace(data, identity, "shadow_rehearsals", identity["fixture_key"])
+        return ledger
+
+    def _open_namespace(self, data, identity, namespace, key):
         self.identity = identity
+        self._rehearsal_controls = namespace == "shadow_rehearsals"
         directory = data.resolve(strict=True)
-        for name in ("shadow_ledgers", identity["strategy_id"], identity["release_id"], identity["mode"]):
+        for name in (namespace, identity["strategy_id"], key, identity["mode"]):
             if not name or "/" in name or name in (".", ".."):
                 raise ValueError("Invalid Shadow ledger identity")
             directory /= name
@@ -38,7 +51,27 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_erase BEFORE DELETE ON sessions
                 BEGIN SELECT RAISE(ABORT, 'Immutable Shadow day'); END;
             """)
+            if self._rehearsal_controls:
+                db.execute("""CREATE TABLE IF NOT EXISTS control (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), paused INTEGER NOT NULL CHECK (paused IN (0,1))
+                )""")
             yield db
+
+    def is_paused(self):
+        if not self._rehearsal_controls or not self.path.exists():
+            return False
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            return bool(db.execute("SELECT 1 FROM control WHERE singleton=1 AND paused=1").fetchone())
+
+    def set_paused(self, paused):
+        if not self._rehearsal_controls:
+            raise ValueError("Pause controls not installed for admitted accounts")
+        if not isinstance(paused, bool):
+            raise ValueError("Expected a boolean Shadow pause state")
+        with self.open() as db, db:
+            db.execute("INSERT INTO control VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET paused=excluded.paused",
+                       (int(paused),))
+        return paused
 
     def days(self):
         result = []
@@ -60,6 +93,8 @@ class ShadowLedger:
         fingerprint = digest([prior, row])
         with self.open() as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if self._rehearsal_controls and db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
+                raise ValueError("Shadow account is paused; no day committed")
             last = db.execute("SELECT day, fingerprint FROM sessions ORDER BY day DESC LIMIT 1").fetchone()
             if (last and row["date"] <= last[0]) or (last[1] if last else digest(self.identity)) != prior:
                 raise ValueError("Another Shadow update committed; retry from the current ledger")
