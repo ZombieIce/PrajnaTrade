@@ -1,12 +1,14 @@
 """Personal-mode unit gates; invented receipt/store only, no actual market or worker run."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from test_v2_factor_fixed import record_workspace
 
 from prajna_core.contracts.schema import digest
+from prajna_core.data import etf_personal_dataset
 from prajna_core.governance import named_etf, named_validation
 from prajna_core.governance.named_authority import (
     NamedValidationAuthority,
@@ -19,6 +21,7 @@ from prajna_core.governance.observed_store import ObservedStore
 from prajna_core.market.pit import observed_signal_clock
 from prajna_core.registry.portfolio import PORTFOLIO_DEFAULTS, create_portfolio_package
 from prajna_core.workspace import resolve_workspace
+from prajna_core.workspace.roots import read_workspace_state
 from prajna_core.workspace.setup import owner_workspace_reference
 
 
@@ -32,7 +35,7 @@ def fixture(tmp_path, monkeypatch):
     package = create_portfolio_package(roots.strategies, "allocation", ["511260", "518880"], template="fixed")
     params = package.normalized_parameters()
     warmup, days, reserved = ["2024-01-01"], ["2024-01-02", "2024-01-03"], ["2024-01-04", "2024-01-05"]
-    runtime = {"revision": "current-setup", "workspace_ref": owner, "managed_dependency_lock": "a" * 64,
+    runtime = {"revision": read_workspace_state(roots.root)["revision"], "workspace_ref": owner, "managed_dependency_lock": "a" * 64,
                "managed_project": "b" * 64, "managed_package_versions": "c" * 64,
                "execution_provenance": "current_managed_installation_only", "historical_runtime_status": "unknown"}
     # Unit fixture substitutes only the current normal installation check;
@@ -56,10 +59,29 @@ def fixture(tmp_path, monkeypatch):
         trial[account] = {"settled": True, "variant": variant, "equity_curve": [{"date": day, "nav": 1000.0} for day in days], "metrics": {}}
     reference = {"owner": owner, "data_kind": "synthetic", "symbols": trial["symbols"], "warmup": warmup,
                  "development": days, "validation": reserved, "cycle_id": "e" * 64, "build_id": "f" * 64,
-                 "frozen_id": "1" * 64, "dev_snapshot_id": "2" * 64}
+                 "frozen_id": "1" * 64, "dev_snapshot_id": "2" * 64,
+                 "scope": "personal_etf_validation_reference_v1", "dataset_name": "invented",
+                 "dataset_id": "2" * 64, "origin_cycle_id": "e" * 64}
+    # Substitute only the lower inventor source view. Keep the actual Data
+    # opener, exact reference verification, active scope and checkpoints real.
+    install_invented_reference(monkeypatch, roots, reference)
     proof = {"strategy_identity": trial["package"], "environment_lock": None, "runtime": runtime}
     bundle = named_etf._frozen_bundle(trial, package, reference, proof, personal_validation=True)
     return roots, package, trial, bundle
+
+
+def install_invented_reference(monkeypatch, roots, reference):
+    @contextmanager
+    def checked_views(actual_roots, versions):
+        assert actual_roots == roots and versions == {reference["dataset_name"]: reference["dataset_id"]}
+        yield {reference["dataset_name"]: SimpleNamespace(checkpoint=lambda: None)}
+
+    monkeypatch.setattr(etf_personal_dataset, "_personal_views", checked_views)
+    monkeypatch.setattr(etf_personal_dataset, "_validation_reference", lambda view: deepcopy(reference))
+
+
+def data_scope(roots, bundle):
+    return etf_personal_dataset.checked_personal_validation_reference(roots, bundle["named_reference"])
 
 
 def test_old_receipt_eligible_personally_never_back_signed(fixture):
@@ -103,7 +125,7 @@ def test_personal_grant_and_use_cannot_be_strict_or_counted_twice(fixture):
     assert grant["purpose"] == "personal_historical_validation" and grant["validation_mode"] == "personal_validation"
     assert store.history(identity)["use_count"] is None and store.history(identity)["uses"] == []
     for _ in range(2):
-        with closing(store.connect()) as db, db:
+        with data_scope(roots, bundle), closing(store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             _, usage = store.stage_reserve(db, bundle, "personal-use", acknowledge_overlap=True, named_roots=roots)
             assert usage["use_number"] == 1
@@ -120,7 +142,7 @@ def test_personal_grant_and_use_cannot_be_strict_or_counted_twice(fixture):
     assert report["formal_validation_eligible"] is report["shadow_eligible"] is report["independence_verified"] is False
     with pytest.raises(ValueError, match="dedicated reserved"):
         store.publish(report)
-    with closing(store.connect()) as db, db:
+    with data_scope(roots, bundle), closing(store.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         with pytest.raises(ValueError, match="explicit limitations"):
             store.stage_publish(db, {**report, "formal_validation_eligible": True}, named_roots=roots)
@@ -162,7 +184,7 @@ def test_personal_receipt_classification_uses_stored_reservation_not_caller(fixt
     grant_named(roots, store, identity, authorization, approved_by="Invented operator", confirm=True,
                 acknowledge_unknown=True, expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
                 personal_validation=True)
-    with closing(store.connect()) as db, db:
+    with data_scope(roots, bundle), closing(store.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
         store.stage_reserve(db, bundle, authorization, acknowledge_overlap=True, named_roots=roots)
     replay = deepcopy(trial)

@@ -4,9 +4,11 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from functools import cached_property
+from threading import get_ident
 from unicodedata import normalize
 
 from prajna_core.adapters import legacy_v1
@@ -933,14 +935,25 @@ class PersonalDatasetView:
         }
 
 
+_ACTIVE_PERSONAL_VIEWS = ContextVar("active_personal_dataset_views", default=False)
+
+
+def require_no_personal_dataset_lease():
+    """Reject lock-order inversion, not an authorization or source proof."""
+    if _ACTIVE_PERSONAL_VIEWS.get():
+        raise DatasetIntakeError("A personal dataset source lease is already active")
+
+
 @contextmanager
 def _personal_views(roots, versions):
+    require_no_personal_dataset_lease()
     for name in versions:
         _checked_anchor(roots, name)
     lake = market_lake(roots.data)
     with legacy_v1.writer_lock(lake), workspace_state_lock(roots):
         shared = shared_native_cycle_records(lake)
         live, views = [True], {}
+        token = _ACTIVE_PERSONAL_VIEWS.set(True)
         try:
             for name, version in versions.items():
                 owner = _checked_anchor(roots, name).owner
@@ -957,6 +970,7 @@ def _personal_views(roots, versions):
             yield views
         finally:
             live.clear()
+            _ACTIVE_PERSONAL_VIEWS.reset(token)
 
 
 @contextmanager
@@ -1017,8 +1031,51 @@ def _verify_validation_inheritance(child, parent, child_ref, parent_ref):
         raise DatasetIntakeError("ETF Validation child does not retain the original parent source objects")
 
 
+_ACTIVE_VALIDATION_REFERENCE = ContextVar("active_personal_validation_reference", default=None)
+# The context holds only an opaque, identity-keyed capability. No caller can
+# supply a tuple/callback or a freshly constructed object and become its issuer.
+# Only the checked Data opener below registers a capability, and it is removed
+# before leaving its actual source locks. Even a copied context cannot renew it.
+_ISSUED_VALIDATION_REFERENCES = {}
+
+
+def require_active_personal_validation_reference(roots, reference):
+    """Check the Data-owned, exact current reference without accepting a caller lease."""
+    capability = _ACTIVE_VALIDATION_REFERENCE.get()
+    active = _ISSUED_VALIDATION_REFERENCES.get(capability) if type(capability) is object else None
+    if (active is None or active[:2] != (roots, get_ident())
+            or active[2] != digest(reference)):
+        raise DatasetIntakeError("An exact active checked personal Validation reference is required")
+    active[3]()
+
+
 @contextmanager
-def _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id):
+def checked_personal_validation_reference(roots, reference, *, finalize=None):
+    """Reopen or reuse exact verified custody; writes finish under the owning source locks."""
+    if finalize is not None and not callable(finalize):
+        raise DatasetIntakeError("Expected a Validation transaction finalizer")
+    if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
+        if finalize is not None:
+            raise DatasetIntakeError("A Validation write requires its own source transaction")
+        require_active_personal_validation_reference(roots, reference)
+        yield
+        require_active_personal_validation_reference(roots, reference)
+        return
+    parent = reference.get("parent", {})
+    with _validation_views(roots, reference["dataset_name"], reference["dataset_id"],
+                           parent.get("dataset_name"), parent.get("dataset_id"),
+                           finalize=finalize) as (_, actual, _):
+        if actual != reference:
+            raise DatasetIntakeError("The frozen personal Validation reference differs from the current source")
+        require_active_personal_validation_reference(roots, reference)
+        yield
+        require_active_personal_validation_reference(roots, reference)
+
+
+@contextmanager
+def _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id, *, finalize=None):
+    if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
+        raise DatasetIntakeError("A personal dataset source lease is already active")
     name = normalize_personal_dataset_name(dataset_name)
     version = sha256_text(version_id, "exact ETF dataset version")
     if (parent_dataset_name is None) != (parent_version_id is None):
@@ -1051,8 +1108,30 @@ def _validation_views(roots, dataset_name, version_id, parent_dataset_name, pare
                 pinned.checkpoint()
 
         checkpoint()
-        yield view, reference, checkpoint
-        checkpoint()
+        # The source opener has already verified the exact original owner or
+        # its official predecessor lineage, source, cut and parent. Keep that
+        # origin distinct from the current installed workspace owner.
+        owner = owner_workspace_reference(roots)
+        thread = get_ident()
+        live = True
+
+        def current():
+            if not live or thread != get_ident() or owner_workspace_reference(roots) != owner:
+                raise DatasetIntakeError("The personal Validation reference is no longer open or current")
+            checkpoint()
+
+        capability = object()
+        _ISSUED_VALIDATION_REFERENCES[capability] = (roots, thread, digest(reference), current)
+        token = _ACTIVE_VALIDATION_REFERENCE.set(capability)
+        try:
+            yield view, reference, current
+            current()
+            if finalize is not None:
+                finalize()
+        finally:
+            live = False
+            del _ISSUED_VALIDATION_REFERENCES[capability]
+            _ACTIVE_VALIDATION_REFERENCE.reset(token)
 
 
 @contextmanager
@@ -1061,6 +1140,23 @@ def open_personal_validation_reference(roots, dataset_name, *, version_id,
     """Operator-only original freeze or verified strict child; no quote access."""
     with _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id) as (
             _, reference, checkpoint):
+        yield reference, checkpoint
+
+
+@contextmanager
+def open_personal_validation_reference_for_admission(roots, dataset_name, *, version_id, finalize,
+                                                     parent_dataset_name=None, parent_version_id=None):
+    """Real version admission only: finish its transaction after final checked source, under the same locks.
+
+    The finalizer is called only on a successful close, not a grant or source
+    assertion. No quote is read. Normal Validation reference calls are unchanged.
+    """
+    if not callable(finalize):
+        raise DatasetIntakeError("Expected an admission transaction finalizer")
+    with _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id,
+                           finalize=finalize) as (_, reference, checkpoint):
+        if reference["data_kind"] != "real":
+            raise DatasetIntakeError("Real version admission requires a real named source")
         yield reference, checkpoint
 
 
@@ -1130,7 +1226,7 @@ def _validation_projection(roots, view, reference, binding, checkpoint):
 
 
 @contextmanager
-def read_personal_validation_projection(roots, authority):
+def read_personal_validation_projection(roots, authority, *, finalize=None):
     """Reserved governance operator read; never called by the Discovery view.
 
     The governance owner verifies the actual active reservation and operator;
@@ -1139,28 +1235,32 @@ def read_personal_validation_projection(roots, authority):
     """
     from copy import deepcopy
 
-    from prajna_core.governance.named_authority import require_named_authority
+    from prajna_core.governance.named_authority_reader import reserved_named_binding
 
-    binding = deepcopy(require_named_authority(roots, authority))
+    # Route only using the immutable reserved candidate and grant. The
+    # actual Data lease and exact current source are checked before any payload.
+    binding = deepcopy(reserved_named_binding(roots, authority))
     if (binding.keys() != {"reference", "warmup", "validation", "candidate_digest", "authorization_id",
                            "operator", "mode", "data_kind"}
             or binding["mode"] not in ("ordinary", "personal_validation")
             or binding["data_kind"] not in ("real", "synthetic")
             or binding["mode"] == "ordinary" and binding["data_kind"] != "synthetic"):
         raise DatasetIntakeError("Only verified synthetic ordinary or personal ETF Validation authority is supported")
+    if finalize is not None and (binding["mode"] != "personal_validation" or not callable(finalize)):
+        raise DatasetIntakeError("Only personal Validation may finalize the operator report transaction")
     ref = binding["reference"]
     if ref["scope"] != "personal_etf_validation_reference_v1" or ref["data_kind"] != binding["data_kind"]:
         raise DatasetIntakeError("Validation authority differs from the verified ETF data reference")
     parent = ref.get("parent", {})
     with _validation_views(roots, ref["dataset_name"], ref["dataset_id"],
-                           parent.get("dataset_name"), parent.get("dataset_id")) as (view, reference, current):
+                           parent.get("dataset_name"), parent.get("dataset_id"), finalize=finalize) as (view, reference, _):
         if reference != ref:
             raise DatasetIntakeError("Validation authority differs from the current frozen ETF parent or child")
 
         def checkpoint():
-            if require_named_authority(roots, authority) != binding:
+            if reserved_named_binding(roots, authority) != binding:
                 raise DatasetIntakeError("ETF Validation authority changed or is no longer reserved")
-            current()
+            require_active_personal_validation_reference(roots, reference)
 
         checkpoint()
         projection = _validation_projection(roots, view, reference, binding, checkpoint)

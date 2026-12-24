@@ -1,10 +1,7 @@
 """Append-only operator records. No Validation payload belongs to a research run."""
 
 import json
-import os
-import sqlite3
-import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +9,11 @@ from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
 from .observed_freeze import frozen_summary
+from .observed_store_io import (
+    observed_store_path,
+    open_observed_store_connection,
+    read_frozen_bundle,
+)
 from .release_lock import named_release_guard
 
 
@@ -32,23 +34,29 @@ def _warnings(bundle, uses):
     return warnings
 
 
+@contextmanager
+def _personal_stage_write(db, *, personal):
+    """Do not leave a personal write staged when its final custody check fails."""
+    if not personal:
+        yield
+        return
+    if not db.in_transaction:
+        raise ValueError("Personal Validation stage requires its operator transaction")
+    db.execute("SAVEPOINT personal_validation_stage")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK TO personal_validation_stage")
+        raise
+    finally:
+        db.execute("RELEASE personal_validation_stage")
+
+
 class ObservedStore:
     def __init__(self, data: Path, *, read_only=False):
-        root = data.resolve(strict=True) / "trusted_store"
-        if any((parent / ".git").exists() for parent in (root, *root.parents)):
-            raise ValueError("Validation records must stay outside Git")
-        if not read_only:
-            root.mkdir(mode=0o700, exist_ok=True)
-        info = root.lstat()
-        if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700:
-            raise ValueError("Expected a direct private trusted_store; check prajna-setup verify")
-        self.path = root / "observed-validation.sqlite3"
-        if any(item.is_symlink() for item in root.glob(self.path.name + "*")):
-            raise ValueError("Unsafe Validation store link")
+        self.path = observed_store_path(data, read_only=read_only)
         self.read_only = read_only
         if read_only:
-            if not self.path.is_file():
-                raise ValueError("Named operator store unavailable")
             return
         with closing(self.connect()) as db:
             db.executescript("""
@@ -73,18 +81,18 @@ class ObservedStore:
                     receipt_id TEXT UNIQUE NOT NULL REFERENCES reports(receipt_id),
                     admission_id TEXT UNIQUE NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS personal_tracking_admissions (
+                    release_id TEXT PRIMARY KEY REFERENCES releases(release_id), policy TEXT NOT NULL
+                );
             """)
-            for table in ("frozen", "uses", "reports", "releases", "named_release_revocations"):
+            for table in ("frozen", "uses", "reports", "releases", "named_release_revocations", "personal_tracking_admissions"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
                                   BEGIN SELECT RAISE(ABORT, 'Immutable Validation record'); END;""")
 
     def connect(self):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30) if self.read_only else sqlite3.connect(self.path, timeout=30)
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("PRAGMA recursive_triggers = ON")
-        return db
+        return open_observed_store_connection(self.path, read_only=self.read_only)
 
     def stage_freeze(self, db, bundle):
         """Stage a checked candidate in the caller's transaction; never read a separate connection."""
@@ -110,16 +118,8 @@ class ObservedStore:
             return self.stage_freeze(db, bundle)
 
     def bundle(self, identity):
-        sha256_text(identity, "candidate_digest")
         with closing(self.connect()) as db:
-            row = db.execute("SELECT fingerprint, bundle FROM frozen WHERE candidate_digest = ?", (identity,)).fetchone()
-        if row is None:
-            raise ValueError("Unknown frozen candidate")
-        bundle = json.loads(row[1])
-        candidate = dict(bundle["candidate"])
-        if digest(bundle) != row[0] or candidate.pop("identity") != identity or digest(candidate) != identity:
-            raise ValueError("Frozen candidate failed its identity check")
-        return bundle
+            return read_frozen_bundle(db, identity)
 
     def _uses(self, db, summary):
         """Only the selected strategy's operator records; no market or report payloads."""
@@ -221,8 +221,12 @@ class ObservedStore:
             }
         if named:
             check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
-        db.execute("INSERT INTO uses VALUES (?, ?, ?)",
-                   (authorization_id, identity, datetime.now(UTC).isoformat()))
+        personal = named and summary["execution_rules"].get("validation_mode") == "personal_validation"
+        with _personal_stage_write(db, personal=personal):
+            db.execute("INSERT INTO uses VALUES (?, ?, ?)",
+                       (authorization_id, identity, datetime.now(UTC).isoformat()))
+            if personal:
+                check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
         return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
     @staticmethod
@@ -244,8 +248,9 @@ class ObservedStore:
     def stage_publish(self, db, report, *, named_roots=None):
         bundle = self._publishing_bundle(db, report)
         candidate = bundle["candidate"]
-        if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
-                and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+        personal = (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation")
+        if personal:
             from .named_grant_check import NamedValidationAuthority, check_record
 
             if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
@@ -259,12 +264,16 @@ class ObservedStore:
                          bundle, reserved=True)
         receipt = digest(report)
         authorization_id = report["authorization_id"]
-        db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
-                   (authorization_id, receipt, canonical_json(report)))
-        stored, payload = db.execute("SELECT receipt_id,payload FROM reports WHERE authorization_id=?",
-                                     (authorization_id,)).fetchone()
-        if stored != receipt or digest(json.loads(payload)) != receipt:
-            raise ValueError("Authorization already bound to different report")
+        with _personal_stage_write(db, personal=personal):
+            db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
+                       (authorization_id, receipt, canonical_json(report)))
+            stored, payload = db.execute("SELECT receipt_id,payload FROM reports WHERE authorization_id=?",
+                                         (authorization_id,)).fetchone()
+            if stored != receipt or digest(json.loads(payload)) != receipt:
+                raise ValueError("Authorization already bound to different report")
+            if personal:
+                check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], authorization_id),
+                             bundle, reserved=False)
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
         return {**report, key: receipt}
 
@@ -293,10 +302,11 @@ class ObservedStore:
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
         return {**report, key: receipt}
 
-    def _release(self, identity, receipt, admission_id, approved_by, approved_at):
+    def _release(self, identity, receipt, admission_id, approved_by, approved_at, *, tracking=None):
         """Reconstruct from immutable evidence, never from the currently installed strategy."""
         report = self.report(receipt)
-        summary = frozen_summary(self.bundle(identity))
+        bundle = self.bundle(identity)
+        summary = frozen_summary(bundle)
         if report["status"] != "completed" or any(
             report[key] != value for key, value in summary.items() if key != "status"
         ):
@@ -305,13 +315,23 @@ class ObservedStore:
         if summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
             from .named_grant_check import named_validation_profile
 
-            mode, kind, assessment = named_validation_profile(self.bundle(identity))
-            if (kind != "synthetic" or report.get("assessment_kind") != assessment
+            mode, kind, assessment = named_validation_profile(bundle)
+            if kind == "real":
+                from .named_tracking_policy import check_tracking_policy
+
+                check_tracking_policy(bundle, tracking, approved_at)
+                if (report.get("history_status") != "unknown" or report.get("historical_runtime_status") != "unknown"
+                        or report.get("use_count") is not None or type(report.get("known_record_count")) is not int
+                        or report["known_record_count"] < 1):
+                    raise ValueError("Real personal admission requires the exact report with unknown historical use")
+            if ((kind != "real" and tracking is not None) or report.get("assessment_kind") != assessment
                     or (mode == "personal_validation" and (report.get("independence_verified") is not False
                         or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
                     or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
-                raise ValueError("Named release requires the exact three-account synthetic rehearsal")
+                raise ValueError("Named release requires the exact three-account Validation assessment")
             names += ("buy_hold",)
+        elif tracking is not None:
+            raise ValueError("Personal tracking requires a named personal Validation candidate")
         for name in names:
             side = report[name]
             if len(names) == 3 and (side["variant"] != summary["execution_rules"]["account_roles"][name]["variant"]
@@ -326,6 +346,7 @@ class ObservedStore:
             "admission_record": {
                 "admission_id": text(admission_id, "admission_id"), "approved_by": text(approved_by, "approved_by"),
                 "approved_at": approved_at,
+                **({"personal_tracking_policy": tracking} if tracking is not None else {}),
             },
             "scope": summary["data_kind"], "data_kind": summary["data_kind"],
         }
@@ -363,6 +384,18 @@ class ObservedStore:
                    (release.release_id, identity, receipt, admission_id, approved_by, release.admission_record["approved_at"]))
         return release
 
+    def personal_tracking_release_artifact(self, identity, receipt, *, admission_id, approved_by, approved_at, policy):
+        """Construct and verify evidence only. This cannot persist or authorize a release."""
+        if policy is None:
+            raise ValueError("Real personal tracking requires independent admission policy")
+        return self._release(identity, receipt, admission_id, approved_by, approved_at, tracking=policy)
+
+    def _tracking_policy(self, db, release_id):
+        row = db.execute("SELECT policy FROM personal_tracking_admissions WHERE release_id=?", (release_id,)).fetchone()
+        if row is None:
+            raise ValueError("Real named release requires separate personal tracking admission")
+        return json.loads(row[0])
+
     def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
         if self.bundle(identity)["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
             raise ValueError("Named Validation requires the dedicated checked admission entry")
@@ -379,7 +412,13 @@ class ObservedStore:
             """, (release_id,)).fetchone()
         if row is None:
             raise ValueError("Unknown approved release")
-        release = self._release(*row)
+        bundle = self.bundle(row[0])
+        runtime = bundle["candidate"]["runtime_identity"]
+        tracking = None
+        if runtime["engine"] == "prajna-named-etf-validation-v1" and runtime["data_kind"] == "real":
+            with closing(self.connect()) as db:
+                tracking = self._tracking_policy(db, release_id)
+        release = self._release(*row, tracking=tracking)
         if release.release_id != release_id:
             raise ValueError("Invalid release identity")
         return release

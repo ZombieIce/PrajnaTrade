@@ -72,7 +72,7 @@ def _open_child(parent, name, *, create=False):
 
 
 @contextmanager
-def _namespace(roots, *, write=False):
+def _namespace(roots, *, write=False, namespace=_NAMESPACE):
     validate_market_roots(roots)
     owner = owner_workspace_reference(roots)
     data = open_existing_directory(roots.data)
@@ -80,7 +80,7 @@ def _namespace(roots, *, write=False):
         _require_private(data)
         trusted = _open_child(data, "trusted_store")
         try:
-            fd = _open_child(trusted, _NAMESPACE, create=write)
+            fd = _open_child(trusted, namespace, create=write)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
                 def identity(handle):
@@ -97,7 +97,7 @@ def _namespace(roots, *, write=False):
                     try:
                         actual_trusted = _open_child(actual, "trusted_store")
                         try:
-                            actual_store = _open_child(actual_trusted, _NAMESPACE)
+                            actual_store = _open_child(actual_trusted, namespace)
                             try:
                                 observed = tuple(identity(handle) for handle in (actual, actual_trusted, actual_store))
                             finally:
@@ -388,6 +388,323 @@ def read_personal_shadow_projection(roots, release_id, candidate_id, *, account_
             scope_checkpoint()
             # Independent copies, never a handle or original packet. The
             # caller owns ledger staging and its final pre-commit checkpoint.
+            yield deepcopy(projection), checkpoint, deepcopy(descriptor)
+        finally:
+            live.clear()
+
+
+# Forward rehearsal is an independent source and authority. Reuse the fixed
+# invented event producer/decoder, never the historical replay store or grant.
+_FORWARD_NAMESPACE = "etf-shadow-forward-drill"
+_FORWARD_PURPOSE = "synthetic_forward_drill_economic_rehearsal"
+_FORWARD_REFS = {
+    "shadow-forward-drill-timely-v1": "79df48d8067ca6f88ebaf811ee721af0ea9c14627e97da30647d6dcc3187c7c5",
+    "shadow-forward-drill-halt-v1": "b67d698058502bb2374f19d2fdf150c57724bb6b8f69c569cbb604afa13f6635",
+    "shadow-forward-drill-late-query-v1": "34a5a475b8f582d2f14614167edd99fc8babf91c703ba7437fff7d94540575f7",
+    "shadow-forward-drill-missing-query-v1": "a864a82c38398ba096c1f030d7641d69588dab3e51253d33114a9bb505170356",
+    "shadow-forward-drill-late-receipt-v1": "36b4b7ecd3ff239b66a662da1e0a0ca57c03e1e0eac92c6c1ec6f9b6fe22ba5e",
+}
+
+
+def _forward_account_state(roots, release_id, candidate_id, account_id):
+    try:
+        from prajna_core.shadow.forward_drill_state import verified_forward_drill_state
+    except ImportError as exc:
+        raise ValueError("No independent current synthetic forward drill account verifier") from exc
+    return verified_forward_drill_state(roots, release_id, candidate_id, account_id=account_id)
+
+
+def _forward_data_grant(roots, release_id, candidate_id, account_id, data_authorization_id):
+    try:
+        from prajna_core.shadow.named_data_grant_check import require_named_forward_drill_data_grant
+    except ImportError as exc:
+        raise ValueError("No independent synthetic forward drill Data grant verifier") from exc
+    return require_named_forward_drill_data_grant(roots, release_id, candidate_id, account_id=account_id,
+                                                  data_authorization_id=data_authorization_id)
+
+
+def _forward_metadata(recipe):
+    if recipe not in _FORWARD_REFS:
+        raise ValueError("Unknown fixed synthetic forward drill source recipe")
+    inner = recipe.replace("shadow-forward-drill-", "shadow-replay-")
+    return {**fixture_metadata(inner), "scope": "synthetic_shadow_forward_drill_source_v1", "mode": "forward_drill",
+            "purpose": _FORWARD_PURPOSE, "recipe": recipe, "fixture_recipe": inner, "actual_forward": False}
+
+
+def _forward_packet(metadata, day):
+    return {"scope": "synthetic_shadow_forward_drill_day_v1", "data_kind": "synthetic", "mode": "forward_drill",
+            "recipe": metadata["recipe"], "packet": fixture_packet(metadata["fixture_recipe"], day)}
+
+
+def _forward_binding(state, owner):
+    identity, approval, _, _ = state
+    if (identity["scope"] != "named_synthetic_forward_drill_account_v1" or identity["mode"] != "forward_drill"
+            or identity["data_kind"] != "synthetic" or identity.get("validation_mode") != "personal_validation"
+            or approval["purpose"] != "synthetic_forward_drill_account_only"):
+        raise ValueError("Expected an independently approved synthetic forward drill account")
+    expiry = datetime.fromisoformat(approval["expires_at"])
+    if expiry.utcoffset() is None or expiry <= datetime.now(UTC):
+        raise ValueError("Synthetic forward drill account approval expired")
+    return {**{key: identity[key] for key in ("account_id", "release_id", "candidate_digest", "validation_receipt_id")},
+            "account_approval_id": approval["id"], "account_identity_digest": digest(identity),
+            "account_approval_digest": digest(approval), "workspace_ref": owner, "owner_uid": os.geteuid()}
+
+
+def _forward_state(roots, release_id, candidate_id, account_id):
+    state = deepcopy(_forward_account_state(roots, release_id, candidate_id, account_id))
+    binding = _forward_binding(state, owner_workspace_reference(roots))
+    if (binding["account_id"], binding["release_id"], binding["candidate_digest"]) != (account_id, release_id, candidate_id):
+        raise ValueError("Synthetic forward drill authority differs from requested account or release")
+    for key in ("release_id", "candidate_digest", "validation_receipt_id"):
+        sha256_text(binding[key], key)
+    sha256_text(state[3], "synthetic forward drill account head")
+    return state
+
+
+def _forward_prefix(metadata, state):
+    from prajna_core.contracts.schema import session
+
+    identity, _, committed_dates, _ = state
+    calendar, members = metadata["calendar"], metadata["symbols"]
+    roles = identity["account_roles"]
+    if (identity["clock"] != metadata["clock"] or set(roles) != {"candidate", "benchmark", "buy_hold"}
+            or roles["candidate"]["members"] != members
+            or roles["benchmark"]["members"] not in (members, [*members, "CASH"])
+            or roles["buy_hold"]["members"] != roles["benchmark"]["members"]):
+        raise ValueError("Expected exact independently observed forward drill fields, clock and admitted basket")
+    validation = list(identity["validation_scoring_sessions"])
+    if (not validation or validation != sorted(set(validation))
+            or any(session(day, "original Validation session") != day for day in validation)
+            or validation[-1] >= calendar[0]):
+        raise ValueError("Independent forward drill must follow the complete original Validation window")
+    count = identity["warmup_sessions"]
+    if type(count) is not int or not 0 <= count < len(calendar):
+        raise ValueError("Independent forward drill has insufficient original strategy warmup")
+    warmup, scoring = calendar[:count], calendar[count:]
+    previous = list(committed_dates)
+    if len(previous) >= len(scoring) or previous != scoring[:len(previous)]:
+        raise ValueError("Expected the exact next independent synthetic forward drill session")
+    return warmup, scoring[:len(previous) + 1]
+
+
+def _forward_manifest(fd, key, owner, state=None, *, allow_withdrawn=False):
+    if not allow_withdrawn and _exists(fd, _withdrawal(key)):
+        raise ValueError("Independent synthetic forward drill source withdrawn")
+    source = _read(fd, _source_name(key))
+    if (digest(source) != key or set(source) != {"scope", "binding", "metadata", "day_refs"}
+            or source["scope"] != "named_shadow_forward_drill_source_v1"
+            or source["binding"]["workspace_ref"] != owner or source["binding"]["owner_uid"] != os.geteuid()
+            or source["metadata"] != _forward_metadata(source["metadata"]["recipe"])
+            or set(source["day_refs"]) != set(source["metadata"]["calendar"])
+            or digest(source["day_refs"]) != _FORWARD_REFS[source["metadata"]["recipe"]]):
+        raise ValueError("Independent forward drill source digest, owner or exact fixed observation scope changed")
+    if state is not None and source["binding"] != _forward_binding(state, owner):
+        raise ValueError("Independent forward drill source belongs to another approved account")
+    os.fsync(fd)
+    return source
+
+
+def _forward_reference(source, key, state):
+    metadata, binding = source["metadata"], source["binding"]
+    _forward_prefix(metadata, state)
+    return {"scope": "named_shadow_forward_drill_source_reference_v1", "purpose": _FORWARD_PURPOSE,
+            "data_kind": "synthetic", "mode": "forward_drill", "source_digest": key,
+            "source_metadata_digest": digest(metadata), "warmup_sessions": state[0]["warmup_sessions"],
+            "calendar": list(metadata["calendar"]), "symbols": list(metadata["symbols"]),
+            **{k: binding[k] for k in ("account_id", "account_approval_id", "release_id", "candidate_digest",
+                                      "validation_receipt_id", "workspace_ref", "owner_uid")}}
+
+
+def _check_forward_grant(grant, reference, authorization_id, approval):
+    from prajna_core.contracts.schema import text
+
+    expected = {k: v for k, v in reference.items() if k not in ("scope", "symbols")}
+    expected.update(scope="named_shadow_forward_drill_data_grant_v1", data_authorization_id=authorization_id)
+    if (set(grant) != set(expected) | {"approved_by", "approved_at", "expires_at"}
+            or any(grant.get(k) != v for k, v in expected.items())):
+        raise ValueError("Independent forward drill Data grant differs from its exact source and account")
+    text(grant["approved_by"], "independent forward drill Data approver")
+    text(authorization_id, "independent forward drill Data authorization")
+    approved, expires = (datetime.fromisoformat(grant[k]) for k in ("approved_at", "expires_at"))
+    if (approved.utcoffset() is None or expires.utcoffset() is None or not approved <= datetime.now(UTC) < expires
+            or expires > datetime.fromisoformat(approval["expires_at"])):
+        raise ValueError("Independent forward drill Data approval expired or invalid")
+
+
+def _forward_row(metadata, day, envelope, key, source_version):
+    from prajna_core.data.etf_shadow_forward_timing import classify_synthetic_forward_timing
+
+    if (digest(envelope) != key or set(envelope) != {"scope", "data_kind", "mode", "recipe", "packet"}
+            or envelope["scope"] != "synthetic_shadow_forward_drill_day_v1" or envelope["data_kind"] != "synthetic"
+            or envelope["mode"] != "forward_drill" or envelope["recipe"] != metadata["recipe"]):
+        raise ValueError("Wrong independent synthetic forward drill day")
+    packet = envelope["packet"]
+    row = verify_fixture_day(fixture_metadata(metadata["fixture_recipe"]), day, packet, digest(packet))
+    events = packet["events"]
+    facts = {(event["symbol"], event["field"]): event for event in events if event["kind"] == "fact"}
+    received = {event["fact_id"]: event for event in events if event["kind"] == "receipt"}
+    queried = {event["fact_id"]: event for event in events if event["kind"] == "query"}
+    states = {(item["symbol"], item["field"]): item["status"] for item in row["timing"]}
+    required, observations, opening = [], {}, {}
+    for symbol in metadata["symbols"]:
+        status = facts.get((symbol, "suspended"))
+        status_proven = states.get((symbol, "suspended")) == "timely"
+        halted = status_proven and status["value"] is True
+        opening[symbol] = ("confirmed_halt" if halted else "opening_observed" if status_proven
+                           and states.get((symbol, "etf_open")) == "timely" else "opening_unproven")
+        for field in metadata["fields"]:
+            if halted and field != "suspended":
+                continue
+            field_id = f"{symbol}/{field}"
+            required.append(field_id)
+            if fact := facts.get((symbol, field)):
+                receipt, query = received.get(fact["id"]), queried.get(fact["id"])
+                observations[field_id] = {"source_version": source_version, "packet_digest": key, "fact_digest": fact["id"],
+                                          "effective_at": fact["observed_at"], "receipt_digest": receipt["id"] if receipt else None,
+                                          "received_at": receipt["observed_at"] if receipt else None,
+                                          "query_digest": query["id"] if query else None,
+                                          "queryable_observed_by": query["observed_at"] if query else None}
+    timing = classify_synthetic_forward_timing(calendar=metadata["calendar"], session=day, source_version=source_version,
+                                               required=required, observations=observations, scheduled_phase="primary_18",
+                                               job_at=datetime.fromisoformat(row["job_at"]))
+    opening_verified = "opening_unproven" not in opening.values()
+    ready = row["status"] == "ready" and timing["status"] == "ready" and opening_verified
+    if not ready:
+        row.update(status="hold", observations=[], gaps=[])
+        if not row["reasons"]:
+            row["reasons"] = ["independent_forward_drill_timing_unproven"]
+    proof = {"cutoff": row["cutoff"], "job_at": row["job_at"], "data_mode": "synthetic_forward_drill",
+             "actual_forward": False, "input_status": row["timing"], "receipt_digest": key,
+             "opening_eligibility_verified": opening_verified, "opening_status": opening, "classification": timing}
+    return row, proof
+
+
+def prepare_shadow_forward_drill_fixture(roots, release_id, candidate_id, *, account_id, recipe, confirm):
+    """Prepare a fixed invented source in its own namespace; never issue a grant."""
+    if confirm is not True:
+        raise ValueError("Explicit synthetic forward drill source preparation requires confirm")
+    metadata = _forward_metadata(recipe)
+    state = _forward_state(roots, release_id, candidate_id, account_id)
+    _forward_prefix(metadata, state)
+    with _namespace(roots, write=True, namespace=_FORWARD_NAMESPACE) as (fd, owner, current):
+        binding = _forward_binding(state, owner)
+        refs = {}
+        for day in metadata["calendar"]:
+            current()
+            packet = _forward_packet(metadata, day)
+            key = digest(packet)
+            original = packet["packet"]
+            verify_fixture_day(fixture_metadata(metadata["fixture_recipe"]), day, original, digest(original))
+            _publish(fd, _day_name(key), packet)
+            refs[day] = key
+        if _forward_state(roots, release_id, candidate_id, account_id) != state:
+            raise ValueError("Synthetic forward drill account changed during source preparation")
+        current()
+        if digest(refs) != _FORWARD_REFS[recipe]:
+            raise ValueError("Prepared forward drill references differ from the exact fixed fixture")
+        source = {"scope": "named_shadow_forward_drill_source_v1", "binding": binding, "metadata": metadata, "day_refs": refs}
+        key = digest(source)
+        if _exists(fd, _withdrawal(key)):
+            raise ValueError("Withdrawn forward drill source cannot be republished")
+        _publish(fd, _source_name(key), source)
+        return _forward_reference(source, key, state)
+
+
+def inspect_shadow_forward_drill_source(roots, release_id, candidate_id, *, account_id, source_digest):
+    """Metadata only for the independent account/Data authority owner."""
+    state = _forward_state(roots, release_id, candidate_id, account_id)
+    with _namespace(roots, namespace=_FORWARD_NAMESPACE) as (fd, owner, current):
+        source = _forward_manifest(fd, source_digest, owner, state)
+        if _forward_state(roots, release_id, candidate_id, account_id) != state:
+            raise ValueError("Synthetic forward drill account changed during source inspection")
+        current()
+        return _forward_reference(source, source_digest, state)
+
+
+def withdraw_shadow_forward_drill_source(roots, source_digest, *, confirm):
+    """Data owner narrowing; no receipt, account or replay object is removed."""
+    if confirm is not True:
+        raise ValueError("Explicit synthetic forward drill source withdrawal requires confirm")
+    with _namespace(roots, write=True, namespace=_FORWARD_NAMESPACE) as (fd, owner, current):
+        _forward_manifest(fd, source_digest, owner, allow_withdrawn=True)
+        if not _exists(fd, _withdrawal(source_digest)):
+            current()
+            _publish(fd, _withdrawal(source_digest), {"source_digest": source_digest, "owner": owner,
+                                                    "withdrawn_at": datetime.now(UTC).isoformat()})
+    return {"status": "withdrawn", "source_digest": source_digest}
+
+
+@contextmanager
+def read_forward_drill_projection(roots, release_id, candidate_id, *, account_id, data_authorization_id):
+    """Consume the independently granted exact next invented prefix; no actual data or clock input.
+
+    A missing/late target returns a metadata-only missed descriptor and ``None``
+    instead of an economic projection. The account owner persists its terminal
+    state under the same final checkpoint; this reader cannot book a day.
+    """
+    state = _forward_state(roots, release_id, candidate_id, account_id)
+    grant = deepcopy(_forward_data_grant(roots, release_id, candidate_id, account_id, data_authorization_id))
+    if (grant.get("mode"), grant.get("data_kind"), grant.get("purpose"), grant.get("scope")) != (
+            "forward_drill", "synthetic", _FORWARD_PURPOSE, "named_shadow_forward_drill_data_grant_v1"):
+        raise ValueError("Expected an independent synthetic forward drill Data grant")
+    key = sha256_text(grant["source_digest"], "independent forward drill source")
+    with _namespace(roots, namespace=_FORWARD_NAMESPACE) as (fd, owner, current):
+        source = _forward_manifest(fd, key, owner, state)
+        reference = _forward_reference(source, key, state)
+        _check_forward_grant(grant, reference, data_authorization_id, state[1])
+        warmup, days = _forward_prefix(source["metadata"], state)
+        live, seen = [True], []
+
+        def scope_checkpoint():
+            if not live:
+                raise ValueError("Independent forward drill Data read context is closed")
+            current()
+            if (_forward_state(roots, release_id, candidate_id, account_id) != state
+                    or _forward_data_grant(roots, release_id, candidate_id, account_id, data_authorization_id) != grant):
+                raise ValueError("Synthetic forward drill account or Data approval changed")
+            _check_forward_grant(grant, reference, data_authorization_id, state[1])
+            if _forward_manifest(fd, key, owner, state) != source:
+                raise ValueError("Independent forward drill source changed")
+
+        def check_current():
+            scope_checkpoint()
+            for day in seen:
+                _require_day_object(fd, source["day_refs"][day])
+            scope_checkpoint()
+
+        def checkpoint():
+            scope_checkpoint()
+            for day in seen:
+                scope_checkpoint()
+                _read_day(fd, source["day_refs"][day])
+                scope_checkpoint()
+
+        checkpoint.check_current = check_current
+        rows, timing = [], {}
+        for day in [*warmup, *days]:
+            scope_checkpoint()
+            day_ref = source["day_refs"][day]
+            packet = _read_day(fd, day_ref)
+            row, proof = _forward_row(source["metadata"], day, packet, day_ref, key)
+            scope_checkpoint()
+            rows.append(row)
+            timing[day] = proof
+            seen.append(day)
+            if row["status"] != "ready" and day != days[-1]:
+                raise ValueError("Independent forward drill warmup or committed prefix observations not ready")
+        ready = rows[-1]["status"] == "ready"
+        projection = ({**_projection(source["metadata"], key, warmup, days, *rows),
+                       "scope": "native_etf_shadow_forward_drill_projection_v1", "purpose": _FORWARD_PURPOSE,
+                       "actual_forward": False} if ready else None)
+        descriptor = {"scope": "named_shadow_forward_drill_authority_v1", "purpose": _FORWARD_PURPOSE,
+                      "data_kind": "synthetic", "mode": "forward_drill", "actual_forward": False,
+                      "status": "ready" if ready else "missed", "reasons": rows[-1]["reasons"],
+                      **{k: grant[k] for k in ("data_authorization_id", "account_approval_id", "account_id", "release_id",
+                                              "candidate_digest", "validation_receipt_id", "source_digest")},
+                      "projection_digest": digest(projection) if ready else None, "prior_head": state[3], "sessions": days,
+                      "session_refs": {day: source["day_refs"][day] for day in seen}, "timing": timing}
+        try:
+            scope_checkpoint()
             yield deepcopy(projection), checkpoint, deepcopy(descriptor)
         finally:
             live.clear()

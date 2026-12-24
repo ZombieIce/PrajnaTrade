@@ -268,3 +268,90 @@ def assert_installed_personal_shadow_first_day(workspace, console, release):
 def assert_personal_shadow_revoked(console, approved, grant):
     assert console("prajna-shadow", "account-report", *approved, expect=2, allowed=set())["status"] == "error"
     assert _step(console, approved, grant, "personal-after-revoke", expect=2)["status"] == "error"
+
+
+def assert_installed_personal_forward_drill(workspace, console, release, *, second_day=True):
+    """Opt-in only: one genuine synthetic personal R, independent Data, no actual market forward."""
+    from test_v2_shadow_forward_contract import assert_installed_forward_drill_opening
+
+    assert release["data_kind"] == "synthetic"
+    history_before = console("prajna-validation", "history", "--candidate", release["candidate_digest"], allowed=set())
+    approved = assert_installed_forward_drill_opening(console, release)
+    opened = console("prajna-shadow", "forward-drill-report", *approved, allowed=set())
+    prepare = """
+import json, sys
+from pathlib import Path
+from prajna_core.workspace import resolve_workspace
+from prajna_core.data.etf_personal_shadow import prepare_shadow_forward_drill_fixture
+r,c,a,recipe = sys.argv[1:]
+print(json.dumps(prepare_shadow_forward_drill_fixture(resolve_workspace(Path.cwd()), r,c,account_id=a,recipe=recipe,confirm=True)))
+"""
+    args = (release["release_id"], release["candidate_digest"], approved[-1], "shadow-forward-drill-timely-v1")
+    generated = subprocess.run([workspace / ".venv/bin/python", "-c", prepare, *args], cwd=workspace,
+                               env=_environment(workspace), capture_output=True, text=True, timeout=300, check=False)
+    assert generated.returncode == 0, generated.stdout or generated.stderr
+    source = json.loads(generated.stdout)
+    assert source["scope"] == "named_shadow_forward_drill_source_reference_v1"
+    assert source["mode"] == "forward_drill" and source["data_kind"] == "synthetic"
+    assert source["account_id"] == approved[-1] and source["account_approval_id"] == opened["account_approval"]["id"]
+
+    grant = ("--data-authorization-id", "independent-drill-data")
+    request = (*approved, *grant, "--source-digest", source["source_digest"],
+               "--approved-by", "Synthetic fixture Data operator")
+    past = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    assert console("prajna-shadow", "authorize-forward-drill-data", *request, "--expires-at", past,
+                   "--confirm", expect=2, allowed=set())["status"] == "error"
+    expiry = opened["account_approval"]["expires_at"]
+    assert console("prajna-shadow", "authorize-forward-drill-data", *request, "--expires-at", expiry,
+                   expect=2, allowed=set())["status"] == "error"
+    granted = console("prajna-shadow", "authorize-forward-drill-data", *request, "--expires-at", expiry,
+                      "--confirm", allowed=set())
+    assert granted["purpose"] == "synthetic_forward_drill_economic_rehearsal"
+    assert granted["source_digest"] == source["source_digest"] and granted["calendar"] == source["calendar"]
+    assert console("prajna-shadow", "authorize-forward-drill-data", *request, "--expires-at", expiry,
+                   "--confirm", allowed=set()) == granted
+
+    def advance(identifier, *, expect=0):
+        started = time.monotonic()
+        result = console("prajna-shadow", "step-forward-drill", *approved, *grant, "--advance-id", identifier,
+                         expect=expect, allowed=set(), timeout=900)
+        print(f"synthetic forward drill step {identifier}: {time.monotonic()-started:.3f}s {result['status']}", flush=True)
+        return result
+
+    first = advance("drill-first")
+    assert first["status"] == "synthetic_drill_committed" and first["sessions"] == 1
+    assert first["actual_forward"] is False and first["schedule_enabled"] is False
+    assert first["economic_attempts"] == 1 and first["timing_attempts"] == 0
+    assert first["as_of_session"] == source["calendar"][opened["warmup_sessions"]]
+    assert first["last_observation_evidence"]["timing"]["actual_forward"] is False
+    assert first["last_observation_evidence"]["timing"]["opening_eligibility_verified"] is True
+    assert first["display_labels"]["candidate"] == "候选策略"
+    for book in first["accounts"].values():
+        assert book["pending_orders"] and not book["fills"] and book["cash"] == book["initial_cash"]
+    assert console("prajna-shadow", "forward-drill-report", *approved, allowed=set()) == first
+    assert advance("drill-first") == first
+    last = first
+    if second_day:
+        last = advance("drill-next")
+        assert last["status"] == "synthetic_drill_committed" and last["sessions"] == 2
+        assert last["as_of_session"] == source["calendar"][opened["warmup_sessions"] + 1]
+        assert last["actual_forward"] is False
+        assert all(book["fills"] and book["fees_today"] > 0 for book in last["accounts"].values())
+        assert advance("drill-next") == last
+    assert console("prajna-shadow", "pause-forward-drill", *approved, allowed=set())["status"] == "paused"
+    assert advance("paused-next", expect=2)["status"] == "error"
+    retired = console("prajna-shadow", "revoke-forward-drill-data", *approved, *grant,
+                      "--revoked-by", "Synthetic fixture Data operator", "--confirm", allowed=set())
+    assert retired["status"] == "revoked" and retired["actual_forward"] is False
+    resumed = console("prajna-shadow", "resume-forward-drill", *approved, allowed=set())
+    assert resumed["status"] == "data_grant_revoked" and resumed["accounts"] == last["accounts"]
+    assert advance("retired-next", expect=2)["status"] == "error"
+    assert console("prajna-validation", "history", "--candidate", release["candidate_digest"], allowed=set()) == history_before
+    return approved, grant
+
+
+def assert_personal_forward_drill_revoked(console, approved, grant):
+    """Called only after the owning fixture explicitly revokes the same synthetic R."""
+    assert console("prajna-shadow", "forward-drill-report", *approved, expect=2, allowed=set())["status"] == "error"
+    assert console("prajna-shadow", "step-forward-drill", *approved, *grant, "--advance-id", "release-revoked",
+                   expect=2, allowed=set())["status"] == "error"

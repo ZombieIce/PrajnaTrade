@@ -47,15 +47,76 @@ def test_operator_reference_is_exact_original_parent_and_read_only(tmp_path, cap
                 "warmup", "development", "validation", "calendar_sha256",
             )})
             assert ref["frozen_id"] == ordinary["frozen_id"] and ref["build_id"] == ordinary["build_id"]
+            from prajna_core.data.etf_personal_dataset import require_no_personal_dataset_lease
+            from prajna_core.governance import named_validation, release_lock
+
+            with pytest.raises(ValueError, match="source lease is already active"):
+                require_no_personal_dataset_lease()
+            with pytest.raises(ValueError, match="source lease is already active"):
+                with open_personal_validation_reference(roots, "different", version_id="f" * 64):
+                    pytest.fail("non-reentrant source must reject before another lock")
+            with monkeypatch.context() as check_order:
+                def forbidden_guard(*args, **kwargs):
+                    pytest.fail("R guard must not be acquired while Data is locked")
+
+                check_order.setattr(release_lock, 'named_release_guard', forbidden_guard)
+                for verify in (named_validation.verified_named_release, named_validation.verified_personal_named_release,
+                               named_validation.verified_named_forward_release):
+                    with pytest.raises(ValueError, match="source lease is already active"):
+                        verify(roots, "0" * 64)
+                for lease in (named_validation.open_named_release_lease, named_validation.open_personal_named_release_lease,
+                              named_validation.open_named_forward_release_lease):
+                    with pytest.raises(ValueError, match="source lease is already active"):
+                        with lease(roots, "0" * 64, "1" * 64):
+                            pytest.fail("R lease must not invert source lock order")
             actual_validation = list(ref["validation"])
             ref["validation"].clear()
             checkpoint()
         with pytest.raises(ValueError, match="no longer open"):
             checkpoint()
+        require_no_personal_dataset_lease()
         with open_personal_validation_reference(roots, "first", version_id=version) as (reopened, _):
             assert reopened["validation"] == actual_validation
         with open_personal_discovery(roots, "first", version_id=version) as view:
             assert view.metadata == ordinary
+        from prajna_core.data import etf_personal_dataset as datasets
+
+        # Existing synthetic source cannot authorize the real-only finalizer.
+        finalized = []
+        with pytest.raises(ValueError, match="real named source"):
+            with datasets.open_personal_validation_reference_for_admission(
+                    roots, "first", version_id=version, finalize=lambda: finalized.append(True)):
+                pytest.fail("synthetic source cannot admit a real version")
+        assert finalized == []
+
+        # Invent only the provenance label for this operator gate test. The
+        # actual Data locks, frozen metadata and no-payload checks still run.
+        reference = datasets._validation_reference
+        monkeypatch.setattr(datasets, '_validation_reference', lambda view: {**reference(view), 'data_kind': 'real'})
+        checkpoint_method = datasets.PersonalDatasetView.checkpoint
+        failing = [False]
+
+        def checked(self):
+            if failing[0]:
+                raise ValueError('Final invented source check failed')
+            checkpoint_method(self)
+
+        monkeypatch.setattr(datasets.PersonalDatasetView, 'checkpoint', checked)
+
+        def finalize():
+            with pytest.raises(ValueError, match="source lease is already active"):
+                datasets.require_no_personal_dataset_lease()
+            finalized.append(True)
+
+        with pytest.raises(ValueError, match='Final invented source check failed'):
+            with datasets.open_personal_validation_reference_for_admission(roots, "first", version_id=version, finalize=finalize):
+                failing[0] = True
+        assert finalized == []
+        failing[0] = False
+        with datasets.open_personal_validation_reference_for_admission(roots, "first", version_id=version, finalize=finalize):
+            assert finalized == []
+        assert finalized == [True]
+        datasets.require_no_personal_dataset_lease()
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)

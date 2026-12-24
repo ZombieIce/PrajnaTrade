@@ -27,7 +27,7 @@ def test_release_revocation_writer_waits_for_short_read_lease(tmp_path):
     assert list(root.iterdir()) == []  # no creation on release inspection
 
 
-@pytest.mark.parametrize("mode", ("ordinary", "personal_validation"))
+@pytest.mark.parametrize("mode", ("ordinary", "personal_validation", "personal_real_market_simulation"))
 def test_active_same_thread_lease_scope_and_expiration(tmp_path, mode):
     """Unit seam: an invented tuple tests private context behavior, not admission."""
     from contextvars import copy_context
@@ -40,8 +40,14 @@ def test_active_same_thread_lease_scope_and_expiration(tmp_path, mode):
     other_path.mkdir()
     roots = SimpleNamespace(root=tmp_path, to_json=lambda: {"root": str(tmp_path)})
     other = SimpleNamespace(root=other_path, to_json=lambda: {"root": str(other_path)})
-    release = SimpleNamespace(release_id="invented-not-a-release")
-    bundle, report = {"test": [], "candidate": {"execution_rules": {"validation_mode": mode}}}, {"status": "invented"}
+    kind = "real" if mode == "personal_real_market_simulation" else "synthetic"
+    validation_mode = "personal_validation" if kind == "real" else mode
+    release = SimpleNamespace(release_id="invented-not-a-release", data_kind=kind)
+    bundle = {"test": [], "candidate": {"execution_rules": {"validation_mode": validation_mode},
+              "runtime_identity": {"engine": "prajna-named-etf-validation-v1", "data_kind": kind,
+                                   "historical_runtime_status": "unknown",
+                                   "execution_provenance": "current_managed_installation_only"}}}
+    report = {"status": "invented"}
     calls = []
     live = [True]
 

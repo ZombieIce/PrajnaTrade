@@ -9,7 +9,7 @@ from test_v2_factor_fixed import record_workspace
 from prajna_core.data import etf_personal_dataset as datasets
 from prajna_core.data.etf_personal_fixture import FIXTURE_NAME
 from prajna_core.data.market_versions import market_lake
-from prajna_core.governance import named_authority
+from prajna_core.governance import named_authority_reader
 from prajna_core.workspace.roots import resolve_workspace
 
 pytestmark = pytest.mark.usefixtures("isolated_market_roots")
@@ -46,7 +46,7 @@ def test_personal_validation_reuses_exact_synthetic_projection_and_rejects_unkno
         assert actual_roots == roots and actual_authority is authority
         return deepcopy(current)
 
-    monkeypatch.setattr(named_authority, "require_named_authority", verify)
+    monkeypatch.setattr(named_authority_reader, "reserved_named_binding", verify)
     with datasets.read_personal_validation_projection(roots, authority) as (original, checkpoint):
         checkpoint()
     current["mode"] = "personal_validation"
@@ -89,7 +89,7 @@ def test_personal_validation_reuses_exact_synthetic_projection_and_rejects_unkno
             return verify(*args)
 
         with monkeypatch.context() as revoking:
-            revoking.setattr(named_authority, "require_named_authority", revoked_after_first)
+            revoking.setattr(named_authority_reader, "reserved_named_binding", revoked_after_first)
             with (pytest.raises(ValueError, match="Revoked synthetic test authority"),
                   datasets.read_personal_validation_projection(roots, authority)):
                 pytest.fail("Revoked authorization must not disclose Validation")

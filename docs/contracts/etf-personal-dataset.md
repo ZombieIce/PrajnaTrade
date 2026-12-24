@@ -103,6 +103,34 @@ index or confer source rights. The first basket remains independently
 reopenable. This mechanism does not reclassify previously observed data as
 blind or enable Formal Validation.
 
+### Personal Validation operator transaction boundary
+
+A current personal candidate may reuse the exact original data reference
+after a verified same-workspace installation change. An old data owner
+reference is not an old grant. Every personal authorization, reservation,
+and report requires the actual current Data custody for that exact
+reference, including same-owner sources. The current installed runtime
+and a new explicit grant remain independently bound.
+
+`ObservedStore.stage_reserve` and `stage_publish` are trusted internal
+staging primitives, not public authority or standalone commit operations.
+For a personal candidate the supported operator caller must hold the exact
+current Data lease, stage inside its own SQLite transaction, complete the
+final Data and authorization checks and commit **inside that same live
+lease**, then release resources. An error before publication rolls back;
+an ended scope, an expired/revoked source or a caller-provided indication
+of consent cannot substitute for live custody. Do not expose these
+primitives to external callers or defer a transaction commit beyond the
+checked scope. Arbitrary trusted manual SQL transactions are outside the
+contract: a caller that stages while valid, exits that scope and then
+manually commits may retain a usage record; the primitives do not claim
+to prevent such unsupported commits. Use the managed operator path.
+
+The real simulation admission and Shadow Data and account permissions
+continue to require separate approval. Prior usage remains unknown where
+unrecorded; passing invented fixtures is not real data or deployment
+acceptance.
+
 ### Run a new strategy on part of a frozen dataset
 
 For `prajna-discovery etf preview` and its confirming `run`, use the same
