@@ -170,12 +170,29 @@ class ShadowLedger:
                 """)
             yield db
 
+    def _begin_forward_drill_write(self, db):
+        # A rollback-journal RESERVED writer can stage rows and then wait on
+        # another process's reader at COMMIT. Acquire EXCLUSIVE before the
+        # final live authority checks; refuse modes whose lock semantics differ.
+        if not self._forward_drill or db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("Synthetic forward drill publication requires DELETE journal mode")
+        db.execute("BEGIN EXCLUSIVE")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("Synthetic forward drill journal mode changed")
+        # The exclusive rollback-journal lock prevents readers from delaying
+        # publication. Do not silently wait on any unexpected SQLite lock
+        # after final release/source/account expiry verification.
+        db.execute("PRAGMA busy_timeout=0")
+
     def record_account_approval(self, approval, *, checkpoint=None):
         if not self._named_controls:
             raise ValueError("Account approval is only available for named synthetic accounts")
         fingerprint = digest([self.identity, approval])
         with self.open() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            if self._forward_drill:
+                self._begin_forward_drill_write(db)
+            else:
+                db.execute("BEGIN IMMEDIATE")
             prior = db.execute("SELECT fingerprint, payload FROM account_approval").fetchone()
             identity_row = (digest(self.identity), canonical_json(self.identity))
             if prior:
@@ -240,7 +257,7 @@ class ShadowLedger:
                      "job_at": job_at.isoformat()}
         request_id = digest(requested)
         with self.open() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_forward_drill_write(db)
             if db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
                 raise ValueError("Synthetic forward drill account is paused")
             attempts, head = self._forward_timing_rows(db, approval)
@@ -382,7 +399,7 @@ class ShadowLedger:
         if not self._forward_drill or not isinstance(paused, bool):
             raise ValueError("Expected a boolean synthetic forward drill pause state")
         with self.open() as db, db:
-            db.execute("BEGIN IMMEDIATE")
+            self._begin_forward_drill_write(db)
             if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (
                 digest([self.identity, approval]), canonical_json(approval)
             ):

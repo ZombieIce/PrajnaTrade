@@ -323,3 +323,102 @@ def test_forward_drill_account_expiry_during_final_lease_check_rolls_back(tmp_pa
         with pytest.raises(ValueError, match="Account approval expired"):
             record()
     assert ledger.forward_timing_attempts(approval) == [] and ledger.days()[0] == []
+
+
+@pytest.mark.parametrize("operation", ["timing", "opening", "control"])
+def test_drill_read_transaction_cannot_delay_commit_past_approval_expiry(tmp_path, monkeypatch, operation):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing, contextmanager
+    from threading import Event
+
+    from prajna_core.shadow import forward_drill, named_account_state
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    workspace = workspace_roots(tmp_path)
+    now = datetime.now(UTC)
+    deadline = now + timedelta(seconds=20)
+    clock = [now]
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(named_account_state, "datetime", FixtureClock)
+    monkeypatch.setattr(forward_drill, "datetime", FixtureClock)
+    identity = {"strategy_id": "invented", "account_id": "clock", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill", "cost_rules": {"initial_cash": 100_000}}
+    monkeypatch.setattr(forward_drill, "_identity", lambda *_: identity)
+    ledger = ShadowLedger.for_forward_drill(workspace.data, identity, create=True)
+    approval = ledger.record_account_approval({
+        "id": "fixture", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+        "approved_at": (now - timedelta(seconds=20)).isoformat(), "expires_at": deadline.isoformat(),
+    })
+    reached_writer, final_checked = Event(), Event()
+    original_open = ShadowLedger.open
+
+    @contextmanager
+    def observed_open(self):
+        reached_writer.set()
+        with original_open(self) as db:
+            yield db
+
+    @contextmanager
+    def fixture_lease(*_):
+        yield None, None, None, final_checked.set
+
+    monkeypatch.setattr(ShadowLedger, "open", observed_open)
+    monkeypatch.setattr(forward_drill, "open_shadow_release_lease", fixture_lease)
+
+    def mutate():
+        if operation == "opening":
+            return forward_drill.open_forward_drill(
+                workspace, R, C, account_id="clock", approval_id="fixture", approved_by="fixture",
+                expires_at=deadline.isoformat(), confirm=True,
+            )
+        if operation == "control":
+            return forward_drill.read_forward_drill(workspace, R, C, account_id="clock", action="pause")
+        return forward_drill.record_forward_drill_timing(
+            workspace, R, C, account_id="clock", advance_id="recovery", calendar=["2030-02-01", "2030-02-04"],
+            session="2030-02-01", source_version="1" * 64, required=["invented"], observations={},
+            scheduled_phase="recovery_0830", job_at=datetime.fromisoformat("2030-02-04T08:30:00+08:00"),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as worker, closing(sqlite3.connect(ledger.path)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM account_approval").fetchall()
+        try:
+            future = worker.submit(mutate)
+            assert reached_writer.wait(timeout=5)
+            # DELETE-mode COMMIT would wait for this reader *after* a
+            # BEGIN IMMEDIATE and successful final check. EXCLUSIVE must
+            # wait before that check, not after it.
+            assert not final_checked.wait(timeout=0.2)
+            assert not future.done()
+            clock[0] = deadline
+        finally:
+            reader.rollback()
+        with pytest.raises(ValueError, match="Account approval expired"):
+            future.result(timeout=10)
+
+    assert ledger.forward_timing_attempts(approval) == [] and ledger.days()[0] == []
+    assert not ledger.is_paused() and ledger.account_approval() == approval
+
+
+def test_forward_drill_rejects_different_sqlite_journal_lock_mode(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    ledger = ShadowLedger.for_forward_drill(tmp_path, {
+        "strategy_id": "invented", "account_id": "clock", "scope": "named_synthetic_forward_drill_account_v1",
+        "data_kind": "synthetic", "mode": "forward_drill"}, create=True)
+    approval = ledger.record_account_approval({"id": "fixture"})
+    with closing(sqlite3.connect(ledger.path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    with pytest.raises(ValueError, match="DELETE journal mode"):
+        ledger.set_forward_drill_paused(True, approval=approval, checkpoint=lambda: pytest.fail("not checked"))
+    assert not ledger.days()[0] and not ledger.is_paused()
