@@ -303,7 +303,7 @@ def test_mac_probe_private_workspaces_preserve_observer_and_assignment(tmp_path,
 
     if sys.platform != "darwin":
         # Exercise the command builder only, never simulate native acceptance.
-        monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="darwin", executable=sys.executable))
+        monkeypatch.setattr(engine, "sys", SimpleNamespace(platform="darwin", executable=sys.executable, stderr=sys.stderr))
         monkeypatch.setattr(engine, "MAC_TEMP", str(tmp_path))
     args = engine.COLLECT if collecting else engine.RUN
     workspaces = []
