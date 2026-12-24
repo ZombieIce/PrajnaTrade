@@ -44,13 +44,9 @@ def open_forward_drill(roots, release_id, candidate_id, *, account_id, approval_
         identity = _identity(roots, release_id, candidate_id, account_id)
         ledger = ShadowLedger.for_forward_drill(roots.data, identity, create=True)
         request = {"id": approval_id, "approved_by": approved_by, "expires_at": expiry, "purpose": _PURPOSE}
-        if ledger.path.exists():
-            approval = ledger.account_approval()
-            if {k: approval[k] for k in request} != request:
-                raise ValueError("Synthetic forward drill already bound to an immutable account approval")
-        else:
-            approval = {**request, "approved_at": datetime.now(UTC).isoformat()}
-        ledger.record_account_approval(approval, checkpoint=lambda: _check_approval(approval, checkpoint))
+        approval = ledger.record_forward_drill_opening(
+            request, checkpoint=lambda approved: _check_approval(approved, checkpoint),
+        )
         return _summary(ledger, approval)
 
 

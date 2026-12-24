@@ -301,10 +301,10 @@ def test_forward_drill_account_expiry_during_final_lease_check_rolls_back(tmp_pa
         original_open = ShadowLedger.open
 
         @contextmanager
-        def observed_open(self):
+        def observed_open(self, **kwargs):
             # _load passed before the worker reached the real SQLite writer.
             reached_writer.set()
-            with original_open(self) as db:
+            with original_open(self, **kwargs) as db:
                 yield db
 
         monkeypatch.setattr(ShadowLedger, "open", observed_open)
@@ -359,9 +359,9 @@ def test_drill_read_transaction_cannot_delay_commit_past_approval_expiry(tmp_pat
     original_open = ShadowLedger.open
 
     @contextmanager
-    def observed_open(self):
+    def observed_open(self, **kwargs):
         reached_writer.set()
-        with original_open(self) as db:
+        with original_open(self, **kwargs) as db:
             yield db
 
     @contextmanager
@@ -422,3 +422,100 @@ def test_forward_drill_rejects_different_sqlite_journal_lock_mode(tmp_path):
     with pytest.raises(ValueError, match="DELETE journal mode"):
         ledger.set_forward_drill_paused(True, approval=approval, checkpoint=lambda: pytest.fail("not checked"))
     assert not ledger.days()[0] and not ledger.is_paused()
+
+
+def test_failed_first_drill_opening_can_retry_new_explicit_approval(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from prajna_core.shadow import forward_drill
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    workspace = workspace_roots(tmp_path)
+    identity = {"strategy_id": "invented", "account_id": "recoverable", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill", "cost_rules": {"initial_cash": 100_000}}
+    monkeypatch.setattr(forward_drill, "_identity", lambda *_: identity)
+    denied = [True]
+
+    @contextmanager
+    def fixture_lease(*_):
+        def checkpoint():
+            if denied[0]:
+                raise ValueError("fixture release revoked during first opening")
+        yield None, None, None, checkpoint
+
+    monkeypatch.setattr(forward_drill, "open_shadow_release_lease", fixture_lease)
+    expiry = expires()
+
+    def open_account(approval_id):
+        return forward_drill.open_forward_drill(
+            workspace, R, C, account_id="recoverable", approval_id=approval_id, approved_by="fixture",
+            expires_at=expiry, confirm=True,
+        )
+
+    with pytest.raises(ValueError, match="fixture release revoked"):
+        open_account("failed-opening")
+    ledger = ShadowLedger.for_forward_drill(workspace.data, identity)
+    assert not ledger.days()[0]
+    with pytest.raises(ValueError, match="Missing account approval"):
+        ledger.account_approval()
+    denied[0] = False
+    accepted = open_account("fresh-explicit-opening")
+    assert accepted["account_approval"]["id"] == "fresh-explicit-opening"
+    assert accepted["sessions"] == 0 and accepted["data_authorization"] is None
+    assert open_account("fresh-explicit-opening") == accepted
+    with pytest.raises(ValueError, match="immutable account approval"):
+        open_account("different-again")
+
+
+@pytest.mark.parametrize("damage", ["stray_control", "partial_identity", "missing_trigger", "missing_table"])
+def test_empty_drill_recovery_never_repairs_or_claims_nonempty_or_damaged_schema(tmp_path, damage):
+    from prajna_core.contracts.schema import canonical_json, digest
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    identity = {"strategy_id": "invented", "account_id": "recoverable", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill"}
+    ledger = ShadowLedger.for_forward_drill(tmp_path, identity, create=True)
+    with ledger.open() as db, db:
+        if damage == "stray_control":
+            db.execute("INSERT INTO control VALUES (1,0)")
+        elif damage == "partial_identity":
+            db.execute("INSERT INTO named_account_identity VALUES (1,?,?)", (digest(identity), canonical_json(identity)))
+        elif damage == "missing_trigger":
+            db.execute("DROP TRIGGER no_approval_rewrite")
+        else:
+            db.execute("DROP TABLE forward_timing_attempts")
+    request = {"id": "fresh", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+               "expires_at": expires()}
+    with pytest.raises(ValueError, match="not empty|incomplete|schema"):
+        ledger.record_forward_drill_opening(request, checkpoint=lambda _: pytest.fail("damaged account admitted"))
+    with ledger.open(initialize=False) as db:
+        assert not db.execute("SELECT 1 FROM account_approval").fetchone()
+        if damage == "missing_trigger":
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='no_approval_rewrite'").fetchone()
+        if damage == "missing_table":
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='forward_timing_attempts'").fetchone()
+
+
+def test_two_concurrent_first_drill_openings_same_approval_are_idempotent(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    identity = {"strategy_id": "invented", "account_id": "concurrent", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill"}
+    request = {"id": "same-approved-opening", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+               "expires_at": expires()}
+    start = Barrier(2)
+
+    def opening():
+        ledger = ShadowLedger.for_forward_drill(tmp_path, identity, create=True)
+        start.wait(timeout=5)
+        return ledger.record_forward_drill_opening(request, checkpoint=lambda _: None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one, two = pool.submit(opening), pool.submit(opening)
+        a, b = one.result(timeout=10), two.result(timeout=10)
+    assert a == b
+    ledger = ShadowLedger.for_forward_drill(tmp_path, identity)
+    assert ledger.account_approval() == a and not ledger.days()[0]

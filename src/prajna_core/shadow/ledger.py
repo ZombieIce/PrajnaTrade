@@ -1,12 +1,13 @@
 """Append-only, atomic daily records for admitted releases or separate synthetic engineering fixtures."""
 
+import fcntl
 import json
 import os
 import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import canonical_json, digest
 
@@ -112,10 +113,17 @@ class ShadowLedger:
             raise ValueError("Unsafe Shadow ledger file")
 
     @contextmanager
-    def open(self):
-        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+    def open(self, *, initialize=True):
+        connection = (sqlite3.connect(self.path, timeout=30) if initialize
+                      else sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=30))
+        with closing(connection) as db:
             db.execute("PRAGMA recursive_triggers=ON")
-            db.executescript("""
+            if initialize:
+                self._initialize_schema(db)
+            yield db
+
+    def _initialize_schema(self, db):
+        db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     day TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
                 );
@@ -124,12 +132,12 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_erase BEFORE DELETE ON sessions
                 BEGIN SELECT RAISE(ABORT, 'Immutable Shadow day'); END;
             """)
-            if self._rehearsal_controls:
-                db.execute("""CREATE TABLE IF NOT EXISTS control (
+        if self._rehearsal_controls:
+            db.execute("""CREATE TABLE IF NOT EXISTS control (
                     singleton INTEGER PRIMARY KEY CHECK (singleton=1), paused INTEGER NOT NULL CHECK (paused IN (0,1))
                 )""")
-            if self._named_controls:
-                db.executescript("""CREATE TABLE IF NOT EXISTS account_approval (
+        if self._named_controls:
+            db.executescript("""CREATE TABLE IF NOT EXISTS account_approval (
                     singleton INTEGER PRIMARY KEY CHECK (singleton=1), fingerprint TEXT NOT NULL, payload TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS named_account_identity (
@@ -158,8 +166,8 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_approval_erase BEFORE DELETE ON account_approval
                 BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account approval'); END;
                 """)
-            if self._forward_drill:
-                db.executescript("""CREATE TABLE IF NOT EXISTS forward_timing_attempts (
+        if self._forward_drill:
+            db.executescript("""CREATE TABLE IF NOT EXISTS forward_timing_attempts (
                     sequence INTEGER PRIMARY KEY, advance_id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
@@ -168,7 +176,6 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_forward_timing_erase BEFORE DELETE ON forward_timing_attempts
                 BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward timing attempt'); END;
                 """)
-            yield db
 
     def _begin_forward_drill_write(self, db):
         # A rollback-journal RESERVED writer can stage rows and then wait on
@@ -183,6 +190,65 @@ class ShadowLedger:
         # publication. Do not silently wait on any unexpected SQLite lock
         # after final release/source/account expiry verification.
         db.execute("PRAGMA busy_timeout=0")
+
+    def record_forward_drill_opening(self, request, *, checkpoint):
+        """Atomic first opening or exact idempotent re-open; recover a rolled-back empty schema."""
+        if not self._forward_drill:
+            raise ValueError("Expected an independent synthetic forward drill account")
+        directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            info = os.fstat(directory)
+            current = self.path.parent.lstat()
+            if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                    or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
+                raise ValueError("Unsafe synthetic forward drill account directory")
+            # Only initialization may create schema. An existing database must
+            # have the exact intact schema; do not silently repair missing tables.
+            with self.open(initialize=not self.path.exists()) as db, db:
+                self._begin_forward_drill_write(db)
+
+                def schema(conn):
+                    return conn.execute(
+                        "SELECT type,name,tbl_name,sql FROM sqlite_master "
+                        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+                    ).fetchall()
+
+                with closing(sqlite3.connect(":memory:")) as expected:
+                    self._initialize_schema(expected)
+                    # SQLite preserves statement formatting in sqlite_master.
+                    # Compare tokens split on whitespace so existing 4fde
+                    # schema and the shared initializer remain compatible.
+                    def normalized(rows):
+                        return [(kind, name, table, " ".join(sql.split())) for kind, name, table, sql in rows]
+
+                    if (normalized(schema(db)) != normalized(schema(expected))
+                            or db.execute("PRAGMA quick_check").fetchall() != [("ok",)]):
+                        raise ValueError("Invalid synthetic forward drill account schema")
+
+                saved_identity = db.execute("SELECT fingerprint,payload FROM named_account_identity").fetchone()
+                saved_approval = db.execute("SELECT fingerprint,payload FROM account_approval").fetchone()
+                identity_row = (digest(self.identity), canonical_json(self.identity))
+                if saved_identity is None and saved_approval is None:
+                    for table in ("control", "named_shadow_grant", "named_shadow_grant_revoked",
+                                  "forward_timing_attempts", "sessions"):
+                        if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                            raise ValueError("Incomplete synthetic forward drill account is not empty")
+                    approval = {**request, "approved_at": datetime.now(UTC).isoformat()}
+                    db.execute("INSERT INTO named_account_identity VALUES (1,?,?)", identity_row)
+                    db.execute("INSERT INTO account_approval VALUES (1,?,?)",
+                               (digest([self.identity, approval]), canonical_json(approval)))
+                else:
+                    if saved_identity != identity_row or saved_approval is None:
+                        raise ValueError("Synthetic forward drill identity or approval is incomplete")
+                    approval = json.loads(saved_approval[1])
+                    if (saved_approval != (digest([self.identity, approval]), canonical_json(approval))
+                            or {k: approval.get(k) for k in request} != request):
+                        raise ValueError("Synthetic forward drill already bound to an immutable account approval")
+                checkpoint(approval)
+            return approval
+        finally:
+            os.close(directory)
 
     def record_account_approval(self, approval, *, checkpoint=None):
         if not self._named_controls:
