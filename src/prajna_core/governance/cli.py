@@ -24,6 +24,7 @@ def main(argv=None):
     freeze.add_argument("--dataset-version")
     freeze.add_argument("--parent-dataset")
     freeze.add_argument("--parent-version")
+    freeze.add_argument("--personal-validation", action="store_true", help="Personal historical evaluation, not independent formal Validation")
     inspect = commands.add_parser("inspect", help="Check a named ETF trial without reading held-out prices")
     inspect.add_argument("--workspace")
     inspect.add_argument("--dataset", required=True)
@@ -31,6 +32,7 @@ def main(argv=None):
     inspect.add_argument("--parent-dataset")
     inspect.add_argument("--parent-version")
     inspect.add_argument("--run", required=True)
+    inspect.add_argument("--personal-validation", action="store_true")
     freeze.add_argument("--run", required=True, help="Exact completed Discovery run")
     authorize = commands.add_parser("authorize", help="Record a separate explicit named Validation use approval")
     authorize.add_argument("--workspace")
@@ -40,6 +42,7 @@ def main(argv=None):
     authorize.add_argument("--expires-at", required=True)
     authorize.add_argument("--confirm", action="store_true")
     authorize.add_argument("--acknowledge-unknown", action="store_true")
+    authorize.add_argument("--personal-validation", action="store_true")
     revoke = commands.add_parser("revoke-authorization")
     revoke.add_argument("--workspace")
     revoke.add_argument("--authorization-id", required=True)
@@ -62,12 +65,14 @@ def main(argv=None):
     admit.add_argument("--admission-id", required=True)
     admit.add_argument("--approved-by", required=True)
     admit.add_argument("--confirm", action="store_true", help="Human approval for this exact simulated release")
+    admit.add_argument("--personal-validation", action="store_true", help="Synthetic personal admission rehearsal only")
     revoke_release = commands.add_parser("revoke-release")
     revoke_release.add_argument("--workspace")
     revoke_release.add_argument("--release", required=True)
     release = commands.add_parser("release")
     release.add_argument("--workspace")
     release.add_argument("--release", required=True)
+    release.add_argument("--personal-validation", action="store_true")
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace)
@@ -77,10 +82,12 @@ def main(argv=None):
 
                 with inspect_named_trial(roots, args.dataset, args.run, version_id=args.dataset_version,
                                         freeze=args.command == "freeze", parent_dataset=args.parent_dataset,
-                                        parent_version=args.parent_version) as result:
+                                        parent_version=args.parent_version, personal_validation=args.personal_validation) as result:
                     pass
                 print(canonical_json(result))
                 return 0 if result["status"] in {"ready_to_freeze", "frozen"} else 3
+            if args.personal_validation:
+                raise ValueError("Personal Validation requires a named ETF dataset")
             if args.dataset_version is not None or args.parent_dataset is not None or args.parent_version is not None:
                 raise ValueError("--dataset-version requires --dataset")
         store = ObservedStore(roots.data)
@@ -89,7 +96,8 @@ def main(argv=None):
 
             result = grant_named(roots, store, args.candidate, args.authorization_id,
                                  approved_by=args.approved_by, expires_at=args.expires_at,
-                                 confirm=args.confirm, acknowledge_unknown=args.acknowledge_unknown)
+                                 confirm=args.confirm, acknowledge_unknown=args.acknowledge_unknown,
+                                 personal_validation=args.personal_validation)
         elif args.command == "revoke-authorization":
             from .named_authority import revoke_named
 
@@ -117,17 +125,25 @@ def main(argv=None):
                     from .named_validation import admit_named
 
                     release = admit_named(roots, store, args.candidate, args.receipt, admission_id=args.admission_id,
-                                          approved_by=args.approved_by, confirm=args.confirm)
+                                          approved_by=args.approved_by, confirm=args.confirm, personal_validation=args.personal_validation)
                 else:
+                    if args.personal_validation:
+                        raise ValueError("Personal Validation admission requires a named ETF candidate")
                     release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
                                           approved_by=args.approved_by, confirm=args.confirm)
             else:
                 release = store.release_record(args.release)
                 bundle = store.bundle(release.candidate_digest)
                 if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
-                    from .named_validation import verified_named_release
+                    from .named_validation import (
+                        verified_named_release,
+                        verified_personal_named_release,
+                    )
 
-                    release, _, _ = verified_named_release(roots, args.release)
+                    verifier = verified_personal_named_release if args.personal_validation else verified_named_release
+                    release, _, _ = verifier(roots, args.release)
+                elif args.personal_validation:
+                    raise ValueError("Personal Validation release requires a named ETF candidate")
             result = {"status": "approved_tracking", **release.to_json()}
         print(daily_report_json(result) if args.command == "report" else canonical_json(result))
         if result["status"] == "error":

@@ -12,6 +12,7 @@ from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
 from .observed_freeze import frozen_summary
+from .release_lock import named_release_guard
 
 
 def _warnings(bundle, uses):
@@ -168,8 +169,11 @@ class ObservedStore:
                             use["status"] = "revoked"
                     elif attempts and use["status"] == "reserved":
                         use["status"] = attempts[-1][1]
+        personal = named and summary["execution_rules"].get("validation_mode") == "personal_validation"
         return {
             "status": "recorded", "scope": "validation", "data_kind": summary["data_kind"],
+            **({"assessment_kind": "personal_historical_validation", "historical_runtime_status": "unknown",
+                "independence_verified": False} if personal else {}),
             "strategy_id": summary["strategy_id"], "candidate_digest": identity,
             "use_count": None if named else len(uses), "uses": uses, "warnings": _warnings(bundle, uses),
             **({"use_history": {"status": "unknown", "known_record_count": len(uses)}} if named else {}),
@@ -221,7 +225,23 @@ class ObservedStore:
                    (authorization_id, identity, datetime.now(UTC).isoformat()))
         return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
-    def stage_publish(self, db, report):
+    def stage_publish(self, db, report, *, named_roots=None):
+        if report.get("candidate_digest") is not None:
+            bundle = self.bundle(report["candidate_digest"])
+            candidate = bundle["candidate"]
+            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+                from .named_grant_check import NamedValidationAuthority, check_record
+
+                if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
+                        or report.get("assessment_kind") != "personal_historical_validation"
+                        or report.get("independence_verified") is not False or report.get("formal_validation_eligible") is not False
+                        or report.get("shadow_eligible") is not False or report.get("historical_runtime_status") != "unknown"
+                        or report.get("use_count") is not None or report.get("status") not in {"completed", "blocked"}
+                        or any(report.get(key) != value for key, value in frozen_summary(bundle).items() if key != "status")):
+                    raise ValueError("Personal Validation report requires its exact reserved candidate and explicit limitations")
+                check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], report["authorization_id"]),
+                             bundle, reserved=True)
         receipt = digest(report)
         authorization_id = report["authorization_id"]
         db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
@@ -234,6 +254,11 @@ class ObservedStore:
         return {**report, key: receipt}
 
     def publish(self, report):
+        if report.get("candidate_digest") is not None:
+            candidate = self.bundle(report["candidate_digest"])["candidate"]
+            if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+                raise ValueError("Personal Validation requires the dedicated reserved reporting entry")
         receipt = digest(report)
         authorization_id = report["authorization_id"]
         with closing(self.connect()) as db, db:
@@ -264,7 +289,12 @@ class ObservedStore:
             raise ValueError("Human admission requires a completed Validation receipt for this candidate")
         names = ("candidate", "benchmark")
         if summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
-            if (summary["data_kind"] != "synthetic" or report.get("assessment_kind") != "synthetic_validation_rehearsal"
+            from .named_grant_check import named_validation_profile
+
+            mode, kind, assessment = named_validation_profile(self.bundle(identity))
+            if (kind != "synthetic" or report.get("assessment_kind") != assessment
+                    or (mode == "personal_validation" and (report.get("independence_verified") is not False
+                        or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
                     or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
                 raise ValueError("Named release requires the exact three-account synthetic rehearsal")
             names += ("buy_hold",)
@@ -287,10 +317,19 @@ class ObservedStore:
         }
         return StrategyRelease(release_id=digest(fields), **fields)
 
-    def stage_admit(self, db, identity, receipt, *, admission_id, approved_by, confirm):
+    def stage_admit(self, db, identity, receipt, *, admission_id, approved_by, confirm, personal_validation=False):
         """Stage immutable operator consent; named users must keep their checked source lease live."""
         if confirm is not True:
             raise ValueError("Explicit human approval required: --confirm")
+        bundle = self.bundle(identity)
+        if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            from .named_grant_check import named_validation_profile
+
+            mode, kind, _ = named_validation_profile(bundle)
+            if kind != "synthetic" or (mode == "personal_validation") != personal_validation:
+                raise ValueError("Named admission requires matching explicit synthetic Validation mode")
+        elif personal_validation:
+            raise ValueError("Personal Validation admission requires a named candidate")
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
             SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at FROM releases
@@ -339,11 +378,13 @@ class ObservedStore:
         return release
 
     def revoke_named_release(self, release_id):
-        release = self.release_record(release_id)
-        bundle = self.bundle(release.candidate_digest)
-        if bundle["candidate"]["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1":
-            raise ValueError("Expected a named Validation release")
-        with closing(self.connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO named_release_revocations VALUES (?,?)",
-                       (release_id, datetime.now(UTC).isoformat()))
+        # Keep normal revocation serialized with the public read lease.
+        with named_release_guard(self.path.parent, exclusive=True):
+            release = self.release_record(release_id)
+            bundle = self.bundle(release.candidate_digest)
+            if bundle["candidate"]["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1":
+                raise ValueError("Expected a named Validation release")
+            with closing(self.connect()) as db, db:
+                db.execute("INSERT OR IGNORE INTO named_release_revocations VALUES (?,?)",
+                           (release_id, datetime.now(UTC).isoformat()))
         return {"status": "revoked", "release_id": release_id}

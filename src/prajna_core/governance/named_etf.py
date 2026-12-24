@@ -3,7 +3,7 @@
 import base64
 from contextlib import ExitStack, closing, contextmanager
 
-from prajna_core.contracts.schema import digest
+from prajna_core.contracts.schema import digest, number
 from prajna_core.data.etf_personal_comparison import personal_view_inputs, restore_personal_trial
 from prajna_core.data.etf_personal_dataset import open_personal_discovery
 from prajna_core.registry.packages import load_package, strategies_root
@@ -84,6 +84,7 @@ def _disposition(roots, trial, *, personal_validation=False):
 
 def _personal_rules(trial):
     """Reject unsupported or incomplete historical economics, never guess them."""
+    from prajna_core.data.etf_events import share_events
     from prajna_core.data.etf_threshold_model import L3_OPEN
     from prajna_core.market.pit import observed_signal_clock
     from prajna_core.registry.portfolio import PORTFOLIO_DEFAULTS
@@ -96,12 +97,21 @@ def _personal_rules(trial):
                  "missing_previous_close": "no_mark", "missing_event_evidence": "unresolved_conversion",
                  "anomalous_price_jump": "checked_at_run"}
     days = trial.get("development")
+    costs = trial.get("options", {})
+    if not isinstance(costs, dict) or set(costs) != set(PORTFOLIO_DEFAULTS):
+        return False
+    try:
+        if (number(costs["initial_cash"], "initial cash") <= 0 or any(not 0 <= number(costs[key], key) < 10_000
+                for key in ("transaction_cost_bps", "slippage_bps"))):
+            return False
+    except (TypeError, ValueError):
+        return False
     return (isinstance(days, list) and len(days) >= 2 and days == sorted(set(days))
             and trial.get("score_start") == days[0] and trial.get("execution_policy") == policy
             and trial.get("valuation_policy") == valuation and trial.get("execution_basis") in (L3_OPEN, "observed_open_proxy")
             and trial.get("decision") == "Asia/Shanghai 15:31" and trial.get("execution") == "next_unadjusted_open_proxy"
-            and set(trial.get("options", {})) == set(PORTFOLIO_DEFAULTS)
-            and type(trial.get("benchmark_includes_cash")) is bool and isinstance(trial.get("share_events"), list))
+            and type(trial.get("benchmark_includes_cash")) is bool and isinstance(trial.get("share_events"), list)
+            and trial["share_events"] == share_events(trial["symbols"], trial["warmup"] + days, data_kind=trial["data_kind"]))
 
 
 @contextmanager
@@ -187,6 +197,14 @@ def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False, p
             if (trial["warmup"] != reference["warmup"] or trial["development"] != reference["development"]
                     or "scoring_window" in trial or len(reference["development"]) < len(reference["warmup"])):
                 raise ValueError("Personal Validation requires the complete original frozen Development window")
+            requirement, = package.manifest.data_requirements
+            warmup = len(reference["warmup"])
+            first_history = (reference["development"][-warmup] if warmup else reference["validation"][0])
+            if (sorted(requirement.universe) != reference["symbols"]
+                    or (requirement.history_range != "auto" and (first_history < requirement.history_range.start
+                        or reference["validation"][-1] > requirement.history_range.end))
+                    or max(package.manifest.warmup_sessions, package.manifest.history_requirements.get("bars", 0)) > warmup):
+                raise ValueError("Original strategy does not cover the fixed personal Validation prefix and window")
             proof = {"strategy_identity": package.identity(trial["parameters"]).to_json(), "environment_lock": None,
                      "runtime": personal_validation_runtime(roots)}
         else:
@@ -200,6 +218,9 @@ def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False, p
             result = store.stage_freeze(db, bundle)
             result["authorization"] = "none"
             result["use_history"] = {"status": "unknown", "count": None}
+            if personal_validation:
+                result.update(assessment_kind="personal_historical_validation", independence_verified=False,
+                              historical_runtime_status="unknown", formal_validation_eligible=False, shadow_eligible=False)
             if _disposition(roots, trial, personal_validation=personal_validation)[0] != "requires_boundary_verification":
                 raise ValueError("Strategy or installed runtime changed at the final freeze checkpoint")
         else:

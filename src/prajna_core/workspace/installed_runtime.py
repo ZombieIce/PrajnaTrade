@@ -113,7 +113,8 @@ def validation_runtime_pin(roots, data_kind):
 def personal_validation_runtime(roots):
     """Current ordinary managed installation identity, not old execution proof."""
     state = read_workspace_state(roots.root)
-    if Path(sys.prefix).resolve() != roots.environment.resolve():
+    if (Path(sys.prefix).resolve() != roots.environment.resolve()
+            or Path(sys.executable).resolve() != roots.python.resolve()):
         raise ValueError("Run personal Validation from this workspace's pinned installation")
     verified_discovery_entry(roots, state)
     installation = state["installation"]

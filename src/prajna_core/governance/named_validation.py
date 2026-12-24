@@ -1,18 +1,24 @@
-"""Independent named price-only Validation; real execution is not enabled in this rehearsal."""
+"""Independent named price-only Validation; personal and strict scopes never interchange."""
 
 import base64
 import fcntl
 import os
 import sqlite3
 from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from threading import get_ident
 
-from prajna_core.contracts.schema import digest
+from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.etf_events import share_events
 from prajna_core.data.etf_portfolio import run_validation_portfolio
 from prajna_core.registry.compute import prepare_environment
 from prajna_core.registry.packages import package_from_sources
 from prajna_core.registry.runner import RestrictedRunner
-from prajna_core.workspace.installed_runtime import validation_runtime_pin
+from prajna_core.workspace.installed_runtime import (
+    personal_validation_runtime,
+    validation_runtime_pin,
+)
 
 from .named_authority import (
     NamedValidationAuthority,
@@ -21,6 +27,7 @@ from .named_authority import (
     record_attempt,
     record_failure,
 )
+from .named_grant_check import named_validation_profile
 from .observed_freeze import frozen_summary
 
 
@@ -28,13 +35,20 @@ def _package(roots, bundle):
     bound = bundle["candidate"]
     runtime = bound["runtime_identity"]
     package = package_from_sources({key: base64.b64decode(value, validate=True) for key, value in bundle["sources"].items()})
+    mode, _, _ = named_validation_profile(bundle)
+    if mode == "personal_validation" and (runtime["environment_lock"] is not None or "requirements.txt" in package.sources):
+        raise ValueError("Personal Validation requires the original strategy dependency identity")
     if runtime["environment_lock"] is not None:
         package, _ = prepare_environment(roots.root, package, environment_lock=runtime["environment_lock"])
     package.verified_library()
+    if mode == "personal_validation":
+        current = personal_validation_runtime(roots)
+        if runtime["environment_lock"] is not None or digest(package.manifest) != runtime["manifest_digest"]:
+            raise ValueError("Original personal strategy environment or manifest differs")
+    else:
+        current = validation_runtime_pin(roots, runtime["data_kind"])
     if (package.identity(bundle["parameters"]).to_json() != bound["strategy_code_identity"]
-            or validation_runtime_pin(roots, runtime["data_kind"]) != {
-                key: runtime[key] for key in ("runtime_sha256", "revision", "workspace_ref")
-            }):
+            or any(runtime.get(key) != value for key, value in current.items())):
         raise ValueError("Frozen installed runtime or strategy changed")
     return package
 
@@ -51,11 +65,23 @@ def _report(summary, projection, trial, authorization_id, usage):
         ledger["metrics"]["complete_interval"] = account_complete
         ledger.update(scope="validation", data_kind=summary["data_kind"])
         complete = complete and account_complete
-    complete = complete and trial["benchmark_members"] == summary["execution_rules"]["benchmark_members"]
+    rules = summary["execution_rules"]
+    complete = complete and trial["benchmark_members"] == rules["benchmark_members"]
+    personal = rules["validation_mode"] == "personal_validation"
+    if personal and (set(roles) != {"candidate", "benchmark", "buy_hold"}
+                     or trial["options"] != summary["cost_rules"]
+                     or any(rules.get(key) != value for key, value in trial["execution_policy"].items())):
+        raise ValueError("Personal Validation changed original account or economic rules")
     return {
         **summary, "status": "completed" if complete else "blocked",
         "authorization_id": authorization_id, **usage, "history_status": "unknown",
-        "assessment_kind": "synthetic_validation_rehearsal", "independence_verified": False,
+        "assessment_kind": "personal_historical_validation" if personal else "synthetic_validation_rehearsal",
+        "independence_verified": False,
+        **({"formal_validation_eligible": False, "shadow_eligible": False, "historical_runtime_status": "unknown",
+            "use_count": None, "known_record_count": usage["use_number"],
+            "original_discovery_execution_basis": rules["discovery_execution_basis"],
+            "historical_use_limitation": "Registered usage is incomplete; not a first independent blind validation."}
+           if personal else {}),
         **{name: trial[name] for name in roles}, "execution_basis": trial["execution_basis"],
         "benchmark_members": trial["benchmark_members"], "limits": trial["limits"],
         "warmup_sessions": {"bars": projection["warmup"]}, "evidence_gaps": projection["gaps"],
@@ -155,43 +181,167 @@ def _replay(roots, store, authority, bundle, package, summary, usage, attempt):
         report = _report(summary, projection, trial, authority.authorization_id, {**usage, "attempt": attempt})
         _package(roots, bundle)
         checkpoint()
-        result = store.stage_publish(db, report)
+        result = store.stage_publish(db, report, named_roots=roots)
         record_attempt(db, authority.authorization_id, attempt, report["status"])
         return result
 
 
-def verified_named_release(roots, release_id):
-    """Return only an exact independently completed and human-confirmed synthetic rehearsal release."""
+_ACTIVE_NAMED_RELEASE = ContextVar("active_named_release", default=None)
+
+
+def _lease_roots(roots):
+    physical = roots.root.resolve(strict=True)
+    info = physical.stat()
+    return (physical, info.st_dev, info.st_ino, roots.to_json())
+
+
+def _current_named_lease(roots, release_id, expected_mode):
+    active = _ACTIVE_NAMED_RELEASE.get()
+    if active is None:
+        return None
+    expected_roots, thread, release, bundle, report, checkpoint = active
+    if thread != get_ident() or expected_roots != _lease_roots(roots) or release.release_id != release_id:
+        raise ValueError("Cannot use an active named release lease for another owner, release or thread")
+    if bundle["candidate"]["execution_rules"]["validation_mode"] != expected_mode:
+        raise ValueError("Named release lease belongs to a different Validation mode")
+    checkpoint()
+    return release, deepcopy(bundle), deepcopy(report)
+
+
+@contextmanager
+def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode):
+    """Hold exact active governance release and current source lease together.
+
+    Synthetic-only; a consumer may finish one short account transaction while
+    the lease is live. Checkpoint immediately before commit and commit *inside*
+    the lease. Normal release revocation or source withdrawal must wait. The
+    lease is not data-read or account-opening authorization.
+    """
     from contextlib import closing
 
     from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
 
     from .observed_store import ObservedStore
+    from .release_lock import named_release_guard
+
+    if _ACTIVE_NAMED_RELEASE.get() is not None:
+        raise ValueError("A named release lease already holds the non-reentrant source locks")
+    sha256_text(release_id, "release_id")
+    sha256_text(candidate_digest, "candidate_digest")
+    store = ObservedStore(roots.data, read_only=True)
+    with named_release_guard(store.path.parent):
+        release = store.release_record(release_id)
+        if release.candidate_digest != candidate_digest:
+            raise ValueError("Named release differs from the requested candidate")
+        bundle = store.bundle(release.candidate_digest)
+        report = store.report(release.validation_receipt_id)
+        summary = frozen_summary(bundle)
+        mode, kind, assessment = named_validation_profile(bundle)
+        if (mode != expected_mode or kind != "synthetic" or release.data_kind != "synthetic"
+                or report.get("assessment_kind") != assessment
+                or (mode == "personal_validation" and (report.get("independence_verified") is not False
+                    or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
+                or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
+            raise ValueError("Release is not an approved named Validation rehearsal")
+        _package(roots, bundle)
+        ref = bundle["named_reference"]
+        parent = ref.get("parent")
+        opts = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
+        with open_personal_validation_reference(roots, ref["dataset_name"], version_id=ref["dataset_id"], **opts) as (actual, source_current):
+            if actual != ref:
+                raise ValueError("The exact named source and original parent no longer match")
+            live = True
+
+            def checkpoint():
+                if not live:
+                    raise ValueError("The named release lease is no longer active")
+                source_current()
+                if (store.release_record(release_id) != release or store.bundle(candidate_digest) != bundle
+                        or store.report(release.validation_receipt_id) != report):
+                    raise ValueError("Named release evidence has changed")
+                with closing(store.connect()) as db:
+                    if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (release_id,)).fetchone():
+                        raise ValueError("Named release has been revoked")
+                source_current()
+
+            checkpoint()
+            token = _ACTIVE_NAMED_RELEASE.set((_lease_roots(roots), get_ident(), release, bundle, report, checkpoint))
+            try:
+                yield release, deepcopy(bundle), deepcopy(report), checkpoint
+            finally:
+                live = False
+                _ACTIVE_NAMED_RELEASE.reset(token)
+
+
+@contextmanager
+def open_named_release_lease(roots, release_id, candidate_digest):
+    """Strict synthetic release only, never a personal research release."""
+    with _open_named_release_lease(roots, release_id, candidate_digest, "ordinary") as verified:
+        yield verified
+
+
+@contextmanager
+def open_personal_named_release_lease(roots, release_id, candidate_digest):
+    """Explicitly admitted personal synthetic rehearsal, with live source/release custody."""
+    with _open_named_release_lease(roots, release_id, candidate_digest, "personal_validation") as verified:
+        yield verified
+
+
+def named_release_validation_mode(roots, release_id):
+    """Immutable routing classification only; not current release or account authority."""
+    from .observed_store import ObservedStore
 
     store = ObservedStore(roots.data, read_only=True)
     release = store.release_record(release_id)
-    bundle = store.bundle(release.candidate_digest)
-    report = store.report(release.validation_receipt_id)
-    summary = frozen_summary(bundle)
-    if (summary["runtime_identity"]["engine"] != "prajna-named-etf-validation-v1"
-            or release.data_kind != "synthetic" or report.get("assessment_kind") != "synthetic_validation_rehearsal"
-            or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
-        raise ValueError("Release is not an approved named Validation rehearsal")
-    _package(roots, bundle)
-    ref = bundle["named_reference"]
-    parent = ref.get("parent")
-    opts = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
-    with open_personal_validation_reference(roots, ref["dataset_name"], version_id=ref["dataset_id"], **opts) as (actual, checkpoint):
-        if actual != ref:
-            raise ValueError("The exact named source and original parent no longer match")
-        with closing(store.connect()) as db:
-            if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (release_id,)).fetchone():
-                raise ValueError("Named release has been revoked")
-        checkpoint()
-    return release, bundle, report
+    mode, kind, _ = named_validation_profile(store.bundle(release.candidate_digest))
+    if kind != "synthetic" or release.data_kind != "synthetic":
+        raise ValueError("Real named simulation release is unsupported")
+    return mode
 
 
-def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, confirm):
+def _verified_named_release(roots, release_id, expected_mode):
+    """Read-only convenience; does not keep the lease alive after return."""
+    from .observed_store import ObservedStore
+
+    active = _current_named_lease(roots, release_id, expected_mode)
+    if active is not None:
+        return active
+    release = ObservedStore(roots.data, read_only=True).release_record(release_id)
+    with _open_named_release_lease(roots, release_id, release.candidate_digest, expected_mode) as (checked, bundle, report, _):
+        return checked, bundle, report
+
+
+def verified_named_release(roots, release_id):
+    """Strict named synthetic rehearsal only."""
+    return _verified_named_release(roots, release_id, "ordinary")
+
+
+def verified_personal_named_release(roots, release_id):
+    """Personal named synthetic rehearsal with separate human admission only."""
+    return _verified_named_release(roots, release_id, "personal_validation")
+
+
+def restore_named_package(roots, release_id, candidate_digest):
+    """Restore exact admitted package for a separately authorized synthetic consumer.
+
+    Caller supplies identities only; the bundle is obtained from the current
+    authoritative verifier. The returned package is not a data/account grant.
+    """
+    release, bundle, _ = verified_named_release(roots, release_id)
+    if release.candidate_digest != candidate_digest:
+        raise ValueError("Requested candidate differs from the exact named release")
+    return _package(roots, bundle), bundle
+
+
+def restore_personal_named_package(roots, release_id, candidate_digest):
+    """Restore only an explicitly admitted personal synthetic strategy, never a grant."""
+    release, bundle, _ = verified_personal_named_release(roots, release_id)
+    if release.candidate_digest != candidate_digest:
+        raise ValueError("Requested candidate differs from the exact personal named release")
+    return _package(roots, bundle), bundle
+
+
+def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, confirm, personal_validation=False):
     """Sign only under current source custody and exact installed runtime."""
     from contextlib import ExitStack, closing
 
@@ -200,6 +350,9 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
     if not confirm:
         raise ValueError("Explicit human approval required: --confirm")
     bundle = store.bundle(identity)
+    mode, kind, _ = named_validation_profile(bundle)
+    if kind != "synthetic" or (mode == "personal_validation") != personal_validation:
+        raise ValueError("Named admission requires matching explicit mode and synthetic rehearsal; real release is disabled")
     _package(roots, bundle)
     ref = bundle["named_reference"]
     parent = ref.get("parent")
@@ -212,7 +365,8 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
             roots, ref["dataset_name"], version_id=ref["dataset_id"], **options))
         if actual != ref:
             raise ValueError("Named parent/source custody differs")
-        release = store.stage_admit(db, identity, receipt, admission_id=admission_id, approved_by=approved_by, confirm=confirm)
+        release = store.stage_admit(db, identity, receipt, admission_id=admission_id, approved_by=approved_by,
+                                    confirm=confirm, personal_validation=personal_validation)
         _package(roots, bundle)
         checkpoint()
         return release
