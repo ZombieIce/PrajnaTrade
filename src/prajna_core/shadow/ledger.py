@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from threading import get_ident
 
 from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.workspace.storage import open_existing_directory
 
 _ACTIVE_DRILL_TRANSACTION = ContextVar("active_drill_transaction", default=None)
 
@@ -207,34 +208,76 @@ class ShadowLedger:
         """Atomic first opening or exact idempotent re-open; recover a rolled-back empty schema."""
         if not self._forward_drill:
             raise ValueError("Expected an independent synthetic forward drill account")
-        directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory = open_existing_directory(self.path.parent)
+        handle = None
         try:
             fcntl.flock(directory, fcntl.LOCK_EX)
             info = os.fstat(directory)
-            current = self.path.parent.lstat()
-            if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
-                    or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 raise ValueError("Unsafe synthetic forward drill account directory")
-            # Only initialization may create schema. An existing database must
-            # have the exact intact schema; do not silently repair missing tables.
-            with self.open(initialize=not self.path.exists()) as db, db:
+
+            def private_file(item):
+                return stat.S_ISREG(item.st_mode) and item.st_uid == os.geteuid() and item.st_nlink == 1
+
+            def inode(item):
+                return item.st_dev, item.st_ino
+
+            # Open only a direct owner-managed file, relative to the locked
+            # directory. An absent file is reserved atomically, not recreated
+            # by an unbound SQLite pathname open.
+            flags = os.O_RDWR | os.O_NOFOLLOW
+            created = False
+            try:
+                try:
+                    handle = os.open(self.path.name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    handle = os.open(self.path.name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+                    created = True
+            except OSError as error:
+                raise ValueError("Unsafe synthetic forward drill account file") from error
+            anchor = os.fstat(handle)
+            if not private_file(anchor):
+                raise ValueError("Unsafe synthetic forward drill account file")
+
+            def current():
+                actual = open_existing_directory(self.path.parent)
+                try:
+                    if inode(os.fstat(actual)) != inode(info):
+                        raise ValueError("Unsafe synthetic forward drill account directory changed")
+                    observed = os.stat(self.path.name, dir_fd=directory, follow_symlinks=False)
+                    held = os.fstat(handle)
+                    if (not private_file(observed) or not private_file(held)
+                            or inode(observed) != inode(anchor) or inode(held) != inode(anchor)):
+                        raise ValueError("Unsafe synthetic forward drill account file changed")
+                    for name in os.listdir(directory):
+                        if name.startswith(self.path.name) and not private_file(
+                            os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        ):
+                            raise ValueError("Unsafe synthetic forward drill account file or journal")
+                finally:
+                    os.close(actual)
+
+            current()
+            # Use SQLite mode=rw on the already reserved, checked physical
+            # path. Existing schema is not repaired by opening it.
+            with self.open(initialize=False) as db, db:
+                current()
+                if created:
+                    self._initialize_schema(db)
                 self._begin_forward_drill_write(db)
+                current()
 
                 def schema(conn):
                     return conn.execute(
-                        "SELECT type,name,tbl_name,sql FROM sqlite_master "
-                        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+                        "SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name"
                     ).fetchall()
 
                 with closing(sqlite3.connect(":memory:")) as expected:
                     self._initialize_schema(expected)
-                    # SQLite preserves statement formatting in sqlite_master.
-                    # Compare tokens split on whitespace so existing 4fde
-                    # schema and the shared initializer remain compatible.
-                    def normalized(rows):
-                        return [(kind, name, table, " ".join(sql.split())) for kind, name, table, sql in rows]
-
-                    if (normalized(schema(db)) != normalized(schema(expected))
+                    # Compare every SQLite schema object, including internal
+                    # autoindex rows whose SQL can be NULL. No wildcard can
+                    # hide an extra user trigger/table during recovery.
+                    if (schema(db) != schema(expected)
                             or db.execute("PRAGMA quick_check").fetchall() != [("ok",)]):
                         raise ValueError("Invalid synthetic forward drill account schema")
 
@@ -257,9 +300,13 @@ class ShadowLedger:
                     if (saved_approval != (digest([self.identity, approval]), canonical_json(approval))
                             or {k: approval.get(k) for k in request} != request):
                         raise ValueError("Synthetic forward drill already bound to an immutable account approval")
+                current()
                 checkpoint(approval)
+                current()
             return approval
         finally:
+            if handle is not None:
+                os.close(handle)
             os.close(directory)
 
     def record_account_approval(self, approval, *, checkpoint=None):

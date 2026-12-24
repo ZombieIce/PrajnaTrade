@@ -467,7 +467,7 @@ def test_failed_first_drill_opening_can_retry_new_explicit_approval(tmp_path, mo
         open_account("different-again")
 
 
-@pytest.mark.parametrize("damage", ["stray_control", "partial_identity", "missing_trigger", "missing_table"])
+@pytest.mark.parametrize("damage", ["stray_control", "partial_identity", "missing_trigger", "missing_table", "extra_table", "extra_trigger"])
 def test_empty_drill_recovery_never_repairs_or_claims_nonempty_or_damaged_schema(tmp_path, damage):
     from prajna_core.contracts.schema import canonical_json, digest
     from prajna_core.shadow.ledger import ShadowLedger
@@ -482,8 +482,13 @@ def test_empty_drill_recovery_never_repairs_or_claims_nonempty_or_damaged_schema
             db.execute("INSERT INTO named_account_identity VALUES (1,?,?)", (digest(identity), canonical_json(identity)))
         elif damage == "missing_trigger":
             db.execute("DROP TRIGGER no_approval_rewrite")
-        else:
+        elif damage == "missing_table":
             db.execute("DROP TABLE forward_timing_attempts")
+        elif damage == "extra_table":
+            db.execute("CREATE TABLE sqliteXextra (value TEXT)")
+        else:
+            db.execute("CREATE TRIGGER sqliteXunexpected AFTER INSERT ON account_approval "
+                       "BEGIN INSERT INTO control VALUES (1,1); END")
     request = {"id": "fresh", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
                "expires_at": expires()}
     with pytest.raises(ValueError, match="not empty|incomplete|schema"):
@@ -494,6 +499,7 @@ def test_empty_drill_recovery_never_repairs_or_claims_nonempty_or_damaged_schema
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='no_approval_rewrite'").fetchone()
         if damage == "missing_table":
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='forward_timing_attempts'").fetchone()
+        assert damage == "stray_control" or not db.execute("SELECT 1 FROM control").fetchone()
 
 
 def test_two_concurrent_first_drill_openings_same_approval_are_idempotent(tmp_path):
@@ -519,3 +525,61 @@ def test_two_concurrent_first_drill_openings_same_approval_are_idempotent(tmp_pa
     assert a == b
     ledger = ShadowLedger.for_forward_drill(tmp_path, identity)
     assert ledger.account_approval() == a and not ledger.days()[0]
+
+
+@pytest.mark.parametrize("replacement", ["symlink", "hardlink"])
+def test_drill_first_open_rejects_another_account_file_after_initial_constructor(tmp_path, replacement):
+    import os
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    identity = {"strategy_id": "invented", "account_id": "target", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill"}
+    target = ShadowLedger.for_forward_drill(tmp_path, identity, create=True)
+    other = ShadowLedger.for_forward_drill(tmp_path, {**identity, "account_id": "other"}, create=True)
+    with other.open():
+        pass
+    assert not target.path.exists()
+    if replacement == "symlink":
+        target.path.symlink_to(other.path)
+    else:
+        os.link(other.path, target.path)
+    request = {"id": "fresh", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+               "expires_at": expires()}
+    with pytest.raises(ValueError, match="Unsafe.*file"):
+        target.record_forward_drill_opening(request, checkpoint=lambda _: pytest.fail("wrong account file admitted"))
+    with other.open(initialize=False) as db:
+        assert not db.execute("SELECT 1 FROM account_approval").fetchone()
+        assert not db.execute("SELECT 1 FROM named_account_identity").fetchone()
+
+
+def test_drill_open_rechecks_path_after_native_connection_before_writing(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    identity = {"strategy_id": "invented", "account_id": "target", "scope": "named_synthetic_forward_drill_account_v1",
+                "data_kind": "synthetic", "mode": "forward_drill"}
+    target = ShadowLedger.for_forward_drill(tmp_path, identity, create=True)
+    other = ShadowLedger.for_forward_drill(tmp_path, {**identity, "account_id": "other"}, create=True)
+    with other.open():
+        pass
+    original_open = ShadowLedger.open
+    replaced = target.path.with_name("original.sqlite")
+
+    @contextmanager
+    def swap_after_connection(self, **kwargs):
+        with original_open(self, **kwargs) as db:
+            if self.path == target.path:
+                target.path.rename(replaced)
+                target.path.symlink_to(other.path)
+            yield db
+
+    monkeypatch.setattr(ShadowLedger, "open", swap_after_connection)
+    request = {"id": "fresh", "approved_by": "fixture", "purpose": "synthetic_forward_drill_account_only",
+               "expires_at": expires()}
+    with pytest.raises(ValueError, match="Unsafe.*file.*changed"):
+        target.record_forward_drill_opening(request, checkpoint=lambda _: pytest.fail("changed account file admitted"))
+    assert target.path.is_symlink() and replaced.exists()
+    with other.open(initialize=False) as db:
+        assert not db.execute("SELECT 1 FROM account_approval").fetchone()
