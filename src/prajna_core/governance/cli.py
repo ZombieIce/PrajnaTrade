@@ -18,7 +18,15 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     freeze = commands.add_parser("freeze")
     freeze.add_argument("--workspace")
-    freeze.add_argument("--strategy", required=True)
+    source = freeze.add_mutually_exclusive_group(required=True)
+    source.add_argument("--strategy")
+    source.add_argument("--dataset", help="Inspect the exact named ETF Development receipt before freezing")
+    freeze.add_argument("--dataset-version")
+    inspect = commands.add_parser("inspect", help="Check a named ETF trial without reading held-out prices")
+    inspect.add_argument("--workspace")
+    inspect.add_argument("--dataset", required=True)
+    inspect.add_argument("--dataset-version")
+    inspect.add_argument("--run", required=True)
     freeze.add_argument("--run", required=True, help="Exact completed Discovery run")
     run = commands.add_parser("run")
     run.add_argument("--workspace")
@@ -45,6 +53,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace)
+        if args.command in {"freeze", "inspect"}:
+            if args.dataset:
+                from .named_etf import inspect_named_trial
+
+                with inspect_named_trial(roots, args.dataset, args.run, version_id=args.dataset_version) as result:
+                    print(canonical_json(result))
+                return 3
+            if args.dataset_version is not None:
+                raise ValueError("--dataset-version requires --dataset")
         store = ObservedStore(roots.data)
         if args.command == "freeze":
             result = store.freeze(selected_candidate(roots, args.strategy, args.run))

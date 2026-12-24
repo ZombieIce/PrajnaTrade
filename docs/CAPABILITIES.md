@@ -185,6 +185,8 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [Shadow Live](../.github/skills/prajna-shadow/SKILL.md) | `step` 按受检 Build 推进，`update` 同步或补跑，`report` 查模拟账户 | [历史回放和前向模拟](contracts/observed-shadow.md)分开记账，重复推进须避免重复记账。定时唤醒由外部安排，无券商下单 |
 | [Retro](../.github/skills/prajna-retro/SKILL.md) | 留下研究记录、复盘结论与修订建议 | 复盘 Skill 不会修改已冻结结果或自动扩大研究权限 |
 
+命名 ETF 的操作者可用 `prajna-validation inspect --dataset 名称 --run 试验名` 复核既有 Development 回执；可加 `--dataset-version` 指定已登记的确切数据集。入库数据不重取、不重切。不读取留出行情、不消耗验证次数。对当时没有运行证明的已完成价格口径回执，`inspect` 与相同选择器的 `freeze` 均返回 `requires_discovery_rerun`（退出码 3）：这不是冻结成功，也不是重跑授权。须先具备支持的受检入口并另获同一 Discovery 范围的执行许可。历史用样不明与零次分开；无法匹配的输入不准入。目前不签发命名 ETF 正式候选、验证报告或模拟版本。
+
 上述能力已有各自适用的入口。个人三 ETF 研究期间的 70/30 切分只划定数据边界，不代表已在后 30% 完成验证或已经开始前向跟踪。
 
 ## 8. 安装、旧版兼容和工程保障
@@ -241,3 +243,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | 主线 CI 原生 ETF 超时诊断（内部） | 产品能力不变。仅合成 CI 汇总通过用例中正常退出的 run、resume、compare 命令次数及阶段耗时、调用数；超时另附受限失败阶段提示；不改变真实研究入口、授权、隔离、预算或放行证据。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 布局验收分流 | 产品、权限和日常研究操作不变。跨平台测试区分支持写入与拒绝写入；原生列布局及安装版撤销有[独立合成验收命令](agents/testing.md#430-etf-layout-and-installed-scope-acceptance)，未执行不算通过。 |
 | #446 · 公开旧 Grant 隔离测试排班 | 仅双 Mac 完整测试路线将预先声明的公开重型项独占运行；三组证据共同覆盖全部库存。研究入口、数据及授权不变，托管耗时未验。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 命名 ETF 回执核对（候选） | 个人研究可选择原试验检查回执；缺当时运行证明不补签、不生成候选或打开留出。合成拒绝路径与正式获准验证分列。 |

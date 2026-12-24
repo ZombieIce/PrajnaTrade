@@ -1,0 +1,62 @@
+"""An actual installed operator can inspect an unstamped synthetic named trial without opening market bodies."""
+import pytest
+from acceptance_personal_thirteen_installed import (  # noqa: F401
+    freeze_named_fixture,
+    named_fixture_workspace,
+    output_metadata,
+)
+from test_v2_observed_discovery import MACOS
+from test_workspace_setup import platform as platform
+
+
+@pytest.mark.isolation
+@MACOS
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_workspace):  # noqa: F811
+    workspace, console = named_fixture_workspace
+    assert console("prajna-setup", "verify", "--require-isolation")["status"] == "ready"
+    selector, frozen, warmup, scoring, reserved, allowed = freeze_named_fixture(workspace, console)
+    params = (*selector, "--strategy", "allocation", "--template", "permanent")
+    plan = console("prajna-discovery", "etf", "preview", *params, allowed=set())
+    trial = console("prajna-discovery", "etf", "run", *params, "--preview-id", plan["preview_id"],
+                    "--run", "original", allowed=allowed)
+    assert trial["status"] == "completed" and trial["data_kind"] == "synthetic"
+
+    # Daily partition audit is already installed. Deny the new compact payload representation too;
+    # neither a Developer grant nor a Validation grant is needed to inspect a historical receipt.
+    with (workspace.parent / "operator-audit" / "sitecustomize.py").open("a") as audit:
+        audit.write(
+            "def forbid_member(event, args):\n"
+            "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+            "        if 'etf_members' in Path(os.fsdecode(args[0])).parts: os._exit(88)\n"
+            "sys.addaudithook(forbid_member)\n"
+        )
+    before = output_metadata(workspace)
+    for action in ("inspect", "freeze"):
+        result = console("prajna-validation", action, *selector, "--run", "original", expect=3, allowed=set())
+        assert result["status"] == "requires_discovery_rerun"
+        assert result["reason"] == "missing_contemporaneous_execution_proof"
+        assert result["dataset_id"] == frozen["dataset_id"] and result["research_identity"] == trial["research_identity"]
+        assert result["warmup_sessions"] == len(warmup) and result["scored_sessions"] == len(scoring)
+        assert result["benchmark_members"] == trial["benchmark_members"]
+        assert result["source_development_end"] == scoring[-1]
+        assert result["use_history"] == {"status": "unknown", "count": None}
+        assert result["authorization"] == "none" and "candidate_digest" not in result
+        assert not any(day in str(result) for day in reserved)
+        assert output_metadata(workspace) == before
+
+
+@pytest.mark.parametrize("action", ["inspect", "freeze"])
+def test_unowned_dataset_does_not_open_a_validation_store(tmp_path, capsys, action):
+    import json
+
+    from test_v2_factor_fixed import record_workspace
+
+    from prajna_core.governance.cli import main
+
+    record_workspace(tmp_path)
+    before = output_metadata(tmp_path)
+    assert main([action, "--workspace", str(tmp_path), "--dataset", "no-owner", "--run", "original"]) == 2
+    reply = json.loads(capsys.readouterr().out)
+    assert reply["stage"] == action and reply["status"] == "error" and "candidate_digest" not in reply
+    assert output_metadata(tmp_path) == before
