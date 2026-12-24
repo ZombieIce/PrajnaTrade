@@ -741,7 +741,14 @@ def _listed_dividend_table(text: str) -> tuple[float, dict[str, str]] | None:
     headings = list(_DIVIDEND_TABLE_HEADING.finditer(text))
     if not headings:
         return None
-    amount_cell = text[:headings[0].start()].strip()
+    amount_prefix = text[:headings[0].start()]
+    first_heading = headings[0]
+    # A parenthesized outside venue on the same line, without a colon,
+    # could qualify the amount rather than the first heading.
+    if (first_heading["bracket"] and _dividend_venue(first_heading["bracket"]) == "外"
+            and not first_heading["prefix_colon"] and not re.search(r"\n\s*$", amount_prefix)):
+        return None
+    amount_cell = amount_prefix.strip()
     # The scheme amount must be one complete, explicit positive decimal
     # cell. Never borrow date digits or numbers preceding the scheme.
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", amount_cell):
@@ -792,7 +799,8 @@ def parse_etf_dividend_pdf(
         return None
     normalized = _normalize_zh_text(text)
     scheme_match = re.search(
-        r"本次分红方案[^0-9A-Za-z\n]{0,6}[（(]?\s*单位[:：]?\s*元\s*/\s*(10\s*份|份)[^)）\n]{0,12}[)）]?",
+        r"本次分红方案\s*[（(]\s*单位\s*[:：]?\s*元\s*/\s*(10\s*)?份"
+        r"(?:\s*基金\s*份额)?(?:\s*[,，]?\s*含税)?\s*[)）]",
         normalized,
     )
     if not scheme_match:
@@ -802,7 +810,7 @@ def parse_etf_dividend_pdf(
         return None
     amount, dates = table
     record_date, ex_date, pay_date = (dates[label] for label in ("权益登记日", "除息日", "红利发放日"))
-    unit = "per_10_shares" if "10" in scheme_match.group(1) else "per_share"
+    unit = "per_10_shares" if scheme_match.group(1) else "per_share"
     payload = {
         "symbol": symbol,
         "event_id": f"{symbol}:{ex_date}",

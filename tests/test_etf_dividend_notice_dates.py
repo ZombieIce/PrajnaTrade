@@ -159,3 +159,56 @@ def test_scheme_amount_and_unit_come_from_the_complete_scheme_cell(scheme, amoun
     )
     assert row
     assert (row["amount"], row["amount_unit"]) == (amount, unit)
+
+
+@pytest.mark.parametrize("header", [
+    "本次分红方案（单位：元/份或元/10份）",
+    "本次分红方案（单位：元/10份或元/份）",
+    "本次分红方案（单位：元/份、元/10份）",
+    "本次分红方案（单位：元/10份基金份额，税后）",
+    "本次分红方案（单位：元/份未知单位）",
+    "本次分红方案（单位：元/份",
+])
+def test_ambiguous_or_unknown_scheme_unit_cannot_admit_cash_dividend(header):
+    assert parse_etf_dividend_pdf(
+        f"合成示例 515080\n{header}\n1\n"
+        "红利发放日：2024年6月7日 权益登记日：2024年6月3日 除息日：2024年6月4日",
+        "515080", "invented-unit",
+    ) is None
+
+
+@pytest.mark.parametrize(("header", "unit"), [
+    ("本次分红方案（单位：元/份基金份额）", "per_share"),
+    ("本次分红方案（单位：元/10份基金份额，含税）", "per_10_shares"),
+    ("本次分红方案(单位:元/份,含税)", "per_share"),
+])
+def test_explicit_issuer_unit_with_optional_gross_tax_text(header, unit):
+    row = parse_etf_dividend_pdf(
+        f"合成示例 561580\n{header}\n1\n"
+        "红利发放日：2024年6月7日 权益登记日：2024年6月3日 除息日：2024年6月4日",
+        "561580", "invented-unit",
+    )
+    assert row
+    assert (row["amount"], row["amount_unit"]) == (1.0, unit)
+
+
+@pytest.mark.parametrize("between", ["", " "])
+def test_outside_venue_tightly_after_amount_is_ambiguous(between):
+    assert parse_etf_dividend_pdf(
+        f"合成示例 515080\n本次分红方案（单位：元/10份）0.5{between}"
+        "（场外）红利发放日：2024年6月5日。场内红利发放日：2024年6月7日。"
+        "权益登记日：2024年6月3日。除息日：2024年6月4日",
+        "515080", "invented-amount-qualifier",
+    ) is None
+
+
+@pytest.mark.parametrize("separator", ["\n（场外）", "（场外）："])
+def test_clear_outside_heading_does_not_qualify_scheme_amount(separator):
+    row = parse_etf_dividend_pdf(
+        f"合成示例 515080\n本次分红方案（单位：元/10份）0.5{separator}"
+        "红利发放日：2024年6月5日。场内红利发放日：2024年6月7日。"
+        "权益登记日：2024年6月3日。除息日：2024年6月4日",
+        "515080", "invented-amount-qualifier",
+    )
+    assert row
+    assert (row["amount"], row["pay_date"]) == (0.5, "2024-06-07")
