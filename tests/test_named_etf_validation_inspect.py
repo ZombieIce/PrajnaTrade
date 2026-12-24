@@ -3,6 +3,7 @@ import pytest
 from acceptance_personal_thirteen_installed import (  # noqa: F401
     freeze_named_fixture,
     named_fixture_workspace,
+    opening_allowlist,
     output_metadata,
 )
 from test_v2_observed_discovery import MACOS
@@ -61,11 +62,39 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     assert candidate["scoring_sessions"] == list(reserved)
     assert candidate["authorization"] == "none"
     assert console("prajna-validation", "freeze", *selector, "--run", "fresh", allowed=set()) == candidate
-    blocked = console("prajna-validation", "run", "--candidate", candidate["candidate_digest"],
-                      "--authorization-id", "synthetic-attempt", expect=3, allowed=set())
-    assert blocked["reason"] == "named_validation_reader_not_available"
+    run = ("--candidate", candidate["candidate_digest"], "--authorization-id", "synthetic-attempt")
+    blocked = console("prajna-validation", "run", *run, expect=2, allowed=set())
+    assert blocked["status"] == "error"
     history = console("prajna-validation", "history", "--candidate", candidate["candidate_digest"], allowed=set())
     assert history["use_count"] is None and history["uses"] == []
+    from datetime import UTC, datetime, timedelta
+
+    expiry = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
+    grant = console("prajna-validation", "authorize", *run, "--approved-by", "Synthetic fixture operator",
+                    "--expires-at", expiry, "--confirm", "--acknowledge-unknown", allowed=set())
+    assert grant["status"] == "authorized" and grant["data_kind"] == "synthetic"
+    allowed_validation = opening_allowlist(workspace / "PrajnaData", frozen["source_version_id"],
+                                           visible=(*scoring[-len(warmup):], *reserved),
+                                           reserved=(*warmup, *scoring[:-len(warmup)]))
+    validation = console("prajna-validation", "run", *run, allowed=allowed_validation, timeout=240)
+    assert validation["status"] == "completed" and validation["data_kind"] == "synthetic"
+    assert validation["independence_verified"] is False
+    assert validation["history_status"] == "unknown"
+    for key in ("candidate", "benchmark", "buy_hold"):
+        assert validation[key]["metrics"]["complete_interval"]
+        assert [row["date"] for row in validation[key]["equity_curve"]] == list(reserved)
+    receipt = validation["validation_receipt_id"]
+    assert console("prajna-validation", "run", *run, allowed=set()) == validation
+    approval = ("--candidate", candidate["candidate_digest"], "--receipt", receipt,
+                "--admission-id", "synthetic-human-admission", "--approved-by", "Synthetic fixture operator")
+    rejected = console("prajna-validation", "admit", *approval, expect=2, allowed=set())
+    assert rejected["status"] == "error"
+    release = console("prajna-validation", "admit", *approval, "--confirm", allowed=set())
+    assert release["data_kind"] == "synthetic"
+    assert console("prajna-validation", "release", "--release", release["release_id"], allowed=set()) == release
+    denied = console("prajna-validation", "revoke-authorization", "--authorization-id", "synthetic-attempt", allowed=set())
+    assert denied["status"] == "revoked"
+    assert console("prajna-validation", "run", *run, expect=2, allowed=set())["status"] == "error"
 
 
 @pytest.mark.parametrize("action", ["inspect", "freeze"])

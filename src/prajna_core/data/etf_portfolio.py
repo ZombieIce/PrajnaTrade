@@ -20,17 +20,19 @@ _FIELDS = {"etf_close", "etf_open", "suspended"}
 _MAX_RETRIES = 3
 
 
-def _prepare(projection, package, params, score_start, research_income=None):
+def _prepare(projection, package, params, score_start, research_income=None, *, validation=False):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
-    if (projection["scope"] != "native_etf_discovery_projection_v1"
-            or projection["purpose"] != "historical_discovery" or projection["status"] != "completed"
+    scope = "native_etf_validation_projection_v1" if validation else "native_etf_discovery_projection_v1"
+    purpose = "historical_validation" if validation else "historical_discovery"
+    if (projection["scope"] != scope
+            or projection["purpose"] != purpose or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
             or projection["formal_validation_eligible"] is not False or projection["shadow_eligible"] is not False
             or projection["clock"] != observed_signal_clock()
             or observed_signal_clock(manifest.schedule_policy) != projection["clock"]):
-        raise ValueError("Expected a frozen Shanghai 15:31 ETF Discovery projection")
+        raise ValueError("Expected the frozen Shanghai 15:31 ETF projection for this execution scope")
     if (requirement.market != "cn_etf" or requirement.frequency != "1d"
             or requirement.price_basis != "unadjusted" or requirement.date_axis != "authority"
             or manifest.execution_policy != "actual-open-lot-v1" or manifest.benchmark != default_benchmark(symbols)
@@ -267,6 +269,12 @@ def _ledger(variant, panel, options, decide, checkpoint, count=0, *, marked_band
 def run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
                   include_cash=False, research_income=None):
     """Caller must hold the active native_etf_discovery view through report delivery."""
+    return _run_portfolio(projection, package, parameters, options=options, score_start=score_start,
+                          checkpoint=checkpoint, include_cash=include_cash, research_income=research_income)
+
+
+def _run_portfolio(projection, package, parameters=None, *, options=None, score_start=None, checkpoint,
+                   include_cash=False, research_income=None, validation=False):
     checkpoint()
     if (type(include_cash) is not bool or options is not None
             and (not isinstance(options, dict) or options.keys() - PORTFOLIO_DEFAULTS.keys())):
@@ -277,7 +285,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
     ):
         raise ValueError("Invalid ETF cash settings")
     params = package.normalized_parameters(parameters)
-    package, panel, count = _prepare(projection, package, params, score_start, research_income)
+    package, panel, count = _prepare(projection, package, params, score_start, research_income, validation=validation)
     runner = RestrictedRunner()
     decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
     members = [*panel.symbols, *(["CASH"] if include_cash else [])]
@@ -299,7 +307,7 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
             account.update(scope=research_income["scope"], data_kind=projection["data_kind"])
     with_income = panel.income_proof and panel.income_proof["complete"]
     return {
-        "scope": "development", "data_kind": projection["data_kind"], "research_identity": identity,
+        "scope": "validation" if validation else "development", "data_kind": projection["data_kind"], "research_identity": identity,
         "status": "completed" if all(item["settled"] for item in (candidate, monthly, hold)) else "partial",
         "candidate": candidate, "benchmark": monthly, "buy_hold": hold, "benchmark_includes_cash": include_cash,
         "benchmark_members": members, "options": options, "score_start": panel.dates[0],
@@ -324,3 +332,9 @@ def run_portfolio(projection, package, parameters=None, *, options=None, score_s
         "formal_validation_eligible": False, "shadow_eligible": False,
         "strict_execution_eligible": False, "exploration_only": True,
     }
+
+
+def run_validation_portfolio(projection, package, parameters, *, options, score_start, checkpoint, include_cash):
+    """Price-only accounting on a separately authorized Validation projection, never a Discovery view."""
+    return _run_portfolio(projection, package, parameters, options=options, score_start=score_start,
+                          checkpoint=checkpoint, include_cash=include_cash, validation=True)

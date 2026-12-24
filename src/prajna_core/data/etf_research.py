@@ -314,6 +314,9 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
                 expected = plan["validation_original"]["accounts"]
                 if any(digest(result[key]) != expected[key] for key in ("candidate", "benchmark", "buy_hold")):
                     raise TrialError("New Discovery differs from the original three account ledgers")
+                rules = plan["validation_original"]["rules"]
+                if any(digest(result[key]) != expected_digest for key, expected_digest in rules.items()):
+                    raise TrialError("New Discovery differs from the original execution and benchmark rules")
             result["validation_execution_proof"] = proof
         return result
     except (ValueError, ArithmeticError) as error:
@@ -735,6 +738,8 @@ def _dataset_discovery(roots, args):
             pin["validation_original"] = {
                 "run": original_run, "receipt": digest(original),
                 "accounts": {key: digest(original[key]) for key in ("candidate", "benchmark", "buy_hold")},
+                "rules": {key: digest(original[key]) for key in ("execution_policy", "execution_basis",
+                                                                 "benchmark_members", "opening_evidence", "limits")},
             }
         plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
         plan.update(data_layout=layout, dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)

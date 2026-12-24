@@ -1,7 +1,7 @@
 """Operator inspection of an existing named Development receipt; never a grant or a market reader."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 from prajna_core.contracts.schema import digest
 from prajna_core.data.etf_personal_comparison import personal_view_inputs, restore_personal_trial
@@ -61,7 +61,7 @@ def _disposition(roots, trial):
 
 
 @contextmanager
-def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False):
+def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False, parent_dataset=None, parent_version=None):
     """Keep checked source rights alive until disclosure; read only metadata and original Development receipt."""
     with open_personal_discovery(roots, dataset, version_id=version_id) as view:
         inputs = personal_view_inputs(view)
@@ -94,7 +94,19 @@ def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False):
     # nest these leases or pass its private date vector into a strategy process.
     from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
 
-    with open_personal_validation_reference(roots, dataset, version_id=meta["dataset_id"]) as (reference, checkpoint):
+    with ExitStack() as transaction:
+        if freeze:
+            from .observed_store import ObservedStore
+
+            store = ObservedStore(roots.data)
+            db = transaction.enter_context(closing(store.connect()))
+            transaction.enter_context(db)
+        # Enter the source lease *after* the transaction so its final check runs before commit.
+        reference, checkpoint = transaction.enter_context(
+            open_personal_validation_reference(roots, dataset, version_id=meta["dataset_id"],
+                                               **({"parent_dataset_name": parent_dataset,
+                                                   "parent_version_id": parent_version}
+                                                  if parent_dataset is not None or parent_version is not None else {})))
         if (any(meta[key] != reference[key] for key in ("dataset_id", "dataset_name", "cycle_id", "frozen_id",
                                                          "build_id", "dev_snapshot_id", "data_kind",
                                                          "source_version_id", "calendar_sha256"))
@@ -102,7 +114,24 @@ def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False):
                 or meta["warmup"] != reference["warmup"] or meta["dev_calendar"] != reference["development"]
                 or trial["symbols"] != reference["symbols"]):
             raise ValueError("Named parent boundary and selected Discovery receipt differ")
-        package = load_package(strategies_root(roots.strategies) / trial["strategy_id"])
+        from prajna_core.data import etf_research_reports as reports
+
+        path = reports.personal_trial_path(roots, meta["cycle_id"], run, **{
+            key: inputs[2][key] for key in ("dataset_id", "frozen_id", "snapshot")
+        })
+        reread = reports.restore(path, inputs[2], checkpoint)
+        if digest(reread) != digest(trial) or _disposition(roots, reread)[0] != "requires_boundary_verification":
+            raise ValueError("The original receipt, strategy lock or installed runtime changed before freeze")
+        if "validation_original" in trial:
+            old = trial["validation_original"]
+            prior = reports.restore(path.with_name(old["run"]), inputs[2], checkpoint)
+            if digest(prior) != old["receipt"]:
+                raise ValueError("The original comparison receipt changed before freeze")
+        directory = strategies_root(roots.strategies)
+        selected = directory / trial["strategy_id"]
+        if selected.is_symlink() or selected.parent != directory:
+            raise ValueError("Invalid strategy source before freeze")
+        package = load_package(selected)
         if package.identity(trial["parameters"]).to_json() != trial["package"]:
             raise ValueError("Strategy package changed before freeze")
         proof = trial["validation_execution_proof"]
@@ -112,11 +141,11 @@ def inspect_named_trial(roots, dataset, run, *, version_id=None, freeze=False):
         bundle = _frozen_bundle(trial, package, reference, proof)
         checkpoint()
         if freeze:
-            from .observed_store import ObservedStore
-
-            result = ObservedStore(roots.data).freeze(bundle)
+            result = store.stage_freeze(db, bundle)
             result["authorization"] = "none"
             result["use_history"] = {"status": "unknown", "count": None}
+            if _disposition(roots, trial)[0] != "requires_boundary_verification":
+                raise ValueError("Strategy or installed runtime changed at the final freeze checkpoint")
         else:
             result.update(status="ready_to_freeze", reason="proof_and_parent_boundary_verified",
                           candidate_digest=bundle["candidate"]["identity"],
