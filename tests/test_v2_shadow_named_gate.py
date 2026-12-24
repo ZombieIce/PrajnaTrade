@@ -115,3 +115,37 @@ def test_existing_observed_cli_cannot_open_a_named_release(tmp_path, monkeypatch
     assert "named ETF" in json.loads(capsys.readouterr().out)["error"]
     assert not (workspace.data / "shadow_ledgers").exists()
     assert not (workspace.data / "market_data").exists()
+
+
+@pytest.mark.parametrize("fault", ["missing_role", "repeated_role", "different_members", "different_strategy"])
+def test_consumer_refuses_wrong_original_control_roles(tmp_path, monkeypatch, fault):
+    from prajna_core.shadow import named_release
+
+    workspace = roots(tmp_path)
+    roles = {
+        "candidate": {"variant": "strategy", "members": ["a", "b"], "strategy_identity": {"example": 1}},
+        "benchmark": {"variant": "monthly_equal_weight", "members": ["a", "b", "CASH"]},
+        "buy_hold": {"variant": "buy_and_hold", "members": ["a", "b", "CASH"]},
+    }
+    if fault == "missing_role":
+        del roles["buy_hold"]
+    elif fault == "repeated_role":
+        roles["buy_hold"]["variant"] = roles["benchmark"]["variant"]
+    elif fault == "different_members":
+        roles["buy_hold"]["members"] = ["b", "a", "CASH"]
+    else:
+        roles["candidate"]["strategy_identity"] = {"example": 2}
+    body = {"runtime_identity": {"engine": "prajna-named-etf-validation-v1"},
+            "strategy_code_identity": {"example": 1},
+            "execution_rules": {"symbol_order": ["a", "b"], "benchmark_members": ["a", "b", "CASH"],
+                                "account_roles": roles, "include_cash": True}}
+    expected = digest(body)
+    bad_bundle = {"strategy_id": "strategy", "candidate": {**body, "identity": expected}}
+    # An intentionally false and incomplete authority response, not a fixture that passes.
+    release = StrategyRelease(release_id=R, candidate_digest=expected, validation_receipt_id=V,
+                              admission_record={"invented": True}, scope="synthetic", data_kind="synthetic")
+    report = {"status": "completed", "validation_receipt_id": V, "candidate_digest": expected}
+    monkeypatch.setattr(named_release, "_resolve", lambda *args: (release, bad_bundle, report))
+    with pytest.raises(ValueError, match="three-account roles"):
+        named_release.inspect_release(workspace, R, expected, "replay")
+    assert not (workspace.data / "shadow_ledgers").exists()

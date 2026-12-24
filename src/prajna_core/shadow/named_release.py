@@ -35,11 +35,21 @@ def inspect_release(roots, release_id, expected_candidate, mode):
     if (report.get("status") != "completed" or report.get("validation_receipt_id") != release.validation_receipt_id
             or report.get("candidate_digest") != expected_candidate):
         raise ValueError("Missing or incomplete Validation receipt for the requested candidate")
+    rules = candidate["execution_rules"]
+    roles = rules["account_roles"]
+    if roles != {
+        "candidate": {"variant": bundle["strategy_id"], "members": rules["symbol_order"],
+                      "strategy_identity": candidate["strategy_code_identity"]},
+        "benchmark": {"variant": "monthly_equal_weight", "members": rules["benchmark_members"]},
+        "buy_hold": {"variant": "buy_and_hold", "members": rules["benchmark_members"]},
+    }:
+        raise ValueError("Invalid named ETF three-account roles or original control bindings")
     return {
         "status": "release_verified_not_started",
         "release_id": release_id, "candidate_digest": expected_candidate,
         "validation_receipt_id": release.validation_receipt_id,
         "data_kind": release.data_kind, "mode": mode,
+        "account_roles": {role: {"variant": spec["variant"], "members": spec["members"]} for role, spec in roles.items()},
         "account_authorized": False,
         "next_action": "Account opening requires a separate operator authorization and supported Shadow input path.",
     }
