@@ -175,41 +175,51 @@ class ObservedStore:
             **({"use_history": {"status": "unknown", "known_record_count": len(uses)}} if named else {}),
         }
 
-    def reserve(self, bundle, authorization_id, *, acknowledge_overlap, named_roots=None):
-        """Check exposure and reserve atomically. A retry keeps its original position and warnings."""
-        summary = frozen_summary(bundle)
-        identity = summary["candidate_digest"]
+    def reserve(self, bundle, authorization_id, *, acknowledge_overlap):
+        if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
+            raise ValueError("Named reservation requires the dedicated source-checked operator path")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
-            if named:
-                from .named_authority import NamedValidationAuthority, check_record
+            return self.stage_reserve(db, bundle, authorization_id, acknowledge_overlap=acknowledge_overlap)
 
-                if named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path:
-                    raise ValueError("Named reservation requires its checked operator workspace")
-                check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
-            selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
-                                  (authorization_id,)).fetchone()
-            if selected and selected[0] != identity:
-                raise ValueError("Authorization already bound to another frozen candidate")
-            previous = []
-            for use in self._uses(db, summary):
-                if use["authorization_id"] == authorization_id:
-                    return use.get("validation_receipt_id") or use.get("report_id"), {
-                        "use_number": use["use_number"], "warnings": _warnings(bundle, previous),
-                    }
-                previous.append(use)
-            warnings = _warnings(bundle, previous)
-            if warnings and not acknowledge_overlap:
-                return None, {
-                    "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
-                    "candidate_digest": identity, "use_count": None if named else len(previous), "warnings": warnings,
-                    **({"known_record_count": len(previous), "history_status": "unknown"} if named else {}),
-                    "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
+    def stage_reserve(self, db, bundle, authorization_id, *, acknowledge_overlap, named_roots=None):
+        """Stage an exact reservation in an existing operator transaction."""
+        summary = frozen_summary(bundle)
+        identity = summary["candidate_digest"]
+        named = summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+        if named:
+            from .named_grant_check import NamedValidationAuthority, check_record
+
+            if named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path:
+                raise ValueError("Named reservation requires its checked operator workspace")
+            record = db.execute("SELECT fingerprint,bundle FROM frozen WHERE candidate_digest=?", (identity,)).fetchone()
+            if record is None or record[0] != digest(bundle) or json.loads(record[1]) != bundle:
+                raise ValueError("Named reservation does not match the immutable frozen candidate")
+            check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
+        selected = db.execute("SELECT candidate_digest FROM uses WHERE authorization_id = ?",
+                              (authorization_id,)).fetchone()
+        if selected and selected[0] != identity:
+            raise ValueError("Authorization already bound to another frozen candidate")
+        previous = []
+        for use in self._uses(db, summary):
+            if use["authorization_id"] == authorization_id:
+                return use.get("validation_receipt_id") or use.get("report_id"), {
+                    "use_number": use["use_number"], "warnings": _warnings(bundle, previous),
                 }
-            db.execute("INSERT INTO uses VALUES (?, ?, ?)",
-                       (authorization_id, identity, datetime.now(UTC).isoformat()))
-            return None, {"use_number": len(previous) + 1, "warnings": warnings}
+            previous.append(use)
+        warnings = _warnings(bundle, previous)
+        if warnings and not acknowledge_overlap:
+            return None, {
+                "status": "warning", "scope": "validation", "data_kind": summary["data_kind"],
+                "candidate_digest": identity, "use_count": None if named else len(previous), "warnings": warnings,
+                **({"known_record_count": len(previous), "history_status": "unknown"} if named else {}),
+                "next_action": "Review overlap before continuing this authorization with --acknowledge-overlap.",
+            }
+        if named:
+            check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
+        db.execute("INSERT INTO uses VALUES (?, ?, ?)",
+                   (authorization_id, identity, datetime.now(UTC).isoformat()))
+        return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
     def stage_publish(self, db, report):
         receipt = digest(report)

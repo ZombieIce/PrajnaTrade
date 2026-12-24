@@ -87,12 +87,13 @@ def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=Fa
     summary = frozen_summary(bundle)
     package = _package(roots, bundle)
     RestrictedRunner().check_available()
-    cached, usage = store.reserve(bundle, authorization_id, acknowledge_overlap=acknowledge_overlap, named_roots=roots)
+    cached, usage = _reserve_with_source(roots, store, authority, bundle, acknowledge_overlap=acknowledge_overlap)
     if usage.get("status") == "warning":
         return usage
     if cached:
+        read = read_named_report(roots, store, cached)
         check_named_authority(roots, authority, reserved=False)
-        return store.report(cached)
+        return read
     check_named_authority(roots, authority)
     attempt = begin_attempt(roots, store, authority, bundle)
     try:
@@ -100,6 +101,34 @@ def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=Fa
     except (ArithmeticError, LookupError, OSError, RuntimeError, SyntaxError, TypeError, ValueError, sqlite3.Error):
         record_failure(store, authority, attempt)
         raise
+
+
+
+def _reserve_with_source(roots, store, authority, bundle, *, acknowledge_overlap):
+    from contextlib import closing
+
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+
+    from .named_grant_check import check_record
+
+    reference = bundle["named_reference"]
+    parent = reference.get("parent")
+    options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
+    with closing(store.connect()) as db, db:
+        with open_personal_validation_reference(roots, reference["dataset_name"], version_id=reference["dataset_id"],
+                                               **options) as (verified, checkpoint):
+            if verified != reference:
+                raise ValueError("Named source and original parent no longer match")
+            checkpoint()
+            db.execute("BEGIN IMMEDIATE")
+            result = store.stage_reserve(db, bundle, authority.authorization_id,
+                                         acknowledge_overlap=acknowledge_overlap, named_roots=roots)
+            # The trusted Data lease protects withdrawal through this
+            # checkpoint. A failed final check or elapsed grant rolls back
+            # the uncommitted reservation. Later revocation retains its use.
+            checkpoint()
+            check_record(db, roots, authority, bundle, reserved=False)
+        return result
 
 
 def _replay(roots, store, authority, bundle, package, summary, usage, attempt):

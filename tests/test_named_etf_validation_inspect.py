@@ -95,6 +95,17 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     release = console("prajna-validation", "admit", *approval, "--confirm", allowed=set())
     assert release["data_kind"] == "synthetic"
     assert console("prajna-validation", "release", "--release", release["release_id"], allowed=set()) == release
+    assert console("prajna-validation", "revoke-release", "--release", release["release_id"], allowed=set())["status"] == "revoked"
+    assert console("prajna-validation", "release", "--release", release["release_id"], expect=2, allowed=set())["status"] == "error"
+    assert console("prajna-validation", "admit", *approval, "--confirm", expect=2, allowed=set())["status"] == "error"
+    # A saved result is not permission to open or disclose an expired source.
+    # Keep the original run grant live until after this cached-read refusal.
+    withdrawal = console("prajna-data", "etf-dataset", "--name", "thirteen-rehearsal",
+                         "--source-version", frozen["source_version_id"], "--withdraw-source", allowed=set())
+    assert withdrawal["status"] == "completed"
+    refused = console("prajna-validation", "run", *run, expect=2, allowed=set())
+    assert refused["status"] == "error"
+    assert console("prajna-validation", "report", "--receipt", receipt, expect=2, allowed=set())["status"] == "error"
     denied = console("prajna-validation", "revoke-authorization", "--authorization-id", "synthetic-attempt", allowed=set())
     assert denied["status"] == "revoked"
     assert console("prajna-validation", "run", *run, expect=2, allowed=set())["status"] == "error"
@@ -102,9 +113,6 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     assert history["use_count"] is None and len(history["uses"]) == 1
     assert [event["state"] for event in history["uses"][0]["attempt_events"]] == ["started", "completed"]
     assert history["uses"][0]["authorization_revoked_at"]
-    assert console("prajna-validation", "revoke-release", "--release", release["release_id"], allowed=set())["status"] == "revoked"
-    assert console("prajna-validation", "release", "--release", release["release_id"], expect=2, allowed=set())["status"] == "error"
-    assert console("prajna-validation", "admit", *approval, "--confirm", expect=2, allowed=set())["status"] == "error"
 
 
 @pytest.mark.parametrize("action", ["inspect", "freeze"])
