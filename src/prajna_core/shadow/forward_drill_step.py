@@ -112,6 +112,8 @@ def advance_forward_drill_account(roots, ledger, approval, *, data_authorization
     identity = ledger.identity
     if identity["mode"] != "forward_drill" or identity["data_kind"] != "synthetic":
         raise ValueError("Real market or historical Shadow cannot enter the synthetic forward drill")
+    if ledger.synthetic_phase_activated():
+        raise ValueError("Activated synthetic phase account cannot use the old whole-day writer")
     current = ledger.forward_drill_authority()
     existing = next((row for row in current["attempts"] if row["advance_id"] == advance_id), None)
     if existing:

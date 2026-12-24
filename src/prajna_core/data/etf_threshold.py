@@ -108,19 +108,28 @@ def _modeled_price(row):
         return None
 
 
-def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=()):
+def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=(), phase_status=False):
     """Assemble authorized sessions. Prehistory is decision input, never an execution day."""
+    if phase_status and (modeled or projection.get("scope") != "native_etf_shadow_forward_phase_projection_v1"
+                         or projection.get("purpose") != "synthetic_forward_phase_economic_rehearsal"
+                         or projection.get("data_kind") != "synthetic" or projection.get("actual_forward") is not False
+                         or "dividend_evidence" in projection):
+        raise ValueError("Independent phase statuses require the synthetic price-only rehearsal scope")
     cells = {(r["session"], r["symbol"], r["field"]): r for r in projection["observations"]}
     bars, evidence = {}, {}
     for day in (*prehistory, *projection["dev_calendar"]):
         cutoff = session_cutoff(day, opening=True)
-        signal_cutoff = observed_signal_cutoff(day, projection["clock"]) if modeled else None
+        signal_cutoff = observed_signal_cutoff(day, projection["clock"]) if modeled or phase_status else None
         for symbol in symbols:
             close, opening, status = (cells.get((day, symbol, f)) for f in _FIELDS)
+            closing_status = status
+            if phase_status:
+                status = cells.get((day, symbol, "opening_suspended"))
+                closing_status = cells.get((day, symbol, "closing_suspended"))
             reason = None
             if modeled:
                 reason = modeled_open(opening, status, day)
-            elif not _timely(status, cutoff):
+            elif not _timely(status, cutoff) or (phase_status and type(status["value"]) is not bool):
                 reason = "opening_status_unproven"
             elif status["value"] is not False:
                 reason = "suspended"
@@ -138,6 +147,9 @@ def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=()):
                 price = _price(opening) if reason is None else None
                 nav_close = _price(close) if close else None
                 active = status is not None and status["value"] is False
+                if phase_status:
+                    active = (_timely(closing_status, signal_cutoff) and closing_status["value"] is False)
+                    nav_close = nav_close if active and _timely(close, signal_cutoff) else None
                 proof = {"status": _proof(status)}
             evidence[day, symbol] = {"date": day, "symbol": symbol, "reason": reason,
                                       "open": _proof(opening), **proof}
