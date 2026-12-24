@@ -17,7 +17,7 @@ def test_dates_remain_bound_to_their_own_issuer_field(symbol):
     row = notice(symbol, (
         "权益登记日：2024年6月3日\n除息日：2024年6月4日\n"
         "红利发放日：2024年6月5日（场外）、2024年6月7日（场内）\n"
-        "登记机构清算日期：2024年6月5日 券商结算日期：2024年6月6日"
+        "资金划拨日期：2024年6月4日 登记机构清算日期：2024年6月5日 券商结算日期：2024年6月6日"
     ))
     assert row
     assert [row[key] for key in ("record_date", "ex_date", "pay_date")] == [
@@ -32,6 +32,15 @@ def test_dates_remain_bound_to_their_own_issuer_field(symbol):
     "现金红利发放日：2024年6月5日（场外）",
     "红利发放日：2024年6月5日（登记机构清算日）",
     "场外红利发放日：2024年6月5日",
+    "场外：红利发放日：2024年6月5日",
+    "（场外）红利发放日：2024年6月5日",
+    "（场外）红利发放日：2024年6月5日。场内红利发放日：待定",
+    "(场外): 红利发放日：2024年6月5日",
+    "【场外】红利发放日：2024年6月5日",
+    "场外其他类别 红利发放日：2024年6月5日",
+    "预计红利发放日：2024年6月5日",
+    "预计\n红利发放日：2024年6月5日",
+    "资金划拨日期：2024年6月4日 【场外】红利发放日：2024年6月5日",
     "场外 红利发放日：2024年6月5日。场内 红利发放日：待定",
     "场外\n红利发放日：2024年6月5日。场内\n红利发放日：待定",
     "场外份额红利发放日：2024年6月5日。场内份额红利发放日：待定",
@@ -45,6 +54,10 @@ def test_dates_remain_bound_to_their_own_issuer_field(symbol):
     "红利发放日：2024-06-05—2024-06-07",
     "红利发放日：2024年6月5日（场内）、或2024年6月7日（场内）",
     "红利发放日：2024年6月5日（场内）另定于2024年6月7日（场内）",
+    "红利发放日：2024年6月5日（场内）另定于\n2024年6月7日（场内）",
+    "红利发放日：2024年6月5日（场内）\n待确认",
+    "红利发放日：2024年6月5日（场内）\n另列：2024年6月7日（场内）",
+    "红利发放日：2024年6月5日（场内）。\n2024年6月7日（场内）",
     "红利发放日：2024年6月5日 场外",
     "红利发放日（场外）：2024年6月5日",
     "红利发放日：2024-06-05（场外",
@@ -64,6 +77,7 @@ def test_unqualified_single_dates_and_listed_iso_dates_remain_supported():
 
 @pytest.mark.parametrize("pay_field", [
     "场外 红利发放日：2024年6月5日。场内 红利发放日：2024年6月7日",
+    "场外：红利发放日：2024年6月5日。\n场内：红利发放日：2024年6月7日",
     "场外份额红利发放日：2024年6月5日 场内份额红利发放日：2024年6月7日",
     "场外\n红利发放日：2024年6月5日 场内\n红利发放日：2024年6月7日",
     "场外 份额 红利发放日：2024年6月5日 场内 份额 红利发放日：2024年6月7日",
@@ -78,3 +92,41 @@ def test_separately_labelled_venues_select_the_holder_payment(pay_field):
         row = notice("561580", fields)
         assert row
         assert row["pay_date"] == "2024-06-07"
+
+
+def test_unsupported_lof_code_cannot_become_etf_cash_dividend():
+    assert notice("161505", "权益登记日：2024年6月3日 除息日：2024年6月4日 红利发放日：2024年6月7日") is None
+
+
+def test_ambiguous_outside_venue_between_two_fields_is_not_admitted():
+    assert notice("515080", (
+        "权益登记日：2024年6月3日（场外）除息日：2024年6月4日 "
+        "除息日（场内）：2024年6月4日 红利发放日：2024年6月7日"
+    )) is None
+
+
+def test_clear_parenthesized_headings_select_holder_venue():
+    dates = "权益登记日：2024年6月3日 除息日：2024年6月4日"
+    pay = "（场外）红利发放日：2024年6月5日。\n（场内）红利发放日：2024年6月7日"
+    # A sentence boundary disambiguates a standalone parenthesized heading
+    # from a qualifier attached to the preceding date.
+    for fields in (dates + "。\n" + pay, pay + "。\n" + dates):
+        row = notice("561580", fields)
+        assert row
+        assert row["pay_date"] == "2024-06-07"
+
+
+def test_duplicate_holder_field_cannot_shadow_another_date():
+    assert notice("515080", (
+        "红利发放日：2024年6月5日（场内） 权益登记日：2024年6月3日 "
+        "除息日：2024年6月4日 红利发放日：2024年6月7日（场内）"
+    )) is None
+
+
+def test_repeat_same_holder_date_is_not_multiple_events():
+    row = notice("561580", (
+        "权益登记日：2024年6月3日 除息日：2024年6月4日 "
+        "场内：红利发放日：2024年6月7日。 红利发放日（场内）：2024年6月7日"
+    ))
+    assert row
+    assert row["pay_date"] == "2024-06-07"
