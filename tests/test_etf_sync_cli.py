@@ -1289,3 +1289,118 @@ def test_segmented_dated_price_limit_rules_and_uncovered_gap_rejection(tmp_path)
             "--pool", str(pool_path), "--start", sessions[0], "--through", sessions[-1], env=env,
         )
         assert bad.returncode == 2 and sessions[2] in bad.stderr
+
+
+@pytest.mark.parametrize(("exchange", "symbol"), [("SSE", SSE_ETF), ("SZSE", SZSE_ETF)])
+def test_identified_unparsed_cash_notice_preserves_old_build_and_cannot_publish_no_events(tmp_path, exchange, symbol):
+    """The frozen V1 sync must not interpret unresolved issuer terms as zero dividends."""
+    sessions = weekdays(6, "2026-09-14")
+    pool = etf_pool((SSE_ETF, "SSE"), (SZSE_ETF, "SZSE"))
+    root = tmp_path / "data"
+    _seed_route_a(tmp_path, sessions, pool)
+    pool_path = write_json(tmp_path / "pool.json", pool)
+    with _mock_server(sessions) as (server, responses, observed):
+        responses["month_sessions"]["2026-09"] = sessions
+        env = cli_env(
+            PRAJNATRADE_TEST_ISOLATED="1",
+            PRAJNATRADE_TEST_NOW=f"{sessions[-1]}T16:00:00+08:00",
+            PRAJNATRADE_TEST_PROVIDER_URL=f"http://127.0.0.1:{server.server_port}",
+        )
+        args = ("data", "sync-pool", "--data-root", str(root), "--pool", str(pool_path),
+                "--start", sessions[0], "--through", sessions[-1])
+        baseline = ok(run(*args, env=env))["build_id"]
+        old = root / "builds" / baseline
+        old_files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in old.iterdir() if p.is_file()}
+        old_builds = sorted(p.name for p in (root / "builds").iterdir())
+        manifest = json.loads((old / "manifest.json").read_bytes())
+        queries = [json.loads((root / item["archive_path"]).read_bytes())
+                   for item in manifest["evidence"] if item["kind"] == "dividend_query"]
+        assert {(row["symbol"], row["status"]) for row in queries} == {
+            (SSE_ETF, "no_events"), (SZSE_ETF, "no_events"),
+        }
+        old_snapshot = tmp_path / "before.json"
+        ok(run("data", "export-snapshot", "--data-root", str(root), "--build-id", baseline,
+               "--output", str(old_snapshot)))
+
+        if exchange == "SSE":
+            responses["em_ann"][symbol] = [{
+                "art_code": "ANCASHFAIL", "title": "合成ETF分红公告",
+                "notice_date": f"{sessions[0]} 00:00:00", "display_time": f"{sessions[0]} 18:00:00",
+            }]
+            pdf_key = "H2_ANCASHFAIL_1.pdf"
+        else:
+            responses["szse_ann_pages"][symbol] = [{
+                "title": "合成ETF分红公告", "secCode": [symbol], "id": "SZCASHFAIL",
+                "publishTime": f"{sessions[0]} 18:00:00", "attachPath": "/cash-fail.pdf",
+            }]
+            pdf_key = "cash-fail.pdf"
+
+        def terms(code, amount, venue):
+            def zh(day):
+                return f"{day[:4]}年{int(day[5:7])}月{int(day[8:10])}日"
+            return (
+                f"合成基金代码：{code}\n本次分红方案（单位：元/10份）\n{amount}\n"
+                f"权益登记日：{zh(sessions[1])}\n除息日：{zh(sessions[2])}\n"
+                f"现金红利发放日：{zh(sessions[4])}（{venue}）"
+            )
+
+        # Sina has no cash event in all these cases: the issuer notice must
+        # prevent a false no-events result even without a Sina discrepancy.
+        for text in (
+            terms(symbol, "0", "场内"),
+            terms(symbol, "", "场内"),
+            terms(symbol, "0.5", "场外"),
+            terms("999999", "0.5", "场内"),
+        ):
+            responses["pdfs"][pdf_key] = build_test_pdf(text)
+            requests_before = len(observed)
+            blocked = run(*args, env=env)
+            assert any(pdf_key in request for request in observed[requests_before:])
+            assert blocked.returncode == 2 and "Unverified dividend announcement" in blocked.stderr, blocked.stdout
+            assert symbol in blocked.stderr
+            assert (root / "current").read_text().strip() == baseline
+            assert sorted(p.name for p in (root / "builds").iterdir()) == old_builds
+            assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in old.iterdir() if p.is_file()} == old_files
+
+        after_failure = tmp_path / "after-failure.json"
+        ok(run("data", "export-snapshot", "--data-root", str(root), "--build-id", baseline,
+               "--output", str(after_failure)))
+        assert after_failure.read_bytes() == old_snapshot.read_bytes()
+
+        # A valid, on-exchange dividend and matching Sina cash event still
+        # work on both routes. The existing frozen historical build remains.
+        responses["pdfs"][pdf_key] = build_test_pdf(terms(symbol, "0.5", "场内"))
+        pref = ("sh" if exchange == "SSE" else "sz") + symbol
+        ex_day = sessions[2]
+        responses["sina"][pref] = {
+            "qfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "0.0000"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "0.0500"},
+            ]},
+            "hfq": {"total": 2, "data": [
+                {"d": ex_day, "f": "1", "s": "1.0000", "u": "0.0500"},
+                {"d": "1900-01-01", "f": "1", "s": "1.0000", "u": "0.0000"},
+            ]},
+        }
+        prices = responses[pref]["data"][pref]["day"]
+        prev_close = round(float(prices[1][2]) - 0.05, 3)
+        for price in prices[2:]:
+            price[1:5] = [str(round(float(value) - 0.05, 3)) for value in price[1:5]]
+        price = prices[2]
+        responses["tdx_overrides"][(symbol, ex_day)] = {
+            "prev_close": prev_close, "open": float(price[1]), "close": float(price[2]),
+            "high": float(price[3]), "low": float(price[4]), "volume": 100000,
+            "amount": round(float(price[2]) * 100000, 2),
+        }
+        updated = ok(run(*args, env=env))["build_id"]
+        assert updated != baseline
+        new_snapshot = tmp_path / "after-valid.json"
+        ok(run("data", "export-snapshot", "--data-root", str(root), "--build-id", updated,
+               "--output", str(new_snapshot)))
+        actions = json.loads(new_snapshot.read_bytes())["corporate_actions"]
+        action, = actions
+        assert action["symbol"] == symbol
+        assert action["cash_per_share"] == 0.05
+        assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in old.iterdir() if p.is_file()} == old_files

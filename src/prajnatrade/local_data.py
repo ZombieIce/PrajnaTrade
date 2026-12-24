@@ -1114,8 +1114,12 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
                     ref = str(row.get("id") or row.get("attachPath") or pdf_sha[:16])
                     if is_etf_dividend_title(title):
                         parsed = parse_etf_dividend_pdf(text, symbol, ref, available_at=avail)
-                        if parsed is not None:
-                            parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
+                        if parsed is None:
+                            raise ValueError(
+                                f"Unverified dividend announcement for {exchange} {symbol} ({ref}); "
+                                "cannot verify issuer terms or dividend coverage."
+                            )
+                        parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
                     if is_etf_share_adjustment_title(title):
                         parsed = parse_etf_share_adjustment_pdf(text, symbol, ref)
                         if parsed is not None:
@@ -1140,8 +1144,12 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
                         halt_events.extend(parse_sse_halt_pdf(text, symbol, notice_day or stop))
                     if is_div:
                         parsed = parse_etf_dividend_pdf(text, symbol, row["art_code"], available_at=avail)
-                        if parsed is not None:
-                            parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
+                        if parsed is None:
+                            raise ValueError(
+                                f"Unverified dividend announcement for {exchange} {symbol} ({row['art_code']}); "
+                                "cannot verify issuer terms or dividend coverage."
+                            )
+                        parsed_dividends.append(_ParsedDisclosure(parsed, pdf_url, pdf_sha, avail))
                     if is_share:
                         parsed = parse_etf_share_adjustment_pdf(text, symbol, row["art_code"])
                         if parsed is not None:
