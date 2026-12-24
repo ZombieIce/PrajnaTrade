@@ -20,7 +20,8 @@ _FIELDS = {"etf_close", "etf_open", "suspended"}
 _MAX_RETRIES = 3
 
 
-def _prepare(projection, package, params, score_start, research_income=None, *, validation=False, shadow_replay=False):
+def _prepare(projection, package, params, score_start, research_income=None, *, validation=False, shadow_replay=False,
+             shadow_forward_drill=False):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
@@ -29,7 +30,14 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
     if shadow_replay:
         if validation or projection["data_kind"] != "synthetic" or "dividend_evidence" in projection:
             raise ValueError("Expected the synthetic price-only Shadow replay scope")
+        if shadow_forward_drill:
+            raise ValueError("Shadow replay and forward drill scopes are mutually exclusive")
         scope, purpose = "native_etf_shadow_replay_projection_v1", "historical_shadow_replay"
+    elif shadow_forward_drill:
+        if (validation or projection["data_kind"] != "synthetic" or projection.get("actual_forward") is not False
+                or "dividend_evidence" in projection):
+            raise ValueError("Expected the synthetic price-only Shadow forward drill scope")
+        scope, purpose = "native_etf_shadow_forward_drill_projection_v1", "synthetic_forward_drill_economic_rehearsal"
     if (projection["scope"] != scope
             or projection["purpose"] != purpose or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
@@ -49,8 +57,8 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
     start = days.index(score_start) if score_start is not None else 0
     history = [*projection["warmup"], *days[:start]]
     dates = [*history, *days[start:]]
-    if len(days[start:]) < (1 if shadow_replay else 2) or dates != sorted(set(dates)):
-        raise ValueError("Expected a sorted calendar with one or more Shadow scoring sessions" if shadow_replay
+    if len(days[start:]) < (1 if shadow_replay or shadow_forward_drill else 2) or dates != sorted(set(dates)):
+        raise ValueError("Expected a sorted calendar with one or more Shadow scoring sessions" if shadow_replay or shadow_forward_drill
                          else "Expected a sorted calendar with at least two scoring sessions")
     bounds = requirement.history_range
     if bounds != "auto" and (dates[0] < bounds.start or dates[-1] > bounds.end):
@@ -353,6 +361,17 @@ def run_shadow_replay_sessions(projection, package, parameters, *, options, chec
     Open-ended sessions keep last-close intent pending rather than assume a next
     observed date. The ordinary research/Validation batch API is untouched.
     """
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=False)
+
+
+def run_shadow_forward_drill_sessions(projection, package, parameters, *, options, checkpoint, account_roles):
+    """Explicit independent synthetic forward drill scope; not an actual market or authority reader."""
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True)
+
+
+def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint, account_roles, forward_drill):
     from prajna_core.adapters.observed_replay import ObservedReplay
 
     checkpoint()
@@ -362,7 +381,8 @@ def run_shadow_replay_sessions(projection, package, parameters, *, options, chec
             )):
         raise ValueError("Expected exact frozen ETF cost options")
     params = package.normalized_parameters(parameters)
-    package, panel, count = _prepare(projection, package, params, None, shadow_replay=True)
+    package, panel, count = _prepare(projection, package, params, None, shadow_replay=not forward_drill,
+                                     shadow_forward_drill=forward_drill)
     candidate = account_roles["candidate"]
     members = account_roles["benchmark"]["members"]
     include_cash = "CASH" in members
