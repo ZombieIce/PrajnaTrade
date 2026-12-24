@@ -268,3 +268,19 @@ inputs or already missed dates into a timely decision; next-session 08:30
 recovery checks do not create an earlier missed order. Real release admission,
 account approval, independent source/data authority, actual timing and
 activation are separate gates, none implied by this engineering work.
+
+The [independent synthetic timing classifier](named-shadow-forward-timing.md)
+may be called by a fixture-only timing journal on an existing approved
+synthetic forward-drill account. These are immutable metadata assessments in
+a separate table, not economic sessions, market evidence or Data rights.
+Advance IDs bind one exact invented request; a repeat returns the prior
+assessment, a conflicting retry fails, and the durable missed state is
+derived from the journal rather than supplied by the caller. A same-day
+recheck or next-session recovery cannot reverse it. The journal exposes
+timing status in the drill report while all three economic accounts remain
+unadvanced. Even a `ready` assessment has
+`authority_granted=false`, `opening_eligibility_verified=false` and
+`actual_forward=false`; it cannot authorize orders or an economic day.
+This phase intentionally permits timing assessment of only one independent
+fixture session per account; a new session awaits separately authorized
+synthetic daily Data and engine integration.

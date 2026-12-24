@@ -133,3 +133,81 @@ def assert_installed_forward_drill_opening(console, release):
     assert console("prajna-shadow", "step-forward-drill", *account, expect=2, allowed=set())["status"] == "error"
     assert console("prajna-shadow", "forward-drill-report", *account, allowed=set()) == opened
     return account
+
+
+def test_synthetic_timing_journal_derives_missed_and_never_rebooks(tmp_path):
+    from datetime import datetime
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    ledger = ShadowLedger.for_forward_drill(tmp_path, {
+        "strategy_id": "invented", "account_id": "clock", "scope": "named_synthetic_forward_drill_account_v1",
+        "data_kind": "synthetic", "mode": "forward_drill"}, create=True)
+    approval = ledger.record_account_approval({"id": "fixture"})
+    day, next_day = "2030-02-01", "2030-02-04"
+    source = "1" * 64
+    key = "510300/etf_close"
+
+    def input_at(query):
+        return {key: {"source_version": source, "packet_digest": "2" * 64, "fact_digest": "3" * 64,
+                      "receipt_digest": "4" * 64, "query_digest": "5" * 64,
+                      "effective_at": f"{day}T15:00:00+08:00", "received_at": f"{day}T15:29:00+08:00",
+                      "queryable_observed_by": f"{day}T{query}:00+08:00"}}
+
+    def request(advance_id, phase, job, query):
+        return ledger.record_synthetic_forward_timing(
+            approval, advance_id=advance_id, calendar=[day, next_day], session=day,
+            source_version=source, required=[key], observations=input_at(query), scheduled_phase=phase,
+            job_at=datetime.fromisoformat(job), checkpoint=lambda: None,
+        )
+    late = request("primary", "primary_18", f"{day}T18:00:00+08:00", "15:32")
+    assert late["decision_status"] == "missed" and late["authority_granted"] is False
+    assert request("primary", "primary_18", f"{day}T18:00:00+08:00", "15:32") == late
+    with pytest.raises(ValueError, match="Advance ID"):
+        request("primary", "primary_18", f"{day}T18:00:00+08:00", "15:30")
+    retry = request("retry", "recheck_21", f"{day}T21:00:00+08:00", "15:30")
+    assert retry["decision_status"] == "missed" and retry["prior_status"] == "missed"
+    recovered = request("recovery", "recovery_0830", f"{next_day}T08:30:00+08:00", "15:30")
+    assert recovered["decision_status"] == "recovery_only" and not recovered["may_compute_decision"]
+    assert len(ledger.forward_timing_attempts(approval)) == 3
+    assert not ledger.days()[0]
+    assert all(not row["result"]["actual_forward"] for row in ledger.forward_timing_attempts(approval))
+    ledger.set_paused(True)
+    with pytest.raises(ValueError, match="paused"):
+        request("paused", "recheck_21", f"{day}T21:30:00+08:00", "15:30")
+    assert len(ledger.forward_timing_attempts(approval)) == 3
+
+
+def test_timely_fixture_assessment_is_not_economic_authority_and_rolls_back(tmp_path):
+    import sqlite3
+    from datetime import datetime
+
+    from prajna_core.shadow.ledger import ShadowLedger
+
+    ledger = ShadowLedger.for_forward_drill(tmp_path, {
+        "strategy_id": "invented", "account_id": "timely", "scope": "named_synthetic_forward_drill_account_v1",
+        "data_kind": "synthetic", "mode": "forward_drill"}, create=True)
+    approval = ledger.record_account_approval({"id": "fixture"})
+    day, source, key = "2030-02-01", "1" * 64, "510300/etf_close"
+    kwargs = dict(advance_id="timely", calendar=[day, "2030-02-04"], session=day, source_version=source,
+                  required=[key], observations={key: {
+                      "source_version": source, "packet_digest": "2" * 64, "fact_digest": "3" * 64,
+                      "receipt_digest": "4" * 64, "query_digest": "5" * 64,
+                      "effective_at": f"{day}T15:00:00+08:00", "received_at": f"{day}T15:29:00+08:00",
+                      "queryable_observed_by": f"{day}T15:30:00+08:00",
+                  }}, scheduled_phase="primary_18", job_at=datetime.fromisoformat(f"{day}T18:00:00+08:00"))
+    def deny():
+        raise ValueError("fixture approval checkpoint denied")
+    with pytest.raises(ValueError, match="checkpoint denied"):
+        ledger.record_synthetic_forward_timing(approval, **kwargs, checkpoint=deny)
+    assert ledger.forward_timing_attempts(approval) == [] and not ledger.days()[0]
+    ready = ledger.record_synthetic_forward_timing(approval, **kwargs, checkpoint=lambda: None)
+    assert ready["status"] == "ready" and ready["may_compute_decision"] is True
+    assert ready["authority_granted"] is False and ready["opening_eligibility_verified"] is False
+    assert ready["actual_forward"] is False and not ledger.days()[0]
+    with pytest.raises(ValueError, match="forward drill daily commit"):
+        ledger.commit_named_session(ledger.days()[1], {}, approval=approval, checkpoint=lambda: pytest.fail("no authority"))
+    with ledger.open() as db:
+        with pytest.raises(sqlite3.IntegrityError, match="Immutable synthetic forward timing"):
+            db.execute("INSERT OR REPLACE INTO forward_timing_attempts VALUES (1,?,?,?)", ("timely", "bad", "{}"))
+    assert len(ledger.forward_timing_attempts(approval)) == 1

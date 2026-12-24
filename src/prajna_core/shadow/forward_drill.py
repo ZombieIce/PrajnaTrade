@@ -28,10 +28,14 @@ def _summary(ledger, approval):
     if days:
         raise ValueError("Forward drill economic Data path is not enabled in this opening-only phase")
     accounts, relative = project_accounts(ledger.identity, [])
+    attempts = ledger.forward_timing_attempts(approval)
+    missed = any(row["result"]["decision_status"] == "missed" for row in attempts)
     return {
         **ledger.identity, "account_approval": approval,
-        "status": "paused" if ledger.is_paused() else "awaiting_forward_drill_data_authorization",
+        "status": ("paused" if ledger.is_paused() else "synthetic_timing_missed" if missed
+                   else "awaiting_forward_drill_data_authorization"),
         "data_authorization": None, "sessions": 0, "accounts": accounts, "relative_to": relative,
+        "timing_attempts": len(attempts), "last_timing_rehearsal": attempts[-1]["result"] if attempts else None,
         "as_of_session": None, "actual_forward": False, "schedule_enabled": False,
     }
 
@@ -56,7 +60,7 @@ def open_forward_drill(roots, release_id, candidate_id, *, account_id, approval_
         return _summary(ledger, approval)
 
 
-def read_forward_drill(roots, release_id, candidate_id, *, account_id, action="report"):
+def _load(roots, release_id, candidate_id, account_id):
     identity = _identity(roots, release_id, candidate_id, account_id)
     ledger = ShadowLedger.for_forward_drill(roots.data, identity)
     approval = ledger.account_approval()
@@ -65,6 +69,31 @@ def read_forward_drill(roots, release_id, candidate_id, *, account_id, action="r
     if (approval["purpose"] != _PURPOSE or approved.utcoffset() is None
             or approved > datetime.now(UTC) or approved >= expiry):
         raise ValueError("Invalid independent synthetic forward drill account approval")
+    return ledger, approval
+
+
+def record_forward_drill_timing(
+    roots, release_id, candidate_id, *, account_id, advance_id, calendar, session, source_version,
+    required, observations, scheduled_phase, job_at,
+):
+    """Internal fixture-only timing rehearsal, never Data or economic authorization.
+
+    Caller metadata is explicitly invented; the existing approved synthetic
+    account is rechecked. No public command accepts caller-supplied timestamps
+    or market values, and no account day or actual decision is produced.
+    """
+    with open_shadow_release_lease(roots, release_id, candidate_id) as (_, _, _, checkpoint):
+        ledger, approval = _load(roots, release_id, candidate_id, account_id)
+        ledger.record_synthetic_forward_timing(
+            approval, advance_id=advance_id, calendar=calendar, session=session, source_version=source_version,
+            required=required, observations=observations, scheduled_phase=scheduled_phase, job_at=job_at,
+            checkpoint=checkpoint,
+        )
+        return _summary(ledger, approval)
+
+
+def read_forward_drill(roots, release_id, candidate_id, *, account_id, action="report"):
+    ledger, approval = _load(roots, release_id, candidate_id, account_id)
     if action == "pause":
         ledger.set_paused(True)
     elif action == "resume":

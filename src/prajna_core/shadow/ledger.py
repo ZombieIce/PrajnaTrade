@@ -135,6 +135,16 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_approval_erase BEFORE DELETE ON account_approval
                 BEGIN SELECT RAISE(ABORT, 'Immutable Shadow account approval'); END;
                 """)
+            if self._forward_drill:
+                db.executescript("""CREATE TABLE IF NOT EXISTS forward_timing_attempts (
+                    sequence INTEGER PRIMARY KEY, advance_id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS no_forward_timing_rewrite BEFORE UPDATE ON forward_timing_attempts
+                BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward timing attempt'); END;
+                CREATE TRIGGER IF NOT EXISTS no_forward_timing_erase BEFORE DELETE ON forward_timing_attempts
+                BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward timing attempt'); END;
+                """)
             yield db
 
     def record_account_approval(self, approval, *, checkpoint=None):
@@ -167,6 +177,74 @@ class ShadowLedger:
         if row[0] != digest([self.identity, approval]):
             raise ValueError("Named account identity or approval differs from recorded approval")
         return approval
+
+    def _forward_timing_rows(self, db, approval):
+        if db.execute("SELECT fingerprint, payload FROM account_approval").fetchone() != (
+            digest([self.identity, approval]), canonical_json(approval)
+        ):
+            raise ValueError("Forward timing attempt differs from the original account approval")
+        head, attempts = digest([self.identity, approval]), []
+        for sequence, advance_id, fingerprint, payload in db.execute(
+            "SELECT sequence, advance_id, fingerprint, payload FROM forward_timing_attempts ORDER BY sequence"
+        ):
+            row = json.loads(payload)
+            if sequence != len(attempts) + 1 or row["advance_id"] != advance_id or digest([head, row]) != fingerprint:
+                raise ValueError("Invalid immutable synthetic forward timing sequence")
+            attempts.append(row)
+            head = fingerprint
+        return attempts, head
+
+    def forward_timing_attempts(self, approval):
+        if not self._forward_drill or not self.path.is_file():
+            raise ValueError("Expected an independent synthetic forward drill account")
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            return self._forward_timing_rows(db, approval)[0]
+
+    def record_synthetic_forward_timing(
+        self, approval, *, advance_id, calendar, session, source_version, required, observations,
+        scheduled_phase, job_at, checkpoint,
+    ):
+        """Record a pure invented timing rehearsal only, never a business/economic day."""
+        if not self._forward_drill:
+            raise ValueError("Timing rehearsal cannot write to another Shadow namespace")
+        from prajna_core.contracts.schema import text
+        from prajna_core.data.etf_shadow_forward_timing import classify_synthetic_forward_timing
+
+        text(advance_id, "synthetic timing advance ID")
+        binding = {"calendar": list(calendar), "session": session, "source_version": source_version,
+                   "required": sorted(required)}
+        requested = {**binding, "observations": observations, "scheduled_phase": scheduled_phase,
+                     "job_at": job_at.isoformat()}
+        request_id = digest(requested)
+        with self.open() as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
+                raise ValueError("Synthetic forward drill account is paused")
+            attempts, head = self._forward_timing_rows(db, approval)
+            prior = None
+            for row in attempts:
+                if row["advance_id"] == advance_id:
+                    if row["request_digest"] != request_id:
+                        raise ValueError("Advance ID is already bound to another synthetic timing request")
+                    checkpoint()
+                    return row["result"]
+                if row["binding"] != binding:
+                    raise ValueError("Synthetic timing-only rehearsal cannot change its independent session or source")
+                if row["result"]["decision_status"] == "missed":
+                    prior = "missed"
+            result = classify_synthetic_forward_timing(
+                calendar=calendar, session=session, source_version=source_version, required=required,
+                observations=observations, scheduled_phase=scheduled_phase, job_at=job_at, prior_status=prior,
+            )
+            if (result["scope"] != "synthetic_forward_timing_rehearsal_v1" or result["data_kind"] != "synthetic"
+                    or any(result[key] is not False for key in ("actual_forward", "authority_granted",
+                                                               "opening_eligibility_verified"))):
+                raise ValueError("Synthetic forward timing classification cannot certify economic authority")
+            record = {"advance_id": advance_id, "request_digest": request_id, "binding": binding, "result": result}
+            db.execute("INSERT INTO forward_timing_attempts VALUES (?,?,?,?)",
+                       (len(attempts) + 1, advance_id, digest([head, record]), canonical_json(record)))
+            checkpoint()
+        return result
 
     def record_named_data_grant(self, grant, *, approval, checkpoint=None):
         if self._forward_drill:
