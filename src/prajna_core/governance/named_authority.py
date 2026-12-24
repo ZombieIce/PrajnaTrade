@@ -9,7 +9,12 @@ from prajna_core.contracts.schema import canonical_json, digest, sha256_text, te
 from prajna_core.workspace.setup import owner_workspace_reference
 
 from .named_grant_check import NamedValidationAuthority as NamedValidationAuthority
-from .named_grant_check import check_operator_source, check_record, named_validation_profile, needs_source_lineage
+from .named_grant_check import (
+    check_operator_source,
+    check_record,
+    named_validation_profile,
+    needs_source_lineage,
+)
 from .observed_store import ObservedStore
 
 

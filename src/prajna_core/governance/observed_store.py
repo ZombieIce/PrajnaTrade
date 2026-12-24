@@ -1,9 +1,6 @@
 """Append-only operator records. No Validation payload belongs to a research run."""
 
 import json
-import os
-import sqlite3
-import stat
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +9,11 @@ from prajna_core.contracts import StrategyRelease
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
 
 from .observed_freeze import frozen_summary
+from .observed_store_io import (
+    observed_store_path,
+    open_observed_store_connection,
+    read_frozen_bundle,
+)
 from .release_lock import named_release_guard
 
 
@@ -34,21 +36,9 @@ def _warnings(bundle, uses):
 
 class ObservedStore:
     def __init__(self, data: Path, *, read_only=False):
-        root = data.resolve(strict=True) / "trusted_store"
-        if any((parent / ".git").exists() for parent in (root, *root.parents)):
-            raise ValueError("Validation records must stay outside Git")
-        if not read_only:
-            root.mkdir(mode=0o700, exist_ok=True)
-        info = root.lstat()
-        if info.st_uid != os.geteuid() or info.st_mode != stat.S_IFDIR | 0o700:
-            raise ValueError("Expected a direct private trusted_store; check prajna-setup verify")
-        self.path = root / "observed-validation.sqlite3"
-        if any(item.is_symlink() for item in root.glob(self.path.name + "*")):
-            raise ValueError("Unsafe Validation store link")
+        self.path = observed_store_path(data, read_only=read_only)
         self.read_only = read_only
         if read_only:
-            if not self.path.is_file():
-                raise ValueError("Named operator store unavailable")
             return
         with closing(self.connect()) as db:
             db.executescript("""
@@ -84,10 +74,7 @@ class ObservedStore:
                                   BEGIN SELECT RAISE(ABORT, 'Immutable Validation record'); END;""")
 
     def connect(self):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30) if self.read_only else sqlite3.connect(self.path, timeout=30)
-        db.execute("PRAGMA foreign_keys = ON")
-        db.execute("PRAGMA recursive_triggers = ON")
-        return db
+        return open_observed_store_connection(self.path, read_only=self.read_only)
 
     def stage_freeze(self, db, bundle):
         """Stage a checked candidate in the caller's transaction; never read a separate connection."""
@@ -113,16 +100,8 @@ class ObservedStore:
             return self.stage_freeze(db, bundle)
 
     def bundle(self, identity):
-        sha256_text(identity, "candidate_digest")
         with closing(self.connect()) as db:
-            row = db.execute("SELECT fingerprint, bundle FROM frozen WHERE candidate_digest = ?", (identity,)).fetchone()
-        if row is None:
-            raise ValueError("Unknown frozen candidate")
-        bundle = json.loads(row[1])
-        candidate = dict(bundle["candidate"])
-        if digest(bundle) != row[0] or candidate.pop("identity") != identity or digest(candidate) != identity:
-            raise ValueError("Frozen candidate failed its identity check")
-        return bundle
+            return read_frozen_bundle(db, identity)
 
     def _uses(self, db, summary):
         """Only the selected strategy's operator records; no market or report payloads."""

@@ -1231,9 +1231,11 @@ def read_personal_validation_projection(roots, authority):
     """
     from copy import deepcopy
 
-    from prajna_core.governance.named_authority import require_named_authority
+    from prajna_core.governance.named_authority_reader import reserved_named_binding
 
-    binding = deepcopy(require_named_authority(roots, authority))
+    # Route only using the immutable reserved candidate and grant. The
+    # actual Data lease and exact current source are checked before any payload.
+    binding = deepcopy(reserved_named_binding(roots, authority))
     if (binding.keys() != {"reference", "warmup", "validation", "candidate_digest", "authorization_id",
                            "operator", "mode", "data_kind"}
             or binding["mode"] not in ("ordinary", "personal_validation")
@@ -1245,14 +1247,14 @@ def read_personal_validation_projection(roots, authority):
         raise DatasetIntakeError("Validation authority differs from the verified ETF data reference")
     parent = ref.get("parent", {})
     with _validation_views(roots, ref["dataset_name"], ref["dataset_id"],
-                           parent.get("dataset_name"), parent.get("dataset_id")) as (view, reference, current):
+                           parent.get("dataset_name"), parent.get("dataset_id")) as (view, reference, _):
         if reference != ref:
             raise DatasetIntakeError("Validation authority differs from the current frozen ETF parent or child")
 
         def checkpoint():
-            if require_named_authority(roots, authority) != binding:
+            if reserved_named_binding(roots, authority) != binding:
                 raise DatasetIntakeError("ETF Validation authority changed or is no longer reserved")
-            current()
+            require_active_personal_validation_reference(roots, reference)
 
         checkpoint()
         projection = _validation_projection(roots, view, reference, binding, checkpoint)

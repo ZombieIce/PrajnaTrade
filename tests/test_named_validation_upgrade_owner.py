@@ -144,6 +144,7 @@ def test_checked_reference_does_not_survive_close_or_other_reference(lineage):
 
 def test_raw_callback_tuple_or_unissued_object_cannot_forge_actual_source_lease(lineage):
     from threading import get_ident
+
     from prajna_core.contracts.schema import digest
     roots, store, ref, _runtime, _state, freeze = lineage
     bundle = freeze()
