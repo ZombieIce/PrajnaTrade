@@ -91,7 +91,7 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
                      "Insufficient scored sessions", "Parameter coverage", "25.00%", "12.50%",
                      "decision_failed", "Not observed"):
         assert expected in panel
-    for forbidden in ("OMIT-SOURCE", "OMIT-FILL", "OMIT-POINT", grant, "<svg"):
+    for forbidden in ("OMIT-SOURCE", "OMIT-FILL", "OMIT-POINT", grant, "<script"):
         assert forbidden not in html.stdout
 
     mixed = raw_operator(*args[:-1], "income", "--robustness", "--format", "html", **html_options)
@@ -102,6 +102,10 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
     wrong_period = raw_operator(*args[:-1], "wrong-calendar", "--robustness", "--format", "html", **html_options)
     assert wrong_period.returncode == 2 and "<!doctype" not in wrong_period.stdout
     assert "active frozen Development scope" in json.loads(wrong_period.stdout)["error"]
+    out_of_scope = raw_operator("etf", "resume", "--name", name, "--cycle", cycle, "--research-grant", grant,
+                                "--run", "wrong-calendar", "--format", "html", **html_options)
+    assert out_of_scope.returncode == 2 and "scoring scope" in json.loads(out_of_scope.stdout)["error"]
+    assert "<!doctype" not in out_of_scope.stdout and "2099-01-01" not in out_of_scope.stdout
     basic = raw_operator(*args, "--format", "html", **html_options)
     assert basic.returncode == 3 and heading not in basic.stdout and "<!doctype" in basic.stdout
 
@@ -238,3 +242,28 @@ def test_incomparable_receipts_are_refused_before_robustness(change, expected):
     high = {**_trial("higher", days, window=60), **change}
     with pytest.raises(ValueError, match=expected):
         compare_trials([_trial("lower", days), high], robustness=True)
+
+
+def test_missing_initial_nav_blocks_all_years_and_valid_subwindow_uses_initial_cash():
+    from prajna_core.data.etf_report_dashboard import project
+
+    days = ["2024-12-31", "2025-01-02", "2025-01-03"]
+    rows = [_trial(name, days, nav=[101, 102, 103]) for name in ("one", "two")]
+    for row in rows:
+        row["options"].pop("initial_cash")
+    compared = compare_trials(rows, robustness=True)
+    assert all(a["reason"] == "initial_nav_not_recorded"
+               for t in compared["parameter_robustness"]["observed_trials"] for a in t["accounts"]["candidate"]["annual"])
+    views = [project(row) for row in rows]
+    assert all(year[-1] is None for v in views for year in v["roles"][0]["annual"])
+    html = render(compared, comparison=True, display_views=views)
+    assert "initial_nav_not_recorded" in html and "初始净值未记录" in html
+    for row in rows:
+        detail = html.split(f'<summary>{row["run_name"]} · 研究策略', 1)[1].split("</details>", 1)[0]
+        assert detail.split("</table>", 1)[0].count("<td>未记录</td>") == 2
+    subwindow = _trial("subwindow", days[1:], nav=[101, 103])
+    subwindow["warmup"] = days[:1]
+    view = project(subwindow)
+    assert view["dates"] == tuple(days[1:])
+    assert round(view["roles"][0]["annual"][0][-1], 6) == .03
+    assert view["roles"][0]["nav"] == [101, 103]

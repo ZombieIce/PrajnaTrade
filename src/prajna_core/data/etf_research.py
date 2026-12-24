@@ -380,6 +380,17 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
             return restore_personal_trial(roots, view, meta, selection, binding, run)
         return reports.restore(_trial_path(roots, cycle, run, binding), binding, view.checkpoint)
 
+    html = getattr(args, "format", "json") == "html"
+    display_views = []
+    if html:
+        from prajna_core.data.etf_report_dashboard import project
+
+        permitted = set(meta["dev_calendar"])
+
+        def project_html(receipt):
+            if set(receipt["dev_calendar"]) - permitted or set(receipt["symbols"]) - set(selection["symbols"]):
+                raise TrialError("ETF report cannot verify the current scoring scope")
+            return project(receipt)
     if args.action == "run":
         report = _run(roots, args, view, meta, selection, binding, plan, package)
     elif args.action == "compare":
@@ -398,6 +409,13 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
             first = next(rows)
             frozen_scoring.update(calendar=first["warmup"] + first["development"], warmup_sessions=len(first["warmup"]))
             rows = chain((first,), rows)
+        if html:
+            def with_views(receipts):
+                for receipt in receipts:
+                    yield receipt
+                    display_views.append(project_html(receipt))
+
+            rows = with_views(rows)
         try:
             report = reports.compare_trials(rows, robustness=args.robustness, frozen_scoring=frozen_scoring)
         except reports.IncompatibleTrials as error:
@@ -406,6 +424,8 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
             raise
     elif args.run:
         report = restore(args.run)
+        if html:
+            display_views.append(project_html(report))
     else:
         names = _trial_names(roots, cycle, binding)
         from prajna_core.data.etf_trial_identity import recorded_identity
@@ -418,10 +438,10 @@ def _consume_discovery(roots, args, name, cycle, view, meta, selection, binding,
         report = {"status": "completed", "scope": "development", "data_kind": meta["data_kind"],
                   "name": name, "cycle_id": cycle, "runs": names, "trials": trials,
                   "history_status": "verified_receipts" if trials else "no_recorded_trials"}
-    if getattr(args, "format", "json") == "html":
+    if html:
         from prajna_core.data.etf_research_html import render
 
-        raw = render(report, comparison=args.action == "compare")
+        raw = render(report, comparison=args.action == "compare", display_views=display_views)
     else:
         raw = canonical_json(report)
     view.checkpoint()
