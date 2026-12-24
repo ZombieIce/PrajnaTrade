@@ -31,9 +31,11 @@ def verified_forward_drill_state(roots, release_id, candidate_id, *, account_id)
     """Only current exact release, account approval, date prefix and ledger head, not market values."""
     identity = forward_drill_identity(roots, release_id, candidate_id, account_id)
     ledger = ShadowLedger.for_forward_drill(roots.data, identity)
-    approval = ledger.account_approval()
+    state = ledger.forward_drill_authority()
+    approval = state["approval"]
     verify_forward_drill_approval(approval)
-    if ledger.is_paused():
+    if state["paused"]:
         raise ValueError("Synthetic forward drill account is paused")
-    days, head = ledger.days()
-    return identity, approval, tuple(row["date"] for row in days), head
+    if state["missed"]:
+        raise ValueError("Synthetic forward drill has a terminal missed day; no retroactive decision")
+    return identity, approval, state["dates"], state["head"]

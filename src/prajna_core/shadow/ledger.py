@@ -7,9 +7,13 @@ import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from threading import get_ident
 
 from prajna_core.contracts.schema import canonical_json, digest
+
+_ACTIVE_DRILL_TRANSACTION = ContextVar("active_drill_transaction", default=None)
 
 
 class ShadowLedger:
@@ -176,6 +180,14 @@ class ShadowLedger:
                 CREATE TRIGGER IF NOT EXISTS no_forward_timing_erase BEFORE DELETE ON forward_timing_attempts
                 BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward timing attempt'); END;
                 """)
+            db.executescript("""CREATE TABLE IF NOT EXISTS forward_economic_attempts (
+                day TEXT PRIMARY KEY, advance_id TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS no_forward_economic_rewrite BEFORE UPDATE ON forward_economic_attempts
+            BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward economic attempt'); END;
+            CREATE TRIGGER IF NOT EXISTS no_forward_economic_erase BEFORE DELETE ON forward_economic_attempts
+            BEGIN SELECT RAISE(ABORT, 'Immutable synthetic forward economic attempt'); END;
+            """)
 
     def _begin_forward_drill_write(self, db):
         # A rollback-journal RESERVED writer can stage rows and then wait on
@@ -231,7 +243,7 @@ class ShadowLedger:
                 identity_row = (digest(self.identity), canonical_json(self.identity))
                 if saved_identity is None and saved_approval is None:
                     for table in ("control", "named_shadow_grant", "named_shadow_grant_revoked",
-                                  "forward_timing_attempts", "sessions"):
+                                  "forward_timing_attempts", "forward_economic_attempts", "sessions"):
                         if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
                             raise ValueError("Incomplete synthetic forward drill account is not empty")
                     approval = {**request, "approved_at": datetime.now(UTC).isoformat()}
@@ -326,6 +338,8 @@ class ShadowLedger:
             self._begin_forward_drill_write(db)
             if db.execute("SELECT 1 FROM control WHERE paused=1").fetchone():
                 raise ValueError("Synthetic forward drill account is paused")
+            if db.execute("SELECT 1 FROM named_shadow_grant").fetchone():
+                raise ValueError("Independent economic drill account cannot accept pure caller timing metadata")
             attempts, head = self._forward_timing_rows(db, approval)
             prior = None
             for row in attempts:
@@ -375,12 +389,14 @@ class ShadowLedger:
         if not self._named_controls:
             raise ValueError("Expected named synthetic account authority")
         fingerprint = digest([self.identity, approval, grant])
-        with self.open() as db, db:
+        with self.open(initialize=not self._forward_drill) as db, db:
             if self._forward_drill:
                 self._begin_forward_drill_write(db)
                 last = db.execute("SELECT fingerprint FROM sessions ORDER BY day DESC LIMIT 1").fetchone()
                 if (last[0] if last else digest(self.identity)) != expected_head:
                     raise ValueError("Forward drill account head changed before Data approval")
+                if db.execute("SELECT 1 FROM forward_timing_attempts LIMIT 1").fetchone():
+                    raise ValueError("Pure timing rehearsal account cannot be promoted to an economic drill")
             else:
                 db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone():
@@ -480,6 +496,121 @@ class ShadowLedger:
                        (int(paused),))
             checkpoint()
         return paused
+
+    def _drill_authority(self, db, *, staged=None):
+        bound = db.execute("SELECT fingerprint,payload FROM named_account_identity").fetchone()
+        if bound != (digest(self.identity), canonical_json(self.identity)):
+            raise ValueError("Synthetic forward drill identity differs from its actual account")
+        row = db.execute("SELECT fingerprint,payload FROM account_approval").fetchone()
+        if row is None:
+            raise ValueError("Missing account approval")
+        approval = json.loads(row[1])
+        if row != (digest([self.identity, approval]), canonical_json(approval)):
+            raise ValueError("Synthetic forward drill approval differs from the actual account")
+        grant_row = db.execute("SELECT fingerprint,payload FROM named_shadow_grant").fetchone()
+        grant = json.loads(grant_row[1]) if grant_row else None
+        if grant_row and grant_row != (digest([self.identity, approval, grant]), canonical_json(grant)):
+            raise ValueError("Invalid immutable synthetic forward drill Data grant")
+        paused = bool(db.execute("SELECT 1 FROM control WHERE paused=1").fetchone())
+        revoked = bool(db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone())
+        dates, head = [], digest(self.identity)
+        seen_staged_day = False
+        for date, fingerprint, payload in db.execute("SELECT * FROM sessions ORDER BY day"):
+            item = json.loads(payload)
+            if item["date"] != date or digest([head, item]) != fingerprint:
+                raise ValueError("Invalid synthetic forward economic ledger chain")
+            if staged and date == staged["date"]:
+                if staged["status"] != "committed" or item != staged["session"]:
+                    raise ValueError("Unexpected staged synthetic forward session")
+                seen_staged_day = True
+                continue
+            dates.append(date)
+            head = fingerprint
+        missed, attempts, seen_staged_attempt = False, [], False
+        for date, advance_id, fingerprint, payload in db.execute("SELECT * FROM forward_economic_attempts ORDER BY day"):
+            attempt = json.loads(payload)
+            if (attempt["date"] != date or attempt["advance_id"] != advance_id
+                    or fingerprint != digest([self.identity, approval, attempt])):
+                raise ValueError("Invalid immutable synthetic forward economic attempt")
+            if staged and date == staged["date"]:
+                if attempt != staged:
+                    raise ValueError("Unexpected staged synthetic forward economic attempt")
+                seen_staged_attempt = True
+                continue
+            if missed:
+                raise ValueError("Synthetic forward economic attempt after terminal missed day")
+            missed = attempt["status"] == "missed"
+            attempts.append(attempt)
+        if staged and (not seen_staged_attempt or seen_staged_day != (staged["status"] == "committed")):
+            raise ValueError("Synthetic forward economic staged records disappeared")
+        if dates != [item["date"] for item in attempts if item["status"] == "committed"]:
+            raise ValueError("Synthetic forward account sessions differ from immutable economic attempts")
+        return {"approval": approval, "paused": paused, "revoked": revoked, "grant": grant,
+                "dates": tuple(dates), "head": head, "missed": missed, "attempts": attempts}
+
+    def forward_drill_authority(self):
+        """Actual current account state, excluding this transaction's own staged row only."""
+        if not self._forward_drill or not self.path.is_file():
+            raise ValueError("Unknown synthetic forward drill account")
+        active = _ACTIVE_DRILL_TRANSACTION.get()
+        if active is not None:
+            db, path, physical, identity, thread, staged, live = active
+            stat_result = self.path.lstat()
+            if (not live or thread != get_ident() or path != self.path or physical != (stat_result.st_dev, stat_result.st_ino)
+                    or not stat.S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1
+                    or stat_result.st_uid != os.geteuid() or identity != digest(self.identity) or not db.in_transaction):
+                raise ValueError("Active drill checkpoint identity or transaction differs")
+            return self._drill_authority(db, staged=staged)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            db.execute("BEGIN")
+            return self._drill_authority(db)
+
+    def commit_forward_drill_attempt(self, prior, attempt, *, approval, checkpoint):
+        """One independently authorized synthetic economic result, or terminal missed with no session."""
+        if not self._forward_drill or _ACTIVE_DRILL_TRANSACTION.get() is not None:
+            raise ValueError("Expected an independent synthetic forward drill account transaction")
+        if (attempt.get("status") not in ("committed", "missed") or attempt.get("actual_forward") is not False
+                or attempt.get("data_kind") != "synthetic" or attempt["authority"]["prior_head"] != prior):
+            raise ValueError("Synthetic forward economic attempt scope or prefix differs")
+        with self.open(initialize=False) as db, db:
+            self._begin_forward_drill_write(db)
+            current = self._drill_authority(db)
+            grant = current["grant"]
+            if (current["approval"] != approval or current["paused"] or current["revoked"] or current["missed"]
+                    or grant is None or current["head"] != prior
+                    or db.execute("SELECT 1 FROM forward_timing_attempts LIMIT 1").fetchone()):
+                raise ValueError("Synthetic forward economic authority or prefix is no longer current")
+            if (grant.get("scope") != "named_shadow_forward_drill_data_grant_v1"
+                    or grant["data_authorization_id"] != attempt["authority"]["data_authorization_id"]
+                    or grant["source_digest"] != attempt["authority"]["source_digest"]):
+                raise ValueError("Synthetic forward attempt differs from independent Data grant")
+            index = grant["warmup_sessions"] + len(current["dates"])
+            if (index >= len(grant["calendar"]) or attempt["date"] != grant["calendar"][index]
+                    or any(row["advance_id"] == attempt["advance_id"] for row in current["attempts"])):
+                raise ValueError("Synthetic forward attempt differs from exact next date or advance ID")
+            if attempt["status"] == "committed":
+                session = attempt["session"]
+                if (session["date"] != attempt["date"] or session["snapshot"]["date"] != attempt["date"]
+                        or session["advance_id"] != attempt["advance_id"] or session["authority"] != attempt["authority"]):
+                    raise ValueError("Synthetic forward session differs from its economic attempt")
+                db.execute("INSERT INTO sessions VALUES (?,?,?)",
+                           (attempt["date"], digest([prior, session]), canonical_json(session)))
+            elif attempt["session"] is not None:
+                raise ValueError("Missed synthetic forward day cannot create an economic session")
+            db.execute("INSERT INTO forward_economic_attempts VALUES (?,?,?,?)",
+                       (attempt["date"], attempt["advance_id"], digest([self.identity, approval, attempt]),
+                        canonical_json(attempt)))
+            physical = self.path.stat()
+            live = [True]
+            token = _ACTIVE_DRILL_TRANSACTION.set(
+                (db, self.path, (physical.st_dev, physical.st_ino), digest(self.identity), get_ident(), attempt, live)
+            )
+            try:
+                checkpoint()
+            finally:
+                live.clear()
+                _ACTIVE_DRILL_TRANSACTION.reset(token)
+        return attempt
 
     def days(self):
         result = []

@@ -128,3 +128,94 @@ def test_forward_grant_final_checkpoint_failure_never_publishes(account, monkeyp
     with pytest.raises(ValueError, match="release revoked"):
         named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True)
     assert ledger.named_data_grant_status(approval=approval) is None and not ledger.days()[0]
+
+
+def attempt(ledger, *, status="committed", advance_id="day-one"):
+    _, head = ledger.days()
+    authority = {"prior_head": head, "data_authorization_id": "independent-data", "source_digest": S}
+    day = "2030-01-03"
+    session = ({"date": day, "snapshot": {"date": day}, "authority": authority, "advance_id": advance_id}
+               if status == "committed" else None)
+    return {"date": day, "advance_id": advance_id, "status": status, "data_kind": "synthetic",
+            "actual_forward": False, "authority": authority, "session": session}
+
+
+def test_forward_economic_transaction_reuses_only_actual_locked_prior_authority(account):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    roots, ledger, approval, _ = account
+    grant = named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True)
+    original = forward_drill_state.verified_forward_drill_state(roots, R, C, account_id="drill")
+    row = attempt(ledger)
+    _, head = ledger.days()
+    checked = []
+
+    def checkpoint():
+        # Separate readonly API calls are backed by this exact EXCLUSIVE
+        # transaction, not a new SQLite connection that deadlocks itself.
+        assert forward_drill_state.verified_forward_drill_state(roots, R, C, account_id="drill") == original
+        assert named_data_grant_check.require_named_forward_drill_data_grant(
+            roots, R, C, account_id="drill", data_authorization_id="independent-data") == grant
+        ctx = copy_context()
+        checked.append(ctx)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(ctx.run, ledger.forward_drill_authority)
+            with pytest.raises(ValueError, match="Active drill checkpoint"):
+                future.result(timeout=3)
+
+    ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=checkpoint)
+    assert ledger.days()[0] == [row["session"]]
+    assert ledger.forward_drill_authority()["attempts"] == [row]
+    with pytest.raises(ValueError, match="Active drill checkpoint"):
+        checked[0].run(ledger.forward_drill_authority)
+    with pytest.raises(ValueError, match="no longer current"):
+        ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=lambda: pytest.fail("duplicate"))
+    assert ledger.days()[0] == [row["session"]]
+
+
+def test_terminal_missed_attempt_is_durable_without_economic_session_and_failed_commit_rolls_back(account):
+    roots, ledger, approval, _ = account
+    named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True)
+    row = attempt(ledger, status="missed")
+    _, head = ledger.days()
+
+    def denied():
+        assert ledger.forward_drill_authority()["attempts"] == []
+        raise ValueError("source revoked during final check")
+
+    with pytest.raises(ValueError, match="source revoked"):
+        ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=denied)
+    assert ledger.days() == ([], head) and ledger.forward_drill_authority()["attempts"] == []
+    ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=lambda: None)
+    assert ledger.days() == ([], head) and ledger.forward_drill_authority()["attempts"] == [row]
+    with pytest.raises(ValueError, match="terminal missed"):
+        forward_drill_state.verified_forward_drill_state(roots, R, C, account_id="drill")
+    with pytest.raises(ValueError, match="no longer current"):
+        ledger.commit_forward_drill_attempt(head, attempt(ledger), approval=approval,
+                                            checkpoint=lambda: pytest.fail("missed cannot be recovered"))
+    assert ledger.days() == ([], head)
+
+
+def test_pure_timing_journal_is_never_economic_authority_or_promoted(account):
+    roots, ledger, approval, _ = account
+    ledger.record_synthetic_forward_timing(
+        approval, advance_id="pure", calendar=["2030-01-03", "2030-01-04"], session="2030-01-03",
+        source_version=S, required=["invented"], observations={}, scheduled_phase="primary_18",
+        job_at=datetime.fromisoformat("2030-01-03T18:00:00+08:00"), checkpoint=lambda: None,
+    )
+    with pytest.raises(ValueError, match="cannot be promoted"):
+        named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True)
+    assert not ledger.days()[0] and ledger.named_data_grant_status(approval=approval) is None
+
+
+def test_economic_account_cannot_accept_pure_caller_timing_metadata(account):
+    roots, ledger, approval, _ = account
+    named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True)
+    with pytest.raises(ValueError, match="cannot accept pure caller"):
+        ledger.record_synthetic_forward_timing(
+            approval, advance_id="pure", calendar=["2030-01-03", "2030-01-04"], session="2030-01-03",
+            source_version=S, required=["invented"], observations={}, scheduled_phase="primary_18",
+            job_at=datetime.fromisoformat("2030-01-03T18:00:00+08:00"), checkpoint=lambda: None,
+        )
+    assert not ledger.days()[0] and ledger.forward_timing_attempts(approval) == []

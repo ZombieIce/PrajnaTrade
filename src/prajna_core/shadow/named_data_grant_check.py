@@ -73,7 +73,12 @@ def require_named_forward_drill_data_grant(roots, release_id, candidate_id, *, a
 
     identity, approval, _, _ = verified_forward_drill_state(roots, release_id, candidate_id, account_id=account_id)
     ledger = ShadowLedger.for_forward_drill(roots.data, identity)
-    grant = ledger.named_data_grant(approval=approval)
+    account = ledger.forward_drill_authority()
+    if account["approval"] != approval or account["paused"] or account["missed"] or account["revoked"]:
+        raise ValueError("Independent synthetic forward drill Data grant revoked or account unavailable")
+    grant = account["grant"]
+    if grant is None:
+        raise ValueError("Independent synthetic forward drill Data authorization not recorded")
     if any(grant.get(k) != v for k, v in {
         **forward_drill_grant_binding(roots, identity, approval), "scope": FORWARD_DRILL_GRANT_SCOPE,
         "data_authorization_id": data_authorization_id,
