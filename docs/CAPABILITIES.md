@@ -247,4 +247,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | 主线 CI 原生 ETF 超时诊断（内部） | 产品能力不变。仅合成 CI 汇总通过用例中正常退出的 run、resume、compare 命令次数及阶段耗时、调用数；超时另附受限失败阶段提示；不改变真实研究入口、授权、隔离、预算或放行证据。 |
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 布局验收分流 | 产品、权限和日常研究操作不变。跨平台测试区分支持写入与拒绝写入；原生列布局及安装版撤销有[独立合成验收命令](agents/testing.md#430-etf-layout-and-installed-scope-acceptance)，未执行不算通过。 |
 | #446 · 公开旧 Grant 隔离测试排班 | 仅双 Mac 完整测试路线将预先声明的公开重型项独占运行；三组证据共同覆盖全部库存。研究入口、数据及授权不变，托管耗时未验。 |
-| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 命名 ETF 回执核对（候选） | 个人研究可选择原试验检查回执；缺当时运行证明不补签、不生成候选或打开留出。合成拒绝路径与正式获准验证分列。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 命名 ETF 个人 Validation | 选择已有完整价格回执，`inspect/freeze --personal-validation` 核原策略、三账、冻结及当前受管安装，不补签历史运行证明。个人模式单独确认授权并登记用样，按父子原留出及紧邻开发预热复用原三账执行器；独立性未知，不是正式认证，不自动准入。严格路径仍需原运行证明；真实部署及真实执行尚待验收与授权。 |

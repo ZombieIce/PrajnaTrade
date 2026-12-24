@@ -209,3 +209,33 @@ synthetic liaison requires a genuinely admitted personal version, separate
 account and data approvals, a first observed replay day and report, and refusal
 after revocation. Real personal release, real account and actual forward
 execution remain unavailable.
+
+
+### Personal named ETF historical Validation (explicit mode)
+
+`prajna-validation inspect|freeze --dataset NAME --run RUN --personal-validation`
+selects an existing completed price-only named Discovery receipt. A named child
+requires both original parent identifiers. It checks full original Development
+calendar, package source/parameter identity, all three accounts, benchmark
+roles, original valuation, fees and share-event rules. The initial supported
+strategy has no additional declared compute environment. A genuinely missing
+original dependency identity or incompatible rule is blocked, not guessed.
+The current ordinary managed installation is pinned and checked again before
+and after strategy replay. This is not an attestation of the old interpreter
+or a replacement for strict contemporaneous execution evidence.
+
+The distinct `personal_validation` candidate requires `authorize --personal-validation
+--confirm --acknowledge-unknown`. Only the exact active operator reservation
+permits the separate Data source to read the frozen Validation sessions and
+adjacent original Development prefix; ordinary Discovery cannot request these
+quotes. Uses and attempts are retained, and same-ID resume returns its sealed
+report while the original named source remains valid. The account engine is
+the existing ETF portfolio engine with an explicit Validation projection,
+not a renamed Discovery result or another trading model. Reports carry
+`personal_historical_validation`, unknown historical usage/runtime, and false
+independence/Formal/Shadow eligibility. This is not a first independent blind
+validation. Real formal admission or real Shadow is unavailable. An explicitly
+confirmed separate synthetic personal admission uses `admit --personal-validation
+--confirm` for engineering replay only and its own checked release/restore
+entry; default strict admission refuses it. The old strict mode retains its
+original requirements and does not silently upgrade or downgrade candidates.
