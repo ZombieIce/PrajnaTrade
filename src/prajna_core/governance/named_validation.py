@@ -242,8 +242,7 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
 
     if _ACTIVE_NAMED_RELEASE.get() is not None:
         raise ValueError("A named release lease already holds the non-reentrant source locks")
-    if expected_mode == PERSONAL_TRACKING:
-        require_no_personal_dataset_lease()
+    require_no_personal_dataset_lease()
     sha256_text(release_id, "release_id")
     sha256_text(candidate_digest, "candidate_digest")
     store = ObservedStore(roots.data, read_only=True)
@@ -338,10 +337,9 @@ def _verified_named_release(roots, release_id, expected_mode):
     active = _current_named_lease(roots, release_id, expected_mode)
     if active is not None:
         return active
-    if expected_mode == PERSONAL_TRACKING:
-        from prajna_core.data.etf_personal_dataset import require_no_personal_dataset_lease
+    from prajna_core.data.etf_personal_dataset import require_no_personal_dataset_lease
 
-        require_no_personal_dataset_lease()
+    require_no_personal_dataset_lease()
     release = ObservedStore(roots.data, read_only=True).release_record(release_id)
     with _open_named_release_lease(roots, release_id, release.candidate_digest, expected_mode) as (checked, bundle, report, _):
         return checked, bundle, report
@@ -494,6 +492,11 @@ def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, app
                 if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                     raise ValueError("Real personal admission requires the existing DELETE journal mode")
                 db.execute("BEGIN EXCLUSIVE")
+                # An independent connection could have changed journal mode
+                # between the initial check and the acquired transaction.
+                if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    raise ValueError("Real personal admission journal mode changed before the transaction")
+                db.execute("PRAGMA busy_timeout=0")
                 if db.execute(selection, (identity, admission_id)).fetchone() != row:
                     raise ValueError("Admission binding changed before the transaction")
                 if row and db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():

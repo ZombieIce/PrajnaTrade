@@ -317,6 +317,29 @@ def test_reader_wait_past_actual_expiry_cannot_publish(tracking, monkeypatch):
     assert source['opens'] == 1 and counts(store) == (1, 1, 0, 0)
 
 
+def test_journal_mode_switch_between_precheck_and_begin_cannot_publish(tracking, monkeypatch):
+    import sqlite3
+
+    _, store, _, _, source, _ = tracking
+    original = store.connect
+    switched = []
+
+    def trace(sql):
+        if sql == 'BEGIN EXCLUSIVE' and not switched:
+            with closing(sqlite3.connect(store.path)) as other:
+                switched.append(other.execute('PRAGMA journal_mode=WAL').fetchone())
+
+    def traced_connection():
+        connection = original()
+        connection.set_trace_callback(trace)
+        return connection
+
+    monkeypatch.setattr(store, 'connect', traced_connection)
+    with pytest.raises(ValueError, match='journal mode changed'):
+        admission(tracking)
+    assert switched == [('wal',)] and source['opens'] == 1 and counts(store) == (1, 1, 0, 0)
+
+
 def test_cli_real_release_requires_both_explicit_modes(tracking, capsys):
     roots, store, candidate, report, _, expires = tracking
     cmd = ['admit', '--workspace', str(roots.root), '--candidate', candidate,
