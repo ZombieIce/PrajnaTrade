@@ -1,7 +1,7 @@
 """Append-only operator records. No Validation payload belongs to a research run."""
 
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -32,6 +32,24 @@ def _warnings(bundle, uses):
                 "now_in_discovery": sorted(earlier & development),
             })
     return warnings
+
+
+@contextmanager
+def _personal_stage_write(db, *, personal):
+    """Do not leave a personal write staged when its final custody check fails."""
+    if not personal:
+        yield
+        return
+    if not db.in_transaction:
+        raise ValueError("Personal Validation stage requires its operator transaction")
+    db.execute("SAVEPOINT personal_validation_stage")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK TO personal_validation_stage")
+        raise
+    finally:
+        db.execute("RELEASE personal_validation_stage")
 
 
 class ObservedStore:
@@ -203,8 +221,12 @@ class ObservedStore:
             }
         if named:
             check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
-        db.execute("INSERT INTO uses VALUES (?, ?, ?)",
-                   (authorization_id, identity, datetime.now(UTC).isoformat()))
+        personal = named and summary["execution_rules"].get("validation_mode") == "personal_validation"
+        with _personal_stage_write(db, personal=personal):
+            db.execute("INSERT INTO uses VALUES (?, ?, ?)",
+                       (authorization_id, identity, datetime.now(UTC).isoformat()))
+            if personal:
+                check_record(db, named_roots, NamedValidationAuthority(identity, authorization_id), bundle, reserved=False)
         return None, {"use_number": len(previous) + 1, "warnings": warnings}
 
     @staticmethod
@@ -226,8 +248,9 @@ class ObservedStore:
     def stage_publish(self, db, report, *, named_roots=None):
         bundle = self._publishing_bundle(db, report)
         candidate = bundle["candidate"]
-        if (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
-                and candidate["execution_rules"].get("validation_mode") == "personal_validation"):
+        personal = (candidate["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1"
+                    and candidate["execution_rules"].get("validation_mode") == "personal_validation")
+        if personal:
             from .named_grant_check import NamedValidationAuthority, check_record
 
             if (named_roots is None or ObservedStore(named_roots.data, read_only=True).path != self.path
@@ -241,12 +264,16 @@ class ObservedStore:
                          bundle, reserved=True)
         receipt = digest(report)
         authorization_id = report["authorization_id"]
-        db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
-                   (authorization_id, receipt, canonical_json(report)))
-        stored, payload = db.execute("SELECT receipt_id,payload FROM reports WHERE authorization_id=?",
-                                     (authorization_id,)).fetchone()
-        if stored != receipt or digest(json.loads(payload)) != receipt:
-            raise ValueError("Authorization already bound to different report")
+        with _personal_stage_write(db, personal=personal):
+            db.execute("INSERT OR IGNORE INTO reports VALUES (?, ?, ?)",
+                       (authorization_id, receipt, canonical_json(report)))
+            stored, payload = db.execute("SELECT receipt_id,payload FROM reports WHERE authorization_id=?",
+                                         (authorization_id,)).fetchone()
+            if stored != receipt or digest(json.loads(payload)) != receipt:
+                raise ValueError("Authorization already bound to different report")
+            if personal:
+                check_record(db, named_roots, NamedValidationAuthority(report["candidate_digest"], authorization_id),
+                             bundle, reserved=False)
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
         return {**report, key: receipt}
 

@@ -39,14 +39,14 @@ def named_validation_profile(bundle):
     raise ValueError("Unsupported named Validation profile; real strict authorization remains disabled")
 
 
-def needs_source_lineage(bundle, current_owner):
-    """Only a personal assessment may refer to the exact verified original owner."""
+def requires_current_source(bundle, current_owner):
+    """Every personal assessment requires current exact Data custody."""
     mode, _, _ = named_validation_profile(bundle)
-    if bundle["named_reference"]["owner"] == current_owner:
-        return False
-    if mode != "personal_validation":
+    if mode == "personal_validation":
+        return True
+    if bundle["named_reference"]["owner"] != current_owner:
         raise ValueError("Named Validation authorization no longer covers these inputs")
-    return True
+    return False
 
 
 def check_record_for_routing(db, roots, authority, bundle, *, reserved):
@@ -72,7 +72,7 @@ def check_record_for_routing(db, roots, authority, bundle, *, reserved):
             or bundle["named_reference"]["data_kind"] != kind
             or digest(bundle["named_reference"]) != record["reference_digest"] or expiry(record["expires_at"]) <= datetime.now(UTC)):
         raise ValueError("Named Validation authorization no longer covers these inputs")
-    if needs_source_lineage(bundle, current_owner):
+    if requires_current_source(bundle, current_owner):
         if read_workspace_state(roots.root)["revision"] != bundle["candidate"]["runtime_identity"]["revision"]:
             raise ValueError("Named Validation candidate runtime revision differs")
     return record

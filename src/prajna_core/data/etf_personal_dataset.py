@@ -1050,17 +1050,21 @@ def require_active_personal_validation_reference(roots, reference):
 
 
 @contextmanager
-def checked_personal_validation_reference(roots, reference):
-    """Reopen a frozen reference, or reuse the very same verified non-reentrant Data scope."""
+def checked_personal_validation_reference(roots, reference, *, finalize=None):
+    """Reopen or reuse exact verified custody; writes finish under the owning source locks."""
+    if finalize is not None and not callable(finalize):
+        raise DatasetIntakeError("Expected a Validation transaction finalizer")
     if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
+        if finalize is not None:
+            raise DatasetIntakeError("A Validation write requires its own source transaction")
         require_active_personal_validation_reference(roots, reference)
         yield
         require_active_personal_validation_reference(roots, reference)
         return
     parent = reference.get("parent", {})
-    with open_personal_validation_reference(roots, reference["dataset_name"], version_id=reference["dataset_id"],
-                                           parent_dataset_name=parent.get("dataset_name"),
-                                           parent_version_id=parent.get("dataset_id")) as (actual, _):
+    with _validation_views(roots, reference["dataset_name"], reference["dataset_id"],
+                           parent.get("dataset_name"), parent.get("dataset_id"),
+                           finalize=finalize) as (_, actual, _):
         if actual != reference:
             raise DatasetIntakeError("The frozen personal Validation reference differs from the current source")
         require_active_personal_validation_reference(roots, reference)
@@ -1222,7 +1226,7 @@ def _validation_projection(roots, view, reference, binding, checkpoint):
 
 
 @contextmanager
-def read_personal_validation_projection(roots, authority):
+def read_personal_validation_projection(roots, authority, *, finalize=None):
     """Reserved governance operator read; never called by the Discovery view.
 
     The governance owner verifies the actual active reservation and operator;
@@ -1242,12 +1246,14 @@ def read_personal_validation_projection(roots, authority):
             or binding["data_kind"] not in ("real", "synthetic")
             or binding["mode"] == "ordinary" and binding["data_kind"] != "synthetic"):
         raise DatasetIntakeError("Only verified synthetic ordinary or personal ETF Validation authority is supported")
+    if finalize is not None and (binding["mode"] != "personal_validation" or not callable(finalize)):
+        raise DatasetIntakeError("Only personal Validation may finalize the operator report transaction")
     ref = binding["reference"]
     if ref["scope"] != "personal_etf_validation_reference_v1" or ref["data_kind"] != binding["data_kind"]:
         raise DatasetIntakeError("Validation authority differs from the verified ETF data reference")
     parent = ref.get("parent", {})
     with _validation_views(roots, ref["dataset_name"], ref["dataset_id"],
-                           parent.get("dataset_name"), parent.get("dataset_id")) as (view, reference, _):
+                           parent.get("dataset_name"), parent.get("dataset_id"), finalize=finalize) as (view, reference, _):
         if reference != ref:
             raise DatasetIntakeError("Validation authority differs from the current frozen ETF parent or child")
 

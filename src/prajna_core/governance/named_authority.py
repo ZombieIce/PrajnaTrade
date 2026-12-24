@@ -2,7 +2,7 @@
 
 import json
 import os
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
@@ -13,7 +13,7 @@ from .named_grant_check import (
     check_operator_source,
     check_record,
     named_validation_profile,
-    needs_source_lineage,
+    requires_current_source,
 )
 from .observed_store import ObservedStore
 
@@ -52,13 +52,37 @@ def _schema(store):
                                BEGIN SELECT RAISE(ABORT, 'Immutable named Validation authorization'); END;""")
 
 
-def _source_scope(roots, bundle):
-    """Historical source origins require the verified Data lease before the DB transaction."""
-    if not needs_source_lineage(bundle, owner_workspace_reference(roots)):
+def _source_scope(roots, bundle, *, finalize=None):
+    """Personal Validation requires the verified current Data lease before the DB transaction."""
+    if not requires_current_source(bundle, owner_workspace_reference(roots)):
         return nullcontext()
     from prajna_core.data.etf_personal_dataset import checked_personal_validation_reference
 
-    return checked_personal_validation_reference(roots, bundle["named_reference"])
+    return checked_personal_validation_reference(roots, bundle["named_reference"], finalize=finalize)
+
+
+@contextmanager
+def _operator_write(roots, store, bundle, checkpoint):
+    """Finish a personal write at the final Data check, not after its custody exits."""
+    with closing(store.connect()) as db:
+        if not requires_current_source(bundle, owner_workspace_reference(roots)):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+            return
+
+        def finalize():
+            checkpoint(db)
+            db.execute("PRAGMA busy_timeout=0")
+            db.commit()
+
+        try:
+            with _source_scope(roots, bundle, finalize=finalize):
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            if db.in_transaction:
+                db.rollback()
 
 
 def grant_named(roots, store, identity, authorization_id, *, approved_by, expires_at, confirm, acknowledge_unknown,
@@ -82,15 +106,14 @@ def grant_named(roots, store, identity, authorization_id, *, approved_by, expire
         "usage_history": "unknown", "purpose": purpose,
         **({"validation_mode": mode} if personal_validation else {}),
     }
-    def checkpoint():
+    def checkpoint(_db):
         if (owner_workspace_reference(roots) != fields["owner"]
                 or runtime["workspace_ref"] != fields["owner"] or expires <= _now()):
             raise ValueError("Candidate and current operator owner or authorization expiry differ")
         check_operator_source(roots, bundle, fields["owner"])
 
-    with _source_scope(roots, bundle), closing(store.connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        checkpoint()
+    with _operator_write(roots, store, bundle, checkpoint) as db:
+        checkpoint(db)
         row = db.execute("SELECT payload FROM named_authorizations WHERE authorization_id=?", (authorization_id,)).fetchone()
         if row:
             if db.execute("SELECT 1 FROM named_revocations WHERE authorization_id=?", (authorization_id,)).fetchone():
@@ -98,12 +121,12 @@ def grant_named(roots, store, identity, authorization_id, *, approved_by, expire
             record = json.loads(row[0])
             if any(record[key] != value for key, value in fields.items()):
                 raise ValueError("Authorization ID is already bound to another scope")
-            checkpoint()
+            checkpoint(db)
             return {"status": "authorized", **record}
         record = {**fields, "approved_at": _now().isoformat()}
         db.execute("INSERT INTO named_authorizations VALUES (?,?,?,?)",
                    (authorization_id, identity, digest(record), canonical_json(record)))
-        checkpoint()
+        checkpoint(db)
     return {"status": "authorized", **record}
 
 
@@ -155,16 +178,18 @@ def record_attempt(db, authorization_id, attempt, state):
 
 
 def begin_attempt(roots, store, authority, bundle):
-    with _source_scope(roots, bundle), closing(store.connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
+    def checkpoint(db):
         check_record(db, roots, authority, bundle, reserved=True)
+
+    with _operator_write(roots, store, bundle, checkpoint) as db:
+        checkpoint(db)
         row = db.execute("SELECT attempt,state FROM named_attempt_events WHERE authorization_id=? ORDER BY event_id DESC LIMIT 1",
                          (authority.authorization_id,)).fetchone()
         if row and row[1] == "started":
             record_attempt(db, authority.authorization_id, row[0], "interrupted")
         attempt = row[0] + 1 if row else 1
         record_attempt(db, authority.authorization_id, attempt, "started")
-        check_record(db, roots, authority, bundle, reserved=True)
+        checkpoint(db)
     return attempt
 
 

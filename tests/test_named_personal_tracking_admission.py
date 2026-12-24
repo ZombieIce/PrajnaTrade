@@ -4,7 +4,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from test_personal_named_validation import fixture  # noqa: F401
+from test_personal_named_validation import data_scope, fixture, install_invented_reference  # noqa: F401
 
 from prajna_core.data import etf_personal_dataset
 from prajna_core.governance import named_etf, named_tracking_policy, named_validation
@@ -28,9 +28,10 @@ def tracking(fixture, monkeypatch):  # noqa: F811
     store = ObservedStore(roots.data)
     store.freeze(bundle)
     expires = (datetime.now(UTC) + timedelta(minutes=5)).isoformat()
+    install_invented_reference(monkeypatch, roots, reference)
     grant_named(roots, store, identity, 'invented-v-use', approved_by='Fixture', expires_at=expires,
                 confirm=True, acknowledge_unknown=True, personal_validation=True)
-    with closing(store.connect()) as db, db:
+    with data_scope(roots, bundle), closing(store.connect()) as db, db:
         db.execute('BEGIN IMMEDIATE')
         store.stage_reserve(db, bundle, 'invented-v-use', acknowledge_overlap=True, named_roots=roots)
         replay = deepcopy(trial)

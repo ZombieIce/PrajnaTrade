@@ -161,3 +161,202 @@ def test_raw_callback_tuple_or_unissued_object_cannot_forge_actual_source_lease(
         finally:
             etf_personal_dataset._ACTIVE_VALIDATION_REFERENCE.reset(token)
     assert store.history(identity)["uses"] == []
+
+
+def test_same_owner_withdrawal_denies_every_personal_operator_path(fixture, monkeypatch):  # noqa: F811
+    """Independent Spec's regression: same owner is not current source custody."""
+    roots, _, trial, bundle = fixture
+    reference = bundle["named_reference"]
+    assert reference["owner"] == bundle["candidate"]["runtime_identity"]["workspace_ref"]
+    state = {"available": True, "opens": 0}
+
+    def checkpoint():
+        if not state["available"]:
+            raise ValueError("Invented source withdrawn")
+
+    @contextmanager
+    def checked_views(actual_roots, versions):
+        assert actual_roots == roots and versions == {reference["dataset_name"]: reference["dataset_id"]}
+        state["opens"] += 1
+        checkpoint()
+        yield {reference["dataset_name"]: SimpleNamespace(checkpoint=checkpoint)}
+
+    monkeypatch.setattr(etf_personal_dataset, "_personal_views", checked_views)
+    monkeypatch.setattr(etf_personal_dataset, "_validation_reference", lambda view: deepcopy(reference))
+    store = ObservedStore(roots.data)
+    store.freeze(bundle)
+    identity = bundle["candidate"]["identity"]
+    authority = NamedValidationAuthority(identity, "prior")
+    assert _grant(roots, store, bundle, "prior")["status"] == "authorized"
+    assert state["opens"] == 1
+    assert check_named_authority(roots, authority, reserved=False) == bundle
+    state["available"] = False
+    with pytest.raises(ValueError, match="withdrawn"):
+        _grant(roots, store, bundle, "after-withdrawal")
+    with pytest.raises(ValueError, match="withdrawn"):
+        check_named_authority(roots, authority, reserved=False)
+    with pytest.raises(ValueError, match="withdrawn"):
+        named_validation._reserve_with_source(roots, store, authority, bundle, acknowledge_overlap=True)
+    with closing(store.connect()) as db, db, pytest.raises(ValueError, match="reference"):
+        db.execute("BEGIN IMMEDIATE")
+        store.stage_reserve(db, bundle, "prior", acknowledge_overlap=True, named_roots=roots)
+    assert store.history(identity)["uses"] == []
+
+    # Even a trusted caller that catches the final source exception within
+    # the transaction must not accidentally commit the failed staged write.
+    state["available"] = True
+    with etf_personal_dataset.checked_personal_validation_reference(roots, reference), closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+
+        def withdraw_on_use(sql):
+            if sql.startswith("INSERT INTO uses"):
+                state["available"] = False
+
+        db.set_trace_callback(withdraw_on_use)
+        with pytest.raises(ValueError, match="withdrawn"):
+            store.stage_reserve(db, bundle, "prior", acknowledge_overlap=True, named_roots=roots)
+        state["available"] = True
+        assert db.execute("SELECT count(*) FROM uses").fetchone() == (0,)
+
+    # Establish an actual reservation only while current, and then withdraw.
+    state["available"] = True
+    assert named_validation._reserve_with_source(roots, store, authority, bundle, acknowledge_overlap=True)[1]["use_number"] == 1
+    state["available"] = False
+    with pytest.raises(ValueError, match="withdrawn"):
+        with etf_personal_dataset.read_personal_validation_projection(roots, authority):
+            pytest.fail("Withdrawn source cannot open any payload")
+    replay = deepcopy(trial)
+    for account in ("candidate", "benchmark", "buy_hold"):
+        replay[account]["equity_curve"] = [{"date": day, "nav": 1000.0} for day in reference["validation"]]
+    replay["limits"] = []
+    from prajna_core.governance.observed_freeze import frozen_summary
+
+    report = named_validation._report(frozen_summary(bundle), {"warmup": [trial["development"][-1]], "gaps": []},
+                                      replay, "prior", {"use_number": 1, "warnings": []})
+    with closing(store.connect()) as db, db, pytest.raises(ValueError, match="reference"):
+        db.execute("BEGIN IMMEDIATE")
+        store.stage_publish(db, report, named_roots=roots)
+    state["available"] = True
+    with etf_personal_dataset.checked_personal_validation_reference(roots, reference), closing(store.connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+
+        def withdraw_on_report(sql):
+            if sql.startswith("INSERT OR IGNORE INTO reports"):
+                state["available"] = False
+
+        db.set_trace_callback(withdraw_on_report)
+        with pytest.raises(ValueError, match="withdrawn"):
+            store.stage_publish(db, report, named_roots=roots)
+        state["available"] = True
+        assert db.execute("SELECT count(*) FROM reports").fetchone() == (0,)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id FROM named_authorizations").fetchall() == [("prior",)]
+        assert db.execute("SELECT count(*) FROM reports").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM uses").fetchone() == (1,)
+
+
+def test_last_source_checkpoint_precedes_grant_reserve_and_attempt_commit(lineage):
+    """Independent Standards' regression plus the equivalent reserve/attempt paths."""
+    from prajna_core.governance.named_authority import begin_attempt
+    roots, store, _, _, state, freeze = lineage
+    bundle = freeze()
+    identity = bundle["candidate"]["identity"]
+    first = NamedValidationAuthority(identity, "first")
+    second = NamedValidationAuthority(identity, "second")
+
+    def reset(failure=None):
+        state.update(checks=0, failure=failure)
+
+    reset()
+    assert _grant(roots, store, bundle, "first")["status"] == "authorized"
+    grant_checks = state["checks"]
+    reset(grant_checks)
+    with pytest.raises(ValueError, match="source"):
+        _grant(roots, store, bundle, "late_failure")
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id FROM named_authorizations").fetchall() == [("first",)]
+
+    reset()
+    _grant(roots, store, bundle, "second")
+    reset()
+    assert named_validation._reserve_with_source(roots, store, first, bundle, acknowledge_overlap=True)[1]["use_number"] == 1
+    reserve_checks = state["checks"]
+    reset(reserve_checks)
+    with pytest.raises(ValueError, match="source"):
+        named_validation._reserve_with_source(roots, store, second, bundle, acknowledge_overlap=True)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id FROM uses").fetchall() == [("first",)]
+    reset()
+    assert named_validation._reserve_with_source(roots, store, second, bundle, acknowledge_overlap=True)[1]["use_number"] == 2
+
+    reset()
+    assert begin_attempt(roots, store, first, bundle) == 1
+    attempt_checks = state["checks"]
+    reset(attempt_checks)
+    with pytest.raises(ValueError, match="source"):
+        begin_attempt(roots, store, second, bundle)
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id,attempt,state FROM named_attempt_events").fetchall() == [
+            ("first", 1, "started")]
+    reset()
+    assert begin_attempt(roots, store, second, bundle) == 1
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id,attempt,state FROM named_attempt_events ORDER BY event_id").fetchall() == [
+            ("first", 1, "started"), ("second", 1, "started")]
+
+
+def test_last_source_checkpoint_precedes_report_commit(lineage, fixture, monkeypatch):  # noqa: F811
+    """Exercise the real projection-scope/SQL finalizer with invented accounting only."""
+    from prajna_core.governance.named_authority import begin_attempt
+    from prajna_core.governance.observed_freeze import frozen_summary
+
+    roots, store, reference, _, state, freeze = lineage
+    bundle = freeze()
+    identity = bundle["candidate"]["identity"]
+    summary = frozen_summary(bundle)
+    _, package, trial, _ = fixture
+    replay = deepcopy(trial)
+    for account in ("candidate", "benchmark", "buy_hold"):
+        replay[account]["equity_curve"] = [{"date": day, "nav": 1000.0} for day in reference["validation"]]
+    replay["limits"] = []
+
+    def project(actual_roots, view, actual_reference, binding, checkpoint):
+        assert actual_roots == roots and actual_reference == reference
+        checkpoint()
+        return {"dev_calendar": binding["validation"], "warmup": binding["warmup"], "gaps": []}
+
+    def run(*args, checkpoint, **kwargs):
+        checkpoint()
+        return deepcopy(replay)
+
+    monkeypatch.setattr(etf_personal_dataset, "_validation_projection", project)
+    monkeypatch.setattr(named_validation, "run_validation_portfolio", run)
+    monkeypatch.setattr(named_validation, "share_events", lambda *args, **kwargs: [])
+    monkeypatch.setattr(named_validation, "_package", lambda *args: package)
+    prepared = []
+    for key in ("first-report", "second-report"):
+        authority = NamedValidationAuthority(identity, key)
+        _grant(roots, store, bundle, key)
+        _, usage = named_validation._reserve_with_source(roots, store, authority, bundle, acknowledge_overlap=True)
+        attempt = begin_attempt(roots, store, authority, bundle)
+        prepared.append((authority, usage, attempt))
+
+    def execute(item):
+        authority, usage, attempt = item
+        return named_validation._replay(roots, store, authority, bundle, package, summary, usage, attempt)
+
+    state.update(checks=0, failure=None)
+    assert execute(prepared[0])["status"] == "completed"
+    report_checks = state["checks"]
+    state.update(checks=0, failure=report_checks)
+    with pytest.raises(ValueError, match="source"):
+        execute(prepared[1])
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id FROM reports").fetchall() == [("first-report",)]
+        assert db.execute("SELECT state FROM named_attempt_events WHERE authorization_id='second-report'").fetchall() == [
+            ("started",)]
+    state.update(checks=0, failure=None)
+    assert execute(prepared[1])["status"] == "completed"
+    with closing(store.connect()) as db:
+        assert db.execute("SELECT authorization_id FROM reports ORDER BY authorization_id").fetchall() == [
+            ("first-report",), ("second-report",)]

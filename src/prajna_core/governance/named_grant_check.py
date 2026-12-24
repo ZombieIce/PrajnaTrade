@@ -6,17 +6,17 @@ from .named_grant_identity import NamedValidationAuthority as NamedValidationAut
 from .named_grant_identity import check_record_for_routing
 from .named_grant_identity import expiry as expiry
 from .named_grant_identity import named_validation_profile as named_validation_profile
-from .named_grant_identity import needs_source_lineage as needs_source_lineage
+from .named_grant_identity import requires_current_source as requires_current_source
 
 
 def check_operator_source(roots, bundle, current_owner):
-    """Current operator and runtime stay same-generation; origin needs actual Data proof."""
+    """Current personal authorization requires actual Data proof in addition to matching installed runtime."""
     from prajna_core.workspace.roots import read_workspace_state
 
     runtime = bundle["candidate"]["runtime_identity"]
     if runtime["workspace_ref"] != current_owner:
         raise ValueError("Named Validation candidate differs from the current workspace runtime")
-    if needs_source_lineage(bundle, current_owner):
+    if requires_current_source(bundle, current_owner):
         from prajna_core.data.etf_personal_dataset import (
             require_active_personal_validation_reference,
         )

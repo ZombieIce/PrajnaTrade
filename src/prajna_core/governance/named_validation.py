@@ -140,11 +140,29 @@ def _execute(roots, store, identity, authorization_id, *, acknowledge_overlap=Fa
 def _reserve_with_source(roots, store, authority, bundle, *, acknowledge_overlap):
     from contextlib import closing
 
-    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+    from prajna_core.data.etf_personal_dataset import (
+        checked_personal_validation_reference,
+        open_personal_validation_reference,
+    )
 
     from .named_grant_check import check_record
 
     reference = bundle["named_reference"]
+    if named_validation_profile(bundle)[0] == "personal_validation":
+        with closing(store.connect()) as db:
+            def finalize():
+                check_record(db, roots, authority, bundle, reserved=False)
+                db.execute("PRAGMA busy_timeout=0")
+                db.commit()
+
+            try:
+                with checked_personal_validation_reference(roots, reference, finalize=finalize):
+                    db.execute("BEGIN IMMEDIATE")
+                    return store.stage_reserve(db, bundle, authority.authorization_id,
+                                               acknowledge_overlap=acknowledge_overlap, named_roots=roots)
+            finally:
+                if db.in_transaction:
+                    db.rollback()
     parent = reference.get("parent")
     options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
     with closing(store.connect()) as db, db:
@@ -175,7 +193,16 @@ def _replay(roots, store, authority, bundle, package, summary, usage, attempt):
         # a staged report spans many pages; acquire the exclusive lock only at commit.
         db.execute("PRAGMA cache_spill=OFF")
         transaction.enter_context(db)
-        projection, checkpoint = transaction.enter_context(read_personal_validation_projection(roots, authority))
+
+        def finalize():
+            from .named_grant_check import check_record
+
+            check_record(db, roots, authority, bundle, reserved=False)
+            db.execute("PRAGMA busy_timeout=0")
+            db.commit()
+
+        options = {"finalize": finalize} if named_validation_profile(bundle)[0] == "personal_validation" else {}
+        projection, checkpoint = transaction.enter_context(read_personal_validation_projection(roots, authority, **options))
         if projection["dev_calendar"] != summary["scoring_sessions"]:
             raise ValueError("Validation projection differs from the frozen trailing calendar")
         rules = summary["execution_rules"]
