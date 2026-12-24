@@ -1,6 +1,7 @@
 """Operator-only parent freeze reference; no protected observation payloads."""
 
 import pytest
+from test_v2_etf_history import transfers as transfers
 from test_workspace_setup import initialize
 from test_workspace_setup import platform as platform
 
@@ -55,3 +56,61 @@ def test_operator_reference_is_exact_original_parent_and_read_only(tmp_path, cap
             assert reopened["validation"] == actual_validation
         with open_personal_discovery(roots, "first", version_id=version) as view:
             assert view.metadata == ordinary
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+def test_invented_sdk_child_requires_explicit_parent_and_exact_source_members(tmp_path, capsys, monkeypatch,
+                                                                           platform, transfers):
+    from cli_helpers import data_report
+    from test_personal_etf_shared_cut import CUT, END
+    from test_v2_etf_basket_continuity import START, THIRTEEN, invented_basket_history
+    from test_v2_etf_builds import no_payload
+    from test_v2_etf_history import history
+
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+    from prajna_core.workspace.roots import resolve_workspace
+
+    ws = tmp_path / "managed"
+    assert initialize(ws, platform).returncode == 0
+    roots = resolve_workspace(ws)
+    invented_basket_history(transfers)
+
+    def intake_and_freeze(name, symbols):
+        source = history(ws, capsys, "--execute", "--personal-research", "--dataset", name,
+                         "--symbols", *symbols, start=START, end=END)
+        opts = ("etf-dataset", "--name", name, "--source-version", source["etf_handoff_version"],
+                "--warmup", "2", "--discovery-end", CUT)
+        plan = data_report(ws, capsys, *opts)
+        return data_report(ws, capsys, *opts, "--confirm", plan["preview_id"])
+
+    # Only wholly invented SDK bytes via the existing transport stub, not a
+    # market source. The production real-shaped metadata route is under test.
+    parent = intake_and_freeze("parent", THIRTEEN)
+    child = intake_and_freeze("child", THIRTEEN[:-1])
+    count = len(transfers)
+    with no_payload(monkeypatch):
+        with pytest.raises(ValueError, match="requires both exact child"):
+            with open_personal_validation_reference(roots, "child", version_id=child["dataset_id"]):
+                pytest.fail("a child cannot become the original parent")
+        with pytest.raises(ValueError):
+            with open_personal_validation_reference(roots, "child", version_id=child["dataset_id"],
+                                                     parent_dataset_name="parent", parent_version_id="0" * 64):
+                pytest.fail("wrong parent identity")
+        with open_personal_validation_reference(roots, "child", version_id=child["dataset_id"],
+                                                parent_dataset_name="parent",
+                                                parent_version_id=parent["dataset_id"]) as (reference, checkpoint):
+            original = reference["parent"]
+            assert reference["dataset_id"] == child["dataset_id"] != original["dataset_id"]
+            assert original["dataset_id"] == parent["dataset_id"]
+            assert reference["cycle_id"] != original["cycle_id"] == reference["origin_cycle_id"]
+            assert reference["source_version_id"] != original["source_version_id"]
+            assert reference["owner"] == original["owner"]
+            assert set(reference["symbols"]) < set(original["symbols"])
+            assert reference["calendar_sha256"] == original["calendar_sha256"]
+            assert reference["validation"] == original["validation"]
+            assert reference["development"][-1] == original["development"][-1]
+            assert len(reference["warmup"]) == len(original["warmup"]) == 2
+            checkpoint()
+        with pytest.raises(ValueError, match="no longer open"):
+            checkpoint()
+    assert len(transfers) == count
