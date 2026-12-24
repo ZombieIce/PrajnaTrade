@@ -38,7 +38,9 @@ def authorized_trial(tmp_path, capsys):
                         "fees": 1.38, "slippage": 2.76},
             "settled": True,
             "equity_curve": [{"date": date, "nav": nav} for date, nav in zip(development, (100, 101, 101.5, 102, 103, 102, 112.5), strict=True)],
-            "fills": [{"private_unused": "OMIT-FILL-ROW"}], "order_attempts": [],
+            "fills": [{"private_unused": "OMIT-FILL-ROW", "date": development[1], "symbol": "511260",
+                       "side": "buy", "quantity": 2, "raw_open": 101.17, "price": 101.18,
+                       "notional": 202.34, "fee": 1.38, "slippage": 2.76}], "order_attempts": [],
         }
         report = {
             "scope": "development", "data_kind": "synthetic",
@@ -60,7 +62,7 @@ def authorized_trial(tmp_path, capsys):
             "buy_hold": ledger, "raw_sealed_private_content": "OMIT-UNRELATED-PAYLOAD",
         }
         for name, overrides in (
-            ("first", {}),
+            ("first", {}), ("second", {"label": "合成对照"}),
             ("different-cost", {"options": {**report["options"], "transaction_cost_bps": 3}}),
             ("failed", {"status": "failed", "reason": "decision_failed"}),
         ):
@@ -110,8 +112,8 @@ def test_comparison_reports_failure_and_refuses_incompatible_costs(authorized_tr
     result = _installed(raw_operator, *args, "--format", "html")
     assert result.returncode == 3, result.stderr or result.stdout
     assert "decision_failed" in result.stdout and "No account results recorded" in result.stdout
-    assert "Comparison receipts contain summary metrics" in result.stdout
-    assert "<svg" not in result.stdout
+    assert "共同计分区间" in result.stdout
+    assert "<svg" in result.stdout
     mixed = _arguments(study, "compare", "--run", "first", "different-cost")
     result = _installed(raw_operator, *mixed, "--format", "html")
     assert result.returncode == 2 and json.loads(result.stdout)["status"] == "blocked"

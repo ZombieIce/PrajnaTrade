@@ -91,7 +91,7 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
                      "Insufficient scored sessions", "Parameter coverage", "25.00%", "12.50%",
                      "decision_failed", "Not observed"):
         assert expected in panel
-    for forbidden in ("OMIT-SOURCE", "OMIT-FILL", "OMIT-POINT", grant, "<svg"):
+    for forbidden in ("OMIT-SOURCE", "OMIT-FILL", "OMIT-POINT", grant, "<script"):
         assert forbidden not in html.stdout
 
     mixed = raw_operator(*args[:-1], "income", "--robustness", "--format", "html", **html_options)
@@ -102,6 +102,10 @@ def test_installed_robustness_reads_existing_receipts_only(tmp_path, capsys, ope
     wrong_period = raw_operator(*args[:-1], "wrong-calendar", "--robustness", "--format", "html", **html_options)
     assert wrong_period.returncode == 2 and "<!doctype" not in wrong_period.stdout
     assert "active frozen Development scope" in json.loads(wrong_period.stdout)["error"]
+    out_of_scope = raw_operator("etf", "resume", "--name", name, "--cycle", cycle, "--research-grant", grant,
+                                "--run", "wrong-calendar", "--format", "html", **html_options)
+    assert out_of_scope.returncode == 2 and "scoring scope" in json.loads(out_of_scope.stdout)["error"]
+    assert "<!doctype" not in out_of_scope.stdout and "2099-01-01" not in out_of_scope.stdout
     basic = raw_operator(*args, "--format", "html", **html_options)
     assert basic.returncode == 3 and heading not in basic.stdout and "<!doctype" in basic.stdout
 
