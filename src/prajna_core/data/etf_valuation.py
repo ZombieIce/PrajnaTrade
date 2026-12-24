@@ -1,5 +1,6 @@
 """ETF valuation is not a market quote. Keep the native execution panel intact."""
 
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import ceil, floor
@@ -27,12 +28,13 @@ class PortfolioPanel(FixedPanel):
     changes: list = field(default_factory=list)
     carried: dict = field(default_factory=dict)
     opening_marks: dict = field(default_factory=dict)
+    opening_references: dict | None = None
     unresolved: set = field(default_factory=set)
 
-    def for_ledger(self):
+    def for_ledger(self, *, capture_opening_references=False):
         # A rounding residual belongs to one account, never to the shared market series.
         return replace(self, income=DividendLedger(self.income_proof, self.dates[0]) if self.income_proof else None,
-                       changes=[], carried={}, opening_marks={}, unresolved=set(),
+                       changes=[], carried={}, opening_marks={}, opening_references={} if capture_opening_references else None, unresolved=set(),
                        flags={day: dict(rows) for day, rows in self.flags.items()})
 
     def openings(self, day):
@@ -48,6 +50,8 @@ class PortfolioPanel(FixedPanel):
     def before_open(self, index, shares):
         day = self.dates[index]
         changed = {}
+        if self.opening_references is not None:
+            self.opening_references.clear()
         if not index:
             return changed  # No account inherits positions from prehistory.
         prior = self.dates[index - 1]
@@ -85,10 +89,73 @@ class PortfolioPanel(FixedPanel):
                 if reference <= 0:
                     self.opening_marks[key] = None
                     continue
+                if self.opening_references is not None:
+                    self.opening_references[key] = reference
                 self.opening_marks[key] = float(reference)
                 if self.flags.get(day, {}).get(symbol) == "confirmed_halt":
                     self.carried[key] = reference
         return changed
+
+    def opening_recovery_state(self, day):
+        """Exact account-specific references computed by the original opening."""
+        if self.opening_references is None:
+            raise ValueError("Opening recovery references were not captured")
+        return {"references": {symbol: str(value) for (session, symbol), value in self.opening_references.items()
+                               if session == day},
+                "unresolved": sorted(self.unresolved)}
+
+    def restore_opening_state(self, day, state, changes):
+        """Restore settled opening marks without applying the share action again."""
+        if (set(state) != {"references", "unresolved"} or not set(state["references"]) <= set(self.symbols)
+                or not set(state["unresolved"]) <= set(self.symbols)
+                or not self.unresolved <= set(state["unresolved"])
+                or any(change["session"] != day for change in changes)):
+            raise ValueError("Invalid immutable opening valuation state")
+        self.unresolved.update(state["unresolved"])
+        self.changes.extend(deepcopy(changes))
+        for symbol, value in state["references"].items():
+            reference = Fraction(value)
+            if reference <= 0:
+                raise ValueError("Nonpositive recorded opening valuation reference")
+            key = day, symbol
+            if self.opening_references is not None:
+                self.opening_references[key] = reference
+            self.opening_marks[key] = float(reference)
+            if self.flags.get(day, {}).get(symbol) == "confirmed_halt":
+                self.carried[key] = reference
+        for symbol in self.unresolved:
+            self.flags.setdefault(day, {})[symbol] = "missing_event_evidence"
+
+    def market_valuation_archive(self):
+        """Sealed non-economic market mark/factor state for the fixed initial window."""
+        days = [*self.prehistory, *self.dates]
+        return {day: {symbol: {"mark": deepcopy(self.marks[day, symbol]), "factor": str(self.factors[day, symbol]),
+                               "flag": self.flags.get(day, {}).get(symbol)}
+                      for symbol in self.symbols} for day in days}
+
+    def continuation_state(self, day):
+        """Account-owned final marks and carry references for the adjacent day."""
+        return {"day": day, "marks": {symbol: deepcopy(self.marks[day, symbol]) for symbol in self.symbols},
+                "flags": deepcopy(self.flags.get(day, {})), "unresolved": sorted(self.unresolved),
+                "carried": {symbol: str(value) for (session, symbol), value in self.carried.items() if session == day},
+                "changes": deepcopy([item for item in self.changes if item["session"] == day])}
+
+    def restore_continuation(self, day, state):
+        """Only use prior sealed marks, no previous share conversion or economic action."""
+        if (state["day"] != day or state["marks"] != {symbol: self.marks[day, symbol] for symbol in self.symbols}
+                or not set(state["unresolved"]) <= set(self.symbols) or not set(state["carried"]) <= set(self.symbols)
+                or any(item["session"] != day for item in state["changes"])):
+            raise ValueError("Rolling prior marks differ from the immutable completed day")
+        prior_flags = dict(self.flags.get(day, {}))
+        for symbol in state["unresolved"]:
+            prior_flags[symbol] = "missing_event_evidence"
+        if prior_flags != state["flags"]:
+            raise ValueError("Rolling prior valuation flags differ from complete day")
+        self.unresolved.update(state["unresolved"])
+        if prior_flags:
+            self.flags[day] = prior_flags
+        self.carried.update({(day, symbol): Fraction(value) for symbol, value in state["carried"].items()})
+        self.changes.extend(deepcopy(state["changes"]))
 
     def decision_inputs(self, index, cutoff, count):
         # Preserve the existing observed-bars contract for editable packages.
@@ -163,10 +230,23 @@ def _status(row, cutoff, modeled):
     return None
 
 
-def portfolio_panel(projection, *, symbols, prehistory, research_income=None):
-    raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real")
+def portfolio_panel(projection, *, symbols, prehistory, research_income=None, phase_status=False, sealed_valuation=None):
+    raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real",
+                      phase_status=phase_status)
     status = {(r["session"], r["symbol"]): r for r in projection["observations"] if r["field"] == "suspended"}
+    opening_status = status
+    if phase_status:
+        opening_status = {(r["session"], r["symbol"]): r for r in projection["observations"]
+                          if r["field"] == "opening_suspended"}
+        status = {(r["session"], r["symbol"]): r for r in projection["observations"]
+                  if r["field"] == "closing_suspended"}
     days = [*raw.prehistory, *raw.dates]
+    if sealed_valuation is not None:
+        # Only the explicit synthetic continuation supplies previously verified
+        # valuation state. Old data days are not evaluated again.
+        if (not phase_status or len(raw.dates) != 2 or set(sealed_valuation) != set(days[:-1])
+                or any(set(items) != set(symbols) for items in sealed_valuation.values())):
+            raise ValueError("Exact sealed rolling valuation date/symbol window required")
     income = projection.get("dividend_evidence")
     if research_income is not None:
         from prajna_core.data.etf_income_research import SCOPE
@@ -192,14 +272,37 @@ def portfolio_panel(projection, *, symbols, prehistory, research_income=None):
         factor, epoch = Fraction(1), 0
         for day in days:
             key = day, symbol
+            if sealed_valuation is not None and day != days[-1]:
+                row = sealed_valuation[day][symbol]
+                mark = row["mark"]
+                if (set(row) != {"mark", "factor", "flag"} or set(mark) != {"source_date", "age_observed_days", "price", "adjusted_close"}
+                        or mark["adjusted_close"] is not None):
+                    raise ValueError("Incomplete sealed price-only rolling valuation mark")
+                previous, source, age = mark["price"], mark["source_date"], mark["age_observed_days"]
+                factor = Fraction(row["factor"])
+                if factor <= 0:
+                    raise ValueError("Invalid sealed market factor")
+                if row["flag"] is not None:
+                    flags.setdefault(day, {})[symbol] = row["flag"]
+                marks[key], factors[key] = deepcopy(mark), factor
+                continue
             bar = raw.bars[key]
             event = events.get(key)
             cutoff = observed_signal_cutoff(day, projection["clock"])
+            halt = _status(status.get(key), cutoff, raw.modeled)
+            if phase_status and halt is True:
+                # A close-only halt cannot prove an all-day halt or carry a stale mark.
+                halt = _status(opening_status.get(key), session_cutoff(day, opening=True), False) is True
             issue = session_issue(
                 has_open=raw.evidence[key]["open"] is not None, has_close=bar["close"] is not None,
-                suspended=_status(status.get(key), cutoff, raw.modeled), has_previous=previous is not None,
+                suspended=halt, has_previous=previous is not None,
                 event=event,
             )
+            if (phase_status and issue == "missing_open" and halt is False and bar["signal_eligible"]
+                    and _status(opening_status.get(key), session_cutoff(day, opening=True), False) is True):
+                # A separately proven opening halt is not missing opening evidence.
+                # Keep the opening blocked and evaluate the timely resumed close normally.
+                issue = None
             if event and not event.get("reason"):
                 factor *= Fraction(event["ratio"])
             if event and (event.get("reason") or event["full_day_halt"]):
@@ -210,7 +313,7 @@ def portfolio_panel(projection, *, symbols, prehistory, research_income=None):
                 quoted = (proof and proof["grade"] in ("L1", "L2")
                           and available_by(proof["effective_at"], opening)
                           and available_by(proof["release_upper"], opening))
-                if event.get("reason") or quoted or _status(status.get(key), opening, False) is False:
+                if event.get("reason") or quoted or _status(opening_status.get(key), opening, False) is False:
                     opening_conflicts.add(key)
                 raw.evidence[key]["reason"] = ("missing_event_evidence" if key in opening_conflicts
                                                 else "announced_full_day_halt")

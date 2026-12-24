@@ -1,12 +1,18 @@
 """Stable ETF Discovery on the native frozen projection and observed whole-lot executor."""
 
+from copy import deepcopy
 from dataclasses import replace
 from fractions import Fraction
 from math import fsum, sqrt
 from statistics import stdev
 
 from prajna_core.adapters.decision_runtime import PackageDecision
-from prajna_core.adapters.observed_replay import OBSERVED_EXECUTION, run_observed
+from prajna_core.adapters.observed_replay import (
+    OBSERVED_EXECUTION,
+    allocation_state,
+    restore_allocation_state,
+    run_observed,
+)
 from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
 from prajna_core.data.etf_threshold_model import L3_OPEN
@@ -17,11 +23,12 @@ from prajna_core.registry.defaults import default_benchmark
 from prajna_core.registry.portfolio import PORTFOLIO_DEFAULTS, validate_allocation
 
 _FIELDS = {"etf_close", "etf_open", "suspended"}
+_PHASE_FIELDS = {"etf_close", "etf_open", "opening_suspended", "closing_suspended"}
 _MAX_RETRIES = 3
 
 
 def _prepare(projection, package, params, score_start, research_income=None, *, validation=False, shadow_replay=False,
-             shadow_forward_drill=False):
+             shadow_forward_drill=False, shadow_forward_phase=False, incremental=False, valuation_archive=None):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
@@ -30,14 +37,16 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
     if shadow_replay:
         if validation or projection["data_kind"] != "synthetic" or "dividend_evidence" in projection:
             raise ValueError("Expected the synthetic price-only Shadow replay scope")
-        if shadow_forward_drill:
+        if shadow_forward_drill or shadow_forward_phase:
             raise ValueError("Shadow replay and forward drill scopes are mutually exclusive")
         scope, purpose = "native_etf_shadow_replay_projection_v1", "historical_shadow_replay"
-    elif shadow_forward_drill:
+    elif shadow_forward_drill or shadow_forward_phase:
         if (validation or projection["data_kind"] != "synthetic" or projection.get("actual_forward") is not False
                 or "dividend_evidence" in projection):
             raise ValueError("Expected the synthetic price-only Shadow forward drill scope")
         scope, purpose = "native_etf_shadow_forward_drill_projection_v1", "synthetic_forward_drill_economic_rehearsal"
+        if shadow_forward_phase:
+            scope, purpose = "native_etf_shadow_forward_phase_projection_v1", "synthetic_forward_phase_economic_rehearsal"
     if (projection["scope"] != scope
             or projection["purpose"] != purpose or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
@@ -50,15 +59,15 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
             or manifest.execution_policy != "actual-open-lot-v1" or manifest.benchmark != default_benchmark(symbols)
             or set(manifest.history_requirements) - {"bars"}
             or tuple(sorted(projection["selection"]["symbols"])) != symbols
-            or set(projection["selection"]["fields"]) != _FIELDS):
+            or set(projection["selection"]["fields"]) != (_PHASE_FIELDS if shadow_forward_phase else _FIELDS)):
         raise ValueError("Expected the declared ETF universe, benchmark and native daily fields")
     validate_allocation(symbols, params)
     days = projection["dev_calendar"]
     start = days.index(score_start) if score_start is not None else 0
     history = [*projection["warmup"], *days[:start]]
     dates = [*history, *days[start:]]
-    if len(days[start:]) < (1 if shadow_replay or shadow_forward_drill else 2) or dates != sorted(set(dates)):
-        raise ValueError("Expected a sorted calendar with one or more Shadow scoring sessions" if shadow_replay or shadow_forward_drill
+    if len(days[start:]) < (1 if shadow_replay or shadow_forward_drill or shadow_forward_phase else 2) or dates != sorted(set(dates)):
+        raise ValueError("Expected a sorted calendar with one or more Shadow scoring sessions" if shadow_replay or shadow_forward_drill or shadow_forward_phase
                          else "Expected a sorted calendar with at least two scoring sessions")
     bounds = requirement.history_range
     if bounds != "auto" and (dates[0] < bounds.start or dates[-1] > bounds.end):
@@ -70,9 +79,18 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
         # The sealed sources and bound parameter digest still identify it.
         package = replace(package, manifest=replace(manifest, warmup_sessions=count,
                                                     history_requirements={"bars": count}))
-    if count > len(history):
+    if count > len(history) + int(incremental and shadow_forward_phase and len(days) == 2):
         raise ValueError("Insufficient fixed warmup for this window; do not move the split")
-    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols, research_income=research_income)
+    sealed = None
+    if incremental:
+        if valuation_archive is None or not shadow_forward_phase:
+            raise ValueError("Incremental phase requires actual sealed prior market valuation archive")
+        required = [*history, *days[start:-1]]
+        if any(day not in valuation_archive for day in required):
+            raise ValueError("Incomplete sealed rolling valuation archive")
+        sealed = {day: valuation_archive[day] for day in required}
+    panel = portfolio_panel({**projection, "dev_calendar": days[start:]}, prehistory=history, symbols=symbols, research_income=research_income,
+                            phase_status=shadow_forward_phase, sealed_valuation=sealed)
     return package, panel, count
 
 
@@ -371,7 +389,66 @@ def run_shadow_forward_drill_sessions(projection, package, parameters, *, option
                                 account_roles=account_roles, forward_drill=True)
 
 
-def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint, account_roles, forward_drill):
+def run_shadow_forward_phase_sessions(projection, package, parameters, *, options, checkpoint, account_roles):
+    """Explicit synthetic phase rehearsal only; never an account or market authority."""
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True, forward_phase=True)
+
+
+def run_shadow_forward_opening(projection, package, parameters, *, options, checkpoint, account_roles, expected_prefix, resume_state=None, valuation_archive=None):
+    """Only an independent synthetic opening with a checked complete prefix and no closing facts."""
+    day = projection["dev_calendar"][-1]
+    if any(row["session"] == day and row["field"] not in {"etf_open", "opening_suspended"}
+           for row in projection["observations"]):
+        raise ValueError("Opening-only rehearsal cannot consume same-day closing fields")
+    if (len(expected_prefix) + 1 != len(projection["dev_calendar"]) and resume_state is None
+            or resume_state is not None and len(projection["dev_calendar"]) != 2):
+        raise ValueError("Opening-only rehearsal requires exact prior complete prefix")
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True, forward_phase=True,
+                                opening_prefix=expected_prefix, resume_state=resume_state, valuation_archive=valuation_archive)
+
+
+def run_shadow_forward_closing(projection, package, parameters, *, options, checkpoint, account_roles, expected_prefix, opening,
+                               resume_state=None, valuation_archive=None):
+    """Offline synthetic close on the exact original immutable opening and prefix."""
+    if ((len(expected_prefix) + 1 != len(projection["dev_calendar"]) and resume_state is None)
+            or (resume_state is not None and len(projection["dev_calendar"]) != 2)
+            or opening["date"] != projection["dev_calendar"][-1]):
+        raise ValueError("Closing-only rehearsal requires exact prior complete prefix and opening")
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True, forward_phase=True,
+                                opening_prefix=expected_prefix, closing_opening=opening, resume_state=resume_state, valuation_archive=valuation_archive)
+
+
+def _retry_state(orders):
+    return {"retries": orders.retries, "paused": orders.paused,
+            "intent": orders.pending.to_legacy() if orders.pending else None,
+            "windows": orders.windows, "reason": orders.reason,
+            "band_cash": ({"cash": str(orders.band_cash.cash), "booked": orders.band_cash.booked,
+                           "paid": str(orders.band_cash.paid)} if orders.band_cash else None)}
+
+
+def _continuation_group(orders):
+    return {**_retry_state(orders), "intent": allocation_state(orders.pending)}
+
+
+def _restore_continuation_group(orders, state):
+    saved = deepcopy(state)
+    orders.pending = restore_allocation_state(saved["intent"])
+    orders.retries, orders.paused = saved["retries"], saved["paused"]
+    orders.windows, orders.reason = saved["windows"], saved["reason"]
+    band = saved["band_cash"]
+    if (orders.band_cash is None) != (band is None):
+        raise ValueError("Native group continuation differs from admitted band mode")
+    if band is not None:
+        orders.band_cash.cash = Fraction(band["cash"])
+        orders.band_cash.booked = band["booked"]
+        orders.band_cash.paid = Fraction(band["paid"])
+
+
+def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint, account_roles, forward_drill,
+                         forward_phase=False, opening_prefix=None, closing_opening=None, resume_state=None, valuation_archive=None):
     from prajna_core.adapters.observed_replay import ObservedReplay
 
     checkpoint()
@@ -382,7 +459,8 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
         raise ValueError("Expected exact frozen ETF cost options")
     params = package.normalized_parameters(parameters)
     package, panel, count = _prepare(projection, package, params, None, shadow_replay=not forward_drill,
-                                     shadow_forward_drill=forward_drill)
+                                     shadow_forward_drill=forward_drill, shadow_forward_phase=forward_phase,
+                                     incremental=resume_state is not None, valuation_archive=valuation_archive)
     candidate = account_roles["candidate"]
     members = account_roles["benchmark"]["members"]
     include_cash = "CASH" in members
@@ -400,7 +478,7 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
     runner.check_available()
 
     def engine(decide, *, count=0, marked_bands=False):
-        owned = panel.for_ledger()
+        owned = panel.for_ledger(capture_opening_references=opening_prefix is not None)
         return ObservedReplay(
             owned, decision=decide, decision_groups=_Orders(checkpoint, owned, options, marked_bands=marked_bands),
             benchmark=None, history_counts={"bars": count} if count else {},
@@ -414,8 +492,46 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
             "buy_hold": engine(_equal(members, False)),
         }
         days = []
-        for day in panel.dates:
+        start = 0
+        if resume_state is not None:
+            if closing_opening is not None:
+                if closing_opening["date"] != panel.dates[-1]:
+                    raise ValueError("Incremental closing differs from actual next day")
+            if set(resume_state) != set(accounts) or not opening_prefix:
+                raise ValueError("Three native complete continuation states required")
+            previous = panel.dates[0]
+            for role, book in accounts.items():
+                saved = resume_state[role]
+                book.restore_continuation(saved, [day["accounts"][role] for day in opening_prefix])
+                book.panel.restore_continuation(previous, saved["panel"])
+                _restore_continuation_group(book.groups, saved["group"])
+            start = 1
+        for index, day in enumerate(panel.dates[start:], start=start):
             checkpoint()
-            days.append({"date": day, "accounts": {role: book.step() for role, book in accounts.items()}})
+            if opening_prefix is not None and (resume_state is not None or index == len(opening_prefix)):
+                result, continuation = {}, {}
+                for role, book in accounts.items():
+                    if closing_opening is None:
+                        row = book.opening_snapshot()
+                        row["retry_state"] = _retry_state(book.groups)
+                        row["valuation_opening_state"] = book.panel.opening_recovery_state(day)
+                    else:
+                        persisted = closing_opening["accounts"][role]
+                        if _retry_state(book.groups) != persisted["retry_state"]:
+                            raise ValueError("Rebuilt prior retry state differs from immutable opening")
+                        book.panel.restore_opening_state(day, persisted["valuation_opening_state"], persisted["share_changes"])
+                        # Never call the D opening on the rebuilt account.
+                        row = book.closing_snapshot(persisted)
+                        continuation[role] = {**book.continuation_state(day), "group": _continuation_group(book.groups),
+                                              "panel": book.panel.continuation_state(day)}
+                    result[role] = row
+                checkpoint()
+                return {"date": day, "accounts": result, **({"resume_state": continuation,
+                        "valuation_archive": panel.market_valuation_archive() if resume_state is None else None}
+                        if closing_opening is not None else {})}
+            row = {"date": day, "accounts": {role: book.step() for role, book in accounts.items()}}
+            if opening_prefix is not None and row != opening_prefix[index]:
+                raise ValueError("Native complete prefix differs from the immutable synthetic account")
+            days.append(row)
         checkpoint()
     return days

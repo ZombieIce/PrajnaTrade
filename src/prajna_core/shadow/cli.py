@@ -19,6 +19,47 @@ def main(argv=None):
     inspect = commands.add_parser("inspect-release", help="Check a named ETF release without opening a Shadow account")
     inspect.add_argument("--candidate", required=True, help="Exact approved immutable candidate digest")
     forward_inspect = commands.add_parser("inspect-forward-release", help="Read-only real release preflight; no forward activation")
+    pending_open = commands.add_parser("open-forward-account", help="Approve a real named pending account; no activation")
+    pending_open.add_argument("--approval-id", required=True)
+    pending_open.add_argument("--approved-by", required=True)
+    pending_open.add_argument("--expires-at", required=True)
+    pending_open.add_argument("--confirm", action="store_true")
+    pending_report = commands.add_parser("forward-account-report", help="Read a pending real account")
+    pending_revoke = commands.add_parser("revoke-forward-account", help="Retire a pending real account approval")
+    pending_revoke.add_argument("--revoked-by", required=True)
+    pending_revoke.add_argument("--confirm", action="store_true")
+    for command in (pending_open, pending_report, pending_revoke):
+        command.add_argument("--workspace")
+        command.add_argument("--release", required=True)
+        command.add_argument("--candidate", required=True)
+        command.add_argument("--receipt", required=True)
+        command.add_argument("--account-id", required=True)
+    real_data_open = commands.add_parser("authorize-forward-account-data", help="Explicit independent account-bound Data approval")
+    real_data_open.add_argument("--source-digest", required=True)
+    real_data_open.add_argument("--approved-by", required=True)
+    real_data_open.add_argument("--expires-at", required=True)
+    real_data_open.add_argument("--confirm", action="store_true")
+    real_data_report = commands.add_parser("forward-account-data-report", help="Inspect only the stored Data grant metadata")
+    real_data_revoke = commands.add_parser("revoke-forward-account-data", help="Retire an exact stored purpose-bound Data grant")
+    real_data_revoke.add_argument("--revoked-by", required=True)
+    real_data_revoke.add_argument("--confirm", action="store_true")
+    daily_check = commands.add_parser("forward-account-daily-check", help="只读日频检查；不开启跟踪或调度")
+    daily_check.add_argument("--data-authorization-id")
+    for command in (real_data_open, real_data_report, real_data_revoke):
+        command.add_argument("--purpose", required=True, choices=("forward", "warmup"))
+        command.add_argument("--data-authorization-id", required=True)
+    for command in (real_data_open, real_data_report, real_data_revoke, daily_check):
+        command.add_argument("--workspace")
+        command.add_argument("--release", required=True)
+        command.add_argument("--candidate", required=True)
+        command.add_argument("--receipt", required=True)
+        command.add_argument("--account-id", required=True)
+    synthetic_daily = commands.add_parser("synthetic-phase-daily-check", help="单次合成分时日检；默认关闭，无系统调度")
+    synthetic_daily.add_argument("--enabled", action="store_true")
+    synthetic_daily.add_argument("--workspace")
+    synthetic_daily.add_argument("--release", required=True)
+    synthetic_daily.add_argument("--candidate", required=True)
+    synthetic_daily.add_argument("--account-id", required=True)
     drill_open = commands.add_parser("open-forward-drill", help="Open a separately approved synthetic forward drill only")
     drill_open.add_argument("--approval-id", required=True)
     drill_open.add_argument("--approved-by", required=True)
@@ -91,6 +132,62 @@ def main(argv=None):
         if args.command == "inspect-forward-release":
             from .forward_release import inspect_forward_release
             print(canonical_json(inspect_forward_release(roots, args.release, args.candidate)))
+            return 0
+        if args.command in ("open-forward-account", "forward-account-report", "revoke-forward-account"):
+            from .pending_forward_account import (
+                open_pending_forward_account,
+                report_pending_forward_account,
+                revoke_pending_forward_account,
+            )
+
+            options = {"receipt_id": args.receipt, "account_id": args.account_id}
+            if args.command == "open-forward-account":
+                result = open_pending_forward_account(
+                    roots, args.release, args.candidate, **options, approval_id=args.approval_id,
+                    approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
+                )
+            elif args.command == "revoke-forward-account":
+                result = revoke_pending_forward_account(
+                    roots, args.release, args.candidate, **options, revoked_by=args.revoked_by, confirm=args.confirm,
+                )
+            else:
+                result = report_pending_forward_account(roots, args.release, args.candidate, **options)
+            print(canonical_json(result))
+            return 0
+        if args.command in ("authorize-forward-account-data", "forward-account-data-report",
+                            "revoke-forward-account-data", "forward-account-daily-check"):
+            from .pending_forward_authority import FORWARD_DATA_PURPOSE, WARMUP_DATA_PURPOSE
+            from .pending_forward_daily import check_pending_forward_day
+            from .pending_forward_data_grants import (
+                authorize_pending_forward_data_grant,
+                report_pending_forward_data_grant,
+                revoke_pending_forward_data_grant,
+            )
+
+            options = {"receipt_id": args.receipt, "account_id": args.account_id,
+                       "data_authorization_id": args.data_authorization_id}
+            if args.command == "forward-account-daily-check":
+                result = check_pending_forward_day(roots, args.release, args.candidate, **options)
+            else:
+                options["purpose"] = FORWARD_DATA_PURPOSE if args.purpose == "forward" else WARMUP_DATA_PURPOSE
+                if args.command == "authorize-forward-account-data":
+                    result = authorize_pending_forward_data_grant(
+                        roots, args.release, args.candidate, **options, source_reference_digest=args.source_digest,
+                        approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
+                    )
+                elif args.command == "revoke-forward-account-data":
+                    result = revoke_pending_forward_data_grant(
+                        roots, args.release, args.candidate, **options, revoked_by=args.revoked_by, confirm=args.confirm,
+                    )
+                else:
+                    result = report_pending_forward_data_grant(roots, args.release, args.candidate, **options)
+            print(canonical_json(result))
+            return 0
+        if args.command == "synthetic-phase-daily-check":
+            from .synthetic_forward_phase_write import check_synthetic_phase_daily
+            print(canonical_json(check_synthetic_phase_daily(
+                roots, args.release, args.candidate, account_id=args.account_id, enabled=args.enabled,
+            )))
             return 0
         if args.command == "open-forward-drill":
             from .forward_drill import open_forward_drill
