@@ -35,6 +35,19 @@ class ShadowLedger:
         return ledger
 
     @classmethod
+    def for_forward_drill(cls, data, identity, *, create=False):
+        """Separate governed synthetic forward drill: never the real or replay namespace."""
+        if (identity.get("data_kind") != "synthetic" or identity.get("mode") != "forward_drill"
+                or identity.get("scope") != "named_synthetic_forward_drill_account_v1"):
+            raise ValueError("Only a separate synthetic forward drill account is supported")
+        ledger = cls.__new__(cls)
+        ledger._open_namespace(data, identity, "shadow_named_forward_drills", "authority", create=create,
+                               owner=identity["account_id"])
+        if not create and not ledger.path.is_file():
+            raise ValueError("Unknown named forward drill account")
+        return ledger
+
+    @classmethod
     def for_named_retirement(cls, data, account_id):
         """Read stored synthetic identity for revocation only, even after release expiry/revocation."""
         if not isinstance(account_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", account_id):
@@ -55,8 +68,9 @@ class ShadowLedger:
 
     def _open_namespace(self, data, identity, namespace, key, *, create=True, owner=None):
         self.identity = identity
-        self._named_controls = namespace == "shadow_named_accounts"
-        self._rehearsal_controls = namespace in ("shadow_rehearsals", "shadow_named_accounts")
+        self._forward_drill = namespace == "shadow_named_forward_drills"
+        self._named_controls = namespace in ("shadow_named_accounts", "shadow_named_forward_drills")
+        self._rehearsal_controls = namespace in ("shadow_rehearsals", "shadow_named_accounts", "shadow_named_forward_drills")
         directory = data.resolve(strict=True)
         for name in (namespace, owner or identity["strategy_id"], key, identity["mode"]):
             if not name or "/" in name or name in (".", ".."):
@@ -155,6 +169,8 @@ class ShadowLedger:
         return approval
 
     def record_named_data_grant(self, grant, *, approval, checkpoint=None):
+        if self._forward_drill:
+            raise ValueError("Separate forward drill Data grant path is not enabled")
         if not self._named_controls:
             raise ValueError("Expected named synthetic account authority")
         fingerprint = digest([self.identity, approval, grant])
@@ -277,6 +293,8 @@ class ShadowLedger:
         This is a trusted operator seam. Do not expose the checkpoint as a
         caller-provided command-line value. A final failing check rolls back.
         """
+        if self._forward_drill:
+            raise ValueError("Separate forward drill daily commit path is not enabled")
         if not self._named_controls:
             raise ValueError("Named session cannot be added to another ledger namespace")
         if row["authority"]["prior_head"] != prior or row["snapshot"]["date"] != row["date"]:

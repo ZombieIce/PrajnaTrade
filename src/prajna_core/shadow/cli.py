@@ -18,6 +18,21 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect-release", help="Check a named ETF release without opening a Shadow account")
     inspect.add_argument("--candidate", required=True, help="Exact approved immutable candidate digest")
+    forward_inspect = commands.add_parser("inspect-forward-release", help="Read-only real release preflight; no forward activation")
+    drill_open = commands.add_parser("open-forward-drill", help="Open a separately approved synthetic forward drill only")
+    drill_open.add_argument("--approval-id", required=True)
+    drill_open.add_argument("--approved-by", required=True)
+    drill_open.add_argument("--expires-at", required=True)
+    drill_open.add_argument("--confirm", action="store_true")
+    drill_actions = {"forward-drill-report": "report", "pause-forward-drill": "pause",
+                     "resume-forward-drill": "resume", "step-forward-drill": "step"}
+    drill_commands = [drill_open, *(commands.add_parser(name) for name in drill_actions)]
+    for command in (forward_inspect, *drill_commands):
+        command.add_argument("--workspace")
+        command.add_argument("--release", required=True)
+        command.add_argument("--candidate", required=True)
+    for command in drill_commands:
+        command.add_argument("--account-id", required=True)
     opening = commands.add_parser("open-account", help="Explicitly approve a new named synthetic replay account")
     opening.add_argument("--approval-id", required=True)
     opening.add_argument("--approved-by", required=True)
@@ -60,6 +75,23 @@ def main(argv=None):
     provenance = {}
     try:
         roots = resolve_workspace(args.workspace)
+        if args.command == "inspect-forward-release":
+            from .forward_release import inspect_forward_release
+            print(canonical_json(inspect_forward_release(roots, args.release, args.candidate)))
+            return 0
+        if args.command == "open-forward-drill":
+            from .forward_drill import open_forward_drill
+            print(canonical_json(open_forward_drill(
+                roots, args.release, args.candidate, account_id=args.account_id, approval_id=args.approval_id,
+                approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
+            )))
+            return 0
+        if args.command in drill_actions:
+            from .forward_drill import read_forward_drill
+            print(canonical_json(read_forward_drill(
+                roots, args.release, args.candidate, account_id=args.account_id, action=drill_actions[args.command],
+            )))
+            return 0
         if args.command == "inspect-release":
             from .named_release import inspect_release
             print(canonical_json(inspect_release(roots, args.release, args.candidate, args.mode)))

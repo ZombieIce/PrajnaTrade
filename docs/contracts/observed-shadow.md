@@ -239,3 +239,32 @@ confirmed separate synthetic personal admission uses `admit --personal-validatio
 --confirm` for engineering replay only and its own checked release/restore
 entry; default strict admission refuses it. The old strict mode retains its
 original requirements and does not silently upgrade or downgrade candidates.
+
+
+### Real-forward preflight and independent synthetic forward drill (phase 1)
+
+The dedicated real personal simulation release is inspected only through
+governance's explicitly typed real release router and specialized verifier.
+The separate preflight `inspect-forward-release` cannot open or schedule an
+account, acquire market data or execute a simulated day, even when its
+release passes. A synthetic personal release is never accepted as a real
+release, and a real release never falls back to the ordinary/synthetic verifier.
+The actual real-forward path remains disabled.
+
+For synthetic engineering only, `open-forward-drill` requires a genuine
+separately human-admitted synthetic personal release and a new explicit
+account approval (ID, operator, future expiry, confirm). Its immutable account
+identity and namespace are distinct from existing replay accounts, even for
+the same account name. The three native roles and independent starting cash
+are inherited from the approved candidate; `forward-drill-report`,
+`pause-forward-drill` and `resume-forward-drill` never report actual forward
+performance. No Data authorization, native daily booking or schedules are
+enabled in this account-opening phase. `step-forward-drill` must refuse.
+
+Later synthetic daily engineering needs a separate Data authority, actual
+invented receipt/query clocks and exact next-day state. The user's 15:31
+decision cutoff is not the 18:00 job time. A 21:00 retry must not convert late
+inputs or already missed dates into a timely decision; next-session 08:30
+recovery checks do not create an earlier missed order. Real release admission,
+account approval, independent source/data authority, actual timing and
+activation are separate gates, none implied by this engineering work.
