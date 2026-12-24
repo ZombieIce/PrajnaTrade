@@ -1,0 +1,83 @@
+"""Local owner-controlled lease serialization, without any market payload."""
+from threading import Event, Thread
+
+from prajna_core.governance.release_lock import named_release_guard
+
+
+def test_release_revocation_writer_waits_for_short_read_lease(tmp_path):
+    root = tmp_path / "trusted_store"
+    root.mkdir(mode=0o700)
+    entered, finished = Event(), Event()
+
+    def revoke():
+        entered.set()
+        with named_release_guard(root, exclusive=True):
+            finished.set()
+
+    with named_release_guard(root):
+        thread = Thread(target=revoke)
+        thread.start()
+        assert entered.wait(1)
+        assert not finished.wait(0.1)
+    assert finished.wait(1)
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    assert list(root.iterdir()) == []  # no creation on release inspection
+
+
+def test_active_same_thread_lease_scope_and_expiration(tmp_path):
+    """Unit seam: an invented tuple tests private context behavior, not admission."""
+    from contextvars import copy_context
+    from threading import get_ident
+    from types import SimpleNamespace
+
+    import pytest
+
+    from prajna_core.governance import named_validation as named
+
+    other_path = tmp_path / "other"
+    other_path.mkdir()
+    roots = SimpleNamespace(root=tmp_path, to_json=lambda: {"root": str(tmp_path)})
+    other = SimpleNamespace(root=other_path, to_json=lambda: {"root": str(other_path)})
+    release = SimpleNamespace(release_id="invented-not-a-release")
+    bundle, report = {"test": []}, {"status": "invented"}
+    calls = []
+    live = [True]
+
+    def checkpoint():
+        if not live[0]:
+            raise ValueError("Expired test lease")
+        calls.append("current")
+
+    token = named._ACTIVE_NAMED_RELEASE.set((named._lease_roots(roots), get_ident(), release, bundle, report, checkpoint))
+    try:
+        read = named._current_named_lease(roots, release.release_id)
+        assert read[0] == release and calls == ["current"]
+        read[1]["test"].append("cannot mutate held snapshot")
+        assert bundle == {"test": []}
+        with pytest.raises(ValueError, match="another owner"):
+            named._current_named_lease(other, release.release_id)
+        with pytest.raises(ValueError, match="another owner"):
+            named._current_named_lease(roots, "wrong")
+        ctx = copy_context()
+        denied = Event()
+
+        def other_thread():
+            try:
+                ctx.run(named._current_named_lease, roots, release.release_id)
+            except ValueError:
+                denied.set()
+
+        thread = Thread(target=other_thread)
+        thread.start()
+        assert denied.wait(1)
+        thread.join(timeout=1)
+        with pytest.raises(ValueError, match="already holds"):
+            with named.open_named_release_lease(roots, release.release_id, "0" * 64):
+                pass
+        live[0] = False
+        with pytest.raises(ValueError, match="Expired"):
+            named._current_named_lease(roots, release.release_id)
+    finally:
+        named._ACTIVE_NAMED_RELEASE.reset(token)
+    assert named._current_named_lease(roots, release.release_id) is None

@@ -18,6 +18,30 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect-release", help="Check a named ETF release without opening a Shadow account")
     inspect.add_argument("--candidate", required=True, help="Exact approved immutable candidate digest")
+    opening = commands.add_parser("open-account", help="Explicitly approve a new named synthetic replay account")
+    opening.add_argument("--approval-id", required=True)
+    opening.add_argument("--approved-by", required=True)
+    opening.add_argument("--expires-at", required=True)
+    opening.add_argument("--confirm", action="store_true")
+    named_actions = {"account-report": "report", "pause-account": "pause", "resume-account": "resume",
+                     "step-account": "step"}
+    auth = commands.add_parser("authorize-replay-data", help="Approve only an independent published synthetic replay source")
+    auth.add_argument("--source-digest", required=True)
+    auth.add_argument("--data-authorization-id", required=True)
+    auth.add_argument("--approved-by", required=True)
+    auth.add_argument("--expires-at", required=True)
+    auth.add_argument("--confirm", action="store_true")
+    revoke = commands.add_parser("revoke-replay-data", help="Revoke a synthetic replay data authorization")
+    revoke.add_argument("--data-authorization-id", required=True)
+    revoke.add_argument("--revoked-by", required=True)
+    revoke.add_argument("--confirm", action="store_true")
+    account_commands = [opening, auth, revoke, *(commands.add_parser(name) for name in named_actions)]
+    for command in account_commands:
+        if command.prog.endswith(" step-account"):
+            command.add_argument("--data-authorization-id")
+            command.add_argument("--advance-id", help="Idempotently identify one next-session advance")
+        command.add_argument("--candidate", required=True)
+        command.add_argument("--account-id", required=True)
     step = commands.add_parser("step")
     update = commands.add_parser("update", help="Run once, catching up all outstanding observations")
     step.add_argument("--build", required=True, help="Checked observed market Build, not a new research cycle")
@@ -27,7 +51,7 @@ def main(argv=None):
     for command in (step, update):
         command.add_argument("--through", help="Historical replay only: inclusive simulated date")
         command.add_argument("--worker-limits", help="Strategy replay limits as a JSON object")
-    for command in (inspect, step, update, commands.add_parser("report")):
+    for command in (inspect, *account_commands, step, update, commands.add_parser("report")):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
         command.add_argument("--mode", required=True, choices=("replay", "forward"))
@@ -39,6 +63,36 @@ def main(argv=None):
         if args.command == "inspect-release":
             from .named_release import inspect_release
             print(canonical_json(inspect_release(roots, args.release, args.candidate, args.mode)))
+            return 0
+        if args.command == "open-account":
+            from .named_account import open_account
+            result = open_account(roots, args.release, args.candidate, args.mode, account_id=args.account_id,
+                                  approval_id=args.approval_id, approved_by=args.approved_by,
+                                  expires_at=args.expires_at, confirm=args.confirm)
+            print(canonical_json(result))
+            return 0
+        if args.command in ("authorize-replay-data", "revoke-replay-data"):
+            from .named_data_authority import authorize_named_shadow_data, revoke_named_shadow_data
+            options = {"account_id": args.account_id, "data_authorization_id": args.data_authorization_id,
+                       "confirm": args.confirm}
+            if args.command == "authorize-replay-data":
+                result = authorize_named_shadow_data(
+                    roots, args.release, args.candidate, args.mode, **options, source_digest=args.source_digest,
+                    approved_by=args.approved_by, expires_at=args.expires_at,
+                )
+            else:
+                result = revoke_named_shadow_data(
+                    roots, args.release, args.candidate, args.mode, **options, revoked_by=args.revoked_by,
+                )
+            print(canonical_json(result))
+            return 0
+        if args.command in named_actions:
+            from .named_account import read_account
+            result = read_account(roots, args.release, args.candidate, args.mode, account_id=args.account_id,
+                                  action=named_actions[args.command],
+                                  data_authorization_id=getattr(args, "data_authorization_id", None),
+                                  advance_id=getattr(args, "advance_id", None))
+            print(canonical_json(result))
             return 0
         account = ShadowAccount(roots, args.release, args.mode)
         provenance = {key: account.identity[key] for key in ("scope", "data_kind", "mode", "release_id")}

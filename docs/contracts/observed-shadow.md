@@ -127,3 +127,85 @@ actual forward execution remain separately gated until the supported
 three-account runtime is delivered. Internal synthetic rehearsal journals are
 not releases, not stored under the existing Shadow account namespace, and
 cannot be resumed as live simulated accounts.
+
+
+### Separate synthetic account approval
+
+An operator can confirm a named **synthetic historical replay account** only
+after release verification. A separate approval binds the precise account,
+candidate, original three roles, source reference digest, prior Validation scoring sessions (reference only),
+costs, approved-by, approval time and expiry. Example for an invented fixture:
+
+```sh
+prajna-shadow open-account --workspace "$SYNTHETIC_WORKSPACE" --release "$RELEASE" \
+  --candidate "$CANDIDATE" --mode replay --account-id example \
+  --approval-id separate-fixture-approval --approved-by "Synthetic fixture operator" \
+  --expires-at "$AWARE_EXPIRY" --confirm
+```
+
+The approval records only independently funded empty accounts. `account-report`,
+`pause-account`, and `resume-account` use the same workspace, release, candidate,
+mode and account arguments and recheck governance and approval expiry. They do
+not retrieve a market Build. Re-opening cannot alter the original account
+approval or inherit positions. The account journal is separate from both
+observed accounts and independent engineering drill journals. Approval does
+**not** confer data use. The operator may independently confirm a published
+synthetic source with `authorize-replay-data` and a distinct data authorization
+ID, approved-by and expiry no later than the account approval. Its purpose,
+source digest, exact calendar, owner, R/C/V and account approval remain immutable;
+`revoke-replay-data` records revocation in the account ledger. `step-account`
+requires this active grant and a unique advance ID. It accepts no caller date,
+arbitrary market records or consumed Validation authority; a repeated advance ID
+does not rebook. The reader selects the next authorized observed day and stays
+open through native-prefix verification and atomic three-book commit.
+Any missing grant, reader, late/missing inputs or changed committed prefix blocks
+advancement. The only supported data mode is synthetic historical replay.
+Actual forward execution remains unavailable. Joint installation requires separate
+governed synthetic acceptance. Admission
+cannot create an account; an account cannot create access rights.
+
+
+The synthetic named [independent Data contract](named-shadow-replay-data.md)
+uses the lock order independent Shadow Data directory lease, governance R lease,
+original source/workspace custody, and then the account transaction. The short
+governance lease is taken only after in-memory native computation. Inside it the
+Data verifier reuses the matching active R lease rather than acquire the original
+source lock recursively. Normal revoke/withdraw operations serialize with these
+leases. Actual input reads and the final staged transaction use full packet
+verification; calculation-only callbacks check current authority without rereading
+market bodies. The account opener retains the short R/source lease through recording the
+immutable approval. The separate grant issuer inspects the independent source,
+releases its directory lock, then records the dormant approval under the short
+R/source lease without acquiring that directory lock again. Only the reader
+can establish that the previously identified source remains currently usable.
+Historical grant retirement validates the stored owner/account/grant identity
+and does not demand a current release, active account, or fresh data permission:
+pause, expiry and release withdrawal never prevent a narrowing-only revocation.
+This does not restore the historical release or permit another read.
+
+The final checkpoint precedes immediate commit; no new calculation
+runs in this short window. This is a synthetic operator path, not a general
+cross-store distributed transaction or a real forward guarantee.
+
+
+### Separately admitted personal synthetic candidate
+
+The personal historical Validation tier is not strict certification and its
+report keeps `formal_validation_eligible=false`, `shadow_eligible=false` and
+`independence_verified=false`. Only an explicit, separate synthetic human
+admission may create its release. Shadow obtains the immutable validation mode
+from governance and calls exactly that tier's verifier, short lease and package
+restore. It never retries another tier on denial, accepts a caller mode as
+admission, or treats a personal report alone as a release.
+
+The existing synthetic account scope is unchanged; a personal synthetic
+account additionally stores `validation_mode=personal_validation` and
+`assessment_kind=personal_historical_validation` as immutable identity fields.
+Ordinary accounts retain their original identity keys and bytes. Source
+authorization binds the entire account identity; the independent fixed
+synthetic observations, three-book native engine, time gate, data authorization,
+pause/recovery and daily transaction semantics are unchanged. A short installed
+synthetic liaison requires a genuinely admitted personal version, separate
+account and data approvals, a first observed replay day and report, and refusal
+after revocation. Real personal release, real account and actual forward
+execution remain unavailable.

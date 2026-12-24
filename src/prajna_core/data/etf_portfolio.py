@@ -20,12 +20,16 @@ _FIELDS = {"etf_close", "etf_open", "suspended"}
 _MAX_RETRIES = 3
 
 
-def _prepare(projection, package, params, score_start, research_income=None, *, validation=False):
+def _prepare(projection, package, params, score_start, research_income=None, *, validation=False, shadow_replay=False):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
     scope = "native_etf_validation_projection_v1" if validation else "native_etf_discovery_projection_v1"
     purpose = "historical_validation" if validation else "historical_discovery"
+    if shadow_replay:
+        if validation or projection["data_kind"] != "synthetic" or "dividend_evidence" in projection:
+            raise ValueError("Expected the synthetic price-only Shadow replay scope")
+        scope, purpose = "native_etf_shadow_replay_projection_v1", "historical_shadow_replay"
     if (projection["scope"] != scope
             or projection["purpose"] != purpose or projection["status"] != "completed"
             or projection["data_kind"] not in ("synthetic", "real")
@@ -45,8 +49,9 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
     start = days.index(score_start) if score_start is not None else 0
     history = [*projection["warmup"], *days[:start]]
     dates = [*history, *days[start:]]
-    if len(days[start:]) < 2 or dates != sorted(set(dates)):
-        raise ValueError("Expected a sorted calendar with at least two scoring sessions")
+    if len(days[start:]) < (1 if shadow_replay else 2) or dates != sorted(set(dates)):
+        raise ValueError("Expected a sorted calendar with one or more Shadow scoring sessions" if shadow_replay
+                         else "Expected a sorted calendar with at least two scoring sessions")
     bounds = requirement.history_range
     if bounds != "auto" and (dates[0] < bounds.start or dates[-1] > bounds.end):
         raise ValueError("The strategy history range must cover the frozen calendar")
@@ -338,3 +343,59 @@ def run_validation_portfolio(projection, package, parameters, *, options, score_
     """Price-only accounting on a separately authorized Validation projection, never a Discovery view."""
     return _run_portfolio(projection, package, parameters, options=options, score_start=score_start,
                           checkpoint=checkpoint, include_cash=include_cash, validation=True)
+
+
+
+def run_shadow_replay_sessions(projection, package, parameters, *, options, checkpoint, account_roles):
+    """Native price-only synthetic Shadow prefix; caller owns independent data authority.
+
+    Reuse the same native matcher, decision grouping, retries and share conversion.
+    Open-ended sessions keep last-close intent pending rather than assume a next
+    observed date. The ordinary research/Validation batch API is untouched.
+    """
+    from prajna_core.adapters.observed_replay import ObservedReplay
+
+    checkpoint()
+    if (not isinstance(options, dict) or options.keys() != PORTFOLIO_DEFAULTS.keys()
+            or number(options["initial_cash"], "initial_cash") <= 0 or any(
+                not 0 <= number(options[k], k) < 10_000 for k in ("transaction_cost_bps", "slippage_bps")
+            )):
+        raise ValueError("Expected exact frozen ETF cost options")
+    params = package.normalized_parameters(parameters)
+    package, panel, count = _prepare(projection, package, params, None, shadow_replay=True)
+    candidate = account_roles["candidate"]
+    members = account_roles["benchmark"]["members"]
+    include_cash = "CASH" in members
+    if (members != [*panel.symbols, *(["CASH"] if include_cash else [])]
+            or candidate["members"] != list(panel.symbols)
+            or account_roles["buy_hold"] != {"variant": "buy_and_hold", "members": members}
+            or account_roles["benchmark"]["variant"] != "monthly_equal_weight"
+            or candidate["variant"] != package.manifest.strategy_id
+            or set(account_roles) != {"candidate", "benchmark", "buy_hold"}):
+        raise ValueError("Shadow execution differs from admitted account roles")
+    runner = RestrictedRunner()
+    decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
+    if decision.identity.to_json() != candidate["strategy_identity"]:
+        raise ValueError("Shadow execution differs from admitted strategy identity")
+    runner.check_available()
+
+    def engine(decide, *, count=0, marked_bands=False):
+        owned = panel.for_ledger()
+        return ObservedReplay(
+            owned, decision=decide, decision_groups=_Orders(checkpoint, owned, options, marked_bands=marked_bands),
+            benchmark=None, history_counts={"bars": count} if count else {},
+            schedule={"signal_note_key": "note"}, trading_cost_policy=None, open_ended=True, **options,
+        )
+
+    with decision.replay() as worker:
+        accounts = {
+            "candidate": engine(worker, count=count, marked_bands=params.get("frequency") == "band"),
+            "benchmark": engine(_equal(members, len(panel.symbols) > 1)),
+            "buy_hold": engine(_equal(members, False)),
+        }
+        days = []
+        for day in panel.dates:
+            checkpoint()
+            days.append({"date": day, "accounts": {role: book.step() for role, book in accounts.items()}})
+        checkpoint()
+    return days

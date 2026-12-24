@@ -113,15 +113,58 @@ def test_installed_unstamped_discovery_must_not_be_back_signed(named_fixture_wor
     # A saved result is not permission to open or disclose an expired source.
     # Keep the original run grant live until after this cached-read refusal.
     pending = ("--candidate", candidate["candidate_digest"], "--authorization-id", "synthetic-unreserved")
-    assert console("prajna-validation", "authorize", *pending, "--approved-by", "Synthetic fixture operator",
-                   "--expires-at", expiry, "--confirm", "--acknowledge-unknown", allowed=set())["status"] == "authorized"
+    # This is a second, independently confirmed synthetic authorization, not
+    # an extension of the consumed first grant. An opted-in Shadow acceptance
+    # may take longer than that original grant's thirty-minute lifetime.
+    pending_expiry = (datetime.now(UTC) + timedelta(minutes=30)).isoformat()
+    pending_grant = console("prajna-validation", "authorize", *pending, "--approved-by", "Synthetic fixture operator",
+                            "--expires-at", pending_expiry, "--confirm", "--acknowledge-unknown", allowed=set())
+    assert pending_grant["status"] == "authorized" and pending_grant["data_kind"] == "synthetic"
+    # Read only the trusted store's synthetic authorization/use metadata. The
+    # two independent operator approvals must still be live when the source
+    # is withdrawn and when each cached/new read is denied. Expiration or an
+    # already-revoked authorization is not evidence for a source-rights gate.
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    store = workspace / "PrajnaData/trusted_store/observed-validation.sqlite3"
+    expected_grants = {item["authorization_id"]: {k: v for k, v in item.items() if k != "status"}
+                       for item in (grant, pending_grant)}
+
+    def assert_live_and_unused_pending():
+        with closing(sqlite3.connect(store.as_uri() + "?mode=ro", uri=True)) as db:
+            observed = {key: json.loads(payload) for key, payload in
+                        db.execute("SELECT authorization_id, payload FROM named_authorizations")}
+            assert observed == expected_grants
+            assert all(datetime.fromisoformat(item["expires_at"]) > datetime.now(UTC) for item in observed.values())
+            assert db.execute("SELECT authorization_id FROM named_revocations").fetchall() == []
+            assert db.execute("SELECT authorization_id FROM uses").fetchall() == [("synthetic-attempt",)]
+            assert db.execute("SELECT COUNT(*) FROM reports").fetchone() == (1,)
+
+    # R has been revoked above, but its historical Validation authorization
+    # and source are still valid; the exact original cached receipt remains
+    # readable right before withdrawing only the source. No additional use.
+    assert console("prajna-validation", "run", *run, allowed=set()) == validation
+    presented = console("prajna-validation", "report", "--receipt", receipt, allowed=set())
+    assert presented.pop("display_labels") == {
+        "development": "Discovery 数据", "strategy_code": "策略代码", "trailing": "Validation 数据",
+    }
+    assert presented == validation
+    assert_live_and_unused_pending()
     withdrawal = console("prajna-data", "etf-dataset", "--name", "thirteen-rehearsal",
                          "--source-version", frozen["source_version_id"], "--withdraw-source", allowed=set())
     assert withdrawal["status"] == "completed"
-    assert console("prajna-validation", "run", *pending, "--acknowledge-overlap", expect=2, allowed=set())["status"] == "error"
-    refused = console("prajna-validation", "run", *run, expect=2, allowed=set())
-    assert refused["status"] == "error"
-    assert console("prajna-validation", "report", "--receipt", receipt, expect=2, allowed=set())["status"] == "error"
+    assert_live_and_unused_pending()
+    for action, args in (
+        ("run", (*pending, "--acknowledge-overlap")),
+        ("run", run),
+        ("report", ("--receipt", receipt)),
+    ):
+        denied_source = console("prajna-validation", action, *args, expect=2, allowed=set())
+        assert denied_source["status"] == "error" and denied_source["stage"] == action
+        assert denied_source["error"] == "ETF dataset source permission is not current"
+        assert_live_and_unused_pending()
     denied = console("prajna-validation", "revoke-authorization", "--authorization-id", "synthetic-attempt", allowed=set())
     assert denied["status"] == "revoked"
     assert console("prajna-validation", "run", *run, expect=2, allowed=set())["status"] == "error"
