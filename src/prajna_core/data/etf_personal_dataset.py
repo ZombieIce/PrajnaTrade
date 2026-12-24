@@ -970,6 +970,45 @@ def open_personal_discovery(roots, dataset_name, *, version_id=None):
 
 
 @contextmanager
+def open_personal_validation_reference(roots, dataset_name, *, version_id):
+    """Operator-only original parent freeze reference, not quote access or admission.
+
+    Keep the owner/source check live under the existing lock. The independent
+    Validation operator must establish its own authority before reading any
+    protected observations. Ordinary Discovery metadata does not expose dates
+    from this reference.
+    """
+    name = normalize_personal_dataset_name(dataset_name)
+    version = sha256_text(version_id, "exact parent ETF dataset version")
+    with _personal_views(roots, {name: version}) as views:
+        view = views[name]
+        view.checkpoint()
+        source, record = view._source, view._record
+        original = record.get("origin_cycle_id", record["cycle_id"])
+        if original != record["cycle_id"] or record["dataset_id"] != version:
+            raise DatasetIntakeError("Validation must name the exact original parent ETF freeze")
+        cut = {key: list(record[key]) for key in ("warmup", "development", "validation")}
+        calendar_id = source.body["calendar_sha256"]
+        days = cut["warmup"] + cut["development"] + cut["validation"]
+        calendar = scoped_sessions(checked_calendar(source.stored, source.headers), _initial_selection(source))
+        if (not days or not cut["validation"] or days !=
+                [day for day in calendar if days[0] <= day <= days[-1]]
+                or digest({**cut, "calendar_sha256": calendar_id}) != record["frozen_id"]):
+            raise DatasetIntakeError("Cannot verify the original parent ETF Validation reference")
+        reference = {
+            "scope": "personal_etf_validation_reference_v1", "owner": source.request.owner,
+            "dataset_name": name, "dataset_id": version, "source_id": source.key,
+            "source_version_id": source.body["source_version_id"], "cycle_id": record["cycle_id"],
+            "origin_cycle_id": original, "frozen_id": record["frozen_id"], "build_id": record["build_id"],
+            "calendar_sha256": calendar_id, "dev_snapshot_id": record["dev_snapshot_id"],
+            "data_kind": record["data_kind"], "symbols": list(source.request.symbols), **cut,
+        }
+        view.checkpoint()
+        yield reference, view.checkpoint
+        view.checkpoint()
+
+
+@contextmanager
 def open_personal_discoveries(roots, dataset_names):
     """Hold all named authorizations simultaneously; no cross-basket grant is inferred."""
     if not isinstance(dataset_names, (list, tuple)):
