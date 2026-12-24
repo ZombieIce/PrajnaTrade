@@ -7,8 +7,9 @@ existing result projection and performs no I/O or additional research.
 from html import escape
 from math import isfinite
 
+from prajna_core.data.etf_report_dashboard import dashboard, project
+
 _ACCOUNTS = (("candidate", "Candidate"), ("benchmark", "Primary benchmark"), ("buy_hold", "Buy and hold"))
-_COLORS = ("#0369a1", "#b45309", "#7e22ce")
 _MISSING = "Not recorded"
 _METRICS = (
     ("max_drawdown", "Maximum drawdown", True),
@@ -93,52 +94,6 @@ def _account_table(report, return_metrics):
     if not rows:
         return "<p>No account results recorded.</p>"
     return _table(("Account", "Account status", *(label for _, label, _ in columns), "Simulated fills"), rows)
-
-
-def _draw_path(values, low, span):
-    pieces, start = [], True
-    width = max(1, len(values) - 1)
-    for i, value in enumerate(values):
-        if not _numeric(value):
-            start = True
-            continue
-        x, y = 32 + i * 736 / width, 206 - (value - low) * 184 / span
-        if start:
-            # Include a short round-ended stroke for a one-session segment.
-            pieces.append(f"M{x:.2f},{y:.2f}h0")
-        else:
-            pieces.append(f"L{x:.2f},{y:.2f}")
-        start = False
-    return " ".join(pieces)
-
-
-def _nav_chart(report):
-    dates = report["dev_calendar"]
-    series = []
-    for key, label in _ACCOUNTS:
-        account = report.get(key, {})
-        by_date = {point["date"]: point.get("nav") for point in account.get("equity_curve", ())}
-        series.append((label, [by_date.get(date) for date in dates]))
-    numbers = [value for _, values in series for value in values if _numeric(value)]
-    if not numbers:
-        return "<figure><figcaption>Recorded Development NAV</figcaption><p>Not recorded.</p></figure>"
-    low, high = min(numbers), max(numbers)
-    if low == high:
-        low, high = low - max(1, abs(low) / 100), low + max(1, abs(low) / 100)
-    paths, legend = [], []
-    for (label, values), color in zip(series, _COLORS, strict=True):
-        path = _draw_path(values, low, high - low)
-        if path:
-            paths.append(f'<path d="{path}" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round"/>')
-            legend.append(f'<li><strong style="color:{color}">{label}</strong>: '
-                          f'last session {_number(values[-1])} CNY</li>')
-    svg = ('<svg viewBox="0 0 800 225" role="img" aria-labelledby="chart-title">'
-           '<title id="chart-title">Recorded Development NAV, by trading session</title>'
-           '<path d="M32 22V206H768" stroke="#94a3b8" fill="none"/>' + "".join(paths) + "</svg>")
-    return ("<figure><figcaption>Recorded Development NAV (CNY)</figcaption>" + svg
-            + f'<p>{_text(dates[0])} to {_text(dates[-1])}; vertical scale '
-              f'{_number(low)} to {_number(high)} CNY. Lines break on missing valuations.</p>'
-            + "<ul>" + "".join(legend) + "</ul></figure>")
 
 
 def _trial_view(trial, columns):
@@ -231,7 +186,7 @@ def _robustness_view(robustness):
     )
 
 
-def render(report, *, comparison):
+def render(report, *, comparison, display_views=()):
     """Render an allowlisted operator view; do not embed the source JSON."""
     if (report["scope"] != "development" or report["data_kind"] not in ("real", "synthetic")
             or report["status"] not in ("completed", "partial", "failed")):
@@ -266,26 +221,39 @@ def render(report, *, comparison):
         warnings += "<p>Dividend evidence is incomplete; no total-return claim is made.</p>"
     if report.get("execution_policy", {}).get("return_basis") == "gross_cash_distribution_total_return":
         warnings += "<p>Price contribution uses the same fills less recorded entitlement, not a separate backtest.</p>"
+    income_note = ""
+    if income.get("complete") is False:
+        income_note = "<p>分红证据覆盖不足，仅展示价格收益，不代表没有分红。</p>"
+    elif income.get("tier") == "personal_research_only":
+        income_note = "<p>分红证据仅适用于个人研究，不等于严格核验或正式验证。</p>"
     if comparison:
         detail = "".join(_trial_view(trial, columns) for trial in report["trials"])
-        detail += ("<p>Comparison receipts contain summary metrics, not daily NAV. "
-                   "Open a named trial to see its recorded chart.</p>")
+
         if "parameter_robustness" in report:
             detail += _robustness_view(report["parameter_robustness"])
     else:
-        detail = _trial_view(report, columns) + _nav_chart(report)
+        detail = _trial_view(report, columns)
+    if comparison and display_views and [(v["run"], v["identity"]) for v in display_views] != [
+        (t["run_name"], t["research_identity"]) for t in report["trials"]
+    ]:
+        raise ValueError("ETF report view does not match compared trials")
+    views = display_views if comparison or display_views else [project(report)]
+    panel = dashboard(views, report.get("execution_policy", {}).get("return_basis"))
+    status = {"completed": "完整", "partial": "部分", "failed": "失败"}[report["status"]]
     return (
-        '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+        '<!doctype html>\n<html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" '
         'content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
-        f'<title>ETF Discovery research report</title><style>{_STYLE}</style></head><body><main>'
-        '<header><h1>ETF Discovery research report</h1><p>Private local report; not for publication.</p>'
-        f"<p>Result: {_text(report['status'])}</p>{metadata}{warnings}"
-        f"</header><section><h2>Recorded cost settings</h2>{costs}</section>{detail}"
+        f'<title>ETF 研究报告</title><style>{_STYLE}</style></head><body><main>'
+        '<header><h1>ETF 研究报告</h1><p>仅限本机个人研究，不可公开发布。</p>'
+        f"<p>数据：{'合成样例' if report['data_kind'] == 'synthetic' else '真实历史'} · "
+        f"状态：{status}。</p>{income_note}</header>{panel}"
+        f"<details><summary>回执摘要与口径说明（原字段）</summary><section>{metadata}{warnings}"
+        f"</section><section><h2>Recorded cost settings</h2>{costs}</section>{detail}"
         '<section><h2>Unavailable in this view</h2><p class="muted">'
         "Sharpe, Sortino, Calmar, information ratio, tracking error, return heatmaps, drawdown duration, "
         "and risk or return contributions are not reported here. Missing receipt values read "
         "“Not recorded,” never zero. Use the default JSON output for available receipt detail."
-        "</p></section></main></body></html>"
+        "</p></section></details></main></body></html>"
     )
