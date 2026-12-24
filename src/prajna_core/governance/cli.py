@@ -65,7 +65,10 @@ def main(argv=None):
     admit.add_argument("--admission-id", required=True)
     admit.add_argument("--approved-by", required=True)
     admit.add_argument("--confirm", action="store_true", help="Human approval for this exact simulated release")
-    admit.add_argument("--personal-validation", action="store_true", help="Synthetic personal admission rehearsal only")
+    admit.add_argument("--personal-validation", action="store_true", help="Explicit personal Validation mode")
+    admit.add_argument("--real-market-simulation", action="store_true", help="Separate real personal simulation version admission; not account opening")
+    admit.add_argument("--acknowledge-unknown", action="store_true", help="Acknowledge unknown historical independence and usage")
+    admit.add_argument("--expires-at", help="Real personal version admission expiry with timezone")
     revoke_release = commands.add_parser("revoke-release")
     revoke_release.add_argument("--workspace")
     revoke_release.add_argument("--release", required=True)
@@ -73,6 +76,7 @@ def main(argv=None):
     release.add_argument("--workspace")
     release.add_argument("--release", required=True)
     release.add_argument("--personal-validation", action="store_true")
+    release.add_argument("--real-market-simulation", action="store_true")
     args = parser.parse_args(argv)
     try:
         roots = resolve_workspace(args.workspace)
@@ -125,9 +129,11 @@ def main(argv=None):
                     from .named_validation import admit_named
 
                     release = admit_named(roots, store, args.candidate, args.receipt, admission_id=args.admission_id,
-                                          approved_by=args.approved_by, confirm=args.confirm, personal_validation=args.personal_validation)
+                                          approved_by=args.approved_by, confirm=args.confirm, personal_validation=args.personal_validation,
+                                          real_market_simulation=args.real_market_simulation, acknowledge_unknown=args.acknowledge_unknown,
+                                          expires_at=args.expires_at)
                 else:
-                    if args.personal_validation:
+                    if args.personal_validation or args.real_market_simulation or args.acknowledge_unknown or args.expires_at is not None:
                         raise ValueError("Personal Validation admission requires a named ETF candidate")
                     release = store.admit(args.candidate, args.receipt, admission_id=args.admission_id,
                                           approved_by=args.approved_by, confirm=args.confirm)
@@ -136,15 +142,21 @@ def main(argv=None):
                 bundle = store.bundle(release.candidate_digest)
                 if bundle["candidate"]["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
                     from .named_validation import (
+                        verified_named_forward_release,
                         verified_named_release,
                         verified_personal_named_release,
                     )
 
-                    verifier = verified_personal_named_release if args.personal_validation else verified_named_release
+                    if args.real_market_simulation and not args.personal_validation:
+                        raise ValueError("Real market simulation release requires explicit personal Validation mode")
+                    verifier = (verified_named_forward_release if args.real_market_simulation else
+                                verified_personal_named_release if args.personal_validation else verified_named_release)
                     release, _, _ = verifier(roots, args.release)
-                elif args.personal_validation:
+                elif args.personal_validation or args.real_market_simulation:
                     raise ValueError("Personal Validation release requires a named ETF candidate")
             result = {"status": "approved_tracking", **release.to_json()}
+            if args.real_market_simulation:
+                result["account_authorized"] = False
         print(daily_report_json(result) if args.command == "report" else canonical_json(result))
         if result["status"] == "error":
             return 2

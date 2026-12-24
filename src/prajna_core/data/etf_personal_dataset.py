@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from functools import cached_property
+from threading import get_ident
 from unicodedata import normalize
 
 from prajna_core.adapters import legacy_v1
@@ -56,6 +57,10 @@ from prajna_core.data.native_cycle_guard import (
     shared_native_cycle_records,
 )
 from prajna_core.data.standard_selection import selected_etf_symbols
+from prajna_core.data.validation_reference_lease import (
+    ACTIVE_VALIDATION_REFERENCE,
+    require_no_validation_reference_lease,
+)
 from prajna_core.market.pit import observed_signal_clock
 from prajna_core.workspace.roots import WorkspaceRoots, read_workspace_state
 from prajna_core.workspace.setup import (
@@ -1059,9 +1064,26 @@ def _validation_views(roots, dataset_name, version_id, parent_dataset_name, pare
 def open_personal_validation_reference(roots, dataset_name, *, version_id,
                                        parent_dataset_name=None, parent_version_id=None):
     """Operator-only original freeze or verified strict child; no quote access."""
+    require_no_validation_reference_lease()
     with _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id) as (
             _, reference, checkpoint):
-        yield reference, checkpoint
+        owner = owner_workspace_reference(roots)
+        if reference["owner"] != owner:
+            raise DatasetIntakeError("Personal Validation reference lease owner differs")
+        thread = get_ident()
+        live = True
+
+        def current():
+            if not live or thread != get_ident() or owner_workspace_reference(roots) != owner:
+                raise DatasetIntakeError("Personal Validation reference lease is no longer current")
+            checkpoint()
+
+        token = ACTIVE_VALIDATION_REFERENCE.set((roots, thread, owner, digest(reference), current))
+        try:
+            yield reference, checkpoint
+        finally:
+            live = False
+            ACTIVE_VALIDATION_REFERENCE.reset(token)
 
 
 def _validation_projection(roots, view, reference, binding, checkpoint):

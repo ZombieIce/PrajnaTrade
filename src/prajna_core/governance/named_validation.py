@@ -28,6 +28,12 @@ from .named_authority import (
     record_failure,
 )
 from .named_grant_check import named_validation_profile
+from .named_tracking_policy import (
+    PERSONAL_TRACKING,
+    check_tracking_policy,
+    require_tracking_admission_source,
+    tracking_policy,
+)
 from .observed_freeze import frozen_summary
 
 
@@ -195,6 +201,13 @@ def _lease_roots(roots):
     return (physical, info.st_dev, info.st_ino, roots.to_json())
 
 
+def _release_route(release, bundle):
+    mode, kind, _ = named_validation_profile(bundle)
+    if release.data_kind != kind:
+        raise ValueError("Named release provenance differs from the candidate")
+    return PERSONAL_TRACKING if kind == "real" else mode
+
+
 def _current_named_lease(roots, release_id, expected_mode):
     active = _ACTIVE_NAMED_RELEASE.get()
     if active is None:
@@ -202,7 +215,7 @@ def _current_named_lease(roots, release_id, expected_mode):
     expected_roots, thread, release, bundle, report, checkpoint = active
     if thread != get_ident() or expected_roots != _lease_roots(roots) or release.release_id != release_id:
         raise ValueError("Cannot use an active named release lease for another owner, release or thread")
-    if bundle["candidate"]["execution_rules"]["validation_mode"] != expected_mode:
+    if _release_route(release, bundle) != expected_mode:
         raise ValueError("Named release lease belongs to a different Validation mode")
     checkpoint()
     return release, deepcopy(bundle), deepcopy(report)
@@ -212,7 +225,7 @@ def _current_named_lease(roots, release_id, expected_mode):
 def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode):
     """Hold exact active governance release and current source lease together.
 
-    Synthetic-only; a consumer may finish one short account transaction while
+    A consumer may finish one short account transaction while
     the lease is live. Checkpoint immediately before commit and commit *inside*
     the lease. Normal release revocation or source withdrawal must wait. The
     lease is not data-read or account-opening authorization.
@@ -237,13 +250,17 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
         report = store.report(release.validation_receipt_id)
         summary = frozen_summary(bundle)
         mode, kind, assessment = named_validation_profile(bundle)
-        if (mode != expected_mode or kind != "synthetic" or release.data_kind != "synthetic"
+        if (_release_route(release, bundle) != expected_mode
                 or report.get("assessment_kind") != assessment
                 or (mode == "personal_validation" and (report.get("independence_verified") is not False
                     or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
                 or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
-            raise ValueError("Release is not an approved named Validation rehearsal")
+            raise ValueError("Release is not an approved named Validation assessment")
         _package(roots, bundle)
+        if kind == "real":
+            RestrictedRunner().check_available()
+            admission = release.to_json()["admission_record"]
+            check_tracking_policy(bundle, admission.get("personal_tracking_policy"), admission["approved_at"], roots=roots)
         ref = bundle["named_reference"]
         parent = ref.get("parent")
         opts = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
@@ -262,6 +279,9 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
                 with closing(store.connect()) as db:
                     if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (release_id,)).fetchone():
                         raise ValueError("Named release has been revoked")
+                if kind == "real":
+                    check_tracking_policy(bundle, admission["personal_tracking_policy"], admission["approved_at"], roots=roots)
+                    _package(roots, bundle)
                 source_current()
 
             checkpoint()
@@ -287,16 +307,20 @@ def open_personal_named_release_lease(roots, release_id, candidate_digest):
         yield verified
 
 
+@contextmanager
+def open_named_forward_release_lease(roots, release_id, candidate_digest):
+    """Explicitly admitted real personal simulation version, never account or data permission."""
+    with _open_named_release_lease(roots, release_id, candidate_digest, PERSONAL_TRACKING) as verified:
+        yield verified
+
+
 def named_release_validation_mode(roots, release_id):
     """Immutable routing classification only; not current release or account authority."""
     from .observed_store import ObservedStore
 
     store = ObservedStore(roots.data, read_only=True)
     release = store.release_record(release_id)
-    mode, kind, _ = named_validation_profile(store.bundle(release.candidate_digest))
-    if kind != "synthetic" or release.data_kind != "synthetic":
-        raise ValueError("Real named simulation release is unsupported")
-    return mode
+    return _release_route(release, store.bundle(release.candidate_digest))
 
 
 def _verified_named_release(roots, release_id, expected_mode):
@@ -321,6 +345,11 @@ def verified_personal_named_release(roots, release_id):
     return _verified_named_release(roots, release_id, "personal_validation")
 
 
+def verified_named_forward_release(roots, release_id):
+    """Real personal simulation admission only, with current effective owner/source/expiry."""
+    return _verified_named_release(roots, release_id, PERSONAL_TRACKING)
+
+
 def restore_named_package(roots, release_id, candidate_digest):
     """Restore exact admitted package for a separately authorized synthetic consumer.
 
@@ -341,7 +370,16 @@ def restore_personal_named_package(roots, release_id, candidate_digest):
     return _package(roots, bundle), bundle
 
 
-def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, confirm, personal_validation=False):
+def restore_named_forward_package(roots, release_id, candidate_digest):
+    """Restore exactly the admitted real personal package; not a market-data grant."""
+    release, bundle, _ = verified_named_forward_release(roots, release_id)
+    if release.candidate_digest != candidate_digest:
+        raise ValueError("Requested candidate differs from the exact real personal release")
+    return _package(roots, bundle), bundle
+
+
+def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, confirm, personal_validation=False,
+                real_market_simulation=False, acknowledge_unknown=False, expires_at=None):
     """Sign only under current source custody and exact installed runtime."""
     from contextlib import ExitStack, closing
 
@@ -351,8 +389,14 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
         raise ValueError("Explicit human approval required: --confirm")
     bundle = store.bundle(identity)
     mode, kind, _ = named_validation_profile(bundle)
-    if kind != "synthetic" or (mode == "personal_validation") != personal_validation:
-        raise ValueError("Named admission requires matching explicit mode and synthetic rehearsal; real release is disabled")
+    if real_market_simulation:
+        if not personal_validation or mode != "personal_validation" or kind != "real":
+            raise ValueError("Real market simulation requires a real personal Validation candidate")
+        policy = tracking_policy(roots, bundle, expires_at=expires_at, acknowledge_unknown=acknowledge_unknown)
+        return _admit_personal_tracking(roots, store, bundle, receipt, admission_id=admission_id,
+                                        approved_by=approved_by, confirm=confirm, policy=policy)
+    if acknowledge_unknown or expires_at is not None or kind != "synthetic" or (mode == "personal_validation") != personal_validation:
+        raise ValueError("Named admission requires matching explicit mode and synthetic rehearsal; real release requires separate approval")
     _package(roots, bundle)
     ref = bundle["named_reference"]
     parent = ref.get("parent")
@@ -370,6 +414,36 @@ def admit_named(roots, store, identity, receipt, *, admission_id, approved_by, c
         _package(roots, bundle)
         checkpoint()
         return release
+
+
+def _admit_personal_tracking(roots, store, bundle, receipt, *, admission_id, approved_by, confirm, policy):
+    """Commit the real version consent only while exact source and release guards hold."""
+    from contextlib import closing
+
+    from prajna_core.data.etf_personal_dataset import open_personal_validation_reference
+
+    from .release_lock import named_release_guard
+
+    _package(roots, bundle)
+    RestrictedRunner().check_available()
+    identity = bundle["candidate"]["identity"]
+    reference = bundle["named_reference"]
+    parent = reference.get("parent")
+    options = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
+    with named_release_guard(store.path.parent, exclusive=True):
+        with open_personal_validation_reference(roots, reference["dataset_name"], version_id=reference["dataset_id"],
+                                               **options) as (actual, _):
+            if actual != reference:
+                raise ValueError("Named parent/source custody differs")
+            with closing(store.connect()) as db, db:
+                release = store.stage_personal_tracking_admit(db, roots, identity, receipt, admission_id=admission_id,
+                                                               approved_by=approved_by, confirm=confirm, policy=policy)
+                _package(roots, bundle)
+                require_tracking_admission_source(roots, bundle, policy)
+                check_tracking_policy(bundle, policy, release.admission_record["approved_at"], roots=roots)
+            # Commit linearizes under the held release/source locks. A later
+            # source failure denies current verification, not the historical act.
+            return release
 
 
 def read_named_report(roots, store, receipt):

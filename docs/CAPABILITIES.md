@@ -250,3 +250,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 布局验收分流 | 产品、权限和日常研究操作不变。跨平台测试区分支持写入与拒绝写入；原生列布局及安装版撤销有[独立合成验收命令](agents/testing.md#430-etf-layout-and-installed-scope-acceptance)，未执行不算通过。 |
 | #446 · 公开旧 Grant 隔离测试排班 | 仅双 Mac 完整测试路线将预先声明的公开重型项独占运行；三组证据共同覆盖全部库存。研究入口、数据及授权不变，托管耗时未验。 |
 | [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 命名 ETF 个人 Validation | 选择已有完整价格回执，`inspect/freeze --personal-validation` 核原策略、三账、冻结及当前受管安装，不补签历史运行证明。个人模式单独确认授权并登记用样，按父子原留出及紧邻开发预热复用原三账执行器；独立性未知，不是正式认证，不自动准入。严格路径仍需原运行证明；真实部署及真实执行尚待验收与授权。 |
+| [#417](https://github.com/ZombieIce/PrajnaTrade/issues/417) · 真实个人版本人工准入（候选） | 已完成的个人验证只作原候选依据；`admit --personal-validation --real-market-simulation --acknowledge-unknown --expires-at … --confirm` 须单独确认准确候选和回执、审批人及有效期。留存独立模拟用途准入，仍需同一已核受管安装及当前精确源权限；换 revision 不自动继承验证，不要求用户重跑补签。旧合成和严格路径不变，验证的历史未知和非正式认证不变。准入不是开户、取数、调度或交易权限；真实流程仍待实际验收及用户许可。本地测试仅虚构记录及合成来源元数据。 |

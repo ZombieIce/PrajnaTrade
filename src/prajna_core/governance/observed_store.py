@@ -73,8 +73,11 @@ class ObservedStore:
                     receipt_id TEXT UNIQUE NOT NULL REFERENCES reports(receipt_id),
                     admission_id TEXT UNIQUE NOT NULL, approved_by TEXT NOT NULL, approved_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS personal_tracking_admissions (
+                    release_id TEXT PRIMARY KEY REFERENCES releases(release_id), policy TEXT NOT NULL
+                );
             """)
-            for table in ("frozen", "uses", "reports", "releases", "named_release_revocations"):
+            for table in ("frozen", "uses", "reports", "releases", "named_release_revocations", "personal_tracking_admissions"):
                 for action in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS {table}_no_{action}
                                   BEFORE {action} ON {table}
@@ -293,10 +296,11 @@ class ObservedStore:
         key = "validation_receipt_id" if report["status"] == "completed" else "report_id"
         return {**report, key: receipt}
 
-    def _release(self, identity, receipt, admission_id, approved_by, approved_at):
+    def _release(self, identity, receipt, admission_id, approved_by, approved_at, *, tracking=None):
         """Reconstruct from immutable evidence, never from the currently installed strategy."""
         report = self.report(receipt)
-        summary = frozen_summary(self.bundle(identity))
+        bundle = self.bundle(identity)
+        summary = frozen_summary(bundle)
         if report["status"] != "completed" or any(
             report[key] != value for key, value in summary.items() if key != "status"
         ):
@@ -305,13 +309,23 @@ class ObservedStore:
         if summary["runtime_identity"]["engine"] == "prajna-named-etf-validation-v1":
             from .named_grant_check import named_validation_profile
 
-            mode, kind, assessment = named_validation_profile(self.bundle(identity))
-            if (kind != "synthetic" or report.get("assessment_kind") != assessment
+            mode, kind, assessment = named_validation_profile(bundle)
+            if kind == "real":
+                from .named_tracking_policy import check_tracking_policy
+
+                check_tracking_policy(bundle, tracking, approved_at)
+                if (report.get("history_status") != "unknown" or report.get("historical_runtime_status") != "unknown"
+                        or report.get("use_count") is not None or type(report.get("known_record_count")) is not int
+                        or report["known_record_count"] < 1):
+                    raise ValueError("Real personal admission requires the exact report with unknown historical use")
+            if ((kind != "real" and tracking is not None) or report.get("assessment_kind") != assessment
                     or (mode == "personal_validation" and (report.get("independence_verified") is not False
                         or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
                     or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
-                raise ValueError("Named release requires the exact three-account synthetic rehearsal")
+                raise ValueError("Named release requires the exact three-account Validation assessment")
             names += ("buy_hold",)
+        elif tracking is not None:
+            raise ValueError("Personal tracking requires a named personal Validation candidate")
         for name in names:
             side = report[name]
             if len(names) == 3 and (side["variant"] != summary["execution_rules"]["account_roles"][name]["variant"]
@@ -326,6 +340,7 @@ class ObservedStore:
             "admission_record": {
                 "admission_id": text(admission_id, "admission_id"), "approved_by": text(approved_by, "approved_by"),
                 "approved_at": approved_at,
+                **({"personal_tracking_policy": tracking} if tracking is not None else {}),
             },
             "scope": summary["data_kind"], "data_kind": summary["data_kind"],
         }
@@ -344,7 +359,29 @@ class ObservedStore:
                 raise ValueError("Named admission requires matching explicit synthetic Validation mode")
         elif personal_validation:
             raise ValueError("Personal Validation admission requires a named candidate")
+        return self._stage_admission(db, identity, receipt, admission_id, approved_by)
+
+    def stage_personal_tracking_admit(self, db, roots, identity, receipt, *, admission_id, approved_by, confirm, policy):
+        """Stage real-only consent inside the operator's live exact source/release lease."""
+        from .named_tracking_policy import check_tracking_policy, require_tracking_admission_source
+
+        if confirm is not True or ObservedStore(roots.data, read_only=True).path != self.path:
+            raise ValueError("Real personal admission requires explicit operator confirmation in this workspace")
+        bundle = self.bundle(identity)
         db.execute("BEGIN IMMEDIATE")
+        require_tracking_admission_source(roots, bundle, policy)
+        check_tracking_policy(bundle, policy, datetime.now(UTC).isoformat(), roots=roots)
+        return self._stage_admission(db, identity, receipt, admission_id, approved_by, tracking=policy, started=True)
+
+    def _tracking_policy(self, db, release_id):
+        row = db.execute("SELECT policy FROM personal_tracking_admissions WHERE release_id=?", (release_id,)).fetchone()
+        if row is None:
+            raise ValueError("Real named release requires separate personal tracking admission")
+        return json.loads(row[0])
+
+    def _stage_admission(self, db, identity, receipt, admission_id, approved_by, *, tracking=None, started=False):
+        if not started:
+            db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
             SELECT release_id, candidate_digest, receipt_id, admission_id, approved_by, approved_at FROM releases
             WHERE candidate_digest = ? OR admission_id = ?
@@ -354,13 +391,17 @@ class ObservedStore:
                 raise ValueError("Candidate or admission ID is already bound to another approval")
             if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (row[0],)).fetchone():
                 raise ValueError("Revoked release cannot be re-admitted under the old identity")
-            release = self._release(*row[1:])
+            if tracking is not None and self._tracking_policy(db, row[0]) != tracking:
+                raise ValueError("Personal tracking admission already bound to another policy")
+            release = self._release(*row[1:], tracking=tracking)
             if release.release_id != row[0]:
                 raise ValueError("Invalid release identity")
             return release
-        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat())
+        release = self._release(identity, receipt, admission_id, approved_by, datetime.now(UTC).isoformat(), tracking=tracking)
         db.execute("INSERT INTO releases VALUES (?, ?, ?, ?, ?, ?)",
                    (release.release_id, identity, receipt, admission_id, approved_by, release.admission_record["approved_at"]))
+        if tracking is not None:
+            db.execute("INSERT INTO personal_tracking_admissions VALUES (?,?)", (release.release_id, canonical_json(tracking)))
         return release
 
     def admit(self, identity, receipt, *, admission_id, approved_by, confirm: bool) -> StrategyRelease:
@@ -379,7 +420,13 @@ class ObservedStore:
             """, (release_id,)).fetchone()
         if row is None:
             raise ValueError("Unknown approved release")
-        release = self._release(*row)
+        bundle = self.bundle(row[0])
+        runtime = bundle["candidate"]["runtime_identity"]
+        tracking = None
+        if runtime["engine"] == "prajna-named-etf-validation-v1" and runtime["data_kind"] == "real":
+            with closing(self.connect()) as db:
+                tracking = self._tracking_policy(db, release_id)
+        release = self._release(*row, tracking=tracking)
         if release.release_id != release_id:
             raise ValueError("Invalid release identity")
         return release
