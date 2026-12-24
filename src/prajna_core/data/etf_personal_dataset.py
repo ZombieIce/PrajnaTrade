@@ -1143,8 +1143,11 @@ def read_personal_validation_projection(roots, authority):
 
     binding = deepcopy(require_named_authority(roots, authority))
     if (binding.keys() != {"reference", "warmup", "validation", "candidate_digest", "authorization_id",
-                           "operator", "mode", "data_kind"} or binding["mode"] != "ordinary"):
-        raise DatasetIntakeError("Only the verified ordinary ETF Validation authority is supported")
+                           "operator", "mode", "data_kind"}
+            or binding["mode"] not in ("ordinary", "personal_validation")
+            or binding["data_kind"] not in ("real", "synthetic")
+            or binding["mode"] == "ordinary" and binding["data_kind"] != "synthetic"):
+        raise DatasetIntakeError("Only verified synthetic ordinary or personal ETF Validation authority is supported")
     ref = binding["reference"]
     if ref["scope"] != "personal_etf_validation_reference_v1" or ref["data_kind"] != binding["data_kind"]:
         raise DatasetIntakeError("Validation authority differs from the verified ETF data reference")
