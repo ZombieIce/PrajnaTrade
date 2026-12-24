@@ -1,8 +1,9 @@
 """Allowlisted, offline Chinese dashboard for already restored ETF receipts. No I/O."""
 
 from html import escape
-from itertools import groupby
 from math import isfinite
+
+from prajna_core.data.etf_robustness import annual_returns, recorded_nav
 
 ROLES = (("candidate", "研究策略"), ("benchmark", "主基准"), ("buy_hold", "买入持有基准"))
 MISSING = "未记录"
@@ -18,7 +19,10 @@ STYLE = """
 
 
 def _num(v):
-    return v if type(v) in (float, int) and isfinite(v) else None
+    try:
+        return v if type(v) in (float, int) and isfinite(v) else None
+    except OverflowError:
+        return None
 
 
 def _display(v, *, pct=False):
@@ -46,20 +50,17 @@ def project(receipt):
     allowed, symbols = set(dates), set(receipt["symbols"])
     initial = _num(receipt["options"].get("initial_cash"))
     basis = receipt.get("execution_policy", {}).get("return_basis")
-    ret = {"unadjusted_price_only": "raw_price_return",
-           "gross_cash_distribution_total_return": "total_return"}.get(basis)
     roles = []
     for key, label in ROLES:
         acc = receipt.get(key)
         if not acc:
             continue
-        points = {}
-        for p in acc.get("equity_curve", []):
-            if p.get("date") in allowed:
-                if p["date"] in points:
-                    raise ValueError("Duplicate ETF valuation for a scoring session")
-                points[p["date"]] = p
-        nav = [_num(points.get(day, {}).get("nav")) for day in dates]
+        nav, nav_issue = recorded_nav(acc, dates)
+        points = {} if nav_issue else {p["date"]: p for p in acc["equity_curve"]}
+        # Duplicate/out-of-window sequences are not usable for the plotted
+        # account, even if some points happen to be within the scoring window.
+        if nav is None:
+            nav = [None] * len(dates)
         peak, draw = initial, []
         for value in nav:
             if peak is None or peak <= 0 or value is None or value < 0:
@@ -69,16 +70,8 @@ def project(receipt):
             else:
                 peak = max(value, peak)
                 draw.append(value / peak - 1)
-        annual = []
-        ready = acc.get("settled") is True and _num(acc["metrics"].get(ret)) is not None
-        for year, indices in groupby(range(len(dates)), lambda i: dates[i][:4]):
-            span = list(indices)
-            first, last = span[0], span[-1]
-            base = nav[first - 1] if first else initial
-            value = None
-            if ready and base is not None and base > 0 and all(nav[i] is not None and nav[i] >= 0 for i in span):
-                value = nav[last] / base - 1
-            annual.append((year, dates[first], dates[last], value))
+        annual = [(row["year"], row["start"], row["through"], row["reason"], row["return"])
+                  for row in annual_returns(acc, dates, basis, initial)]
         fills = [(f.get("date"), f.get("symbol"), {"buy": "买入", "sell": "卖出"}.get(f.get("side")),
                   *(_num(f.get(field)) for field in ("quantity", "price", "notional", "fee", "slippage")))
                  for f in acc.get("fills", []) if f.get("date") in allowed and f.get("symbol") in symbols]
@@ -89,7 +82,7 @@ def project(receipt):
         last_signal = max(signals, key=lambda sig: sig["decision_date"]) if signals else {}
         target = [(s, _num(w)) for s, w in sorted(last_signal.get("target_weights", {}).items())
                   if s in symbols or s == "CASH"]
-        roles.append(dict(label=label, nav=nav, draw=draw, annual=annual, fills=fills, shares=shares,
+        roles.append(dict(label=label, nav=nav, nav_issue=nav_issue, draw=draw, annual=annual, fills=fills, shares=shares,
                           target=target, decision=last_signal.get("decision_date"),
                           fill_count=len(acc["fills"]) if isinstance(acc.get("fills"), list) else None,
                           fees=_num(acc["metrics"].get("fees")), slippage=_num(acc["metrics"].get("slippage"))))
@@ -127,6 +120,24 @@ def _chart(series, field, dates):
             f'stroke="#adc1c4"/>{"".join(lines)}</svg>')
 
 
+_UNAVAILABLE = {
+    "nav_not_recorded": "未记录净值",
+    "duplicate_nav_session": "净值日期重复",
+    "nav_outside_scoring_interval": "净值序列超出计分区间",
+    "account_not_settled": "账户未完整结算",
+    "return_basis_not_verified": "收益口径未核实",
+    "initial_nav_not_recorded": "初始净值未记录",
+    "recorded_return_unavailable": "回执收益缺失",
+    "missing_nav_in_period": "区间估值缺失",
+    "invalid_nav_in_period": "区间估值无效",
+    "invalid_period_return": "区间收益无效",
+}
+
+
+def _reason(reason):
+    return _UNAVAILABLE.get(reason, MISSING) if reason else "—"
+
+
 def dashboard(views, basis):
     if not views:
         return ""
@@ -144,13 +155,16 @@ def dashboard(views, basis):
         selectors.append(f'<input id="show-{i}" type="checkbox" checked><label for="show-{i}" '
                          f'style="color:hsl({i * 137 % 360} 65% 36%)">{title}</label>')
         rules.append(f'#show-{i}:not(:checked)~.plots .curve-{i}{{display:none}}')
-        years = _table(("年份", "计分起点", "计分终点", "区间收益"), (
-            (_display(y), _display(a), _display(b), _display(r, pct=True)) for y, a, b, r in role["annual"]))
+        years = _table(("年份", "计分起点", "计分终点", "区间收益", "缺失原因"), (
+            (_display(y), _display(a), _display(b), _display(r, pct=True), _reason(reason))
+            for y, a, b, reason, r in role["annual"]))
         ledger = _table(("成交日", "ETF", "方向", "份数", "模拟成交价", "开盘名义金额", "佣金", "滑点"), (
             tuple(str(x) if type(x) in (int, float) else _display(x) for x in fill) for fill in role["fills"]))
         holdings = "，".join(f"{_display(s)}：{_display(q)} 份" for s, q in role["shares"]) or MISSING
         target = "，".join(f"{_display(s)}：{_display(w, pct=True)}" for s, w in role["target"]) or MISSING
+        nav_note = f'<p>净值及回撤未显示：{_reason(role["nav_issue"])}。</p>' if role["nav_issue"] else ""
         details.append(f'<details><summary>{title} · 年度收益、成本与成交明细</summary>'
+                       f'{nav_note}'
                        f'<p>账本佣金 {_display(role["fees"])} 元；滑点 {_display(role["slippage"])} 元。</p>'
                        f'{years}<p>最后可核对的信号日：{_display(role["decision"])}；目标权重：{target}。</p>'
                        f'<p>计分期末实际持仓：{holdings}。目标权重是策略意图，不代表实际持仓。</p>'

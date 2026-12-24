@@ -32,7 +32,8 @@ def _periods(sessions, digits):
     return periods
 
 
-def _nav(account, sessions):
+def recorded_nav(account, sessions):
+    """Validate one complete recorded NAV sequence against its scoring sessions."""
     curve = account.get("equity_curve")
     if not isinstance(curve, list) or not curve:
         return None, "nav_not_recorded"
@@ -60,7 +61,7 @@ def _period_return(nav, initial, start, end, unavailable):
 
 def _account(account, sessions, annual, months, basis, initial):
     field = _RETURN_FIELDS.get(basis)
-    nav, unavailable = _nav(account, sessions)
+    nav, unavailable = recorded_nav(account, sessions)
     if not account["settled"]:
         unavailable = "account_not_settled"
     elif field is None:
@@ -95,6 +96,11 @@ def _account(account, sessions, annual, months, basis, initial):
             for width in _WINDOWS
         ],
     }
+
+
+def annual_returns(account, sessions, basis, initial):
+    """Use the identical annual return rules and failure reasons as robustness."""
+    return _account(account, sessions, _periods(sessions, 4), [], basis, _numeric(initial))["annual"]
 
 
 def _configuration(source):

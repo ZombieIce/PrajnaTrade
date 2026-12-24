@@ -71,6 +71,15 @@ def authorized_trial(tmp_path, capsys):
                 for key in ("candidate", "benchmark", "buy_hold"):
                     row.pop(key)
             save(trial_path(roots, cycle, name), row, binding, view.checkpoint)
+        price = {**report, "execution_policy": {"return_basis": "unadjusted_price_only"}}
+        for name, evaluation in (
+            ("intact", ledger["equity_curve"]),
+            ("outside", [*ledger["equity_curve"], {"date": frozen["warmup"][0], "nav": 987654321}]),
+            ("duplicate", [*ledger["equity_curve"], {"date": development[-1], "nav": 987654321}]),
+        ):
+            row = {**price, "run_name": name, "research_identity": "a" * 64,
+                   "candidate": {**ledger, "equity_curve": evaluation}}
+            save(trial_path(roots, cycle, name), row, binding, view.checkpoint)
     return (request["name"], cycle, grant), report
 
 

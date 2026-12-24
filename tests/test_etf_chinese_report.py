@@ -53,3 +53,29 @@ def test_derived_periods_and_drawdown_are_reconciled_with_opening_cash_and_gaps(
     receipt["candidate"]["equity_curve"][1]["nav"] = None
     r = project(receipt)["roles"][0]
     assert r["draw"][1:] == [None, None, None] and all(v[-1] is None for v in r["annual"])
+
+
+def test_outside_nav_does_not_contradict_robustness_panel_or_expose_point(authorized_trial, raw_operator):  # noqa: F811
+    import json
+
+    (name, cycle, grant), _ = authorized_trial
+    args = ("etf", "compare", "--name", name, "--cycle", cycle, "--research-grant", grant,
+            "--run", "intact", "outside", "duplicate", "--robustness")
+    options = {"program": "prajna-discovery", "allowed": set()}
+    raw = raw_operator(*args, **options)
+    assert raw.returncode == 3
+    robustness = json.loads(raw.stdout)["parameter_robustness"]["observed_trials"]
+    good, bad, duplicate = [t["accounts"]["candidate"]["annual"][0] for t in robustness]
+    assert good["return"] == .125 and bad["return"] is None
+    assert bad["reason"] == "nav_outside_scoring_interval"
+    assert duplicate["return"] is None and duplicate["reason"] == "duplicate_nav_session"
+    page = raw_operator(*args, "--format", "html", **options)
+    assert page.returncode == 3
+    for run, value in (("intact", "12.50%"), ("outside", "未记录"), ("duplicate", "未记录")):
+        detail = page.stdout.split(f"<summary>{run} · 研究策略", 1)[1].split("</details>", 1)[0]
+        assert f"<td>{value}</td>" in detail.split("</table>", 1)[0]
+    assert "nav_outside_scoring_interval" in page.stdout
+    assert "987654321" not in page.stdout
+    assert 'curve-3"><title>' not in page.stdout and 'curve-6"><title>' not in page.stdout
+    assert 'curve-0"><title>' in page.stdout and 'curve-5"><title>' in page.stdout
+    assert "净值序列超出计分区间" in page.stdout and "净值日期重复" in page.stdout
