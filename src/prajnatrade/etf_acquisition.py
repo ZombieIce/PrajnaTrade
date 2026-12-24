@@ -737,12 +737,17 @@ def _dividend_cell_dates(cell: str, venue: str | None) -> set[str] | None:
     return None
 
 
-def _listed_dividend_dates(text: str) -> dict[str, str] | None:
+def _listed_dividend_table(text: str) -> tuple[float, dict[str, str]] | None:
     headings = list(_DIVIDEND_TABLE_HEADING.finditer(text))
-    if not headings or not re.fullmatch(r"\s*(?:[0-9]+(?:\.[0-9]+)?)?\s*", text[:headings[0].start()]):
-        # This table shape has only the scheme amount before its first
-        # heading. A residual prefix could qualify the entire first field;
-        # do not reinterpret a partially matched heading as an event.
+    if not headings:
+        return None
+    amount_cell = text[:headings[0].start()].strip()
+    # The scheme amount must be one complete, explicit positive decimal
+    # cell. Never borrow date digits or numbers preceding the scheme.
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", amount_cell):
+        return None
+    amount = float(amount_cell)
+    if not 0 < amount < 1000:
         return None
     fields = []
     for heading in headings:
@@ -772,7 +777,7 @@ def _listed_dividend_dates(text: str) -> dict[str, str] | None:
             result[label].update(dates)
     if any(len(dates) != 1 for dates in result.values()):
         return None
-    return {label: next(iter(dates)) for label, dates in result.items()}
+    return amount, {label: next(iter(dates)) for label, dates in result.items()}
 
 
 def parse_etf_dividend_pdf(
@@ -792,32 +797,12 @@ def parse_etf_dividend_pdf(
     )
     if not scheme_match:
         return None
-    dates = _listed_dividend_dates(normalized[scheme_match.end():])
-    if dates is None:
+    table = _listed_dividend_table(normalized[scheme_match.end():])
+    if table is None:
         return None
+    amount, dates = table
     record_date, ex_date, pay_date = (dates[label] for label in ("权益登记日", "除息日", "红利发放日"))
     unit = "per_10_shares" if "10" in scheme_match.group(1) else "per_share"
-
-    def _pick_amount(segment: str) -> float | None:
-        cleaned = re.sub(r"\b\d+\.\d+[ \t]+[\u4e00-\u9fff]", " ", segment)
-        for token in re.findall(r"(?<![\d.])(\d+(?:\.\d+)?)(?![\d.])", cleaned):
-            val = float(token)
-            if 0 < val < 1000:
-                return val
-        return None
-
-    after_segment = normalized[scheme_match.end() : scheme_match.end() + 80]
-    after_cut = re.split(r"有关年度|注:|权益登记日|除息日", after_segment)[0]
-    amount = _pick_amount(after_cut)
-    if amount is None:
-        before_segment = normalized[max(0, scheme_match.start() - 120) : scheme_match.start()]
-        for part in reversed(before_segment.split("）")):
-            candidate = _pick_amount(part)
-            if candidate is not None:
-                amount = candidate
-                break
-    if not (ex_date and record_date and pay_date and amount is not None):
-        return None
     payload = {
         "symbol": symbol,
         "event_id": f"{symbol}:{ex_date}",

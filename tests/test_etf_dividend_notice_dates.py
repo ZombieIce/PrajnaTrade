@@ -130,3 +130,32 @@ def test_repeat_same_holder_date_is_not_multiple_events():
     ))
     assert row
     assert row["pay_date"] == "2024-06-07"
+
+
+@pytest.mark.parametrize("amount", ["", "0", "0.0"])
+@pytest.mark.parametrize("fields", [
+    "红利发放日：2024年6月7日\n权益登记日：2024年6月3日\n除息日：2024年6月4日",
+    "权益登记日：2024年6月3日\n除息日：2024年6月4日\n红利发放日：2024年6月7日",
+])
+def test_missing_or_zero_scheme_amount_never_borrows_other_numbers(amount, fields):
+    row = parse_etf_dividend_pdf(
+        f"合成示例 515080 年度2024 次数3\n本次分红方案（单位：元/10份）\n{amount}\n{fields}",
+        "515080", "invented-amount",
+    )
+    assert row is None
+
+
+@pytest.mark.parametrize(("scheme", "amount", "unit"), [
+    ("本次分红方案（单位：元/10份）0.5", 0.5, "per_10_shares"),
+    ("本次分红方案（单位：元/10 份基金份额）\n12.75", 12.75, "per_10_shares"),
+    ("本次分红方案（单位：元/份）\n0.023", 0.023, "per_share"),
+    ("本次分红方案（单位：元/份）\n1", 1.0, "per_share"),
+])
+def test_scheme_amount_and_unit_come_from_the_complete_scheme_cell(scheme, amount, unit):
+    row = parse_etf_dividend_pdf(
+        f"合成示例 561580 年度2024 次数3\n{scheme}\n"
+        "红利发放日：2024年6月7日\n权益登记日：2024年6月3日\n除息日：2024年6月4日",
+        "561580", "invented-amount",
+    )
+    assert row
+    assert (row["amount"], row["amount_unit"]) == (amount, unit)

@@ -212,6 +212,21 @@ def test_action_archive_keeps_issuer_terms_and_does_not_require_prelisting_conve
                    for e in evidence)
 
 
+@pytest.mark.parametrize("amount", ["", "0.0"])
+def test_nonpositive_or_missing_dividend_amount_does_not_publish_zero_coverage(authority, tmp_path, amount):
+    responses, _ = authority
+    _sse_notice(
+        responses, "合成基金分红公告", "2025-01-03",
+        f"基金代码：560001 本次分红方案（单位：元/10份）\n{amount}\n"
+        "现金红利发放日2025年1月8日（场内） 权益登记日2025年1月6日 除息日2025年1月7日",
+    )
+    destination = tmp_path / "incoming"
+    with provider_build_writer(tmp_path / "data") as writer:
+        with pytest.raises(ValueError, match="Unsupported dividend_announcement terms; cannot verify action coverage"):
+            acquire_supporting_archive(_requirement(), destination, collected_at=COLLECTED, archive=writer.archive)
+    assert not (destination / "supporting-archive.json").exists()
+
+
 def test_sync_restarts_incomplete_mutable_disclosure_enumeration(authority, tmp_path):
     responses, requests = authority
     configure_both_venues(responses)
