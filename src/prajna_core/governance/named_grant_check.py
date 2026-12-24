@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.workspace.roots import read_workspace_state
 from prajna_core.workspace.setup import owner_workspace_reference
 
 
@@ -38,6 +39,29 @@ def named_validation_profile(bundle):
     raise ValueError("Unsupported named Validation profile; real strict authorization remains disabled")
 
 
+def needs_source_lineage(bundle, current_owner):
+    """Only a personal assessment may refer to the exact verified original owner."""
+    mode, _, _ = named_validation_profile(bundle)
+    if bundle["named_reference"]["owner"] == current_owner:
+        return False
+    if mode != "personal_validation":
+        raise ValueError("Named Validation authorization no longer covers these inputs")
+    return True
+
+
+def check_operator_source(roots, bundle, current_owner):
+    """Current operator and runtime stay same-generation; origin needs actual Data proof."""
+    runtime = bundle["candidate"]["runtime_identity"]
+    if runtime["workspace_ref"] != current_owner:
+        raise ValueError("Named Validation candidate differs from the current workspace runtime")
+    if needs_source_lineage(bundle, current_owner):
+        from prajna_core.data.etf_personal_dataset import require_active_personal_validation_reference
+
+        if read_workspace_state(roots.root)["revision"] != runtime["revision"]:
+            raise ValueError("Named Validation candidate runtime revision differs")
+        require_active_personal_validation_reference(roots, bundle["named_reference"])
+
+
 def check_record(db, roots, authority, bundle, *, reserved):
     """Read the grant under the caller's actual reservation transaction."""
     identity = sha256_text(authority.candidate_digest, "named Validation candidate")
@@ -55,11 +79,11 @@ def check_record(db, roots, authority, bundle, *, reserved):
             or record["authorization_id"] != authority.authorization_id
             or record["owner"] != current_owner or record["operator_uid"] != os.geteuid()
             or bundle["candidate"]["runtime_identity"]["workspace_ref"] != current_owner
-            or bundle["named_reference"]["owner"] != current_owner
             or record["data_kind"] != kind or record["purpose"] != purpose
             or (mode == "personal_validation" and record.get("validation_mode") != mode)
             or (mode == "ordinary" and "validation_mode" in record)
             or bundle["named_reference"]["data_kind"] != kind
             or digest(bundle["named_reference"]) != record["reference_digest"] or expiry(record["expires_at"]) <= datetime.now(UTC)):
         raise ValueError("Named Validation authorization no longer covers these inputs")
+    check_operator_source(roots, bundle, current_owner)
     return record

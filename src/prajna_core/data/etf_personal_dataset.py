@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from functools import cached_property
+from threading import get_ident
 from unicodedata import normalize
 
 from prajna_core.adapters import legacy_v1
@@ -1030,8 +1031,47 @@ def _verify_validation_inheritance(child, parent, child_ref, parent_ref):
         raise DatasetIntakeError("ETF Validation child does not retain the original parent source objects")
 
 
+_ACTIVE_VALIDATION_REFERENCE = ContextVar("active_personal_validation_reference", default=None)
+# The context holds only an opaque, identity-keyed capability. No caller can
+# supply a tuple/callback or a freshly constructed object and become its issuer.
+# Only the checked Data opener below registers a capability, and it is removed
+# before leaving its actual source locks. Even a copied context cannot renew it.
+_ISSUED_VALIDATION_REFERENCES = {}
+
+
+def require_active_personal_validation_reference(roots, reference):
+    """Check the Data-owned, exact current reference without accepting a caller lease."""
+    capability = _ACTIVE_VALIDATION_REFERENCE.get()
+    active = _ISSUED_VALIDATION_REFERENCES.get(capability) if type(capability) is object else None
+    if (active is None or active[:2] != (roots, get_ident())
+            or active[2] != digest(reference)):
+        raise DatasetIntakeError("An exact active checked personal Validation reference is required")
+    active[3]()
+
+
+@contextmanager
+def checked_personal_validation_reference(roots, reference):
+    """Reopen a frozen reference, or reuse the very same verified non-reentrant Data scope."""
+    if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
+        require_active_personal_validation_reference(roots, reference)
+        yield
+        require_active_personal_validation_reference(roots, reference)
+        return
+    parent = reference.get("parent", {})
+    with open_personal_validation_reference(roots, reference["dataset_name"], version_id=reference["dataset_id"],
+                                           parent_dataset_name=parent.get("dataset_name"),
+                                           parent_version_id=parent.get("dataset_id")) as (actual, _):
+        if actual != reference:
+            raise DatasetIntakeError("The frozen personal Validation reference differs from the current source")
+        require_active_personal_validation_reference(roots, reference)
+        yield
+        require_active_personal_validation_reference(roots, reference)
+
+
 @contextmanager
 def _validation_views(roots, dataset_name, version_id, parent_dataset_name, parent_version_id, *, finalize=None):
+    if _ACTIVE_VALIDATION_REFERENCE.get() is not None:
+        raise DatasetIntakeError("A personal dataset source lease is already active")
     name = normalize_personal_dataset_name(dataset_name)
     version = sha256_text(version_id, "exact ETF dataset version")
     if (parent_dataset_name is None) != (parent_version_id is None):
@@ -1064,10 +1104,30 @@ def _validation_views(roots, dataset_name, version_id, parent_dataset_name, pare
                 pinned.checkpoint()
 
         checkpoint()
-        yield view, reference, checkpoint
-        checkpoint()
-        if finalize is not None:
-            finalize()
+        # The source opener has already verified the exact original owner or
+        # its official predecessor lineage, source, cut and parent. Keep that
+        # origin distinct from the current installed workspace owner.
+        owner = owner_workspace_reference(roots)
+        thread = get_ident()
+        live = True
+
+        def current():
+            if not live or thread != get_ident() or owner_workspace_reference(roots) != owner:
+                raise DatasetIntakeError("The personal Validation reference is no longer open or current")
+            checkpoint()
+
+        capability = object()
+        _ISSUED_VALIDATION_REFERENCES[capability] = (roots, thread, digest(reference), current)
+        token = _ACTIVE_VALIDATION_REFERENCE.set(capability)
+        try:
+            yield view, reference, current
+            current()
+            if finalize is not None:
+                finalize()
+        finally:
+            live = False
+            del _ISSUED_VALIDATION_REFERENCES[capability]
+            _ACTIVE_VALIDATION_REFERENCE.reset(token)
 
 
 @contextmanager
