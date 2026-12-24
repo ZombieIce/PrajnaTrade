@@ -167,6 +167,9 @@ def test_forward_economic_transaction_reuses_only_actual_locked_prior_authority(
     ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=checkpoint)
     assert ledger.days()[0] == [row["session"]]
     assert ledger.forward_drill_authority()["attempts"] == [row]
+    from prajna_core.shadow.forward_drill_step import advance_forward_drill_account
+    assert advance_forward_drill_account(roots, ledger, approval, data_authorization_id="independent-data",
+                                         advance_id="day-one") is None
     with pytest.raises(ValueError, match="Active drill checkpoint"):
         checked[0].run(ledger.forward_drill_authority)
     with pytest.raises(ValueError, match="no longer current"):
@@ -191,6 +194,12 @@ def test_terminal_missed_attempt_is_durable_without_economic_session_and_failed_
     assert ledger.days() == ([], head) and ledger.forward_drill_authority()["attempts"] == [row]
     with pytest.raises(ValueError, match="terminal missed"):
         forward_drill_state.verified_forward_drill_state(roots, R, C, account_id="drill")
+    from prajna_core.shadow.forward_drill_step import advance_forward_drill_account
+    assert advance_forward_drill_account(roots, ledger, approval, data_authorization_id="independent-data",
+                                         advance_id="day-one") is None
+    with pytest.raises(ValueError, match="terminal missed"):
+        advance_forward_drill_account(roots, ledger, approval, data_authorization_id="independent-data",
+                                      advance_id="new-attempt")
     with pytest.raises(ValueError, match="no longer current"):
         ledger.commit_forward_drill_attempt(head, attempt(ledger), approval=approval,
                                             checkpoint=lambda: pytest.fail("missed cannot be recovered"))

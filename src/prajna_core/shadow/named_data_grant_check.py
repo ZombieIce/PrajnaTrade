@@ -76,7 +76,11 @@ def require_named_forward_drill_data_grant(roots, release_id, candidate_id, *, a
     account = ledger.forward_drill_authority()
     if account["approval"] != approval or account["paused"] or account["missed"] or account["revoked"]:
         raise ValueError("Independent synthetic forward drill Data grant revoked or account unavailable")
-    grant = account["grant"]
+    return check_forward_drill_grant(roots, identity, approval, account["grant"], data_authorization_id)
+
+
+def check_forward_drill_grant(roots, identity, approval, grant, data_authorization_id):
+    """Check the exact grant from the live ledger; not itself a source read or authorization."""
     if grant is None:
         raise ValueError("Independent synthetic forward drill Data authorization not recorded")
     if any(grant.get(k) != v for k, v in {

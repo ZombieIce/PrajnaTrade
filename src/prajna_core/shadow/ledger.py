@@ -512,7 +512,9 @@ class ShadowLedger:
         if grant_row and grant_row != (digest([self.identity, approval, grant]), canonical_json(grant)):
             raise ValueError("Invalid immutable synthetic forward drill Data grant")
         paused = bool(db.execute("SELECT 1 FROM control WHERE paused=1").fetchone())
-        revoked = bool(db.execute("SELECT 1 FROM named_shadow_grant_revoked").fetchone())
+        revocation_row = db.execute("SELECT payload FROM named_shadow_grant_revoked").fetchone()
+        revocation = json.loads(revocation_row[0]) if revocation_row else None
+        revoked = revocation is not None
         dates, head = [], digest(self.identity)
         seen_staged_day = False
         for date, fingerprint, payload in db.execute("SELECT * FROM sessions ORDER BY day"):
@@ -545,7 +547,7 @@ class ShadowLedger:
             raise ValueError("Synthetic forward economic staged records disappeared")
         if dates != [item["date"] for item in attempts if item["status"] == "committed"]:
             raise ValueError("Synthetic forward account sessions differ from immutable economic attempts")
-        return {"approval": approval, "paused": paused, "revoked": revoked, "grant": grant,
+        return {"approval": approval, "paused": paused, "revoked": revoked, "revocation": revocation, "grant": grant,
                 "dates": tuple(dates), "head": head, "missed": missed, "attempts": attempts}
 
     def forward_drill_authority(self):

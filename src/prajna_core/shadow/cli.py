@@ -26,13 +26,26 @@ def main(argv=None):
     drill_open.add_argument("--confirm", action="store_true")
     drill_actions = {"forward-drill-report": "report", "pause-forward-drill": "pause",
                      "resume-forward-drill": "resume", "step-forward-drill": "step"}
-    drill_commands = [drill_open, *(commands.add_parser(name) for name in drill_actions)]
+    drill_auth = commands.add_parser("authorize-forward-drill-data", help="Approve an independent synthetic drill source only")
+    drill_auth.add_argument("--source-digest", required=True)
+    drill_auth.add_argument("--data-authorization-id", required=True)
+    drill_auth.add_argument("--approved-by", required=True)
+    drill_auth.add_argument("--expires-at", required=True)
+    drill_auth.add_argument("--confirm", action="store_true")
+    drill_revoke = commands.add_parser("revoke-forward-drill-data", help="Retire independent synthetic drill Data approval")
+    drill_revoke.add_argument("--data-authorization-id", required=True)
+    drill_revoke.add_argument("--revoked-by", required=True)
+    drill_revoke.add_argument("--confirm", action="store_true")
+    drill_commands = [drill_open, drill_auth, drill_revoke, *(commands.add_parser(name) for name in drill_actions)]
     for command in (forward_inspect, *drill_commands):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
         command.add_argument("--candidate", required=True)
     for command in drill_commands:
         command.add_argument("--account-id", required=True)
+        if command.prog.endswith(" step-forward-drill"):
+            command.add_argument("--data-authorization-id")
+            command.add_argument("--advance-id", help="Idempotently identify one next invented observation")
     opening = commands.add_parser("open-account", help="Explicitly approve a new named synthetic replay account")
     opening.add_argument("--approval-id", required=True)
     opening.add_argument("--approved-by", required=True)
@@ -86,10 +99,30 @@ def main(argv=None):
                 approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
             )))
             return 0
+        if args.command in ("authorize-forward-drill-data", "revoke-forward-drill-data"):
+            from .named_data_authority import (
+                authorize_named_forward_drill_data,
+                revoke_named_forward_drill_data,
+            )
+            options = {"account_id": args.account_id, "data_authorization_id": args.data_authorization_id,
+                       "confirm": args.confirm}
+            if args.command == "authorize-forward-drill-data":
+                result = authorize_named_forward_drill_data(
+                    roots, args.release, args.candidate, **options, source_digest=args.source_digest,
+                    approved_by=args.approved_by, expires_at=args.expires_at,
+                )
+            else:
+                result = revoke_named_forward_drill_data(
+                    roots, args.release, args.candidate, **options, revoked_by=args.revoked_by,
+                )
+            print(canonical_json(result))
+            return 0
         if args.command in drill_actions:
             from .forward_drill import read_forward_drill
             print(canonical_json(read_forward_drill(
                 roots, args.release, args.candidate, account_id=args.account_id, action=drill_actions[args.command],
+                data_authorization_id=getattr(args, "data_authorization_id", None),
+                advance_id=getattr(args, "advance_id", None),
             )))
             return 0
         if args.command == "inspect-release":
