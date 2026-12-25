@@ -21,12 +21,20 @@ LONG_FIXTURE_NAME = "personal-etf-thirteen-long-v1"
 RISK_FIXTURE_NAME = "personal-etf-thirteen-long-v2"
 TWELVE_FIXTURE_NAME = "personal-etf-twelve-long-v1"
 FOUR_FIXTURE_NAME = "personal-etf-four-meter-v1"
+ORIGINAL_TWELVE_121_FIXTURE_NAME = "personal-etf-original-twelve-121-v1"
+_ORIGINAL_TWELVE_121_SYMBOLS = (
+    "159980", "159981", "159985", "510360", "510880", "511010",
+    "511260", "512100", "513300", "513500", "513520", "518880",
+)
 _FOUR_SYMBOLS = ("510360", "511010", "513500", "518880")
-FIXTURE_NAMES = (FIXTURE_NAME, LONG_FIXTURE_NAME, RISK_FIXTURE_NAME, TWELVE_FIXTURE_NAME, FOUR_FIXTURE_NAME)
+FIXTURE_NAMES = (FIXTURE_NAME, LONG_FIXTURE_NAME, RISK_FIXTURE_NAME, TWELVE_FIXTURE_NAME, FOUR_FIXTURE_NAME,
+                 ORIGINAL_TWELVE_121_FIXTURE_NAME)
 # The long recipe spans exactly 635 invented weekdays (120 warmup + 501 scoring + 14 holdout).
 # Each native acquisition still has its ordinary <=366-calendar-day limit.
 _WINDOWS = {
     FIXTURE_NAME: ((FIXTURE_START, FIXTURE_END),),
+    # Engineering-only 120 warmup + 120 scoring + 2 reserved invented weekdays.
+    ORIGINAL_TWELVE_121_FIXTURE_NAME: (("2024-01-02", "2024-12-04"),),
     LONG_FIXTURE_NAME: (("2023-01-02", "2023-12-31"), ("2024-01-01", "2024-12-31"),
                         ("2025-01-01", "2025-06-06")),
     # 120 warmup + 1133 scoring + 14 held-out invented weekdays.
@@ -50,6 +58,8 @@ def fixture_symbols(recipe):
     fixture_windows(recipe)
     if recipe == FOUR_FIXTURE_NAME:
         return _FOUR_SYMBOLS
+    if recipe == ORIGINAL_TWELVE_121_FIXTURE_NAME:
+        return _ORIGINAL_TWELVE_121_SYMBOLS
     return FIXTURE_SYMBOLS[:-1] if recipe == TWELVE_FIXTURE_NAME else FIXTURE_SYMBOLS
 
 
@@ -66,6 +76,9 @@ def _window_recipe(start, end, explicit, symbols):
     if explicit is None:
         explicit = FIXTURE_NAME if (start, end) == (FIXTURE_START, FIXTURE_END) else LONG_FIXTURE_NAME
     symbols = fixture_symbols(explicit) if symbols is None else symbols
+    if explicit == ORIGINAL_TWELVE_121_FIXTURE_NAME:
+        # The native acquisition plan orders exchange-prefixed codes, not bare codes.
+        symbols = tuple(sorted(symbols))
     if (start, end, symbols) not in fixture_shards(explicit):
         raise ValueError("Expected a fixed personal ETF fixture window")
     return explicit, symbols
@@ -98,6 +111,11 @@ def _table(columns, rows):
     return {"error_code": "0", "fields": columns.split(","), "rows": rows}
 
 
+def _fixture_code(recipe, symbol):
+    market = "sz" if recipe == ORIGINAL_TWELVE_121_FIXTURE_NAME and symbol.startswith("159") else "sh"
+    return f"{market}.{symbol}"
+
+
 def _field(symbol, day, field, clock, value, unit):
     observed = f"{day}T{clock}:00+08:00"
     return {
@@ -122,8 +140,10 @@ def fixture_capture(start=FIXTURE_START, end=FIXTURE_END, *, recipe=None, symbol
     calendar = _table("calendar_date,is_trading_day", [[day.isoformat(), str(int(day.weekday() < 5))] for day in days])
     directory, bars, claims = {}, {}, []
     for symbol in symbols:
-        offset = (_FOUR_SYMBOLS if recipe == FOUR_FIXTURE_NAME else FIXTURE_SYMBOLS).index(symbol)
-        code = f"sh.{symbol}"
+        assets = (_ORIGINAL_TWELVE_121_SYMBOLS if recipe == ORIGINAL_TWELVE_121_FIXTURE_NAME else
+                  _FOUR_SYMBOLS if recipe == FOUR_FIXTURE_NAME else FIXTURE_SYMBOLS)
+        offset = assets.index(symbol)
+        code = _fixture_code(recipe, symbol)
         directory[code] = _table("code,code_name,ipoDate,outDate,type,status",
                                  [[code, "invented ETF", listing, "", "5", "1"]])
         rows = []
@@ -149,6 +169,10 @@ _CAPTURE_DIGESTS = {
     ("2024-01-01", "2024-12-31"): "546c6062e97baab7e53b5c18910e38e76913e2552044ef644b8fa6465b6b7cb4",
     ("2025-01-01", "2025-06-06"): "8b890d380674cbb846fc3fe19d30cad17d9e75b6c4a71f50d69cd5e8fe85f8c6",
 }
+
+
+# Pinned independent capture (never regenerate protected fixture data to check metadata).
+_ORIGINAL_TWELVE_121_DIGEST = "08254f96d3ffb2fb60bd79700a51c421001ceee3b74a3a7a8394efd1ac20201d"
 
 
 _RISK_DIGESTS = {
@@ -226,6 +250,8 @@ _TWELVE_DIGESTS = (
 
 def fixture_sha256(start=FIXTURE_START, end=FIXTURE_END, *, recipe=None, symbols=None) -> str:
     name, symbols = _window_recipe(start, end, recipe, symbols)
+    if name == ORIGINAL_TWELVE_121_FIXTURE_NAME:
+        return _ORIGINAL_TWELVE_121_DIGEST
     if name == FOUR_FIXTURE_NAME:
         return _FOUR_DIGESTS[(start,end)]
     if name == TWELVE_FIXTURE_NAME:
@@ -241,13 +267,19 @@ def fixture_plan_recipe(plan):
         return None
     start, end = interval["start"], interval["end"]
     codes = plan.get("codes")
-    if not isinstance(codes, list) or not all(isinstance(code, str) and code.startswith("sh.") for code in codes):
+    if not isinstance(codes, list) or not all(isinstance(code, str) and code.startswith(("sh.", "sz.")) for code in codes):
         return None
-    symbols = tuple(code[3:] for code in codes)
     if (plan.get("data_kind") == "synthetic" and plan.get("source") == FIXTURE_SOURCE
             and plan.get("profile") == "minimal" and plan.get("asset") == "etf"
             and plan.get("price_basis") == "unadjusted"):
         for recipe in FIXTURE_NAMES:
+            symbols = tuple(code[3:] for code in codes)
+            if recipe == ORIGINAL_TWELVE_121_FIXTURE_NAME:
+                if codes != sorted(_fixture_code(recipe, symbol) for symbol in symbols):
+                    continue
+                symbols = tuple(sorted(symbols))
+            elif not all(code.startswith("sh.") for code in codes):
+                continue
             if ((start, end, symbols) in fixture_shards(recipe)
                     and plan.get("fixture_sha256") == fixture_sha256(start, end, recipe=recipe, symbols=symbols)):
                 return recipe
@@ -264,7 +296,10 @@ def verify_fixture_windows(recipe, plans):
     for plan in plans:
         if fixture_plan_recipe(plan) != recipe:
             return False
-        windows.append((plan["interval"]["start"], plan["interval"]["end"], tuple(code[3:] for code in plan["codes"])))
+        symbols = tuple(code[3:] for code in plan["codes"])
+        if recipe == ORIGINAL_TWELVE_121_FIXTURE_NAME:
+            symbols = tuple(sorted(symbols))
+        windows.append((plan["interval"]["start"], plan["interval"]["end"], symbols))
     return sorted(windows) == list(fixture_shards(recipe))
 
 

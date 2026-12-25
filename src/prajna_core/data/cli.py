@@ -336,10 +336,11 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
         restore.add_argument("--resume", action="store_true", help="Reopen the exact named, authorized trial")
         restore.add_argument("--export", action="store_true", help="Print only the authorized aggregate report")
     if not discovery_only:
-        from prajna_core.data import etf_income_intake
+        from prajna_core.data import etf_delayed_raw_cli, etf_income_intake
         from prajna_core.data.field_catalog import PACKAGES, PURPOSES
 
         etf_income_intake.register(commands, SingleSourceOption)
+        etf_delayed_raw_cli.register(commands, SingleSourceOption)
         financials = commands.add_parser("financials", help="Check licensed ordinary-company filings offline")
         financials.add_argument("--sample", required=True, type=Path)
         financials.add_argument("--sha256", help="Independent sample digest (required outside synthetic)")
@@ -727,6 +728,8 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
             print(json.dumps({"status": "blocked", "stage": args.command,
                               "error": "Check the fixed example, frozen ETF authority, evidence and worker isolation"}))
             return 2
+    if args.command == "etf-raw-daily":
+        return etf_delayed_raw_cli.dispatch(args)
     if args.command == "etf-income":
         try:
             report = etf_income_intake.prepare(resolve_workspace(args.workspace), args)
