@@ -73,10 +73,16 @@ def test_joint_actual_finalizer_empty_three_books_and_b2_hold(admitted, monkeypa
     identity, approval = account.verified_pending_forward_account(roots, *args, **named)
     status = etf_shadow_real_forward.inspect_pending_real_forward_data(roots, *args, **named)
     assert status["status"] == "hold" and not status["data_authorized"]
+    assert status["reason"] == "lawful_real_forward_source_not_verified"
     assert status["scope"]["account_identity_digest"] == digest(identity)
     assert status["scope"]["account_approval_digest"] == digest(approval)
     assert status["scope"]["validation_report_digest"] == digest(report)
-    with pytest.raises(ValueError, match="HOLD"):
+
+    def unexpected_source_access(*args, **kwargs):
+        pytest.fail("An unregistered Data grant must be rejected before source access")
+
+    monkeypatch.setattr(etf_shadow_real_forward, "open_verified_real_forward_source_lease", unexpected_source_access)
+    with pytest.raises(ValueError, match="^Missing or mismatched independent pending Data grant$"):
         etf_shadow_real_forward.read_pending_real_forward_data(
             roots, *args, **named, data_authorization_id="invented-data"
         )
