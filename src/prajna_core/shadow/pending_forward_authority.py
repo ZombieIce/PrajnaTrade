@@ -1,4 +1,5 @@
 """Real pending account approval from the actual typed lease, without storage imports."""
+import fcntl
 import os
 import re
 import sqlite3
@@ -19,6 +20,7 @@ from .forward_release import (
     open_real_forward_account_release,
     open_real_forward_data_authorization_release,
 )
+from .ledger_path import shadow_ledger_path
 
 PENDING_FORWARD_SCOPE = "named_real_pending_forward_account_v1"
 PENDING_FORWARD_PURPOSE = "personal_real_forward_account_only"
@@ -36,7 +38,7 @@ def pending_account_id(value):
     return value
 
 
-def pending_account_identity(roots, release, bundle, report, account_id):
+def pending_account_identity(roots, release, bundle, report, account_id, *, tracking_mode=None):
     candidate = bundle["candidate"]
     rules = candidate["execution_rules"]
     warmup = rules["warmup_sessions"]
@@ -49,7 +51,10 @@ def pending_account_identity(roots, release, bundle, report, account_id):
     if (admitted_at.utcoffset() is None or release_expiry.utcoffset() is None
             or admitted_at > datetime.now(UTC) or admitted_at >= release_expiry):
         raise ValueError("Invalid real release admission time")
+    if tracking_mode not in (None, "daily_delayed"):
+        raise ValueError("Unknown pending account tracking mode")
     return {
+        **({"tracking_mode": tracking_mode} if tracking_mode else {}),
         "scope": PENDING_FORWARD_SCOPE, "data_kind": "real", "mode": "forward", "account_id": pending_account_id(account_id),
         "owner": owner_workspace_reference(roots), "operator_uid": os.geteuid(),
         "strategy_id": bundle["strategy_id"], "release_id": release.release_id,
@@ -133,7 +138,7 @@ class _ActiveOpening:
 
 @contextmanager
 def pending_opening_authority(roots, release_id, candidate_id, *, receipt_id, account_id, approval_id,
-                              approved_by, expires_at, confirm):
+                              approved_by, expires_at, confirm, tracking_mode=None):
     """Acquire actual finalizing A custody; only its finalizer can commit a staged account."""
     if confirm is not True:
         raise ValueError("Explicit independent pending forward account approval required: --confirm")
@@ -145,6 +150,7 @@ def pending_opening_authority(roots, release_id, candidate_id, *, receipt_id, ac
     expiry = _account_expiry(expires_at)
     key = object()
     token = None
+    mode_directory = None
 
     def finalize():
         active = _require_active_opening()
@@ -162,12 +168,21 @@ def pending_opening_authority(roots, release_id, candidate_id, *, receipt_id, ac
         with open_real_forward_account_release(
                 roots, release_id, candidate_id, receipt_id, finalize=finalize,
         ) as (release, bundle, report, checkpoint):
-            identity = pending_account_identity(roots, release, bundle, report, account_id)
+            identity = pending_account_identity(roots, release, bundle, report, account_id, tracking_mode=tracking_mode)
             if datetime.fromisoformat(expiry) > datetime.fromisoformat(identity["release_expires_at"]):
                 raise ValueError("Account approval cannot outlast the admitted version")
             request = {"id": approval_id, "approved_by": approved_by, "purpose": PENDING_FORWARD_PURPOSE,
                        "expires_at": expiry, "owner": identity["owner"], "operator_uid": identity["operator_uid"]}
-            path = roots.data.resolve(strict=True) / "shadow_named_forward_accounts" / account_id / "authority" / "forward" / "shadow.sqlite"
+            folder = "daily-delayed" if tracking_mode == "daily_delayed" else "forward"
+            path = shadow_ledger_path(roots.data, {**identity, "mode": folder}, "shadow_named_forward_accounts",
+                                      "authority", owner=account_id)
+            # One account ID has one immutable mode. Hold the common mode
+            # directory until the actual release finalizer has committed.
+            mode_directory = open_existing_directory(path.parent.parent)
+            fcntl.flock(mode_directory, fcntl.LOCK_EX)
+            other = path.parent.parent / ("forward" if tracking_mode else "daily-delayed") / "shadow.sqlite"
+            if other.exists() or other.is_symlink():
+                raise ValueError("Account ID belongs to an immutable different forward mode")
             # Private registry lives through A's finalizing normal exit, not
             # just through the caller's yield. A copied context expires here.
             _LIVE_OPENINGS[key] = _ActiveOpening(
@@ -181,6 +196,8 @@ def pending_opening_authority(roots, release_id, candidate_id, *, receipt_id, ac
         if token is not None:
             _LIVE_OPENINGS.pop(key)
             _OPENING_CONTEXT.reset(token)
+        if mode_directory is not None:
+            os.close(mode_directory)
 
 
 def _require_active_opening():
@@ -237,7 +254,8 @@ def _check_staged_opening(active, stage):
             or db.execute("SELECT fingerprint,payload FROM pending_forward_approval").fetchone()
             != (digest([identity, approval]), canonical_json(approval))
             or db.execute("SELECT 1 FROM pending_forward_revocation LIMIT 1").fetchone()
-            or db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone()):
+            or db.execute("SELECT 1 FROM " + ("delayed_forward_days" if identity.get("tracking_mode") == "daily_delayed"
+                                                 else "sessions") + " LIMIT 1").fetchone()):
         raise ValueError("Pending opening stage differs from the exact empty approved account")
 
 

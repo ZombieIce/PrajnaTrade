@@ -23,6 +23,39 @@ from prajna_core.registry.threshold import SYMBOLS, THRESHOLDS, check_package
 
 _FIELDS = ["etf_close", "etf_open", "suspended"]
 _MAX_RETRIES = 3
+REAL_FORWARD_PHASE_SCOPE = "native_etf_real_forward_phase_projection_v1"
+REAL_FORWARD_PHASE_PURPOSE = "personal_real_forward_phase_economics_only"
+
+
+def real_forward_phase_projection(projection):
+    """Identify the separate price-only computation shape, never authority."""
+    return (projection.get("scope") == REAL_FORWARD_PHASE_SCOPE
+            and projection.get("purpose") == REAL_FORWARD_PHASE_PURPOSE
+            and projection.get("data_kind") == "real" and projection.get("actual_forward") is False
+            and projection.get("formal_validation_eligible") is False and projection.get("shadow_eligible") is False
+            and "dividend_evidence" not in projection)
+
+
+DELAYED_FORWARD_PHASE_SCOPE = "native_etf_delayed_forward_phase_projection_v1"
+DELAYED_FORWARD_PHASE_PURPOSE = "personal_delayed_daily_phase_economics_only"
+
+
+def delayed_forward_phase_projection(projection):
+    """B's checked delayed daily proxy, deliberately not A's timely truth."""
+    return (projection.get("scope") == DELAYED_FORWARD_PHASE_SCOPE
+            and projection.get("purpose") == DELAYED_FORWARD_PHASE_PURPOSE
+            and projection.get("data_kind") in ("real", "synthetic") and projection.get("actual_forward") is False
+            and projection.get("formal_validation_eligible") is False and projection.get("shadow_eligible") is False
+            and "dividend_evidence" not in projection)
+
+
+def delayed_daily_cell(row, cutoff):
+    """Actual stored receipt/read evidence, never fabricated at the session opening."""
+    return (row is not None and row.get("grade") == "L3"
+            and row.get("reason") == "delayed_daily_price_proxy"
+            and available_by(row["effective_at"], cutoff)
+            and available_by(row["release"]["upper"], cutoff)
+            and datetime.fromisoformat(row["effective_at"]) <= datetime.fromisoformat(row["release"]["upper"]))
 
 
 class HistoryScopeError(ValueError):
@@ -110,16 +143,21 @@ def _modeled_price(row):
 
 def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=(), phase_status=False):
     """Assemble authorized sessions. Prehistory is decision input, never an execution day."""
-    if phase_status and (modeled or projection.get("scope") != "native_etf_shadow_forward_phase_projection_v1"
-                         or projection.get("purpose") != "synthetic_forward_phase_economic_rehearsal"
-                         or projection.get("data_kind") != "synthetic" or projection.get("actual_forward") is not False
-                         or "dividend_evidence" in projection):
+    delayed = phase_status and delayed_forward_phase_projection(projection)
+    if phase_status and (modeled or not (real_forward_phase_projection(projection) or delayed or (
+            projection.get("scope") == "native_etf_shadow_forward_phase_projection_v1"
+            and projection.get("purpose") == "synthetic_forward_phase_economic_rehearsal"
+            and projection.get("data_kind") == "synthetic" and projection.get("actual_forward") is False
+            and "dividend_evidence" not in projection))):
         raise ValueError("Independent phase statuses require the synthetic price-only rehearsal scope")
     cells = {(r["session"], r["symbol"], r["field"]): r for r in projection["observations"]}
     bars, evidence = {}, {}
     for day in (*prehistory, *projection["dev_calendar"]):
         cutoff = session_cutoff(day, opening=True)
         signal_cutoff = observed_signal_cutoff(day, projection["clock"]) if modeled or phase_status else None
+        historical_real = phase_status and real_forward_phase_projection(projection) and day in prehistory
+        availability = observed_signal_cutoff(projection["dev_calendar"][-1], projection["clock"]) if historical_real else cutoff
+        closing_availability = availability if historical_real else signal_cutoff
         for symbol in symbols:
             close, opening, status = (cells.get((day, symbol, f)) for f in _FIELDS)
             closing_status = status
@@ -127,15 +165,28 @@ def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=(), ph
                 status = cells.get((day, symbol, "opening_suspended"))
                 closing_status = cells.get((day, symbol, "closing_suspended"))
             reason = None
-            if modeled:
+            if delayed:
+                availability = datetime.fromisoformat(projection["processing_at"])
+                if not delayed_daily_cell(status, availability) or type(status["value"]) is not bool:
+                    reason = "opening_status_unproven"
+                elif status["value"] is not False:
+                    reason = "suspended"
+                elif not delayed_daily_cell(opening, availability):
+                    reason = "reported_open_missing_or_unverified"
+            elif modeled:
                 reason = modeled_open(opening, status, day)
-            elif not _timely(status, cutoff) or (phase_status and type(status["value"]) is not bool):
+            elif not _timely(status, availability) or (phase_status and type(status["value"]) is not bool):
                 reason = "opening_status_unproven"
             elif status["value"] is not False:
                 reason = "suspended"
-            elif not _timely(opening, cutoff) or datetime.fromisoformat(opening["effective_at"]) != cutoff:
+            elif not _timely(opening, availability) or datetime.fromisoformat(opening["effective_at"]) != cutoff:
                 reason = "opening_price_unproven"
-            if modeled:
+            if delayed:
+                price = _price(opening) if reason is None else None
+                active = (delayed_daily_cell(closing_status, availability) and closing_status["value"] is False)
+                nav_close = _price(close) if active and delayed_daily_cell(close, availability) else None
+                proof = {"status": _proof(status), "status_at_open": "delayed_daily_proxy"}
+            elif modeled:
                 price = _modeled_price(opening) if reason is None else None
                 if price is None and reason is None:
                     reason = "reported_open_invalid"
@@ -148,8 +199,8 @@ def daily_panel(projection, *, modeled=False, symbols=SYMBOLS, prehistory=(), ph
                 nav_close = _price(close) if close else None
                 active = status is not None and status["value"] is False
                 if phase_status:
-                    active = (_timely(closing_status, signal_cutoff) and closing_status["value"] is False)
-                    nav_close = nav_close if active and _timely(close, signal_cutoff) else None
+                    active = (_timely(closing_status, closing_availability) and closing_status["value"] is False)
+                    nav_close = nav_close if active and _timely(close, closing_availability) else None
                 proof = {"status": _proof(status)}
             evidence[day, symbol] = {"date": day, "symbol": symbol, "reason": reason,
                                       "open": _proof(opening), **proof}

@@ -2,12 +2,19 @@
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from fractions import Fraction
 from math import ceil, floor
 
 from prajna_core.data.etf_events import session_issue, share_events, validated_events
 from prajna_core.data.etf_income import DividendLedger, reviewed_income
-from prajna_core.data.etf_threshold import FixedPanel, daily_panel
+from prajna_core.data.etf_threshold import (
+    FixedPanel,
+    daily_panel,
+    delayed_daily_cell,
+    delayed_forward_phase_projection,
+    real_forward_phase_projection,
+)
 from prajna_core.data.etf_threshold_model import assumed_daily_cell
 from prajna_core.market.etf_valuation import UNUSUAL_MOVE
 from prajna_core.market.pit import available_by, observed_signal_cutoff, session_cutoff
@@ -231,7 +238,8 @@ def _status(row, cutoff, modeled):
 
 
 def portfolio_panel(projection, *, symbols, prehistory, research_income=None, phase_status=False, sealed_valuation=None):
-    raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real",
+    delayed = phase_status and delayed_forward_phase_projection(projection)
+    raw = daily_panel(projection, symbols=symbols, prehistory=prehistory, modeled=projection["data_kind"] == "real" and not (phase_status and (real_forward_phase_projection(projection) or delayed)),
                       phase_status=phase_status)
     status = {(r["session"], r["symbol"]): r for r in projection["observations"] if r["field"] == "suspended"}
     opening_status = status
@@ -289,17 +297,25 @@ def portfolio_panel(projection, *, symbols, prehistory, research_income=None, ph
             bar = raw.bars[key]
             event = events.get(key)
             cutoff = observed_signal_cutoff(day, projection["clock"])
-            halt = _status(status.get(key), cutoff, raw.modeled)
+            historical_real = phase_status and real_forward_phase_projection(projection) and day in raw.prehistory
+            status_cutoff = observed_signal_cutoff(raw.dates[-1], projection["clock"]) if historical_real else cutoff
+            opening_status_cutoff = status_cutoff if historical_real else session_cutoff(day, opening=True)
+            if delayed:
+                status_cutoff = opening_status_cutoff = datetime.fromisoformat(projection["processing_at"])
+                current_status = status.get(key)
+                halt = current_status["value"] if delayed_daily_cell(current_status, status_cutoff) else None
+            else:
+                halt = _status(status.get(key), status_cutoff, raw.modeled)
             if phase_status and halt is True:
                 # A close-only halt cannot prove an all-day halt or carry a stale mark.
-                halt = _status(opening_status.get(key), session_cutoff(day, opening=True), False) is True
+                halt = _status(opening_status.get(key), opening_status_cutoff, False) is True
             issue = session_issue(
                 has_open=raw.evidence[key]["open"] is not None, has_close=bar["close"] is not None,
                 suspended=halt, has_previous=previous is not None,
                 event=event,
             )
             if (phase_status and issue == "missing_open" and halt is False and bar["signal_eligible"]
-                    and _status(opening_status.get(key), session_cutoff(day, opening=True), False) is True):
+                    and _status(opening_status.get(key), opening_status_cutoff, False) is True):
                 # A separately proven opening halt is not missing opening evidence.
                 # Keep the opening blocked and evaluate the timely resumed close normally.
                 issue = None

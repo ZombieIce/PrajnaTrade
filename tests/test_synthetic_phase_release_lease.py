@@ -121,7 +121,8 @@ def test_synthetic_write_wrong_version_revoke_body_and_read(synthetic):
     with named.open_personal_named_release_lease(roots, release.release_id, release.candidate_digest):
         pass
     assert calls == [] and not state["locked"]
-    for other in (named.open_named_forward_account_lease, named.open_named_forward_data_authorization_lease):
+    for other in (named.open_named_forward_account_lease, named.open_named_forward_data_authorization_lease,
+                  named.open_named_forward_economic_lease):
         with pytest.raises(ValueError, match="approved named"):
             with other(roots, release.release_id, release.candidate_digest, finalize=finalizer):
                 pytest.fail("synthetic must not enter real writer")

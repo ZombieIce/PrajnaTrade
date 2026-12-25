@@ -111,6 +111,18 @@ def open_real_forward_data_authorization_release(roots, release_id, candidate_di
 
 
 @contextmanager
+def open_real_forward_economic_release(roots, release_id, candidate_digest, receipt_id, *, finalize):
+    """Dedicated A real economic write custody; never reuse approval/read paths."""
+    if not callable(finalize):
+        raise ValueError("Expected an actual staged real phase finalizer")
+    with _open_real_forward_release(
+            roots, release_id, candidate_digest, receipt_id, finalize=finalize,
+            writer="open_named_forward_economic_lease",
+    ) as verified:
+        yield verified
+
+
+@contextmanager
 def _open_real_forward_release(roots, release_id, candidate_digest, receipt_id, *, finalize=None, writer=None):
     sha256_text(release_id, "release_id")
     sha256_text(candidate_digest, "candidate_digest")
@@ -122,7 +134,7 @@ def _open_real_forward_release(roots, release_id, candidate_digest, receipt_id, 
     name = "open_named_forward_release_lease" if writer is None else writer
     if (writer is None) != (finalize is None) or name not in (
             "open_named_forward_release_lease", "open_named_forward_account_lease",
-            "open_named_forward_data_authorization_lease"):
+            "open_named_forward_data_authorization_lease", "open_named_forward_economic_lease"):
         raise ValueError("Unknown exact real release custody purpose")
     acquire = getattr(named_validation, name, None)
     restore = getattr(named_validation, "restore_named_forward_package", None)

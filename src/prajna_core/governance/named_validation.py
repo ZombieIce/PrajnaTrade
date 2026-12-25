@@ -445,6 +445,25 @@ def open_named_forward_data_authorization_lease(roots, release_id, candidate_dig
         yield verified
 
 
+@contextmanager
+def open_named_forward_economic_lease(roots, release_id, candidate_digest, *, finalize):
+    """Trusted real account activation/open/close writer's R/Data custody.
+
+    This is neither an economic grant nor an approval or transaction issuer.
+    The account owner must independently check its activation or phase, exact
+    live account and Data grants, source rights and staged transaction. After
+    this lease yields, acquire independent history/forward source custody in
+    the fixed order, then the account lock. Keep them through the checked
+    one-use finalizer, with no post-commit check or deferred callback.
+    """
+    if not callable(finalize):
+        raise ValueError("A staged real economic transaction finalizer is required")
+    with _open_named_release_lease(roots, release_id, candidate_digest, PERSONAL_TRACKING,
+                                   finalize=finalize) as verified:
+        yield verified
+
+
+
 def named_release_validation_mode(roots, release_id):
     """Immutable routing classification only; not current release or account authority."""
     from .observed_store import ObservedStore

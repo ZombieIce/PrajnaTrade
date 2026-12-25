@@ -326,19 +326,17 @@ def test_grant_expires_while_waiting_exclusive_account_lock(pending_account, pro
         source_entered.set()
         assert continue_to_account.wait(timeout=10)
 
-    original_open = ShadowLedger.open
+    original_begin = ShadowLedger._begin_pending_forward_write
 
-    @contextmanager
-    def observed_open(self, **kwargs):
+    def observed_begin(self, db):
         if state["live"]:
             writer_reached.set()
-        with original_open(self, **kwargs) as db:
-            yield db
+        return original_begin(self, db)
 
     state["before_yield"] = wait_before_source_yield
     monkeypatch.setattr(pending_forward_authority, "datetime", FixtureClock)
     monkeypatch.setattr(etf_real_forward_source, "datetime", FixtureClock)
-    monkeypatch.setattr(ShadowLedger, "open", observed_open)
+    monkeypatch.setattr(ShadowLedger, "_begin_pending_forward_write", observed_begin)
     path = args[0].data / "shadow_named_forward_accounts" / "invented" / "authority" / "forward" / "shadow.sqlite"
     with ThreadPoolExecutor(max_workers=1) as worker, closing(sqlite3.connect(path)) as reader:
         future = worker.submit(_authorize, pending_account, source_digest=digest(sources[FORWARD_DATA_PURPOSE]),

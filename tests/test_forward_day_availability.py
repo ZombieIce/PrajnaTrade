@@ -15,6 +15,7 @@ from prajna_core.market.pit import observed_signal_cutoff
 from prajna_core.shadow import ledger as shadow_ledger
 from prajna_core.shadow import pending_forward_account as account
 from prajna_core.shadow import pending_forward_data_grants as grants
+from prajna_core.shadow import real_forward_phase
 
 _NO_PHASE_ADAPTER = leaf._inspect_provider_phase_facts
 _NO_PHASE_STATE = data._verified_phase_account_state
@@ -154,15 +155,18 @@ def day_case(invented_authorization_clock, pending_account, monkeypatch):  # noq
             return _NO_PHASE_STATE(roots, actual_scope, source, grant, phase)
         return deepcopy(state["phase_state"])
 
-    def committed_facts(roots, actual_scope, source, d, facts_digest):
+    def committed_facts(roots, actual_scope, source, grant, d, facts_digest):
         assert roots == args[0] and actual_scope == scope and source == state["live"] == forward
+        assert grant == forward_grant and scenario[-1]["locked"]
         state["archive_reads"].append((d, facts_digest))
         if d not in state["archives"]:
             raise leaf.RealForwardSourceUnavailable("Invented committed archive unavailable")
         return deepcopy(state["archives"][d])
 
     monkeypatch.setattr(data, "_verified_phase_account_state", phase_state)
-    monkeypatch.setattr(leaf, "_inspect_provider_committed_forward_facts", committed_facts)
+    monkeypatch.setattr(real_forward_phase, "verified_real_committed_facts_in_custody", committed_facts)
+    monkeypatch.setattr(leaf, "_inspect_provider_committed_forward_facts",
+                        lambda *args: pytest.fail("Completed ledger archive must not re-read provider market bodies"))
 
     def configure_phase_state(d, phase):
         # Explicit synthetic phase rehearsal only: invent immutable committed

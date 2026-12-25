@@ -508,7 +508,7 @@ class ObservedReplay:
             self.pending = p["signal"], restore_allocation_state(p["intent"]), p["gaps"], set(p["targets"]) if p["targets"] is not None else None
         self.index = 1
 
-    def closing_snapshot(self, opening):
+    def closing_snapshot(self, opening, *, allow_decision=True):
         """Resume a checked synthetic price-only opening on a newly rebuilt prefix."""
         if (self.failed or not self.open_ended or getattr(self.panel, "income", None) is not None
                 or self.index == len(self.panel.dates)):
@@ -533,14 +533,16 @@ class ObservedReplay:
             self.attempts.append(row["attempt"])
         self.fills.extend(row["fills"])
         self.pending = None
-        return self._settle_close(day, row["attempt"], row["fills"], row["starting"], None, False, require_complete=True)
+        return self._settle_close(day, row["attempt"], row["fills"], row["starting"], None, False, require_complete=True,
+                                  allow_decision=allow_decision)
 
     def step(self):
         """Settle the next opening, value the account, then request one close decision."""
         day, attempt, fills, starting, income, dividend_accounting = self._settle_opening()
         return self._settle_close(day, attempt, fills, starting, income, dividend_accounting)
 
-    def _settle_close(self, day, attempt, fills, starting, income, dividend_accounting, *, require_complete=False):
+    def _settle_close(self, day, attempt, fills, starting, income, dividend_accounting, *, require_complete=False,
+                      allow_decision=True):
         if income is not None:
             payment, dividend_state = income.close(day, self.account.shares)
             if dividend_accounting:
@@ -557,7 +559,10 @@ class ObservedReplay:
             raise IncompleteClosingValuation("收盘估值证据不足；保留开盘，不发布完整日")
         self.series.append(point)
         before = len(self.skipped)
-        self._close(day)
+        if allow_decision:
+            self._close(day)
+        else:
+            self.months[day[:7]] += 1
         snapshot = deepcopy({
             "date": day, "equity": point, "attempt": attempt, "fills": fills,
             "signal": self.pending[0] if self.pending is not None else None,

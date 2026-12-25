@@ -45,7 +45,8 @@ def admitted(tracking, monkeypatch):  # noqa: F811
     return roots, store, release, reference, report, state
 
 
-@pytest.fixture(params=("open_named_forward_account_lease", "open_named_forward_data_authorization_lease"))
+@pytest.fixture(params=("open_named_forward_account_lease", "open_named_forward_data_authorization_lease",
+                        "open_named_forward_economic_lease"))
 def write_lease(request):
     return getattr(named_validation, request.param)
 
@@ -202,3 +203,29 @@ def test_real_data_authorization_writer_does_not_fallback_to_account_or_read_lea
                     roots, release.release_id, release.candidate_digest, finalize=finalize):
                 pytest.fail("Cannot reacquire R while the Data transaction is staged")
     assert calls == ["commit"] and not state["locked"]
+
+
+def test_real_economic_writer_does_not_fallback_to_opening_grant_or_read(admitted, monkeypatch):
+    roots, _, release, reference, _, state = admitted
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Real economic writer must not invoke opening, Data approval or read custody fallback")
+
+    for name in ("open_named_forward_account_lease", "open_named_forward_data_authorization_lease",
+                 "open_named_forward_release_lease", "open_personal_synthetic_forward_drill_write_lease"):
+        monkeypatch.setattr(named_validation, name, forbidden)
+
+    def finalize():
+        assert state["locked"]
+        data.require_active_personal_validation_reference(roots, reference)
+        calls.append("commit")
+
+    write = named_validation.open_named_forward_economic_lease
+    with write(roots, release.release_id, release.candidate_digest, finalize=finalize) as (_, _, _, checkpoint):
+        checkpoint()
+        with pytest.raises(ValueError, match="non-reentrant"):
+            with write(roots, release.release_id, release.candidate_digest, finalize=finalize):
+                pytest.fail("duplicate economic lease")
+    assert calls == ["commit"] and not state["locked"]
+    data.require_no_personal_dataset_lease()

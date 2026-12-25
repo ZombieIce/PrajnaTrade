@@ -428,14 +428,10 @@ def read_pending_real_forward_day(roots, release_id, candidate_id, *, receipt_id
 
 
 def _verified_phase_account_state(roots, scope, source, grant, phase):
-    """Future B1-owned read under the current A/Data/source/account custody.
+    """Read only the actual current B1 state under existing A/source custody."""
+    from prajna_core.shadow.real_forward_phase import verified_real_phase_state_in_custody
 
-    No current ledger activation/phase records exist. No caller state, date,
-    clock or opening digest can substitute for this missing store boundary.
-    """
-    from prajna_core.data.etf_forward_phase_state import ForwardPhaseStateUnavailable
-
-    raise ForwardPhaseStateUnavailable("No verified activated account phase state")
+    return verified_real_phase_state_in_custody(roots, scope, source, grant, phase)
 
 
 def read_pending_real_forward_phase(roots, release_id, candidate_id, *, receipt_id, account_id,
@@ -460,6 +456,7 @@ def read_pending_real_forward_phase(roots, release_id, candidate_id, *, receipt_
         ForwardPhaseStateUnavailable,
         checked_phase_state,
     )
+    from prajna_core.shadow.real_forward_phase import verified_real_committed_facts_in_custody
 
     session(day, "asserted forward phase day")
     fields = phase_fields(phase)
@@ -545,7 +542,12 @@ def read_pending_real_forward_phase(roots, release_id, candidate_id, *, receipt_
             if closing:
                 for archived in committed:
                     stage = "committed_archive"
-                    raw_past = checkpoint.committed_forward_facts(archived["day"], archived["facts_digest"])
+                    checkpoint()
+                    raw_past = verified_real_committed_facts_in_custody(
+                        roots, s, src, g, archived["day"], archived["facts_digest"])
+                    if digest(raw_past) != archived["facts_digest"]:
+                        raise ForwardArchiveUnavailable("Committed B1 archive differs from its exact head")
+                    checkpoint()
                     past, absent, delayed = checked_facts(s, src, (archived["day"],), raw_past, calendar=calendar,
                                                             checked_at=datetime.now(UTC), use_day=day)
                     if set(historical).intersection(past):
