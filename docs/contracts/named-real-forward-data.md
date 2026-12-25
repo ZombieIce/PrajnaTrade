@@ -561,6 +561,15 @@ daily-delayed`, the same-mode report/revocation and the default real
 HOLD: no lawful real adopter is installed. These commands do not turn
 synthetic Data into a real source or grant. No provider credentials, network
 client, download, discovery or gap-filling is supplied by Shadow.
+The public B Data lease currently accepts only genuine synthetic B. Real use
+still needs lawful upstream programmatic/local-retention rights and separate
+history/forward grants, a real Data publication/read adopter and original
+receipt/first-successful-read provenance. Verify all three-book market members,
+unadjusted settled prior-day OHLC/previous-close, independent opening status
+and share-event coverage, the original 120+1 seed and availability before 09:10.
+A stable authorized incremental source/calendar lineage with immutable daily
+versions and verifiable successors is also missing: never replace sealed
+inputs/orders, silently cross a missing day, or backfill decisions.
 
 ### Daily proxy economics and report
 
@@ -625,12 +634,12 @@ personal synthetic Validation process exited 0 and recorded the candidate
 and both benchmarks on five scoring sessions (2024-03-11 to 2024-03-15,
 fixture dates) under the original frozen six-session warmup. The official
 `prajna-validation run` result was `completed`, `data_kind=synthetic`,
-with one known immutable Validation receipt
-`08389b6d3d159bb3c7f9f58bd3252155188d7d73d17c99064e8ec24b6a052f19`.
+with one known immutable Validation receipt retained in the sealed synthetic
+evidence (no local receipt identifier is published here).
 The enclosing test driver nevertheless exited 1: it incorrectly required
 member-file `pread` instrumentation although the actual native Validation
-path used daily partitions. Its member-read log count of zero is **not**
-proof of zero market-body reads or per-partition read completeness. The
+path used daily partitions. No member-file read log was produced; this is
+**not** proof of zero market-body reads or per-partition read completeness. The
 approved access list was derived from the stored metadata; the actual V
 per-partition read count was not captured and was not reconstructed or
 replayed to fill that evidence gap. The original result is preserved:
@@ -641,7 +650,8 @@ This is not a clean outer end-to-end pass.
 **Continuation segment (outer exit 0, no V rerun).** The same installed
 revision and separately rechecked 345-component identity consumed the
 original existing V receipt after the original 88 evidence artifacts were
-sealed and verified unchanged. A new official `prajna-validation admit`
+sealed and verified unchanged; the continuation's own 86-artifact seal was
+also verified without differences. A new official `prajna-validation admit`
 command (explicit personal synthetic human-approval fixture), the separately
 approved `prajna-shadow open-forward-drill --mode daily-delayed`, fixed
 invented Data source publication and both purpose grants completed. On
@@ -656,8 +666,9 @@ fabricate a second complete economic session. Separate installed processes
 recovered/reported both sealed states; repeats and read-only reports
 performed zero new day-body reads, with no repeated economics or account
 record additions. Duplicate Data clock ID was idempotent. Missing
-authorization (including only one purpose), wrong real kind, same-ID strict
-mode, and source withdrawal caused the expected explicit rejects (including
+authorization (including only one purpose), an absent required first
+packet, wrong real kind, same-ID strict mode, and source withdrawal caused
+the expected explicit rejects (including
 post-withdrawal report and step), with zero day-body reads and unchanged
 account economics. The official history read before and after the suffix
 retained one known V record; overall historical use remains unknown
