@@ -250,24 +250,29 @@ def _current_named_lease(roots, release_id, expected_mode):
 
 
 @contextmanager
-def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode):
+def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode, *, finalize=None):
     """Hold exact active governance release and current source lease together.
 
-    A consumer may finish one short account transaction while
-    the lease is live. Checkpoint immediately before commit and commit *inside*
-    the lease. Normal release revocation or source withdrawal must wait. The
-    lease is not data-read or account-opening authorization.
+    Read and existing synthetic consumers keep their original custody.
+    Dedicated account writers may supply a staged transaction finalizer,
+    invoked after the final source and release checks under both locks.
+    The lease itself is not data-read or account-opening authorization.
     """
     from contextlib import closing
 
     from prajna_core.data.etf_personal_dataset import (
+        checked_personal_validation_reference,
         open_personal_validation_reference,
+        require_active_personal_validation_reference,
         require_no_personal_dataset_lease,
     )
 
     from .observed_store import ObservedStore
     from .release_lock import named_release_guard
 
+    if finalize is not None and (expected_mode not in (PERSONAL_TRACKING, "personal_validation")
+                                 or not callable(finalize)):
+        raise ValueError("Only a dedicated personal named account lease can finalize a staged transaction")
     if _ACTIVE_NAMED_RELEASE.get() is not None:
         raise ValueError("A named release lease already holds the non-reentrant source locks")
     require_no_personal_dataset_lease()
@@ -288,6 +293,10 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
                     or report.get("formal_validation_eligible") is not False or report.get("shadow_eligible") is not False))
                 or report.get("benchmark_members") != summary["execution_rules"]["benchmark_members"]):
             raise ValueError("Release is not an approved named Validation assessment")
+        if (finalize is not None and expected_mode == "personal_validation"
+                and (kind != "synthetic" or report.get("data_kind") != "synthetic"
+                     or bundle["named_reference"].get("data_kind") != "synthetic")):
+            raise ValueError("Synthetic forward drill writer requires synthetic report and source")
         _package(roots, bundle)
         if kind == "real":
             RestrictedRunner().check_available()
@@ -296,35 +305,70 @@ def _open_named_release_lease(roots, release_id, candidate_digest, expected_mode
         ref = bundle["named_reference"]
         parent = ref.get("parent")
         opts = {"parent_dataset_name": parent["dataset_name"], "parent_version_id": parent["dataset_id"]} if parent else {}
-        with open_personal_validation_reference(roots, ref["dataset_name"], version_id=ref["dataset_id"], **opts) as (actual, source_current):
-            if actual != ref:
-                raise ValueError("The exact named source and original parent no longer match")
-            live = True
-            creator_thread, creator_roots = get_ident(), _lease_roots(roots)
+        live, token = False, None
 
-            def checkpoint():
-                if not live:
-                    raise ValueError("The named release lease is no longer active")
-                if kind == "real" and (get_ident() != creator_thread or _lease_roots(roots) != creator_roots):
-                    raise ValueError("Real named release lease belongs to a different thread or owner")
-                source_current()
-                if (store.release_record(release_id) != release or store.bundle(candidate_digest) != bundle
-                        or store.report(release.validation_receipt_id) != report):
-                    raise ValueError("Named release evidence has changed")
-                with closing(store.connect()) as db:
-                    if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (release_id,)).fetchone():
-                        raise ValueError("Named release has been revoked")
-                if kind == "real":
-                    check_tracking_policy(bundle, admission["personal_tracking_policy"], admission["approved_at"], roots=roots)
-                    _package(roots, bundle)
-                source_current()
-
+        def final_account_commit():
+            # The checked Data opener calls this only after its final current
+            # check and while holding both source locks. Keep the release
+            # token alive until this callback finishes. Do not recheck after
+            # a successful account commit.
             checkpoint()
-            token = _ACTIVE_NAMED_RELEASE.set((_lease_roots(roots), get_ident(), release, bundle, report, checkpoint))
-            try:
-                yield release, deepcopy(bundle), deepcopy(report), checkpoint
-            finally:
-                live = False
+            finalize()
+
+        @contextmanager
+        def source_lease():
+            if finalize is None:
+                with open_personal_validation_reference(
+                        roots, ref["dataset_name"], version_id=ref["dataset_id"], **opts) as (actual, current):
+                    yield actual, current
+                return
+
+            def current():
+                require_active_personal_validation_reference(roots, ref)
+
+            with checked_personal_validation_reference(roots, ref, finalize=final_account_commit):
+                yield ref, current
+        try:
+            with source_lease() as (actual, source_current):
+                if actual != ref:
+                    raise ValueError("The exact named source and original parent no longer match")
+                live = True
+                creator_thread, creator_roots = get_ident(), _lease_roots(roots)
+
+                def checkpoint():
+                    if not live:
+                        raise ValueError("The named release lease is no longer active")
+                    if ((kind == "real" or finalize is not None)
+                            and (get_ident() != creator_thread or _lease_roots(roots) != creator_roots)):
+                        raise ValueError("Named write or real release lease belongs to a different thread or owner")
+                    source_current()
+                    if (store.release_record(release_id) != release or store.bundle(candidate_digest) != bundle
+                            or store.report(release.validation_receipt_id) != report):
+                        raise ValueError("Named release evidence has changed")
+                    with closing(store.connect()) as db:
+                        if db.execute("SELECT 1 FROM named_release_revocations WHERE release_id=?", (release_id,)).fetchone():
+                            raise ValueError("Named release has been revoked")
+                    if kind == "real":
+                        check_tracking_policy(bundle, admission["personal_tracking_policy"], admission["approved_at"], roots=roots)
+                    if kind == "real" or finalize is not None:
+                        _package(roots, bundle)
+                    source_current()
+
+                checkpoint()
+                token = _ACTIVE_NAMED_RELEASE.set((_lease_roots(roots), get_ident(), release, bundle, report, checkpoint))
+                try:
+                    yield release, deepcopy(bundle), deepcopy(report), checkpoint
+                finally:
+                    if finalize is None:
+                        # Preserve the original read/synthetic lease lifetime.
+                        live = False
+                        _ACTIVE_NAMED_RELEASE.reset(token)
+                        token = None
+        finally:
+            # On the dedicated write route the Data finalizer has already run,
+            # or failed before committing. Only cleanup belongs here.
+            live = False
+            if token is not None:
                 _ACTIVE_NAMED_RELEASE.reset(token)
 
 
@@ -343,9 +387,61 @@ def open_personal_named_release_lease(roots, release_id, candidate_digest):
 
 
 @contextmanager
+def open_personal_synthetic_forward_drill_write_lease(roots, release_id, candidate_digest, *, finalize):
+    """Trusted synthetic forward-drill activation or opening-stage writer only.
+
+    Hold the exact personal synthetic release and original Data custody
+    through the final checked commit. This is not an approval, source grant,
+    activation, order, or account authority. The consumer must independently
+    check its staged synthetic account transaction and each approved source;
+    keep those source locks and the account lock alive through this exit.
+    Never use this lease for a real, ordinary or historical replay writer.
+    """
+    if not callable(finalize):
+        raise ValueError("A staged synthetic forward drill transaction finalizer is required")
+    with _open_named_release_lease(roots, release_id, candidate_digest, "personal_validation",
+                                   finalize=finalize) as verified:
+        yield verified
+
+
+@contextmanager
 def open_named_forward_release_lease(roots, release_id, candidate_digest):
     """Explicitly admitted real personal simulation version, never account or data permission."""
     with _open_named_release_lease(roots, release_id, candidate_digest, PERSONAL_TRACKING) as verified:
+        yield verified
+
+
+@contextmanager
+def open_named_forward_account_lease(roots, release_id, candidate_digest, *, finalize):
+    """Trusted real pending account writer; commit once after final R/Data custody.
+
+    The consumer must independently approve and stage its own account write
+    under its account lock, acquired only after this lease yields. Keep that
+    lock and transaction alive through this context's successful exit.
+    This finalizer is not itself account or observation authority.
+    """
+    if not callable(finalize):
+        raise ValueError("A staged real account transaction finalizer is required")
+    with _open_named_release_lease(roots, release_id, candidate_digest, PERSONAL_TRACKING,
+                                   finalize=finalize) as verified:
+        yield verified
+
+
+@contextmanager
+def open_named_forward_data_authorization_lease(roots, release_id, candidate_digest, *, finalize):
+    """Trusted write for a separately approved Data grant of an already opened real account.
+
+    Like account opening, hold exact real R/C/V and original Validation Data
+    custody until the final checked commit. The consumer independently checks
+    the existing account, new source/usage approval and source custody; take
+    those source locks and then the account lock only after this lease yields.
+    Keep both and the staged transaction alive through this context's finalizer.
+    This lease does not create an account, sign Data rights or authorize a read.
+    """
+    if not callable(finalize):
+        raise ValueError("A staged real Data authorization transaction finalizer is required")
+    with _open_named_release_lease(roots, release_id, candidate_digest, PERSONAL_TRACKING,
+                                   finalize=finalize) as verified:
         yield verified
 
 

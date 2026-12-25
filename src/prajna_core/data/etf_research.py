@@ -277,7 +277,7 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
     return plan, package
 
 
-def _attempt(roots, args, plan, package, projection, checkpoint):
+def _attempt(roots, args, plan, package, projection, checkpoint, *, decision_scope=None):
     from prajna_core.data.etf_portfolio import run_portfolio
     from prajna_core.registry.compute import prepare_environment
     from prajna_core.registry.portfolio import create_portfolio_package
@@ -304,6 +304,7 @@ def _attempt(roots, args, plan, package, projection, checkpoint):
             }
         result = run_portfolio(projection, package, plan["parameters"], options=plan["options"],
                              score_start=plan["score_start"], checkpoint=checkpoint,
+                             **({"decision_scope": decision_scope} if decision_scope else {}),
                              include_cash=plan["benchmark_includes_cash"],
                              **({"research_income": projection["dividend_evidence"]}
                                 if getattr(args, "dividends", None) == "research" else {}))
@@ -361,7 +362,29 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
     if "dividend_evidence" in plan:
         projection["dividend_evidence"] = evidence
     view.checkpoint()
-    attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
+    scoped = ("dataset_id" in binding and plan.get("data_layout") == "frozen_columns"
+              and "scoring_window" not in plan and "dividend_evidence" not in plan
+              and not plan.get("requested_validation_evidence") and not args.template
+              and "requirements.txt" not in package.sources and bool(view.layout_proof()))
+    if scoped:
+        attempt = _attempt(roots, args, plan, package, projection, view.decision_checkpoint,
+                           decision_scope=view.decision_scope)
+    else:
+        attempt = _attempt(roots, args, plan, package, projection, view.checkpoint)
+
+    def publication_check():
+        view.checkpoint()
+        if scoped:
+            from prajna_core.registry.packages import load_package, strategies_root
+            from prajna_core.workspace.roots import read_workspace_state
+            from prajna_core.workspace.setup import verified_discovery_entry
+
+            verified_discovery_entry(roots, read_workspace_state(roots.root))
+            current = load_package(strategies_root(roots.strategies) / args.strategy)
+            if current.identity(plan["parameters"]).to_json() != plan["package"]:
+                raise TrialError("Strategy changed during execution")
+            view.checkpoint()
+
     report = {
         **plan, "run_name": args.run, "dev_calendar": plan["development"],
         "frozen_warmup": meta.get("parent_warmup", meta["warmup"]),
@@ -369,7 +392,7 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
         **{k: meta[k] for k in ("cycle_id", "dev_snapshot_id", "frozen_id", "build_id", "clock")},
         "gaps": projection["gaps"], "exploration_only": True, **attempt,
     }
-    reports.save(path, report, binding, view.checkpoint)
+    reports.save(path, report, binding, publication_check)
     return report
 
 
@@ -704,9 +727,14 @@ def _dataset_discovery(roots, args):
         personal_view_inputs,
         restore_personal_trial,
     )
-    from prajna_core.data.etf_personal_dataset import open_personal_discovery
+    from prajna_core.data.etf_personal_dataset import open_personal_discovery, open_price_portfolio
 
-    with open_personal_discovery(roots, args.dataset, version_id=args.dataset_version) as view:
+    whole_price = (args.action in ("preview", "run") and not getattr(args, "validation_evidence", False)
+                   and not getattr(args, "validation_original_run", None)
+                   and getattr(args, "score_start", None) is None and getattr(args, "dividends", None) is None)
+    scope = (open_price_portfolio(roots, args.dataset, version_id=args.dataset_version, preview=args.action == "preview")
+             if whole_price else open_personal_discovery(roots, args.dataset, version_id=args.dataset_version))
+    with scope as view:
         meta, selection, binding = personal_view_inputs(view)
         name, cycle = meta["name"], meta["cycle_id"]
         original_run = getattr(args, "validation_original_run", None)
@@ -736,6 +764,8 @@ def _dataset_discovery(roots, args):
             schedule["scoring_window"] = window_spec(args.score_start, args.score_end)
         layout = view.portfolio_layout()
         pin = {"personal_dataset": binding, "data_layout": layout}
+        if whole_price:
+            pin.update(view.layout_proof())
         if original is not None:
             pin["validation_original"] = {
                 "run": original_run, "receipt": digest(original),

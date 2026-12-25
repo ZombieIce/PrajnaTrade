@@ -228,3 +228,78 @@ def test_economic_account_cannot_accept_pure_caller_timing_metadata(account):
             job_at=datetime.fromisoformat("2030-01-03T18:00:00+08:00"), checkpoint=lambda: None,
         )
     assert not ledger.days()[0] and ledger.forward_timing_attempts(approval) == []
+
+
+@pytest.mark.parametrize("damage", ["pre_phase_schema", "prior_opening_schema", "previous_full_close_schema", "missing_phase_table", "existing_empty_file"])
+def test_noncurrent_synthetic_schema_is_rejected_without_creation_or_migration(account, damage):
+    import sqlite3
+    from contextlib import closing
+
+    roots, ledger, approval, _ = account
+    head = ledger.days()[1]
+    row = attempt(ledger)
+    if damage == "existing_empty_file":
+        ledger.path.write_bytes(b"")  # isolated test-only invalid file
+    else:
+        if damage == "pre_phase_schema":
+            tables = ("synthetic_phase_data_grants", "synthetic_phase_data_revocations", "synthetic_phase_activation",
+                      "synthetic_phase_openings", "synthetic_phase_closings")
+        elif damage in ("prior_opening_schema", "previous_full_close_schema"):
+            tables = ("synthetic_phase_closings",)
+        else:
+            tables = ("synthetic_phase_data_grants",)
+        with closing(sqlite3.connect(ledger.path)) as db, db:
+            for table in tables:
+                db.execute(f"DROP TABLE {table}")  # exact pre-phase shape or one-table damage in test only
+            if damage == "previous_full_close_schema":
+                # Exact former complete-close table before continuation requirements.
+                db.executescript("""CREATE TABLE IF NOT EXISTS synthetic_phase_closings (
+                day TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+            );
+                CREATE TRIGGER IF NOT EXISTS no_synthetic_phase_closings_rewrite BEFORE UPDATE ON synthetic_phase_closings
+                    BEGIN SELECT RAISE(ABORT, 'Immutable synthetic phase record'); END;
+                    CREATE TRIGGER IF NOT EXISTS no_synthetic_phase_closings_erase BEFORE DELETE ON synthetic_phase_closings
+                    BEGIN SELECT RAISE(ABORT, 'Immutable synthetic phase record'); END;
+                """)
+    before = ledger.path.read_bytes()
+    with closing(sqlite3.connect(ledger.path.as_uri() + "?mode=ro", uri=True)) as db:
+        schema_before = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        if damage == "pre_phase_schema":
+            assert len(schema_before) == 26  # The independently verified original 8c schema.
+        elif damage == "prior_opening_schema":
+            assert len(schema_before) == 41  # 824 opening-only schema, no closing table.
+    request = {k: v for k, v in approval.items() if k != "approved_at"}
+    revoked = {"data_authorization_id": "old", "revoked_by": "fixture"}
+    actions = (
+        ledger.synthetic_phase_authority, ledger.synthetic_phase_activated, ledger.forward_drill_authority,
+        ledger.days, ledger.account_approval, ledger.is_paused,
+        lambda: ledger.record_forward_drill_opening(request, checkpoint=lambda *_: pytest.fail("invalid schema")),
+        lambda: named_data_authority.authorize_named_forward_drill_data(roots, R, C, **options(), confirm=True),
+        lambda: ledger.commit_forward_drill_attempt(head, row, approval=approval, checkpoint=lambda: pytest.fail("invalid schema")),
+        lambda: ledger.set_paused(True),
+        lambda: ledger.revoke_named_data_grant("old", revoked, approval=approval),
+        lambda: ledger.record_synthetic_forward_timing(approval, advance_id="pure", calendar=["2030-01-03", "2030-01-04"],
+            session="2030-01-03", source_version=S, required=["invented"], observations={}, scheduled_phase="primary_18",
+            job_at=datetime.fromisoformat("2030-01-03T18:00:00+08:00"), checkpoint=lambda: pytest.fail("invalid schema")),
+    )
+    for action in actions:
+        with pytest.raises(ValueError, match="schema"):
+            action()
+        assert ledger.path.read_bytes() == before
+    with closing(sqlite3.connect(ledger.path.as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall() == schema_before
+
+
+
+@pytest.mark.parametrize("payload", ["{}", '{"resume_state_digest":null}', '{"resume_state_digest":12}', "not-json"])
+def test_new_close_schema_rejects_missing_or_malformed_continuation(account, payload):
+    import sqlite3
+    from contextlib import closing
+
+    _, ledger, _, _ = account
+    before = ledger.path.read_bytes()
+    with closing(sqlite3.connect(ledger.path)) as db, db:
+        with pytest.raises((sqlite3.IntegrityError, sqlite3.OperationalError)):
+            db.execute("INSERT INTO synthetic_phase_closings VALUES (?,?,?)", ("2030-01-01", "0"*64, payload))
+        assert db.execute("SELECT count(*) FROM synthetic_phase_closings").fetchone()[0] == 0
+    assert ledger.path.read_bytes() == before

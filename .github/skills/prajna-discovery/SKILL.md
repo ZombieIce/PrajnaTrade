@@ -335,6 +335,13 @@ skip isolation or change a frozen lock to fix a timeout. See the
 
 ## ETF portfolio preview
 
+For a whole-window, price-only named dataset with a committed column layout,
+use the same preview and run commands. The preview pins that publication.
+After an upgrade or layout change, use a fresh preview if the plan differs.
+Keep the existing dataset, cut and saved runs. Do not reimport data or change
+source permissions to resolve a stale plan. A blocked control or damaged
+binding must be resolved before retrying. Subwindows keep their own assessment.
+
 An existing named freeze automatically reuses its committed column layout.
 Keep organization in Data intake. Never rebuild the layout during research.
 

@@ -326,6 +326,28 @@ def _close_marks(panel, index, cutoff):
     return {symbol: panel.mark(symbol, index, cutoff) for symbol in panel.symbols}
 
 
+def allocation_state(intent):
+    """Lossless price-only ETF weights/hold serialization, preserving no cycle."""
+    if intent is None:
+        return None
+    if intent.fixed_amounts or intent.target_amounts or intent.purpose_orders or intent.clear:
+        raise ValueError("Native ETF continuation requires only target weights or hold")
+    return {"weights": dict(intent.weights) if intent.weights is not None else None,
+            "purpose": intent.purpose, "cycle": intent.cycle}
+
+
+def restore_allocation_state(value):
+    if value is None:
+        return None
+    if set(value) != {"weights", "purpose", "cycle"}:
+        raise ValueError("Invalid immutable native ETF allocation intent")
+    return TargetAllocationIntent(**value)
+
+
+class IncompleteClosingValuation(ValueError):
+    """No complete native day can be published from these closing marks."""
+
+
 class ObservedReplay:
     """One serial, isolated account on a caller-authorized observed panel.
 
@@ -386,8 +408,7 @@ class ObservedReplay:
                 self.skipped.append({"date": day, "reason": reason})
             self.index = start
 
-    def step(self):
-        """Settle the next opening, value the account, then request one close decision."""
+    def _settle_opening(self):
         if self.failed:
             raise ValueError("Discard the interrupted account and replay from its authorized start")
         if self.index == len(self.panel.dates):
@@ -417,6 +438,109 @@ class ObservedReplay:
             if self.construction_month is None and constructed:
                 self.construction_month = day[:7]
             self.pending = None  # Every signal has exactly one opening attempt.
+        return day, attempt, fills, starting, income, dividend_accounting
+
+    def opening_snapshot(self):
+        """Terminal opening-only snapshot; never value, decide a close, or advance its day."""
+        if not self.open_ended or getattr(self.panel, "income", None) is not None:
+            raise ValueError("Opening-only rehearsal requires an open-ended price-only account")
+        pending_order = deepcopy(self.pending[0]) if self.pending is not None else None
+        day, attempt, fills, starting, _, _ = self._settle_opening()
+        self.account.lots.check_balances(self.account.shares)
+        # Keep failed=True: this instance may not repeat the opening or proceed
+        # into a full-day step. Future recovery must use the immutable record.
+        return deepcopy({"date": day, "pending_order": pending_order, "attempt": attempt, "fills": fills,
+                         "cash": self.account.cash, "shares": self.account.shares, "starting": starting, "lots": self.account.lots.evidence(),
+                         "transition": self.account.transition, "strategy_state": self.state,
+                         "monthly_failures": self.monthly_failures, "construction_month": self.construction_month,
+                         "share_changes": [item for item in getattr(self.panel, "changes", ()) if item["session"] == day]})
+
+    def continuation_state(self, day):
+        """Price-only native continuation after a successful close, no history replay."""
+        if (self.failed or not self.open_ended or self.index == 0 or self.panel.dates[self.index-1] != day
+                or getattr(self.panel, "income", None) is not None or self.benchmark is not None):
+            raise ValueError("Native continuation requires a completed price-only ETF day")
+        self.account.lots.check_balances(self.account.shares)
+        pending = None
+        if self.pending is not None:
+            signal, intent, gaps, targets = self.pending
+            pending = {"signal": signal, "intent": allocation_state(intent), "gaps": gaps,
+                       "targets": sorted(targets) if targets is not None else None}
+        return deepcopy({"day": day, "cash": self.account.cash, "shares": self.account.shares,
+                         "lots": self.account.lots.evidence(), "transition": self.account.transition,
+                         "strategy_state": self.state, "pending": pending, "months": dict(self.months),
+                         "monthly_failures": self.monthly_failures, "construction_month": self.construction_month,
+                         "evaluated": self.evaluated, "retrospective": {"units": self.retrospective.units,
+                         "cash_bridge": self.retrospective.cash_bridge, "trade_gaps": sorted(self.retrospective.trade_gaps)}})
+
+    def restore_continuation(self, previous, snapshots):
+        """Restore one verified close and immutable native snapshots; never run prior days."""
+        if (self.failed or self.index != 0 or self.series or self.pending is not None or not self.open_ended
+                or getattr(self.panel, "income", None) is not None or self.benchmark is not None
+                or len(self.panel.dates) != 2 or previous["day"] != self.panel.dates[0]
+                or not snapshots or snapshots[-1]["date"] != previous["day"]):
+            raise ValueError("Native continuation requires a fresh adjacent-day price-only instance")
+        row = deepcopy(previous)
+        snapshots = deepcopy(snapshots)
+        last = snapshots[-1]
+        if (row["cash"] != last["equity"]["cash"] or row["shares"] != last["equity"]["shares"]
+                or row["strategy_state"] != last["strategy_state"]
+                or (row["pending"] or {}).get("signal") != last["signal"]):
+            raise ValueError("Native continuation differs from immutable complete account")
+        self.account.cash, self.account.shares = row["cash"], row["shares"]
+        self.account.lots = legacy_v1.StockLots(self.panel.symbols, row["lots"]["acquisition_lots"])
+        self.account.lots.check_balances(self.account.shares)
+        if self.account.lots.evidence() != row["lots"]:
+            raise ValueError("Native continuation acquisition lots differ")
+        self.account.transition, self.state = row["transition"], row["strategy_state"]
+        self.months = Counter(row["months"])
+        self.monthly_failures, self.construction_month = row["monthly_failures"], row["construction_month"]
+        self.evaluated = row["evaluated"]
+        r = row["retrospective"]
+        self.retrospective = _RetrospectiveAccount(r["units"], r["cash_bridge"], set(r["trade_gaps"]))
+        self.series = [x["equity"] for x in snapshots]
+        self.signals = [x["signal"] for x in snapshots if x["signal"] is not None]
+        self.attempts = [x["attempt"] for x in snapshots if x["attempt"] is not None]
+        self.fills = [fill for x in snapshots for fill in x["fills"]]
+        self.skipped = [skip for x in snapshots for skip in x["skipped_decisions"]]
+        if row["pending"] is not None:
+            p = row["pending"]
+            self.pending = p["signal"], restore_allocation_state(p["intent"]), p["gaps"], set(p["targets"]) if p["targets"] is not None else None
+        self.index = 1
+
+    def closing_snapshot(self, opening):
+        """Resume a checked synthetic price-only opening on a newly rebuilt prefix."""
+        if (self.failed or not self.open_ended or getattr(self.panel, "income", None) is not None
+                or self.index == len(self.panel.dates)):
+            raise ValueError("Closing recovery requires a fresh price-only prefix")
+        day = self.panel.dates[self.index]
+        expected_order = self.pending[0] if self.pending is not None else None
+        if (opening["date"] != day or opening["pending_order"] != expected_order
+                or opening["strategy_state"] != self.state or "starting" not in opening):
+            raise ValueError("Closing recovery differs from the checked opening/prefix")
+        self.failed = True
+        row = deepcopy(opening)
+        self.account.cash = row["cash"]
+        self.account.shares = row["shares"]
+        self.account.lots = legacy_v1.StockLots(self.panel.symbols, row["lots"]["acquisition_lots"])
+        self.account.lots.check_balances(self.account.shares)
+        if self.account.lots.evidence() != row["lots"]:
+            raise ValueError("Closing recovery acquisition lots differ")
+        self.account.transition = row["transition"]
+        self.monthly_failures = row["monthly_failures"]
+        self.construction_month = row["construction_month"]
+        if row["attempt"] is not None:
+            self.attempts.append(row["attempt"])
+        self.fills.extend(row["fills"])
+        self.pending = None
+        return self._settle_close(day, row["attempt"], row["fills"], row["starting"], None, False, require_complete=True)
+
+    def step(self):
+        """Settle the next opening, value the account, then request one close decision."""
+        day, attempt, fills, starting, income, dividend_accounting = self._settle_opening()
+        return self._settle_close(day, attempt, fills, starting, income, dividend_accounting)
+
+    def _settle_close(self, day, attempt, fills, starting, income, dividend_accounting, *, require_complete=False):
         if income is not None:
             payment, dividend_state = income.close(day, self.account.shares)
             if dividend_accounting:
@@ -429,6 +553,8 @@ class ObservedReplay:
         if income is not None:
             point["dividends"] = {**dividend_state, "accounting": (
                 "included_in_equity" if dividend_accounting else "known_events_only_not_in_equity")}
+        if require_complete and (point["nav"] is None or point["valuation_gaps"]):
+            raise IncompleteClosingValuation("收盘估值证据不足；保留开盘，不发布完整日")
         self.series.append(point)
         before = len(self.skipped)
         self._close(day)

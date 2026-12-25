@@ -4,17 +4,11 @@ from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import text
 
+from .forward_drill_identity import forward_drill_identity as forward_drill_identity
 from .ledger import ShadowLedger
-from .named_account_state import account_expiry, account_identity
+from .named_account_state import account_expiry
 
 FORWARD_DRILL_ACCOUNT_PURPOSE = "synthetic_forward_drill_account_only"
-
-
-def forward_drill_identity(roots, release_id, candidate_id, account_id):
-    identity = account_identity(roots, release_id, candidate_id, "replay", account_id)
-    if identity.get("validation_mode") != "personal_validation" or identity["data_kind"] != "synthetic":
-        raise ValueError("Forward drill requires a separately human-admitted synthetic personal release")
-    return {**identity, "scope": "named_synthetic_forward_drill_account_v1", "mode": "forward_drill"}
 
 
 def verify_forward_drill_approval(approval):

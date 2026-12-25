@@ -5,27 +5,32 @@ authorization and account state can open these independently observed packets.
 No market-data or ordinary Discovery reader is invoked by this module.
 """
 
-import fcntl
-import json
 import os
-import stat
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
-from uuid import uuid4
 
-from prajna_core.contracts.schema import canonical_json, digest, sha256_text
+from prajna_core.contracts.schema import digest, sha256_text
 from prajna_core.data.etf_shadow_fixture import (
     fixture_day_refs_digest,
     fixture_metadata,
     fixture_packet,
     verify_fixture_day,
 )
+from prajna_core.data.etf_shadow_forward_fixture import (
+    decode_forward_drill_fixture_packet as _forward_row,
+)
+from prajna_core.data.etf_shadow_observation_store import day_object_name as _day_name
+from prajna_core.data.etf_shadow_observation_store import observation_exists as _exists
+from prajna_core.data.etf_shadow_observation_store import observation_namespace as _namespace
+from prajna_core.data.etf_shadow_observation_store import publish_observation as _publish
+from prajna_core.data.etf_shadow_observation_store import read_day_object as _read_day
+from prajna_core.data.etf_shadow_observation_store import read_observation as _read
+from prajna_core.data.etf_shadow_observation_store import require_day_object as _require_day_object
+from prajna_core.data.etf_shadow_observation_store import source_object_name as _source_name
+from prajna_core.data.etf_shadow_observation_store import withdrawal_object_name as _withdrawal
 from prajna_core.data.etf_shadow_replay_scope import replay_prefix
-from prajna_core.data.local_evidence import read_local_packet_at
-from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.workspace.setup import owner_workspace_reference
-from prajna_core.workspace.storage import open_existing_directory
 
 _PURPOSE = "historical_shadow_replay"
 _NAMESPACE = "etf-shadow-replay"
@@ -46,145 +51,6 @@ def _data_grant(roots, release_id, candidate_id, account_id, data_authorization_
         raise ValueError("No independent named Shadow Data grant verifier") from exc
     return require_named_shadow_data_grant(roots, release_id, candidate_id, "replay",
                                            account_id=account_id, data_authorization_id=data_authorization_id)
-
-
-def _require_private(fd):
-    info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError("Expected owner-only independent Shadow Data storage")
-
-
-def _open_child(parent, name, *, create=False):
-    if create:
-        try:
-            os.mkdir(name, mode=0o700, dir_fd=parent)
-        except FileExistsError:
-            pass
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        _require_private(fd)
-        if create:
-            os.fsync(parent)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-@contextmanager
-def _namespace(roots, *, write=False, namespace=_NAMESPACE):
-    validate_market_roots(roots)
-    owner = owner_workspace_reference(roots)
-    data = open_existing_directory(roots.data)
-    try:
-        _require_private(data)
-        trusted = _open_child(data, "trusted_store")
-        try:
-            fd = _open_child(trusted, namespace, create=write)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-                def identity(handle):
-                    info = os.fstat(handle)
-                    return info.st_dev, info.st_ino
-
-                anchor = tuple(identity(handle) for handle in (data, trusted, fd))
-
-                def current():
-                    _require_private(fd)
-                    # Rebind the held descriptor to the actual configured root,
-                    # not merely a still-open, possibly detached directory.
-                    actual = open_existing_directory(roots.data)
-                    try:
-                        actual_trusted = _open_child(actual, "trusted_store")
-                        try:
-                            actual_store = _open_child(actual_trusted, namespace)
-                            try:
-                                observed = tuple(identity(handle) for handle in (actual, actual_trusted, actual_store))
-                            finally:
-                                os.close(actual_store)
-                        finally:
-                            os.close(actual_trusted)
-                    finally:
-                        os.close(actual)
-                    if observed != anchor or owner_workspace_reference(roots) != owner:
-                        raise ValueError("Independent Shadow Data workspace changed")
-
-                current()
-                yield fd, owner, current
-            finally:
-                os.close(fd)
-        finally:
-            os.close(trusted)
-    finally:
-        os.close(data)
-
-
-def _exists(fd, name):
-    try:
-        os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _read(fd, name):
-    try:
-        return json.loads(read_local_packet_at(fd, name, "synthetic Shadow observation", private=True))
-    except (OSError, ValueError) as exc:
-        raise ValueError("Missing or invalid independent Shadow Data object") from exc
-
-
-def _publish(fd, name, body):
-    """Owner lock held; durable atomic publish, never replace an existing object."""
-    if _exists(fd, name):
-        if _read(fd, name) != body:
-            raise ValueError("Conflicting independent Shadow Data object")
-        os.fsync(fd)
-        return
-    temp = ".staging-" + uuid4().hex
-    try:
-        handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(canonical_json(body).encode("ascii"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        if _exists(fd, name):
-            raise ValueError("Independent Shadow Data object appeared during publication")
-        os.rename(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
-        os.fsync(fd)
-    finally:
-        if _exists(fd, temp):
-            os.unlink(temp, dir_fd=fd)
-
-
-def _source_name(key):
-    return "source-" + sha256_text(key, "independent Shadow source") + ".json"
-
-
-def _day_name(key):
-    return "day-" + sha256_text(key, "independent Shadow day") + ".json"
-
-
-def _withdrawal(key):
-    return "withdrawn-" + sha256_text(key, "independent Shadow source") + ".json"
-
-
-def _require_day_object(fd, key):
-    """Metadata only: an authorized day's direct, private object still exists."""
-    try:
-        info = os.stat(_day_name(key), dir_fd=fd, follow_symlinks=False)
-    except OSError as exc:
-        raise ValueError("Missing independent Shadow day object") from exc
-    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_uid != os.geteuid() or info.st_nlink != 1):
-        raise ValueError("Invalid independent Shadow day object")
-
-
-def _read_day(fd, key):
-    packet = _read(fd, _day_name(key))
-    if digest(packet) != key:
-        raise ValueError("Synthetic observation day digest changed")
-    return packet
 
 
 def _identity_binding(state, owner):
@@ -529,54 +395,6 @@ def _check_forward_grant(grant, reference, authorization_id, approval):
     if (approved.utcoffset() is None or expires.utcoffset() is None or not approved <= datetime.now(UTC) < expires
             or expires > datetime.fromisoformat(approval["expires_at"])):
         raise ValueError("Independent forward drill Data approval expired or invalid")
-
-
-def _forward_row(metadata, day, envelope, key, source_version):
-    from prajna_core.data.etf_shadow_forward_timing import classify_synthetic_forward_timing
-
-    if (digest(envelope) != key or set(envelope) != {"scope", "data_kind", "mode", "recipe", "packet"}
-            or envelope["scope"] != "synthetic_shadow_forward_drill_day_v1" or envelope["data_kind"] != "synthetic"
-            or envelope["mode"] != "forward_drill" or envelope["recipe"] != metadata["recipe"]):
-        raise ValueError("Wrong independent synthetic forward drill day")
-    packet = envelope["packet"]
-    row = verify_fixture_day(fixture_metadata(metadata["fixture_recipe"]), day, packet, digest(packet))
-    events = packet["events"]
-    facts = {(event["symbol"], event["field"]): event for event in events if event["kind"] == "fact"}
-    received = {event["fact_id"]: event for event in events if event["kind"] == "receipt"}
-    queried = {event["fact_id"]: event for event in events if event["kind"] == "query"}
-    states = {(item["symbol"], item["field"]): item["status"] for item in row["timing"]}
-    required, observations, opening = [], {}, {}
-    for symbol in metadata["symbols"]:
-        status = facts.get((symbol, "suspended"))
-        status_proven = states.get((symbol, "suspended")) == "timely"
-        halted = status_proven and status["value"] is True
-        opening[symbol] = ("confirmed_halt" if halted else "opening_observed" if status_proven
-                           and states.get((symbol, "etf_open")) == "timely" else "opening_unproven")
-        for field in metadata["fields"]:
-            if halted and field != "suspended":
-                continue
-            field_id = f"{symbol}/{field}"
-            required.append(field_id)
-            if fact := facts.get((symbol, field)):
-                receipt, query = received.get(fact["id"]), queried.get(fact["id"])
-                observations[field_id] = {"source_version": source_version, "packet_digest": key, "fact_digest": fact["id"],
-                                          "effective_at": fact["observed_at"], "receipt_digest": receipt["id"] if receipt else None,
-                                          "received_at": receipt["observed_at"] if receipt else None,
-                                          "query_digest": query["id"] if query else None,
-                                          "queryable_observed_by": query["observed_at"] if query else None}
-    timing = classify_synthetic_forward_timing(calendar=metadata["calendar"], session=day, source_version=source_version,
-                                               required=required, observations=observations, scheduled_phase="primary_18",
-                                               job_at=datetime.fromisoformat(row["job_at"]))
-    opening_verified = "opening_unproven" not in opening.values()
-    ready = row["status"] == "ready" and timing["status"] == "ready" and opening_verified
-    if not ready:
-        row.update(status="hold", observations=[], gaps=[])
-        if not row["reasons"]:
-            row["reasons"] = ["independent_forward_drill_timing_unproven"]
-    proof = {"cutoff": row["cutoff"], "job_at": row["job_at"], "data_mode": "synthetic_forward_drill",
-             "actual_forward": False, "input_status": row["timing"], "receipt_digest": key,
-             "opening_eligibility_verified": opening_verified, "opening_status": opening, "classification": timing}
-    return row, proof
 
 
 def prepare_shadow_forward_drill_fixture(roots, release_id, candidate_id, *, account_id, recipe, confirm):
