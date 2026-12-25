@@ -3,7 +3,7 @@
 import argparse
 import sqlite3
 
-from prajna_core.contracts.schema import canonical_json
+from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text
 from prajna_core.display import daily_report_json
 from prajna_core.registry import IsolationUnavailable, RunnerLimits
 from prajna_core.registry.worker_protocol import WorkerLimitExceeded
@@ -11,6 +11,82 @@ from prajna_core.workspace import resolve_workspace
 
 from .account import ShadowAccount
 from .update import update_account
+
+_REAL_FORWARD_PHASES = ("activate-forward-account", "advance-forward-opening", "advance-forward-closing")
+
+
+def _phase_sha256(value):
+    return sha256_text(value, "phase identity")
+
+
+def _phase_day(value):
+    return session(value, "asserted phase day")
+
+
+def _add_real_forward_phase_commands(commands):
+    """Only fixed account operations; assertions do not confer authority."""
+    from .pending_forward_authority import pending_account_id
+
+    activation = commands.add_parser(_REAL_FORWARD_PHASES[0], allow_abbrev=False,
+                                     help="Explicitly activate a separately approved real simulation account")
+    activation.add_argument("--history-authorization-id", required=True)
+    activation.add_argument("--forward-authorization-id", required=True)
+    activation.add_argument("--activation-id", required=True)
+    activation.add_argument("--approved-by", required=True)
+    activation.add_argument("--expires-at", required=True)
+    activation.add_argument("--confirm", action="store_true", required=True)
+    opening = commands.add_parser(_REAL_FORWARD_PHASES[1], allow_abbrev=False,
+                                  help="Execute or recover the asserted next account opening")
+    head = opening.add_mutually_exclusive_group(required=True)
+    head.add_argument("--expected-prior-head", type=_phase_sha256)
+    head.add_argument("--expect-empty-head", action="store_true", help="Assert the first day has no complete predecessor")
+    closing = commands.add_parser(_REAL_FORWARD_PHASES[2], allow_abbrev=False,
+                                  help="Execute or recover the exact recorded same-day opening's close")
+    closing.add_argument("--opening-record-digest", required=True, type=_phase_sha256)
+    for command in (opening, closing):
+        command.add_argument("--expected-day", required=True, type=_phase_day)
+    for command in (activation, opening, closing):
+        command.add_argument("--workspace")
+        command.add_argument("--release", required=True, type=_phase_sha256)
+        command.add_argument("--candidate", required=True, type=_phase_sha256)
+        command.add_argument("--receipt", required=True, type=_phase_sha256)
+        command.add_argument("--account-id", required=True, type=pending_account_id)
+
+
+def _real_forward_phase_receipt(roots, args):
+    # The owner alone derives dates, verifies current data and commits. The CLI
+    # cannot receive a market body, calendar, elapsed clock or economic record.
+    from .ledger import (
+        activate_real_forward_account,
+        advance_real_forward_closing,
+        advance_real_forward_opening,
+    )
+
+    ids = (roots, args.release, args.candidate)
+    named = {"receipt_id": args.receipt, "account_id": args.account_id}
+    if args.command == _REAL_FORWARD_PHASES[0]:
+        record = activate_real_forward_account(
+            *ids, **named, history_authorization_id=args.history_authorization_id,
+            forward_authorization_id=args.forward_authorization_id, activation_id=args.activation_id,
+            approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
+        )
+        phase = {"activation_id": record["activation_id"], "first_forward_day": record["first_forward_day"],
+                 "expires_at": record["expires_at"]}
+    elif args.command == _REAL_FORWARD_PHASES[1]:
+        record = advance_real_forward_opening(*ids, **named, expected_day=args.expected_day,
+                                              expected_prior_head=args.expected_prior_head)
+        phase = {"day": record["day"], "prior_complete_digest": record["prior_complete_digest"],
+                 "opening_record_digest": digest(record)}
+    else:
+        record = advance_real_forward_closing(*ids, **named, expected_day=args.expected_day,
+                                              opening_record_digest=args.opening_record_digest)
+        phase = {"day": record["day"], "opening_record_digest": record["opening_digest"],
+                 "next_day": record["next_day"]}
+    # On acknowledgement loss the same assertion may return the same sealed
+    # record. Do not claim a newly committed session or export market bodies.
+    return {"scope": record["scope"], "data_kind": record["data_kind"], "status": "recorded_or_verified_replay",
+            "release_id": args.release, "candidate_digest": args.candidate, "validation_receipt_id": args.receipt,
+            "account_id": args.account_id, "record_digest": digest(record), "schedule_enabled": False, **phase}
 
 
 def main(argv=None):
@@ -28,7 +104,11 @@ def main(argv=None):
     pending_revoke = commands.add_parser("revoke-forward-account", help="Retire a pending real account approval")
     pending_revoke.add_argument("--revoked-by", required=True)
     pending_revoke.add_argument("--confirm", action="store_true")
+    delayed_advance = commands.add_parser("advance-forward-daily", allow_abbrev=False, help="Advance one independently authorized delayed daily simulation")
+    delayed_advance.add_argument("--mode", choices=("daily-delayed", "synthetic-daily-delayed"), default="daily-delayed")
     for command in (pending_open, pending_report, pending_revoke):
+        command.add_argument("--mode", choices=("strict", "daily-delayed"), default="strict")
+    for command in (pending_open, pending_report, pending_revoke, delayed_advance):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
         command.add_argument("--candidate", required=True)
@@ -54,6 +134,7 @@ def main(argv=None):
         command.add_argument("--candidate", required=True)
         command.add_argument("--receipt", required=True)
         command.add_argument("--account-id", required=True)
+    _add_real_forward_phase_commands(commands)
     synthetic_daily = commands.add_parser("synthetic-phase-daily-check", help="单次合成分时日检；默认关闭，无系统调度")
     synthetic_daily.add_argument("--enabled", action="store_true")
     synthetic_daily.add_argument("--workspace")
@@ -77,7 +158,10 @@ def main(argv=None):
     drill_revoke.add_argument("--data-authorization-id", required=True)
     drill_revoke.add_argument("--revoked-by", required=True)
     drill_revoke.add_argument("--confirm", action="store_true")
-    drill_commands = [drill_open, drill_auth, drill_revoke, *(commands.add_parser(name) for name in drill_actions)]
+    drill_reports = [commands.add_parser(name) for name in drill_actions]
+    for command in (drill_open, drill_reports[0]):
+        command.add_argument("--mode", choices=("strict", "daily-delayed"), default="strict")
+    drill_commands = [drill_open, drill_auth, drill_revoke, *drill_reports]
     for command in (forward_inspect, *drill_commands):
         command.add_argument("--workspace")
         command.add_argument("--release", required=True)
@@ -133,6 +217,12 @@ def main(argv=None):
             from .forward_release import inspect_forward_release
             print(canonical_json(inspect_forward_release(roots, args.release, args.candidate)))
             return 0
+        if args.command == "advance-forward-daily":
+            from .delayed_forward_account import advance_delayed_account
+            print(canonical_json(advance_delayed_account(roots, args.release, args.candidate,
+                                                        receipt_id=args.receipt, account_id=args.account_id,
+                                                        synthetic=args.mode == "synthetic-daily-delayed")))
+            return 0
         if args.command in ("open-forward-account", "forward-account-report", "revoke-forward-account"):
             from .pending_forward_account import (
                 open_pending_forward_account,
@@ -140,6 +230,15 @@ def main(argv=None):
                 revoke_pending_forward_account,
             )
 
+            if args.mode == "daily-delayed":
+                from .delayed_forward_account import (
+                    open_delayed_account,
+                    report_delayed_account,
+                    revoke_delayed_account,
+                )
+                open_pending_forward_account = open_delayed_account
+                report_pending_forward_account = report_delayed_account
+                revoke_pending_forward_account = revoke_delayed_account
             options = {"receipt_id": args.receipt, "account_id": args.account_id}
             if args.command == "open-forward-account":
                 result = open_pending_forward_account(
@@ -183,6 +282,9 @@ def main(argv=None):
                     result = report_pending_forward_data_grant(roots, args.release, args.candidate, **options)
             print(canonical_json(result))
             return 0
+        if args.command in _REAL_FORWARD_PHASES:
+            print(canonical_json(_real_forward_phase_receipt(roots, args)))
+            return 0
         if args.command == "synthetic-phase-daily-check":
             from .synthetic_forward_phase_write import check_synthetic_phase_daily
             print(canonical_json(check_synthetic_phase_daily(
@@ -191,6 +293,9 @@ def main(argv=None):
             return 0
         if args.command == "open-forward-drill":
             from .forward_drill import open_forward_drill
+            if args.mode == "daily-delayed":
+                from .delayed_forward_account import open_delayed_drill_account
+                open_forward_drill = open_delayed_drill_account
             print(canonical_json(open_forward_drill(
                 roots, args.release, args.candidate, account_id=args.account_id, approval_id=args.approval_id,
                 approved_by=args.approved_by, expires_at=args.expires_at, confirm=args.confirm,
@@ -213,6 +318,10 @@ def main(argv=None):
                     roots, args.release, args.candidate, **options, revoked_by=args.revoked_by,
                 )
             print(canonical_json(result))
+            return 0
+        if args.command == "forward-drill-report" and args.mode == "daily-delayed":
+            from .delayed_forward_account import report_delayed_drill_account
+            print(canonical_json(report_delayed_drill_account(roots, args.release, args.candidate, account_id=args.account_id)))
             return 0
         if args.command in drill_actions:
             from .forward_drill import read_forward_drill

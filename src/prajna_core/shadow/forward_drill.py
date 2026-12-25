@@ -70,9 +70,11 @@ def open_forward_drill(roots, release_id, candidate_id, *, account_id, approval_
         identity = _identity(roots, release_id, candidate_id, account_id)
         ledger = ShadowLedger.for_forward_drill(roots.data, identity, create=True)
         request = {"id": approval_id, "approved_by": approved_by, "expires_at": expiry, "purpose": _PURPOSE}
-        approval = ledger.record_forward_drill_opening(
-            request, checkpoint=lambda approved: _check_approval(approved, checkpoint),
-        )
+        from .delayed_forward_owner import _drill_mode_lock
+        with _drill_mode_lock(ledger, synthetic_delayed=False):
+            approval = ledger.record_forward_drill_opening(
+                request, checkpoint=lambda approved: _check_approval(approved, checkpoint),
+            )
         return _summary(ledger, approval)
 
 

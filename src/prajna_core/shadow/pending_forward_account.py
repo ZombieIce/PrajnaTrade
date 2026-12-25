@@ -1,14 +1,16 @@
 """Independent real named account setup, without market access or execution."""
 from contextlib import ExitStack
+from datetime import UTC, datetime
 
 from prajna_core.contracts.schema import sha256_text, text
+from prajna_core.data.etf_forward_phase_state import checked_phase_state
+from prajna_core.market.pit import observed_signal_cutoff
 
 from .forward_release import open_real_forward_release
 from .ledger import ShadowLedger
 from .named_daily import project_accounts
-from .pending_forward_authority import PENDING_FORWARD_PURPOSE as PENDING_FORWARD_PURPOSE
-from .pending_forward_authority import PENDING_FORWARD_SCOPE as PENDING_FORWARD_SCOPE
 from .pending_forward_authority import (
+    FORWARD_DATA_PURPOSE,
     check_live_pending_approval,
     check_pending_account_approval,
     check_pending_account_owner,
@@ -16,6 +18,9 @@ from .pending_forward_authority import (
     pending_account_identity,
     pending_opening_authority,
 )
+from .pending_forward_authority import PENDING_FORWARD_PURPOSE as PENDING_FORWARD_PURPOSE
+from .pending_forward_authority import PENDING_FORWARD_SCOPE as PENDING_FORWARD_SCOPE
+from .real_forward_phase_records import real_phase_state
 
 
 def _summary(identity, approval):
@@ -26,6 +31,7 @@ def _summary(identity, approval):
             "account_authorized": True, "data_authorized": False, "data_authorization": None,
             "schedule_enabled": False, "actual_forward": False, "simulated_tracking": False,
             "sessions": 0, "as_of_session": None, "accounts": accounts, "relative_to": relative,
+            "next_phase": None, "next_day": None, "last_complete_digest": None, "opening_digest": None,
             "next_action": "Independent Data authorization, real session evidence and activation are required."}
 
 
@@ -62,11 +68,52 @@ def verified_pending_forward_account(roots, release_id, candidate_id, *, receipt
         return identity, approval
 
 
+def _phase_assertions(state, approval, grants):
+    """Only derive assertions from the authenticated stored state, not market readiness."""
+    checked = real_phase_state(state)
+    opening = checked["opening"]
+    result = {"next_phase": None, "next_day": None, "last_complete_digest": checked["last_complete_digest"],
+              "opening_digest": opening["digest"] if opening is not None else None}
+    record = grants.get(FORWARD_DATA_PURPOSE)
+    if record is None:
+        return result
+    phase = "closing" if opening is not None else "opening"
+    now = datetime.now(UTC)
+    scope = record["scope"]
+    try:
+        day, _, _ = checked_phase_state(checked, scope, approval, record["source"], record["grant"], phase, now=now)
+    except ValueError:
+        # An expired activation, missing archive etc. does not make the
+        # authenticated prior records unreadable or permit skipping a day.
+        return result
+    today = now.astimezone(observed_signal_cutoff(day, scope["clock"]).tzinfo).date().isoformat()
+    if (day < today
+            or checked["last_complete_day"] is not None and checked["last_complete_day"] > today
+            or opening is not None and opening["day"] > today):
+        return result
+    return {**result, "next_phase": phase, "next_day": day}
+
+
 def report_pending_forward_account(roots, release_id, candidate_id, *, receipt_id, account_id):
-    identity, approval = verified_pending_forward_account(
-        roots, release_id, candidate_id, receipt_id=receipt_id, account_id=account_id,
-    )
-    return _summary(identity, approval)
+    pending_account_id(account_id)
+    with open_real_forward_release(roots, release_id, candidate_id, receipt_id) as (release, bundle, report, checkpoint):
+        identity = pending_account_identity(roots, release, bundle, report, account_id)
+        ledger = ShadowLedger.for_pending_forward_account(roots.data, identity)
+        approval, state, grants = ledger.real_forward_phase_authority(roots, checkpoint=checkpoint)
+        result = _summary(identity, approval)
+        if state["activation"] is not None:
+            rows = [row["snapshot"] for row in state["rows"]]
+            accounts, relative = project_accounts(identity, rows)
+            cursor = _phase_assertions(state, approval, grants)
+            result.update(status="real_simulation_activated", activation=state["activation"],
+                          sessions=len(rows), as_of_session=rows[-1]["date"] if rows else None,
+                          accounts=accounts, relative_to=relative, simulated_tracking=True,
+                          actual_forward=bool(state["openings"]), opening_pending_close=state["opening"],
+                          next_action=("The phase assertions are not readiness; execution requires current independent source custody."
+                                       if cursor["next_phase"] else
+                                       "No current phase assertion; inspect account authority without skipping a day."),
+                          **cursor)
+        return result
 
 
 def revoke_pending_forward_account(roots, release_id, candidate_id, *, receipt_id, account_id, revoked_by, confirm):

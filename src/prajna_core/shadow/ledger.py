@@ -17,8 +17,11 @@ from threading import get_ident
 from zoneinfo import ZoneInfo
 
 from prajna_core.adapters.observed_replay import IncompleteClosingValuation
-from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
+from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text, text
+from prajna_core.data.etf_forward_day_availability import ForwardPhaseAvailability, checked_facts
+from prajna_core.data.etf_forward_phase_state import checked_phase_state
 from prajna_core.data.etf_portfolio import run_shadow_forward_closing, run_shadow_forward_opening
+from prajna_core.data.etf_real_forward_source import open_verified_real_forward_source_lease
 from prajna_core.data.etf_synthetic_phase_data import open_synthetic_phase_data_lease
 from prajna_core.data.etf_synthetic_phase_source import (
     SyntheticClosingUnavailable,
@@ -27,9 +30,11 @@ from prajna_core.data.etf_synthetic_phase_source import (
     require_live_synthetic_phase_source_checkpoint,
 )
 from prajna_core.governance import named_validation
+from prajna_core.market.pit import observed_signal_cutoff, session_cutoff
 from prajna_core.workspace.storage import open_existing_directory
 
 from .forward_drill_identity import forward_drill_identity
+from .forward_release import open_real_forward_economic_release, open_real_forward_release
 from .ledger_path import shadow_ledger_path
 from .ledger_schema import (
     forward_drill_phase_activated,
@@ -39,10 +44,26 @@ from .ledger_schema import (
 from .named_daily import project_accounts
 from .named_release import open_shadow_release_lease, restore_shadow_package
 from .pending_forward_authority import (
+    FORWARD_DATA_PURPOSE,
+    WARMUP_DATA_PURPOSE,
+    check_pending_account_approval,
     check_pending_data_grant_context,
+    check_pending_data_grant_record,
     check_pending_opening_context,
+    pending_account_id,
+    pending_account_identity,
     register_pending_data_grant_stage,
     register_pending_opening_stage,
+)
+from .real_forward_economics import real_forward_closing_economics, real_forward_opening_economics
+from .real_forward_phase_records import (
+    build_real_activation,
+    build_real_closing_record,
+    build_real_opening_record,
+    check_real_activation,
+    read_real_phase_records,
+    real_phase_state,
+    real_session_row,
 )
 from .synthetic_phase_read_storage import (
     read_bound_drill_phase_activated,
@@ -127,7 +148,7 @@ class ShadowLedger:
             "strategy_id": "retirement", "account_id": account_id, "mode": "forward",
             "data_kind": "real", "scope": "named_real_pending_forward_account_v1",
         })
-        with ledger._exclusive_account_storage(create=False, label="pending real forward") as (db, _):
+        with ledger._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, _):
             row = db.execute("SELECT fingerprint,payload FROM pending_forward_identity").fetchone()
             if row is None:
                 raise ValueError("Missing pending forward account identity")
@@ -193,6 +214,10 @@ class ShadowLedger:
 
     @contextmanager
     def open(self, *, initialize=True):
+        if self._pending_real:
+            raise ValueError("Real pending account raw connection is unavailable; use the checked account opening owner")
+        if getattr(self, "_delayed", False):
+            raise ValueError("Delayed account raw connection is unavailable; use the checked account opening owner")
         created = False
         if self._forward_drill and initialize and not self.path.exists():
             # Only an atomically new independent file can receive the new schema.
@@ -234,7 +259,7 @@ class ShadowLedger:
         db.execute("PRAGMA busy_timeout=0")
 
     def _begin_pending_forward_write(self, db):
-        if not self._pending_real or db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+        if not (self._pending_real or getattr(self, "_delayed", False)) or db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise ValueError("Pending real forward publication requires DELETE journal mode")
         db.execute("BEGIN EXCLUSIVE")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
@@ -242,10 +267,13 @@ class ShadowLedger:
         db.execute("PRAGMA busy_timeout=0")
 
     @contextmanager
-    def _exclusive_account_storage(self, *, create, label, staged=False):
-        """Bind the private ledger file and verify its full schema under exclusive lock."""
-        if not (self._forward_drill or self._pending_real):
+    def _exclusive_account_storage(self, *, create, label, staged=False, read_only=False):
+        """Bind private storage; only the private real owner may open its connection."""
+        pending_storage = self._pending_real or getattr(self, "_delayed", False)
+        if not (self._forward_drill or pending_storage):
             raise ValueError("Expected an independent bound named account")
+        if read_only and (not pending_storage or create or staged):
+            raise ValueError("Read-only real account inspection cannot create or stage storage")
         directory = open_existing_directory(self.path.parent)
         handle = None
         try:
@@ -263,7 +291,7 @@ class ShadowLedger:
             # Open only a direct owner-managed file, relative to the locked
             # directory. An absent file is reserved atomically, not recreated
             # by an unbound SQLite pathname open.
-            flags = os.O_RDWR | os.O_NOFOLLOW
+            flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_NOFOLLOW
             created = False
             try:
                 try:
@@ -298,19 +326,30 @@ class ShadowLedger:
                     os.close(actual)
 
             current()
-            # Use SQLite mode=rw on the already reserved, checked physical
-            # path. Existing schema is not repaired by opening it.
-            with self.open(initialize=False) as db, (nullcontext() if staged else db):
+            # Real account connections never cross the public open() API.
+            # This private owner context has already bound the physical file.
+            mode = "ro" if read_only else "rw"
+            connection = (closing(sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True, timeout=30))
+                          if pending_storage else self.open(initialize=False))
+            with connection as db, (nullcontext() if staged else db):
+                if pending_storage:
+                    db.execute("PRAGMA recursive_triggers=ON")
+                if read_only:
+                    db.execute("PRAGMA query_only=ON")
                 current()
-                recover_empty_pending = (self._pending_real and create and not created
+                recover_empty_pending = (pending_storage and create and not created
                                          and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                                          and db.execute("PRAGMA quick_check").fetchall() == [("ok",)])
                 if created or recover_empty_pending:
-                    if self._pending_real and db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                    if pending_storage and db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
                         raise ValueError("Pending real forward publication requires DELETE journal mode")
                     self._initialize_schema(db)
                 if self._forward_drill:
                     self._begin_forward_drill_write(db)
+                elif read_only:
+                    if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                        raise ValueError("Pending real forward inspection requires DELETE journal mode")
+                    db.execute("BEGIN")
                 else:
                     self._begin_pending_forward_write(db)
                 current()
@@ -389,12 +428,12 @@ class ShadowLedger:
         identity_row = db.execute("SELECT fingerprint,payload FROM pending_forward_identity").fetchone()
         approval_row = db.execute("SELECT fingerprint,payload FROM pending_forward_approval").fetchone()
         revoked_row = db.execute("SELECT fingerprint,payload FROM pending_forward_revocation").fetchone()
-        if db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone():
-            raise ValueError("Pending forward account cannot have economic sessions")
         if identity_row is None and approval_row is None and revoked_row is None and allow_empty:
             if (db.execute("SELECT 1 FROM pending_forward_data_grants LIMIT 1").fetchone()
-                    or db.execute("SELECT 1 FROM pending_forward_data_revoked LIMIT 1").fetchone()):
-                raise ValueError("Incomplete pending forward account has Data grant records")
+                    or db.execute("SELECT 1 FROM pending_forward_data_revoked LIMIT 1").fetchone()
+                    or any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in
+                           ("real_forward_activation", "real_forward_openings", "real_forward_closings", "sessions"))):
+                raise ValueError("Incomplete pending forward account has Data or phase records")
             return None, None
         if identity_row != (digest(self.identity), canonical_json(self.identity)) or approval_row is None:
             raise ValueError("Missing or mismatched pending forward account identity or approval")
@@ -405,6 +444,7 @@ class ShadowLedger:
         if revoked_row and (not isinstance(revoked, dict) or revoked_row != (
                 digest([self.identity, approval, revoked]), canonical_json(revoked))):
             raise ValueError("Invalid pending forward account revocation binding")
+        read_real_phase_records(db, self.identity, approval)
         return approval, revoked
 
     def record_pending_forward_opening(self, request):
@@ -420,6 +460,8 @@ class ShadowLedger:
         with self._exclusive_account_storage(create=True, label="pending real forward", staged=True) as (
                 db, current, directory, handle):
             approval, revoked = self._pending_authority(db, allow_empty=True)
+            if db.execute("SELECT 1 FROM real_forward_activation").fetchone():
+                raise ValueError("Real account is already activated; use account report")
             if revoked is not None:
                 raise ValueError("Pending forward account approval is revoked")
             if approval is None:
@@ -439,7 +481,7 @@ class ShadowLedger:
     def pending_forward_authority(self, *, checkpoint):
         if not self._pending_real:
             raise ValueError("Expected a separate pending real forward account")
-        with self._exclusive_account_storage(create=False, label="pending real forward") as (db, current):
+        with self._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, current):
             approval, revoked = self._pending_authority(db)
             if revoked is not None:
                 raise ValueError("Pending forward account approval is revoked")
@@ -516,7 +558,7 @@ class ShadowLedger:
     def pending_forward_data_authority(self, purpose, authorization_id, *, checkpoint):
         if not self._pending_real:
             raise ValueError("Expected exact pending real account for independent Data grant")
-        with self._exclusive_account_storage(create=False, label="pending real forward") as (db, current):
+        with self._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, current):
             approval, account_revocation = self._pending_authority(db)
             if account_revocation is not None:
                 raise ValueError("Pending forward account approval is revoked")
@@ -526,6 +568,32 @@ class ShadowLedger:
             current()
             checkpoint(approval, record)
         return approval, record
+
+    def real_forward_phase_authority(self, roots, *, checkpoint):
+        """Read actual bound real phase records and current approved sources, never market bodies."""
+        if not self._pending_real:
+            raise ValueError("Expected the separate real forward account")
+        with self._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, current):
+            approval, revoked = self._pending_authority(db)
+            if revoked is not None:
+                raise ValueError("Pending forward account approval is revoked")
+            state = read_real_phase_records(db, self.identity, approval)
+            check_pending_account_approval(roots, self.identity, approval)
+            grants = {}
+            activation = state["activation"]
+            if activation is not None:
+                for purpose, prefix in ((WARMUP_DATA_PURPOSE, "history"), (FORWARD_DATA_PURPOSE, "forward")):
+                    record, retired = self._real_data_record(db, approval, purpose, activation[f"{prefix}_authorization_id"])
+                    check_pending_data_grant_record(roots, self.identity, approval, record)
+                    if (retired is not None or digest(record["grant"]) != activation[f"{prefix}_grant_digest"]
+                            or digest(record["source"]) != activation[f"{prefix}_source_digest"]):
+                        raise ValueError("Real activation has revoked or mismatched data grant")
+                    grants[purpose] = record
+                check_real_activation(self.identity, approval, grants[WARMUP_DATA_PURPOSE],
+                                      grants[FORWARD_DATA_PURPOSE], activation)
+            current()
+            checkpoint()
+            return approval, state, grants
 
     def revoke_pending_forward_data_grant(self, purpose, authorization_id, request, *, checkpoint):
         if not self._pending_real:
@@ -987,6 +1055,18 @@ class ShadowLedger:
         prior = digest(self.identity)
         if not self.path.exists():
             return result, prior
+        if self._pending_real:
+            # Never treat an old/partial real pending schema as a valid
+            # empty or activated ledger. The exact physical schema and the
+            # immutable phase/complete-day chain are checked together.
+            with self._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, current):
+                self._pending_authority(db)
+                if db.execute("SELECT 1 FROM real_forward_activation").fetchone():
+                    raise ValueError("Activated real account requires the verified current account report")
+                current()
+                # An empty pending ledger is not proof of live account
+                # authority. The public report uses the actual A/Data lease.
+                return [], prior
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
             if self._forward_drill:
                 require_forward_drill_schema(db)
@@ -1889,3 +1969,317 @@ def revoke_synthetic_phase_data_grant(roots, release_id, candidate_id, *, accoun
             "revoked_at": datetime.now(UTC).isoformat(), "actual_forward": False,
         }
         return _stage(stack, ledger, "revoke", current, record, ())
+
+
+def _real_account_current(roots, ledger, db, identifiers):
+    """Only the real account owner reads both independent current grants in its transaction."""
+    approval, revoked = ledger._pending_authority(db)
+    check_pending_account_approval(roots, ledger.identity, approval)
+    if revoked is not None:
+        raise ValueError("Real forward account approval is revoked")
+    grants = {}
+    for purpose, identifier in identifiers.items():
+        record, retired = ledger._real_data_record(db, approval, purpose, identifier)
+        if retired is not None:
+            raise ValueError("Independent real phase Data grant is revoked")
+        check_pending_data_grant_record(roots, ledger.identity, approval, record)
+        grants[purpose] = record
+    state = read_real_phase_records(db, ledger.identity, approval)
+    activation = state["activation"]
+    if activation is not None:
+        if datetime.fromisoformat(activation["expires_at"]) <= datetime.now(UTC):
+            raise ValueError("Real forward activation expired")
+        for purpose, prefix in ((WARMUP_DATA_PURPOSE, "history"), (FORWARD_DATA_PURPOSE, "forward")):
+            record = grants[purpose]
+            if (record["grant"]["data_authorization_id"] != activation[f"{prefix}_authorization_id"]
+                    or digest(record["grant"]) != activation[f"{prefix}_grant_digest"]
+                    or digest(record["source"]) != activation[f"{prefix}_source_digest"]):
+                raise ValueError("Real phase requires the exact original activation Data grants")
+        check_real_activation(ledger.identity, approval, grants[WARMUP_DATA_PURPOSE], grants[FORWARD_DATA_PURPOSE], activation)
+    return approval, state, grants
+
+
+@contextmanager
+def _real_phase_transaction(roots, release_id, candidate_id, *, receipt_id, account_id, identifiers, phase=None, day=None):
+    """Actual A -> history -> forward -> account, with owner-held sole final commit.
+
+    This is a private implementation of fixed public business requests, not a
+    registration API or caller-controlled connection/finalizer.
+    """
+    pending_account_id(account_id)
+    stage = None
+    checks = []
+    committed = False
+    owner_thread = get_ident()
+    started = datetime.now(UTC)
+
+    def commit_account():
+        nonlocal committed
+        if committed or stage is None or get_ident() != owner_thread:
+            raise ValueError("No actual live real phase staged account")
+        ledger, db, storage_check, expected, selected = stage
+        if not db.in_transaction:
+            raise ValueError("Real phase lost its actual staged account transaction")
+        storage_check()
+        if _real_account_current(roots, ledger, db, selected) != expected:
+            raise ValueError("Real phase account/authority changed before publication")
+        storage_check()
+        if phase is not None:
+            _check_real_phase_time(day, phase, ledger.identity["clock"], started)
+        db.commit()
+        committed = True
+
+    def finalize():
+        if stage is None or len(checks) != 2 or get_ident() != owner_thread:
+            raise ValueError("Real phase finalizer has no actual source/account custody")
+        checks[0]()
+        checks[1].finalize()
+
+    with ExitStack() as held:
+        with open_real_forward_economic_release(
+                roots, release_id, candidate_id, receipt_id, finalize=finalize) as (release, bundle, report, a_check):
+            identity = pending_account_identity(roots, release, bundle, report, account_id)
+            ledger = ShadowLedger.for_pending_forward_account(roots.data, identity)
+            with ledger._exclusive_account_storage(create=False, label="pending real forward", read_only=True) as (db, current):
+                if identifiers is None:
+                    approval, revoked = ledger._pending_authority(db)
+                    saved = read_real_phase_records(db, identity, approval)["activation"]
+                    if revoked is not None or saved is None:
+                        raise ValueError("Real forward phase requires current explicit activation")
+                    identifiers = {WARMUP_DATA_PURPOSE: saved["history_authorization_id"],
+                                   FORWARD_DATA_PURPOSE: saved["forward_authorization_id"]}
+                prior = _real_account_current(roots, ledger, db, identifiers)
+                current()
+            approval, _, grants = prior
+            sources = {}
+            for purpose in (WARMUP_DATA_PURPOSE, FORWARD_DATA_PURPOSE):
+                record = grants[purpose]
+                # Both actual source contexts remain held until A's finalizer.
+                scope, source, checkpoint = held.enter_context(open_verified_real_forward_source_lease(
+                    roots, identity, approval, purpose=purpose, source_reference_digest=digest(record["source"]),
+                    finalize=commit_account if purpose == FORWARD_DATA_PURPOSE else None))
+                if (scope, source) != (record["scope"], record["source"]):
+                    raise ValueError("Real phase actual independent source differs from stored grant")
+                checks.append(checkpoint)
+                sources[purpose] = (scope, source, checkpoint)
+            db, storage_check, _, _ = held.enter_context(ledger._exclusive_account_storage(
+                create=False, label="pending real forward", staged=True))
+            current = _real_account_current(roots, ledger, db, identifiers)
+            if current != prior:
+                raise ValueError("Real phase account changed while acquiring source/account custody")
+            a_check()
+            for check in checks:
+                check()
+            yield ledger, db, current, sources, (release, bundle, report, a_check)
+            expected = _real_account_current(roots, ledger, db, identifiers)
+            stage = (ledger, db, storage_check, expected, identifiers)
+        if not committed:
+            raise ValueError("Real phase write was not finalized")
+
+
+def activate_real_forward_account(roots, release_id, candidate_id, *, receipt_id, account_id,
+                                  history_authorization_id, forward_authorization_id,
+                                  activation_id, approved_by, expires_at, confirm):
+    """Explicit activation of an already approved real-shaped account; no market body or economic day."""
+    if confirm is not True:
+        raise ValueError("Explicit independent real forward activation confirmation required")
+    request = {"activation_id": text(activation_id, "activation ID"),
+               "approved_by": text(approved_by, "activation approver"), "expires_at": expires_at}
+    identifiers = {WARMUP_DATA_PURPOSE: text(history_authorization_id, "history authorization"),
+                   FORWARD_DATA_PURPOSE: text(forward_authorization_id, "forward authorization")}
+    with _real_phase_transaction(roots, release_id, candidate_id, receipt_id=receipt_id, account_id=account_id,
+                                 identifiers=identifiers) as (ledger, db, current, _, _):
+        approval, state, grants = current
+        existing = state["activation"]
+        if existing is not None:
+            if {key: existing[key] for key in request} != request:
+                raise ValueError("Real forward activation already has an immutable different approval")
+            return existing
+        activation = build_real_activation(ledger.identity, approval, grants[WARMUP_DATA_PURPOSE],
+                                           grants[FORWARD_DATA_PURPOSE], request, now=datetime.now(UTC))
+        db.execute("INSERT INTO real_forward_activation VALUES (1,?,?)",
+                   (digest([ledger.identity, approval, activation]), canonical_json(activation)))
+        return activation
+
+
+class _AlreadyRealPhaseCommitted(ValueError):
+    pass
+
+
+def _check_real_phase_time(day, phase, clock, started):
+    cutoff = session_cutoff(day, opening=True) if phase == "opening" else observed_signal_cutoff(day, clock)
+    now = datetime.now(UTC)
+    if now < started or now < cutoff or now.astimezone(cutoff.tzinfo).date().isoformat() != day:
+        raise ValueError("Real phase cannot run before cutoff, after its local date, or on clock regression")
+    return now
+
+
+def _real_phase_existing(state, phase, day, reference):
+    if phase == "opening":
+        record = state["openings"].get(day)
+        if record is not None and record["prior_complete_digest"] != reference:
+            raise ValueError("Real opening request differs from existing immutable prior head")
+    else:
+        record = state["closings"].get(day)
+        if record is not None and record["opening_digest"] != reference:
+            raise ValueError("Real closing request differs from existing immutable opening")
+    return record
+
+
+def _recover_real_phase(roots, release_id, candidate_id, receipt_id, account_id, phase, day, reference):
+    """Read exact stored phase only, with both current source permissions; no market body."""
+    with open_real_forward_release(roots, release_id, candidate_id, receipt_id) as (release, bundle, report, a_check), ExitStack() as sources:
+        identity = pending_account_identity(roots, release, bundle, report, account_id)
+        ledger = ShadowLedger.for_pending_forward_account(roots.data, identity)
+        approval, state, grants = ledger.real_forward_phase_authority(roots, checkpoint=a_check)
+        existing = _real_phase_existing(state, phase, day, reference)
+        if existing is None:
+            return None
+        checks = []
+        for purpose in (WARMUP_DATA_PURPOSE, FORWARD_DATA_PURPOSE):
+            record = grants[purpose]
+            scope, source, checkpoint = sources.enter_context(open_verified_real_forward_source_lease(
+                roots, identity, approval, purpose=purpose, source_reference_digest=digest(record["source"])))
+            if (scope, source) != (record["scope"], record["source"]):
+                raise ValueError("Real phase recovery source differs")
+            checks.append(checkpoint)
+        for check in checks:
+            check()
+        if ledger.real_forward_phase_authority(roots, checkpoint=a_check) != (approval, state, grants):
+            raise ValueError("Real phase changed during recovery")
+        return existing
+
+
+def _phase_facts(scope, source, days, raw, calendar, day, now, *, phase=None, historical=False):
+    found, missing, late = checked_facts(scope, source, days, raw, calendar=calendar,
+                                         checked_at=now, use_day=day, phase=phase, historical=historical)
+    if missing or late:
+        raise ValueError("Real phase contains missing or late original-cutoff observations")
+    return tuple(fact for _, fact in sorted(found.items()))
+
+
+def _real_valuation_archive(state):
+    archive = {}
+    for day in sorted(state["closings"]):
+        values = state["closings"][day]["valuation_archive"]
+        if values is not None:
+            if set(archive).intersection(values):
+                raise ValueError("Real market valuation archive overlaps a sealed previous day")
+            archive.update(values)
+    return archive or None
+
+
+def _real_phase_advance(roots, release_id, candidate_id, *, receipt_id, account_id, phase, day, reference):
+    existing = _recover_real_phase(roots, release_id, candidate_id, receipt_id, account_id, phase, day, reference)
+    if existing is not None:
+        return existing
+    try:
+        with _real_phase_transaction(roots, release_id, candidate_id, receipt_id=receipt_id, account_id=account_id,
+                                     identifiers=None, phase=phase, day=day) as (ledger, db, current, sources, a):
+            approval, state, grants = current
+            if _real_phase_existing(state, phase, day, reference) is not None:
+                raise _AlreadyRealPhaseCommitted("Another real phase committed")
+            activation = state["activation"]
+            checked = real_phase_state(state)
+            scope, source, forward_check = sources[FORWARD_DATA_PURPOSE]
+            history_scope, history_source, history_check = sources[WARMUP_DATA_PURPOSE]
+            forward_grant = grants[FORWARD_DATA_PURPOSE]["grant"]
+            history_grant = grants[WARMUP_DATA_PURPOSE]["grant"]
+            started = datetime.now(UTC)
+            now = _check_real_phase_time(day, phase, scope["clock"], started)
+            expected, history_tail, _ = checked_phase_state(
+                checked, scope, approval, source, forward_grant, phase, now=now)
+            if day != expected or (phase == "opening" and reference != state["head"]
+                                   or phase == "closing" and reference != digest(state["opening"])):
+                raise ValueError("Real phase differs from the next calendar day and exact recorded head/opening")
+            calendar = tuple(source["calendar"])
+            raw = forward_check.phase_facts(day, phase)
+            now = _check_real_phase_time(day, phase, scope["clock"], started)
+            facts = _phase_facts(scope, source, (day,), raw, calendar, day, now, phase=phase)
+            history, history_raw = (), None
+            if phase == "closing" and not state["rows"]:
+                history_raw = history_check.warmup_tail_facts(history_tail) if history_tail else {}
+                now = _check_real_phase_time(day, phase, scope["clock"], started)
+                history = _phase_facts(history_scope, history_source, history_tail, history_raw,
+                                       calendar, day, now, historical=True)
+            availability = ForwardPhaseAvailability(
+                day, phase, "ready", "verified_phase_inputs", "当前已核实际阶段事实",
+                scope_digest=digest(scope), calendar_digest=source["calendar_digest"], calendar=calendar,
+                facts=facts, warmup=history, data_authorization_id=forward_grant["data_authorization_id"],
+                historical_authorization_id=history_grant["data_authorization_id"] if phase == "closing" else None,
+                source_version=source["source_version"],
+                historical_source_version=history_source["source_version"] if phase == "closing" else None,
+                activation_digest=digest(activation), last_complete_digest=state["head"],
+                opening_digest=digest(state["opening"]) if phase == "closing" else None, ready=True)
+            prefix = [row["snapshot"] for row in state["rows"]]
+            resume_state = state["closings"][state["rows"][-1]["date"]]["resume_state"] if prefix else None
+            valuation = _real_valuation_archive(state)
+            _, bundle, _, a_check = a
+            package, restored = named_validation.restore_named_forward_package(roots, release_id, candidate_id)
+            if restored != bundle:
+                raise ValueError("Real phase package changed from admitted bundle")
+
+            def current_check():
+                a_check()
+                history_check()
+                forward_check()
+                _check_real_phase_time(day, phase, scope["clock"], started)
+                if _real_account_current(roots, ledger, db, {
+                        WARMUP_DATA_PURPOSE: history_grant["data_authorization_id"],
+                        FORWARD_DATA_PURPOSE: forward_grant["data_authorization_id"]}) != current:
+                    raise ValueError("Real phase account changed during computation")
+
+            options = dict(phase=availability, history=history, expected_prefix=prefix, resume_state=resume_state,
+                           valuation_archive=valuation, checkpoint=current_check)
+            if phase == "opening":
+                economy = real_forward_opening_economics(ledger.identity, package, bundle["parameters"], **options)
+                record = build_real_opening_record(activation, day, state["head"], raw, economy)
+                table = "real_forward_openings"
+            else:
+                opening = state["opening"]
+                opening_facts = _phase_facts(scope, source, (day,), opening["facts"], calendar, day, now, phase="opening")
+                result = real_forward_closing_economics(ledger.identity, package, bundle["parameters"],
+                                                        opening=opening, opening_facts=opening_facts, **options)
+                continuation = result.pop("resume_state")
+                valuation_update = result.pop("valuation_archive")
+                archive = dict(opening["facts"])
+                for key, fact in raw.items():
+                    if key in archive and archive[key]["value"] != fact["value"]:
+                        raise ValueError("Real opening/closing share-event evidence conflicts")
+                    archive.setdefault(key, fact)
+                project_accounts(ledger.identity, [*prefix, result])
+                if any(book["equity"]["nav"] is None for book in result["accounts"].values()):
+                    raise ValueError("Missing real closing valuation; keep immutable opening")
+                record = build_real_closing_record(activation, opening, raw, archive, result, continuation,
+                                                  history_archive=history_raw, valuation_archive=valuation_update)
+                table = "real_forward_closings"
+            current_check()
+            db.execute(f"INSERT INTO {table} VALUES (?,?,?)",
+                       (day, digest([ledger.identity, approval, record]), canonical_json(record)))
+            if phase == "closing":
+                row = real_session_row(activation, record)
+                prior = state["head"] if state["head"] is not None else digest(ledger.identity)
+                db.execute("INSERT INTO sessions VALUES (?,?,?)", (day, digest([prior, row]), canonical_json(row)))
+            return record
+    except _AlreadyRealPhaseCommitted:
+        recovered = _recover_real_phase(roots, release_id, candidate_id, receipt_id, account_id, phase, day, reference)
+        if recovered is None:
+            raise ValueError("Real phase concurrent commit could not be recovered") from None
+        return recovered
+
+
+def advance_real_forward_opening(roots, release_id, candidate_id, *, receipt_id, account_id, expected_day, expected_prior_head):
+    """Only the internally checked next real opening or exact immutable stored phase."""
+    session(expected_day, "asserted real opening day")
+    if expected_prior_head is not None:
+        sha256_text(expected_prior_head, "asserted prior complete head")
+    return _real_phase_advance(roots, release_id, candidate_id, receipt_id=receipt_id, account_id=account_id,
+                                phase="opening", day=expected_day, reference=expected_prior_head)
+
+
+def advance_real_forward_closing(roots, release_id, candidate_id, *, receipt_id, account_id, expected_day, opening_record_digest):
+    """Only the exact current real close or readback of the already committed same opening."""
+    session(expected_day, "asserted real closing day")
+    sha256_text(opening_record_digest, "asserted immutable opening digest")
+    return _real_phase_advance(roots, release_id, candidate_id, receipt_id=receipt_id, account_id=account_id,
+                                phase="closing", day=expected_day, reference=opening_record_digest)

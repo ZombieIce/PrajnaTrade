@@ -344,7 +344,7 @@ def test_pending_commit_waits_before_final_approval_check(mock_lease, monkeypatc
     original = opening(s)
     reached_writer = Event()
     path = next((s.workspace.data / "shadow_named_forward_accounts").rglob("shadow.sqlite"))
-    original_open = ShadowLedger.open
+    original_begin = ShadowLedger._begin_pending_forward_write
     now = datetime.now(UTC)
     clock = [now]
 
@@ -353,15 +353,13 @@ def test_pending_commit_waits_before_final_approval_check(mock_lease, monkeypatc
         def now(cls, tz=None):
             return clock[0].astimezone(tz)
 
-    @contextmanager
-    def observed_open(self, **kwargs):
+    def observed_begin(self, db):
         reached_writer.set()
-        with original_open(self, **kwargs) as db:
-            yield db
+        return original_begin(self, db)
 
     monkeypatch.setattr(pending_forward_authority, "datetime", FixtureClock)
     monkeypatch.setattr(named_account_state, "datetime", FixtureClock)
-    monkeypatch.setattr(ShadowLedger, "open", observed_open)
+    monkeypatch.setattr(ShadowLedger, "_begin_pending_forward_write", observed_begin)
     baseline = s.calls
     with ThreadPoolExecutor(max_workers=1) as worker, closing(sqlite3.connect(path)) as reader:
         reader.execute("BEGIN")

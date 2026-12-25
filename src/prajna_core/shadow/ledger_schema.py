@@ -32,12 +32,30 @@ def initialize_shadow_ledger_schema(db, *, pending_real, rehearsal_controls, nam
                 CREATE TABLE IF NOT EXISTS pending_forward_data_revoked (
                     authorization_id TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS real_forward_activation (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS real_forward_openings (
+                    day TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS real_forward_closings (
+                    day TEXT PRIMARY KEY NOT NULL, fingerprint TEXT NOT NULL, payload TEXT NOT NULL
+                );
                 CREATE TRIGGER IF NOT EXISTS no_pending_session_insert BEFORE INSERT ON sessions
+                WHEN NOT EXISTS (SELECT 1 FROM real_forward_activation)
+                    OR NOT EXISTS (SELECT 1 FROM real_forward_closings WHERE day=NEW.day)
                 BEGIN SELECT RAISE(ABORT, 'Pending account cannot execute a session'); END;
+                CREATE TRIGGER IF NOT EXISTS no_unactivated_real_opening BEFORE INSERT ON real_forward_openings
+                WHEN NOT EXISTS (SELECT 1 FROM real_forward_activation)
+                BEGIN SELECT RAISE(ABORT, 'Real opening requires activation'); END;
+                CREATE TRIGGER IF NOT EXISTS no_unopened_real_closing BEFORE INSERT ON real_forward_closings
+                WHEN NOT EXISTS (SELECT 1 FROM real_forward_openings WHERE day=NEW.day)
+                BEGIN SELECT RAISE(ABORT, 'Real closing requires opening'); END;
                 """
             trigger_sql = []
             for table in ("pending_forward_identity", "pending_forward_approval", "pending_forward_revocation",
-                          "pending_forward_data_grants", "pending_forward_data_revoked"):
+                          "pending_forward_data_grants", "pending_forward_data_revoked",
+                          "real_forward_activation", "real_forward_openings", "real_forward_closings"):
                 trigger_sql.append(f"""CREATE TRIGGER IF NOT EXISTS no_{table}_rewrite BEFORE UPDATE ON {table}
                     BEGIN SELECT RAISE(ABORT, 'Immutable pending forward authority'); END;
                     CREATE TRIGGER IF NOT EXISTS no_{table}_erase BEFORE DELETE ON {table}
