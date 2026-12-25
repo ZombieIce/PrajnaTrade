@@ -35,7 +35,11 @@ from prajna_core.data.etf_evidence_refs import (
     require_current_evidence,
 )
 from prajna_core.data.etf_field_evidence import PERSONAL_ARCHIVE
-from prajna_core.data.etf_handoff import publish_frozen_subset_reference, read_field_handoff_headers
+from prajna_core.data.etf_handoff import (
+    publish_frozen_subset_reference,
+    publish_frozen_subset_reference_locked,
+    read_field_handoff_headers,
+)
 from prajna_core.data.etf_research_builds import (
     assess_native_etf_facts,
     materialize_native_etf_cells,
@@ -103,6 +107,7 @@ class _DatasetIntake:
     dates: DateRange
     data_kind: str = "real"
     fixture_recipe: str | None = None
+    independent_history: dict | None = None
 
     def origin(self):
         return {"schema": PERSONAL_DATASET_ORIGIN, "owner": self.owner, "lake": list(self.lake),
@@ -203,6 +208,10 @@ def _require_named_source_rights(request, run=None):
 def _check_named_intake(request):
     _require_named_source_rights(request)
     shared_native_cycle_records(market_lake(request.roots.data))
+    if request.independent_history is None and any(
+            row["name"] == request.name and row.get("independent_history") is not None
+            for _, row in _source_rows(request)):
+        raise DatasetIntakeError("Independent ETF dataset name requires its original confirmation")
 
 
 def verify_named_dataset_intake(request):
@@ -459,6 +468,8 @@ def _verify_source(request, version):
         "calendar_sha256": stored["calendar_sha256"],
         "source_deadline": deadline.isoformat() if deadline is not None else None,
     }
+    if request.independent_history is not None:
+        body["independent_history"] = request.independent_history
     return _PinnedSource(request, digest(body), body, stored, headers, receipts, deadline)
 
 
@@ -510,6 +521,16 @@ class _PinnedSource:
         # Withdrawal of a physical source shard applies to every alias or
         # replacement that still depends on that shard.
         _require_named_source_rights(self.request, self.run)
+        binding = self.request.independent_history
+        if binding is not None:
+            if not isinstance(binding, dict):
+                raise DatasetIntakeError("Invalid independent ETF history binding")
+            parent_key = sha256_text(binding.get("parent_source_id"), "independent ETF parent source")
+            parent = json.loads(read_local_packet(_source_path(self.request, parent_key), "ETF parent source", limit=16384))
+            if (digest(parent) != parent_key or parent.get("owner") != self.request.owner
+                    or parent.get("source_version_id") != binding.get("parent_version_id")
+                    or parent.get("independent_history") is not None):
+                raise DatasetIntakeError("Independent ETF parent source changed")
 
     def checkpoint(self):
         self.check_rights()
@@ -565,7 +586,7 @@ def _source_rows(anchor, *, key=None):
         yield source_key, row
 
 
-def _load_source(roots, name, *, version=None, key=None, withdrawn=False):
+def _load_source(roots, name, *, version=None, key=None, withdrawn=False, confirming=None):
     # Verify private ownership and the origin anchor before enumerating names.
     anchor = _checked_anchor(roots, name)
     owner = anchor.owner
@@ -577,10 +598,14 @@ def _load_source(roots, name, *, version=None, key=None, withdrawn=False):
         raise DatasetIntakeError(_NO_DATASET)
     key, row = matches[0]
     request = _DatasetIntake(roots, name, owner, anchor.lake, tuple(selected_etf_symbols(row["symbols"])),
-                             DateRange(**row["interval"]), anchor.data_kind, anchor.fixture_recipe)
+                             DateRange(**row["interval"]), anchor.data_kind, anchor.fixture_recipe,
+                             row.get("independent_history"))
     source = _verify_source(request, sha256_text(row["source_version_id"], "ETF source version"))
     if source.key != key or source.body != row:
         raise DatasetIntakeError("The original ETF dataset source changed")
+    if not withdrawn and source.request.independent_history is not None:
+        lake = market_lake(roots.data)
+        _verified_independent_schedule(source, shared_native_cycle_records(lake, confirming=confirming), daily_records(lake))
     if not withdrawn:
         source.checkpoint()
     return source
@@ -614,6 +639,10 @@ def _assessment(source, selected, allowed):
 def _plan_initial(source, selected, shared, legacy, warmup, split):
     dates = scoped_sessions(checked_calendar(source.stored, source.headers), selected)
     protected = protected_sessions(shared + legacy)
+    if source.request.independent_history is not None:
+        if warmup != 120:
+            raise DatasetIntakeError("Independent ETF history requires its original 120-session warmup")
+        return _verified_independent_schedule(source, shared, legacy)[0]
     if view := source.stored["plan"].get("date_view"):
         # A subset cannot acquire earlier history merely because its late-listed peers were omitted.
         version, = view["parents"]
@@ -651,6 +680,321 @@ def _check_shared_archive(source, first):
     common = before.keys() & now.keys()
     if not common or any(before[s] != now[s] for s in common):
         raise DatasetIntakeError("An inherited ETF basket requires the same archived shared securities")
+
+
+def _history_coverage(source, selection, days, admitted, gaps):
+    coverage = native_etf_coverage(selection, admitted, days, source.body["data_kind"])
+    present = {(r["symbol"], r["session"], r["field"]) for r in admitted}
+    absent = {(r["symbol"], r["session"], r["field"]): r for r in gaps}
+    identities = {symbol: detail for shard in source.stored["shards"]
+                  for symbol, detail in shard["securities"].items()}
+    for symbol, summary in coverage.items():
+        identity = identities[symbol]
+        summary["listing"] = identity["listing"]
+        summary["field_gaps"] = []
+        for day in days:
+            for field in selection["fields"]:
+                key = (symbol, day, field)
+                if key in present:
+                    continue
+                row = absent.get(key, {})
+                if day < identity["listing"]:
+                    reason = "pre_listing"
+                elif identity["delisting"] is not None and day >= identity["delisting"]:
+                    reason = "post_delisting"
+                elif row.get("presence") == "untraded_placeholder":
+                    reason = "untraded_placeholder"
+                elif field == "suspended":
+                    reason = "unknown_status"
+                else:
+                    reason = row.get("reason", "missing_observation")
+                summary["field_gaps"].append({"session": day, "field": field, "reason": reason})
+    return coverage
+
+
+def preview_independent_history(roots, name, parent_version, symbols, dates, *, effective_start=None):
+    """Check an independent potential basket from current parent metadata, never register it."""
+    name = normalize_personal_dataset_name(name)
+    parent_version = sha256_text(parent_version, "frozen ETF parent version")
+    symbols = list(selected_etf_symbols(symbols))
+    require_no_personal_dataset_lease()
+    _checked_anchor(roots, name)
+    lake = market_lake(roots.data)
+    with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        report, _, _ = _plan_independent_history(roots, name, parent_version, symbols, dates,
+                                                effective_start=effective_start)
+        return report
+
+
+def _independent_original_pins(original, symbols):
+    """Resolve original archived member layout, never the parent's narrower frozen columns."""
+    from prajna_core.data.etf_members import layout
+
+    pins = original.stored.get("member_indexes")
+    if pins is None:
+        pins = layout(original.request.roots.data, original.body["source_version_id"])
+    if pins is None:
+        return None
+    if not isinstance(pins, dict) or not set(symbols) <= pins.keys():
+        raise DatasetIntakeError("Incomplete independent ETF original member indexes")
+    return {symbol: sha256_text(pins[symbol], "original ETF member index") for symbol in sorted(symbols)}
+
+
+def _verify_independent_storage(candidate, original, schedule):
+    """Preflight only native objects named by the admitted W+D facts."""
+    from prajna_core.data.etf_members import check_member_ranges
+
+    selected = _frozen_selection(candidate, schedule)
+    admitted, _ = candidate.assess(selected)
+    requests = selected_native_etf_objects(admitted, candidate.headers, candidate.receipts)
+    window = set(schedule["warmup"] + schedule["development"])
+    if any(day not in window for _, day, _ in requests):
+        raise DatasetIntakeError("Independent ETF history leaves its authorized window")
+    compact = {version for version, _, _ in requests if member_source(candidate.headers[version])}
+    try:
+        pins = _independent_original_pins(original, candidate.request.symbols)
+        if pins is not None:
+            # The normal portfolio prefers the original member even when the
+            # native store also retains its dated partitions.
+            check_member_ranges(candidate.request.roots.data, pins, requests, original.checkpoint)
+        elif compact:
+            raise DatasetIntakeError("Missing independent ETF original member layout")
+        needed = {(version, day, table) for version, day, table in requests if version not in compact}
+        require_retained_parquet_refs(candidate.request.roots.data, (
+            part["sha256"] for version, header in candidate.headers.items() for part in header["partitions"]
+            if (version, part["date"], part["table"]) in needed))
+    except DatasetIntakeError:
+        raise
+    except (ValueError, OSError) as exc:
+        raise DatasetIntakeError("Independent ETF original archive range is unavailable") from exc
+    original.checkpoint()
+    candidate.check_rights()
+
+
+def record_independent_history(roots, name, parent_version, symbols, dates, *, effective_start=None, confirm):
+    """Confirm an independently named source; only the normal cut can freeze it."""
+    name = normalize_personal_dataset_name(name)
+    parent_version = sha256_text(parent_version, "frozen ETF parent version")
+    confirm = sha256_text(confirm, "independent ETF history confirmation")
+    symbols = list(selected_etf_symbols(symbols))
+    require_no_personal_dataset_lease()
+    _checked_anchor(roots, name)
+    lake = market_lake(roots.data)
+    with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        anchor = _checked_anchor(roots, name)
+        matches = [(key, row) for key, row in _source_rows(anchor) if row["name"] == name]
+        if matches:
+            if len(matches) != 1:
+                raise DatasetIntakeError("Conflicting independent ETF dataset name")
+            candidate = _load_source(roots, name, key=matches[0][0])
+            binding = candidate.request.independent_history
+            if (binding is None or digest(binding) != confirm or binding["parent_version_id"] != parent_version
+                    or candidate.request.symbols != tuple(symbols) or candidate.request.dates != dates
+                    or effective_start not in (None, binding["effective_start"])):
+                raise DatasetIntakeError("Independent ETF dataset name has a different binding")
+        else:
+            _, binding, original = _plan_independent_history(roots, name, parent_version, symbols, dates,
+                                                           effective_start=effective_start)
+            if binding is None or digest(binding) != confirm:
+                raise DatasetIntakeError("Independent ETF history changed; preview again before confirmation")
+            request = replace(anchor, symbols=tuple(symbols), dates=dates, independent_history=binding)
+            _check_named_intake(request)
+            version = publish_frozen_subset_reference_locked(roots, symbols, dates, parent_version, original.checkpoint)
+            candidate = _verify_source(request, version)
+        shared = shared_native_cycle_records(lake)
+        schedule, original = _verified_independent_schedule(candidate, shared, daily_records(lake))
+        _verify_independent_storage(candidate, original, schedule)
+        _check_named_intake(candidate.request)
+        original.checkpoint()
+        candidate.check_rights()
+        if not matches:
+            if any(row["name"] == name for _, row in _source_rows(anchor)):
+                raise DatasetIntakeError("Independent ETF dataset name changed before confirmation")
+            _write(_source_path(candidate.request, candidate.key), candidate.body)
+        candidate.checkpoint()
+        return {"scope": _SOURCE_SCHEMA, "status": "recorded", "name": name, "symbols": symbols,
+                "data_kind": candidate.body["data_kind"], "source_id": candidate.key,
+                "source_version_id": candidate.body["source_version_id"], "preview_id": confirm,
+                "requests": 0, "transfers": [], "ready_for_discovery": False,
+                "formal_validation_eligible": False, "shadow_eligible": False}
+
+
+def _independent_history_binding(source, parent, founding, previous, name, symbols, schedule, admitted, gaps):
+    """Bind precisely the current independent W/D/V plan, without observing V payload."""
+    window = set(schedule["warmup"] + schedule["development"])
+    return {
+        "scope": "personal_etf_independent_history_binding_v1", "name": name, "owner": source.request.owner,
+        "lake": list(source.request.lake), "symbols": list(symbols), "interval": source.request.dates.to_json(),
+        "parent_source_id": source.key, "parent_version_id": source.body["source_version_id"],
+        "parent_dataset_id": parent["dataset_id"], "parent_cycle_id": parent["cycle_id"],
+        "founding_cycle_id": founding["cycle_id"], "prior_cycle_id": previous["cycle_id"],
+        "effective_start": schedule["warmup"][0],
+        "schedule_sha256": digest({key: schedule[key] for key in ("warmup", "development", "validation")}),
+        "evidence_sha256": _independent_evidence_digest(admitted, gaps, window),
+    }
+
+
+def _independent_evidence_digest(admitted, gaps, window):
+    def ordered(rows):
+        return sorted((row for row in rows if row["session"] in window), key=canonical_json)
+
+    return digest({"admitted": ordered(admitted), "gaps": ordered(gaps)})
+
+
+def _independent_window_gaps(coverage, window):
+    unresolved = set()
+    for summary in coverage.values():
+        halts = {issue["session"] for issue in summary.get("session_issues", ()) if issue["reason"] == "confirmed_halt"}
+        unresolved.update(gap["session"] for gap in summary["field_gaps"]
+                          if gap["session"] in window and gap["session"] not in halts)
+        unresolved.update(issue["session"] for issue in summary.get("session_issues", ())
+                          if issue["session"] in window and issue["reason"] != "confirmed_halt")
+    return unresolved
+
+
+def _verified_independent_schedule(source, shared, legacy):
+    """Recheck the immutable source binding without opening a protected price payload."""
+    request, binding = source.request, source.request.independent_history
+    if not isinstance(binding, dict) or binding.get("scope") != "personal_etf_independent_history_binding_v1":
+        raise DatasetIntakeError("Invalid independent ETF history binding")
+    parent_version = sha256_text(binding.get("parent_version_id"), "independent parent version")
+    parent = _frozen_parent(shared, parent_version)
+    founding = next(r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE)
+    prior = [r for r in shared if r["cycle_id"] == binding.get("prior_cycle_id")]
+    if len(prior) != 1:
+        raise DatasetIntakeError("Independent ETF history lost its original chain anchor")
+    view = source.stored["plan"].get("date_view", {})
+    if view.get("parents") != [parent_version] or source.request.data_kind != "real":
+        raise DatasetIntakeError("Independent ETF history is not an exact original-parent view")
+    anchor = _checked_anchor(request.roots, parent["dataset_name"])
+    parent_row, = _source_rows(anchor, key=parent["source_id"])
+    if parent_row[1].get("independent_history") is not None:
+        raise DatasetIntakeError("Independent ETF history cannot inherit another independent history")
+    original = _load_source(request.roots, parent["dataset_name"], key=parent["source_id"])
+    if (original.key != binding.get("parent_source_id") or original.request.dates != request.dates
+            or not set(request.symbols) <= set(original.request.symbols)
+            or "date_view" in original.stored["plan"] or len(parent["warmup"]) != 120):
+        raise DatasetIntakeError("Independent ETF history lost its original parent source")
+    _check_shared_archive(source, founding)
+    _verified_frozen_parts(request.roots, original, parent, shared)
+    cut = founding["development"][-1]
+    selection = _initial_selection(source)
+    calendar = scoped_sessions(checked_calendar(source.stored, source.headers), selection)
+    start = binding.get("effective_start")
+    if not isinstance(start, str) or start not in calendar or start > cut:
+        raise DatasetIntakeError("Independent history requires its exact original start")
+    window_days = [day for day in calendar if start <= day <= cut]
+    validation = [day for day in calendar if day > cut]
+    if (len(window_days) < 122 or window_days[-1] != cut or validation != founding["validation"]
+            or validation != parent["validation"] or set(window_days).intersection(protected_sessions(shared + legacy))):
+        raise DatasetIntakeError("Independent ETF history changed its protected boundary")
+    schedule = {"status": "planned", "warmup": window_days[:120], "development": window_days[120:],
+                "validation": validation}
+    check_shared_cycle_schedule(schedule, shared + legacy)
+    source.check_rights()
+    selected = _frozen_selection(source, schedule)
+    admitted, gaps = source.assess(selected)
+    coverage = _history_coverage(source, selected, window_days, admitted, gaps)
+    if _independent_window_gaps(coverage, set(window_days)):
+        raise DatasetIntakeError("Independent ETF history no longer has complete visible evidence")
+    expected = _independent_history_binding(original, parent, founding, prior[0], request.name,
+                                            request.symbols, schedule, admitted, gaps)
+    if expected != binding:
+        raise DatasetIntakeError("Independent ETF history binding changed")
+    original.checkpoint()
+    source.check_rights()
+    return schedule, original
+
+
+def _plan_independent_history(roots, name, parent_version, symbols, dates, *, effective_start):
+    """Caller holds the intake, writer and workspace locks; return only verified metadata."""
+    lake = market_lake(roots.data)
+    anchor = _checked_anchor(roots, name)
+    freeze = _check_origin(anchor)["freeze"]
+    if not isinstance(freeze, dict) or freeze["state"] != "recorded":
+        raise DatasetIntakeError("Restore the original recorded ETF freeze before previewing history")
+    shared = shared_native_cycle_records(lake)
+    parent = _frozen_parent(shared, parent_version)
+    source = _load_source(roots, parent["dataset_name"], key=parent["source_id"])
+    if (source.body["source_version_id"] != parent_version or "date_view" in source.stored["plan"]
+            or source.request.dates != dates or not set(symbols) <= set(source.request.symbols)
+            or len(parent["warmup"]) != 120):
+        raise DatasetIntakeError("Choose the original authorized ETF archive, explicit members and 120-session boundary")
+    if any(row["name"] == name for _, row in _source_rows(anchor)):
+        raise DatasetIntakeError("Independent ETF history preview is not an existing named dataset")
+    _verified_frozen_parts(roots, source, parent, shared)
+    founding = next(r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE)
+    _check_shared_archive(source, founding)
+    if parent["validation"] != founding["validation"] or parent["development"][-1] != founding["development"][-1]:
+        raise DatasetIntakeError("The ETF basket does not share the original Validation boundary and sessions")
+    selection = _narrow(_initial_selection(source), symbols=symbols)
+    calendar = scoped_sessions(checked_calendar(source.stored, source.headers), selection)
+    cut = founding["development"][-1]
+    visible = [day for day in calendar if day <= cut]
+    legacy = daily_records(lake)
+    if (not visible or visible[-1] != cut or [day for day in calendar if day > cut] != founding["validation"]
+            or set(visible).intersection(protected_sessions(shared + legacy))):
+        raise DatasetIntakeError("Independent history cannot cross or alter the original protected calendar")
+    visible_selection = _narrow(selection, start=visible[0], end=cut, as_of=f"{cut}T15:31:00+08:00")
+    admitted, gaps, _ = _assessment(source, visible_selection, set(visible))
+    coverage = _history_coverage(source, visible_selection, visible, admitted, gaps)
+    by_day = {day: [] for day in visible}
+    for row in admitted:
+        by_day[row["session"]].append(row)
+    evidence = native_etf_planning_evidence(lambda day: by_day[day], symbols, source.body["data_kind"])
+    required = {(symbol, field) for symbol in symbols for field in _FIELDS}
+    anchor_checks = {}
+
+    def observe(day, prior):
+        found, issues = evidence(day, prior)
+        anchor_checks[day] = (required - found, issues, prior)
+        return found, issues
+
+    if effective_start is not None and effective_start not in visible:
+        raise DatasetIntakeError("Independent history requires an exact visible trading session")
+    planned_calendar = calendar if effective_start is None else [day for day in calendar if day >= effective_start]
+    schedule = plan_split(planned_calendar, required, warmup=120, evidence=observe,
+                          **inherited_personal_split(founding))
+    if effective_start is not None and (schedule["status"] != "planned" or schedule["warmup"][0] != effective_start):
+        raise DatasetIntakeError("Independent history cannot start on the requested session")
+    report = {"scope": "personal_etf_independent_history_preview_v1", "status": "partial",
+              "data_kind": source.body["data_kind"], "proposed_name": name, "symbols": symbols,
+              "source_version_id": parent_version, "parent_dataset_id": parent["dataset_id"],
+              "archive_interval": dates.to_json(), "discovery_end": cut, "validation_sessions": len(parent["validation"]),
+              "validation_calendar_digest": digest(parent["validation"]), "coverage": coverage,
+              "requests": 0, "transfers": [], "market_payload_reads": 0, "registered": False,
+              "ready_for_discovery": False, "formal_validation_eligible": False, "shadow_eligible": False}
+    binding = None
+    if schedule["status"] == "planned" and len(schedule["development"]) >= 2:
+        if schedule["development"][-1] != cut or schedule["validation"] != parent["validation"]:
+            raise DatasetIntakeError("Independent history changed the original protected calendar")
+        check_shared_cycle_schedule(schedule, shared + legacy)
+        warmup, development = schedule["warmup"], schedule["development"]
+        before = visible[visible.index(warmup[0]) - 1] if warmup[0] != visible[0] else None
+        missing, issues, prior = anchor_checks.get(before, (set(), {}, None))
+        limiting = sorted({symbol for symbol, _ in missing if prior is None or issues.get(symbol) != "confirmed_halt"}
+                          | {symbol for symbol, issue in issues.items() if issue == "missing_event_evidence"})
+        window = set(warmup + development)
+        unresolved = _independent_window_gaps(coverage, window)
+        report.update(status="planned", effective_start=warmup[0],
+                      metadata_coverage_status="partial" if unresolved else "complete",
+                      unresolved_window_sessions=sorted(unresolved),
+                      warmup={"start": warmup[0], "end": warmup[-1], "sessions": len(warmup)},
+                      development={"start": development[0], "end": development[-1], "sessions": len(development)},
+                      additional_scoring_sessions=len(development) - len(parent["development"]),
+                      limiting_members=limiting)
+        if not unresolved:
+            binding = _independent_history_binding(source, parent, founding, shared[-1], name, symbols, schedule,
+                                                   admitted, gaps)
+            report["preview_id"] = digest(binding)
+    else:
+        report.update(reason=schedule.get("reason", "insufficient_discovery_after_warmup"),
+                      effective_start=None, additional_scoring_sessions=None,
+                      metadata_coverage_status="partial",
+                      limiting_members=sorted({symbol for missing, issues, _ in anchor_checks.values()
+                                               for symbol in ({s for s, _ in missing} | set(issues))}))
+    source.checkpoint()
+    return report, binding, source
 
 
 def _frozen_selection(source, schedule):
@@ -722,7 +1066,7 @@ def prepare_personal_dataset_cut(roots, name, *, warmup=120, split, source_versi
     _checked_anchor(roots, name)
     lake = market_lake(roots.data)
     with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
-        source = _load_source(roots, name, version=source_version)
+        source = _load_source(roots, name, version=source_version, confirming=confirm)
         shared = shared_native_cycle_records(lake, before_read=source.checkpoint, confirming=confirm)
         origin = _check_origin(source.request)
         existing = [r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE]
@@ -787,6 +1131,10 @@ def _check_frozen_scope(roots, source, record, shared):
     protected = protected_sessions(shared + daily_records(market_lake(roots.data)))
     if days.intersection(protected):
         raise CycleProtectionError("ETF dataset would cross a protected cycle")
+    if source.request.independent_history is not None:
+        expected = source.request.independent_history["schedule_sha256"]
+        if digest({key: record[key] for key in ("warmup", "development", "validation")}) != expected:
+            raise DatasetIntakeError("Independent ETF history freeze changed")
 
 
 def _verified_frozen_parts(roots, source, record, shared):
@@ -875,7 +1223,10 @@ class PersonalDatasetView:
             origin = _check_origin(request, source.run)
         except (ValueError, OSError) as error:
             raise DecisionStopped("Cannot confirm the ETF decision origin") from error
-        if source.run is None or source.run.controls is None or origin["withdrawals"]:
+        if (source.run is None or source.run.controls is None or origin["withdrawals"]
+                or request.independent_history is not None):
+            # The narrow two-file control optimization does not cover a third
+            # independent-parent source identity. Recheck it at each decision.
             yield self.decision_checkpoint
         else:
             def current():
@@ -945,6 +1296,15 @@ class PersonalDatasetView:
             pins = frozen
         elif "member_indexes" in report:
             pins = report["member_indexes"]
+        elif source.request.independent_history is not None:
+            data = source.request.roots.data
+            lake = market_lake(data)
+            _, original_source = _verified_independent_schedule(source, shared_native_cycle_records(lake), daily_records(lake))
+            pins = _independent_original_pins(original_source, source.request.symbols)
+            if pins is None:
+                if any(member_source(header) for header in source.headers.values()):
+                    raise DatasetIntakeError("Missing independent ETF original member layout")
+                return None
         else:
             pins = layout(source.request.roots.data, source.body["source_version_id"])
             if pins is None and "date_view" in report["plan"]:
@@ -1017,7 +1377,9 @@ class PersonalDatasetView:
         selected, (admitted, gaps, objects) = self._plan(**selection)
         r = self._record
         data = self._source.request.roots.data
-        report = self._member_report() if prefer_members else None
+        independent_member = (self._source.request.independent_history is not None
+                              and any(member_source(header) for header in self._source.headers.values()))
+        report = self._member_report() if prefer_members or independent_member else None
         actual = report["read_layout"] if report else "daily_partitions"
         if expected_layout is not None and actual != expected_layout:
             raise DatasetIntakeError("The selected ETF layout changed after preview")

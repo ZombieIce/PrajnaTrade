@@ -98,6 +98,45 @@ The frozen reader neither runs this encoder nor requires it to be installed.
 Physical changes produce new index and receipt hashes. Keep prior receipts
 and freezes intact.
 
+## Independent history within one original frozen archive
+
+For a new, independently named basket the operator may request an earlier
+continuous window only within one original, currently authorized, frozen
+archive. Ordinary offline subsets still inherit their parent's exact window.
+Use the installed, managed workspace and the exact original archive interval,
+parent source version, members and new name. These are two distinct operations:
+
+```sh
+prajna-data etf-history --preview --independent-history --personal-research \
+  --dataset NAME --symbols CODE... --start START --end END --version PARENT \
+  --effective-start WARMUP_FIRST_SESSION
+prajna-data etf-history --offline --independent-history --personal-research \
+  --dataset NAME --symbols CODE... --start START --end END --version PARENT \
+  --effective-start WARMUP_FIRST_SESSION --confirm-independent-history PREVIEW_ID
+```
+
+Omit `--effective-start` in both requests to use the first eligible anchor.
+If a later gap makes that window incomplete, the preview is partial; choose a
+later explicit start if appropriate. An explicit day must be the exact usable
+trading session; no gaps may be skipped. All 120 warmup sessions and all Development sessions
+must have complete admitted evidence or a confirmed halt, with the original
+Development end and Validation calendar unchanged. Incomplete coverage has no
+confirmation identifier. A confirmation commits the original parent and owner,
+current chain anchor, exact dates, members and visible evidence. Changed inputs
+or rights must stop; an existing matching name is idempotent, while a conflicting
+name is rejected. No requests are made to the market provider, and the preview
+has no authority to read protected price data.
+
+Confirmation records only a new source. Use the normal `etf-dataset --name NAME`
+preview and its confirmation with the returned source version, original
+`--warmup 120` and original `--discovery-end` to freeze that independent dataset.
+Earlier Development uses the original authorized daily partitions or original
+member-file ranges, never the shorter parent's frozen columns. Existing source,
+strategy and receipt identities are not rewritten. Formal Validation and Shadow
+remain unavailable through this operation. The engineering candidate has been
+exercised with invented SDK archives; release installation and real archive
+registration require their own verification and permission.
+
 ## Original operator workflow
 
 From an empty outer workspace, install PrajnaData including the pinned

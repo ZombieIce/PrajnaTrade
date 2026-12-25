@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from prajna_core.adapters import legacy_v1
-from prajna_core.contracts.schema import canonical_json, digest
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.market_versions import (
     MarketObjectIntegrityError,
@@ -113,6 +113,33 @@ def check_member_targets(data, pins, symbols, checkpoint):
         info = path.lstat()
         if index["symbol"] != symbol or info.st_nlink != 1 or info.st_size != index["size"]:
             raise MarketObjectIntegrityError("Invalid ETF member target")
+
+
+def check_member_ranges(data, pins, objects, checkpoint):
+    """Verify all admitted day/column ranges in the pinned member index, without opening the member body."""
+    lake = market_lake(data)
+    wanted = defaultdict(lambda: defaultdict(set))
+    for (_, day, table), members in objects.items():
+        clock = "status_available_at" if table == "status" else "available_at"
+        for symbol, columns in members.items():
+            wanted[symbol][day].update((*columns, clock))
+    check_member_targets(data, pins, wanted, checkpoint)
+    for symbol, sessions in wanted.items():
+        checkpoint()
+        index = json.loads(_checked(lake, "etf_indexes", pins[symbol]))
+        footer, size = index["footer"], index["size"]
+        if not 4 <= footer < size:
+            raise MarketObjectIntegrityError("Invalid ETF member footer boundary")
+        for day, names in sessions.items():
+            locations = index["locations"].get(day, {})
+            if not names <= locations.keys():
+                raise MarketObjectIntegrityError("Missing ETF day or column in the original member")
+            for name in names:
+                start, end, fingerprint = locations[name]
+                if not 4 <= start < end <= footer:
+                    raise MarketObjectIntegrityError("Unbounded original ETF member range")
+                sha256_text(fingerprint, "ETF member range")
+    checkpoint()
 
 
 def publish(data, members, *, column_layout=False):

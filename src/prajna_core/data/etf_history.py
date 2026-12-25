@@ -51,6 +51,12 @@ def add_options(command, once):
     command.add_argument("--dataset", action=once, metavar="NAME",
                          help="Pin a new source. Offline with exact symbols and dates organizes the existing frozen dataset. Add --version to derive a strict parent subset")
     command.add_argument("--version", action=once, help="Exact published ETF history (offline); with --dataset, the frozen parent source")
+    command.add_argument("--independent-history", action="store_true",
+                         help="Metadata-only preview of independent history within an exact frozen parent")
+    command.add_argument("--effective-start", action=once,
+                         help="Independent history: exact first session of the continuous warmup and Development suffix")
+    command.add_argument("--confirm-independent-history", action=once, metavar="PREVIEW_ID",
+                         help="Offline: confirm the exact independent history preview")
     command.add_argument("--replay-precision", action=once, metavar="ORIGINAL_VERSION",
                          help="Offline: publish a precision successor from retained SDK results only")
 
@@ -124,6 +130,31 @@ def _summary(report, release):
 
 def history(roots, args):
     try:
+        effective_start = getattr(args, "effective_start", None)
+        confirmation = getattr(args, "confirm_independent_history", None)
+        if (effective_start is not None or confirmation is not None) and not getattr(args, "independent_history", False):
+            raise HistoryError("Independent ETF history options require the independent entry")
+        if getattr(args, "independent_history", False):
+            from prajna_core.data.etf_personal_dataset import (
+                DatasetIntakeError,
+                preview_independent_history,
+                record_independent_history,
+            )
+
+            if (not args.personal_research or not args.dataset or not args.version or not args.symbols
+                    or args.replay_precision is not None
+                    or not (args.mode == "preview" and confirmation is None
+                            or args.mode == "offline" and confirmation is not None)):
+                raise HistoryError("Choose the exact independent ETF preview or offline confirmation and personal permission")
+            try:
+                if confirmation is not None:
+                    return record_independent_history(roots, args.dataset, args.version, args.symbols,
+                                                      DateRange(args.start, args.end), effective_start=effective_start,
+                                                      confirm=confirmation)
+                return preview_independent_history(roots, args.dataset, args.version, args.symbols,
+                                                   DateRange(args.start, args.end), effective_start=effective_start)
+            except DatasetIntakeError as exc:
+                raise HistoryError(str(exc)) from None
         if getattr(args, "dataset", None) is None:
             return _history(roots, args)
 
