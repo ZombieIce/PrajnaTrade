@@ -12,6 +12,7 @@ import pytest
 
 from prajna_core.contracts.schema import digest
 from prajna_core.data import etf_personal_shadow as replay
+from prajna_core.data import etf_shadow_observation_store
 from prajna_core.data.etf_shadow_fixture import FIXTURE_RECIPES, fixture_metadata
 
 R, C, V = "1" * 64, "2" * 64, "3" * 64
@@ -213,7 +214,7 @@ def test_manual_new_manifest_digest_cannot_impersonate_fixed_fixture_source(root
 
 def test_compute_checkpoint_opens_no_day_bodies_but_publication_still_rehashes(roots, authority, monkeypatch):
     prepare(roots, authority)
-    real_read = replay.read_local_packet_at
+    real_read = etf_shadow_observation_store.read_local_packet_at
     body_opens = []
 
     def probe(fd, name, label, **kwargs):
@@ -221,7 +222,7 @@ def test_compute_checkpoint_opens_no_day_bodies_but_publication_still_rehashes(r
             body_opens.append(name)
         return real_read(fd, name, label, **kwargs)
 
-    monkeypatch.setattr(replay, "read_local_packet_at", probe)
+    monkeypatch.setattr(etf_shadow_observation_store, "read_local_packet_at", probe)
     with read(roots) as (_, checkpoint, descriptor):
         assert len(body_opens) == 7
         body_opens.clear()
