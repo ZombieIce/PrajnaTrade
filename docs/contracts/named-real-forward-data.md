@@ -3,7 +3,7 @@
 The existing pending-account and read-only Data interfaces do not activate an
 account. Internal, fixed Python activation/opening/closing functions now exist
 behind the separate checked real phase owner, but no actual provider
-entitlement or real economic CLI is available. The isolated synthetic
+entitlement or enabled real economic execution is available. The isolated synthetic
 implementation is not a real provider or account and must never satisfy real
 prerequisites. Reuse
 [#417 personal Validation transaction custody](etf-personal-dataset.md#personal-validation-operator-transaction-boundary)
@@ -486,3 +486,194 @@ Real provider, rights, actual account/activation/step, market timing, actual
 long-window execution, system scheduling and installed acceptance of the later
 real-shaped joint candidate remain HOLD. The separate real-shaped internal and CLI
 source-test evidence above does not change these real prerequisites. No real trading, broker access, network request or release is implied.
+
+
+## Delayed daily simulation (mode B)
+
+This is a separate, price-only, delayed simulation route. It does not replace
+the strict 09:30/15:31 phase-A contract above, change the original personal
+Validation split or costs, or turn a daily bar into verified contemporary
+opening evidence. It does not provide real orders, brokerage, provider
+entitlement, acquisition, scheduling or delivery.
+
+### Account, Data and clocks
+
+A new account explicitly selects B at opening. Existing A accounts and their
+physical ledger schemas are not migrated; a mode-bound account ID cannot
+switch between A and B. The original admitted strategy, parameters, runtime,
+R/C/V, account approval, owner, three ledger roles and costs are bound to the
+new independent ledger. There is one independent account approval, not a
+new manual approval for each day. In the genuine synthetic route, the
+original personal synthetic Validation and a separate human synthetic
+admission must succeed; opening does not reclassify a synthetic release as
+real. Its independent drill account uses the existing synthetic approval
+purpose.
+
+Only Prajna Data prepares and reads sources. B uses separately approved,
+immutable historical-window and delayed-forward source versions, calendar,
+member coverage, receipt/read evidence and purpose-specific grants. No
+Validation permission, protected scoring body, A phase grant or old drill
+grant can satisfy B. In the synthetic route the two independent purposes are
+`synthetic_delayed_daily_history_only` and
+`synthetic_delayed_daily_forward_only`; their grant IDs and source versions
+are distinct. Each is current, owner/account-bound and cannot outlast its
+approval. The first seed uses the history version and later settlement uses
+the daily version. Source publication itself grants neither purpose.
+
+The operator-facing synthetic account commands are:
+
+- `prajna-shadow open-forward-drill --mode daily-delayed` with the exact
+  release/candidate/account and the ordinary explicit drill approval ID,
+  approver, expiry and confirmation.
+- `prajna-shadow advance-forward-daily --mode synthetic-daily-delayed` with
+  the exact release/candidate/receipt/account. It advances or re-reads one
+  eligible B record, not a caller-selected date. It accepts no caller prices,
+  source version, dates, clock, orders or economic result.
+- `prajna-shadow forward-drill-report --mode daily-delayed` with the same
+  release/candidate/account. An empty, unbound account can report awaiting
+  Data approval; a bound report must recheck both current source grants and
+  the exact stored binding before reading sealed account economics.
+
+Between opening and daily advance, the Data-owned named operator functions in
+`prajna_core.data.etf_delayed_daily_source` resolve the actual account and
+approval, prepare the fixed invented recipe
+(`prepare_named_delayed_daily_drill_source`), explicitly grant each purpose
+(`authorize_named_delayed_daily_drill_source`) and withdraw the corresponding
+purpose (`revoke_named_delayed_daily_drill_source`). This is a Data API, not
+a Shadow market-acquisition command. Its
+`advance_named_delayed_daily_drill_clock` accepts an explicit advance ID and
+confirmation, not a caller-selected market date or price. It advances one
+fixed invented session; reusing any prior ID returns its original receipt
+and the separately labelled current fixture cursor without moving again.
+The operator's actual approval/expiry and read/processing audit timestamps
+remain physical time. The fixed market fixture uses its own aware Shanghai
+clock (08:32 in the current invented recipe, after its invented 08:30
+receipt and 08:31 availability), labelled `invented_fixture`. This exercises
+the intended morning check before the 09:10 cutoff, not an installed real
+08:30 schedule. Market settlement time is not the approval clock or a claim
+of actual receipt at market open. Synthetic output
+remains `data_kind=synthetic`, `actual_forward=false` and
+`schedule_enabled=false`.
+
+Real B account selection is separate (`open-forward-account --mode
+daily-delayed`, the same-mode report/revocation and the default real
+`advance-forward-daily`). Actual provider access and B Data permission are
+HOLD: no lawful real adopter is installed. These commands do not turn
+synthetic Data into a real source or grant. No provider credentials, network
+client, download, discovery or gap-filling is supplied by Shadow.
+
+### Daily proxy economics and report
+
+Let D be the current eligible decision session selected from the bound
+calendar and account state. The first D begins with the original independent
+cash balances and no inherited positions. The Data history permission must
+cover N+1 immediately preceding sessions: the N sessions strictly before
+the D-1 reference and D-1 itself, where N is the admitted warmup count.
+The seed may use the D-1 completed bar for the first decision but records
+no historical trades, economic day or return. For example, N=6 requires
+seven independent historical packets; N=120 requires 121. The former
+does not verify the latter.
+
+On a subsequent eligible D+1, the account uses the checked D bar:
+the unadjusted D open is a proxy for executing orders already locked for D,
+then D close is used for D valuation. D close cannot change the previously
+locked D order or its opening execution price. Only a lawful current
+decision completed before the exclusive 09:10 Shanghai cutoff can lock new
+D+1 orders; an actual later check can settle an already lawful preceding
+order but cannot backfill a missed new plan. Opening and late-only
+settlement need no strategy worker; an on-time decision uses the original
+admitted isolated strategy. Candidate strategy, monthly equal-weight and
+buy-and-hold are maintained as separate books with the existing native
+lot, fee and slippage economics. Missing/contradictory prices, unclear
+independent opening eligibility, unsupported share changes or missing
+adjacent records fail closed rather than fabricate a trade or NAV. A missed
+entire session is not silently skipped or replayed with substituted dates.
+
+The account holds the original release custody, the Data lease covering
+both current independent grants and source versions, and the physical B
+owner transaction through the single final commit. Actual owner/current-source checks, expiry, chronological
+checks and write-locked cutoff/clock rechecks precede publication.
+Clock regression or a new-plan cutoff crossing rejects the stage;
+unfinalized stages roll back. Same-day repetition re-reads the sealed
+record rather than running economics again. Bound reports check source
+metadata but do not re-read market bodies. No raw B ledger connection is
+part of the public API.
+
+The Chinese local report separates the indicator seed (no settled day),
+settled economic session and today's pending plan, the proxy opening
+fills, cash/holdings/NAV, day fees and slippage, cumulative fees/returns,
+both benchmarks and relative return differences, valuation gaps and
+exception reasons. “无新信号” means the decision was evaluated on time and
+no new orders resulted; missed cutoff is “未评估（已错过截止）”, not a
+strategy hold signal. No report is a message-delivery receipt. No scheduled
+task or automatic external send is installed.
+
+### Installed synthetic B evidence (two segments)
+
+The exercised product revision is
+`a4cdf7321a7bb3da3e46dea3742e038c8360337b` (tree
+`72934b36c0c7ed92aca90ccac2e88ff48d7ac2dc`), directly based on
+`fa73de198a6d811c97dfffc576d0343d1c7b66ef` (tree
+`d197593422f14e6df7eb86aa12bb5927144572ed`). The approved two-generation
+exercise used a disposable, non-editable managed installation, all invented
+data and the native isolation preflight. Installed component identities were
+checked against the 335-component old main and the 345-component exercised
+candidate. Nothing upgraded a real or Basic research workspace.
+
+**Original segment (preserved outer exit 1).** The official installed
+personal synthetic Validation process exited 0 and recorded the candidate
+and both benchmarks on five scoring sessions (2024-03-11 to 2024-03-15,
+fixture dates) under the original frozen six-session warmup. The official
+`prajna-validation run` result was `completed`, `data_kind=synthetic`,
+with one known immutable Validation receipt
+`08389b6d3d159bb3c7f9f58bd3252155188d7d73d17c99064e8ec24b6a052f19`.
+The enclosing test driver nevertheless exited 1: it incorrectly required
+member-file `pread` instrumentation although the actual native Validation
+path used daily partitions. Its member-read log count of zero is **not**
+proof of zero market-body reads or per-partition read completeness. The
+approved access list was derived from the stored metadata; the actual V
+per-partition read count was not captured and was not reconstructed or
+replayed to fill that evidence gap. The original result is preserved:
+`RESULT.xml` SHA-256
+`69a3b6ac2af763752d229d3be19f251db912d0853996be12292cc3b7d117e6c6`.
+This is not a clean outer end-to-end pass.
+
+**Continuation segment (outer exit 0, no V rerun).** The same installed
+revision and separately rechecked 345-component identity consumed the
+original existing V receipt after the original 88 evidence artifacts were
+sealed and verified unchanged. A new official `prajna-validation admit`
+command (explicit personal synthetic human-approval fixture), the separately
+approved `prajna-shadow open-forward-drill --mode daily-delayed`, fixed
+invented Data source publication and both purpose grants completed. On
+fixture Monday 2024-03-18, the installed B advance read exactly seven
+independent historical day packets (N=6 plus the prior-day reference),
+recorded the indicator seed and locked plans from initial cash with zero
+settled economic sessions. On fixture Tuesday 2024-03-19, it read one
+independent daily packet, settled the previously locked Monday plans and
+produced one synthetic economic session and the three independently checked
+account balances, positions, costs and benchmark comparisons. It did not
+fabricate a second complete economic session. Separate installed processes
+recovered/reported both sealed states; repeats and read-only reports
+performed zero new day-body reads, with no repeated economics or account
+record additions. Duplicate Data clock ID was idempotent. Missing
+authorization (including only one purpose), wrong real kind, same-ID strict
+mode, and source withdrawal caused the expected explicit rejects (including
+post-withdrawal report and step), with zero day-body reads and unchanged
+account economics. The official history read before and after the suffix
+retained one known V record; overall historical use remains unknown
+(`use_count=null`), not a proven single use over all time.
+
+The approved continuation was an independent native business-driver result,
+not pytest or a replacement of the original failed result. Its
+`COMPLETE.json` SHA-256 is
+`c4253c8ac9417d6ce765761d7a7b43c83ce5029be00b895f1ab7db8ff32ab66a`;
+its separately sealed `RESULT.xml` SHA-256 is
+`7c3851fc0a6e5efb6958b93fe3b0dcaabfec50617914d8578ee0fb76c499f3a2`.
+The synthetic receipt and source identity are not real market data or a
+real account entitlement. This demonstrates the specifically exercised
+installed synthetic B route in two acknowledged segments, not a full CI
+pass, formal or real Validation, comprehensive per-shard read audit,
+actual 120-session economics, true forward tracking, real source rights,
+real account activation, scheduling or deployment. The independent
+real-shaped strict phase A evidence above retains its own separate limits;
+actual real source and account operation remain HOLD.
