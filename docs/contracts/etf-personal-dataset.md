@@ -103,6 +103,33 @@ index or confer source rights. The first basket remains independently
 reopenable. This mechanism does not reclassify previously observed data as
 blind or enable Formal Validation.
 
+### Independent history availability and registration (#457)
+
+For an exact original named frozen archive (not a parent-window `date_view`),
+use `etf-history --preview --personal-research --dataset PROPOSED_NAME
+--version PARENT_SOURCE_VERSION --symbols CODE... --start ORIGINAL_START
+--end ORIGINAL_END --independent-history`. This only checks metadata for a
+potential equal or narrower basket under the same current owner and source,
+exact shared shards, original fixed cut, 120-session warmup, and untouched
+protected calendar. It reports effective first session, first scoring session,
+calendar counts relative to the parent, per-field gaps including normal-status
+zero-volume placeholders, and preceding limiting members. A planned window
+with unresolved facts is explicitly partial in metadata coverage. It does not
+check market payload bytes or prove runtime layouts, execution, or a real result.
+The preview itself registers no source, Build, freeze or dataset, and grants no
+read authority. Complete coverage produces an exact confirmation identifier;
+partial coverage does not. The independent path accepts a separate explicit
+`--offline --confirm-independent-history PREVIEW_ID`, as described in
+[ETF history](etf-history.md#independent-history-within-one-original-frozen-archive),
+not ordinary execute or offline-subset intake. Confirmation registers only the
+new source, after which the usual `etf-dataset` preview and confirmation freeze
+its independent window. Existing ordinary offline subsets still inherit the
+parent's first session. A parent's organized frozen columns are not evidence
+for earlier sessions; the independent view checks the original admitted
+member-file ranges or dated partitions. Actual registration and earlier-window
+use require a managed installed candidate and current source permission.
+
+
 ### Personal Validation operator transaction boundary
 
 A current personal candidate may reuse the exact original data reference

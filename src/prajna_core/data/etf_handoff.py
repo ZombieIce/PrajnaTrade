@@ -47,7 +47,9 @@ from prajna_core.data.market_versions import (
     acquisition_link,
     acquisition_request,
     archive_pack_receipt,
+    archive_pack_receipt_locked,
     archived_pack,
+    market_lake,
     member_source,
     read_daily_version_header,
     read_pack_receipt,
@@ -757,6 +759,15 @@ def publish_frozen_subset_reference(roots, symbols, dates, parent, checkpoint):
     owner = owner_workspace_reference(roots)
     report, _, _ = _derive_date_view(roots, selected, [parent], owner, checkpoint)
     return archive_pack_receipt(roots.data, report, before_write=_date_view_checkpoint(roots, owner, checkpoint))
+
+
+def publish_frozen_subset_reference_locked(roots, symbols, dates, parent, checkpoint):
+    """Publish the same exact custody receipt under an already acquired writer lock."""
+    selected = _selection(symbols, **dates.to_json(), expected_data_kind="real", archive_reference=PERSONAL_ARCHIVE)
+    owner = owner_workspace_reference(roots)
+    report, _, _ = _derive_date_view(roots, selected, [parent], owner, checkpoint)
+    return archive_pack_receipt_locked(market_lake(roots.data), report,
+                                       before_write=_date_view_checkpoint(roots, owner, checkpoint))
 
 
 def _initialize_date_view(roots, args, selection, before_read):

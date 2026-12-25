@@ -627,14 +627,19 @@ class PackRejected(ValueError):
     """Only rejected candidates may trigger an alternate source, never corruption of a published version."""
 
 
+def archive_pack_receipt_locked(lake: Path, receipt: dict, *, before_write=None) -> str:
+    """Publish under the caller's existing market writer lock."""
+    fingerprint = digest(receipt)
+    if before_write is not None:
+        before_write()
+    _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
+    return fingerprint
+
+
 def archive_pack_receipt(data_root: Path, receipt: dict, *, before_write=None) -> str:
     lake = market_lake(data_root, create=True)
-    fingerprint = digest(receipt)
     with legacy_v1.writer_lock(lake):
-        if before_write is not None:
-            before_write()
-        _archive(lake, _key("pack_receipts", fingerprint), canonical_json(receipt).encode("ascii"))
-    return fingerprint
+        return archive_pack_receipt_locked(lake, receipt, before_write=before_write)
 
 
 def share_approval(plan):
