@@ -1,180 +1,44 @@
 """Explicit operator intake of dividend evidence. Discovery reads an immutable scoped summary, never fetches."""
 
 import base64
-import fcntl
 import json
-import os
-import re
-import stat
-from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.adapters.sina_fund_income import acquire_income, source_urls
-from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text
+from prajna_core.contracts.schema import digest, session, sha256_text
 from prajna_core.data.etf_income_research import SCOPE, compile_asset, select_basket
-from prajna_core.data.local_evidence import read_local_packet, read_local_packet_at
+from prajna_core.data.etf_income_store import IncomeScopeError as IncomeScopeError
+from prajna_core.data.etf_income_store import income_store
+from prajna_core.data.local_evidence import read_local_packet
 from prajna_core.data.market_storage import validate_market_roots
 from prajna_core.workspace.setup import owner_workspace_reference
-from prajna_core.workspace.storage import open_existing_directory
 
 _SCHEMA = "personal-etf-income-v1"
-
-
-class IncomeScopeError(ValueError):
-    """Operator-safe diagnostic; never disclose another scope or its files."""
 
 
 def register(commands, single):
     parser = commands.add_parser("etf-income", allow_abbrev=False,
                                  help="Prepare a scoped personal Discovery distribution-evidence version")
     parser.add_argument("--workspace", action=single)
-    parser.add_argument("--packet", required=True, type=Path, action=single,
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--packet", type=Path, action=single,
                         help="Explicit operator packet (outside the workspace); never a general data directory")
-    parser.add_argument("--sha256", required=True, action=single)
+    target.add_argument("--dataset", action=single, help="Prepare income for a verified named Discovery dataset")
+    parser.add_argument("--sha256", action=single)
     parser.add_argument("--fetch-sina", action="store_true", help="Fetch two public distribution sources per named ETF")
+    parser.add_argument("--score-start", action=single, help="Named dataset scoring start; requires --score-end")
+    parser.add_argument("--score-end", action=single, help="Named dataset scoring end; requires --score-start")
 
 
 def _scope(roots, symbols, first, last, kind):
     validate_market_roots(roots)
     return {"schema": _SCHEMA, "scope": SCOPE, "data_kind": kind, "owner": owner_workspace_reference(roots),
             "symbols": sorted(symbols), "from": first, "through": last}
-
-
-def _require_private(fd):
-    info = os.fstat(fd)
-    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise ValueError("Expected owner-only PrajnaData trusted storage; check prajna-setup verify")
-
-
-def _private_child(parent, name):
-    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        _require_private(fd)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _mkdir(parent, name):
-    try:
-        os.mkdir(name, mode=0o700, dir_fd=parent)
-    except FileExistsError:
-        pass
-
-
-@contextmanager
-def _directory(roots, scope, *, create=False):
-    """Pin trusted_store and its private descendants, including the final publication parent."""
-    fd = open_existing_directory(roots.data)
-    try:
-        _require_private(fd)
-        for name in ("trusted_store", "etf-income-research", digest(scope)):
-            if create and name != "trusted_store":
-                _mkdir(fd, name)
-            child = _private_child(fd, name)
-            try:
-                if create:
-                    # Ensure each child entry is durable under the actual parent.
-                    # Retry must repeat the barrier even if the entry now exists.
-                    os.fsync(fd)
-            except BaseException:
-                os.close(child)
-                raise
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextmanager
-def _snapshot_lock(parent, *, write=False):
-    # As with the workspace state lock, serialize on the already validated
-    # directory inode. No separately created lock file can race first intake.
-    fcntl.flock(parent, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-    try:
-        yield
-    finally:
-        fcntl.flock(parent, fcntl.LOCK_UN)
-
-
-def _ready_snapshot(slot):
-    markers = [name for name in os.listdir(slot) if name.startswith(".ready-")]
-    if not markers:
-        return None
-    if len(markers) != 1 or not re.fullmatch(r"\.ready-[a-f0-9]{32}", markers[0]):
-        raise ValueError("Invalid ETF income snapshot readiness")
-    ready = _private_child(slot, markers[0])
-    try:
-        if os.listdir(ready):
-            raise ValueError("Invalid ETF income snapshot readiness")
-    finally:
-        os.close(ready)
-    generation = _private_child(slot, ".generation-" + markers[0].removeprefix(".ready-"))
-    try:
-        return read_local_packet_at(generation, "snapshot.json", "ETF research income", private=True)
-    finally:
-        os.close(generation)
-
-
-def _publish_snapshot(parent, key, snapshot):
-    """Write an unlinked generation, then atomically publish an exclusive ready witness."""
-    _mkdir(parent, key)
-    slot = _private_child(parent, key)
-    try:
-        os.fsync(parent)
-        existing = _ready_snapshot(slot)
-        if existing is None:
-            generation_id = uuid4().hex
-            name = ".generation-" + generation_id
-            os.mkdir(name, mode=0o700, dir_fd=slot)
-            generation = _private_child(slot, name)
-            try:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                fd = os.open("snapshot.json", flags, 0o600, dir_fd=generation)
-                with os.fdopen(fd, "wb") as f:
-                    f.write(snapshot)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.fsync(generation)
-            finally:
-                os.close(generation)
-            os.fsync(slot)
-            # The immutable slot is reserved by digest. Its scoped lock
-            # serializes cooperative writers. Without a ready witness, a
-            # stopped generation is invisible; a retry may publish a new one.
-            os.mkdir(".ready-" + generation_id, mode=0o700, dir_fd=slot)
-            existing = _ready_snapshot(slot)
-        os.fsync(slot)
-        if existing != snapshot:
-            raise ValueError("Conflicting income evidence snapshot")
-    finally:
-        os.close(slot)
-
-
-def _read_snapshot(parent, version):
-    slot = _private_child(parent, version)
-    try:
-        ready = _ready_snapshot(slot)
-        if ready is None:
-            raise ValueError("ETF income snapshot publication not complete")
-        try:
-            # A previous writer can stop after creating the witness but
-            # before its final sync. A reader must finish that barrier on the
-            # same directory inode before exposing the immutable version.
-            os.fsync(slot)
-        except OSError:
-            raise ValueError("ETF income snapshot readiness could not be synchronized") from None
-        return json.loads(ready)
-    finally:
-        os.close(slot)
 
 
 def _capture(item, key):
@@ -188,6 +52,15 @@ def _verify_attachment(documents, key):
 
 
 def prepare(roots, args):
+    bounds = (getattr(args, "score_start", None), getattr(args, "score_end", None))
+    if dataset := getattr(args, "dataset", None):
+        if args.packet is not None or args.sha256 is not None or args.fetch_sina or (any(bounds) and not all(bounds)):
+            raise IncomeScopeError("Named preparation does not accept packet, digest or fetch options; supply both scoring bounds")
+        from prajna_core.data.etf_named_income import prepare_named
+
+        return prepare_named(roots, dataset, score_start=bounds[0], score_end=bounds[1])
+    if args.packet is None or args.sha256 is None or any(bounds):
+        raise ValueError("Explicit income preparation requires packet and digest, not named scoring options")
     from prajna_core.workspace.roots import contains_root
 
     original = args.packet.absolute()
@@ -216,7 +89,7 @@ def prepare(roots, args):
         if args.fetch_sina and ("capture" in item or collected != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()):
             raise ValueError("A live request needs today's acquisition date and no supplied capture")
     # Reject an unsafe destination before any explicit online transport.
-    with _directory(roots, scope, create=True):
+    with income_store(roots, scope, write=True):
         pass
     verify_document = partial(_verify_attachment, packet["documents"])
     results = {}
@@ -242,9 +115,8 @@ def prepare(roots, args):
         results[sym] = result
     snapshot = {"scope": scope, "assets": results, "attested_packet_sha256": args.sha256,
                 "report_interpretation": "operator_attested_documents_not_automatic_pdf_extraction"}
-    key = digest(snapshot)
-    with _directory(roots, scope, create=True) as parent, _snapshot_lock(parent, write=True):
-        _publish_snapshot(parent, key, canonical_json(snapshot).encode("ascii"))
+    with income_store(roots, scope, write=True) as store:
+        key = store.publish(snapshot)
     return {"status": "recorded", "income_version": key, "scope": SCOPE, "data_kind": kind,
             "tier": "personal_research_only", "from": first, "through": last,
             "coverage": {s: {k: r[k] for k in ("status", "reasons", "source_replay")}
@@ -258,8 +130,11 @@ def load_income(roots, symbols, days, kind, key):
     scope = _scope(roots, symbols, days[0], days[-1], kind)
     version = sha256_text(key, "income version")
     try:
-        with _directory(roots, scope) as parent, _snapshot_lock(parent):
-            snapshot = _read_snapshot(parent, version)
+        with income_store(roots, scope) as store:
+            try:
+                snapshot = store.read(version)
+            except IncomeScopeError as exc:
+                raise ValueError("Income version differs from the selected personal Discovery scope") from exc
     except FileNotFoundError:
         raise IncomeScopeError("No verified income version for this basket and interval. Use its actual warmup "
                                "start through scoring end to prepare personal research evidence.") from None

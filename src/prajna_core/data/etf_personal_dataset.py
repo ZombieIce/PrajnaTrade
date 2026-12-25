@@ -1186,6 +1186,32 @@ class PersonalDatasetView:
         self.checkpoint()
         return _metadata(self._record, self._source.body, self._selection)
 
+    def income_scope(self):
+        """Read-only, current Development income scope, never protected dates."""
+        self.checkpoint()
+        source, record = self._source, self._record
+        request = source.request
+        selected = list(self._selection["symbols"])
+        days = list(record["warmup"] + record["development"])
+        if (not days or self._selection["start"] != days[0] or self._selection["end"] != days[-1]
+                or not set(selected) <= set(request.symbols)
+                or record["version_id"] != source.body["source_version_id"]
+                or record["data_kind"] != request.data_kind):
+            raise DatasetIntakeError("Cannot verify the selected ETF income scope")
+        recipe = request.fixture_recipe
+        if request.data_kind == "synthetic":
+            from prajna_core.data.etf_personal_fixture import fixture_symbols, fixture_windows
+
+            windows = fixture_windows(recipe)
+            if ("date_view" in source.stored["plan"] or not set(request.symbols) <= set(fixture_symbols(recipe))
+                    or not windows[0][0] <= days[0] <= days[-1] <= windows[-1][1]):
+                raise DatasetIntakeError("Cannot verify the selected synthetic ETF income companion")
+        elif recipe is not None:
+            raise DatasetIntakeError("A real ETF dataset cannot select a synthetic income companion")
+        self.checkpoint()
+        return {"source_version_id": source.body["source_version_id"], "symbols": selected, "days": days,
+                "data_kind": request.data_kind, "fixture_recipe": recipe}
+
     def checkpoint(self):
         if not self._live:
             raise DatasetIntakeError("The ETF dataset scope is no longer open")

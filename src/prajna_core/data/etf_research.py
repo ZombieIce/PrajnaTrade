@@ -51,8 +51,8 @@ def register(commands, single):
             command.add_argument("--parameters", action=single, help="JSON parameter overrides")
             command.add_argument("--warmup", type=int, action=single, help="Shared history sessions (default 120)")
             command.add_argument("--dividends", choices=("reviewed", "research"), action=single,
-                                 help="Choose strict reviewed or personal research income; incomplete coverage stays price-only")
-            command.add_argument("--income-version", action=single, help="Pinned prajna-data etf-income version for research")
+                                 help="Reviewed or personal research income; named datasets select prepared evidence")
+            command.add_argument("--income-version", action=single, help="Explicit pinned operator-packet income version")
             command.add_argument("--validation-original-run", action=single,
                                  help="Require exactly reproduced ledgers from this selected prior named Development run")
             command.add_argument("--validation-evidence", action="store_true",
@@ -189,7 +189,18 @@ def _plan(roots, args):
     return _plan_for_schedule(roots, args, schedule, split, pin)
 
 
-def _plan_for_schedule(roots, args, schedule, split, pin):
+def _portfolio_income(roots, args, symbols, days, kind, *, view=None):
+    version = getattr(args, "income_version", None)
+    if args.dividends == "research" and getattr(args, "dataset", None) and version is None:
+        if view is None:
+            raise IncomeScopeError("A named research-income selection requires its live Development view")
+        from prajna_core.data.etf_named_income import resolve_named
+
+        return resolve_named(roots, view, symbols, days, kind)
+    return resolve_income(roots, args.dividends, version, symbols, days, kind)
+
+
+def _plan_for_schedule(roots, args, schedule, split, pin, *, income_view=None):
     """Build the strategy plan from a trusted scope, not from a caller-supplied authority claim."""
     from prajna_core.data.etf_events import share_events
     from prajna_core.registry.packages import load_package, strategies_root
@@ -260,9 +271,8 @@ def _plan_for_schedule(roots, args, schedule, split, pin):
     if "window" in schedule:
         plan["window"] = schedule["window"]
     if getattr(args, "dividends", None):
-        plan["dividend_evidence"] = resolve_income(
-            roots, args.dividends, getattr(args, "income_version", None), symbols,
-            plan["warmup"] + plan["development"], plan["data_kind"],
+        plan["dividend_evidence"] = _portfolio_income(
+            roots, args, symbols, plan["warmup"] + plan["development"], plan["data_kind"], view=income_view,
         )
         complete = plan["dividend_evidence"]["complete"]
         plan["limitations"] = [s for s in plan["limitations"] if s not in ("no_dividends", "price_return_only")]
@@ -346,9 +356,8 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
     path = _trial_path(roots, meta["cycle_id"], args.run, binding)
     require_fresh(path)
     if "dividend_evidence" in plan:
-        evidence = resolve_income(
-            roots, args.dividends, getattr(args, "income_version", None), selection["symbols"],
-            meta["warmup"] + meta["dev_calendar"], meta["data_kind"],
+        evidence = _portfolio_income(
+            roots, args, selection["symbols"], meta["warmup"] + meta["dev_calendar"], meta["data_kind"], view=view,
         )
         if evidence != plan["dividend_evidence"]:
             raise TrialError("ETF dividend evidence changed; preview again")
@@ -773,7 +782,7 @@ def _dataset_discovery(roots, args):
                 "rules": {key: digest(original[key]) for key in ("execution_policy", "execution_basis",
                                                                  "benchmark_members", "opening_evidence", "limits")},
             }
-        plan, package = _plan_for_schedule(roots, args, schedule, {}, pin)
+        plan, package = _plan_for_schedule(roots, args, schedule, {}, pin, income_view=view)
         plan.update(data_layout=layout, dataset=meta["dataset_name"], dataset_id=meta["dataset_id"], cycle_id=cycle)
         if original is not None:
             fields = ("strategy_id", "package", "parameters", "symbols", "warmup", "development", "options",
