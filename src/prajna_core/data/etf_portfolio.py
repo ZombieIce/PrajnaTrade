@@ -16,6 +16,14 @@ from prajna_core.adapters.observed_replay import (
 )
 from prajna_core.contracts import TargetAllocationIntent
 from prajna_core.contracts.schema import digest, number
+from prajna_core.data.etf_threshold import (
+    DELAYED_FORWARD_PHASE_PURPOSE,
+    DELAYED_FORWARD_PHASE_SCOPE,
+    REAL_FORWARD_PHASE_PURPOSE,
+    REAL_FORWARD_PHASE_SCOPE,
+    delayed_forward_phase_projection,
+    real_forward_phase_projection,
+)
 from prajna_core.data.etf_threshold_model import L3_OPEN
 from prajna_core.data.etf_valuation import portfolio_panel
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -29,7 +37,7 @@ _MAX_RETRIES = 3
 
 
 def _prepare(projection, package, params, score_start, research_income=None, *, validation=False, shadow_replay=False,
-             shadow_forward_drill=False, shadow_forward_phase=False, incremental=False, valuation_archive=None):
+             shadow_forward_drill=False, shadow_forward_phase=False, incremental=False, valuation_archive=None, real_forward_phase=False):
     manifest = package.manifest
     requirement, = manifest.data_requirements
     symbols = tuple(sorted(requirement.universe))
@@ -41,6 +49,12 @@ def _prepare(projection, package, params, score_start, research_income=None, *, 
         if shadow_forward_drill or shadow_forward_phase:
             raise ValueError("Shadow replay and forward drill scopes are mutually exclusive")
         scope, purpose = "native_etf_shadow_replay_projection_v1", "historical_shadow_replay"
+    elif real_forward_phase:
+        if (validation or shadow_forward_drill or not shadow_forward_phase
+                or not (real_forward_phase_projection(projection) or delayed_forward_phase_projection(projection))):
+            raise ValueError("Expected the separate real price-only phase computation shape")
+        scope, purpose = ((DELAYED_FORWARD_PHASE_SCOPE, DELAYED_FORWARD_PHASE_PURPOSE)
+                          if delayed_forward_phase_projection(projection) else (REAL_FORWARD_PHASE_SCOPE, REAL_FORWARD_PHASE_PURPOSE))
     elif shadow_forward_drill or shadow_forward_phase:
         if (validation or projection["data_kind"] != "synthetic" or projection.get("actual_forward") is not False
                 or "dividend_evidence" in projection):
@@ -436,6 +450,49 @@ def run_shadow_forward_closing(projection, package, parameters, *, options, chec
                                 opening_prefix=expected_prefix, closing_opening=opening, resume_state=resume_state, valuation_archive=valuation_archive)
 
 
+def run_real_forward_phase_economics(projection, package, parameters, *, options, checkpoint, account_roles,
+                                     expected_prefix, opening=None, resume_state=None, valuation_archive=None):
+    """Pure native three-book phase calculation; the account owner authorizes and commits separately."""
+    if not real_forward_phase_projection(projection):
+        raise ValueError("Expected the distinct real phase computation scope")
+    day = projection["dev_calendar"][-1]
+    if ((resume_state is None and (expected_prefix or len(projection["dev_calendar"]) != 1))
+            or (resume_state is not None and (not expected_prefix or len(projection["dev_calendar"]) != 2))):
+        raise ValueError("Real phase requires genesis or the sealed adjacent complete continuation")
+    if opening is None:
+        if any(row["session"] == day and row["field"] not in {"etf_open", "opening_suspended"}
+               for row in projection["observations"]):
+            raise ValueError("Real opening cannot consume same-day closing fields")
+    elif opening["date"] != day:
+        raise ValueError("Closing requires the immutable same-day opening")
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True, forward_phase=True,
+                                opening_prefix=expected_prefix, closing_opening=opening, resume_state=resume_state,
+                                valuation_archive=valuation_archive, real_forward_phase=True)
+
+
+def run_delayed_forward_phase_economics(projection, package, parameters, *, options, checkpoint, account_roles,
+                                        expected_prefix, opening=None, resume_state=None, valuation_archive=None,
+                                        lock_next=False):
+    """B-only delayed economics, using the original isolated three-book engine."""
+    if not delayed_forward_phase_projection(projection):
+        raise ValueError("Expected the delayed daily price-only phase computation shape")
+    day = projection["dev_calendar"][-1]
+    if ((resume_state is None and (expected_prefix or len(projection["dev_calendar"]) != 1))
+            or (resume_state is not None and (not expected_prefix or len(projection["dev_calendar"]) != 2))):
+        raise ValueError("Delayed phase requires genesis or sealed adjacent complete continuation")
+    if opening is None:
+        if any(row["session"] == day and row["field"] not in {"etf_open", "opening_suspended"}
+               for row in projection["observations"]):
+            raise ValueError("Delayed opening cannot consume execution-day close")
+    elif opening["date"] != day:
+        raise ValueError("Delayed closing requires the immutable same-day opening")
+    return _run_shadow_sessions(projection, package, parameters, options=options, checkpoint=checkpoint,
+                                account_roles=account_roles, forward_drill=True, forward_phase=True,
+                                opening_prefix=expected_prefix, closing_opening=opening, resume_state=resume_state,
+                                valuation_archive=valuation_archive, real_forward_phase=True, lock_delayed_next=lock_next)
+
+
 def _retry_state(orders):
     return {"retries": orders.retries, "paused": orders.paused,
             "intent": orders.pending.to_legacy() if orders.pending else None,
@@ -463,7 +520,8 @@ def _restore_continuation_group(orders, state):
 
 
 def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint, account_roles, forward_drill,
-                         forward_phase=False, opening_prefix=None, closing_opening=None, resume_state=None, valuation_archive=None):
+                         forward_phase=False, opening_prefix=None, closing_opening=None, resume_state=None, valuation_archive=None,
+                         real_forward_phase=False, lock_delayed_next=None):
     from prajna_core.adapters.observed_replay import ObservedReplay
 
     checkpoint()
@@ -474,7 +532,8 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
         raise ValueError("Expected exact frozen ETF cost options")
     params = package.normalized_parameters(parameters)
     package, panel, count = _prepare(projection, package, params, None, shadow_replay=not forward_drill,
-                                     shadow_forward_drill=forward_drill, shadow_forward_phase=forward_phase,
+                                     shadow_forward_drill=forward_drill and not real_forward_phase, shadow_forward_phase=forward_phase,
+                                     real_forward_phase=real_forward_phase,
                                      incremental=resume_state is not None, valuation_archive=valuation_archive)
     candidate = account_roles["candidate"]
     members = account_roles["benchmark"]["members"]
@@ -486,11 +545,26 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
             or candidate["variant"] != package.manifest.strategy_id
             or set(account_roles) != {"candidate", "benchmark", "buy_hold"}):
         raise ValueError("Shadow execution differs from admitted account roles")
-    runner = RestrictedRunner()
-    decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
-    if decision.identity.to_json() != candidate["strategy_identity"]:
-        raise ValueError("Shadow execution differs from admitted strategy identity")
-    runner.check_available()
+    delayed_no_decision = delayed_forward_phase_projection(projection) and (
+        closing_opening is None or lock_delayed_next is False)
+    if delayed_no_decision:
+        # Old-order settlement is pure account economics. Even preflight or
+        # importing the strategy worker could make a lawful late settlement
+        # depend on a process unrelated to the already sealed order.
+        if package.identity(params).to_json() != candidate["strategy_identity"]:
+            raise ValueError("Shadow execution differs from admitted strategy identity")
+
+        def forbidden_decision(*args, **kwargs):
+            raise ValueError("Delayed settlement cannot invoke the strategy")
+
+        replay_context = nullcontext(forbidden_decision)
+    else:
+        runner = RestrictedRunner()
+        decision = PackageDecision(package, params, runner=runner, observed_sparse_bars=True)
+        if decision.identity.to_json() != candidate["strategy_identity"]:
+            raise ValueError("Shadow execution differs from admitted strategy identity")
+        runner.check_available()
+        replay_context = decision.replay()
 
     def engine(decide, *, count=0, marked_bands=False):
         owned = panel.for_ledger(capture_opening_references=opening_prefix is not None)
@@ -500,7 +574,7 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
             schedule={"signal_note_key": "note"}, trading_cost_policy=None, open_ended=True, **options,
         )
 
-    with decision.replay() as worker:
+    with replay_context as worker:
         accounts = {
             "candidate": engine(worker, count=count, marked_bands=params.get("frequency") == "band"),
             "benchmark": engine(_equal(members, len(panel.symbols) > 1)),
@@ -536,13 +610,15 @@ def _run_shadow_sessions(projection, package, parameters, *, options, checkpoint
                             raise ValueError("Rebuilt prior retry state differs from immutable opening")
                         book.panel.restore_opening_state(day, persisted["valuation_opening_state"], persisted["share_changes"])
                         # Never call the D opening on the rebuilt account.
-                        row = book.closing_snapshot(persisted)
+                        row = (book.closing_snapshot(persisted, allow_decision=lock_delayed_next is not False)
+                               if delayed_forward_phase_projection(projection) else book.closing_snapshot(persisted))
                         continuation[role] = {**book.continuation_state(day), "group": _continuation_group(book.groups),
                                               "panel": book.panel.continuation_state(day)}
                     result[role] = row
                 checkpoint()
                 return {"date": day, "accounts": result, **({"resume_state": continuation,
-                        "valuation_archive": panel.market_valuation_archive() if resume_state is None else None}
+                        "valuation_archive": (panel.market_valuation_archive() if resume_state is None
+                            else {day: panel.market_valuation_archive()[day]} if real_forward_phase else None)}
                         if closing_opening is not None else {})}
             row = {"date": day, "accounts": {role: book.step() for role, book in accounts.items()}}
             if opening_prefix is not None and row != opening_prefix[index]:

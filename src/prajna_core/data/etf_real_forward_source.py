@@ -188,36 +188,63 @@ def check_real_forward_warmup_grant(scope, approval, source, grant, authorizatio
 
 
 def _open_provider_source(roots, scope, *, purpose, source_reference_digest):
-    """No authorized real provider registry/adapter is currently implemented."""
-    raise RealForwardSourceUnavailable("No independently verified lawful real forward source")
+    """Private checked-store route; no installed lawful entitlement by default."""
+    from .etf_real_forward_store import (
+        ProviderStoreUnavailable,
+        open_real_provider_store,
+        require_real_provider_entitlement,
+    )
+
+    try:
+        require_real_provider_entitlement(roots, scope, source_reference_digest)
+    except ProviderStoreUnavailable as error:
+        raise RealForwardSourceUnavailable(str(error)) from None
+
+    @contextmanager
+    def opened():
+        try:
+            with open_real_provider_store(roots, scope, purpose=purpose,
+                                          source_reference_digest=source_reference_digest) as checked:
+                yield checked
+        except ProviderStoreUnavailable as error:
+            raise RealForwardSourceUnavailable(str(error)) from None
+
+    return opened()
 
 
 def _inspect_provider_observations(roots, scope, source, day):
-    """No actual lawful observation reader; future result is (observations, prior verified input day)."""
-    raise RealForwardSourceUnavailable("No independently verified real forward observation store")
+    """Only actual stored, verified observation metadata; no economic day."""
+    rows = _inspect_provider_market_facts(roots, scope, source, (day,))
+    return ({key.split("/", 1)[1]: {name: row[name] for name in (
+        "source_version", "fact_digest", "receipt_digest", "query_digest", "effective_at",
+        "received_at", "queryable_observed_by")} for key, row in rows.items()}, None)
 
 
 def _inspect_provider_market_facts(roots, scope, source, days):
-    """Trusted adapter must read actual stored bytes and verify immutable receipt/query and raw quality.
-
-    Narrow normalized facts never replace raw admission quality checks. There
-    is no configured real adapter; tests may substitute only this private seam.
-    """
-    raise RealForwardSourceUnavailable("No independently verified real forward market facts")
+    """Exact independent day/tail records, no discovery or new acquisition."""
+    return _read_store_facts(roots, scope, source, days, tuple(scope["fields"]))
 
 
 def _inspect_provider_phase_facts(roots, scope, source, day, fields):
-    """Trusted narrow provider read; never fall back to a full day payload.
-
-    The adapter must verify actual packet/fact/receipt/query bindings and raw
-    admission quality if that route is used. No lawful provider is installed.
-    """
-    raise RealForwardSourceUnavailable("No independently verified real forward phase facts")
+    """Trusted narrow provider read; never fall back to a full day payload."""
+    return _read_store_facts(roots, scope, source, (day,), fields)
 
 
 def _inspect_provider_committed_forward_facts(roots, scope, source, day, facts_digest):
-    """Future immutable archive lookup, not a fresh market data request."""
-    raise RealForwardSourceUnavailable("No independently verified committed forward observation archive")
+    """Read immutable original evidence against the already committed digest."""
+    rows = _inspect_provider_market_facts(roots, scope, source, (day,))
+    if digest(rows) != facts_digest:
+        raise ValueError("Committed forward archive differs from its pinned facts")
+    return rows
+
+
+def _read_store_facts(roots, scope, source, days, fields):
+    from .etf_real_forward_store import ProviderStoreUnavailable, read_real_provider_facts
+
+    try:
+        return read_real_provider_facts(roots, scope, source, days, fields)
+    except ProviderStoreUnavailable as error:
+        raise RealForwardSourceUnavailable(str(error)) from None
 
 
 @contextmanager
