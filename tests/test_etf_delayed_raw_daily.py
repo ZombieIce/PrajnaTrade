@@ -8,6 +8,7 @@ import pytest
 from prajna_core.adapters.baostock_daily import COLUMNS
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.data import etf_delayed_raw_daily as data
+from prajna_core.data.etf_delayed_raw_provider import RealRawProviderUnavailable
 
 MEMBERS = ['159980', '159981', '159985', '510360', '510880', '511010', '511260', '512100', '513300', '513500', '513520', '518880']
 DAY = '2025-03-21'
@@ -48,7 +49,7 @@ def test_independent_raw_prepare_verify_repeat_withdraw_and_default_hold(tmp_pat
     with pytest.raises(ValueError):
         data.preview_delayed_raw_daily(roots,day=data._clock().date().isoformat(),symbols=MEMBERS)
     real = data.preview_delayed_raw_daily(roots,day=DAY,symbols=MEMBERS)
-    with pytest.raises(ValueError,match='provider entitlement'):
+    with pytest.raises(RealRawProviderUnavailable,match='Real raw HOLD: .*verifier not installed'):
         data.authorize_delayed_raw_daily(roots,day=DAY,symbols=MEMBERS,authorization_id='real-not-authorized',
             approved_by='not actually approved',expires_at=expires,confirm_plan_id=real['plan_id'])
     assert state['transport']==0
