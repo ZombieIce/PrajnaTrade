@@ -4,6 +4,10 @@ Describe the user task, existing path, change and remaining limitations.
 Link relevant issues with Refs. Separate synthetic checks, real use and human acceptance.
 Keep private data and local identifiers out of this PR.
 
+Reference the eight assignment requirements in [#350](https://github.com/ZombieIce/PrajnaTrade/issues/350)
+in the existing task. Report differences, evidence and remaining gaps here
+without duplicating the handoff.
+
 ## 个人研究
 
 What does the researcher do differently with already-covered data? Distinguish

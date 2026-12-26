@@ -10,6 +10,9 @@ no-change entry for internal work. Follow [delivery ownership](docs/agents/deliv
 ## Agent skills
 
 ### Engineering delivery
+Apply the [eight assignment requirements](docs/agents/delivery.md#assignment-checklist)
+to every handoff, subtask, resumption, fix and reassignment. Reuse the same
+record for acceptance and delivery.
 For a delivery goal (e.g. “推进至 #247”), resumption or Dot handoff, start with
 [prajna-deliver](.agents/skills/prajna-deliver/SKILL.md). For implementation,
 review and PRs, read [project delivery rules](docs/agents/delivery.md) before
