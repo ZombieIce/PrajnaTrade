@@ -1,12 +1,12 @@
 """One daily B account owner. No public caller accepts source data or a clock."""
 
 import json
-from contextlib import ExitStack
-from datetime import UTC, datetime
+from contextlib import ExitStack, nullcontext
+from datetime import UTC, datetime, time
 from threading import get_ident
 from zoneinfo import ZoneInfo
 
-from prajna_core.contracts.schema import canonical_json, digest, sha256_text, text
+from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text, text
 from prajna_core.governance.named_validation import (
     open_personal_synthetic_forward_drill_write_lease,
     restore_named_forward_package,
@@ -17,6 +17,7 @@ from .delayed_forward_owner import (
     _authenticated,
     _DelayedLedger,
     _drill_mode_lock,
+    _hold_real_delayed_account_checkpoint,
     _synthetic_identity,
 )
 from .delayed_forward_owner import (
@@ -25,7 +26,11 @@ from .delayed_forward_owner import (
 from .delayed_forward_records import (
     _delayed_report,
     _read_b_records,
+    _real_entry_reference,
     _stage_b_record,
+    _synthetic_raw_evidence,
+    _synthetic_raw_metadata,
+    _verify_real_references,
 )
 from .forward_drill_state import FORWARD_DRILL_ACCOUNT_PURPOSE
 from .forward_release import open_real_forward_economic_release, open_real_forward_release
@@ -63,10 +68,28 @@ def _report(identity, approval, records):
     if records:
         for role, order in records[-1]["plan"]["orders"].items():
             accounts[role]["pending_orders"] = [order] if order is not None else []
-    return {**identity, "account_approval": approval, "status": "delayed_proxy_sealed" if records else "awaiting_data_authorization",
-            "sessions": len(rows), "as_of_session": rows[-1]["date"] if rows else None,
-            "accounts": accounts, "relative_to": relative, "schedule_enabled": False, "actual_forward": False,
-            "daily_report": _delayed_report(records[-1], records[:-1]) if records else None}
+    result = {**identity, "account_approval": approval, "status": "delayed_proxy_sealed" if records else "awaiting_data_authorization",
+              "sessions": len(rows), "as_of_session": rows[-1]["date"] if rows else None,
+              "accounts": accounts, "relative_to": relative, "schedule_enabled": False, "actual_forward": False,
+              "daily_report": _delayed_report(records[-1], records[:-1]) if records else None}
+    if records and identity["data_kind"] == "real":
+        last = records[-1]
+        evidence = {"source_series_id": last["source_series_id"], "source_version": last["source_version"],
+                    "packet_digest": last["packet_digest"], "received_at": last["data_received_at"],
+                    "read_at": last["data_read_at"], "actual_read_at": last["source_read_at"]}
+        if last["seed"]:
+            evidence.update(history_entry_count=len(last["history_entries"]), history_entries_digest=digest(last["history_entries"]))
+        else:
+            evidence.update(published_entry_digest=last["published_entry_digest"],
+                            source_previous_entry_digest=last["source_previous_entry_digest"])
+        result["source_evidence"] = evidence
+    elif records and identity["data_kind"] == "synthetic":
+        consumed = next((row for row in reversed(records) if "raw_evidence" in row), None)
+        if consumed is not None:
+            result["source_evidence"] = {"data_kind": "synthetic", "clock_basis": "invented_fixture",
+                "raw_host_clock_basis": "actual_host_verified_whole_transfer", "raw_economic_session": consumed["snapshot"]["date"],
+                "raw_evidence": consumed["raw_evidence"], "raw_packet_actual_read_at": consumed["source_read_at"]}
+    return result
 
 
 def _stored_binding(db):
@@ -110,7 +133,9 @@ def _report_current_b(roots, identity, release_check):
         if live != approval or same_binding != binding:
             raise ValueError("Delayed account or binding changed while verifying report")
 
-    with open_verified_delayed_daily_source_lease(roots, identity, approval, account_checkpoint=account_checkpoint) as (
+    witness = (_hold_real_delayed_account_checkpoint(roots, identity, approval, account_checkpoint)
+               if identity["data_kind"] == "real" else nullcontext())
+    with witness, open_verified_delayed_daily_source_lease(roots, identity, approval, account_checkpoint=account_checkpoint) as (
             source, source_check):
         if _binding(identity, approval, source) != binding:
             raise ValueError("Delayed report lacks current exact source/grant binding")
@@ -119,6 +144,8 @@ def _report_current_b(roots, identity, release_check):
             try:
                 source_check()
                 records = _read_b_records(db, binding)[0]
+                if identity["data_kind"] == "real":
+                    _verify_real_references(source_check, records)
                 source_check()
                 current()
                 return _report(identity, approval, records)
@@ -210,7 +237,38 @@ def _binding(identity, approval, source):
             or source.get("actual_forward") is not False):
         raise ValueError("Source is not an independent same-kind B grant")
     binding["data_kind"] = identity["data_kind"]
-    for key in set(binding) - {"mode", "first_decision_day", "data_kind"}:
+    if "raw_evidence" in source or "raw_manifest_digest" in source:
+        if identity["data_kind"] != "synthetic" or source.get("clock_basis") != "invented_fixture":
+            raise ValueError("Invented raw B evidence cannot satisfy real or ordinary source authority")
+        raw = source.get("raw_evidence")
+        packet_digest = raw.get("packet_digest") if isinstance(raw, dict) else None
+        evidence = _synthetic_raw_metadata(raw, day=source["first_decision_day"], packet_digest=packet_digest,
+                                           host_now=_now())
+        if source.get("raw_manifest_digest") != digest(evidence):
+            raise ValueError("Synthetic raw evidence manifest differs from authorized source")
+        binding.update(raw_manifest_digest=source["raw_manifest_digest"], raw_execution_day=evidence["day"],
+                       raw_packet_digest=evidence["packet_digest"])
+    if identity["data_kind"] == "real":
+        calendar = source["calendar"]
+        members = sorted(set().union(*(role["members"] for role in identity["account_roles"].values())) - {"CASH"})
+        stamps = [datetime.fromisoformat(value) for value in (
+            identity["admitted_at"], approval["approved_at"], source["history_grant_approved_at"], source["daily_grant_approved_at"])]
+        if any(stamp.utcoffset() is None for stamp in stamps):
+            raise ValueError("Real B first decision requires actual aware approval timestamps")
+        validation = identity["validation_scoring_sessions"]
+        threshold = max(validation[-1], *(stamp.astimezone(_SH).date().isoformat() for stamp in stamps))
+        if (source.get("clock_basis") != "actual_shanghai"
+                or source.get("history_count") != identity["warmup_sessions"] + 1
+                or type(source["history_count"]) is not int
+                or not calendar or calendar != sorted(set(session(day, "real B calendar") for day in calendar))
+                or source["first_decision_day"] not in calendar or source["first_decision_day"] <= threshold
+                or calendar.index(source["first_decision_day"]) < source["history_count"]
+                or source["members"] != members
+                or source["history_source_version"] == source["source_version"]
+                or source["history_grant_digest"] == source["daily_grant_digest"]):
+            raise ValueError("Real B source series, actual clock, calendar or independent history grant differs")
+        binding["history_count"] = source["history_count"]
+    for key in set(binding) - {"mode", "first_decision_day", "data_kind", "history_count", "raw_execution_day"}:
         sha256_text(binding[key], key)
     return binding
 
@@ -232,6 +290,8 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
         current()
         if _authenticated(roots, identity, ledger, db) != approval or _stored_binding(db) != binding:
             raise ValueError("Delayed account authority changed before commit")
+        if identity["data_kind"] == "real":
+            _verify_real_references(source_check, _read_b_records(db, binding)[0])
         final_check()
         current()
         db.commit()
@@ -269,6 +329,8 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
                 if live != approval:
                     raise ValueError("Delayed account approval changed during Data custody")
 
+            if not synthetic:
+                held.enter_context(_hold_real_delayed_account_checkpoint(roots, identity, approval, account_checkpoint))
             source, source_check = held.enter_context(open_verified_delayed_daily_source_lease(
                 roots, identity, approval, account_checkpoint=account_checkpoint, finalize=commit))
             binding = _binding(identity, approval, source)
@@ -281,11 +343,16 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
             if stored is not None and stored != binding:
                 raise ValueError("Delayed account has a different immutable source/calendar binding")
             records = _read_b_records(db, binding)[0] if stored else []
+            if not synthetic:
+                _verify_real_references(source_check, records)
             release_check()
             source_check()
             current()
             market_clock = source_check.market_now if synthetic else _now
-            now = market_clock().astimezone(_SH)
+            sampled = market_clock()
+            if not isinstance(sampled, datetime) or sampled.utcoffset() is None:
+                raise ValueError("Delayed owner supplied a naive clock")
+            now = sampled.astimezone(_SH)
             last_owner_sample = now
 
             def owner_now():
@@ -314,8 +381,8 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
                 if stored is None:
                     db.execute("INSERT INTO delayed_forward_binding VALUES (1,?,?)", (digest(binding), canonical_json(binding)))
                 if not records:
-                    if today != source["first_decision_day"]:
-                        raise ValueError("First delayed decision lacks independently granted seed; HOLD")
+                    if today != source["first_decision_day"] or (not synthetic and now.time() >= time(9, 10)):
+                        raise ValueError("First delayed decision lacks timely independently granted seed; HOLD")
                     seeds = source_check.read_seed_history()
                     at = calendar.index(today)
                     seed_count = identity["warmup_sessions"] + 1
@@ -329,7 +396,7 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
                     if records[-1]["plan"]["day"] != calendar[calendar.index(today)-1]:
                         raise ValueError("Delayed daily missing older account day; HOLD, never backfill orders")
                     packet = source_check.read_previous_daily()
-                    if packet["source_version"] != source["source_version"]:
+                    if synthetic and packet["source_version"] != source["source_version"]:
                         raise ValueError("Delayed day source differs from exact binding")
                     history = []
                 restore = restore_shadow_package if synthetic else restore_named_forward_package
@@ -346,12 +413,45 @@ def advance_delayed_account(roots, release_id, candidate_id, *, receipt_id, acco
                 checked_at = owner_now()
                 if checked_at < now or checked_at.date().isoformat() != today:
                     raise ValueError("Delayed daily clock changed after source read")
+                real_references = []
+                synthetic_raw = None
+                if synthetic and "raw_manifest_digest" in binding:
+                    if any("raw_evidence" in item for item in history):
+                        raise ValueError("Independent synthetic seed cannot be described as raw-derived")
+                    if records and packet["previous_day"] == binding["raw_execution_day"]:
+                        synthetic_raw = _synthetic_raw_evidence(packet.get("raw_evidence"), day=binding["raw_execution_day"],
+                            packet_digest=packet["packet_digest"], actual_read_at=packet.get("actual_read_at"), host_now=_now())
+                        if (digest(synthetic_raw) != binding["raw_manifest_digest"] or synthetic_raw["packet_digest"] != binding["raw_packet_digest"]):
+                            raise ValueError("Synthetic B packet differs from the exact authorized raw receipt manifest")
+                    elif "raw_evidence" in packet:
+                        raise ValueError("Raw evidence outside the exact synthetic execution day")
+                elif synthetic and any("raw_evidence" in item for item in (*history, packet)):
+                    raise ValueError("Synthetic raw evidence requires a separate bound Data source")
+                if not synthetic:
+                    if not records and (checked_at.time() >= time(9, 10) or packet.get("can_lock_today") is not True):
+                        raise ValueError("First real delayed decision missed cutoff or complete evidence; HOLD")
+                    real_references = [
+                        _real_entry_reference(item, binding, history=not records,
+                                              previous=records[-1] if records else None, checked_at=checked_at)
+                        for item in (*history, packet)
+                    ]
                 record = calculate_daily_close(identity, package, bundle["parameters"], packet=packet, history=history,
                     previous=records[-1] if records else None, prefix=[item["snapshot"] for item in records],
                     calendar=calendar, checked_at=checked_at, checkpoint=checkpoint)
                 record["data_kind"] = identity["data_kind"]
                 record["clock_basis"] = "invented_fixture" if synthetic else "actual_shanghai"
-                record["owner_processed_at"] = _now().isoformat()
+                record["owner_processed_at"] = (_now() if synthetic else owner_now()).isoformat()
+                if synthetic_raw is not None:
+                    record["raw_evidence"] = synthetic_raw
+                if not synthetic:
+                    record["source_series_id"] = binding["source_version"]
+                    if record["seed"]:
+                        record["history_entries"] = real_references
+                    else:
+                        record["published_entry_digest"] = packet["published_entry_digest"]
+                        record["source_previous_entry_digest"] = packet["source_previous_entry_digest"]
+                        for field in ("receipt_digest", "readback_digest", "provenance_digest"):
+                            record[field] = packet[field]
                 _, final_check = _stage_b_record(db, binding, record, owner_checkpoint=checkpoint, owner_now=owner_now)
                 stage = (ledger, db, current, identity, approval, binding, final_check)
                 result = _report(identity, approval, _read_b_records(db, binding)[0])

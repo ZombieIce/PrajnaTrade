@@ -5,18 +5,23 @@ and actual receive/readback evidence for each settled day. Independent history
 and daily grants bind exact B account and source versions before body access.
 This module never opens the original Validation dataset or a live source.
 """
-import json
 import os
-import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
+from hashlib import sha256
 from threading import get_ident
 from zoneinfo import ZoneInfo
 
-from prajna_core.contracts.schema import canonical_json, digest, session, sha256_text, text
+from prajna_core.contracts.schema import digest, session, sha256_text, text
 from prajna_core.data.daily_package import package_instant
 from prajna_core.data.etf_delayed_daily import checked_settled_daily_packet, delayed_daily_members
+from prajna_core.data.etf_delayed_daily_custody import (
+    DelayedDailySourceUnavailable as DelayedDailySourceUnavailable,
+)
+from prajna_core.data.etf_delayed_daily_custody import packet_identity as _packet_identity
+from prajna_core.data.etf_delayed_daily_custody import read_pinned_day as _read_pinned_day
+from prajna_core.data.etf_delayed_daily_custody import real_delayed_scope as _scope
 from prajna_core.data.etf_shadow_observation_store import (
     day_object_name,
     observation_exists,
@@ -34,9 +39,6 @@ _NSP = 'etf-shadow-delayed-daily-v1'
 _PURPOSES = (DAILY_DELAYED_HISTORY, DAILY_DELAYED_FORWARD)
 _SH = ZoneInfo('Asia/Shanghai')
 
-
-class DelayedDailySourceUnavailable(ValueError):
-    """No independently verified source, entitlement or settled data."""
 
 
 def _now():
@@ -60,49 +62,6 @@ def _check_daily_packet_provenance(roots, source, grant, body):
 _UNAVAILABLE_PROVENANCE = _check_daily_packet_provenance
 
 
-def _file_pin(info):
-    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_uid != os.geteuid() or info.st_nlink != 1 or not 0 < info.st_size <= 4*1024*1024):
-        raise ValueError('Unsafe independent delayed daily packet')
-    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns,
-            info.st_uid, info.st_mode, info.st_nlink)
-
-
-def _packet_identity(fd, ref):
-    try:
-        return _file_pin(os.stat(day_object_name(ref), dir_fd=fd, follow_symlinks=False))
-    except OSError:
-        raise ValueError('Missing independent delayed daily packet') from None
-
-
-def _read_pinned_day(fd, ref, pin):
-    """Pin the actual opened descriptor before any body access, not just the pathname."""
-    try:
-        opened = os.open(day_object_name(ref), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-    except OSError:
-        raise ValueError('Missing or unsafe independent delayed daily packet') from None
-    try:
-        if _file_pin(os.fstat(opened)) != pin:
-            raise ValueError('Delayed daily packet changed before any body read')
-        size = pin[2]
-        data = bytearray()
-        while len(data) < size:
-            chunk = os.read(opened, min(65536, size-len(data)))
-            if not chunk:
-                break
-            data.extend(chunk)
-        if len(data) != size or _file_pin(os.fstat(opened)) != pin or _packet_identity(fd, ref) != pin:
-            raise ValueError('Delayed daily packet changed while reading')
-        try:
-            body = json.loads(data)
-        except (ValueError, UnicodeError):
-            raise ValueError('Invalid independent delayed daily packet') from None
-        if data != canonical_json(body).encode('ascii') or digest(body) != ref:
-            raise ValueError('Independent delayed daily packet digest differs')
-        return body
-    finally:
-        os.close(opened)
-
 
 def _clock():
     at = _now()
@@ -110,37 +69,6 @@ def _clock():
         raise ValueError('Expected actual aware delayed daily clock')
     return at.astimezone(_SH)
 
-
-def _scope(roots, identity, approval, at):
-    if (identity.get('scope') != 'named_real_pending_forward_account_v1'
-            or identity.get('tracking_mode') != 'daily_delayed' or identity.get('mode') != 'forward'
-            or identity.get('data_kind') != 'real' or identity.get('validation_mode') != 'personal_validation'
-            or identity.get('warmup_sessions') != 120):
-        raise ValueError('Delayed daily source requires original personal Validation and explicit B account')
-    for key in ('release_id', 'candidate_digest', 'validation_receipt_id', 'validation_report_digest',
-                'release_admission_digest', 'source_reference_digest'):
-        sha256_text(identity[key], key)
-    text(identity['account_id'], 'B account')
-    if not identity.get('runtime_identity') or not identity.get('strategy_identity'):
-        raise ValueError('B account requires exact admitted runtime and strategy')
-    owner = owner_workspace_reference(roots)
-    if (identity['owner'], identity['operator_uid']) != (owner, os.geteuid()) or (
-            approval.get('owner'), approval.get('operator_uid')) != (owner, os.geteuid()):
-        raise ValueError('Delayed daily owner differs from current workspace')
-    if (set(approval) != {'id', 'approved_by', 'purpose', 'owner', 'operator_uid', 'approved_at', 'expires_at'}
-            or approval.get('purpose') != 'personal_real_forward_account_only'):
-        raise ValueError('Independent B account approval requires exact existing purpose')
-    text(approval['id'], 'B account approval')
-    text(approval['approved_by'], 'account approver')
-    admitted, released, approved, expires = [package_instant(value, 'B approval chronology') for value in (
-        identity['admitted_at'], identity['release_expires_at'], approval['approved_at'], approval['expires_at'])]
-    if not admitted <= approved <= at < expires <= released:
-        raise ValueError('Delayed daily account approval expired or chronology differs')
-    validation = identity['validation_scoring_sessions']
-    if not validation or list(validation) != sorted(set(session(day, 'original Validation') for day in validation)):
-        raise ValueError('Expected original Validation calendar metadata')
-    return {'identity_digest': digest(identity), 'approval_digest': digest(approval), 'owner': owner,
-            'members': delayed_daily_members(identity['account_roles']), 'validation_end': validation[-1]}
 
 
 def _keys(binding, purpose):
@@ -154,7 +82,8 @@ def _load(fd, binding, purpose, at, approval):
         raise ValueError('Independent delayed daily source or grant revoked')
     source = read_observation(fd, source_name)
     grant = read_observation(fd, grant_name)
-    if (not isinstance(source, dict) or set(source) != {
+    extra = {'raw_link'} if isinstance(source, dict) and purpose == 'synthetic_delayed_daily_forward_only' and 'raw_link' in source else set()
+    if (not isinstance(source, dict) or set(source) != extra | {
             'scope', 'data_kind', 'purpose', 'account_binding_digest', 'calendar', 'members', 'source_version',
             'permission_digest', 'permission_expires_at', 'day_refs'}
             or source['scope'] != 'named_delayed_daily_source_v1' or source['purpose'] != purpose
@@ -374,20 +303,92 @@ def _drill_packet(binding, calendar, version, day):
             'received_at': received_day+'T08:30:00+08:00', 'read_at': received_day+'T08:31:00+08:00', 'rows': rows}
 
 
-def _drill_source(binding, approval, purpose):
+def _raw_version(binding, calendar, receipt_digest):
+    from prajna_core.data.etf_delayed_raw_fixture import RECIPE
+
+    return digest([RECIPE, binding, SYNTHETIC_DELAYED_FORWARD, calendar, receipt_digest])
+
+
+def _raw_evidence(receipt, day, packet_digest):
+    return {'day': day, 'receipt_digest': receipt['receipt_digest'], 'capture_digest': receipt['capture']['sha256'],
+            'normalized_digest': receipt['normalized']['sha256'], 'received_at': receipt['received_at'],
+            'first_verified_readback_at': receipt['first_verified_readback_at'], 'packet_digest': packet_digest}
+
+
+def _check_raw_link(binding, calendar, raw_link):
+    from prajna_core.data.etf_delayed_raw_fixture import ORIGINAL_TWELVE, RECIPE
+
+    if tuple(binding['members']) != ORIGINAL_TWELVE:
+        raise ValueError('Synthetic raw B link requires exact original twelve ETF members')
+    if not isinstance(raw_link, dict) or set(raw_link) != {'recipe', 'authorization_id', 'evidence'} or raw_link['recipe'] != RECIPE:
+        raise ValueError('Invalid independent synthetic raw B source link')
+    text(raw_link['authorization_id'], 'independent synthetic raw authorization ID')
+    evidence = raw_link['evidence']
+    first = calendar[binding['warmup']+1]
+    if (not isinstance(evidence, dict) or set(evidence) != {'day','receipt_digest','capture_digest','normalized_digest',
+            'received_at','first_verified_readback_at','packet_digest'} or evidence['day'] != first):
+        raise ValueError('Synthetic raw evidence differs from exact first execution day')
+    for key in ('receipt_digest','capture_digest','normalized_digest','packet_digest'):
+        sha256_text(evidence[key], key)
+    if not package_instant(evidence['received_at'], 'raw host receipt') <= package_instant(
+            evidence['first_verified_readback_at'], 'raw host readback') <= _clock():
+        raise ValueError('Synthetic raw actual host evidence chronology differs')
+    version = _raw_version(binding, calendar, evidence['receipt_digest'])
+    if digest(_drill_packet(binding, calendar, version, first)) != evidence['packet_digest']:
+        raise ValueError('Synthetic raw derived B packet does not match fixed independent event fixture')
+    return version
+
+
+def _drill_source(binding, approval, purpose, raw_link=None):
     if purpose not in _DRILL_PURPOSES:
         raise ValueError('Expected a distinct independent synthetic B data purpose')
     calendar = _drill_calendar(binding)
     end = binding['warmup'] + 1
     days = calendar[:end] if purpose == SYNTHETIC_DELAYED_HISTORY else calendar[end:-1]
     version = digest([_DRILL_RECIPE, binding, purpose, calendar])
+    permission = digest([_DRILL_RECIPE, 'synthetic_only', purpose])
+    if raw_link is not None and purpose == SYNTHETIC_DELAYED_FORWARD:
+        version = _check_raw_link(binding, calendar, raw_link)
+        days = [calendar[end]]  # only the independently raw-backed first execution day
+        permission = digest([raw_link['recipe'], 'synthetic_only', purpose, raw_link['evidence']['receipt_digest']])
     packets = {day: _drill_packet(binding, calendar, version, day) for day in days}
     metadata = {'scope': 'named_delayed_daily_source_v1', 'data_kind': 'synthetic', 'purpose': purpose,
                 'account_binding_digest': digest(binding), 'calendar': calendar, 'members': binding['members'],
-                'source_version': version, 'permission_digest': digest([_DRILL_RECIPE, 'synthetic_only', purpose]),
+                'source_version': version, 'permission_digest': permission,
                 'permission_expires_at': approval['expires_at'], 'day_refs': {
                     day: {'packet_digest': digest(packet), 'source_version': version} for day, packet in packets.items()}}
+    if raw_link is not None and purpose == SYNTHETIC_DELAYED_FORWARD:
+        metadata['raw_link'] = deepcopy(raw_link)
     return metadata, packets
+
+
+def _stored_raw_link(fd, binding):
+    name, _, _ = _keys(binding, SYNTHETIC_DELAYED_FORWARD)
+    return read_observation(fd, name).get('raw_link')
+
+
+@contextmanager
+def _raw_drill_custody(roots, binding):
+    """Read source metadata briefly, then hold raw before the B source lock."""
+    with observation_namespace(roots, namespace=_NSP) as (fd, owner, current):
+        if owner != binding['owner']:
+            raise ValueError('Synthetic B raw link owner differs')
+        raw_link = _stored_raw_link(fd, binding)
+        current()
+    if raw_link is None:
+        yield None, lambda: None
+        return
+    from prajna_core.data.etf_delayed_raw_daily import open_verified_fixed_raw_drill
+
+    calendar = _drill_calendar(binding)
+    _check_raw_link(binding, calendar, raw_link)
+    evidence = raw_link['evidence']
+    with open_verified_fixed_raw_drill(roots, day=evidence['day'], symbols=binding['members'],
+                                       authorization_id=raw_link['authorization_id']) as (receipt, _, raw_check):
+        if _raw_evidence(receipt, evidence['day'], evidence['packet_digest']) != evidence:
+            raise ValueError('Current independent synthetic raw receipt differs from B publication')
+        raw_check()
+        yield deepcopy(raw_link), raw_check
 
 
 def _clock_name(binding, index):
@@ -421,10 +422,17 @@ def _clock_state(fd, binding):
     return records
 
 
-def _prepare_delayed_daily_drill_source(roots, identity, approval, *, account_checkpoint, recipe=_DRILL_RECIPE, confirm):
+def _prepare_delayed_daily_drill_source(roots, identity, approval, *, account_checkpoint, recipe=_DRILL_RECIPE, confirm,
+                                          raw_link=None, raw_packet=None, raw_checkpoint=None):
     """Data owner publishes only its fixed invented named history/daily version, never a grant."""
-    if confirm is not True or recipe != _DRILL_RECIPE or not callable(account_checkpoint):
+    from prajna_core.data.etf_delayed_raw_fixture import RECIPE
+
+    if (confirm is not True or not callable(account_checkpoint) or recipe not in (_DRILL_RECIPE, RECIPE)
+            or (recipe == RECIPE and (raw_link is None or raw_packet is None or not callable(raw_checkpoint)))
+            or (recipe == _DRILL_RECIPE and any(x is not None for x in (raw_link, raw_packet, raw_checkpoint)))):
         raise ValueError('Explicit current fixed synthetic B source preparation required')
+    if raw_checkpoint is not None:
+        raw_checkpoint()
     account_checkpoint()
     binding = _drill_scope(roots, identity, approval, _clock())
     result = {}
@@ -432,7 +440,13 @@ def _prepare_delayed_daily_drill_source(roots, identity, approval, *, account_ch
         if owner != binding['owner']:
             raise ValueError('Synthetic B source owner changed')
         for purpose in _DRILL_PURPOSES:
-            registered, packets = _drill_source(binding, approval, purpose)
+            registered, packets = _drill_source(binding, approval, purpose, raw_link)
+            if purpose == SYNTHETIC_DELAYED_FORWARD and raw_link is not None:
+                raw_checkpoint()
+                day = raw_link['evidence']['day']
+                if packets[day] != raw_packet:
+                    raise ValueError('Raw-derived packet differs from expected invented source')
+                packets[day] = raw_packet
             name, _, withdrawn = _keys(binding, purpose)
             if observation_exists(fd, withdrawn):
                 raise ValueError('Synthetic B source or grant withdrawn')
@@ -443,11 +457,16 @@ def _prepare_delayed_daily_drill_source(roots, identity, approval, *, account_ch
             account_checkpoint()
             if _drill_scope(roots, identity, approval, _clock()) != binding:
                 raise ValueError('Synthetic B account changed during preparation')
+            if raw_checkpoint is not None:
+                raw_checkpoint()
             publish_observation(fd, name, registered)
             result[purpose] = {'source_version': registered['source_version'], 'source_digest': digest(registered)}
         current()
         account_checkpoint()
         publish_observation(fd, _clock_name(binding, 0), _clock_record(binding, 0, 'initial'))
+    if raw_link is not None:
+        result['raw_evidence'] = deepcopy(raw_link['evidence'])
+        result['raw_manifest_digest'] = digest(raw_link['evidence'])
     return {'data_kind': 'synthetic', 'actual_forward': False, 'clock_basis': 'invented_fixture',
             'calendar': _drill_calendar(binding), 'first_decision_day': _drill_calendar(binding)[binding['warmup']+1],
             'sources': result}
@@ -464,11 +483,16 @@ def _authorize_delayed_daily_drill_source(roots, identity, approval, *, purpose,
     expiry = package_instant(expires_at, 'synthetic B Data expiry')
     if not now < expiry <= package_instant(approval['expires_at'], 'account expiry'):
         raise ValueError('Synthetic B Data expiry outside account approval')
-    with observation_namespace(roots, namespace=_NSP, write=True) as (fd, owner, current):
+    with ExitStack() as held:
+        raw_link, raw_check = held.enter_context(_raw_drill_custody(roots, binding))
+        fd, owner, current = held.enter_context(observation_namespace(roots, namespace=_NSP, write=True))
+        raw_check()
+        if _stored_raw_link(fd, binding) != raw_link:
+            raise ValueError('Synthetic raw source link changed')
         name, grant_name, withdrawn = _keys(binding, purpose)
         if owner != binding['owner'] or observation_exists(fd, withdrawn):
             raise ValueError('Synthetic B source owner or withdrawal differs')
-        expected, _ = _drill_source(binding, approval, purpose)
+        expected, _ = _drill_source(binding, approval, purpose, raw_link)
         registered = read_observation(fd, name)
         if registered != expected:
             raise ValueError('Synthetic B grant requires exact published Data fixture version')
@@ -481,6 +505,7 @@ def _authorize_delayed_daily_drill_source(roots, identity, approval, *, purpose,
         account_checkpoint()
         if _drill_scope(roots, identity, approval, _clock()) != binding:
             raise ValueError('Synthetic B account changed during Data approval')
+        raw_check()
         publish_observation(fd, grant_name, grant)
     return {'data_kind': 'synthetic', 'actual_forward': False, 'purpose': purpose,
             'source_digest': digest(registered), 'grant_digest': digest(grant)}
@@ -496,7 +521,7 @@ def _revoke_delayed_daily_drill_source(roots, identity, approval, *, purpose, co
         name, _, withdrawn = _keys(binding, purpose)
         current()
         registered = read_observation(fd, name)
-        expected, _ = _drill_source(binding, approval, purpose)
+        expected, _ = _drill_source(binding, approval, purpose, _stored_raw_link(fd, binding))
         if owner != binding['owner'] or registered != expected:
             raise ValueError('Synthetic B source owner or version differs')
         account_checkpoint()
@@ -513,12 +538,17 @@ def _advance_delayed_daily_drill_clock(roots, identity, approval, *, advance_id,
         raise ValueError('Reserved synthetic fixture advance ID')
     account_checkpoint()
     binding = _drill_scope(roots, identity, approval, _clock())
-    with observation_namespace(roots, namespace=_NSP, write=True) as (fd, owner, current):
+    with ExitStack() as held:
+        raw_link, raw_check = held.enter_context(_raw_drill_custody(roots, binding))
+        fd, owner, current = held.enter_context(observation_namespace(roots, namespace=_NSP, write=True))
+        raw_check()
+        if _stored_raw_link(fd, binding) != raw_link:
+            raise ValueError('Synthetic raw source link changed')
         if owner != binding['owner']:
             raise ValueError('Synthetic B fixture clock owner differs')
         records = {purpose: _load(fd, binding, purpose, _clock(), approval) for purpose in _DRILL_PURPOSES}
         for purpose, (registered, _) in records.items():
-            if registered != _drill_source(binding, approval, purpose)[0]:
+            if registered != _drill_source(binding, approval, purpose, raw_link)[0]:
                 raise ValueError('Synthetic B fixture clock requires exact Data sources')
         if records[SYNTHETIC_DELAYED_HISTORY][1]['id'] == records[SYNTHETIC_DELAYED_FORWARD][1]['id']:
             raise ValueError('Synthetic B fixture clock requires two independent Data grants')
@@ -536,6 +566,7 @@ def _advance_delayed_daily_drill_clock(roots, identity, approval, *, advance_id,
         record = previous
         if record is None:
             record = _clock_record(binding, len(clock), advance_id)
+            raw_check()
             publish_observation(fd, _clock_name(binding, len(clock)), record)
             clock.append(record)
         return {'data_kind': 'synthetic', 'actual_forward': False, 'clock_basis': 'invented_fixture',
@@ -550,17 +581,29 @@ def _drill_market_clock(source):
 
 @contextmanager
 def open_verified_delayed_daily_source_lease(roots, identity, approval, *, account_checkpoint, finalize=None):
-    """Authentic synthetic B only; real pending mode cannot consume its source or grant."""
+    """Distinct native synthetic and lawful real Data custody, never cross-kind fallback."""
+    if identity.get('data_kind') == 'real' and identity.get('scope') == 'named_real_pending_forward_account_v1':
+        from prajna_core.data.etf_real_delayed_series import open_real_delayed_series_lease
+
+        with open_real_delayed_series_lease(roots, identity, approval, account_checkpoint=account_checkpoint,
+                                            finalize=finalize) as result:
+            yield result
+        return
     if not callable(account_checkpoint) or (finalize is not None and not callable(finalize)):
         raise ValueError('Expected live account checkpoint and optional single finalizer')
     account_checkpoint()
     binding = _drill_scope(roots, identity, approval, _clock())
-    with observation_namespace(roots, namespace=_NSP) as (fd, owner, current):
+    with ExitStack() as held:
+        raw_link, raw_check = held.enter_context(_raw_drill_custody(roots, binding))
+        fd, owner, current = held.enter_context(observation_namespace(roots, namespace=_NSP))
+        raw_check()
+        if _stored_raw_link(fd, binding) != raw_link:
+            raise ValueError('Synthetic raw source link changed')
         if owner != binding['owner']:
             raise ValueError('Synthetic B source owner differs')
         records = {purpose: _load(fd, binding, purpose, _clock(), approval) for purpose in _DRILL_PURPOSES}
         for purpose, (registered, _) in records.items():
-            expected, _ = _drill_source(binding, approval, purpose)
+            expected, _ = _drill_source(binding, approval, purpose, raw_link)
             if registered != expected:
                 raise ValueError('Synthetic B source is not the exact published Data fixture')
         history, hg = records[SYNTHETIC_DELAYED_HISTORY]
@@ -575,6 +618,9 @@ def open_verified_delayed_daily_source_lease(roots, identity, approval, *, accou
                   'history_source_version': history['source_version'], 'daily_grant_digest': digest(dg),
                   'history_grant_digest': digest(hg), 'members': binding['members'].copy(), 'first_decision_day': first,
                   'daily_source_digest': digest(daily), 'history_source_digest': digest(history)}
+        if raw_link is not None:
+            source['raw_evidence'] = deepcopy(raw_link['evidence'])
+            source['raw_manifest_digest'] = digest(raw_link['evidence'])
         clock_records = _clock_state(fd, binding)
         thread, live, attempted, committed = get_ident(), True, False, False
         seen = {}
@@ -583,6 +629,7 @@ def open_verified_delayed_daily_source_lease(roots, identity, approval, *, accou
             if not live or get_ident() != thread or committed:
                 raise ValueError('Synthetic B source lease no longer live')
             account_checkpoint()
+            raw_check()
             current()
             at = _clock()  # legal/approval clock; never synthetic market event time
             if _drill_scope(roots, identity, approval, at) != binding:
@@ -624,6 +671,8 @@ def open_verified_delayed_daily_source_lease(roots, identity, approval, *, accou
                 raise ValueError('Synthetic B packet changed while held')
             result.update(actual_read_at=_clock().isoformat(), fixture_read_at=used.isoformat(),
                           clock_basis='invented_fixture', data_kind='synthetic')
+            if raw_link is not None and purpose == SYNTHETIC_DELAYED_FORWARD:
+                result['raw_evidence'] = deepcopy(raw_link['evidence'])
             checkpoint()
             return result
 
@@ -701,3 +750,84 @@ def advance_named_delayed_daily_drill_clock(roots, release_id, candidate_id, *, 
                                               receipt_id=receipt_id) as (identity, approval, checkpoint):
         return _advance_delayed_daily_drill_clock(roots, identity, approval, account_checkpoint=checkpoint,
                                                   advance_id=advance_id, confirm=confirm)
+
+
+def _derive_raw_drill_packet(binding, calendar, receipt, normalized):
+    """Use checked raw prices/units plus explicitly invented independent opening/event coverage."""
+    day = calendar[binding['warmup']+1]
+    version = _raw_version(binding, calendar, receipt['receipt_digest'])
+    expected = _drill_packet(binding, calendar, version, day)
+    if (normalized.get('data_kind') != 'synthetic' or normalized.get('price_basis') != 'unadjusted'
+            or set(normalized['securities']) != set(binding['members']) or set(normalized['calendar']) != {day}):
+        raise ValueError('Fixed raw drill normalized scope differs')
+    quotes = {row['symbol']:row for row in normalized['daily']}
+    status = {row['symbol']:row for row in normalized['status']}
+    if set(quotes) != set(binding['members']) or set(status) != set(binding['members']):
+        raise ValueError('Fixed raw drill normalized member coverage differs')
+    rows = {}
+    for symbol in binding['members']:
+        bar, state = quotes[symbol], status[symbol]
+        if bar['date'] != day or state['date'] != day or state['suspended'] is not False or bar['volume'] <= 0:
+            raise ValueError('Fixed raw drill conflicts with independent invented ordinary-open scenario')
+        # Explicit invented scenario independently supplies opening status and
+        # covered no share event; never infer these from daily tradestatus.
+        rows[symbol] = {'symbol':symbol,'open':bar['open'],'close':bar['close'],'previous_close':bar['previous_close'],
+                        'status':'normal','opening_status':'normal','share_events':[]}
+    packet = {**expected, 'rows':rows}
+    if packet != expected:
+        raise ValueError('Raw-derived synthetic B prices differ from fixed independent fixture')
+    return packet
+
+
+def _prepare_named_raw_drill(roots, identity, approval, *, raw_authorization_id, approved_by, expires_at,
+                              confirm, account_checkpoint):
+    from prajna_core.data.etf_delayed_raw_daily import (
+        authorize_delayed_raw_daily,
+        open_verified_fixed_raw_drill,
+        preview_delayed_raw_daily,
+        update_delayed_raw_daily,
+    )
+    from prajna_core.data.etf_delayed_raw_fixture import ORIGINAL_TWELVE, RECIPE, fixed_raw_capture
+
+    if confirm is not True:
+        raise ValueError('Explicit independent synthetic raw drill preparation required')
+    account_checkpoint()
+    binding = _drill_scope(roots, identity, approval, _clock())
+    if tuple(binding['members']) != ORIGINAL_TWELVE:
+        raise ValueError('Synthetic raw B preparation requires exact original twelve ETF members')
+    if package_instant(expires_at, 'synthetic raw approval expiry') > package_instant(approval['expires_at'], 'account expiry'):
+        raise ValueError('Synthetic raw approval cannot outlast its account')
+    calendar = _drill_calendar(binding)
+    day = calendar[binding['warmup']+1]
+    symbols = binding['members']
+    options = {'day':day,'symbols':symbols,'synthetic_capture_sha256':sha256(fixed_raw_capture(day,symbols)).hexdigest(),
+               'fixed_drill':True}
+    plan = preview_delayed_raw_daily(roots, **options)
+    authorize_delayed_raw_daily(roots, **options, authorization_id=raw_authorization_id, approved_by=approved_by,
+                                expires_at=expires_at, confirm_plan_id=plan['plan_id'])
+    receipt = update_delayed_raw_daily(roots, **options, authorization_id=raw_authorization_id)
+    account_checkpoint()
+    with open_verified_fixed_raw_drill(roots, day=day, symbols=symbols, authorization_id=raw_authorization_id,
+                                       read_body=True) as (checked, normalized, raw_check):
+        if receipt['receipt_digest'] != checked['receipt_digest']:
+            raise ValueError('Independent fixed raw receipt changed before B source publication')
+        packet = _derive_raw_drill_packet(binding, calendar, checked, normalized)
+        evidence = _raw_evidence(checked, day, digest(packet))
+        raw_link = {'recipe':RECIPE,'authorization_id':raw_authorization_id,'evidence':evidence}
+        result = _prepare_delayed_daily_drill_source(roots, identity, approval, account_checkpoint=account_checkpoint,
+                                                       recipe=RECIPE, confirm=True, raw_link=raw_link, raw_packet=packet,
+                                                       raw_checkpoint=raw_check)
+        return {**result, 'raw_evidence':evidence, 'raw_manifest_digest':digest(evidence),
+                'new_upstream_requests':0, 'new_simulated_queries':receipt['new_simulated_queries']}
+
+
+def prepare_named_delayed_raw_drill_source(roots, release_id, candidate_id, *, account_id, receipt_id=None,
+                                           raw_authorization_id, approved_by, expires_at, confirm):
+    """Independent synthetic Data raw receipt→derived day publication, no actual provider or V body."""
+    from prajna_core.shadow.delayed_forward_owner import open_verified_delayed_drill_account
+
+    with open_verified_delayed_drill_account(roots, release_id, candidate_id, account_id=account_id,
+                                              receipt_id=receipt_id) as (identity, approval, checkpoint):
+        return _prepare_named_raw_drill(roots, identity, approval, account_checkpoint=checkpoint,
+                                         raw_authorization_id=raw_authorization_id, approved_by=approved_by,
+                                         expires_at=expires_at, confirm=confirm)
