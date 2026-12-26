@@ -733,12 +733,15 @@ def main(argv: list[str] | None = None, *, discovery_only: bool = False) -> int:
     if args.command == "etf-income":
         try:
             report = etf_income_intake.prepare(resolve_workspace(args.workspace), args)
+        except etf_income_intake.IncomeScopeError as exc:
+            print(json.dumps({"status": "blocked", "stage": "etf-income", "error": str(exc)}))
+            return 2
         except (ValueError, RuntimeError, OSError, TypeError, KeyError, ArithmeticError):
             print(json.dumps({"status": "error", "stage": "etf-income",
                               "error": "Check the local evidence packet, source digests, scope and permissions"}))
             return 2
         print(json.dumps(report, sort_keys=True))
-        return 0
+        return 3 if report["status"] == "partial" else 0
     acquisition = args.command == "acquire-daily" or (args.command == "minimal-etf" and args.mode is not None)
     try:
         if args.command == "update-packs":

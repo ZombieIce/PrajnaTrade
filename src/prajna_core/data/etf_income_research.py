@@ -115,6 +115,58 @@ def _announcement_chains(info, symbol, first, last, collected, verify_document):
     return histories
 
 
+def income_seam_witness(info, symbol, first, last, collected, verify_document):
+    """Private normalized boundary flags, including announced future ex-days.
+
+    Economic projection deliberately omits events not yet ex-dividend.
+    Incremental preparation must separately remember whether the source
+    observed unsettled rights or a revision lineage at the boundary, without
+    retaining or exposing those future terms.
+    """
+    scope = "synthetic_income_seam_v1"
+    unknown = {"scope": scope, "left": "unknown", "right": "unknown"}
+    if verify_document is None:
+        return unknown
+    flags = {"scope": scope, "left": "clear", "right": "clear"}
+    documents, corrected = {}, set()
+    try:
+        for row in info["announcements"]:
+            stage = row.get("stage", "implementation")
+            if stage == "proposal":
+                continue
+            ref = _source(row, symbol, collected, verify_document)
+            rec, ex, pay = (session(row[key], "issuer term") for key in ("record_date", "ex_date", "pay_date"))
+            published = ref["published_on"]
+            amount = Decimal(row["amount_per_unit"])
+            prior = row.get("corrects")
+            if (stage not in ("implementation", "correction", "withdrawal") or not rec < ex <= pay
+                    or not amount.is_finite() or not 0 < amount <= 100000
+                    or (stage == "implementation") != (prior is None)):
+                return unknown
+            terms = (rec, ex, pay, published, stage, prior, amount)
+            if documents.setdefault(ref["document_sha256"], terms) != terms:
+                return unknown
+            # Conservatively retain the existence of an already announced
+            # but unsettled distribution, even before its ex-date or record.
+            if min(rec, published) < first <= pay:
+                flags["left"] = "blocked"
+            if min(rec, published) <= last < pay:
+                flags["right"] = "blocked"
+        for _, _, _, published, stage, prior, _ in documents.values():
+            if stage != "implementation":
+                if prior not in documents or prior in corrected or documents[prior][3] >= published:
+                    return unknown
+                corrected.add(prior)
+                old_publication = documents[prior][3]
+                if old_publication < first <= published:
+                    flags["left"] = "blocked"
+                if old_publication <= last < published:
+                    flags["right"] = "blocked"
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return unknown
+    return flags
+
+
 def _listed_identity(info, symbol, collected, verify_document):
     identity = info["report_zero_identity"]
     if (not verify_document or type(identity) is not dict or
