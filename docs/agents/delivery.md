@@ -50,6 +50,25 @@ assignments for #346, #350 and #400 ended. Their records are evidence only.
   rechecks for fixes, base drift, candidate changes and review disagreements
   under the [delivery gates](#delivery-gates).
 
+## Assignment checklist
+
+### 每次派工、接单和验收必核的八条
+
+总工派给 Dot、Dot 拆给执行者、续办、修复和改派均适用。派工人写清目标与边界，接单人开工前对照实际入口逐条核对，交付时在原任务上回填实证与差距。子任务可引用父单的具体结论，只补差异。无关项写明原因，不能用八个勾或“沿用全部”代替判断。
+
+| 项 | 派工与交付要回答的问题 |
+|---|---|
+| 1 业务目标 | 用户从哪个入口完成什么操作？给出可观察的成功结果和必须拒绝的情况。 |
+| 2 复用要求 | 已有哪个模块、数据版本、接口或验收证据可用？新增部分只补哪项缺口？ |
+| 3 架构边界 | 哪个模块、哪位负责人负责读写？谁只消费？明确不能改动的范围，禁止另建重复链路。 |
+| 4 复杂度限制 | 选择能验证目标的最小改动。新增持久副本、通用机制、重复发布或人工步骤前，说明现有路径为何不足和代价。 |
+| 5 真实验收 | 尽早通过正式入口做最小获准实测。分列合成、真实与未验；受阻时写明缺什么、谁处理，继续无关工作。 |
+| 6 性能要求 | 分开入库一次、首次使用、增量、重启和复读。列适用的耗时、传输、正文及元数据读写、结果一致性；不以局部提速代替全程。 |
+| 7 自主权限 | 明确可自行处理的修复、测试和恢复，以及停止条件。有效范围内不重复请示；缺权、撤回或耗尽不得绕行。真实留出、账户、合入和发布沿用原决定边界。 |
+| 8 个人研究 | 写清原步骤、改后步骤、等待与手工操作增减及必要性。已有覆盖不重取、重洗、重登、重切或要求手工制包，保留现权、完整性、时点和留出隔离。 |
+
+缺项由派工人和接单人用现有证据补齐；只有影响方向、权限或不可逆动作的缺口才暂停对应部分。总工审设计、重复建设与最终用户结果，Dot 负责工程组织、技术选择与交付证据。沿用已有独立评审，不新增审批、会签或固定等待。
+
 ## Current delivery: ETF research
 
 Read [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414), the assigned
@@ -62,6 +81,11 @@ No long-lived integration branch or separate review ticket. The later stages nee
 out of this work. Do not infer any permission to download, retain, validate,
 trade or publish from the technical plan.
 
+Use the current issue bodies. Earlier plans, comments, test names and archived
+checklists cannot assign work or confer authority. See the
+[named ETF boundary](../architecture/v2-overview.md#named-etf-data-reuse).
+Report the usable result, evidence gap, actual blocker and next action.
+
 For each stable-version PR require independent Standards and Spec reviews
 in separate contexts plus full CI, exact candidate/tree verification and
 post-merge main regression. The user alone authorizes Ready and merge
@@ -71,6 +95,9 @@ human verdict are distinct; M1 is not a prerequisite for P0 engineering
 delivery or independent later work. Retain the original #247/#297 verdicts.
 
 ## Historical #218 restoration only
+
+<details>
+<summary>Original migration and isolated W1 exercise. No current assignments.</summary>
 
 The following schedule and W1 exercise describe the original release, **not**
 the current queue. Consult them only to reconstruct that delivery.
@@ -130,6 +157,8 @@ authorized first acquisition, storage, a fixed version, one split, offline
 reuse and a real incremental extension. Use a separate clean user workspace.
 Follow [the data evidence rules](review-acceptance.md). No factor library,
 strategy, main-board history, purchase or main merge is required for #247.
+
+</details>
 
 ## Delivery gates
 

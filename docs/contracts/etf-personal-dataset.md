@@ -1,6 +1,6 @@
 # Fresh local ETF dataset intake and Development freeze
 
-The [member-file candidate](etf-history.md) changes no cut or permission.
+The [member-file layout](etf-history.md) changes no cut or permission.
 A live PersonalDatasetView can call `for_scoring(start, end)` then
 `member_observations(**selection)` for sorted admitted cells including
 the selected warmup. The operator retains the view, checks current rights

@@ -1,11 +1,45 @@
 # V2 Architecture Overview
 
 See [personal ETF intake](../contracts/etf-personal-dataset.md) for named
-datasets and [ETF history](../contracts/etf-history.md) for the Data member-file
-candidate. Older partition and grant descriptions retain their original scope.
-Strategies receive only decision-time observations through Discovery.
+datasets and [ETF history](../contracts/etf-history.md) for storage layouts. Older partition and grant descriptions retain their
+original scope. Strategies receive only decision-time observations.
 
 > Authoritative design rationale lives in [ADR 0004](../adr/0004-v2-architecture-and-boundaries.md). For #196 observed daily only, apply [ADR 0005](../adr/0005-v2-observed-daily.md) and its [conflict index](../adr/README.md). Contracts live in [docs/contracts/README.md](../contracts/README.md). Legacy v1 internals (`src/prajnatrade/`) are documented in [docs/agents/architecture.md](../agents/architecture.md) and are **frozen**.
+
+## Named ETF data reuse
+
+This is the target boundary for [ETF product V1.0](https://github.com/ZombieIce/PrajnaTrade/issues/414)
+in the V2 core. The [capability guide](../CAPABILITIES.md) records what has
+shipped. The product version does not refer to the frozen V1 implementation.
+
+Prajna Data owns acquisition, coverage, calendars, normalization, corrections
+and immutable versions of market and event facts. Compare the requested keys
+with authorized holdings before transfer. Retain effective time, receipt and
+first successful read separately. Publish corrections as new versions. A
+provider batch, physical partition and research window may all differ.
+
+Each consumer establishes its own admissible scope before opening any data.
+The shared reader intersects the version, members, fields, sessions, necessary
+warmup and as-of time with that scope. Use existing indexed member files or
+native daily partitions where supported. Resolve only required columns and
+dates. An unsupported layout or missing fact must identify the affected range.
+Never open protected rows to verify a different window.
+
+| Consumer | Scope | Reuse and state |
+|---|---|---|
+| Discovery | Frozen Development range | Reuse an admitted projection for the run. A new parameter set gets its own decisions and accounts. |
+| Validation | Original candidate, authorized scoring days and adjacent warmup | Reuse physical selection and execution logic. Inspect and freeze do not open holdout prices. Record usage once and reopen the report without running again. |
+| Shadow B | Independently permitted history and forward days | Bind ordered Data references once. Read the initial window when needed, then advance from committed state and new facts. Keep pending orders and the three ledgers separate from market data. |
+
+One immutable observation can serve all three ledgers within an authorized
+operation. Keep cash, positions, orders, fees and signals independent. Never
+share a permission decision, protected observation or mutable strategy state
+between stages. Check current authority, integrity, time and revocation at
+the applicable read and commit boundaries. Existing versions must not require
+a second history publication per account, phase or restart.
+
+For the daily route see [mode B](../contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b).
+The general observed Build workflow below retains its own contract.
 
 ## 1. Three-Directory Physical Isolation & Process Identities
 
@@ -106,7 +140,8 @@ acceptance evidence.
 
 ### Automatic ETF history
 
-For new daily definitions in this revision, the default is `observed_union`.
+For general observed daily definitions, the default is `observed_union`.
+For named personal ETF datasets follow [the named intake contract](../contracts/etf-personal-dataset.md).
 The [data skill](../../.github/skills/prajna-data/SKILL.md) describes the
 shared archive, common coverage and frozen cycle. Even with explicit dates
 a full-pool observed sync can create the first cycle. Changes to shared

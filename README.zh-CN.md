@@ -44,9 +44,11 @@
 
 ### ETF 组合研究预览（P0）
 
+[当前排期](https://github.com/ZombieIce/PrajnaTrade/issues/218)与[已交能力](docs/CAPABILITIES.md)分别维护。命名 ETF 首版跟踪采用[延迟日线 B](docs/contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b)。Data 更新行情，Shadow 记账。合成演练不代表已启用真实来源或账户。
+
 新个人命名数据集用 `etf-history --dataset` 入库、`etf-dataset` 确认切点。已有冻结直接改参，旧研究按原 Grant 复读。
 main 已含 #442 的 513500 份额拆分和 #444 的计分子窗、探索含息入口。真实含息验收待补。
-#430 本地候选已用合成旧档验证，原入库请求命中完整旧版本时零下载整理，固定版本离线复读仍只读。
+个人 ETF 的成员文件布局已用合成旧档验证，原入库请求命中完整旧版本时零下载整理，固定版本离线复读仍只读。
 旧逐日分区保留。本机受支持的安装自动配套列布局组件。已有命名冻结可离线整理，组合研究直接复用，无需用户编译、重新下载、登记或切分。独立单写仍限合成核验。历史耗时不代表候选性能。
 
 进入[固定版本的研究工作区](docs/workspace-setup.md)，用 `prajna-setup verify --require-isolation`
