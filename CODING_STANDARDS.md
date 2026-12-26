@@ -8,6 +8,13 @@ CI; this file does not restate them. Where a rule has a mechanical check, it
 names the check instead. Architecture and the test map live in
 [`docs/agents/architecture.md`](docs/agents/architecture.md).
 
+For [named ETF data](docs/architecture/v2-overview.md#named-etf-data-reuse),
+review whether a new persistent copy, full-window scan or manual step is
+necessary. Ask which fact the current version lacks and why selecting a
+smaller range cannot satisfy the task. Require evidence for the affected
+user path. Put mechanical checks for duplicate transfers, writes, pagination,
+window boundaries and idempotent recovery in the existing test suite.
+
 1. **Synthetic evidence stays labelled synthetic.** Keep `scope`/`data_kind` on
    every artifact, name commands and reports after what they do (`synthetic`,
    `replay`, `mock`), and never describe a synthetic or mock run as real,

@@ -1,7 +1,7 @@
 # Local daily Market Data Version (#224)
 
 This import contract describes the general daily archive and its partitions.
-Personal ETF publication and its separate member-file candidate are documented
+Personal ETF publication and its member-file layout are documented
 in [ETF history](etf-history.md). Provider windows do not set research cuts.
 
 From the checkout with the platform installed, use a **private outer

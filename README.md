@@ -52,11 +52,17 @@ demonstrates the public command and Registry handoff without market data.
 
 ### ETF portfolio research preview (P0)
 
+Check the [roadmap](https://github.com/ZombieIce/PrajnaTrade/issues/218) and
+[available workflows](docs/CAPABILITIES.md) separately. The first named ETF
+tracking target is [delayed daily B](docs/contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b).
+Data updates market facts. Shadow maintains the ledger. The synthetic drill
+does not enable a real feed or account.
+
 Start a [named dataset](docs/contracts/etf-personal-dataset.md) with
 `etf-history --dataset` and confirm its cut with `etf-dataset`. Reuse
 the freeze for parameter changes. Replay legacy studies with their original
 Grant. Main includes the 513500 split (#442), scoring windows and research
-income (#444). Real income acceptance is pending. The [member-file candidate](docs/contracts/etf-history.md)
+income (#444). Real income acceptance is pending. The [member-file layout](docs/contracts/etf-history.md)
 indexes complete legacy hits without downloads during intake. Pinned offline
 replay stays read-only. Only synthetic checks have run. On supported Apple silicon installations, the locked writer
 can organize an existing freeze offline. Portfolio reads reuse that layout.

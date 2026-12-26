@@ -62,6 +62,20 @@ No long-lived integration branch or separate review ticket. The later stages nee
 out of this work. Do not infer any permission to download, retain, validate,
 trade or publish from the technical plan.
 
+Use the latest scope in the issue bodies. An earlier plan, comment, test
+name or archived checklist cannot assign work or confer authority. Keep one
+owner for each shared interface. Report the usable result, evidence gap,
+actual blocker and next action. Keep command logs in the existing evidence
+record. Dot resolves routine implementation and permitted recovery within the
+agreed scope. A spent attempt remains spent. Respect all current restrictions
+and bring only the missing decision to the user.
+
+For a data change, first prove the smallest authorized production path from
+a valid observation through storage to offline replay. Perform independent
+synthetic development while any external prerequisite is missing. Separate
+ingestion, first read, next session and restart in the evidence. See the
+[named ETF boundary](../architecture/v2-overview.md#named-etf-data-reuse).
+
 For each stable-version PR require independent Standards and Spec reviews
 in separate contexts plus full CI, exact candidate/tree verification and
 post-merge main regression. The user alone authorizes Ready and merge
@@ -71,6 +85,9 @@ human verdict are distinct; M1 is not a prerequisite for P0 engineering
 delivery or independent later work. Retain the original #247/#297 verdicts.
 
 ## Historical #218 restoration only
+
+<details>
+<summary>Original migration and isolated W1 exercise. No current assignments.</summary>
 
 The following schedule and W1 exercise describe the original release, **not**
 the current queue. Consult them only to reconstruct that delivery.
@@ -130,6 +147,8 @@ authorized first acquisition, storage, a fixed version, one split, offline
 reuse and a real incremental extension. Use a separate clean user workspace.
 Follow [the data evidence rules](review-acceptance.md). No factor library,
 strategy, main-board history, purchase or main merge is required for #247.
+
+</details>
 
 ## Delivery gates
 

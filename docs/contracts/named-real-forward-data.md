@@ -1,5 +1,11 @@
 # #418 · Real account-bound Data, internal phase owner and isolated synthetic phase contract
 
+For the first named ETF tracking workflow start with [delayed daily mode B](#delayed-daily-simulation-mode-b).
+The separate opening and closing controls below describe mode A. Its intraday
+observations are outside the prerequisites for B. Neither mode automatically
+switches to the other. See the [capability guide](../CAPABILITIES.md) for
+installed evidence and outstanding real-world requirements.
+
 The existing pending-account and read-only Data interfaces do not activate an
 account. Internal, fixed Python activation/opening/closing functions now exist
 behind the separate checked real phase owner, but no actual provider
@@ -495,6 +501,14 @@ the strict 09:30/15:31 phase-A contract above, change the original personal
 Validation split or costs, or turn a daily bar into verified contemporary
 opening evidence. It does not provide real orders, brokerage, provider
 entitlement, acquisition, scheduling or delivery.
+
+For the [shared reader design](../architecture/v2-overview.md#named-etf-data-reuse),
+history release binds the complete ordered references for the N preceding
+sessions and the last settled reference day. A stored range alone does not
+establish opening eligibility, share events or current forward permission.
+Data supplies these facts. Shadow keeps the exact versions it used, the
+locked plan and the committed account state. Do not infer a real provider,
+an active scheduler or a successful live day from the synthetic drill.
 
 ### Account, Data and clocks
 

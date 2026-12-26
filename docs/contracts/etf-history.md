@@ -4,7 +4,14 @@ For a fresh [personal dataset](etf-personal-dataset.md), use named intake and
 confirm the boundary once. Grant issuance and study commands below apply
 only to the older study route.
 
-## Member files (#430 local candidate)
+<a id="member-files-430-local-candidate"></a>
+
+## Member files and daily partitions
+
+See [the shared reading boundary](../architecture/v2-overview.md#named-etf-data-reuse).
+Reusing an existing layout does not change a frozen cut or grant permission
+for Validation or forward tracking. The single-writer rehearsal below has
+a narrower evidence scope than the supported reads.
 
 Provider windows are acquisition units. At personal history publication Data
 joins verified daily and status rows by member and session, preserves capture
