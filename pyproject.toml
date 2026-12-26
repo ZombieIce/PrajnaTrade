@@ -22,7 +22,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9", "uv>=0.9"]
+factor-diagnostics = ["statsmodels==0.15.0"]
+test = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.9", "uv>=0.9", "prajnatrade[factor-diagnostics]"]
 source = ["baostock==0.9.4"]
 ml4t = ["ml4t-backtest==0.2.2", "polars>=1.0"]
 

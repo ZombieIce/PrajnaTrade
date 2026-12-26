@@ -45,7 +45,7 @@ def _correlation(x, y):
     return {"value": round(float(np.clip(value, -1, 1)), 14), "reason": None}
 
 
-def _associations(values, minimum):
+def associations(values, minimum):
     if len(values) < minimum:
         return _undefined("insufficient_pairs")
     x, y = values.T
@@ -62,7 +62,25 @@ def _associations(values, minimum):
     }
 
 
-def _rolling(values, starts, sessions, horizon, policy):
+def _regression(values, minimum):
+    if len(values) < minimum:
+        reason = "insufficient_pairs"
+    else:
+        x, y = values.T
+        reason = "constant_signal" if np.all(x == x[0]) else "constant_return" if np.all(y == y[0]) else None
+    if reason is None:
+        from scipy.stats import linregress
+
+        model = linregress(x, y)
+        estimates = {"slope": float(model.slope), "intercept": float(model.intercept),
+                     "r_squared": float(model.rvalue ** 2)}
+        if all(np.isfinite(value) for value in estimates.values()):
+            return {**estimates, "reason": None}
+        reason = "numerically_undefined"
+    return {"slope": None, "intercept": None, "r_squared": None, "reason": reason}
+
+
+def _rolling(values, starts, sessions, horizon, policy, *, regression=False):
     width = policy["rolling_sessions"]
     minimum = policy["rolling_min_pairs"]
     windows = []
@@ -71,8 +89,10 @@ def _rolling(values, starts, sessions, horizon, policy):
     for end in range(width - 1, len(sessions)):
         left = bisect_right(starts, end - width - horizon)
         right = bisect_right(starts, end - horizon)
+        sample = values[left:right]
+        fit = {"regression": _regression(sample, minimum)} if regression else {}
         windows.append({"through_session": sessions[end], "pairs": right - left,
-                        **_associations(values[left:right], minimum)})
+                        **associations(sample, minimum), **fit})
     summary = {}
     for method in _METHODS:
         valid = [w[method]["value"] for w in windows if w[method]["value"] is not None]
@@ -110,7 +130,7 @@ def _bootstrap(values, starts, candidate_days, horizon, lookback, policy, full):
         # the statistic, not when determining temporal distance.
         valid = chosen[np.isfinite(chosen[:, 0])]
         if len(valid) >= spec["min_pairs"]:
-            for method, row in _associations(valid, policy["correlation_min_pairs"]).items():
+            for method, row in associations(valid, policy["correlation_min_pairs"]).items():
                 if row["value"] is not None:
                     samples[method].append(row["value"])
     for method, sample in samples.items():
@@ -124,20 +144,22 @@ def _bootstrap(values, starts, candidate_days, horizon, lookback, policy, full):
     return summary
 
 
-def describe(pairs, sessions, horizon, lookback, policy):
+def describe(pairs, sessions, horizon, lookback, policy, *, regression=False):
     """Pairs come exclusively from the existing matched, mature close-label cohort."""
     starts = [i for i, _, _ in pairs]
     values = np.asarray([(signal, outcome) for _, signal, outcome in pairs]).reshape((-1, 2))
-    full = _associations(values, policy["correlation_min_pairs"])
+    full = associations(values, policy["correlation_min_pairs"])
     chosen = [i for i, start in enumerate(starts) if start % horizon == 0]
+    fit = {"regression": _regression(values, policy["correlation_min_pairs"])} if regression else {}
     return {
+        **fit,
         "kind": "single_etf_time_series_association",
         "effective_pairs": len(pairs), "pair_identity": digest(
             [[sessions[i], value, target] for i, value, target in pairs]
         ),
         "full": full,
         "nonoverlap": {"pairs": len(chosen), "anchor_session": sessions[0], "stride_sessions": horizon,
-                       **_associations(values[chosen], policy["correlation_min_pairs"])},
-        "rolling": _rolling(values, starts, sessions, horizon, policy),
+                       **associations(values[chosen], policy["correlation_min_pairs"])},
+        "rolling": _rolling(values, starts, sessions, horizon, policy, regression=regression),
         "uncertainty": _bootstrap(values, starts, max(0, len(sessions) - horizon), horizon, lookback, policy, full),
     }

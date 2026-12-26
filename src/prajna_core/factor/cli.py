@@ -122,11 +122,19 @@ def main(argv=None):
                              help="Bind private single-ETF time-series diagnostics to this fit")
             etf.add_argument("--rolling-sessions", type=int)
             etf.add_argument("--rolling-min-pairs", type=int)
+            etf.add_argument("--stationarity", action="store_true",
+                             help="Bind the optional ADF/KPSS diagnostics backend to a synthetic ETF fit")
+            etf.add_argument("--event-spacing", type=int, help="Minimum reserved sessions between price breakout events")
+            etf.add_argument("--quantile-lookback", type=int, help="Past-only lookback in trading sessions")
+            etf.add_argument("--quantile-min-history", type=int, help="Minimum known past signals for quantile strata")
+            etf.add_argument("--split-threshold", type=float, help="Required fixed split for volatility only (ratio)")
             etf.add_argument("--personal-research", action="store_true",
                              help="Only for real, private L3 price exploration")
         else:
             etf.add_argument("--grant", required=True, help="Independent ETF fit authorization")
             etf.add_argument("--verify", metavar="RECEIPT", help="Recompute and verify a private receipt")
+            etf.add_argument("--extend-from", metavar="FIT", help="Reuse an earlier authorized synthetic signal prefix")
+            etf.add_argument("--prior-receipt", metavar="RECEIPT", help="Sealed receipt for that earlier fit")
     for action in _FIXED:
         parser_fixed = commands.add_parser(action, allow_abbrev=False)
         parser_fixed.register("action", None, SingleSourceOption)
