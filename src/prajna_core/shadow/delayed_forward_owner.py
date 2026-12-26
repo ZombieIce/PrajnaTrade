@@ -4,7 +4,9 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
+from threading import get_ident
 
 from prajna_core.contracts.schema import canonical_json, digest
 from prajna_core.workspace.setup import owner_workspace_reference
@@ -13,12 +15,62 @@ from prajna_core.workspace.storage import open_existing_directory
 from .delayed_forward_records import _create_delayed_record_schema
 from .forward_drill_identity import forward_drill_identity
 from .forward_drill_state import verify_forward_drill_approval
+from .forward_release import open_real_forward_release
 from .ledger import ShadowLedger
 from .named_release import open_shadow_release_lease
 from .pending_forward_authority import (
     check_pending_account_approval,
+    pending_account_identity,
     register_pending_opening_stage,
 )
+
+_ACTIVE_REAL_B_OWNER = ContextVar("active_real_delayed_account_owner", default=None)
+_LIVE_REAL_B_OWNERS = {}
+
+
+@contextmanager
+def _hold_real_delayed_account_checkpoint(roots, identity, approval, checkpoint):
+    """Register only the live owner of an exact already-opened real B account.
+
+    Data consumes this witness, not an externally assembled identity/approval
+    pair or a caller-provided no-op. No new release or account lease is opened
+    by the Data-side check; the registered callback rechecks the owner.
+    """
+    from prajna_core.governance.named_validation import PERSONAL_TRACKING, _current_named_lease
+
+    if _ACTIVE_REAL_B_OWNER.get() is not None or not callable(checkpoint):
+        raise ValueError("Real delayed owner custody cannot be reentered")
+    active = _current_named_lease(roots, identity["release_id"], PERSONAL_TRACKING)
+    if active is None or identity.get("tracking_mode") != "daily_delayed":
+        raise ValueError("Real delayed Data requires the active exact R/C/V account owner")
+    release, bundle, report = active
+    if pending_account_identity(roots, release, bundle, report, identity["account_id"],
+                                tracking_mode="daily_delayed") != identity:
+        raise ValueError("Real delayed owner identity differs from current admitted version")
+    ledger = _DelayedLedger(roots.data, identity)
+    with ledger._exclusive_account_storage(create=False, label="delayed forward", read_only=True) as (db, current):
+        if _authenticated(roots, identity, ledger, db) != approval:
+            raise ValueError("Real delayed owner approval differs")
+        current()
+    checkpoint()
+    key = object()
+    token = _ACTIVE_REAL_B_OWNER.set(key)
+    _LIVE_REAL_B_OWNERS[key] = (roots, get_ident(), digest(identity), digest(approval), checkpoint)
+    try:
+        yield
+    finally:
+        _LIVE_REAL_B_OWNERS.pop(key, None)
+        _ACTIVE_REAL_B_OWNER.reset(token)
+
+
+def require_live_real_delayed_account_checkpoint(roots, identity, approval, account_checkpoint):
+    """Data-side check of the single actual owner witness; never acquires a new lock."""
+    key = _ACTIVE_REAL_B_OWNER.get()
+    live = _LIVE_REAL_B_OWNERS.get(key) if type(key) is object else None
+    if (live is None or live[0] is not roots or live[1] != get_ident()
+            or live[2:4] != (digest(identity), digest(approval)) or live[4] is not account_checkpoint):
+        raise ValueError("Real delayed Data requires current bound owner custody")
+    account_checkpoint()
 
 
 class _DelayedLedger(ShadowLedger):
@@ -152,3 +204,33 @@ def open_verified_delayed_drill_account(roots, release_id, candidate_id, *, acco
         checkpoint()
         yield identity, approval, checkpoint
         checkpoint()
+
+
+
+@contextmanager
+def open_verified_real_delayed_account(roots, release_id, candidate_id, *, account_id, receipt_id):
+    """Read only exact real B approval for independent Data owner operations.
+
+    This bridge grants no data rights and never acquires a Data B source lease.
+    """
+    with open_real_forward_release(roots, release_id, candidate_id, receipt_id) as (
+            release, bundle, report, release_check):
+        identity = pending_account_identity(roots, release, bundle, report, account_id, tracking_mode="daily_delayed")
+        ledger = _DelayedLedger(roots.data, identity)
+
+        def current_approval():
+            with ledger._exclusive_account_storage(create=False, label="delayed forward", read_only=True) as (db, current):
+                result = _authenticated(roots, identity, ledger, db)
+                current()
+                return result
+
+        approval = current_approval()
+
+        def checkpoint():
+            release_check()
+            if current_approval() != approval:
+                raise ValueError("Real delayed account approval changed")
+
+        with _hold_real_delayed_account_checkpoint(roots, identity, approval, checkpoint):
+            yield identity, approval, checkpoint
+            checkpoint()
