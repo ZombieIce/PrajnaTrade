@@ -58,12 +58,14 @@ def test_narrow_current_grant_reuses_immutable_dev_cycle_only(tmp_path, capsys, 
     from test_v2_factor_fixed import record_workspace
     from test_v2_native_etf_cycle_plan import END, synthetic_release
     from test_v2_native_etf_factor import native_cycle
+
     from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
     from prajna_core.workspace.roots import resolve_workspace
 
     record_workspace(tmp_path)
     release, _ = synthetic_release(tmp_path, capsys, fields=("etf_close", "etf_open", "suspended"))
-    invoke = lambda *cmd: data_report(tmp_path, capsys, *cmd)
+    def invoke(*cmd):
+        return data_report(tmp_path, capsys, *cmd)
     old, cycle = native_cycle(invoke, release, fields=("etf_close", "etf_open", "suspended"))
     days = cycle["warmup"] + cycle["development"]
     def grant(start, end):

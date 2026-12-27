@@ -5,7 +5,17 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import etf_multi_board, etf_multi_collection, etf_multi_operator, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import (
+    etf_multi_board,
+    etf_multi_collection,
+    etf_multi_operator,
+    etf_multi_study,
+    etf_study,
+    fixed,
+    fixed_fit,
+    native_fit,
+    native_fixed,
+)
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview

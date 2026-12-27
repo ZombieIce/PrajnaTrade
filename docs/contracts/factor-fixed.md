@@ -478,7 +478,8 @@ are separate, and removal never deletes the receipt or evaluation. These command
 provide no eligibility for Validation, Shadow or trade decisions.
 
 For the interactive local collection, use the same explicit launch convention as
-the tracking board: `etf-multi-board --receipts REPORT_ID ... --open-browser`.
+the tracking board: `etf-multi-board --open-browser`. An explicit receipt list
+(`--receipts REPORT_ID ...`) remains available to a research assistant.
 It renders solely the selected owner-local immutable reports, starts an
 on-demand loopback-only HTTP session with a random request token and exact
 Host/Origin checks, and stops when the terminal closes. No market operation is
@@ -486,7 +487,13 @@ an endpoint. Page save/remove/rate/list invoke the same
 `etf-multi-collection` authority; the saved horizon is one field of the
 same receipt entry, not browser storage. CLI save may specify
 `--horizon 1|5|20`. A reopened board reads the same collection, and a
-favorite jumps to its saved factor and horizon without recomputing.
+favorite jumps to its saved factor and horizon without recomputing. With
+multiple frozen datasets, the landing page lists their names, members,
+scoring intervals, source type, versions, frozen identities, Builds and
+Development snapshots (distinct sibling Builds stay separate even when
+their frozen calendar/source version is the same). The user
+selects a group and can return to the chooser; only its reports and
+collection entries are served on that group route. One group opens directly.
 The offline HTML fallback is deliberately read-only; the local launch
 script needs no user configuration or resident server. No browser-side
 persisted collection is maintained.
@@ -529,13 +536,18 @@ and receipt IDs:
   selects one explicitly. Labels use report identity, actual parameters,
   members and scoring interval. Favorites and manual evaluation remain
   independently indexed by immutable receipt/selected horizon.
-- `reuse-etf-multi --receipt REPORT --for-strategy STRATEGY` resolves a new
+- From a saved favorite, select an existing ETF strategy in the board and
+  choose **交接当前收藏**. The local endpoint validates the exact saved receipt and
+  horizon and uses the same handoff as the assistant CLI
+  `reuse-etf-multi --receipt REPORT --for-strategy STRATEGY`, which resolves a new
   strategy study at the exact saved definition/version/parameters/transitive
   pins using the ordinary registry; mismatched, unavailable or archived
   closures fail. It does not copy a research grant, evaluation, label,
   returns, or eligibility. The strategy must use the existing independent
   native fixed Discovery authorization and decision session. No automatic
-  deployment, Validation, Shadow, order or promotion follows.
+  deployment, Validation, Shadow, order or promotion follows. The board
+  reports unavailable exact versions or dependencies instead of substituting
+  a newer version; it does not alter strategy configuration.
 
 The first sample is an independently registered two-moving-average
 expression. Its formula is confined to the registered definition and tests;

@@ -1,8 +1,8 @@
 """Researcher-facing selection over existing current frozen Development grants."""
 
+import json
 from argparse import Namespace
 from datetime import UTC, datetime, timedelta
-import json
 
 from prajna_core.adapters import legacy_v1
 from prajna_core.data.etf_research_cycles import NATIVE_CYCLE
@@ -104,7 +104,7 @@ def operate(roots,args):
     # Read-only preview is from an actual current authenticated narrow view, including evidence.
     with etf_multi_study._access(roots,scope,price,expiry,args.personal_research,volume) as view:
         previews=[]
-        for resolution,inputs,history,execution,rule,evaluation in plans:
+        for resolution,_inputs,history,execution,rule,evaluation in plans:
             selection,window=etf_multi_study._study_selection(view.metadata,scope,history,fields)
             previews.append({"factor":resolution["factor"],"namespace":resolution["namespace"],"version":resolution["version"],
                              "parameters":resolution["parameters"],"history":history,"selection":selection,"score_window":window,

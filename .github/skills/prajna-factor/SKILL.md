@@ -131,7 +131,7 @@ grant, not an expired broad grant. Pin and authorize each factor, use
 zero-price-read saved receipt access, and `etf-multi-collection` for reversible
 favorites and explicit manual evaluation. Distinguish same-horizon intersections
 from across-factor cohorts; no automatic promotion or trading inference.
-The interactive `etf-multi-board --receipts ... --open-browser` uses the same
+The interactive `etf-multi-board --open-browser` uses the same
 owner-local collection as the CLI. It is an explicit loopback-only session,
 not a service reservation, additional database, or market access route.
 
@@ -139,8 +139,12 @@ For the generic framework, use `research-etf-multi --factor NAME --parameters-li
 JSON --symbols ... --score-start DAY --score-end DAY --preview`, then
 `--execute` only for the authorized existing scope. Use `--compare` explicitly
 for saved common-window comparisons. The ordinary board discovers saved reports
-within a unique frozen source; no manual receipt ID assembly. Use
+within one frozen source, or offers a chooser for multiple distinct frozen
+sources by name, symbols, scoring interval and version; no manual receipt ID
+assembly. Open a precise saved favorite, select an existing ETF strategy, then
+click **交接当前收藏**. The assistant can equivalently use
 `reuse-etf-multi --receipt ID --for-strategy NAME` to pin the selected
 definition, version, parameters and dependency closure; separate native
 Discovery authorization is mandatory. No labels or research grants become
-decision inputs.
+decision inputs. A missing exact definition or dependency is a blocker, not
+a reason to switch to another version. No strategy configuration is changed.

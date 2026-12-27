@@ -1,15 +1,15 @@
 <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>三只 ETF · 因子同窗对照</title><style>
+<title>ETF · 因子同窗对照</title><style>
 :root{--ink:#162d31;--soft:#617474;--accent:#126c68;--paper:#f5f7f3;--line:#dbe4df}*{box-sizing:border-box}body{margin:0;background:var(--paper);font:15px/1.62 system-ui,sans-serif;color:var(--ink)}main{max-width:1060px;margin:auto;padding:32px 18px 60px}h1{font-size:clamp(24px,3.5vw,38px);line-height:1.15;margin:.3em 0}h2{font-size:20px;margin:0 0 12px}small,.muted{color:var(--soft)}article{background:#fff;border:1px solid var(--line);border-radius:15px;padding:22px;margin-top:18px;box-shadow:0 4px 20px #1a302207}aside{background:#fff7e4;color:#775522;border-radius:10px;padding:12px 16px;margin-top:16px}button{font:inherit;background:white;border:1px solid var(--line);border-radius:7px;padding:8px 16px;cursor:pointer}button[aria-pressed="true"]{color:white;background:var(--accent);border-color:var(--accent)}button:focus-visible{outline:3px solid #f6b145}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px 12px}th:first-child,td:first-child{text-align:left}th{color:var(--soft);font-weight:550}.scroll{overflow:auto}.good{background:#d6ebe5;color:#135c4f}.bad{background:#fae8de;color:#914526}.neutral{background:#edf0e8;color:#56615c}.small{font-size:13px}.panel{display:grid;grid-template-columns:1fr 1fr;gap:16px}.metric{border:1px solid var(--line);padding:12px;border-radius:10px}.metric strong{font-size:25px;color:var(--accent)}details{padding:10px 0;border-top:1px solid var(--line);cursor:pointer}svg{width:100%;height:auto;background:#f7f9f6;border-radius:8px}footer{padding:12px 0;font-size:12px;color:var(--soft)}@media(max-width:650px){main{padding:20px 10px}article{padding:14px}.panel{grid-template-columns:1fr}th,td{padding:8px}}
 </style></head><body><main>
 <small>个人研究 · PrajnaTrade #394 · 冻结开发期</small><h1>ETF 因子研究对照</h1>
-<div id="factor-buttons"></div><p id="period" class="muted"></p><aside>真实原始收盘价，非含息、非成交、非正式 Validation。未来窗口重叠，描述性结果不是独立证据，也不能直接解释成策略净值。每个因子、每个期限仅对比三只 ETF 共同有效的信号日和退出日。因子之间样本可能不同，不直接排名；空组和不足样本显示“—”。</aside>
+<p id="dataset-back" hidden><a href="/">切换数据集</a></p><div id="factor-buttons"></div><p id="period" class="muted"></p><aside>真实原始收盘价，非含息、非成交、非正式 Validation。未来窗口重叠，描述性结果不是独立证据，也不能直接解释成策略净值。每个因子、每个期限仅对比所选 ETF 共同有效的信号日和退出日。因子之间样本可能不同，不直接排名；空组和不足样本显示“—”。</aside>
 <article><h2>择时减恒持（基点）</h2><p class="muted small">绿色为正，橙色为负，空值不替换成零。</p><div class="scroll" id="heat"></div></article>
 <article><h2>共同有效样本</h2><div id="buttons" aria-label="未来期限"></div><p id="cohort"></p><div class="scroll" id="summary"></div></article>
 <article><h2>显式报告 / 参数并列对照</h2><label for="compare-report">对照已有报告（可选）</label><select id="compare-report" onchange="compareReports()"></select><div id="comparison"></div></article><article><h2>时间序列诊断与滚动稳定性</h2><div id="diagnostics"></div></article>
 <article><h2>数据覆盖与限制</h2><div id="coverage"></div></article>
 <article><h2>收藏与人工评价</h2><p class="muted small">收藏保存当前报告与期限的指针；由本地启动器打开后与研究助手读取同一份收藏。关闭再启动仍能找到原报告和期限；取消不删除报告或人工评价。</p>
-<div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div></div><div class="metric">
+<div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div><p><label for="strategy-target">交给 Discovery 的已有策略</label><select id="strategy-target"><option value="">选择策略</option></select></p><button id="handoff" onclick="handoffFavorite()" disabled>交接当前收藏</button><p id="handoff-status" aria-live="polite"></p></div><div class="metric">
 <label for="evaluation">人工评价</label><select id="evaluation"><option value="pending">待研究</option><option value="observing">观察中</option><option value="candidate">合格候选</option><option value="adopted">已采用</option><option value="archived">已归档</option></select><p><label for="reason">理由</label><textarea id="reason" rows="3" maxlength="1000" style="width:100%" placeholder="记录人工判断，非自动打分"></textarea></p><button id="eval-save" onclick="saveEvaluation()">保存评价</button><p id="eval-status" aria-live="polite"></p></div></div><p id="storage-status" class="small muted" aria-live="polite"></p></article>
 <footer id="meta"></footer></main><script id="report" type="application/json">DATA_PLACEHOLDER</script><script id="comparisons" type="application/json">COMPARISON_PLACEHOLDER</script><script>
 const reports=JSON.parse(document.getElementById('report').textContent);
@@ -49,7 +49,7 @@ function show(h){let a=r.horizons.find(x=>x.sessions===h);if(!a)return;horizon=h
 }
 function updateCoverage(){E('coverage').innerHTML=table(['ETF','开发日','收盘字段','状态字段','有效报价','缺失/停牌'],symbols.map(s=>{let c=r.coverage[s];return[s,c.development_sessions,c.field_rows.etf_close||0,c.field_rows.suspended||0,c.quote_status.observed||0,(c.quote_status.missing||0)+' / '+(c.quote_status.suspended||0)]}));
 if(symbols.every(s=>r.coverage[s].volume_audit))E('coverage').innerHTML+=table(['ETF','成交量齐全','缺失','零量','单位'],symbols.map(s=>{let a=r.coverage[s].volume_audit;return[s,a.volume_present,a.volume_missing_or_excluded,a.volume_zero,a.unit]}));
-E('meta').textContent='原数据版本 '+r.version_id.slice(0,12)+' · 冻结 '+r.frozen_id.slice(0,12)+' · 回执 '+r.receipt_id.slice(0,12)+' · 本页仅加载已保存的研究汇总，不联网。';}
+E('meta').textContent=(r.name?'数据集 '+r.name+' · ':'')+'原数据版本 '+r.version_id.slice(0,12)+' · 冻结 '+r.frozen_id.slice(0,12)+(r.build_id?' · 构建 '+r.build_id.slice(0,12):'')+(r.dev_snapshot_id?' · 开发快照 '+r.dev_snapshot_id.slice(0,12):'')+' · 回执 '+r.receipt_id.slice(0,12)+' · 本页仅加载已保存的研究汇总，不联网。';}
 function compareReports(){
  const other=reports.find(x=>x.receipt_id===E('compare-report').value);
  let a=r.horizons.find(x=>x.sessions===horizon),b=other?.horizons.find(x=>x.sessions===horizon);
@@ -63,12 +63,15 @@ function compareReports(){
 }
 const boardToken='__PRAJNA_COLLECTION_TOKEN__';
 const online=location.protocol==='http:'&&location.hostname==='127.0.0.1';
+const prefix=location.pathname==='/'?'':location.pathname;
+const collectionUrl=prefix+'/collection';
+if(online&&prefix.startsWith('/dataset/'))E('dataset-back').hidden=false;
 let collectionState=[], collectionReady=false, collectionError='', busy=false;
 const entryFor=()=>collectionState.find(x=>x.receipt.receipt_id===r.receipt_id);
 function renderCollection(){
  const entry=entryFor(), selected=!!entry?.favorite;
  E('favorite-toggle').textContent=selected?'★ 取消收藏':'☆ 收藏当前视图';
- E('favorite-toggle').setAttribute('aria-pressed',selected); E('favorite-toggle').disabled=!collectionReady||busy; E('eval-save').disabled=!collectionReady||busy;
+ E('favorite-toggle').setAttribute('aria-pressed',selected); E('handoff').disabled=!collectionReady||busy||!selected; E('favorite-toggle').disabled=!collectionReady||busy; E('eval-save').disabled=!collectionReady||busy;
  E('favorites').innerHTML=collectionState.filter(x=>x.favorite&&reports.some(a=>a.receipt_id===x.receipt.receipt_id)).map(x=>{const a=reports.find(a=>a.receipt_id===x.receipt.receipt_id),h=a.horizons.some(w=>w.sessions===x.favorite_horizon)?x.favorite_horizon:a.horizons.at(-1).sessions;return `<button style="margin:4px" onclick="openFavorite('${a.receipt_id}',${h})">${esc(label(a))} · ${h} 日</button>`}).join('')||'<small>暂无收藏</small>';
  E('evaluation').value=entry?.evaluation||'pending';E('reason').value=entry?.reason||'';
  E('favorite-status').textContent=selected?'当前报告已收藏。':'当前报告未收藏。';
@@ -77,19 +80,40 @@ function renderCollection(){
 }
 async function refreshCollection(){
  if(!online){renderCollection();return;}
- try{const q=await fetch('/collection',{headers:{'X-Board':boardToken},cache:'no-store'});if(!q.ok)throw Error();const d=await q.json();collectionState=d.entries;collectionReady=true;collectionError='';}
+ try{const q=await fetch(collectionUrl,{headers:{'X-Board':boardToken},cache:'no-store'});if(!q.ok)throw Error();const d=await q.json();collectionState=d.entries;collectionReady=true;collectionError='';}
  catch{collectionReady=false;collectionError='本机收藏读取失败；不改变旧记录。请重新打开启动器。';}
  renderCollection();
 }
 async function changeCollection(request){
  if(!collectionReady||busy)return;
  busy=true;
- try{const q=await fetch('/collection',{method:'POST',headers:{'Content-Type':'application/json','X-Board':boardToken},body:JSON.stringify(request)});if(!q.ok)throw Error();const d=await q.json();collectionState=d.entries;collectionError='';}
+ try{const q=await fetch(collectionUrl,{method:'POST',headers:{'Content-Type':'application/json','X-Board':boardToken},body:JSON.stringify(request)});if(!q.ok)throw Error();const d=await q.json();collectionState=d.entries;collectionError='';}
  catch{collectionError='未保存：请重试。旧报告不会因此被删除。';}
  finally{busy=false;renderCollection();}
 }
 function toggleFavorite(){const e=entryFor();changeCollection(e?.favorite?{action:'remove',receipt:r.receipt_id}:{action:'save',receipt:r.receipt_id,horizon:horizon});}
 function openFavorite(receipt,h){const found=reports.find(x=>x.receipt_id===receipt);if(!found||!found.horizons.some(w=>w.sessions===h))return;switchReport(found.receipt_id);show(h);}
 function saveEvaluation(){const status=E('evaluation').value,reason=E('reason').value.trim();if(!['pending','observing','candidate','adopted','archived'].includes(status)||!reason||reason.length>1000){E('eval-status').textContent='请输入评价理由（1–1000字）。';return;}changeCollection({action:'rate',receipt:r.receipt_id,evaluation:status,reason:reason});}
-switchReport(r.receipt_id);refreshCollection();
+async function loadStrategies(){
+ if(!online)return;
+ try{const response=await fetch(prefix+'/strategies',{headers:{'X-Board':boardToken},cache:'no-store'});
+ if(!response.ok)throw Error();
+ const choices=await response.json();E('strategy-target').innerHTML='<option value="">选择策略</option>'+choices.map(x=>'<option value="'+esc(x.name)+'">'+esc(x.name+' · '+x.symbols.join('/'))+'</option>').join('');
+ if(!choices.length)E('handoff-status').textContent='没有可用的已有 ETF 策略。';
+ }catch{E('handoff-status').textContent='已有策略读取失败；不会交接。';}
+}
+async function handoffFavorite(){
+ const entry=entryFor(), strategy=E('strategy-target').value;
+ if(!collectionReady||busy||!entry?.favorite||!strategy){E('handoff-status').textContent='请先选择具体收藏与已有策略。';return;}
+ const id=r.receipt_id,h=entry.favorite_horizon;
+ if(horizon!==h){E('handoff-status').textContent='请打开收藏中保存的期限，再交接。';return;}
+ busy=true;renderCollection();E('handoff-status').textContent='正在核对固定版本和依赖…';
+ try{const q=await fetch(collectionUrl,{method:'POST',headers:{'Content-Type':'application/json','X-Board':boardToken},body:JSON.stringify({action:'handoff',receipt:id,horizon:h,strategy})});
+ const result=await q.json();
+ if(!q.ok){const reasons={favorite_unavailable:'收藏或保存期限已变更',strategy_unavailable:'所选策略不再可用',pinned_definition_or_dependencies_unavailable:'固定定义版本或依赖不可用（不会换最新版）'};throw Error(reasons[result.reason]||'请求未通过校验');}
+ E('handoff-status').textContent='已交接 '+result.factor+' · '+Object.entries(result.parameters).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ')+' → '+result.strategy_id+'；固定版本 '+result.version.slice(0,12)+'。Discovery 决策仍需独立授权，未修改策略配置或启动交易。';
+ }catch(e){E('handoff-status').textContent='交接未完成：'+(e.message||'请检查本机服务')+'。';}
+ finally{busy=false;renderCollection();}
+}
+switchReport(r.receipt_id);refreshCollection();loadStrategies();
 </script></body></html>

@@ -244,6 +244,7 @@ def _calculate_report(binding, study, projection, key):
 
 def _evaluate_many(roots, args, keys):
     from argparse import Namespace
+
     from prajna_core.factor import fixed
 
     if not keys or len(set(keys)) != len(keys):
@@ -328,6 +329,7 @@ def list_reports(roots):
     """Discover saved owner-local results without loading any market observations."""
     import re
     from argparse import Namespace
+
     from prajna_core.factor.storage import checked_file, study_archive
 
     base = study_archive(roots) / "etf_multi_receipts"
@@ -350,7 +352,12 @@ def reuse_in_discovery(roots, args):
     authorize the strategy, data, decision date and fields.
     """
     from prajna_core.factor import fixed
-    from prajna_core.factor.registry import resolve_factor, resolve_upstream, resume_study, start_study
+    from prajna_core.factor.registry import (
+        resolve_factor,
+        resolve_upstream,
+        resume_study,
+        start_study,
+    )
 
     report = read(roots, args)
     original = resume_study(roots, report["study_id"])
@@ -390,8 +397,9 @@ def reuse_in_discovery(roots, args):
 
 def list_comparisons(roots, receipts):
     import re
+
     from prajna_core.factor import fixed
-    from prajna_core.factor.storage import study_archive, checked_file
+    from prajna_core.factor.storage import checked_file, study_archive
 
     base = study_archive(roots) / "etf_multi_comparisons"
     if not base.exists():

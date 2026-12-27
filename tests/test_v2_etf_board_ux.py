@@ -1,0 +1,82 @@
+"""Actual synthetic datasets for the saved-result chooser and exact handoff."""
+import json
+import os
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from cli_helpers import data_report
+from test_v2_etf_field_evidence import FUNDS
+from test_v2_native_etf_cycle_plan import synthetic_release
+from test_v2_native_etf_cycles import cycle_args
+from test_v2_native_etf_factor import strategy
+
+from prajna_core.factor import etf_multi_board, etf_multi_study
+from prajna_core.workspace.roots import resolve_workspace
+
+pytestmark = pytest.mark.usefixtures("isolated_market_roots")
+
+
+def test_two_independent_dataset_choices(tmp_path, capsys, factor):
+    strategy(tmp_path)
+    definition = factor("resolve", "--scope", "builtin", "--factor", "etf_momentum")["definition"]
+    registered = factor("register", "--factor", "etf_ux_means", "--definition",
+                        json.dumps({**definition, "formula": "rolling_mean(etf_close, 5) / rolling_mean(etf_close, days) - 1",
+                                    "display_name": "Two means"}))
+    expiry = "2099-12-31T00:00:00+08:00"
+
+    def scenario(start, days, name, parameters, symbols):
+        dates = [start + timedelta(days=i) for i in range(days)]
+        sessions = [d.isoformat() for d in dates if d.weekday() < 5]
+        closes = {(symbol, day): f"{8.75 + (j % 10) * .12:.2f}"
+                  for symbol in FUNDS for j, day in enumerate(sessions)}
+        release, _ = synthetic_release(tmp_path, capsys, dates=dates, evidence_sessions=len(sessions),
+                                       revision_tag=name, anchor_delay=0, closes=closes)
+
+        def data(*cmd):
+            return data_report(tmp_path, capsys, *cmd)
+
+        def selection(first, last):
+            return ("--symbols", *FUNDS, "--fields", "etf_close", "suspended",
+                    "--start", first, "--end", last, "--as-of", dates[-1].isoformat() + "T15:31:00+08:00")
+
+        def grant(first, last):
+            return data("authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+                        "--research-purpose", "historical_discovery", "--allow-l3",
+                        *selection(first, last), "--expires-at", expiry)["grant_id"]
+
+        prior = grant(sessions[0], sessions[-1])
+        build = data("build-daily", "--research-grant", prior, "--cycle-reference",
+                     *selection(sessions[0], sessions[-1]))
+        cycle = data(*cycle_args(build["build_id"], prior, name=name, warmup=0))
+        dev = cycle["development"]
+        current = grant(dev[0], dev[-1])
+        reports = []
+        for lookback in parameters:
+            study = factor("start", "--scope", "workspace", "--factor", "etf_ux_means", "--parameters",
+                           json.dumps({"days": lookback}))
+            bound = factor("authorize-etf-multi-fit", "--study", study["study_id"], "--name", name,
+                           "--cycle", cycle["cycle_id"], "--research-grant", current, "--expires-at", expiry,
+                           "--symbols", *symbols, "--score-start", dev[20], "--score-end", dev[-1])
+            reports.append(factor("study-etf-multi", "--study", study["study_id"], "--name", name,
+                                  "--cycle", cycle["cycle_id"], "--grant", bound["grant_id"]))
+        return {"reports": reports, "cycle": cycle, "prior": prior, "current": current}
+
+    first = scenario(date(2024, 4, 1), 65, "source_a", (10, 20), ("513300", "518880"))
+    second = scenario(date(2024, 8, 1), 65, "source_b", (20,), ("511260", "518880"))
+    roots = resolve_workspace(tmp_path)
+    groups = etf_multi_board.dataset_groups(etf_multi_study.list_reports(roots))
+    assert len(groups) == 2 and {len(g["receipts"]) for g in groups.values()} == {1, 2}
+    assert first["reports"][0]["factor_version"] == second["reports"][0]["factor_version"]
+    assert first["reports"][0]["version_id"] != second["reports"][0]["version_id"]
+    assert first["reports"][0]["frozen_id"] != second["reports"][0]["frozen_id"]
+    assert first["reports"][0]["build_id"] != second["reports"][0]["build_id"]
+    assert first["reports"][0]["selection"]["symbols"] != second["reports"][0]["selection"]["symbols"]
+    assert all(r["schema"] == "etf-multi-report-v1" for g in (first, second) for r in g["reports"])
+    chooser = etf_multi_board.dataset_chooser(groups)
+    assert "source_a" in chooser and "source_b" in chooser
+    if target := os.environ.get("PRAJNA_UX_EVIDENCE"):
+        path = Path(target)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "ux-fixture.json").write_text(json.dumps({"workspace": str(tmp_path), "first": first,
+             "second": second, "definition": registered, "expiry": expiry}, sort_keys=True))

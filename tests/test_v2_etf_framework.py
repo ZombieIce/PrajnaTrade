@@ -4,7 +4,6 @@ import json
 from datetime import date, timedelta
 
 import pytest
-
 from cli_helpers import data_report
 from test_v2_etf_builds import no_payload
 from test_v2_etf_field_evidence import FUNDS
@@ -43,7 +42,7 @@ def test_sixth_definition_two_parameters_no_default_timing(tmp_path, capsys, mon
     original=factor("resolve","--scope","builtin","--factor","etf_momentum")["definition"]
     spec={**original,"formula":"rolling_mean(etf_close, 5) / rolling_mean(etf_close, days) - 1",
           "display_name":"Two means"}
-    registered=factor("register","--factor","etf_two_means","--definition",json.dumps(spec))
+    factor("register","--factor","etf_two_means","--definition",json.dumps(spec))
     grants=[]
     with no_payload(monkeypatch):
         for days in (10,20):
@@ -92,9 +91,9 @@ def test_sixth_definition_two_parameters_no_default_timing(tmp_path, capsys, mon
     # F1/F2: choose an exact smaller member set and score interval, then compare
     # with a separately computed slice of the full synthetic Development axis.
     from prajna_core.data import etf_research_builds as db
-    from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
     from prajna_core.data.daily_package import package_instant
-    from prajna_core.factor.etf_study import _series
+    from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
+    from prajna_core.factor import etf_study
     from prajna_core.factor.etf_multi_study import common_windows
     from prajna_core.factor.registry import resume_study
     from prajna_core.workspace.roots import resolve_workspace
@@ -144,7 +143,7 @@ def test_sixth_definition_two_parameters_no_default_timing(tmp_path, capsys, mon
     reference={}
     for symbol in swapped["selection"]["symbols"]:
         local={**full,"observations":[r for r in full["observations"] if r["symbol"]==symbol]}
-        decisions,cells,status,_=_series(local,study["resolution"],inputs=swapped["factor_inputs"])
+        decisions,cells,status,_=etf_study._series(local,study["resolution"],inputs=swapped["factor_inputs"])
         reference[symbol]=(decisions[20:27],cells[20:27],status[20:27])
     expected=common_windows(reference,fit_at=package_instant(changed["fit_at"],"fit_at"),lookback=9,
                             diagnostics=changed["diagnostics_policy"],association_only=True)
@@ -227,7 +226,7 @@ def test_pinned_projection_evaluates_upstream_union_and_causal_prefix(tmp_path, 
 
     record_workspace(tmp_path)
     original=factor("resolve","--scope","builtin","--factor","etf_momentum")["definition"]
-    parent=factor("register","--factor","etf_base", "--definition",
+    factor("register","--factor","etf_base", "--definition",
                   json.dumps({**original,"parameters":{"days":{"type":"integer","minimum":1,"default":1}}}))
     pin=factor("resolve","--factor","etf_base","--scope","workspace")["version"]
     child={**original,"formula":"etf_base * 2","inputs":{},"parameters":{},

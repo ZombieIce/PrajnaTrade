@@ -4,18 +4,27 @@ import json
 import re
 import secrets
 from argparse import Namespace
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 
+from prajna_core.contracts.schema import digest
 from prajna_core.factor import etf_multi_collection, etf_multi_study
 from prajna_core.factor.storage import checked_file
 
 _VIEW_KEYS = ("factor", "parameters", "selection", "coverage", "horizons", "version_id", "frozen_id", "receipt_id")
 _VIEW_OPTIONAL = ("evaluation_mode", "factor_namespace", "factor_formula", "factor_display_name",
-                  "factor_version", "history", "signal_rule", "event_policy", "score_window")
+                  "factor_version", "history", "signal_rule", "event_policy", "score_window",
+                  "name", "build_id", "dev_snapshot_id")
 _TOKEN = "__PRAJNA_COLLECTION_TOKEN__"
 
+
+
+def _source_identity(report):
+    # A freeze identifies calendar/version, not necessarily the named Build.
+    return {key: report.get(key) for key in ("data_kind", "version_id", "frozen_id",
+                                            "build_id", "dev_snapshot_id")}
 
 
 def render_reports(reports, comparisons=()):
@@ -23,8 +32,7 @@ def render_reports(reports, comparisons=()):
     if not reports or len({r["receipt_id"] for r in reports}) != len(reports):
         raise ValueError("Expected distinct saved ETF receipts")
     first = reports[0]
-    if any(r["data_kind"] != first["data_kind"]
-           or r["frozen_id"] != first["frozen_id"] or r["version_id"] != first["version_id"] for r in reports):
+    if any(_source_identity(r) != _source_identity(first) for r in reports):
         raise ValueError("A factor board must share the same frozen source; each report keeps its own selected basket")
     data = [{key: r[key] for key in (*_VIEW_KEYS, *_VIEW_OPTIONAL) if key in r} for r in reports]
     html = Path(__file__).with_name("etf_multi_board.html").read_text(encoding="utf-8")
@@ -58,16 +66,80 @@ def checked_page(roots, path, receipts):
     return html
 
 
-def local_server(roots, page, receipts, *, port=0):
+def dataset_groups(reports):
+    """Group by exact source identity, using saved receipt metadata only."""
+    groups = {}
+    for report in reports:
+        identity = _source_identity(report)
+        path = "/dataset/" + digest(identity)
+        group = groups.setdefault(path, {**identity, "receipts": [], "names": set(),
+                                         "symbols": set(), "windows": set()})
+        selection = report["selection"]
+        window = report.get("score_window") or selection
+        group["receipts"].append(report["receipt_id"])
+        group["names"].add(report.get("name", "ETF 研究"))
+        group["symbols"].update(selection["symbols"])
+        group["windows"].add((window["start"], window["end"]))
+    return groups
+
+
+def dataset_chooser(groups):
+    """No source is selected implicitly when multiple frozen datasets exist."""
+    cards = []
+    for path, group in groups.items():
+        kind = "合成测试" if group["data_kind"] == "synthetic" else "真实研究"
+        names = " / ".join(sorted(group["names"]))
+        symbols = " / ".join(sorted(group["symbols"]))
+        windows = "；".join(f"{first} 至 {last}" for first, last in sorted(group["windows"]))
+        label = f"{names} · {kind} · {symbols} · {windows}"
+        detail = f'版本 {group["version_id"]} · 冻结 {group["frozen_id"]}'
+        if group["build_id"]:
+            detail += f' · 构建 {group["build_id"]}'
+        if group["dev_snapshot_id"]:
+            detail += f' · 开发快照 {group["dev_snapshot_id"]}'
+        detail += f' · {len(group["receipts"])} 份报告'
+        cards.append(f'<article><a href="{escape(path)}">{escape(label)}</a><p>{escape(detail)}</p></article>')
+    return ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选择 ETF 数据集</title>'
+            '<style>body{font:16px system-ui;max-width:960px;margin:3em auto;color:#162d31;background:#f5f7f3}'
+            'article{padding:20px;background:white;margin:12px 0;border-radius:12px;overflow-wrap:anywhere}'
+            'a{color:#126c68;font-weight:bold}</style><h1>选择 ETF 数据集</h1>'
+            '<p>选择已有冻结数据及其报告；不会重新取数。相同名称的版本不会混合。</p>'
+            + "".join(cards) + '</html>')
+
+
+def _strategy_choices(roots):
+    """Offer existing checked ETF packages, never execute their plugins."""
+    from prajna_core.factor.registry import checked_strategy_package
+    from prajna_core.registry.packages import strategies_root
+
+    choices = []
+    for folder in sorted(strategies_root(roots.strategies).iterdir()):
+        if folder.is_symlink() or not folder.is_dir() or not (folder / "manifest.yaml").is_file():
+            continue
+        try:
+            package = checked_strategy_package(roots, folder.name)
+        except (OSError, ValueError, KeyError):
+            continue
+        if package.manifest.market == "cn_etf":
+            choices.append({"name": package.manifest.strategy_id,
+                            "symbols": sorted({symbol for req in package.manifest.data_requirements
+                                               for symbol in req.universe})})
+    return choices
+
+
+def local_server(roots, page, receipts, *, port=0, groups=None):
     """Bind only loopback, expose only the selected receipt IDs, and require a CSRF token."""
     if port and not 1024 <= port <= 65535:
         raise ValueError("Expected an unprivileged local port")
     token = secrets.token_urlsafe(32)
     response_page = page.replace(_TOKEN, token).encode()
     lock = Lock()
-    allowed = set(receipts)
+    routes = {"/": (response_page, set(receipts))} if groups is None else {
+        path: (render(roots, group["receipts"]).replace(_TOKEN, token).encode(), set(group["receipts"]))
+        for path, group in groups.items()
+    }
 
-    def state():
+    def state(allowed):
         result = etf_multi_collection.operate(roots, Namespace(collection_action="list"))
         return {"status": "ok", "entries": [entry for entry in result["entries"]
                                            if entry["receipt"]["receipt_id"] in allowed]}
@@ -76,8 +148,8 @@ def local_server(roots, page, receipts, *, port=0):
         def log_message(self, *_):
             pass
 
-        def reply(self, body, content_type):
-            self.send_response(200)
+        def reply(self, body, content_type, *, status=200):
+            self.send_response(status)
             self.send_header("Content-Type", content_type+"; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
@@ -88,10 +160,10 @@ def local_server(roots, page, receipts, *, port=0):
             self.end_headers()
             self.wfile.write(body)
 
-        def reply_state(self):
+        def reply_state(self, allowed):
             try:
                 with lock:
-                    data = state()
+                    data = state(allowed)
             except (OSError, ValueError, KeyError):
                 return self.send_error(409)
             self.reply(json.dumps(data, ensure_ascii=False).encode(), "application/json")
@@ -99,16 +171,34 @@ def local_server(roots, page, receipts, *, port=0):
         def do_GET(self):
             if self.headers.get("Host") != address:
                 return self.send_error(404)
-            if self.path == "/":
+            if self.path in routes:
+                return self.reply(routes[self.path][0], "text/html")
+            if self.path == "/" and groups is not None:
                 return self.reply(response_page, "text/html")
-            if self.path == "/collection" and self.headers.get("X-Board") == token:
-                return self.reply_state()
+            parent, _, endpoint = self.path.rpartition("/")
+            route = routes.get(parent or "/")
+            if route and self.headers.get("X-Board") == token:
+                if endpoint == "collection":
+                    return self.reply_state(route[1])
+                if endpoint == "strategies":
+                    try:
+                        choices = _strategy_choices(roots)
+                    except (OSError, ValueError, KeyError):
+                        return self.send_error(409)
+                    return self.reply(json.dumps(choices, ensure_ascii=False).encode(), "application/json")
             return self.send_error(404)
 
+        def handoff_error(self, reason):
+            return self.reply(json.dumps({"status": "blocked", "reason": reason}).encode(),
+                              "application/json", status=409)
+
         def do_POST(self):
-            if (self.path != "/collection" or self.headers.get("Host") != address
+            parent, _, endpoint = self.path.rpartition("/")
+            route = routes.get(parent or "/")
+            if (endpoint != "collection" or route is None or self.headers.get("Host") != address
                     or self.headers.get("Origin") != "http://"+address or self.headers.get("X-Board") != token):
                 return self.send_error(403)
+            allowed = route[1]
             try:
                 size = int(self.headers["Content-Length"])
                 if not 0 < size <= 8192 or self.headers.get_content_type() != "application/json":
@@ -117,6 +207,22 @@ def local_server(roots, page, receipts, *, port=0):
                 if not isinstance(body, dict) or body.get("receipt") not in allowed:
                     raise ValueError("Unknown report")
                 action = body.get("action")
+                if action == "handoff":
+                    if set(body) != {"action", "receipt", "horizon", "strategy"} or type(body["horizon"]) is not int:
+                        raise ValueError("Invalid handoff")
+                    with lock:
+                        entry = next((e for e in state(allowed)["entries"]
+                                      if e["receipt"]["receipt_id"] == body["receipt"]), None)
+                        if not entry or not entry["favorite"] or entry["favorite_horizon"] != body["horizon"]:
+                            return self.handoff_error("favorite_unavailable")
+                        if body["strategy"] not in {x["name"] for x in _strategy_choices(roots)}:
+                            return self.handoff_error("strategy_unavailable")
+                        try:
+                            result = etf_multi_study.reuse_in_discovery(roots, Namespace(
+                                receipt=body["receipt"], for_strategy=body["strategy"]))
+                        except (ValueError, KeyError, OSError):
+                            return self.handoff_error("pinned_definition_or_dependencies_unavailable")
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode(), "application/json")
                 required = {"action", "receipt"} | ({"horizon"} if action == "save" else
                            {"evaluation", "reason"} if action == "rate" else set())
                 if action not in {"save", "remove", "rate"} or set(body) != required:
@@ -130,7 +236,7 @@ def local_server(roots, page, receipts, *, port=0):
                     etf_multi_collection.operate(roots, Namespace(collection_action=action,
                         receipt=body["receipt"], horizon=body.get("horizon"),
                         evaluation=body.get("evaluation"), reason=body.get("reason")))
-                    result = state()
+                    result = state(allowed)
                 self.reply(json.dumps(result, ensure_ascii=False).encode(), "application/json")
             except (ValueError, TypeError, KeyError, OSError):
                 return self.send_error(400)
@@ -142,16 +248,20 @@ def local_server(roots, page, receipts, *, port=0):
 
 def serve(roots, args):
     receipts = args.receipts
+    grouped = None
     if not receipts:
         reports = etf_multi_study.list_reports(roots)
         if not reports:
             raise ValueError("No saved ETF research reports")
-        groups = {(r["data_kind"], r["version_id"], r["frozen_id"]) for r in reports}
-        if len(groups) != 1:
-            raise ValueError("Multiple frozen datasets: select saved reports from one dataset")
-        receipts = [r["receipt_id"] for r in reports]
-    page = render(roots, receipts)
-    server, address = local_server(roots, page, receipts, port=args.port)
+        groups = dataset_groups(reports)
+        if len(groups) > 1:
+            grouped = groups
+    if grouped:
+        page = dataset_chooser(grouped)
+    else:
+        receipts = receipts or [r["receipt_id"] for r in reports]
+        page = render(roots, receipts)
+    server, address = local_server(roots, page, receipts, port=args.port, groups=grouped)
     with server:
         print(f"本机因子看板 http://{address}/ · Ctrl+C 关闭", flush=True)
         if args.open_browser:
