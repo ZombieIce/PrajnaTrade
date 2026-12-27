@@ -222,6 +222,10 @@ def test_new_named_price_basket_and_subwindow_reuse_the_exact_selection(tmp_path
         assert window.portfolio_projection(**local) == expected
         assert len(calls) == 2
         assert window.can_scope_decisions()
+        members = window.member_observations(**local)
+        members[0]["system"]["received_at"] = "mutated"
+        assert window.portfolio_projection(**local) == expected
+        assert window.evidence(**local) == local_id
         with pytest.raises(ValueError):
             window.for_scoring(start, CUT)
 

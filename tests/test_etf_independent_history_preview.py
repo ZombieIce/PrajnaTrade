@@ -39,7 +39,7 @@ def _fixture_days():
 
 
 @contextmanager
-def _scoped_projection_reads(data, parent_version, symbol, selected_days, compact, monkeypatch):
+def _scoped_projection_reads(data, parent_version, symbol, selected_days, compact, monkeypatch, *, frozen=None):
     release = read_pack_receipt(data, parent_version)
     lake = data / "market_data"
     partitions = set()
@@ -49,7 +49,7 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
         if any(code[3:] == symbol for code in header["acquisition"]["plan"]["codes"]):
             partitions.update(part["sha256"] for part in header["partitions"]
                               if part["table"] == "daily" and part["date"] in selected_days)
-    for pin in release.get("member_indexes", {}).values():
+    for pin in (frozen or release.get("member_indexes", {})).values():
         index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
         path = lake / "etf_members" / index["file"][:2] / (index["file"] + ".parquet")
         info = path.stat()
@@ -72,6 +72,8 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
     def guard_pread(fd, size, offset):
         stat = os.fstat(fd)
         spans = members.get((stat.st_dev, stat.st_ino))
+        if frozen is not None:
+            assert spans is not None, "unexpected ETF member"
         if spans is not None:
             end = offset + size
             position = offset
@@ -324,8 +326,12 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
             assert scoped.portfolio_layout() == "frozen_columns"
             assert scoped.metadata["dataset_id"] == target["dataset_id"] != provider["dataset_id"]
             assert scoped.layout_proof()["committed"]
-            rows = scoped.portfolio_projection(symbols=["510880"], fields=["etf_close"],
-                                               start=days[9], end=days[10])["observations"]
+            pins = dict(scoped._layout.indexes)
+            with _scoped_projection_reads(roots.data, parent, "510880", set(days[9:11]), True,
+                                          monkeypatch, frozen=pins) as (reads, _):
+                rows = scoped.portfolio_projection(symbols=["510880"], fields=["etf_close"],
+                                                   start=days[9], end=days[10])["observations"]
+                assert reads["member"] > 0 and not reads["partitions"]
             assert [(r["session"], r["symbol"], r["field"]) for r in rows] == [
                 (day, "510880", "etf_close") for day in days[9:11]]
             with pytest.raises(ValueError):

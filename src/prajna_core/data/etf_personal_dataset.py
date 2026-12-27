@@ -1234,8 +1234,7 @@ class PersonalDatasetView:
         source = self._source
         if source.run and source.run.controls:
             path = _source_path(source.request, source.key)
-            parent = source.run.controls.parent
-            if bind_controls(path.parent, path.name, parent[0] if parent else None) != source.run.controls:
+            if not source.run.controls.matches(path):
                 raise DecisionStopped("Changed ETF decision control binding")
 
     def decision_checkpoint(self):
@@ -1404,7 +1403,10 @@ class PersonalDatasetView:
         report = self._member_report()
         if report is None:
             raise DatasetIntakeError("No published member files for this source")
-        return materialize(self._source.request.roots.data, report, objects, self.checkpoint)
+        rows = materialize(self._source.request.roots.data, report, objects, self.checkpoint)
+        if self._frozen_facts is not None:
+            _detach_member_rows(rows)
+        return rows
 
     def portfolio_projection(self, *, expected_layout=None, **selection):
         """Use committed member files for a named portfolio, never fall back on read failure."""
@@ -1465,8 +1467,7 @@ class _Preview:
         source.checkpoint()
         self._layout.check(source.request.roots.data, self._record)
         path = _source_path(source.request, source.key)
-        parent = source.run.controls.parent
-        if bind_controls(path.parent, path.name, parent[0] if parent else None) != source.run.controls:
+        if not source.run.controls.matches(path):
             raise DatasetIntakeError("Changed ETF preview controls")
         require_current_evidence(source.deadline)
 
@@ -1549,7 +1550,7 @@ def _open_record(roots, anchor, record, shared, live, price_action):
                 row for row in shared if row.get("scope") == PERSONAL_DATASET_CYCLE
                 and row is not record and row is not parent_freeze and row["workspace_ref"] == anchor.owner
             )
-        if bind_controls(path.parent, path.name, parent) != controls:
+        if not controls.matches(path):
             raise DatasetIntakeError("Changed ETF controls during admission")
     run = _RunReadContext(RunWorkspaceBinding(roots), (canonical_json(source.body) + "\n").encode("ascii"), controls)
     if layout is not None and price_action == "preview":

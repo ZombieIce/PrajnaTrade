@@ -28,6 +28,10 @@ class ControlBinding:
     source: tuple
     parent: tuple | None = None
 
+    def matches(self, source_path):
+        parent = self.parent[0] if self.parent else None
+        return self == bind_controls(source_path.parent, source_path.name, parent)
+
 
 def bind_controls(folder, source, parent=None):
     fd = open_existing_directory(folder)

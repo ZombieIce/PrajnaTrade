@@ -146,6 +146,7 @@ def test_independent_parent_is_an_active_third_control(tmp_path, monkeypatch, fa
         return original(*a, **kw)
 
     monkeypatch.setattr(data, "_check_origin", observe)
+    injected = False
     with pytest.raises(data.DecisionStopped), view.decision_scope() as check:
         reads.clear()
         check()
@@ -163,5 +164,7 @@ def test_independent_parent_is_an_active_third_control(tmp_path, monkeypatch, fa
             origin.with_name("withdrawn-new.json").write_text("{}")
         else:
             view._live.clear()
+        injected = True
         check()
         pytest.fail("Invalid parent or current right was not rejected at the decision")
+    assert injected
