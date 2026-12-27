@@ -49,3 +49,62 @@ def test_equal_signal_date_different_exit_not_a_match():
                             lookback=2, diagnostics=None, horizons=(1,))[0]
     assert result["matched"] == 0
     assert result["assets"]["A"]["losses"]["other_asset_unavailable"] == 2
+
+
+def test_narrow_current_grant_reuses_immutable_dev_cycle_only(tmp_path, capsys, monkeypatch, factor):
+    from cli_helpers import data_report
+    from test_v2_etf_builds import no_payload
+    from test_v2_etf_field_evidence import FUNDS
+    from test_v2_factor_fixed import record_workspace
+    from test_v2_native_etf_cycle_plan import END, synthetic_release
+    from test_v2_native_etf_factor import native_cycle
+    from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
+    from prajna_core.workspace.roots import resolve_workspace
+
+    record_workspace(tmp_path)
+    release, _ = synthetic_release(tmp_path, capsys, fields=("etf_close", "etf_open", "suspended"))
+    invoke = lambda *cmd: data_report(tmp_path, capsys, *cmd)
+    old, cycle = native_cycle(invoke, release, fields=("etf_close", "etf_open", "suspended"))
+    days = cycle["warmup"] + cycle["development"]
+    def grant(start, end):
+        return invoke("authorize-etf-research", "--etf-handoff-version", release["etf_handoff_version"],
+                      "--research-purpose", "historical_discovery", "--allow-l3",
+                      "--symbols", *FUNDS, "--fields", "etf_close", "suspended",
+                      "--start", start, "--end", end, "--as-of", END+"T15:31:00+08:00",
+                      "--expires-at", "2099-12-31T00:00:00+08:00")["grant_id"]
+    current = grant(days[0], days[-1])
+    too_short = grant(days[1], days[-1])
+    roots = resolve_workspace(tmp_path)
+    def view(key):
+        return narrow_native_etf_discovery(roots, cycle["name"], cycle["cycle_id"], key)
+    with no_payload(monkeypatch):
+        with pytest.raises(ValueError):
+            with view(too_short):
+                pass
+        with view(current) as reader:
+            assert reader.metadata["frozen_id"] == cycle["frozen_id"]
+            assert reader.evidence()["exploration_only"] in (True, False)
+            with pytest.raises(ValueError):
+                reader.evidence(end=cycle["validation_boundary"]["start"])
+            with pytest.raises(ValueError):
+                reader.evidence(fields=["etf_open"])
+    with view(current) as reader:
+        projected = reader.observations()
+        assert projected["warmup"] + projected["dev_calendar"] == days
+        assert {r["field"] for r in projected["observations"]} == {"etf_close", "suspended"}
+        assert {r["symbol"] for r in projected["observations"]} == set(FUNDS)
+    start = factor("start", "--scope", "builtin", "--factor", "etf_momentum", "--parameters", '{"days":2}')
+    req = ("--study", start["study_id"], "--name", cycle["name"], "--cycle", cycle["cycle_id"])
+    with no_payload(monkeypatch):
+        fit = factor("authorize-etf-multi-fit", *req, "--research-grant", current,
+                     "--expires-at", "2099-12-31T00:00:00+08:00")
+    report = factor("study-etf-multi", *req, "--grant", fit["grant_id"])
+    assert report["frozen_id"] == cycle["frozen_id"]
+    assert report["horizons"][0]["matched"] > 0
+    assert report["formal_validation_eligible"] is report["shadow_eligible"] is False
+    with no_payload(monkeypatch):
+        assert factor("read-etf-multi", "--receipt", report["receipt_id"]) == report
+    invoke("revoke-etf-research", "--research-grant", old)
+    with no_payload(monkeypatch), pytest.raises(ValueError):
+        with view(current):
+            pass

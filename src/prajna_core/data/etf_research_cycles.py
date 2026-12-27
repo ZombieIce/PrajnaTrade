@@ -23,6 +23,7 @@ from prajna_core.data.etf_research_cycle_plan import checked_calendar, plan_spli
 from prajna_core.data.etf_research_grants import (
     ResearchBuildError,
     grant_expiry,
+    prior_development_grant,
     research_grant_lock,
     verify_prior_grant,
 )
@@ -746,6 +747,74 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
 
             view = NativeETFVolumeDiscovery(view, extension)
         yield view
+
+
+
+@dataclass(frozen=True)
+class NarrowNativeETFDiscovery(NativeETFDiscovery):
+    """Current narrow owner lease over an immutable original Development cut."""
+
+    def _plan(self, **selection):
+        self.checkpoint()
+        record = self._record
+        days = record["warmup"] + record["development"]
+        narrowed = self._access.selection(self._selection, **selection)
+        # The original snapshot is a provenance pin, not another authorization.
+        document = record["projection_reference"]
+        admitted, gaps = _assessment(self._access, narrowed, set(days))
+        objects = self._access.eligible_objects(admitted)
+        self.checkpoint()
+        return narrowed, document, admitted, gaps, objects
+
+
+@contextmanager
+def narrow_native_etf_discovery(roots, name, cycle_id, research_grant, *,
+                                consumer_deadline=None, allow_real_prices=False):
+    """Read only close/status on the original, exact frozen Development axis."""
+    _check_name(name)
+    grant = check_legacy_research_grant(roots, research_grant, consumer_deadline=consumer_deadline)
+    if grant["purpose"] != "historical_discovery" or (grant["data_kind"] == "real" and not allow_real_prices):
+        raise ResearchBuildError("Expected explicitly authorized narrow historical ETF exploration")
+    lake = market_lake(roots.data)
+    with legacy_v1.writer_lock(lake), research_grant_lock(roots):
+        access = authorize_research_access(roots, research_grant, consumer_deadline=consumer_deadline)
+        shared = shared_native_cycle_records(lake, before_read=access.checkpoint)
+        record = next((r for r in shared if r.get("scope") == NATIVE_CYCLE
+                       and r["name"] == name and r["cycle_id"] == cycle_id), None)
+        if not record:
+            raise ResearchBuildError("Original frozen ETF cycle is unavailable")
+        auth = record["authorization"]
+        days = record["warmup"] + record["development"]
+        selected = grant["selection"]
+        if (not days or auth["workspace_ref"] != grant["workspace_ref"]
+                or auth["grant_id"] == research_grant or "inherit_cycle" in auth
+                or record["data_kind"] != grant["data_kind"]
+                or selected != {**_discovery_bounds(auth["selection"], days),
+                                "fields": ["etf_close", "suspended"]}):
+            raise ResearchBuildError("Narrow grant must exactly match the original frozen Development bounds")
+        old = prior_development_grant(roots, auth["grant_id"], auth["workspace_ref"], grant)
+        if access.selection(old["selection"], **auth["selection"]) != auth["selection"]:
+            raise ResearchBuildError("Original frozen selection is not authorized by its historical grant")
+        if access.selection(auth["selection"], **selected) != selected:
+            raise ResearchBuildError("Current narrow grant is outside the original frozen selection")
+
+        # Reconstruct the original Build from current authenticated source metadata.
+        # Never open the historical grant as a current access or materialize its fields.
+        manifest = access.manifest(auth["selection"], cycle_reference=True)
+        manifest["grant_id"] = auth["grant_id"]
+        expected_auth = _authorization(access, manifest, auth["build_id"], auth["selection"], len(record["warmup"]))
+        expected_auth["grant_id"] = auth["grant_id"]
+        if (digest(manifest) != auth["build_id"]
+                or read_build_manifest(roots.data, auth["build_id"]) != manifest
+                or expected_auth != auth):
+            raise ResearchBuildError("Original ETF cycle differs from its immutable Build")
+        _protect(days, protected_sessions(shared + daily_records(lake)))
+
+        # Verify the old Development-only metadata reference, including its
+        # source plan and assessment hashes. No market value is opened here.
+        _current_projection(access, record)
+        access.checkpoint()
+        yield NarrowNativeETFDiscovery(access, record, selected, cycle_id)
 
 
 def project_native_etf_cycle(roots, args, selection):

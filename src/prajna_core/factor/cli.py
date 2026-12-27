@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import etf_study, fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -71,6 +71,12 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command == "authorize-etf-multi-fit":
+        return etf_multi_study.authorize(roots, args)
+    if args.command == "study-etf-multi":
+        return etf_multi_study.evaluate(roots, args)
+    if args.command == "read-etf-multi":
+        return etf_multi_study.read(roots, args)
     if args.command == "authorize-etf-fit":
         return etf_study.authorize(roots, args)
     if args.command == "study-etf":
@@ -109,6 +115,21 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("authorize-etf-multi-fit", "study-etf-multi", "read-etf-multi"):
+        multi = commands.add_parser(action, allow_abbrev=False)
+        multi.register("action", None, SingleSourceOption)
+        multi.add_argument("--workspace")
+        if action == "read-etf-multi":
+            multi.add_argument("--receipt", required=True)
+            continue
+        for name in ("study", "name", "cycle"):
+            multi.add_argument("--" + name, required=True)
+        if action == "authorize-etf-multi-fit":
+            multi.add_argument("--research-grant", required=True)
+            multi.add_argument("--expires-at", required=True)
+            multi.add_argument("--personal-research", action="store_true")
+        else:
+            multi.add_argument("--grant", required=True)
     for action in ("authorize-etf-fit", "study-etf"):
         etf = commands.add_parser(action, allow_abbrev=False)
         etf.register("action", None, SingleSourceOption)

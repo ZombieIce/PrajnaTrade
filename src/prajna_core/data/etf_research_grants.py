@@ -227,6 +227,21 @@ def verify_prior_grant(roots, key, owner, current):
         raise ResearchBuildError("ETF grant renewal does not match the exact original authority")
 
 
+
+def prior_development_grant(roots, key, owner, current):
+    """Authenticate historical provenance, never return a live access object."""
+    record = _read(_directory(roots), key)
+    _owner(record, owner)
+    original = record["grant"]
+    if (record["revoked"] or original["scope"] != "etf_research_grant_v1"
+            or current["scope"] != "etf_research_grant_v1"
+            or original["purpose"] != "historical_discovery"
+            or any(original[k] != current[k] for k in
+                   original.keys() - {"selection", "issued_at", "expires_at"})):
+        raise ResearchBuildError("Original narrow Development provenance is not verified")
+    return original
+
+
 def has_etf_discovery_preference(roots):
     """Detect explicit intent, not authority. Never create a folder or read a market object."""
     base = _directory(roots)
