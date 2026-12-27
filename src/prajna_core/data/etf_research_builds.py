@@ -177,7 +177,8 @@ def selected_native_etf_objects(admitted, headers, receipts):
     return requests
 
 
-def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False):
+def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_cached_header=False,
+                                 volume_refs=None, volume_gaps=None):
     """Materialize a trusted operator's physically closed selection, checking every open."""
     index = {}
     values = []
@@ -185,11 +186,20 @@ def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_
     for (version, day, table), fields in sorted(requests.items()):
         symbols = sorted(fields)
         columns = sorted(fields[symbols[0]])
+        extra = (volume_refs or {}).get((version, day, table))
+        if extra is not None:
+            if (kind != "real" or table != "daily" or len(symbols) != 1 or "close" not in columns
+                    or "volume" in columns or volume_gaps is None
+                    or extra["symbol"] != symbols[0] or extra["session"] != day
+                    or extra["version_id"] != version):
+                raise ResearchBuildError("Invalid supplemental ETF volume read")
+            columns = sorted([*columns, "volume"])
         # The entire object's bytes are authorized for checksum verification.
         # Arrow decodes only eligible columns, with no post-read symbol filter.
         data = read_native_etf_partition(root, version, day, table, symbols,
                                          ["date", "symbol", "available_at", *columns], checkpoint, kind, index,
-                                         **read_options)
+                                         **read_options,
+                                         **({"expected_partition_sha256": extra["partition_sha256"]} if extra else {}))
         if (len(data) != len(symbols) or sorted(row["symbol"] for row in data) != symbols
                 or any(row["date"] != day for row in data)):
             raise ResearchBuildError("Missing or mismatched native ETF observation")
@@ -202,6 +212,27 @@ def materialize_native_etf_cells(root, requests, checkpoint, kind, *, discovery_
                         or digest({"value": value, "unit": fact["unit"]}) != fact["value_sha256"]):
                     raise ResearchBuildError("Native ETF observation does not match its immutable evidence")
                 values.append({**fact, "value": value})
+            if extra is not None:
+                close = fields[row["symbol"]]["close"]
+                header, partition_index = index[version]
+                part, = partition_index[("daily", day)]
+                if (part["sha256"] != extra["partition_sha256"]
+                        or close["record_id"] != extra["close_record_id"]
+                        or header["units"].get("etf_volume") != "units"):
+                    raise ResearchBuildError("Supplemental ETF volume source changed")
+                volume = row.get("volume")
+                if volume is None or volume == 0:
+                    reason = "missing_volume" if volume is None else "zero_volume"
+                    volume_gaps.append({**extra, "field": "etf_volume", "reason": reason, "presence": reason})
+                elif type(volume) is not int or not 0 < volume < 2**63:
+                    raise ResearchBuildError("Invalid native ETF volume in authorized daily partition")
+                else:
+                    value_hash = digest({"value": volume, "unit": "units"})
+                    values.append({**close, "field": "etf_volume", "unit": "units", "value": volume,
+                                   "value_sha256": value_hash,
+                                   "record_id": digest({"basis": "same_authenticated_daily_partition_v1",
+                                                        **extra, "value_sha256": value_hash}),
+                                   "volume_source": extra})
     return values
 
 

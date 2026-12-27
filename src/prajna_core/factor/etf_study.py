@@ -1,7 +1,7 @@
 """Private descriptive fit from a frozen Development projection, without a strategy."""
 
 from collections import Counter
-from math import isfinite
+from math import fsum, isclose, isfinite
 from statistics import fmean
 
 from prajna_core.contracts.schema import digest, sha256_text
@@ -12,7 +12,7 @@ from prajna_core.factor.alignment import Cell
 from prajna_core.factor.definitions import BUILTINS
 from prajna_core.factor.etf_diagnostics import describe, diagnostic_policy
 from prajna_core.factor.etf_study_events import event_signals
-from prajna_core.factor.expression import evaluate_projected_closes
+from prajna_core.factor.expression import evaluate_projected_asset, evaluate_projected_closes
 from prajna_core.factor.label_returns import LabelWindow
 from prajna_core.factor.registry import resume_study
 from prajna_core.market.pit import available_by, observed_signal_clock, observed_signal_cutoff
@@ -39,6 +39,8 @@ def _study_rule(name, threshold, spacing):
                 "event_policy": {"min_spacing_sessions": spacing, "trigger": "observed_false_to_true_with_no_gap"}}
     if spacing is not None:
         raise ValueError("Event spacing requires the pinned ETF breakout study")
+    if name == "etf_price_volume":
+        return {"signal_rule": {"rule": "above", "threshold": 0.0}}
     return {}
 
 
@@ -54,11 +56,14 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
     study = resume_study(roots, args.study)
     resolved = study["resolution"]
     name = resolved["factor"]
-    if (resolved["namespace"] != "builtin" or name not in {"etf_momentum", "etf_breakout", "etf_volatility"}
+    if (resolved["namespace"] != "builtin" or name not in {"etf_momentum", "etf_breakout", "etf_volatility", "etf_price_volume"}
             or resolved["version"] != digest(BUILTINS[name])):
-        raise ValueError("Expected a pinned built-in close-only ETF study")
+        raise ValueError("Expected a pinned built-in ETF study")
     rule = _study_rule(name, threshold, spacing)
-    _, history, execution = fixed.calculation_plan(roots, study, None)
+    inputs, history, execution = fixed.calculation_plan(roots, study, None)
+    fields = sorted(inputs.keys() | set(_FIELDS))
+    if not set(fields) <= set(selected["fields"]):
+        raise ValueError("Required ETF study fields are not authorized in this cycle")
     companion = None
     paired = {}
     if compare_study is not None:
@@ -75,7 +80,7 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
         paired = {"paired_study": {"study_id": compare_study, "execution_id": trend_execution,
                                   **{k: companion[k] for k in ("factor", "version", "parameters", "calculation_id")}}}
     warmup = meta["warmup"][-(history - 1):]
-    selection = {"symbols": [symbol], "fields": _FIELDS, "start": warmup[0] if warmup else days[0], "end": end}
+    selection = {"symbols": [symbol], "fields": fields, "start": warmup[0] if warmup else days[0], "end": end}
     versioned = {} if diagnostics is None else {"diagnostics_policy": diagnostics}
     family = "etf-momentum-trend" if companion is not None else name.replace("_", "-")
     return {
@@ -94,17 +99,20 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
     }, resolved, companion
 
 
-def _access(roots, args, research, expiry, personal):
+def _access(roots, args, research, expiry, personal, *, volume=False):
     fixed.live(expiry)
     return native_etf_discovery(roots, args.name, args.cycle, research, allow_real_prices=personal,
-                                consumer_deadline=package_instant(expiry, "expires_at"))
+                                consumer_deadline=package_instant(expiry, "expires_at"),
+                                allow_volume_extension=volume)
 
 
 def authorize(roots, args):
     if not args.diagnostics and (args.rolling_sessions is not None or args.rolling_min_pairs is not None):
         raise ValueError("Rolling settings need explicit ETF diagnostics authorization")
     diagnostics = diagnostic_policy(args.rolling_sessions, args.rolling_min_pairs) if args.diagnostics else None
-    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research) as view:
+    study = resume_study(roots, args.study)["resolution"]
+    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research,
+                 volume=study["namespace"] == "builtin" and study["factor"] == "etf_price_volume") as view:
         grant, _, _ = _plan(roots, args, view, research=args.research_grant, symbol=args.symbol,
                          end=args.fit_session, expiry=args.expires_at, personal=args.personal_research,
                          diagnostics=diagnostics, compare_study=args.compare_study,
@@ -134,10 +142,41 @@ def _series(projection, resolved, companion=None):
             lag_seconds=None, value=price, reason=None,
         ) if state == "observed" else None)
     closes = [c.value if c else None for c in cells]
-    decisions = evaluate_projected_closes(resolved, sessions, closes, status)
+    fields = {"etf_close": closes}
+    if "etf_volume" in resolved["definition"]["inputs"]:
+        fields["etf_volume"] = [rows.get((day, "etf_volume"), {}).get("value") for day in sessions]
+    decisions = evaluate_projected_asset(resolved, sessions, fields, status)
     start = len(projection["warmup"])
     paired = None if companion is None else evaluate_projected_closes(companion, sessions, closes, status)[start:]
     return decisions[start:], cells[start:], status[start:], paired
+
+
+def _volume_audit(projection, decisions, lookback):
+    dates = projection["warmup"] + projection["dev_calendar"]
+    rows = {(row["session"], row["field"]): row for row in projection["observations"]}
+    volumes = [rows.get((day, "etf_volume"), {}).get("value") for day in dates]
+    closes = [rows.get((day, "etf_close"), {}).get("value") for day in dates]
+    signal = next((row for row in decisions if row["reason"] is None), None)
+    check = None
+    if signal is not None:
+        end = dates.index(signal["session"])
+        start = end - lookback
+        if start < 0 or None in closes[start:end + 1] or None in volumes[start + 1:end + 1]:
+            raise ValueError("Computed volume-weighted signal has an incomplete source window")
+        denominator = sum(volumes[start + 1:end + 1])
+        numerator = fsum((float(closes[i]) / float(closes[i - 1]) - 1) * volumes[i]
+                         for i in range(start + 1, end + 1))
+        if not denominator or not isclose(numerator / denominator, signal["value"], rel_tol=1e-10, abs_tol=1e-12):
+            raise ValueError("Volume-weighted return arithmetic audit disagrees with the pinned expression")
+        check = {"start": dates[start], "end": dates[end], "returns": lookback, "numerator": numerator,
+                 "denominator_units": denominator, "independent_ratio": numerator / denominator,
+                 "expression_ratio": signal["value"]}
+    counts = Counter(g["reason"] for g in projection["gaps"] if g["field"] == "etf_volume")
+    return {"sessions": len(dates), "volume_present": sum(v is not None for v in volumes),
+            "volume_zero": sum(v == 0 for v in volumes) + counts.get("zero_volume", 0),
+            "volume_missing_or_excluded": sum(v is None for v in volumes), "volume_gap_reasons": dict(counts),
+            "suspended": sum(rows.get((day, "suspended"), {}).get("value") is True for day in dates),
+            "unit": "units", "first_complete_window": check}
 
 
 def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
@@ -242,14 +281,14 @@ def evaluate(roots, args):
     research, expiry, personal = saved["research_grant"], saved["expires_at"], saved["data_kind"] == "real"
     diagnostics = None
     if saved["schema"] in ("etf-momentum-fit-v2", "etf-momentum-trend-fit-v2",
-                            "etf-breakout-fit-v2", "etf-volatility-fit-v2"):
+                            "etf-breakout-fit-v2", "etf-volatility-fit-v2", "etf-price-volume-fit-v2"):
         policy = saved["diagnostics_policy"]
         diagnostics = diagnostic_policy(policy["rolling_sessions"], policy["rolling_min_pairs"])
-    with _access(roots, args, research, expiry, personal) as view:
+    with _access(roots, args, research, expiry, personal, volume=saved["factor"] == "etf_price_volume") as view:
         grant, resolved, companion = _plan(roots, args, view, research=research, symbol=saved["symbol"],
                                 end=saved["fit_session"], expiry=expiry, personal=personal, diagnostics=diagnostics,
                                             compare_study=saved.get("paired_study", {}).get("study_id"),
-                                            threshold=saved.get("signal_rule", {}).get("threshold"),
+                                            threshold=(saved["signal_rule"]["threshold"] if saved["factor"] == "etf_volatility" else None),
                                             spacing=saved.get("event_policy", {}).get("min_spacing_sessions"))
         if digest(grant) != args.grant:
             raise ValueError("ETF fit authorization no longer matches this projection")
@@ -278,6 +317,8 @@ def evaluate(roots, args):
                if trend is not None else {}),
             **({"price_event_signals": {"selected_on_decision_axis": len(events), "ignored": ignores}}
                if events is not None else {}),
+            **({"volume_audit": _volume_audit(projection, decisions, lookback)}
+               if grant["factor"] == "etf_price_volume" else {}),
             "comparison": ("matched_close_windows: positive_momentum_and_trend_each_else_cash_zero_vs_always_hold"
                            if trend is not None else "matched_close_windows: selected_signal_else_cash_zero_vs_always_hold"
                            if rule else "matched_close_windows: positive_momentum_else_cash_zero_vs_always_hold"),

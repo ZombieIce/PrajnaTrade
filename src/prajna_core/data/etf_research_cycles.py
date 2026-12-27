@@ -700,7 +700,7 @@ class NativeETFDiscovery:
 
 @contextmanager
 def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_deadline=None, allow_real_prices=False,
-                         portfolio=False):
+                         portfolio=False, allow_volume_extension=False):
     _check_name(name)
     grant = check_legacy_research_grant(roots, research_grant, consumer_deadline=consumer_deadline, portfolio=portfolio)
     if grant["data_kind"] == "real" and allow_real_prices is not True:
@@ -714,10 +714,17 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         records = [r for r in shared if r.get("scope") != PERSONAL_DATASET_CYCLE]
         record = next((r for r in records if r["name"] == name and r["cycle_id"] == cycle_id
                        and r["authorization"]["workspace_ref"] == access.grant["workspace_ref"]
-                       and r["authorization"]["grant_id"] == access.key), None)
+                       and (r["authorization"]["grant_id"] == access.key or allow_volume_extension)), None)
         if record is None or record["scope"] != NATIVE_CYCLE or record["data_kind"] != access.grant["data_kind"]:
             raise ResearchBuildError("No ETF cycle with this exact current authority")
         auth = record["authorization"]
+        extension = None
+        if auth["grant_id"] != access.key:
+            if not allow_volume_extension or access.grant["data_kind"] != "real":
+                raise ResearchBuildError("No ETF cycle with this exact current authority")
+            extension = access
+            access = authorize_research_access(roots, auth["grant_id"], consumer_deadline=consumer_deadline,
+                                               portfolio=portfolio)
         manifest = access.read_build(auth["build_id"], cycle_reference=True)
         selected = access.selection(manifest["selection"], **auth["selection"])
         if auth != _authorization(access, manifest, auth["build_id"], selected, len(record["warmup"]),
@@ -733,7 +740,12 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
         origin = record
         while parent := origin["authorization"].get("inherit_cycle"):
             origin = ancestors[parent]  # _verify_inheritance checked every preceding record
-        yield NativeETFDiscovery(access, record, _discovery_bounds(selected, days), origin["cycle_id"])
+        view = NativeETFDiscovery(access, record, _discovery_bounds(selected, days), origin["cycle_id"])
+        if extension is not None:
+            from prajna_core.data.etf_volume_projection import NativeETFVolumeDiscovery
+
+            view = NativeETFVolumeDiscovery(view, extension)
+        yield view
 
 
 def project_native_etf_cycle(roots, args, selection):
