@@ -4,7 +4,7 @@ import re
 from datetime import time
 
 from prajna_core.adapters import legacy_v1
-from prajna_core.contracts.schema import digest, sha256_text
+from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import daily_decimal, package_instant, require_columns
 from prajna_core.data.etf_personal_fixture import fixture_plan_recipe
 from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
@@ -285,7 +285,29 @@ def field_contract(report, cells):
     }
 
 
+def verify_field_readback(expected, receipt, key, instant):
+    """Authenticate this receipt once, including its exact source envelope and readback clocks."""
+    body = receipt["field_evidence"]
+    # The reconstructed contract uses these very cells. Compare the remaining
+    # envelope in wire form (False and 0 differ) without re-encoding the cells.
+    if (receipt["field_evidence_id"] != key or digest(body) != key or "cells" not in body
+            or canonical_json({**body, "cells": None}) != canonical_json(field_contract(expected, None))):
+        raise ValueError("Invalid field evidence digest or source envelope")
+    if expected["data_kind"] == "real":
+        if digest(body["cells"]) != expected["coverage"]["personal_daily"]["cell_digest"]:
+            raise ValueError("Personal price assumptions differ from the native source binding")
+    observed = receipt["field_evidence_observation"]
+    stamp = observed["system"]["queryable_observed_by"]
+    if (package_instant(stamp, "readback observation") > instant
+            or digest(_readback_observation(body, expected["collected_at"], stamp, key)) != digest(observed)):
+        raise ValueError("Inconsistent actual field evidence receipt clocks")
+
+
 def readback_observation(contract, collected_at, observed_at):
+    return _readback_observation(contract, collected_at, observed_at, digest(contract))
+
+
+def _readback_observation(contract, collected_at, observed_at, key):
     collected = package_instant(collected_at, "system receipt")
     observed = package_instant(observed_at, "completed readback")
     if observed < collected:
@@ -311,7 +333,7 @@ def readback_observation(contract, collected_at, observed_at):
     return {
         "scope": "native_personal_etf_readback_v1" if contract["data_kind"] == "real" else "native_synthetic_etf_readback_v1",
         "data_kind": contract["data_kind"],
-        "field_evidence_id": digest(contract), "version_id": contract["version_id"],
+        "field_evidence_id": key, "version_id": contract["version_id"],
         "system": {
             "collected_at": collected_at, "received_at": collected_at,
             "receipt_basis": "local_sdk_capture_read_complete",

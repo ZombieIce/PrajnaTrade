@@ -317,3 +317,56 @@ def test_same_day_symbol_overlap_and_conflicting_calendars_reject(tmp_path, caps
     overlap, _ = physical_request([wrong_calendar, other, third])
     rejected = data_report(tmp_path, capsys, *overlap, "--preview", code=2)
     assert "overlapping ETF versions" in rejected["error"] and "etf_handoff_version" not in rejected
+
+
+def test_each_receipt_hashes_the_full_field_contract_once(tmp_path, capsys, monkeypatch):
+    from datetime import UTC, datetime
+
+    from prajna_core.contracts import schema
+    from prajna_core.data.etf_evidence_refs import checked_evidence_receipt
+    from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+
+    report = acquire(tmp_path, capsys, [claim()])
+    root = tmp_path / "PrajnaData"
+    meta = read_daily_version_header(root, report["version_id"])
+    receipt = read_pack_receipt(root, report["receipt_id"])
+    ref = {k: report[k] for k in ("version_id", "receipt_id", "field_evidence_id")}
+    encode = schema.canonical_json
+    encoded = []
+
+    def observe(value):
+        if isinstance(value, dict) and value.get("cells") == receipt["field_evidence"]["cells"]:
+            encoded.append(value["version_id"])
+        return encode(value)
+
+    monkeypatch.setattr(schema, "canonical_json", observe)
+    for _ in range(2):
+        assert checked_evidence_receipt(meta, ref, receipt, datetime.now(UTC)) is receipt
+    assert encoded == [ref["version_id"]] * 2
+    receipt["field_evidence"]["cells"][0]["session"] = "2024-04-28"
+    with pytest.raises(ValueError, match="Invalid field evidence"):
+        checked_evidence_receipt(meta, ref, receipt, datetime.now(UTC))
+
+
+def test_rehashed_numeric_false_cannot_replace_a_boolean_in_the_field_contract(tmp_path, capsys):
+    from datetime import UTC, datetime
+
+    from prajna_core.contracts.schema import digest
+    from prajna_core.data.etf_evidence_refs import checked_evidence_receipt
+    from prajna_core.data.market_versions import (
+        archive_pack_receipt,
+        read_daily_version_header,
+        read_pack_receipt,
+    )
+
+    report = acquire(tmp_path, capsys, [claim()])
+    root = tmp_path / "PrajnaData"
+    meta = read_daily_version_header(root, report["version_id"])
+    receipt = read_pack_receipt(root, report["receipt_id"])
+    receipt["field_evidence"]["decision_ready"] = 0
+    key = digest(receipt["field_evidence"])
+    receipt["field_evidence_id"] = receipt["field_evidence_observation"]["field_evidence_id"] = key
+    ref = {"version_id": report["version_id"], "receipt_id": archive_pack_receipt(root, receipt),
+           "field_evidence_id": key}
+    with pytest.raises(ValueError, match="Invalid field evidence"):
+        checked_evidence_receipt(meta, ref, receipt, datetime.now(UTC))
