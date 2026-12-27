@@ -481,8 +481,12 @@ For the interactive local collection, use the same explicit launch convention as
 the tracking board: `etf-multi-board --open-browser`. An explicit receipt list
 (`--receipts REPORT_ID ...`) remains available to a research assistant.
 It renders solely the selected owner-local immutable reports, starts an
-on-demand loopback-only HTTP session with a random request token and exact
-Host/Origin checks, and stops when the terminal closes. No market operation is
+on-demand loopback-only HTTP session with an unpredictable entry URL
+capability, a separate random request token and exact Host/Origin checks,
+and stops when the terminal closes. The launcher opens the session URL
+automatically; bare loopback paths cannot read reports. Treat the session URL
+as private; this is not protection from software already authorized to read
+the owner's browser or files. No market operation is
 an endpoint. Page save/remove/rate/list invoke the same
 `etf-multi-collection` authority; the saved horizon is one field of the
 same receipt entry, not browser storage. CLI save may specify
@@ -509,7 +513,7 @@ and receipt IDs:
   policy, verifies only authorized source metadata and returns the scoring
   interval and actual necessary history bounds. Score endpoints must be sessions
   of the original frozen Development calendar. Missing or ambiguous active
-  scopes fail; no grant, dataset or cut is created or broadened.
+  scopes (including distinct Builds/development snapshots) fail; no grant, dataset or cut is created or broadened.
 - Replace preview with explicit `--execute` to pin and fit those parameters
   under the existing current grant. Real use requires the explicit personal
   historical research flag; the framework acceptance uses synthetic fixtures.

@@ -27,6 +27,7 @@ from prajna_core.data.etf_research_grants import (
     research_grant_lock,
     verify_prior_grant,
 )
+from prajna_core.data.etf_volume_projection import NativeETFVolumeDiscovery
 from prajna_core.data.market_versions import (
     market_lake,
 )
@@ -663,10 +664,23 @@ class NativeETFDiscovery:
             "calendar_sha256": auth["calendar_sha256"], "selection": self._selection,
         }
 
+    @property
+    def source_identity(self):
+        """Current grant provenance needed to authenticate supplemental fields."""
+        self.checkpoint()
+        grant = self._access.grant
+        return {**{k: grant[k] for k in ("version_id", "workspace_ref", "archive_reference",
+                                         "data_kind", "purpose", "allow_l3")},
+                "plan_id": self._access.stored["plan_id"]}
+
+    @property
+    def narrow_development(self):
+        return False
+
     def checkpoint(self):
         self._access.checkpoint()
 
-    def _plan(self, **selection):
+    def plan_cells(self, **selection):
         record = self._record
         days = record["warmup"] + record["development"]
         narrowed = self._access.selection(self._selection, **selection)
@@ -676,14 +690,14 @@ class NativeETFDiscovery:
         return narrowed, document, admitted, gaps, objects
 
     def evidence(self, **selection):
-        _, document, admitted, gaps, _ = self._plan(**selection)
+        _, document, admitted, gaps, _ = self.plan_cells(**selection)
         return {
             "evidence_id": digest({"admitted": admitted, "gaps": gaps}),
             "exploration_only": document["exploration_only"],
         }
 
     def observations(self, **selection):
-        narrowed, document, _, gaps, objects = self._plan(**selection)
+        narrowed, document, _, gaps, objects = self.plan_cells(**selection)
         values = self._access.materialize(objects)
         report = self.metadata
         return {
@@ -743,8 +757,6 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
             origin = ancestors[parent]  # _verify_inheritance checked every preceding record
         view = NativeETFDiscovery(access, record, _discovery_bounds(selected, days), origin["cycle_id"])
         if extension is not None:
-            from prajna_core.data.etf_volume_projection import NativeETFVolumeDiscovery
-
             view = NativeETFVolumeDiscovery(view, extension)
         yield view
 
@@ -754,7 +766,11 @@ def native_etf_discovery(roots, name, cycle_id, research_grant, *, consumer_dead
 class NarrowNativeETFDiscovery(NativeETFDiscovery):
     """Current narrow owner lease over an immutable original Development cut."""
 
-    def _plan(self, **selection):
+    @property
+    def narrow_development(self):
+        return True
+
+    def plan_cells(self, **selection):
         self.checkpoint()
         record = self._record
         days = record["warmup"] + record["development"]
@@ -815,6 +831,15 @@ def narrow_native_etf_discovery(roots, name, cycle_id, research_grant, *,
         _current_projection(access, record)
         access.checkpoint()
         yield NarrowNativeETFDiscovery(access, record, selected, cycle_id)
+
+
+@contextmanager
+def narrow_native_etf_volume_discovery(roots, name, cycle_id, price_grant, volume_grant, *, consumer_deadline):
+    """Two independent current grants within the authenticated narrow cycle lease."""
+    with narrow_native_etf_discovery(roots, name, cycle_id, price_grant,
+                                     consumer_deadline=consumer_deadline, allow_real_prices=True) as base:
+        access = authorize_research_access(roots, volume_grant, consumer_deadline=consumer_deadline)
+        yield NativeETFVolumeDiscovery(base, access, narrow_basket=True)
 
 
 def project_native_etf_cycle(roots, args, selection):

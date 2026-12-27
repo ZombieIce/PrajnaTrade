@@ -143,7 +143,7 @@ def test_sixth_definition_two_parameters_no_default_timing(tmp_path, capsys, mon
     reference={}
     for symbol in swapped["selection"]["symbols"]:
         local={**full,"observations":[r for r in full["observations"] if r["symbol"]==symbol]}
-        decisions,cells,status,_=etf_study._series(local,study["resolution"],inputs=swapped["factor_inputs"])
+        decisions,cells,status,_=etf_study.study_series(local,study["resolution"],inputs=swapped["factor_inputs"])
         reference[symbol]=(decisions[20:27],cells[20:27],status[20:27])
     expected=common_windows(reference,fit_at=package_instant(changed["fit_at"],"fit_at"),lookback=9,
                             diagnostics=changed["diagnostics_policy"],association_only=True)

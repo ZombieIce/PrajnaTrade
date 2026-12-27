@@ -17,7 +17,7 @@ const comparisons=JSON.parse(document.getElementById('comparisons').textContent)
 let r=reports[0];let horizon=20;let symbols=r.selection.symbols;
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const params=x=>Object.entries(x.parameters||{}).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ');
-const label=x=>(x.factor_display_name||x.factor)+(params(x)?' · '+params(x):'')+' · '+x.selection.symbols.join('/')+' · '+(x.score_window?.start||x.coverage[x.selection.symbols[0]].first_session||x.selection.start)+'~'+(x.score_window?.end||x.selection.end)+' · '+x.receipt_id.slice(0,7);
+const label=x=>(x.factor_display_name||x.factor)+(params(x)?' · '+params(x):'')+' · '+x.selection.symbols.join('/')+' · '+(x.score_window?.start||x.coverage[x.selection.symbols[0]].first_session||x.selection.start)+'~'+(x.score_window?.end||x.coverage[x.selection.symbols[0]].last_session||x.selection.end)+' · '+x.receipt_id.slice(0,7);
 function definition(x){
  const rule=x.signal_rule;let mode=x.evaluation_mode==='association'?'仅关联诊断，不定义选中或择时':rule?.rule==='above'?'显式阈值 > '+rule.threshold:rule?.rule==='price_breakout'?'突破事件与状态分列':'原回执声明规则';
  return (x.factor_formula?x.factor_formula+' ｜ ':'')+mode;
@@ -28,7 +28,7 @@ E('factor-buttons').innerHTML=reports.map(x=>`<button id="f${x.receipt_id}" styl
 function switchReport(id){
  const found=reports.find(x=>x.receipt_id===id);if(!found)return;r=found;symbols=r.selection.symbols;
  reports.forEach(x=>E('f'+x.receipt_id).setAttribute('aria-pressed',x.receipt_id===id));
- E('period').textContent=label(r)+' ｜ 计分 '+(r.score_window?.start||r.coverage[symbols[0]].first_session||r.selection.start)+' 至 '+(r.score_window?.end||r.selection.end)+' ｜ 实际读取 '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 信号预热缺口 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
+ E('period').textContent=label(r)+' ｜ 计分 '+(r.score_window?.start||r.coverage[symbols[0]].first_session||r.selection.start)+' 至 '+(r.score_window?.end||r.coverage[symbols[0]].last_session||r.selection.end)+' ｜ 实际读取 '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 信号预热缺口 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
  E('compare-report').innerHTML='<option value="">不对照</option>'+reports.filter(x=>x.receipt_id!==id).map(x=>`<option value="${x.receipt_id}">${esc(label(x))}</option>`).join('');
 
 E('heat').innerHTML=table(['ETF',...r.horizons.map(h=>h.sessions+' 日')],symbols.map(s=>[s,...r.horizons.map(h=>'<button class="'+cls(h.assets[s].timing_minus_hold)+'" onclick="show('+h.sessions+')">'+bp(h.assets[s].timing_minus_hold)+'</button>')]));
@@ -63,9 +63,10 @@ function compareReports(){
 }
 const boardToken='__PRAJNA_COLLECTION_TOKEN__';
 const online=location.protocol==='http:'&&location.hostname==='127.0.0.1';
-const prefix=location.pathname==='/'?'':location.pathname;
+const prefix=location.pathname.replace(/\/$/,'');
 const collectionUrl=prefix+'/collection';
-if(online&&prefix.startsWith('/dataset/'))E('dataset-back').hidden=false;
+const sessionRoot=prefix.split('/dataset/')[0];
+if(online&&prefix.includes('/dataset/')){E('dataset-back').hidden=false;E('dataset-back').querySelector('a').href=sessionRoot+'/';}
 let collectionState=[], collectionReady=false, collectionError='', busy=false;
 const entryFor=()=>collectionState.find(x=>x.receipt.receipt_id===r.receipt_id);
 function renderCollection(){

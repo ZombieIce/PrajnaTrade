@@ -22,7 +22,7 @@ _HORIZONS = (1, 5, 20)
 _FIELDS = ["etf_close", "suspended"]
 
 
-def _study_rule(name, threshold, spacing):
+def study_rule(name, threshold, spacing):
     if name == "etf_volatility":
         if threshold is None or not isfinite(threshold) or threshold < 0:
             raise ValueError("Volatility requires a finite nonnegative predeclared split threshold")
@@ -59,7 +59,7 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
     if (resolved["namespace"] != "builtin" or name not in {"etf_momentum", "etf_breakout", "etf_volatility", "etf_price_volume"}
             or resolved["version"] != digest(BUILTINS[name])):
         raise ValueError("Expected a pinned built-in ETF study")
-    rule = _study_rule(name, threshold, spacing)
+    rule = study_rule(name, threshold, spacing)
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     fields = sorted(inputs.keys() | set(_FIELDS))
     if not set(fields) <= set(selected["fields"]):
@@ -121,7 +121,7 @@ def authorize(roots, args):
         return {**grant, "grant_id": key, "status": "authorized"}
 
 
-def _series(projection, resolved, companion=None, *, inputs=None, upstream=None):
+def study_series(projection, resolved, companion=None, *, inputs=None, upstream=None):
     # #227 already admits each field at that session's own cutoff. Never compact gaps.
     sessions = projection["warmup"] + projection["dev_calendar"]
     rows = {(row["session"], row["field"]): row for row in projection["observations"]}
@@ -151,7 +151,7 @@ def _series(projection, resolved, companion=None, *, inputs=None, upstream=None)
     return decisions[start:], cells[start:], status[start:], paired
 
 
-def _volume_audit(projection, decisions, lookback):
+def volume_audit(projection, decisions, lookback):
     dates = projection["warmup"] + projection["dev_calendar"]
     rows = {(row["session"], row["field"]): row for row in projection["observations"]}
     volumes = [rows.get((day, "etf_volume"), {}).get("value") for day in dates]
@@ -179,7 +179,7 @@ def _volume_audit(projection, decisions, lookback):
             "unit": "units", "first_complete_window": check}
 
 
-def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
+def study_window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
             rule=None, events=None, cohort=None, matched_dates=None, association_only=False, cohort_loss="other_asset_unavailable"):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
     positive, nonpositive, pairs, unconditional = [], [], [], []
@@ -305,7 +305,7 @@ def evaluate(roots, args):
         if digest(grant) != args.grant:
             raise ValueError("ETF fit authorization no longer matches this projection")
         projection = view.observations(**grant["selection"])
-        decisions, cells, status, trend = _series(projection, resolved, companion)
+        decisions, cells, status, trend = study_series(projection, resolved, companion)
         total = len(view.metadata["dev_calendar"])
         fit_at = package_instant(grant["fit_at"], "fit_at")
         lookback = grant["parameters"]["days"]
@@ -313,7 +313,7 @@ def evaluate(roots, args):
         events, ignores = None, {}
         if "event_policy" in grant:
             events, ignores = event_signals(decisions, grant["event_policy"]["min_spacing_sessions"])
-        horizons = [_window(h, decisions, cells, status, total, fit_at, diagnostics, lookback, trend,
+        horizons = [study_window(h, decisions, cells, status, total, fit_at, diagnostics, lookback, trend,
                             rule=rule, events=events) for h in _HORIZONS]
         result = {
             **grant, "schema": grant["schema"].replace("-fit-", "-report-"),
@@ -329,7 +329,7 @@ def evaluate(roots, args):
                if trend is not None else {}),
             **({"price_event_signals": {"selected_on_decision_axis": len(events), "ignored": ignores}}
                if events is not None else {}),
-            **({"volume_audit": _volume_audit(projection, decisions, lookback)}
+            **({"volume_audit": volume_audit(projection, decisions, lookback)}
                if grant["factor"] == "etf_price_volume" else {}),
             "comparison": ("matched_close_windows: positive_momentum_and_trend_each_else_cash_zero_vs_always_hold"
                            if trend is not None else "matched_close_windows: selected_signal_else_cash_zero_vs_always_hold"

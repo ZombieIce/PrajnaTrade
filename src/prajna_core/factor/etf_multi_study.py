@@ -1,7 +1,7 @@
 """Thin time-series comparator over authorized per-ETF Discovery projections."""
 
 from prajna_core.contracts.schema import digest
-from prajna_core.factor.etf_study import _window
+from prajna_core.factor.etf_study import study_window
 
 
 def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20), rule=None, event_map=None, association_only=False,
@@ -19,7 +19,7 @@ def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)
         eligible = {}
         for symbol, (decisions, cells, status) in series.items():
             dates = set()
-            _window(horizon, decisions, cells, status, len(decisions), fit_at, None, lookback,
+            study_window(horizon, decisions, cells, status, len(decisions), fit_at, None, lookback,
                     matched_dates=dates, rule=rule, association_only=association_only)
             eligible[symbol] = dates
         cohort = set.intersection(*eligible.values())
@@ -29,7 +29,7 @@ def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)
             output_cohorts[horizon] = cohort
         rows = {}
         for symbol, (decisions, cells, status) in series.items():
-            report = _window(horizon, decisions, cells, status, len(decisions), fit_at, diagnostics,
+            report = study_window(horizon, decisions, cells, status, len(decisions), fit_at, diagnostics,
                              lookback, cohort=cohort, rule=rule,
                              events=event_map[symbol] if event_map is not None else None, association_only=association_only,
                              cohort_loss="other_study_or_asset_unavailable" if required_cohorts is not None
@@ -48,7 +48,7 @@ def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)
 
 
 
-def _study_selection(meta, args, history, required):
+def study_selection(meta, args, history, required):
     """A research score window and only its authorized preceding history."""
     parent = meta["selection"]
     dev = meta["dev_calendar"]
@@ -89,7 +89,7 @@ def _study_projection(projection, binding):
 
 def evaluation_policy(study, inputs, args):
     from prajna_core.factor.definitions import BUILTINS
-    from prajna_core.factor.etf_study import _study_rule
+    from prajna_core.factor.etf_study import study_rule
 
     definition = study["resolution"]
     factor, spec = definition["factor"], definition["definition"]
@@ -99,7 +99,7 @@ def evaluation_policy(study, inputs, args):
                and definition["version"] == digest(BUILTINS[factor]))
     threshold, spacing = getattr(args, "split_threshold", None), getattr(args, "event_spacing", None)
     if special:
-        rule = _study_rule(factor, threshold, spacing)
+        rule = study_rule(factor, threshold, spacing)
         evaluation = {}
     else:
         from math import isfinite
@@ -148,7 +148,7 @@ def _binding(roots, args, view, research, expiry, personal):
 
     window = {}
     if (not special or any(getattr(args, k, None) is not None for k in ("symbols", "score_start", "score_end"))):
-        selection, score = _study_selection(meta, args, history, required)
+        selection, score = study_selection(meta, args, history, required)
         window = {"score_window": score}
     return {
         **rule, **evaluation, **window,
@@ -170,7 +170,7 @@ def _binding(roots, args, view, research, expiry, personal):
     }, study
 
 
-def _access(roots, args, research, expiry, personal, volume_grant=None):
+def study_access(roots, args, research, expiry, personal, volume_grant=None):
     from prajna_core.data.daily_package import package_instant
     from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
     from prajna_core.factor import fixed
@@ -179,7 +179,7 @@ def _access(roots, args, research, expiry, personal, volume_grant=None):
     if volume_grant is not None:
         if not personal:
             raise ValueError("Stored ETF volume grant requires explicit personal research")
-        from prajna_core.data.etf_volume_projection import narrow_native_etf_volume_discovery
+        from prajna_core.data.etf_research_cycles import narrow_native_etf_volume_discovery
 
         return narrow_native_etf_volume_discovery(roots, args.name, args.cycle, research, volume_grant,
                                                   consumer_deadline=package_instant(expiry, "expires_at"))
@@ -191,7 +191,7 @@ def _access(roots, args, research, expiry, personal, volume_grant=None):
 def authorize(roots, args):
     from prajna_core.factor import fixed
 
-    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research, args.volume_grant) as view:
+    with study_access(roots, args, args.research_grant, args.expires_at, args.personal_research, args.volume_grant) as view:
         binding, _ = _binding(roots, args, view, args.research_grant, args.expires_at, args.personal_research)
         return {**binding, "status": "authorized",
                 "grant_id": fixed.record(roots, "etf_multi_fits", binding, checkpoint=view.checkpoint)}
@@ -201,7 +201,7 @@ def _calculate_report(binding, study, projection, key):
     from collections import Counter
 
     from prajna_core.data.daily_package import package_instant
-    from prajna_core.factor.etf_study import _series, _volume_audit
+    from prajna_core.factor.etf_study import study_series, volume_audit
     from prajna_core.factor.etf_study_events import event_signals
 
     definition = study["resolution"]
@@ -209,7 +209,7 @@ def _calculate_report(binding, study, projection, key):
     for symbol in binding["selection"]["symbols"]:
         local = {**projection, **{name: [r for r in projection[name] if r["symbol"] == symbol]
                                   for name in ("observations", "gaps")}}
-        decisions, cells, status, _ = _series(local, definition,
+        decisions, cells, status, _ = study_series(local, definition,
             inputs=binding.get("factor_inputs"), upstream=study.get("upstream"))
         series[symbol] = (decisions, cells, status)
         coverage[symbol] = {
@@ -222,7 +222,7 @@ def _calculate_report(binding, study, projection, key):
             "signal_series_id": digest(decisions),
         }
         if binding["factor"] == "etf_price_volume" and "evaluation_mode" not in binding:
-            coverage[symbol]["volume_audit"] = _volume_audit(local, decisions, binding["parameters"]["days"])
+            coverage[symbol]["volume_audit"] = volume_audit(local, decisions, binding["parameters"]["days"])
         if "event_policy" in binding:
             events, ignored = event_signals(decisions, binding["event_policy"]["min_spacing_sessions"])
             event_map[symbol] = events
@@ -261,7 +261,7 @@ def _evaluate_many(roots, args, keys):
            for item in saved):
         raise ValueError("ETF batch requires identical live projection authorization")
     research, expiry, personal = saved[0]["research_grant"], saved[0]["expires_at"], saved[0]["data_kind"] == "real"
-    with _access(roots, args, research, expiry, personal, saved[0].get("volume_grant")) as view:
+    with study_access(roots, args, research, expiry, personal, saved[0].get("volume_grant")) as view:
         plans = []
         for key, bound in zip(keys, saved, strict=True):
             request = Namespace(study=bound["study_id"], name=args.name, cycle=args.cycle,
@@ -327,21 +327,11 @@ def read(roots, args):
 
 def list_reports(roots):
     """Discover saved owner-local results without loading any market observations."""
-    import re
     from argparse import Namespace
 
-    from prajna_core.factor.storage import checked_file, study_archive
+    from prajna_core.factor import fixed
 
-    base = study_archive(roots) / "etf_multi_receipts"
-    if not base.exists():
-        return []
-    result = []
-    for path in sorted(base.iterdir()):
-        if not re.fullmatch(r"[0-9a-f]{64}", path.name):
-            continue
-        checked_file(path)
-        result.append(read(roots, Namespace(receipt=path.name)))
-    return result
+    return [read(roots, Namespace(receipt=key)) for key in fixed.list_keys(roots, "etf_multi_receipts")]
 
 
 def reuse_in_discovery(roots, args):
@@ -396,23 +386,14 @@ def reuse_in_discovery(roots, args):
 
 
 def list_comparisons(roots, receipts):
-    import re
-
     from prajna_core.factor import fixed
-    from prajna_core.factor.storage import checked_file, study_archive
 
-    base = study_archive(roots) / "etf_multi_comparisons"
-    if not base.exists():
-        return []
     results = []
-    for path in sorted(base.iterdir()):
-        if not re.fullmatch(r"[0-9a-f]{64}", path.name):
-            continue
-        checked_file(path)
-        body = fixed.lookup(roots, "etf_multi_comparisons", path.name)
+    for key in fixed.list_keys(roots, "etf_multi_comparisons"):
+        body = fixed.lookup(roots, "etf_multi_comparisons", key)
         fixed.check_workspace(roots, body)
         if body["schema"] != "etf-multi-comparison-v1":
             raise ValueError("Unknown comparison record")
         if set(body["reports"]) <= set(receipts):
-            results.append({**body, "comparison_id": path.name})
+            results.append({**body, "comparison_id": key})
     return results

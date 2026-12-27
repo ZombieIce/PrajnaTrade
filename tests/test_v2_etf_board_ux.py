@@ -19,6 +19,7 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 def test_two_independent_dataset_choices(tmp_path, capsys, factor):
     strategy(tmp_path)
+    (tmp_path / "PrajnaStrategies").chmod(0o700)
     definition = factor("resolve", "--scope", "builtin", "--factor", "etf_momentum")["definition"]
     registered = factor("register", "--factor", "etf_ux_means", "--definition",
                         json.dumps({**definition, "formula": "rolling_mean(etf_close, 5) / rolling_mean(etf_close, days) - 1",
@@ -80,3 +81,35 @@ def test_two_independent_dataset_choices(tmp_path, capsys, factor):
         path.mkdir(parents=True, exist_ok=True)
         (path / "ux-fixture.json").write_text(json.dumps({"workspace": str(tmp_path), "first": first,
              "second": second, "definition": registered, "expiry": expiry}, sort_keys=True))
+
+
+def test_active_scope_rejects_distinct_builds_even_with_same_frozen_id(monkeypatch):
+    from argparse import Namespace
+    from contextlib import nullcontext
+
+    from prajna_core.factor import etf_multi_operator as operator
+
+    selection = {"symbols": ["513300"], "start": "2024-01-02", "end": "2024-01-04",
+                 "as_of": "2024-01-05", "fields": ["etf_close", "suspended"]}
+    grant = {"selection": selection, "data_kind": "synthetic", "workspace_ref": "owner",
+             "version_id": "v", "issued_at": "2024-01-01"}
+    records = [{"scope": operator.NATIVE_CYCLE, "data_kind": "synthetic",
+                "authorization": {"workspace_ref": "owner", "grant_id": key,
+                                  "version_id": "v", "selection": selection, "build_id": build},
+                "name": name, "frozen_id": "f", "dev_snapshot_id": snapshot,
+                "warmup": ["2024-01-02"], "development": ["2024-01-03", "2024-01-04"]}
+               for key, build, snapshot, name in (("oldA", "buildA", "snapA", "source_a"),
+                                                    ("oldB", "buildB", "snapB", "source_b"))]
+    args = Namespace(symbols=["513300"], score_start="2024-01-03", score_end="2024-01-04",
+                     personal_research=False)
+    monkeypatch.setattr(operator, "discovery_grants", lambda *_: ["now"])
+    monkeypatch.setattr(operator, "permitted", lambda *_: grant)
+    monkeypatch.setattr(operator, "market_lake", lambda *_: None)
+    monkeypatch.setattr(operator.legacy_v1, "writer_lock", lambda *_: nullcontext())
+    monkeypatch.setattr(operator, "shared_native_cycle_records", lambda *_: records)
+    monkeypatch.setattr(operator, "grant_expiry", lambda *_: None)
+    with pytest.raises(ValueError, match="Multiple authorized frozen datasets fit"):
+        operator.choose_existing_scope(Namespace(data=None), args, False)
+    records[1]["authorization"]["build_id"] = "buildA"
+    records[1]["dev_snapshot_id"] = "snapA"
+    assert operator.choose_existing_scope(Namespace(data=None), args, False)[2]["name"] == "source_b"

@@ -58,7 +58,7 @@ def test_companion_missing_slot_is_not_compacted_or_counted_twice():
     trend[1] = {"session": dates[1], "reason": "missing", "value": None}
     momentum[2] = {"session": dates[2], "reason": "missing", "value": None}
     trend[2] = {"session": dates[2], "reason": "missing", "value": None}
-    result = etf_study._window(1, momentum, cells, ["observed"] * 5, 5, datetime.fromisoformat(clocks[-1]), None, 2, trend)
+    result = etf_study.study_window(1, momentum, cells, ["observed"] * 5, 5, datetime.fromisoformat(clocks[-1]), None, 2, trend)
     assert result["losses"] == {"trend:missing": 1, "signal:missing": 1}
     assert result["matched"] == 2 and result["clipped"] == 1
     assert result["positive"] == result["trend"]["nonpositive"] == result["direction_disagreement"] == 2

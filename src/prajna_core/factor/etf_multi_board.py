@@ -66,6 +66,20 @@ def checked_page(roots, path, receipts):
     return html
 
 
+def _score_window(report):
+    if report.get("score_window"):
+        return report["score_window"]
+    coverage = report.get("coverage", {})
+    if not coverage:
+        return report["selection"]
+    symbols = report["selection"]["symbols"]
+    bounds = {(coverage[symbol]["first_session"], coverage[symbol]["last_session"]) for symbol in symbols}
+    if len(bounds) != 1:
+        raise ValueError("Saved report has inconsistent scoring intervals")
+    (first, last), = bounds
+    return {"start": first, "end": last}
+
+
 def dataset_groups(reports):
     """Group by exact source identity, using saved receipt metadata only."""
     groups = {}
@@ -75,7 +89,7 @@ def dataset_groups(reports):
         group = groups.setdefault(path, {**identity, "receipts": [], "names": set(),
                                          "symbols": set(), "windows": set()})
         selection = report["selection"]
-        window = report.get("score_window") or selection
+        window = _score_window(report)
         group["receipts"].append(report["receipt_id"])
         group["names"].add(report.get("name", "ETF 研究"))
         group["symbols"].update(selection["symbols"])
@@ -83,7 +97,7 @@ def dataset_groups(reports):
     return groups
 
 
-def dataset_chooser(groups):
+def dataset_chooser(groups, *, prefix=""):
     """No source is selected implicitly when multiple frozen datasets exist."""
     cards = []
     for path, group in groups.items():
@@ -98,7 +112,7 @@ def dataset_chooser(groups):
         if group["dev_snapshot_id"]:
             detail += f' · 开发快照 {group["dev_snapshot_id"]}'
         detail += f' · {len(group["receipts"])} 份报告'
-        cards.append(f'<article><a href="{escape(path)}">{escape(label)}</a><p>{escape(detail)}</p></article>')
+        cards.append(f'<article><a href="{escape(prefix + path)}">{escape(label)}</a><p>{escape(detail)}</p></article>')
     return ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选择 ETF 数据集</title>'
             '<style>body{font:16px system-ui;max-width:960px;margin:3em auto;color:#162d31;background:#f5f7f3}'
             'article{padding:20px;background:white;margin:12px 0;border-radius:12px;overflow-wrap:anywhere}'
@@ -111,7 +125,11 @@ def _strategy_choices(roots):
     """Offer existing checked ETF packages, never execute their plugins."""
     from prajna_core.factor.registry import checked_strategy_package
     from prajna_core.registry.packages import strategies_root
+    from prajna_core.workspace.storage import validate_private_directory
+    from prajna_core.workspace.upgrade import safe_directory
 
+    safe_directory(roots.strategies)
+    validate_private_directory(roots.strategies)
     choices = []
     for folder in sorted(strategies_root(roots.strategies).iterdir()):
         if folder.is_symlink() or not folder.is_dir() or not (folder / "manifest.yaml").is_file():
@@ -132,7 +150,9 @@ def local_server(roots, page, receipts, *, port=0, groups=None):
     if port and not 1024 <= port <= 65535:
         raise ValueError("Expected an unprivileged local port")
     token = secrets.token_urlsafe(32)
-    response_page = page.replace(_TOKEN, token).encode()
+    capability = "/session/" + secrets.token_urlsafe(24)
+    response_page = (dataset_chooser(groups, prefix=capability) if groups is not None
+                     else page.replace(_TOKEN, token)).encode()
     lock = Lock()
     routes = {"/": (response_page, set(receipts))} if groups is None else {
         path: (render(roots, group["receipts"]).replace(_TOKEN, token).encode(), set(group["receipts"]))
@@ -168,14 +188,20 @@ def local_server(roots, page, receipts, *, port=0, groups=None):
                 return self.send_error(409)
             self.reply(json.dumps(data, ensure_ascii=False).encode(), "application/json")
 
+        def session_path(self):
+            if self.path.startswith(capability + "/"):
+                return self.path[len(capability):]
+            return ""
+
         def do_GET(self):
-            if self.headers.get("Host") != address:
+            path = self.session_path()
+            if not path or self.headers.get("Host") != address:
                 return self.send_error(404)
-            if self.path in routes:
-                return self.reply(routes[self.path][0], "text/html")
-            if self.path == "/" and groups is not None:
+            if path in routes:
+                return self.reply(routes[path][0], "text/html")
+            if path == "/" and groups is not None:
                 return self.reply(response_page, "text/html")
-            parent, _, endpoint = self.path.rpartition("/")
+            parent, _, endpoint = path.rpartition("/")
             route = routes.get(parent or "/")
             if route and self.headers.get("X-Board") == token:
                 if endpoint == "collection":
@@ -193,7 +219,7 @@ def local_server(roots, page, receipts, *, port=0, groups=None):
                               "application/json", status=409)
 
         def do_POST(self):
-            parent, _, endpoint = self.path.rpartition("/")
+            parent, _, endpoint = self.session_path().rpartition("/")
             route = routes.get(parent or "/")
             if (endpoint != "collection" or route is None or self.headers.get("Host") != address
                     or self.headers.get("Origin") != "http://"+address or self.headers.get("X-Board") != token):
@@ -243,6 +269,7 @@ def local_server(roots, page, receipts, *, port=0, groups=None):
 
     server = ThreadingHTTPServer(("127.0.0.1", port), Board)
     address = f"127.0.0.1:{server.server_port}"
+    server.entry_path = capability + "/"
     return server, address
 
 
@@ -263,10 +290,11 @@ def serve(roots, args):
         page = render(roots, receipts)
     server, address = local_server(roots, page, receipts, port=args.port, groups=grouped)
     with server:
-        print(f"本机因子看板 http://{address}/ · Ctrl+C 关闭", flush=True)
+        url = "http://" + address + server.entry_path
+        print(f"本机因子看板 {url} · Ctrl+C 关闭", flush=True)
         if args.open_browser:
             import webbrowser
-            webbrowser.open("http://"+address+"/")
+            webbrowser.open(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

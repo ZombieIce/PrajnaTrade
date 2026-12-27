@@ -4,7 +4,6 @@ No old acquisition evidence or cut is rewritten. The separately issued ordinary
 research grant is narrowed to the already-authorized original Development axis.
 """
 
-from contextlib import contextmanager
 from dataclasses import dataclass
 
 from prajna_core.contracts.schema import digest
@@ -27,10 +26,9 @@ class NativeETFVolumeDiscovery:
         meta, grant = self.base.metadata, self.field_access.grant
         selection = grant["selection"]
         days = meta["warmup"] + meta["dev_calendar"]
-        original = self.base._access.grant
+        original = self.base.source_identity
         if self.narrow_basket:
-            from prajna_core.data.etf_research_cycles import NarrowNativeETFDiscovery
-            members_ok = (isinstance(self.base, NarrowNativeETFDiscovery)
+            members_ok = (self.base.narrow_development
                           and selection["symbols"] == meta["selection"]["symbols"])
         else:
             members_ok = (len(selection["symbols"]) == 1
@@ -39,7 +37,7 @@ class NativeETFVolumeDiscovery:
                 or grant["purpose"] != "historical_discovery" or not grant["allow_l3"]
                 or any(grant[key] != original[key] for key in ("version_id", "workspace_ref", "archive_reference",
                                                                "data_kind", "purpose", "allow_l3"))
-                or self.field_access.stored["plan_id"] != self.base._access.stored["plan_id"]
+                or self.field_access.stored["plan_id"] != original["plan_id"]
                 or self.field_access.stored["calendar_sha256"] != meta["calendar_sha256"]
                 or selection["fields"] != _FIELDS or not members_ok
                 or selection["start"] != days[0] or selection["end"] != days[-1]
@@ -60,7 +58,7 @@ class NativeETFVolumeDiscovery:
         narrowed = self.field_access.selection(self.metadata["selection"], **selection)
         if narrowed["fields"] != _FIELDS:
             raise ResearchBuildError("Expected the exact close, volume and status study fields")
-        _, document, admitted, gaps, objects = self.base._plan(**{**narrowed, "fields": _PRICE_FIELDS})
+        _, document, admitted, gaps, objects = self.base.plan_cells(**{**narrowed, "fields": _PRICE_FIELDS})
         refs = {}
         for (version, day, table), fields in objects.items():
             if table != "daily":
@@ -100,7 +98,7 @@ class NativeETFVolumeDiscovery:
 
     def observations(self, **selection):
         narrowed, document, _, gaps, objects, refs, missing = self._plan(**selection)
-        values = materialize_native_etf_cells(self.base._access.roots.data, objects, self.checkpoint, "real",
+        values = materialize_native_etf_cells(self.field_access.roots.data, objects, self.checkpoint, "real",
                                               volume_refs=refs, volume_gaps=missing)
         report = self.metadata
         self.checkpoint()
@@ -112,16 +110,3 @@ class NativeETFVolumeDiscovery:
                 "formal_validation_eligible": False, "shadow_eligible": False,
                 "observations": sorted(values, key=lambda x: (x["session"], x["symbol"], x["field"])),
                 "gaps": gaps + missing}
-
-
-@contextmanager
-def narrow_native_etf_volume_discovery(roots, name, cycle_id, price_grant, volume_grant, *, consumer_deadline):
-    """Two independent current grants; no expired historical authority can read values."""
-    from prajna_core.data.etf_research_builds import authorize_research_access
-    from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
-
-    with narrow_native_etf_discovery(roots, name, cycle_id, price_grant,
-                                     consumer_deadline=consumer_deadline, allow_real_prices=True) as base:
-        # The base context holds all existing market and owner grant locks.
-        access = authorize_research_access(roots, volume_grant, consumer_deadline=consumer_deadline)
-        yield NativeETFVolumeDiscovery(base, access, narrow_basket=True)

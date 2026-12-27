@@ -13,7 +13,7 @@ from prajna_core.factor import etf_multi_study, fixed
 from prajna_core.factor.registry import resolve_factor, resolve_upstream, start_study
 
 
-def _choose_existing_scope(roots, args, needs_volume):
+def choose_existing_scope(roots, args, needs_volume):
     """Discover only live owner scopes, then the existing narrow reader rechecks them."""
     candidates = []
     for key in discovery_grants(roots, ["etf_close", "suspended"]):
@@ -49,9 +49,10 @@ def _choose_existing_scope(roots, args, needs_volume):
             matches.append((key, grant, cycle))
     if not matches:
         raise ValueError("No existing narrow scope matches the requested frozen Development score interval")
-    kinds = {(g["version_id"], c["frozen_id"], tuple(g["selection"]["symbols"])) for _,g,c in matches}
+    kinds = {(g["version_id"], c["frozen_id"], c["authorization"]["build_id"],
+              c["dev_snapshot_id"], tuple(g["selection"]["symbols"])) for _,g,c in matches}
     if len(kinds)!=1:
-        raise ValueError("Multiple authorized frozen datasets fit; select a unique existing basket or interval")
+        raise ValueError("Multiple authorized frozen datasets fit; choose a unique existing basket or interval")
     # Same frozen identity and scope only. A fresh equivalent current owner grant is permitted;
     # the narrow reader independently verifies its historical provenance.
     key, price, cycle = max(matches, key=lambda item: (item[1]["issued_at"], cycles.index(item[2])))
@@ -98,14 +99,14 @@ def operate(roots,args):
     fields=set(plans[0][1])|{"etf_close","suspended"}
     if not fields<={"etf_close","etf_volume","suspended"}:
         raise ValueError("Unsupported ETF expression fields in current narrow research")
-    price,volume,cycle,expiry=_choose_existing_scope(roots,args,"etf_volume" in fields)
+    price,volume,cycle,expiry=choose_existing_scope(roots,args,"etf_volume" in fields)
     scope=Namespace(name=cycle["name"],cycle=cycle["cycle_id"],symbols=args.symbols,
                     score_start=args.score_start,score_end=args.score_end)
     # Read-only preview is from an actual current authenticated narrow view, including evidence.
-    with etf_multi_study._access(roots,scope,price,expiry,args.personal_research,volume) as view:
+    with etf_multi_study.study_access(roots,scope,price,expiry,args.personal_research,volume) as view:
         previews=[]
         for resolution,_inputs,history,execution,rule,evaluation in plans:
-            selection,window=etf_multi_study._study_selection(view.metadata,scope,history,fields)
+            selection,window=etf_multi_study.study_selection(view.metadata,scope,history,fields)
             previews.append({"factor":resolution["factor"],"namespace":resolution["namespace"],"version":resolution["version"],
                              "parameters":resolution["parameters"],"history":history,"selection":selection,"score_window":window,
                              "execution_id":execution,**rule,**evaluation,**view.evidence(**selection)})
