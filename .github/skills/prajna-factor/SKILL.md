@@ -60,6 +60,21 @@ on an already authorized frozen Development projection. Use
 Package, download or new split. Report matched 1/5/20-session close
 statistics, warmup, losses and overlap; never describe them as fills
 or account returns. Leave executable opening labels missing.
+For [matched momentum and trend](../../../docs/contracts/factor-fixed.md#matched-momentum-and-trend-comparison-393),
+pin the existing built-in trend with the same `days` and add `--compare-study`
+to the momentum fit authorization. Both share one authorized projection and
+matured cohort; report each timing mean and direction disagreement. The
+paired receipt remains descriptive and uses the same `study-etf --verify`.
+For [close-only breakout and volatility](../../../docs/contracts/factor-fixed.md#close-only-breakout-and-fixed-volatility-studies-393),
+select the pinned built-in and bind its event spacing or fixed ratio threshold
+at authorization. Existing maturity and same-window controls apply. Distinguish
+ordinary breakout states from confirmed false-to-true events. Do not treat
+synthetic volume coverage as real field authority.
+For [stored-volume studies](../../../docs/contracts/factor-fixed.md#stored-volume-studies-on-the-frozen-price-cycle-393),
+use an exact owner-approved Development field grant and the original frozen
+price cycle. Native Data reads volume from the same authenticated daily
+partition only after both current authorities qualify, with no additional
+data download or freeze. Report actual coverage and the first window audit.
 For [time-series diagnostics](../../../docs/contracts/factor-fixed.md#single-etf-time-series-diagnostics),
 authorize separately with `--diagnostics` and a fixed rolling policy.
 Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;
@@ -108,3 +123,28 @@ issues a grant; `evaluate-fixed` returns the computed value or missing
 reason. Keep the original context, expiry and L3 **仅探索** ceiling.
 Training proxies need separate registered synthetic opening evidence,
 `authorize-fit` and `fit-fixed`. Never use their results as decision fields.
+
+For [multi-ETF descriptive cohorts](../../../docs/contracts/factor-fixed.md#multi-etf-descriptive-cohorts-394),
+use the exact frozen Development bounds and independently live narrow close/status
+grant, not an expired broad grant. Pin and authorize each factor, use
+`study-etf-multi-batch` for shared identical projections, `read-etf-multi` for
+zero-price-read saved receipt access, and `etf-multi-collection` for reversible
+favorites and explicit manual evaluation. Distinguish same-horizon intersections
+from across-factor cohorts; no automatic promotion or trading inference.
+The interactive `etf-multi-board --open-browser` uses the same
+owner-local collection as the CLI. It is an explicit loopback-only session,
+not a service reservation, additional database, or market access route.
+
+For the generic framework, use `research-etf-multi --factor NAME --parameters-list
+JSON --symbols ... --score-start DAY --score-end DAY --preview`, then
+`--execute` only for the authorized existing scope. Use `--compare` explicitly
+for saved common-window comparisons. The ordinary board discovers saved reports
+within one frozen source, or offers a chooser for multiple distinct frozen
+sources by name, symbols, scoring interval and version; no manual receipt ID
+assembly. Open a precise saved favorite, select an existing ETF strategy, then
+click **交接当前收藏**. The assistant can equivalently use
+`reuse-etf-multi --receipt ID --for-strategy NAME` to pin the selected
+definition, version, parameters and dependency closure; separate native
+Discovery authorization is mandatory. No labels or research grants become
+decision inputs. A missing exact definition or dependency is a blocker, not
+a reason to switch to another version. No strategy configuration is changed.

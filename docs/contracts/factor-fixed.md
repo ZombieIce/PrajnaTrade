@@ -245,6 +245,148 @@ factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
   or cached grant. Revocation, expiry, changed evidence and mismatches
   block reuse. No Formal Validation, Shadow or #273 acceptance implied.
 
+### Matched momentum and trend comparison (#393)
+
+On the same authorized frozen Development, pin a second built-in
+`etf_trend` study with exactly the momentum study's `days`. For a same-window
+20-day comparison, use the existing commands and add only the comparison
+study to the fit authorization (not to computation):
+
+```bash
+trend=$(factor start --scope builtin --factor etf_trend --parameters '{"days":20}' | get study_id)
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" \
+  --personal-research --diagnostics --compare-study "$trend" | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+Synthetic fixtures omit `--personal-research`. The second pinned definition
+must be the built-in trend (same lookback); other names, mismatched windows,
+or substituted definitions are rejected before quote payload access. The fit
+pins both definitions, calculation and execution IDs. It uses one authorized
+projection for unadjusted close and suspension status, and no extra field or
+access. A `days` change still requires an independent fit grant.
+Momentum is C(D)/C(D−N)−1; trend is C(D)/mean(C(D−N+1)…C(D))−1.
+The larger causal lookback sets required warmup. A date is included for a
+horizon only if **both** signals are valid and the same close label has matured.
+The shared `matched` and `hold_mean` apply to both signals. `trend` contains
+its own positive/nonpositive counts, conditional means, and zero-cash
+`timing_mean`; `direction_disagreement` counts matched windows with different
+strictly-positive signal classifications. Momentum statistics retain their
+existing keys; neither signal reads labels to set its rule. Missing trend
+signals are counted in `losses` after the primary signal check and before the
+exit-status check, so exclusions are not double counted. Global per-signal
+losses are observational diagnostics only. The paired receipt has a distinct
+schema and both series fingerprints; earlier single-factor schemas and their
+verification remain unchanged. `--diagnostics` uses the existing correlation,
+non-overlap, rolling and moving-block diagnostics for each on that same cohort.
+This compares descriptive raw-price event windows, not cumulative strategy
+returns, executable opens, dividends, or an independent validation.
+
+### Close-only breakout and fixed-volatility studies (#393)
+
+The same existing `start`, `authorize-etf-fit`, `study-etf`, and `--verify`
+commands support two additional **pinned built-in close-only** factors. They
+consume an already authorized frozen Development projection with exactly
+`etf_close` and `suspended`; no new data fields, cache or strategy package.
+Use `--personal-research` only with current authorized private real data;
+synthetic fixtures omit it. Example: select the built-in and pin the rule
+on its own fit authorization before reading any data.
+
+```bash
+study=$(factor start --scope builtin --factor etf_breakout --parameters '{"days":20}' | get study_id)
+pin=(--study "$study" --name "$name" --cycle "$cycle")
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" \
+  --personal-research --event-spacing 5 --diagnostics | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+For `etf_breakout`, the existing strict close-above-prior-N-close-maximum
+operator supplies a Boolean state. The retained #413 event rule selects a
+confirmed false-to-true transition on consecutive known Development sessions,
+ignores an initial/unconfirmed edge or continuing true episode, and requires
+at least the pinned `--event-spacing` sessions between selected events
+(default 5; accepted 1–252). Missing observations break continuity and are not
+filled. Events are determined before any forward label. A label outside the
+frozen range is clipped; one beyond the fit cutoff remains pending. The
+shared `matched` and `hold_mean` count every eligible signal/label window;
+`selected`/`other` report the ordinary true/false classes. `price_events`
+reports only confirmed events: matched count, mean, same-window unconditional
+mean, excess, overlap and reasoned lost labels. `price_event_signals` records
+selected and ignored events on the decision axis.
+
+For `etf_volatility`, start that built-in and authorize with
+`--split-threshold 0.005` (example fixed daily return standard deviation ratio,
+0.5%, not annualized or optimized after calculation) instead of event spacing.
+Its existing operator measures population standard deviation of N daily simple
+raw-price returns (N+1 closes). `selected` counts strictly above the finite
+nonnegative threshold; `other` includes equality. Counts and conditional means,
+zero-cash timing mean and unconditional hold use the same matured cohort.
+A missing/late input remains missing. The optional diagnostics describe the
+continuous factor or ordinary Boolean state, not significance of de-duplicated
+event returns; overlapping labels and small event samples constrain inference.
+A different factor, days, threshold or spacing needs a new authorization.
+
+`etf_returns` at the same days has the same raw-price formula as momentum;
+there is no need to repeat a real study of the identical calculation.
+`etf_price_volume` requires valid same-session volume authority; the real
+close-only fit does not authorize it. Existing synthetic expression tests and
+the independently retained #413 broader synthetic candidate are not evidence
+of real volume coverage. Older momentum and paired trend receipts retain their
+schemas; these new fit/report families are independently pinned. This remains
+descriptive raw close-to-close research, not execution, total return, account
+P&L, Formal Validation, or Shadow.
+
+### Stored-volume studies on the frozen price cycle (#393)
+
+Select `etf_price_volume` and the existing `days` parameter. The built-in
+calculates sum(daily raw-price return × same-session ETF volume) divided by
+sum(same-session ETF volume) across N returns, requiring N+1 closes. A strictly
+positive value is the selected group. Missing/late observations and a zero
+volume denominator are unavailable, not imputed. The existing 1/5/20-day
+same-window controls and optional diagnostics apply.
+
+For the old personal daily archive, the price-cycle field evidence may have
+only close/open/status even though the authenticated daily parquet contains
+volume in **units (fund shares)**. Preserve its old field-evidence digest,
+receipt, source version and freeze. The owner uses the existing
+`authorize-etf-research` command with the *same* native handoff version,
+`historical_discovery`, `--allow-l3`, one originally authorized ETF, exact
+original warmup/Development dates, original cutoff, and fields
+`etf_close etf_volume suspended`. Use that current, time-bounded grant on
+`authorize-etf-fit` with the original price cycle ID and name, `--personal-research`,
+then `study-etf` and `--verify` as before. The original price grant must also
+remain current. The supplemental grant is not a new freeze or a price-source
+registration. No original capture archive read, data-set creation, data acquisition, or source
+permission change is required. Provider authorization, archived scope,
+identity, original boundary and current source facts remain checked.
+
+The Data projection authenticates the parent price cycle before the first
+payload open, requires the exact one-symbol Development scope, and binds each
+supplemental field to the original one-day partition hash, close evidence ID,
+native units and same end-of-day receipt/cutoff. It verifies that partition's
+bytes and decodes the additional `volume` column only for this explicit
+study. The resulting value fingerprint is derived from the native integer
+volume; it is not claimed to be a previously saved volume-specific field
+receipt, verified release instant or independent source. A day without a
+qualified close does not authorize a separate volume read. Missing/zero
+supplemental volume is reported as a gap; original price-only consumers and
+receipts do not read volume. Every native payload open checks both existing
+authorities; expired/revoked, wider, mismatched or nonpersonal authority is
+rejected. Synthetic cycles with already-authenticated `etf_volume` use the
+normal native field projection, without the supplemental real path.
+
+The volume report includes actual selected-day count, present and missing or
+excluded volume, zero and suspension counts, original units, and the first
+eligible complete window's return×volume sum, volume sum and independent
+ratio compared with the pinned expression. These are private descriptive
+statistics, not source rows or an executable allocation. `--verify` repeats
+that same scoped calculation from authorized immutable data. No new cache,
+change to original record, formal Validation, Shadow or orders is implied.
+
 ### Single-ETF time-series diagnostics
 
 To add diagnostics, explicitly request `--diagnostics` on
@@ -294,3 +436,125 @@ not a significance or trading decision. Reproducibility uses the stored
 policy and the same installed, locked toolchain and frozen projection.
 `study-etf --verify` independently recomputes before comparing the sealed
 receipt. Neither diagnostics nor verification grants additional data rights.
+
+## Multi-ETF descriptive cohorts (#394)
+
+Use an independently issued, live historical close/status research grant over
+exactly the original same-owner frozen Development calendar (including its
+original warmup, if any). The original cycle, Build, historical grant and
+projection reference are immutable provenance; an expired grant is never a
+current read credential, and a revoked grant fails. The narrow reader validates
+the original version, source, calendar, projection fingerprint and protection
+before reading the live scope. The original Development metadata may be
+reverified; only the current narrow fields and dates are materialized.
+
+Pin a built-in study using `start`. Authorize with `authorize-etf-multi-fit
+--study ID --name CYCLE_NAME --cycle CYCLE_ID --research-grant PRICE_GRANT
+--expires-at TIME --personal-research`. For breakout and volatility, bind
+`--event-spacing 5` or `--split-threshold 0.005`, respectively. Volume needs an
+independent live `--volume-grant` for the same original basket, dates and source,
+with close/volume/status; each actual volume partition must authenticate exactly
+one member. The existing single-symbol volume path remains unchanged.
+
+`study-etf-multi --study ID --name CYCLE_NAME --cycle CYCLE_ID --grant FIT_ID`
+computes a descriptive receipt; `study-etf-multi-batch --name CYCLE_NAME
+--cycle CYCLE_ID --grants FIT_ID ...` shares a single read when all live scope
+identities and expirations agree. It does not rerun existing saved receipts to
+display them. Each factor and horizon intersects exact (signal, exit) dates
+across the selected members, keeping original slots, maturity and losses. Each
+ETF has its own unconditional close-close baseline. Breakout confirmed events
+and ordinary breakout states are separate. The fixed volatility threshold may
+yield an empty high or low group; counts are zero but means are null. Correlation
+is per-ETF time series, never cross-sectional IC or an executable backtest.
+Different factors or lookbacks may have different cohorts.
+
+`read-etf-multi --receipt REPORT_ID` verifies the stored owner-local receipt and
+returns the same descriptive output without price reads or recalculation.
+This read-only replay is not independent recomputation. Use
+`etf-multi-collection --collection-action save|remove|list|rate` (mutations
+take `--receipt REPORT_ID`; rate also takes `--evaluation pending|observing|
+candidate|adopted|archived --reason TEXT`). Collection and manual evaluation
+are separate, and removal never deletes the receipt or evaluation. These commands
+provide no eligibility for Validation, Shadow or trade decisions.
+
+For the interactive local collection, use the same explicit launch convention as
+the tracking board: `etf-multi-board --open-browser`. An explicit receipt list
+(`--receipts REPORT_ID ...`) remains available to a research assistant.
+It renders solely the selected owner-local immutable reports, starts an
+on-demand loopback-only HTTP session with an unpredictable entry URL
+capability, a separate random request token and exact Host/Origin checks,
+and stops when the terminal closes. The launcher opens the session URL
+automatically; bare loopback paths cannot read reports. Treat the session URL
+as private; this is not protection from software already authorized to read
+the owner's browser or files. No market operation is
+an endpoint. Page save/remove/rate/list invoke the same
+`etf-multi-collection` authority; the saved horizon is one field of the
+same receipt entry, not browser storage. CLI save may specify
+`--horizon 1|5|20`. A reopened board reads the same collection, and a
+favorite jumps to its saved factor and horizon without recomputing. With
+multiple frozen datasets, the landing page lists their names, members,
+scoring intervals, source type, versions, frozen identities, Builds and
+Development snapshots (distinct sibling Builds stay separate even when
+their frozen calendar/source version is the same). Identifiers are shortened
+by default; the exact full values are available under the optional details. The user
+selects a group and can return to the chooser; only its reports and
+collection entries are served on that group route. One group opens directly.
+The offline HTML fallback is deliberately read-only; the local launch
+script needs no user configuration or resident server. No browser-side
+persisted collection is maintained.
+
+## Generic ETF research entry (#394 framework)
+
+A researcher may use one operator entry, not manually assemble grant, cycle
+and receipt IDs:
+
+- Preview an existing uniquely matching live narrow Development scope:
+  `research-etf-multi --factor NAME --scope workspace --parameters-list '[{"days":10},{"days":20}]' --symbols 511260 518880 --score-start YYYY-MM-DD --score-end YYYY-MM-DD --compare --preview`.
+  It derives the pinned expression input union, causal history and evaluation
+  policy, verifies only authorized source metadata and returns the scoring
+  interval and actual necessary history bounds. Score endpoints must be sessions
+  of the original frozen Development calendar. Missing or ambiguous active
+  scopes (including distinct Builds/development snapshots) fail; no grant, dataset or cut is created or broadened.
+- Replace preview with explicit `--execute` to pin and fit those parameters
+  under the existing current grant. Real use requires the explicit personal
+  historical research flag; the framework acceptance uses synthetic fixtures.
+  For a single parameter omit compare. The authorized price fields and member
+  subset are narrowed before any materialization; volume independently needs
+  a compatible active extra field grant. Compatible same-window requests share a
+  physical projection across parameter calculations, each sliced back to its
+  own necessary history and score window. Raw values and labels never exceed the
+  original Development axis; exits must remain within the selected score window.
+- A registered raw close Asset expression computes from the existing exact
+  causal planner and pinned upstream closure, including independently validated
+  input fields. Python, unsupported fields/shapes and missing dependencies fail.
+  New continuous definitions default to association-only; an explicitly chosen
+  finite numeric threshold may create descriptive groups and timing statistics.
+  The existing five sample research policies remain backward-compatible.
+- Explicit comparison stores a separate immutable common signal/exit cohort
+  across every selected report and member. Its per-report descriptive results
+  use that common cohort, including any lost dates, without changing the
+  independent reports. Opening the board and selecting a stored comparison
+  consumes only receipts; no new quote or fit. Separate results lacking a
+  comparison receipt are not represented as common-window statistics.
+- The on-demand board defaults to discovering verified owner-local receipts
+  of a unique frozen source; when distinct sources are available the operator
+  selects one explicitly. Labels use report identity, actual parameters,
+  members and scoring interval. Favorites and manual evaluation remain
+  independently indexed by immutable receipt/selected horizon.
+- From a saved favorite, select an existing ETF strategy in the board and
+  choose **交接当前收藏**. The local endpoint validates the exact saved receipt and
+  horizon and uses the same handoff as the assistant CLI
+  `reuse-etf-multi --receipt REPORT --for-strategy STRATEGY`, which resolves a new
+  strategy study at the exact saved definition/version/parameters/transitive
+  pins using the ordinary registry; mismatched, unavailable or archived
+  closures fail. It does not copy a research grant, evaluation, label,
+  returns, or eligibility. The strategy must use the existing independent
+  native fixed Discovery authorization and decision session. No automatic
+  deployment, Validation, Shadow, order or promotion follows. The board
+  reports unavailable exact versions or dependencies instead of substituting
+  a newer version; it does not alter strategy configuration.
+
+The first sample is an independently registered two-moving-average
+expression. Its formula is confined to the registered definition and tests;
+the generic engine/board do not special-case its name. The bounded five
+prior real reports remain read-only compatible, and are not recomputed.

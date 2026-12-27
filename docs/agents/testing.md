@@ -36,6 +36,28 @@ personal data or separate strategy package is needed.
 grant, legacy report replay, matched time-series association with ties and
 constant values, rolling maturity, fixed non-overlap phase, reproducible
 block intervals and bounded sample refusal.
+`tests/test_v2_etf_trend_pair.py` checks the paired built-in pins, shared matured
+cohort, direction disagreements, exact replay and mismatched-study refusals
+using synthetic data.
+`tests/test_v2_etf_close_extensions.py` covers the close-only breakout event
+spacing and gap rules, causal prefixes, mature and clipped labels, fixed
+volatility threshold, rejected missing/nonfinite threshold, and exact replay.
+`tests/test_v2_etf_volume_study.py` exercises existing synthetic late-volume
+exclusions and simulated personal one-day custody: exact narrow supplemental
+field authority, original cycle identity, no protected objects, price-only
+and overly wide grant refusal, arithmetic audit, replay, and revocation.
+
+`tests/test_v2_etf_framework.py`, `tests/test_v2_etf_multi_study.py`,
+`tests/test_v2_etf_board_ux.py` and `tests/test_v2_etf_multi_board.py` cover
+synthetic #394 scoped expression evaluation, explicit common cohorts,
+precise Build/snapshot grouping, single-group opening and legacy scoring
+interval, collection/strategy handoff, private archive enumeration and
+loopback session capability/Host/Origin/token rejection. The isolation HTTP
+tests use only local loopback; real data and personal #273 experience remain
+separate acceptance. The offline synthetic installer includes the declared
+board HTML byte-for-byte so strict installed-runtime inventory proof stays
+unchanged.
+
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,

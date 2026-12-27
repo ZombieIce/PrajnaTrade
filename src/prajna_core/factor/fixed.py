@@ -1,6 +1,7 @@
 """Private operator grants over frozen synthetic daily cycles. No caller-supplied data windows."""
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -47,11 +48,24 @@ def check_workspace(roots, grant):
         raise ValueError("Fixed grant is not authorized for this workspace")
 
 
-def _directory(roots, group, *, create=False):
+def _archive_group(roots, group):
     path = study_archive(roots) / group
     safe_directory(path)
     validate_private_directory(path)
-    return legacy_v1.store_root(path, create=create)
+    return path
+
+
+def _directory(roots, group, *, create=False):
+    return legacy_v1.store_root(_archive_group(roots, group), create=create)
+
+
+def list_keys(roots, group):
+    """Enumerate immutable receipt keys only within the checked private archive."""
+    directory = _archive_group(roots, group)
+    if not directory.exists():
+        return []
+    return [checked_file(path).name for path in sorted(directory.iterdir())
+            if re.fullmatch(r"[0-9a-f]{64}", path.name)]
 
 
 def record(roots, group, body, *, checkpoint=None):
