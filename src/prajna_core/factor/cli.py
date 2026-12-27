@@ -75,6 +75,8 @@ def _run(args):
         return etf_multi_study.authorize(roots, args)
     if args.command == "study-etf-multi":
         return etf_multi_study.evaluate(roots, args)
+    if args.command == "study-etf-multi-batch":
+        return etf_multi_study.evaluate_batch(roots, args)
     if args.command == "read-etf-multi":
         return etf_multi_study.read(roots, args)
     if args.command == "authorize-etf-fit":
@@ -115,12 +117,17 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
-    for action in ("authorize-etf-multi-fit", "study-etf-multi", "read-etf-multi"):
+    for action in ("authorize-etf-multi-fit", "study-etf-multi", "study-etf-multi-batch", "read-etf-multi"):
         multi = commands.add_parser(action, allow_abbrev=False)
         multi.register("action", None, SingleSourceOption)
         multi.add_argument("--workspace")
         if action == "read-etf-multi":
             multi.add_argument("--receipt", required=True)
+            continue
+        if action == "study-etf-multi-batch":
+            multi.add_argument("--name", required=True)
+            multi.add_argument("--cycle", required=True)
+            multi.add_argument("--grants", nargs="+", required=True)
             continue
         for name in ("study", "name", "cycle"):
             multi.add_argument("--" + name, required=True)
@@ -128,6 +135,8 @@ def main(argv=None):
             multi.add_argument("--research-grant", required=True)
             multi.add_argument("--expires-at", required=True)
             multi.add_argument("--personal-research", action="store_true")
+            multi.add_argument("--event-spacing", type=int)
+            multi.add_argument("--split-threshold", type=float)
         else:
             multi.add_argument("--grant", required=True)
     for action in ("authorize-etf-fit", "study-etf"):

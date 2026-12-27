@@ -104,6 +104,31 @@ def test_narrow_current_grant_reuses_immutable_dev_cycle_only(tmp_path, capsys, 
     assert report["formal_validation_eligible"] is report["shadow_eligible"] is False
     with no_payload(monkeypatch):
         assert factor("read-etf-multi", "--receipt", report["receipt_id"]) == report
+    fits = []
+    with no_payload(monkeypatch):
+        for family, opt in (("etf_trend", ()), ("etf_breakout", ("--event-spacing", "5")),
+                            ("etf_volatility", ("--split-threshold", "0.005"))):
+            pin = factor("start", "--scope", "builtin", "--factor", family, "--parameters", '{"days":2}')
+            fits.append(factor("authorize-etf-multi-fit", "--study", pin["study_id"],
+                               "--name", cycle["name"], "--cycle", cycle["cycle_id"],
+                               "--research-grant", current, "--expires-at", "2099-12-31T00:00:00+08:00", *opt))
+    from prajna_core.data import etf_research_builds as db
+    real_read = db.read_native_etf_partition
+    reads = set()
+    def counted(data_root, version, day, table, *args, **kwargs):
+        key = (version, day, table)
+        assert key not in reads
+        reads.add(key)
+        return real_read(data_root, version, day, table, *args, **kwargs)
+    monkeypatch.setattr(db, "read_native_etf_partition", counted)
+    batch = factor("study-etf-multi-batch", "--name", cycle["name"], "--cycle", cycle["cycle_id"],
+                   "--grants", *(f["grant_id"] for f in fits))
+    assert reads and len(batch["reports"]) == 3
+    assert batch["reports"][1]["event_policy"]["min_spacing_sessions"] == 5
+    assert batch["reports"][2]["signal_rule"]["threshold"] == 0.005
+    with no_payload(monkeypatch):
+        for row in batch["reports"]:
+            assert factor("read-etf-multi", "--receipt", row["receipt_id"]) == row
     invoke("revoke-etf-research", "--research-grant", old)
     with no_payload(monkeypatch), pytest.raises(ValueError):
         with view(current):

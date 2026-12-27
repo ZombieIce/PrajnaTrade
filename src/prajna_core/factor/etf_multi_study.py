@@ -4,7 +4,7 @@ from prajna_core.contracts.schema import digest
 from prajna_core.factor.etf_study import _window
 
 
-def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)):
+def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20), rule=None, event_map=None):
     """Intersect mature (signal, exit) date pairs separately per horizon.
 
     Each asset's own slot axis and original signal/label validity remain intact.
@@ -19,13 +19,14 @@ def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)
         for symbol, (decisions, cells, status) in series.items():
             dates = set()
             _window(horizon, decisions, cells, status, len(decisions), fit_at, None, lookback,
-                    matched_dates=dates)
+                    matched_dates=dates, rule=rule)
             eligible[symbol] = dates
         cohort = set.intersection(*eligible.values())
         rows = {}
         for symbol, (decisions, cells, status) in series.items():
             report = _window(horizon, decisions, cells, status, len(decisions), fit_at, diagnostics,
-                             lookback, cohort=cohort)
+                             lookback, cohort=cohort, rule=rule,
+                             events=event_map[symbol] if event_map is not None else None)
             if report["matched"] != len(cohort):
                 raise ValueError("ETF comparison did not preserve the common mature date pairs")
             rows[symbol] = {**report, "local_matched": len(eligible[symbol]),
@@ -43,6 +44,7 @@ def _binding(roots, args, view, research, expiry, personal):
     from prajna_core.factor import fixed
     from prajna_core.factor.definitions import BUILTINS
     from prajna_core.factor.etf_diagnostics import diagnostic_policy
+    from prajna_core.factor.etf_study import _study_rule
     from prajna_core.factor.registry import resume_study
     from prajna_core.market.pit import observed_signal_clock, observed_signal_cutoff
     from prajna_core.workspace.setup import owner_workspace_reference
@@ -53,14 +55,16 @@ def _binding(roots, args, view, research, expiry, personal):
     factor = definition["factor"]
     if (meta["data_kind"] != ("real" if personal else "synthetic")
             or meta["clock"] != observed_signal_clock()
-            or definition["namespace"] != "builtin" or factor not in {"etf_momentum", "etf_trend"}
+            or definition["namespace"] != "builtin" or factor not in {"etf_momentum", "etf_trend", "etf_breakout", "etf_volatility"}
             or definition["version"] != digest(BUILTINS[factor])):
         raise ValueError("Expected a pinned close-only ETF study on the authorized Development axis")
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     selection = meta["selection"]
     if set(inputs) | {"suspended"} != set(selection["fields"]):
         raise ValueError("ETF factor fields differ from the narrow grant")
+    rule = _study_rule(factor, getattr(args, "split_threshold", None), getattr(args, "event_spacing", None))
     return {
+        **rule,
         "schema": "etf-multi-fit-v1", "scope": "fixed_etf_discovery",
         "workspace_ref": owner_workspace_reference(roots), "study_id": args.study,
         "name": args.name, "cycle_id": args.cycle, "research_grant": research,
@@ -97,48 +101,92 @@ def authorize(roots, args):
                 "grant_id": fixed.record(roots, "etf_multi_fits", binding, checkpoint=view.checkpoint)}
 
 
-def evaluate(roots, args):
+def _calculate_report(binding, definition, projection, key):
     from collections import Counter
 
     from prajna_core.data.daily_package import package_instant
-    from prajna_core.factor import fixed
     from prajna_core.factor.etf_study import _series
+    from prajna_core.factor.etf_study_events import event_signals
+
+    series, coverage, event_map = {}, {}, {}
+    for symbol in binding["selection"]["symbols"]:
+        local = {**projection, **{name: [r for r in projection[name] if r["symbol"] == symbol]
+                                  for name in ("observations", "gaps")}}
+        decisions, cells, status, _ = _series(local, definition)
+        series[symbol] = (decisions, cells, status)
+        coverage[symbol] = {
+            "development_sessions": len(decisions),
+            "first_session": decisions[0]["session"], "last_session": decisions[-1]["session"],
+            "quote_status": dict(Counter(status)), "signal_losses": dict(Counter(
+                r["reason"] for r in decisions if r["reason"])),
+            "evidence_gaps": dict(Counter(g["reason"] for g in local["gaps"])),
+            "field_rows": dict(Counter(r["field"] for r in local["observations"])),
+            "signal_series_id": digest(decisions),
+        }
+        if "event_policy" in binding:
+            events, ignored = event_signals(decisions, binding["event_policy"]["min_spacing_sessions"])
+            event_map[symbol] = events
+            coverage[symbol]["price_event_signals"] = {"selected_on_decision_axis": len(events), "ignored": ignored}
+    result = {**binding, "schema": "etf-multi-report-v1", "grant_id": key,
+              "status": "computed", "price_basis": "unadjusted", "coverage": coverage,
+              "contains_l3_evidence": any(r["grade"] == "L3" for r in projection["observations"]),
+              "limitations": ["descriptive_only", "overlapping_windows", "not_executable", "no_costs_or_dividends"],
+              "horizons": common_windows(series, fit_at=package_instant(binding["fit_at"], "fit_at"),
+                lookback=binding["parameters"]["days"], diagnostics=binding["diagnostics_policy"],
+                rule=binding.get("signal_rule"), event_map=event_map or None)}
+    if not any(h["matched"] for h in result["horizons"]):
+        result["status"] = "insufficient_sample"
+    return result
+
+
+def _evaluate_many(roots, args, keys):
+    from argparse import Namespace
+    from prajna_core.factor import fixed
+
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("Expected distinct ETF study authorizations")
+    saved = [fixed.lookup(roots, "etf_multi_fits", key) for key in keys]
+    for bound in saved:
+        fixed.check_workspace(roots, bound)
+        if (args.name, args.cycle) != (bound["name"], bound["cycle_id"]):
+            raise ValueError("ETF multi-fit authorization mismatch")
+    if any(any(item[k] != saved[0][k] for k in ("research_grant", "expires_at", "data_kind", "selection"))
+           for item in saved):
+        raise ValueError("ETF batch requires identical live projection authorization")
+    research, expiry, personal = saved[0]["research_grant"], saved[0]["expires_at"], saved[0]["data_kind"] == "real"
+    with _access(roots, args, research, expiry, personal) as view:
+        plans = []
+        for key, bound in zip(keys, saved, strict=True):
+            request = Namespace(study=bound["study_id"], name=args.name, cycle=args.cycle,
+                                split_threshold=bound.get("signal_rule", {}).get("threshold")
+                                if bound["factor"] == "etf_volatility" else None,
+                                event_spacing=bound.get("event_policy", {}).get("min_spacing_sessions"))
+            binding, definition = _binding(roots, request, view, research, expiry, personal)
+            if digest(binding) != key:
+                raise ValueError("ETF multi-fit authorization changed")
+            plans.append((binding, definition))
+        projection = view.observations()
+        reports = []
+        for key, (binding, definition) in zip(keys, plans, strict=True):
+            result = _calculate_report(binding, definition, projection, key)
+            receipt = fixed.record(roots, "etf_multi_receipts", result, checkpoint=view.checkpoint)
+            reports.append({**result, "receipt_id": receipt})
+        view.checkpoint()
+        return reports
+
+
+def evaluate(roots, args):
+    from prajna_core.factor import fixed
 
     saved = fixed.lookup(roots, "etf_multi_fits", args.grant)
     fixed.check_workspace(roots, saved)
-    if (args.study, args.name, args.cycle) != (saved["study_id"], saved["name"], saved["cycle_id"]):
+    if args.study != saved["study_id"]:
         raise ValueError("ETF multi-fit authorization mismatch")
-    research, expiry, personal = saved["research_grant"], saved["expires_at"], saved["data_kind"] == "real"
-    with _access(roots, args, research, expiry, personal) as view:
-        binding, definition = _binding(roots, args, view, research, expiry, personal)
-        if digest(binding) != args.grant:
-            raise ValueError("ETF multi-fit authorization changed")
-        projection = view.observations()
-        series, coverage = {}, {}
-        for symbol in binding["selection"]["symbols"]:
-            local = {**projection, **{key: [r for r in projection[key] if r["symbol"] == symbol]
-                                      for key in ("observations", "gaps")}}
-            decisions, cells, status, _ = _series(local, definition)
-            series[symbol] = (decisions, cells, status)
-            coverage[symbol] = {
-                "development_sessions": len(decisions),
-                "first_session": decisions[0]["session"], "last_session": decisions[-1]["session"],
-                "quote_status": dict(Counter(status)), "signal_losses": dict(Counter(
-                    r["reason"] for r in decisions if r["reason"])),
-                "evidence_gaps": dict(Counter(g["reason"] for g in local["gaps"])),
-                "field_rows": dict(Counter(r["field"] for r in local["observations"])),
-                "signal_series_id": digest(decisions),
-            }
-        result = {**binding, "schema": "etf-multi-report-v1", "grant_id": args.grant,
-                  "status": "computed", "price_basis": "unadjusted", "coverage": coverage,
-                  "contains_l3_evidence": any(r["grade"] == "L3" for r in projection["observations"]),
-                  "limitations": ["descriptive_only", "overlapping_windows", "not_executable", "no_costs_or_dividends"],
-                  "horizons": common_windows(series, fit_at=package_instant(binding["fit_at"], "fit_at"),
-                    lookback=binding["parameters"]["days"], diagnostics=binding["diagnostics_policy"])}
-        if not any(h["matched"] for h in result["horizons"]):
-            result["status"] = "insufficient_sample"
-        key = fixed.record(roots, "etf_multi_receipts", result, checkpoint=view.checkpoint)
-        return {**result, "receipt_id": key}
+    return _evaluate_many(roots, args, [args.grant])[0]
+
+
+def evaluate_batch(roots, args):
+    return {"status": "computed", "reports": _evaluate_many(roots, args, args.grants)}
 
 
 def read(roots, args):
