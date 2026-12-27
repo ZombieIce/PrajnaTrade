@@ -70,6 +70,11 @@ select the pinned built-in and bind its event spacing or fixed ratio threshold
 at authorization. Existing maturity and same-window controls apply. Distinguish
 ordinary breakout states from confirmed false-to-true events. Do not treat
 synthetic volume coverage as real field authority.
+For [stored-volume studies](../../../docs/contracts/factor-fixed.md#stored-volume-studies-on-the-frozen-price-cycle-393),
+use an exact owner-approved Development field grant and the original frozen
+price cycle. Native Data reads volume from the same authenticated daily
+partition only after both current authorities qualify, with no additional
+data download or freeze. Report actual coverage and the first window audit.
 For [time-series diagnostics](../../../docs/contracts/factor-fixed.md#single-etf-time-series-diagnostics),
 authorize separately with `--diagnostics` and a fixed rolling policy.
 Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;

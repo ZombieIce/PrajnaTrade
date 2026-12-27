@@ -340,6 +340,53 @@ schemas; these new fit/report families are independently pinned. This remains
 descriptive raw close-to-close research, not execution, total return, account
 P&L, Formal Validation, or Shadow.
 
+### Stored-volume studies on the frozen price cycle (#393)
+
+Select `etf_price_volume` and the existing `days` parameter. The built-in
+calculates sum(daily raw-price return × same-session ETF volume) divided by
+sum(same-session ETF volume) across N returns, requiring N+1 closes. A strictly
+positive value is the selected group. Missing/late observations and a zero
+volume denominator are unavailable, not imputed. The existing 1/5/20-day
+same-window controls and optional diagnostics apply.
+
+For the old personal daily archive, the price-cycle field evidence may have
+only close/open/status even though the authenticated daily parquet contains
+volume in **units (fund shares)**. Preserve its old field-evidence digest,
+receipt, source version and freeze. The owner uses the existing
+`authorize-etf-research` command with the *same* native handoff version,
+`historical_discovery`, `--allow-l3`, one originally authorized ETF, exact
+original warmup/Development dates, original cutoff, and fields
+`etf_close etf_volume suspended`. Use that current, time-bounded grant on
+`authorize-etf-fit` with the original price cycle ID and name, `--personal-research`,
+then `study-etf` and `--verify` as before. The original price grant must also
+remain current. The supplemental grant is not a new freeze or a price-source
+registration. No original capture archive read, data-set creation, data acquisition, or source
+permission change is required. Provider authorization, archived scope,
+identity, original boundary and current source facts remain checked.
+
+The Data projection authenticates the parent price cycle before the first
+payload open, requires the exact one-symbol Development scope, and binds each
+supplemental field to the original one-day partition hash, close evidence ID,
+native units and same end-of-day receipt/cutoff. It verifies that partition's
+bytes and decodes the additional `volume` column only for this explicit
+study. The resulting value fingerprint is derived from the native integer
+volume; it is not claimed to be a previously saved volume-specific field
+receipt, verified release instant or independent source. A day without a
+qualified close does not authorize a separate volume read. Missing/zero
+supplemental volume is reported as a gap; original price-only consumers and
+receipts do not read volume. Every native payload open checks both existing
+authorities; expired/revoked, wider, mismatched or nonpersonal authority is
+rejected. Synthetic cycles with already-authenticated `etf_volume` use the
+normal native field projection, without the supplemental real path.
+
+The volume report includes actual selected-day count, present and missing or
+excluded volume, zero and suspension counts, original units, and the first
+eligible complete window's return×volume sum, volume sum and independent
+ratio compared with the pinned expression. These are private descriptive
+statistics, not source rows or an executable allocation. `--verify` repeats
+that same scoped calculation from authorized immutable data. No new cache,
+change to original record, formal Validation, Shadow or orders is implied.
+
 ### Single-ETF time-series diagnostics
 
 To add diagnostics, explicitly request `--diagnostics` on

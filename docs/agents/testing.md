@@ -42,6 +42,10 @@ using synthetic data.
 `tests/test_v2_etf_close_extensions.py` covers the close-only breakout event
 spacing and gap rules, causal prefixes, mature and clipped labels, fixed
 volatility threshold, rejected missing/nonfinite threshold, and exact replay.
+`tests/test_v2_etf_volume_study.py` exercises existing synthetic late-volume
+exclusions and simulated personal one-day custody: exact narrow supplemental
+field authority, original cycle identity, no protected objects, price-only
+and overly wide grant refusal, arithmetic audit, replay, and revocation.
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,

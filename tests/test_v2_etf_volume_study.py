@@ -102,13 +102,31 @@ def test_mock_personal_volume_reuses_partition_without_altering_price_cut(daily_
         fit = authorize(factor, (*req, "--personal-research"), volume, end=SESSIONS[8])
     assert fit["cycle_id"] == cycle["cycle_id"] and fit["frozen_id"] == cycle["frozen_id"]
     assert fit["volume_partition_plan_id"] and fit["selection"]["fields"] == list(fields)
+    from prajna_core.data import market_versions
+
+    seen = []
+    original = market_versions._partition_rows
+
+    def audited(lake, part, columns, *args, **kwargs):
+        seen.append((part["date"], part["table"], set(columns)))
+        return original(lake, part, columns, *args, **kwargs)
+
+    monkeypatch.setattr(market_versions, "_partition_rows", audited)
     run = ("study-etf", *req, "--grant", fit["grant_id"])
     result = factor(*run)
+    assert len(seen) == 18 and {d for d, _, _ in seen} == set(SESSIONS[:9])
+    for _, table, columns in seen:
+        assert columns == {"date", "symbol", "available_at"} | ({"close", "volume"} if table == "daily" else {"suspended"})
     audit = result["volume_audit"]
     assert audit["volume_present"] == audit["sessions"] == 9 and audit["volume_missing_or_excluded"] == 0
     assert audit["first_complete_window"]["denominator_units"] == 203
     assert audit["first_complete_window"]["expression_ratio"] == 0
     assert factor(*run, "--verify", result["receipt_id"]) == result
-    data("revoke-etf-research", "--research-grant", price)
+    second_volume = grant(fields, SESSIONS[8])
+    second_fit = authorize(factor, (*req, "--personal-research"), second_volume, end=SESSIONS[8])
+    data("revoke-etf-research", "--research-grant", volume)
     with no_payload(monkeypatch):
         factor(*run, code=2)
+    data("revoke-etf-research", "--research-grant", price)
+    with no_payload(monkeypatch):
+        factor("study-etf", *req, "--grant", second_fit["grant_id"], code=2)
