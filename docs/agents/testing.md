@@ -39,6 +39,9 @@ block intervals and bounded sample refusal.
 `tests/test_v2_etf_trend_pair.py` checks the paired built-in pins, shared matured
 cohort, direction disagreements, exact replay and mismatched-study refusals
 using synthetic data.
+`tests/test_v2_etf_close_extensions.py` covers the close-only breakout event
+spacing and gap rules, causal prefixes, mature and clipped labels, fixed
+volatility threshold, rejected missing/nonfinite threshold, and exact replay.
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
 `tests/test_dev_projection.py` (full-Build single-cut floor arithmetic,

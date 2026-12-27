@@ -65,6 +65,11 @@ pin the existing built-in trend with the same `days` and add `--compare-study`
 to the momentum fit authorization. Both share one authorized projection and
 matured cohort; report each timing mean and direction disagreement. The
 paired receipt remains descriptive and uses the same `study-etf --verify`.
+For [close-only breakout and volatility](../../../docs/contracts/factor-fixed.md#close-only-breakout-and-fixed-volatility-studies-393),
+select the pinned built-in and bind its event spacing or fixed ratio threshold
+at authorization. Existing maturity and same-window controls apply. Distinguish
+ordinary breakout states from confirmed false-to-true events. Do not treat
+synthetic volume coverage as real field authority.
 For [time-series diagnostics](../../../docs/contracts/factor-fixed.md#single-etf-time-series-diagnostics),
 authorize separately with `--diagnostics` and a fixed rolling policy.
 Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;

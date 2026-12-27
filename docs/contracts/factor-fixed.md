@@ -284,6 +284,62 @@ non-overlap, rolling and moving-block diagnostics for each on that same cohort.
 This compares descriptive raw-price event windows, not cumulative strategy
 returns, executable opens, dividends, or an independent validation.
 
+### Close-only breakout and fixed-volatility studies (#393)
+
+The same existing `start`, `authorize-etf-fit`, `study-etf`, and `--verify`
+commands support two additional **pinned built-in close-only** factors. They
+consume an already authorized frozen Development projection with exactly
+`etf_close` and `suspended`; no new data fields, cache or strategy package.
+Use `--personal-research` only with current authorized private real data;
+synthetic fixtures omit it. Example: select the built-in and pin the rule
+on its own fit authorization before reading any data.
+
+```bash
+study=$(factor start --scope builtin --factor etf_breakout --parameters '{"days":20}' | get study_id)
+pin=(--study "$study" --name "$name" --cycle "$cycle")
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" \
+  --personal-research --event-spacing 5 --diagnostics | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+For `etf_breakout`, the existing strict close-above-prior-N-close-maximum
+operator supplies a Boolean state. The retained #413 event rule selects a
+confirmed false-to-true transition on consecutive known Development sessions,
+ignores an initial/unconfirmed edge or continuing true episode, and requires
+at least the pinned `--event-spacing` sessions between selected events
+(default 5; accepted 1–252). Missing observations break continuity and are not
+filled. Events are determined before any forward label. A label outside the
+frozen range is clipped; one beyond the fit cutoff remains pending. The
+shared `matched` and `hold_mean` count every eligible signal/label window;
+`selected`/`other` report the ordinary true/false classes. `price_events`
+reports only confirmed events: matched count, mean, same-window unconditional
+mean, excess, overlap and reasoned lost labels. `price_event_signals` records
+selected and ignored events on the decision axis.
+
+For `etf_volatility`, start that built-in and authorize with
+`--split-threshold 0.005` (example fixed daily return standard deviation ratio,
+0.5%, not annualized or optimized after calculation) instead of event spacing.
+Its existing operator measures population standard deviation of N daily simple
+raw-price returns (N+1 closes). `selected` counts strictly above the finite
+nonnegative threshold; `other` includes equality. Counts and conditional means,
+zero-cash timing mean and unconditional hold use the same matured cohort.
+A missing/late input remains missing. The optional diagnostics describe the
+continuous factor or ordinary Boolean state, not significance of de-duplicated
+event returns; overlapping labels and small event samples constrain inference.
+A different factor, days, threshold or spacing needs a new authorization.
+
+`etf_returns` at the same days has the same raw-price formula as momentum;
+there is no need to repeat a real study of the identical calculation.
+`etf_price_volume` requires valid same-session volume authority; the real
+close-only fit does not authorize it. Existing synthetic expression tests and
+the independently retained #413 broader synthetic candidate are not evidence
+of real volume coverage. Older momentum and paired trend receipts retain their
+schemas; these new fit/report families are independently pinned. This remains
+descriptive raw close-to-close research, not execution, total return, account
+P&L, Formal Validation, or Shadow.
+
 ### Single-ETF time-series diagnostics
 
 To add diagnostics, explicitly request `--diagnostics` on
