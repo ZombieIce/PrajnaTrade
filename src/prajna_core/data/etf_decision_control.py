@@ -26,15 +26,21 @@ class ControlBinding:
     directory: tuple
     origin: tuple
     source: tuple
+    parent: tuple | None = None
+
+    def matches(self, source_path):
+        parent = self.parent[0] if self.parent else None
+        return self == bind_controls(source_path.parent, source_path.name, parent)
 
 
-def bind_controls(folder, source):
+def bind_controls(folder, source, parent=None):
     fd = open_existing_directory(folder)
     try:
         return ControlBinding(
             _identity(os.fstat(fd), 0o700),
             _identity(os.stat("origin.json", dir_fd=fd, follow_symlinks=False), 0o600),
             _identity(os.stat(source, dir_fd=fd, follow_symlinks=False), 0o600),
+            (parent, _identity(os.stat(parent, dir_fd=fd, follow_symlinks=False), 0o600)) if parent else None,
         )
     finally:
         os.close(fd)
@@ -42,9 +48,16 @@ def bind_controls(folder, source):
 
 @contextmanager
 def decision_control(folder, expected, current, binding):
-    """Reopen both controls against the original admission on every decision."""
+    """Reopen every control against the original admission on every decision."""
     directory = binding.directory
-    pins = {"origin.json": binding.origin, next(n for n in expected if n != "origin.json"): binding.source}
+    pins = {"origin.json": binding.origin}
+    if binding.parent:
+        parent, identity = binding.parent
+        pins[parent] = identity
+    remaining = expected.keys() - pins.keys()
+    if len(remaining) != 1 or not pins.keys() <= expected.keys():
+        raise DecisionStopped("Incomplete ETF decision control set")
+    pins[remaining.pop()] = binding.source
     try:
         active = True
 

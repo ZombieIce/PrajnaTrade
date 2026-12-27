@@ -521,16 +521,23 @@ class _PinnedSource:
         # Withdrawal of a physical source shard applies to every alias or
         # replacement that still depends on that shard.
         _require_named_source_rights(self.request, self.run)
+        self.checked_parent()
+
+    def checked_parent(self):
         binding = self.request.independent_history
         if binding is not None:
             if not isinstance(binding, dict):
                 raise DatasetIntakeError("Invalid independent ETF history binding")
             parent_key = sha256_text(binding.get("parent_source_id"), "independent ETF parent source")
-            parent = json.loads(read_local_packet(_source_path(self.request, parent_key), "ETF parent source", limit=16384))
+            path = _source_path(self.request, parent_key)
+            raw = read_local_packet(path, "ETF parent source", limit=16384)
+            parent = json.loads(raw)
             if (digest(parent) != parent_key or parent.get("owner") != self.request.owner
                     or parent.get("source_version_id") != binding.get("parent_version_id")
                     or parent.get("independent_history") is not None):
                 raise DatasetIntakeError("Independent ETF parent source changed")
+            return path.name, raw
+        return None
 
     def checkpoint(self):
         self.check_rights()
@@ -1151,7 +1158,7 @@ def _check_build(roots, record, build, parts):
 
 
 def _detach_member_rows(values):
-    """Materialize already created and sorted each outer row. Isolate its nested evidence."""
+    """Separate the returned rows from any nested evidence retained in the live view."""
     memo = {}
     for row in values:
         for key, value in row.items():
@@ -1180,6 +1187,18 @@ class PersonalDatasetView:
     _live: list
     _frozen_facts: tuple | None = None
     _layout: "FrozenLayout | None" = None
+    _column_candidates: tuple = ()
+    _column_owner: dict | None = None
+
+    def _with_shared_columns(self):
+        from prajna_core.data.etf_frozen_layout import shared_columns
+
+        if not self._column_candidates:
+            return self
+        days = set(self._record["warmup"] + self._record["development"])
+        owner, layout = shared_columns(self._source.request.roots.data, self._column_candidates,
+                                       self._source.stored, self._selection, days, self.checkpoint)
+        return replace(self, _layout=layout, _column_owner=owner)
 
     @property
     def metadata(self):
@@ -1191,7 +1210,14 @@ class PersonalDatasetView:
             raise DatasetIntakeError("The ETF dataset scope is no longer open")
         self._source.checkpoint()
         if self._layout is not None:
-            self._layout.check(self._source.request.roots.data, self._record)
+            data = self._source.request.roots.data
+            if self._column_owner is not None:
+                from prajna_core.data.etf_frozen_layout import observe_frozen_layout
+
+                if observe_frozen_layout(data, self._record) is not None:
+                    raise DatasetIntakeError("Changed ETF target layout")
+            self._layout.check(data, self._column_owner or self._record)
+        if self.can_scope_decisions():
             self.check_control_binding()
             require_current_evidence(self._source.deadline)
 
@@ -1199,11 +1225,16 @@ class PersonalDatasetView:
         self.checkpoint()
         return self._layout.proof() if self._layout else {}
 
+    def can_scope_decisions(self):
+        """Only an admitted, detached price projection can enter the memory ledger."""
+        run = self._source.run
+        return bool(run and run.controls and self._frozen_facts is not None)
+
     def check_control_binding(self):
         source = self._source
         if source.run and source.run.controls:
             path = _source_path(source.request, source.key)
-            if bind_controls(path.parent, path.name) != source.run.controls:
+            if not source.run.controls.matches(path):
                 raise DecisionStopped("Changed ETF decision control binding")
 
     def decision_checkpoint(self):
@@ -1221,12 +1252,12 @@ class PersonalDatasetView:
         request = source.request
         try:
             origin = _check_origin(request, source.run)
+            parent = source.checked_parent()
         except (ValueError, OSError) as error:
             raise DecisionStopped("Cannot confirm the ETF decision origin") from error
         if (source.run is None or source.run.controls is None or origin["withdrawals"]
-                or request.independent_history is not None):
-            # The narrow two-file control optimization does not cover a third
-            # independent-parent source identity. Recheck it at each decision.
+                or (parent is not None and source.run.controls.parent is None)):
+            # A view with incomplete physical pins must retain full decision checks.
             yield self.decision_checkpoint
         else:
             def current():
@@ -1237,6 +1268,8 @@ class PersonalDatasetView:
             path = _local_origin(request)
             expected = {path.name: (canonical_json(origin) + "\n").encode("ascii"),
                         _source_path(request, source.key).name: source.run.source_bytes}
+            if parent is not None:
+                expected[parent[0]] = parent[1]
             with decision_control(path.parent, expected, current, source.run.controls) as check:
                 yield check
         self.decision_checkpoint()
@@ -1258,7 +1291,8 @@ class PersonalDatasetView:
         r = self._record
         warm, dev = scoring_sessions(r["warmup"], r["development"], start, end)
         dates = warm + dev
-        selected, (admitted, _, _) = self._plan(start=dates[0], end=end, as_of=f"{end}T15:31:00+08:00")
+        selected, facts = self._plan(start=dates[0], end=end, as_of=f"{end}T15:31:00+08:00")
+        admitted, _, _ = facts
         coverage = native_etf_coverage(selected, admitted, dates, r["data_kind"])
         # Reclassify from the *local* prefix. Do not borrow a prior mark from
         # the parent portfolio or silently advance the first complete session.
@@ -1269,14 +1303,15 @@ class PersonalDatasetView:
                 issues.get((symbol, day)) or any((symbol, day, field) not in seen for field in selected["fields"]))
                for symbol in selected["symbols"] for day in dates):
             raise ScoringWindowError("Requested ETF history lacks complete coverage or a confirmed marked halt.")
-        return replace(self, _selection=selected, _frozen_facts=None,
-                       _record={**r, "warmup": warm, "development": dev, "coverage": coverage})
+        local = replace(self, _selection=selected, _frozen_facts=facts if self.can_scope_decisions() else None,
+                        _record={**r, "warmup": warm, "development": dev, "coverage": coverage})
+        return local._with_shared_columns()
 
     def evidence(self, **selection):
         _, facts = self._plan(**selection)
         admitted, gaps, _ = facts
         evidence = (self._record["projection_reference"]["evidence_id"]
-                    if facts is self._frozen_facts
+                    if facts is self._frozen_facts and self._selection == self._record["projection_reference"]["selection"]
                     else digest({"admitted": admitted, "gaps": gaps}))
         return {"evidence_id": evidence,
                 "exploration_only": any(row["grade"] == "L3" for row in admitted)}
@@ -1342,27 +1377,54 @@ class PersonalDatasetView:
                 report = {**report, "coverage_status": status}
         return {**report, "member_indexes": pins, "read_layout": kind}
 
+    def _portfolio_parts(self, objects):
+        """Assign entire admitted requests before opening either physical source."""
+        report = self._member_report()
+        if self._column_owner is None:
+            return ((report, objects),)
+        first = self._column_owner["warmup"][0]
+        if first <= self._selection["start"]:
+            return ((report, objects),)
+        earlier, columns = {}, {}
+        for key, fields in objects.items():
+            (earlier if key[1] < first else columns)[key] = fields
+        return ((self._member_report(original=True), earlier), (report, columns))
+
+    @staticmethod
+    def _layout_name(parts):
+        return "+".join(report["read_layout"] if report else "daily_partitions" for report, _ in parts)
+
     def portfolio_layout(self):
         """Report the current data path without opening any price bytes."""
-        from prajna_core.data.etf_members import check_member_targets
+        from prajna_core.data.etf_members import check_member_ranges, check_member_targets
 
         self.checkpoint()
-        report = self._member_report()
-        if report is None:
-            return "daily_partitions"
-        check_member_targets(self._source.request.roots.data, report["member_indexes"],
-                             self._selection["symbols"], self.checkpoint)
-        return report["read_layout"]
+        data = self._source.request.roots.data
+        parts = self._portfolio_parts(self._frozen_facts[2] if self._column_owner else None)
+        for report, requests in parts:
+            if report is None:
+                continue
+            if self._column_owner is not None:
+                check_member_ranges(data, report["member_indexes"], requests, self.checkpoint)
+            else:
+                check_member_targets(data, report["member_indexes"], self._selection["symbols"], self.checkpoint)
+        return self._layout_name(parts)
 
     def member_observations(self, **selection):
         """Trusted operator API for a single-file source, scoped by this live view."""
         from prajna_core.data.etf_members import materialize
 
         _, (_, _, objects) = self._plan(**selection)
-        report = self._member_report()
-        if report is None:
+        parts = self._portfolio_parts(objects)
+        if any(report is None and portion for report, portion in parts):
             raise DatasetIntakeError("No published member files for this source")
-        return materialize(self._source.request.roots.data, report, objects, self.checkpoint)
+        rows = []
+        for report, portion in parts:
+            if portion:
+                rows.extend(materialize(self._source.request.roots.data, report, portion, self.checkpoint))
+        if self._frozen_facts is not None:
+            _detach_member_rows(rows)
+        return rows
 
     def portfolio_projection(self, *, expected_layout=None, **selection):
         """Use committed member files for a named portfolio, never fall back on read failure."""
@@ -1379,21 +1441,24 @@ class PersonalDatasetView:
         data = self._source.request.roots.data
         independent_member = (self._source.request.independent_history is not None
                               and any(member_source(header) for header in self._source.headers.values()))
-        report = self._member_report() if prefer_members or independent_member else None
-        actual = report["read_layout"] if report else "daily_partitions"
-        if expected_layout is not None and actual != expected_layout:
+        parts = self._portfolio_parts(objects) if prefer_members or independent_member else ((None, objects),)
+        if expected_layout is not None and self._layout_name(parts) != expected_layout:
             raise DatasetIntakeError("The selected ETF layout changed after preview")
-        bound = actual == "frozen_columns" and self._frozen_facts is not None
-        if report is None:
-            values = materialize_native_etf_cells(data, objects, self.checkpoint,
-                                                  r["data_kind"], discovery_cached_header=True)
-        else:
-            values = materialize(data, report, objects, self.checkpoint)
+        bound = self.can_scope_decisions()
+        values = []
+        for report, portion in parts:
+            if not portion:
+                continue
+            if report is None:
+                values.extend(materialize_native_etf_cells(data, portion, self.checkpoint,
+                                                            r["data_kind"], discovery_cached_header=True))
+            else:
+                values.extend(materialize(data, report, portion, self.checkpoint))
         self.checkpoint()
+        if any(report is None for report, _ in parts):
+            values.sort(key=lambda item: (item["session"], item["symbol"], item["field"]))
         if bound:
             _detach_member_rows(values)
-        else:
-            values = sorted(values, key=lambda item: (item["session"], item["symbol"], item["field"]))
         return {
             "scope": "native_etf_discovery_projection_v1", "status": "completed",
             **{key: r[key] for key in ("cycle_id", "frozen_id", "build_id", "version_id", "data_kind")},
@@ -1423,7 +1488,7 @@ class _Preview:
         source.checkpoint()
         self._layout.check(source.request.roots.data, self._record)
         path = _source_path(source.request, source.key)
-        if bind_controls(path.parent, path.name) != source.run.controls:
+        if not source.run.controls.matches(path):
             raise DatasetIntakeError("Changed ETF preview controls")
         require_current_evidence(source.deadline)
 
@@ -1480,23 +1545,43 @@ def _open_record(roots, anchor, record, shared, live, price_action):
     from prajna_core.data.etf_frozen_layout import observe_frozen_layout
 
     layout = controls = None
+    candidates = ()
     if price_action and anchor.data_kind == "real" and anchor.fixture_recipe is None:
         path = _source_path(anchor, record["source_id"])
-        controls = bind_controls(path.parent, path.name)
+        _, body = next(_source_rows(anchor, key=record["source_id"]))
+        independent = body.get("independent_history")
+        if independent is not None and not isinstance(independent, dict):
+            raise DatasetIntakeError("Invalid independent ETF history binding")
+        parent = _source_path(anchor, independent.get("parent_source_id")).name if independent is not None else None
+        controls = bind_controls(path.parent, path.name, parent)
     source = _load_source(roots, anchor.name, key=record["source_id"])
     if controls is not None:
         observed = observe_frozen_layout(roots.data, record)
         if observed is not None and observed.committed:
             layout = observed
-        else:
-            controls = None
+        elif (observed is None and source.request.independent_history is not None
+              and not any(member_source(header) for header in source.headers.values())):
+            # _load_source authenticated this exact parent and the child's own
+            # custody, calendar and evidence. Do not inherit its economic cut.
+            independent = source.request.independent_history
+            parent_freeze = _frozen_parent(shared, independent["parent_version_id"])
+            if parent_freeze["source_id"] != independent["parent_source_id"]:
+                raise DatasetIntakeError("Independent ETF parent changed")
+            candidates = (parent_freeze,) + tuple(
+                row for row in shared if row.get("scope") == PERSONAL_DATASET_CYCLE
+                and row is not record and row is not parent_freeze and row["workspace_ref"] == anchor.owner
+            )
+        if not controls.matches(path):
+            raise DatasetIntakeError("Changed ETF controls during admission")
     run = _RunReadContext(RunWorkspaceBinding(roots), (canonical_json(source.body) + "\n").encode("ascii"), controls)
     if layout is not None and price_action == "preview":
         summary = _price_preview(replace(source, run=run), record, shared, live, layout)
         if summary is not None:
             return summary
     selection, facts = _verified_frozen_parts(roots, source, record, shared)
-    return PersonalDatasetView(replace(source, run=run), record, selection, live, facts if layout else None, layout)
+    view = PersonalDatasetView(replace(source, run=run), record, selection, live,
+                               facts if controls else None, layout, candidates)
+    return view._with_shared_columns()
 
 
 _ACTIVE_PERSONAL_VIEWS = ContextVar("active_personal_dataset_views", default=False)
@@ -1537,7 +1622,7 @@ def _personal_views(roots, versions, *, price_action=None):
 
 @contextmanager
 def open_price_portfolio(roots, dataset_name, *, preview, version_id=None):
-    """The only opt-in is a whole-window, price-only Discovery command."""
+    """Open a price-only Discovery command. Summary previews require the whole freeze."""
     name = normalize_personal_dataset_name(dataset_name)
     if version_id is not None:
         sha256_text(version_id, "ETF dataset version")

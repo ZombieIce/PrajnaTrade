@@ -9,8 +9,8 @@ from prajna_core.data.etf_field_evidence import (
     PERSONAL_ARCHIVE,
     field_contract,
     personal_field_scope,
-    readback_observation,
     synthetic_field_scope,
+    verify_field_readback,
 )
 from prajna_core.data.etf_personal_fixture import (
     FIXTURE_ARCHIVE,
@@ -99,19 +99,7 @@ def checked_evidence_receipt(meta, ref, receipt, instant, *, purpose=PURPOSE):
             or ("precision_replay_of" in expected and (receipt["requests"] != 0 or receipt.get("reused") is not True))
             or receipt.get("formal_validation_eligible") is not False):
         raise ValueError("Field receipt does not bind the exact native source version and permission")
-    body = receipt["field_evidence"]
-    key = ref["field_evidence_id"]
-    if (receipt["field_evidence_id"] != key or digest(body) != key
-            or digest(field_contract(expected, body["cells"])) != key):
-        raise ValueError("Invalid field evidence digest or source envelope")
-    if expected["data_kind"] == "real":
-        if digest(body["cells"]) != expected["coverage"]["personal_daily"]["cell_digest"]:
-            raise ValueError("Personal price assumptions differ from the native source binding")
-    observed = receipt["field_evidence_observation"]
-    stamp = observed["system"]["queryable_observed_by"]
-    if (package_instant(stamp, "readback observation") > instant
-            or digest(readback_observation(body, meta["collected_at"], stamp)) != digest(observed)):
-        raise ValueError("Inconsistent actual field evidence receipt clocks")
+    verify_field_readback(expected, receipt, ref["field_evidence_id"], instant)
     require_current_evidence(evidence_deadline((receipt,)), instant)
     return receipt
 

@@ -12,6 +12,7 @@ from prajna_core.data.market_versions import (
     market_lake,
     market_object,
     read_market_object,
+    read_pack_receipt,
 )
 
 
@@ -60,6 +61,54 @@ def observe_frozen_layout(data, record):
         return None
     indexes = _pinned(lake, record, link)
     return FrozenLayout(link, committed is not None, tuple(sorted(indexes.items())))
+
+
+def _same_custody(target, candidate, parent_version):
+    """Compare the recorded references only. The target supplies every live fact and right."""
+    plan = candidate["plan"]
+    if plan.get("date_view", {}).get("parents") != [parent_version]:
+        return False
+    if any(plan[key] != target["plan"][key] for key in (
+            "interval", "data_kind", "archive_reference", "evidence_purpose")):
+        return False
+    if plan["date_view"]["fields"] != target["plan"]["date_view"]["fields"]:
+        raise ValueError("Conflicting ETF column fields")
+    for required, available in ((target["shards"], candidate["shards"]),
+                                (target["plan"]["field_references"], plan["field_references"])):
+        by_version = {row["version_id"]: row for row in available}
+        if len(by_version) != len(available) or any(by_version.get(r["version_id"]) != r for r in required):
+            raise ValueError("Conflicting ETF column custody")
+    return True
+
+
+def shared_columns(data, candidates, target, selection, days, checkpoint):
+    """Resolve only direct, committed references in the already authenticated cycle index."""
+    parent = candidates[0]
+    lake = market_lake(data)
+    # Prefer the longest continuous suffix. A tie keeps the direct parent first.
+    start = min(days)
+    for row in sorted(candidates, key=lambda r: max(start, r["warmup"][0])):
+        first = row["warmup"][0]
+        recorded = row["projection_reference"]["selection"]
+        if (not set(selection["symbols"]) <= set(recorded["symbols"])
+                or not set(selection["fields"]) <= set(recorded["fields"])
+                or first > selection["end"]
+                or not {d for d in days if d >= first} <= set(row["warmup"] + row["development"])):
+            continue
+        checkpoint()
+        if _reference(lake, row, "etf_frozen_commits") is None:
+            continue
+        if row is not parent:
+            checkpoint()
+            other = read_pack_receipt(data, row["version_id"])
+            if not _same_custody(target, other, parent["version_id"]):
+                continue
+        checkpoint()
+        layout = observe_frozen_layout(data, row)
+        if layout is None or not layout.committed:
+            raise ValueError("Changed committed ETF column source")
+        return row, layout
+    return None, None
 
 
 def frozen_layout(data, record):
