@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import etf_multi_collection, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import etf_multi_board, etf_multi_collection, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -71,6 +71,8 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command == "etf-multi-board":
+        return etf_multi_board.serve(roots, args)
     if args.command == "etf-multi-collection":
         return etf_multi_collection.operate(roots, args)
     if args.command == "authorize-etf-multi-fit":
@@ -126,6 +128,13 @@ def main(argv=None):
     collection.add_argument("--receipt")
     collection.add_argument("--evaluation", choices=("pending", "observing", "candidate", "adopted", "archived"))
     collection.add_argument("--reason")
+    collection.add_argument("--horizon", type=int)
+    board = commands.add_parser("etf-multi-board", allow_abbrev=False)
+    board.register("action", None, SingleSourceOption)
+    board.add_argument("--workspace")
+    board.add_argument("--receipts", nargs="+", required=True)
+    board.add_argument("--port", type=int, default=0)
+    board.add_argument("--open-browser", action="store_true")
     for action in ("authorize-etf-multi-fit", "study-etf-multi", "study-etf-multi-batch", "read-etf-multi"):
         multi = commands.add_parser(action, allow_abbrev=False)
         multi.register("action", None, SingleSourceOption)

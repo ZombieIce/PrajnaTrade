@@ -46,7 +46,11 @@ def operate(roots, args):
         if entry["receipt"] != _summary(report):
             raise ValueError("ETF collection receipt no longer matches")
         if args.collection_action == "save":
-            entry = {**entry, "favorite": True}
+            horizon = getattr(args, "horizon", None)
+            if horizon is not None and horizon not in report["windows"]:
+                raise ValueError("Unknown ETF study horizon")
+            entry = {**entry, "favorite": True,
+                     "favorite_horizon": horizon or entry.get("favorite_horizon") or report["windows"][-1]}
         elif args.collection_action == "remove":
             entry = {**entry, "favorite": False}
         elif args.collection_action == "rate":

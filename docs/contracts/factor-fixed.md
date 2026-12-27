@@ -476,3 +476,17 @@ take `--receipt REPORT_ID`; rate also takes `--evaluation pending|observing|
 candidate|adopted|archived --reason TEXT`). Collection and manual evaluation
 are separate, and removal never deletes the receipt or evaluation. These commands
 provide no eligibility for Validation, Shadow or trade decisions.
+
+For the interactive local collection, use the same explicit launch convention as
+the tracking board: `etf-multi-board --receipts REPORT_ID ... --open-browser`.
+It renders solely the selected owner-local immutable reports, starts an
+on-demand loopback-only HTTP session with a random request token and exact
+Host/Origin checks, and stops when the terminal closes. No market operation is
+an endpoint. Page save/remove/rate/list invoke the same
+`etf-multi-collection` authority; the saved horizon is one field of the
+same receipt entry, not browser storage. CLI save may specify
+`--horizon 1|5|20`. A reopened board reads the same collection, and a
+favorite jumps to its saved factor and horizon without recomputing.
+The offline HTML fallback is deliberately read-only; the local launch
+script needs no user configuration or resident server. No browser-side
+persisted collection is maintained.

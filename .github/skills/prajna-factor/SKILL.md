@@ -131,3 +131,6 @@ grant, not an expired broad grant. Pin and authorize each factor, use
 zero-price-read saved receipt access, and `etf-multi-collection` for reversible
 favorites and explicit manual evaluation. Distinguish same-horizon intersections
 from across-factor cohorts; no automatic promotion or trading inference.
+The interactive `etf-multi-board --receipts ... --open-browser` uses the same
+owner-local collection as the CLI. It is an explicit loopback-only session,
+not a service reservation, additional database, or market access route.
