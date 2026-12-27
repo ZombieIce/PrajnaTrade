@@ -108,8 +108,11 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     if src.is_dir():
         for source in src.rglob("*.py"):
             files[source.relative_to(src).as_posix()] = source.read_text()
-        for component in src.rglob("layout430-macos26-arm64.bin"):
-            files[component.relative_to(src).as_posix()] = component.read_bytes()
+        # Mirror the platform's declared non-Python package resources.
+        # The installed runtime inventory must match the pinned checkout exactly.
+        for resource in ("layout430-macos26-arm64.bin", "etf_multi_board.html"):
+            for component in src.rglob(resource):
+                files[component.relative_to(src).as_posix()] = component.read_bytes()
         scripts = json.loads(src.with_name("scripts.json").read_text())
         for command, target in scripts.items():
             files[info + "entry_points.txt"] += command + " = " + target + chr(10)

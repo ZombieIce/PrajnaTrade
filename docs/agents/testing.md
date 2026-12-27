@@ -54,7 +54,9 @@ precise Build/snapshot grouping, single-group opening and legacy scoring
 interval, collection/strategy handoff, private archive enumeration and
 loopback session capability/Host/Origin/token rejection. The isolation HTTP
 tests use only local loopback; real data and personal #273 experience remain
-separate acceptance.
+separate acceptance. The offline synthetic installer includes the declared
+board HTML byte-for-byte so strict installed-runtime inventory proof stays
+unchanged.
 
 
 P1-T3 Development/Discovery coverage lives at the three public seams:
