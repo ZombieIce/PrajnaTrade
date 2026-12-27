@@ -122,3 +122,46 @@ def test_transient_control_failure_cannot_be_saved_as_strategy_failure(tmp_path,
         with view.decision_scope():
             pytest.fail("expired admission entered the account")
     view.checkpoint()
+
+
+@pytest.mark.parametrize("failure", ["parent", "copy", "expiry", "withdraw", "closed"])
+def test_independent_parent_is_an_active_third_control(tmp_path, monkeypatch, failure):
+    from dataclasses import replace
+
+    view, origin, source = _view(tmp_path)
+    pinned = view._source
+    parent = {"owner": pinned.request.owner, "source_version_id": "b"*64}
+    key = digest(parent)
+    path = data._source_path(pinned.request, key)
+    path.write_text(canonical_json(parent)+"\n")
+    path.chmod(0o600)
+    controls = data.bind_controls(origin.parent, source.name, path.name)
+    request = replace(pinned.request, independent_history={"parent_source_id": key, "parent_version_id": "b"*64})
+    view = replace(view, _source=replace(pinned, request=request, run=replace(pinned.run, controls=controls)))
+    reads = []
+    original = data._check_origin
+
+    def observe(*a, **kw):
+        reads.append(1)
+        return original(*a, **kw)
+
+    monkeypatch.setattr(data, "_check_origin", observe)
+    with pytest.raises(data.DecisionStopped), view.decision_scope() as check:
+        reads.clear()
+        check()
+        assert not reads
+        if failure == "parent":
+            path.write_text("{}")
+        elif failure == "copy":
+            other = tmp_path / "copied"
+            other.write_bytes(path.read_bytes())
+            other.chmod(0o600)
+            os.replace(other, path)
+        elif failure == "expiry":
+            object.__setattr__(view._source, "deadline", datetime(2000, 1, 1, tzinfo=UTC))
+        elif failure == "withdraw":
+            origin.with_name("withdrawn-new.json").write_text("{}")
+        else:
+            view._live.clear()
+        check()
+        pytest.fail("Invalid parent or current right was not rejected at the decision")

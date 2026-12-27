@@ -362,10 +362,11 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
     if "dividend_evidence" in plan:
         projection["dividend_evidence"] = evidence
     view.checkpoint()
-    scoped = ("dataset_id" in binding and plan.get("data_layout") == "frozen_columns"
-              and "scoring_window" not in plan and "dividend_evidence" not in plan
+    scoped = ("dataset_id" in binding and plan.get("data_layout") in {"frozen_columns", "member_file", "daily_partitions"}
+              and "dividend_evidence" not in plan
               and not plan.get("requested_validation_evidence") and not args.template
-              and "requirements.txt" not in package.sources and bool(view.layout_proof()))
+              and "requirements.txt" not in package.sources and view.can_scope_decisions()
+              and (plan["data_layout"] != "frozen_columns" or bool(view.layout_proof())))
     if scoped:
         attempt = _attempt(roots, args, plan, package, projection, view.decision_checkpoint,
                            decision_scope=view.decision_scope)
@@ -729,11 +730,13 @@ def _dataset_discovery(roots, args):
     )
     from prajna_core.data.etf_personal_dataset import open_personal_discovery, open_price_portfolio
 
-    whole_price = (args.action in ("preview", "run") and not getattr(args, "validation_evidence", False)
+    price_only = (args.action in ("preview", "run") and not getattr(args, "validation_evidence", False)
                    and not getattr(args, "validation_original_run", None)
-                   and getattr(args, "score_start", None) is None and getattr(args, "dividends", None) is None)
-    scope = (open_price_portfolio(roots, args.dataset, version_id=args.dataset_version, preview=args.action == "preview")
-             if whole_price else open_personal_discovery(roots, args.dataset, version_id=args.dataset_version))
+                   and getattr(args, "dividends", None) is None)
+    whole_price = price_only and getattr(args, "score_start", None) is None
+    scope = (open_price_portfolio(roots, args.dataset, version_id=args.dataset_version,
+                                  preview=whole_price and args.action == "preview")
+             if price_only else open_personal_discovery(roots, args.dataset, version_id=args.dataset_version))
     with scope as view:
         meta, selection, binding = personal_view_inputs(view)
         name, cycle = meta["name"], meta["cycle_id"]
@@ -764,7 +767,7 @@ def _dataset_discovery(roots, args):
             schedule["scoring_window"] = window_spec(args.score_start, args.score_end)
         layout = view.portfolio_layout()
         pin = {"personal_dataset": binding, "data_layout": layout}
-        if whole_price:
+        if price_only:
             pin.update(view.layout_proof())
         if original is not None:
             pin["validation_original"] = {

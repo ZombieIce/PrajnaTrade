@@ -26,9 +26,9 @@ if native_layout_host():
     pytestmark = pytest.mark.isolation
 
 
-def _organize(roots, symbols, monkeypatch):
+def organize_for_reader(roots, symbols, monkeypatch, name="child", start=START, end=END):
     def organize():
-        return datasets.organize_named_history(roots, "child", symbols, DateRange(START, END))
+        return datasets.organize_named_history(roots, name, symbols, DateRange(start, end))
 
     native = native_layout_host()
     assert etf_layout_component.supported_target() is native
@@ -83,7 +83,7 @@ def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers
     with datasets.open_personal_discovery(roots, "child") as view:
         original = personal_view_inputs(view)
         expected = view.portfolio_projection(**original[1])
-    report = _organize(roots, symbols[:2], monkeypatch)
+    report = organize_for_reader(roots, symbols[:2], monkeypatch)
     assert report["status"] == "recorded" and report["requests"] == 0
     assert report["dataset_id"] == original[0]["dataset_id"]
     counts = []
@@ -177,3 +177,68 @@ def test_verified_price_plan_and_execution(tmp_path, capsys, platform, transfers
         commit.write_bytes(b"f" * 64)
         with pytest.raises(ValueError, match="layout"):
             active.checkpoint()
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+@pytest.mark.usefixtures("isolated_market_roots")
+def test_new_named_price_basket_and_subwindow_reuse_the_exact_selection(tmp_path, capsys, platform, transfers, monkeypatch):
+    from prajna_core.registry.portfolio import create_portfolio_package
+
+    ws = tmp_path / "managed"
+    assert initialize(ws, platform).returncode == 0
+    roots = resolve_workspace(ws)
+    invented_basket_history(transfers)
+    name = "orchid-" + os.urandom(4).hex()
+    symbols = ("511260", "513300", "518880")
+    history(ws, capsys, "--execute", "--personal-research", "--dataset", name,
+            "--symbols", *symbols, start=START, end=END)
+    opts = ("etf-dataset", "--name", name, "--warmup", "2", "--discovery-end", CUT)
+    plan = data_report(ws, capsys, *opts)
+    data_report(ws, capsys, *opts, "--confirm", plan["preview_id"])
+    create_portfolio_package(roots.strategies, "sprout", symbols, template="fixed")
+    with datasets.open_personal_discovery(roots, name) as ordinary:
+        parent, _, binding = personal_view_inputs(ordinary)
+        start, end = parent["dev_calendar"][3], parent["dev_calendar"][-2]
+        narrow = ordinary.for_scoring(start, end)
+        local = narrow.metadata["selection"]
+        expected = narrow.portfolio_projection(**local)
+        local_id = narrow.evidence(**local)
+        assert local_id["evidence_id"] != binding["evidence_id"]
+    calls = []
+    assess = datasets.assess_native_etf_facts
+
+    def counted(*args, **kw):
+        calls.append(args[2])
+        return assess(*args, **kw)
+
+    monkeypatch.setattr(datasets, "assess_native_etf_facts", counted)
+    with datasets.open_price_portfolio(roots, name, preview=False) as view:
+        assert personal_view_inputs(view)[2] == binding
+        window = view.for_scoring(start, end)
+        assert window.evidence(**local) == local_id
+        result = window.portfolio_projection(**local)
+        assert result == expected
+        result["observations"][0]["system"]["received_at"] = "mutated"
+        assert window.portfolio_projection(**local) == expected
+        assert len(calls) == 2
+        assert window.can_scope_decisions()
+        with pytest.raises(ValueError):
+            window.for_scoring(start, CUT)
+
+    args = ["etf", "--workspace", str(ws)]
+    flags = ["--dataset", name, "--strategy", "sprout", "--score-start", start, "--score-end", end]
+    assert discovery.main([*args, "preview", *flags]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    reached = []
+
+    def stop(roots, args, plan, package, projection, checkpoint, *, decision_scope=None):
+        assert decision_scope is not None
+        assert projection["observations"] == expected["observations"]
+        with decision_scope() as check:
+            check()
+        reached.append(True)
+        raise etf_research.TrialError("test stop before worker")
+
+    monkeypatch.setattr(etf_research, "_attempt", stop)
+    assert discovery.main([*args, "run", *flags, "--run", "window", "--preview-id", plan["preview_id"]]) == 2
+    assert reached == [True]

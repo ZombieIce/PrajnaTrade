@@ -137,9 +137,24 @@ has no authority to read protected price data.
 Confirmation records only a new source. Use the normal `etf-dataset --name NAME`
 preview and its confirmation with the returned source version, original
 `--warmup 120` and original `--discovery-end` to freeze that independent dataset.
-Earlier Development uses the original authorized daily partitions or original
-member-file ranges, never the shorter parent's frozen columns. Existing source,
-strategy and receipt identities are not rewritten. Formal Validation and Shadow
+Price-only Discovery can use committed columns of the original parent or
+another basket derived directly from it. Data checks the existing freeze
+index, owner, handoff versions, shard and field references. All requested
+members, fields, warmup and scored sessions must fit in one verified layout.
+The target retains its own Build, calendar, coverage, observation hashes,
+capture clocks and current permissions. A narrower selection checks its own
+coverage including halts. A missing earlier session keeps the entire selection
+on its original authorized read path. A conflicting binding, missing selected
+range or damaged committed object stops the read. Discovery never writes a
+layout or prepares a new archive.
+
+Preview and execution admit the target separately. Each storage read keeps
+its live checks. During a detached in-memory price ledger, eligible installed
+strategies without extra dependencies recheck the private origin, target
+source and any independent parent control on every decision, including their
+physical bindings, withdrawal state and expiry. Incomplete controls or prior
+withdrawals retain full checks. Publication rechecks the installation and
+strategy. Old receipts keep their own identities. Formal Validation and Shadow
 remain unavailable through this operation. The engineering candidate has been
 exercised with invented SDK archives; release installation and real archive
 registration require their own verification and permission.
