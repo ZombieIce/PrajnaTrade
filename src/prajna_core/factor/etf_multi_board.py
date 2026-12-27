@@ -13,12 +13,12 @@ from prajna_core.factor.storage import checked_file
 
 _VIEW_KEYS = ("factor", "parameters", "selection", "coverage", "horizons", "version_id", "frozen_id", "receipt_id")
 _VIEW_OPTIONAL = ("evaluation_mode", "factor_namespace", "factor_formula", "factor_display_name",
-                  "factor_version", "history", "signal_rule", "event_policy")
+                  "factor_version", "history", "signal_rule", "event_policy", "score_window")
 _TOKEN = "__PRAJNA_COLLECTION_TOKEN__"
 
 
 
-def render_reports(reports):
+def render_reports(reports, comparisons=()):
     """A single view of immutable owner-local receipts, no data projection."""
     if not reports or len({r["receipt_id"] for r in reports}) != len(reports):
         raise ValueError("Expected distinct saved ETF receipts")
@@ -33,11 +33,14 @@ def render_reports(reports):
     if html.count("DATA_PLACEHOLDER") != 1 or html.count(_TOKEN) != 1:
         raise ValueError("ETF board template is damaged")
     serialized = json.dumps(data, ensure_ascii=False, allow_nan=False).replace("<", chr(92) + "u003c")
-    return html.replace("DATA_PLACEHOLDER", serialized)
+    compared = json.dumps([{"reports": c["reports"], "results": c["results"]}
+                           for c in comparisons], ensure_ascii=False, allow_nan=False).replace("<", chr(92) + "u003c")
+    return html.replace("DATA_PLACEHOLDER", serialized).replace("COMPARISON_PLACEHOLDER", compared)
 
 
 def render(roots, receipts):
-    return render_reports([etf_multi_study.read(roots, Namespace(receipt=key)) for key in receipts])
+    return render_reports([etf_multi_study.read(roots, Namespace(receipt=key)) for key in receipts],
+                          etf_multi_study.list_comparisons(roots, receipts))
 
 
 def checked_page(roots, path, receipts):

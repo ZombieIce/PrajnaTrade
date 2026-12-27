@@ -11,12 +11,13 @@
 <article><h2>收藏与人工评价</h2><p class="muted small">收藏保存当前报告与期限的指针；由本地启动器打开后与研究助手读取同一份收藏。关闭再启动仍能找到原报告和期限；取消不删除报告或人工评价。</p>
 <div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div></div><div class="metric">
 <label for="evaluation">人工评价</label><select id="evaluation"><option value="pending">待研究</option><option value="observing">观察中</option><option value="candidate">合格候选</option><option value="adopted">已采用</option><option value="archived">已归档</option></select><p><label for="reason">理由</label><textarea id="reason" rows="3" maxlength="1000" style="width:100%" placeholder="记录人工判断，非自动打分"></textarea></p><button id="eval-save" onclick="saveEvaluation()">保存评价</button><p id="eval-status" aria-live="polite"></p></div></div><p id="storage-status" class="small muted" aria-live="polite"></p></article>
-<footer id="meta"></footer></main><script id="report" type="application/json">DATA_PLACEHOLDER</script><script>
+<footer id="meta"></footer></main><script id="report" type="application/json">DATA_PLACEHOLDER</script><script id="comparisons" type="application/json">COMPARISON_PLACEHOLDER</script><script>
 const reports=JSON.parse(document.getElementById('report').textContent);
+const comparisons=JSON.parse(document.getElementById('comparisons').textContent);
 let r=reports[0];let horizon=20;let symbols=r.selection.symbols;
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
 const params=x=>Object.entries(x.parameters||{}).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ');
-const label=x=>(x.factor_display_name||x.factor)+(params(x)?' · '+params(x):'')+' · '+x.receipt_id.slice(0,7);
+const label=x=>(x.factor_display_name||x.factor)+(params(x)?' · '+params(x):'')+' · '+x.selection.symbols.join('/')+' · '+(x.score_window?.start||x.coverage[x.selection.symbols[0]].first_session||x.selection.start)+'~'+(x.score_window?.end||x.selection.end)+' · '+x.receipt_id.slice(0,7);
 function definition(x){
  const rule=x.signal_rule;let mode=x.evaluation_mode==='association'?'仅关联诊断，不定义选中或择时':rule?.rule==='above'?'显式阈值 > '+rule.threshold:rule?.rule==='price_breakout'?'突破事件与状态分列':'原回执声明规则';
  return (x.factor_formula?x.factor_formula+' ｜ ':'')+mode;
@@ -27,14 +28,14 @@ E('factor-buttons').innerHTML=reports.map(x=>`<button id="f${x.receipt_id}" styl
 function switchReport(id){
  const found=reports.find(x=>x.receipt_id===id);if(!found)return;r=found;symbols=r.selection.symbols;
  reports.forEach(x=>E('f'+x.receipt_id).setAttribute('aria-pressed',x.receipt_id===id));
- E('period').textContent=label(r)+' ｜ '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 预热 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
+ E('period').textContent=label(r)+' ｜ 计分 '+(r.score_window?.start||r.coverage[symbols[0]].first_session||r.selection.start)+' 至 '+(r.score_window?.end||r.selection.end)+' ｜ 实际读取 '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 信号预热缺口 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
  E('compare-report').innerHTML='<option value="">不对照</option>'+reports.filter(x=>x.receipt_id!==id).map(x=>`<option value="${x.receipt_id}">${esc(label(x))}</option>`).join('');
 
 E('heat').innerHTML=table(['ETF',...r.horizons.map(h=>h.sessions+' 日')],symbols.map(s=>[s,...r.horizons.map(h=>'<button class="'+cls(h.assets[s].timing_minus_hold)+'" onclick="show('+h.sessions+')">'+bp(h.assets[s].timing_minus_hold)+'</button>')]));
 E('buttons').innerHTML=r.horizons.map(h=>'<button style="margin-right:8px" id="h'+h.sessions+'" onclick="show('+h.sessions+')">'+h.sessions+' 日</button>').join('');
 updateCoverage();show(r.horizons.find(x=>x.sessions===20)?.sessions??r.horizons[0].sessions);}
 
-function losses(w){return Object.entries({...w.losses,clipped:w.clipped,pending:w.pending}).filter(([k,v])=>v).map(([k,v])=>({other_asset_unavailable:'其他 ETF 无配对',clipped:'期限超界',pending:'未成熟','signal:warmup':'预热不足','signal:missing':'信号缺失','exit:missing':'退出价缺失'}[k]||k)+': '+v).join('；')||'无'}
+function losses(w){return Object.entries({...w.losses,clipped:w.clipped,pending:w.pending}).filter(([k,v])=>v).map(([k,v])=>({other_asset_unavailable:'其他 ETF 无配对',other_study_or_asset_unavailable:'其他参数或 ETF 无配对',clipped:'期限超界',pending:'未成熟','signal:warmup':'预热不足','signal:missing':'信号缺失','exit:missing':'退出价缺失'}[k]||k)+': '+v).join('；')||'无'}
 function graph(w){
   let q=w.diagnostics.rolling.windows; let x=i=>30+i/Math.max(1,q.length-1)*680,y=v=>110-90*v;
   let line=method=>{let pts=[],part=[];q.forEach((o,i)=>{let v=o[method].value;if(v==null){if(part.length)pts.push(part);part=[]}else part.push(x(i).toFixed(1)+','+y(v).toFixed(1));});if(part.length)pts.push(part);return pts.map(a=>'<polyline points="'+a.join(' ')+'" fill="none" stroke="'+(method==='pearson'?'#126c68':'#b55e37')+'" stroke-width="1.7"/>').join('')};
@@ -51,10 +52,12 @@ if(symbols.every(s=>r.coverage[s].volume_audit))E('coverage').innerHTML+=table([
 E('meta').textContent='原数据版本 '+r.version_id.slice(0,12)+' · 冻结 '+r.frozen_id.slice(0,12)+' · 回执 '+r.receipt_id.slice(0,12)+' · 本页仅加载已保存的研究汇总，不联网。';}
 function compareReports(){
  const other=reports.find(x=>x.receipt_id===E('compare-report').value);
- const a=r.horizons.find(x=>x.sessions===horizon),b=other?.horizons.find(x=>x.sessions===horizon);
+ let a=r.horizons.find(x=>x.sessions===horizon),b=other?.horizons.find(x=>x.sessions===horizon);
+ const saved=other&&comparisons.filter(c=>c.reports.includes(r.receipt_id)&&c.reports.includes(other.receipt_id)).sort((a,b)=>a.reports.length-b.reports.length)[0];
+ if(saved){a=saved.results[r.receipt_id].find(x=>x.sessions===horizon);b=saved.results[other.receipt_id].find(x=>x.sessions===horizon);}
  if(!other||!a||!b){E('comparison').textContent=other?'此期限暂无对照结果。':'选择另一个已保存报告可查看参数和各自样本。';return;}
  const equal=!!a.cohort_id&&a.cohort_id===b.cohort_id&&r.selection.symbols.join()===other.selection.symbols.join();
- const note=equal?'共同配对身份相同。':'不同窗口 / 成员或未证明共同配对，以下仅并列各自统计，不能作为同窗差值或排名。';
+ const note=saved?'已显式计算并保存共同信号日/退出日交集（'+saved.reports.length+'份报告同窗）。'+(a.matched?'':'无共同成熟配对，不能判断。'):equal?'共同配对身份相同。':'不同窗口 / 成员或未证明共同配对，以下仅并列各自统计，不能作为同窗差值或排名。';
  const rows=symbols.filter(s=>b.assets[s]).map(s=>{const x=a.assets[s],y=b.assets[s];return[s,x.matched,y.matched,num(x.diagnostics.full.pearson.value),num(y.diagnostics.full.pearson.value),bp(x.timing_minus_hold),bp(y.timing_minus_hold)]});
  E('comparison').innerHTML='<p>'+esc(label(r))+' vs '+esc(label(other))+' ｜ '+note+'</p>'+table(['ETF','当前配对','对照配对','当前 Pearson','对照 Pearson','当前差(bp)','对照差(bp)'],rows);
 }

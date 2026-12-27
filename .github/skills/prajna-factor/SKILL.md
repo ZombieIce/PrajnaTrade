@@ -134,3 +134,13 @@ from across-factor cohorts; no automatic promotion or trading inference.
 The interactive `etf-multi-board --receipts ... --open-browser` uses the same
 owner-local collection as the CLI. It is an explicit loopback-only session,
 not a service reservation, additional database, or market access route.
+
+For the generic framework, use `research-etf-multi --factor NAME --parameters-list
+JSON --symbols ... --score-start DAY --score-end DAY --preview`, then
+`--execute` only for the authorized existing scope. Use `--compare` explicitly
+for saved common-window comparisons. The ordinary board discovers saved reports
+within a unique frozen source; no manual receipt ID assembly. Use
+`reuse-etf-multi --receipt ID --for-strategy NAME` to pin the selected
+definition, version, parameters and dependency closure; separate native
+Discovery authorization is mandatory. No labels or research grants become
+decision inputs.

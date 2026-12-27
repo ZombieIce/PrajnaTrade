@@ -28,7 +28,7 @@ def test_owner_collection_horizon_persists_after_service_restart(tmp_path):
     selected = {**body, "receipt_id":key}
     page = tmp_path/"test-view.html"
     page.write_text('<script id="report" type="application/json">'+json.dumps(
-        [{k:selected[k] for k in etf_multi_board._VIEW_KEYS}])+'</script><script>'
+        [{k:selected[k] for k in (*etf_multi_board._VIEW_KEYS,*etf_multi_board._VIEW_OPTIONAL) if k in selected}])+'</script><script>'
         'const token="__PRAJNA_COLLECTION_TOKEN__"</script>')
     checked = etf_multi_board.checked_page(roots,page,[key])
     with pytest.raises((ValueError, OSError)):

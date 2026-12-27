@@ -180,7 +180,7 @@ def _volume_audit(projection, decisions, lookback):
 
 
 def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
-            rule=None, events=None, cohort=None, matched_dates=None, association_only=False):
+            rule=None, events=None, cohort=None, matched_dates=None, association_only=False, cohort_loss="other_asset_unavailable"):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
     positive, nonpositive, pairs, unconditional = [], [], [], []
     trend_positive, trend_nonpositive, trend_pairs = [], [], []
@@ -220,7 +220,7 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
                 continue
             dates = (row["session"], decisions[exit_index]["session"])
             if cohort is not None and dates not in cohort:
-                reject(index, "other_asset_unavailable")
+                reject(index, cohort_loss)
                 continue
             if matched_dates is not None:
                 matched_dates.add(dates)

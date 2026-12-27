@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import etf_multi_board, etf_multi_collection, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import etf_multi_board, etf_multi_collection, etf_multi_operator, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -71,6 +71,10 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command == "research-etf-multi":
+        return etf_multi_operator.operate(roots, args)
+    if args.command == "reuse-etf-multi":
+        return etf_multi_study.reuse_in_discovery(roots, args)
     if args.command == "etf-multi-board":
         return etf_multi_board.serve(roots, args)
     if args.command == "etf-multi-collection":
@@ -129,6 +133,28 @@ def main(argv=None):
     collection.add_argument("--evaluation", choices=("pending", "observing", "candidate", "adopted", "archived"))
     collection.add_argument("--reason")
     collection.add_argument("--horizon", type=int)
+    research = commands.add_parser("research-etf-multi", allow_abbrev=False)
+    research.register("action", None, SingleSourceOption)
+    research.add_argument("--workspace")
+    research.add_argument("--factor", required=True)
+    research.add_argument("--scope", choices=("builtin", "workspace"))
+    research.add_argument("--version")
+    research.add_argument("--parameters-list")
+    research.add_argument("--symbols", nargs="+")
+    research.add_argument("--score-start")
+    research.add_argument("--score-end")
+    research.add_argument("--split-threshold", type=float)
+    research.add_argument("--event-spacing", type=int)
+    research.add_argument("--personal-research", action="store_true")
+    research.add_argument("--compare", action="store_true")
+    mode = research.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true")
+    mode.add_argument("--execute", action="store_true")
+    reuse = commands.add_parser("reuse-etf-multi", allow_abbrev=False)
+    reuse.register("action", None, SingleSourceOption)
+    reuse.add_argument("--workspace")
+    reuse.add_argument("--receipt", required=True)
+    reuse.add_argument("--for-strategy", required=True)
     board = commands.add_parser("etf-multi-board", allow_abbrev=False)
     board.register("action", None, SingleSourceOption)
     board.add_argument("--workspace")
@@ -146,6 +172,7 @@ def main(argv=None):
             multi.add_argument("--name", required=True)
             multi.add_argument("--cycle", required=True)
             multi.add_argument("--grants", nargs="+", required=True)
+            multi.add_argument("--compare", action="store_true")
             continue
         for name in ("study", "name", "cycle"):
             multi.add_argument("--" + name, required=True)
@@ -156,6 +183,9 @@ def main(argv=None):
             multi.add_argument("--event-spacing", type=int)
             multi.add_argument("--split-threshold", type=float)
             multi.add_argument("--volume-grant")
+            multi.add_argument("--symbols", nargs="+")
+            multi.add_argument("--score-start")
+            multi.add_argument("--score-end")
         else:
             multi.add_argument("--grant", required=True)
     for action in ("authorize-etf-fit", "study-etf"):
