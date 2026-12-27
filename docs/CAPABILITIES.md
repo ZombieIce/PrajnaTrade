@@ -6,6 +6,8 @@
 
 [当前排期 #218](https://github.com/ZombieIce/PrajnaTrade/issues/218) · [共用数据读取设计](architecture/v2-overview.md#named-etf-data-reuse) · [交付分工 #350](https://github.com/ZombieIce/PrajnaTrade/issues/350)。下文的产品阶段、旧批次和证据编号仅用于识别适用范围。
 
+[Prajna Data 定稿](https://github.com/ZombieIce/PrajnaTrade/issues/414#prajna-data-架构精简定稿) 与 [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) 描述目标。下文仍按已发布入口区分适用范围。可选预览、普通报告快读与授权精简以对应实现和验收为准。
+
 ## 1. 从研究问题选入口
 
 | 我想做什么 | 先用什么 | 当前能走到哪一步 |
@@ -298,3 +300,4 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 | [#393](https://github.com/ZombieIce/PrajnaTrade/issues/393) · 收盘突破及固定波动组 | 原入口复用内置算子、成熟标签、现有 NumPy/SciPy 诊断；突破状态机按旧 #413 规则确认和间隔去重，报告共同窗口、事件损失与重叠，波动预先固定阈值。未扩大真实量价字段权限。 |
 | [#393](https://github.com/ZombieIce/PrajnaTrade/issues/393) · 已存成交量按需研究 | 同一认证日分区按需读取原成交量份数，原价格冻结和窄字段授权双核；原量价表达式、成熟标签、诊断复用，实际覆盖与首窗核算并列。未重复下载、改旧记录、扩到留出。 |
 | [#394](https://github.com/ZombieIce/PrajnaTrade/issues/394) · 通用 ETF 因子框架与用户入口 | 复用原有 #393 算子、现有 Data 及收藏；合成覆盖自由标的/窗口、共同参数样本、表达式和固定交接。按冻结数据分组浏览、收藏选择已有策略，不需内部编号；不读额外市场正文、不授予决策权。真实报告仅只读兼容，#273 尚待用户。 |
+| [#430](https://github.com/ZombieIce/PrajnaTrade/issues/430) · 个人研究数据复用规范 | 核对 Data、Factor、Discovery、Validation 与 Shadow 职责，区分入库、运行与查看报告的工作。仅更新设计和工程规范，命令、许可与安装行为未变。 |

@@ -7,6 +7,9 @@ remaining gap. Reuse existing names and entry points. Every change landing on
 main must update the guide and its log in the same PR, including a scoped
 no-change entry for internal work. Follow [delivery ownership](docs/agents/delivery.md).
 
+For Prajna Data changes, apply the [personal research rules](docs/agents/delivery.md#personal-research-and-data-reuse).
+Check [the agreed target](https://github.com/ZombieIce/PrajnaTrade/issues/414#prajna-data-架构精简定稿) against shipped behavior before adding a preparation or permission step.
+
 ## Agent skills
 
 ### Engineering delivery

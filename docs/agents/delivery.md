@@ -69,6 +69,25 @@ assignments for #346, #350 and #400 ended. Their records are evidence only.
 
 缺项由派工人和接单人用现有证据补齐；只有影响方向、权限或不可逆动作的缺口才暂停对应部分。总工审设计、重复建设与最终用户结果，Dot 负责工程组织、技术选择与交付证据。沿用已有独立评审，不新增审批、会签或固定等待。
 
+## Personal research and Data reuse
+
+Apply [the agreed scope](https://github.com/ZombieIce/PrajnaTrade/issues/414#prajna-data-架构精简定稿) and
+[acceptance criteria](https://github.com/ZombieIce/PrajnaTrade/issues/430)
+within the existing checklist. Record what the researcher can do now and
+which changes still need implementation.
+
+- Reuse existing Data versions, preferences, readers and result stores.
+  Identify the missing fact before adding any storage or asking the user
+  for a new decision. Avoid repeated preparation, technical IDs and
+  artificial time limits within the same effective scope.
+- Separate checks performed at ingestion from live checks at read and commit.
+  Show that changing parameters, members or dates within coverage preserves
+  source limits, protected dates, decision times and reproducibility.
+- Measure direct execution through saved, readable output and process exit,
+  including waits. Report optional preview, opening an existing report and
+  detailed verification separately. Compare equivalent inputs and ledgers.
+  Separate synthetic, real and unverified results.
+
 ## Current delivery: ETF research
 
 Read [#414](https://github.com/ZombieIce/PrajnaTrade/issues/414), the assigned

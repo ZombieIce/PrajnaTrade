@@ -27,7 +27,8 @@ Never open protected rows to verify a different window.
 
 | Consumer | Scope | Reuse and state |
 |---|---|---|
-| Discovery | Frozen Development range | Reuse an admitted projection for the run. A new parameter set gets its own decisions and accounts. |
+| Factor | Selected exploration range, required fields, warmup and mature labels | Share input selection with Discovery. Pin definitions, parameters and dependencies for each result. |
+| Discovery | Open research dates within the selected study | Reuse an admitted projection for the run. A new parameter set gets its own decisions and accounts. |
 | Validation | Original candidate, authorized scoring days and adjacent warmup | Reuse physical selection and execution logic. Inspect and freeze do not open holdout prices. Record usage once and reopen the report without running again. |
 | Shadow B | Independently permitted history and forward days | Bind ordered Data references once. Read the initial window when needed, then advance from committed state and new facts. Keep pending orders and the three ledgers separate from market data. |
 
@@ -37,6 +38,28 @@ share a permission decision, protected observation or mutable strategy state
 between stages. Check current authority, integrity, time and revocation at
 the applicable read and commit boundaries. Existing versions must not require
 a second history publication per account, phase or restart.
+
+### Personal research target
+
+The [agreed Data design](https://github.com/ZombieIce/PrajnaTrade/issues/414#prajna-data-架构精简定稿)
+sets the target for [shared reads](https://github.com/ZombieIce/PrajnaTrade/issues/430).
+Current command requirements stay in the shipped contracts.
+
+- **Ingest or update.** Record static source relationships, quality, coverage,
+  gaps, calendar, partition indexes and digests once. Rebuild affected parts
+  on correction. Keep older layouts readable without rewriting a workspace.
+- **Select.** Match existing preferences and source terms against stage
+  visibility and the requested inputs. Resolve unique matches directly.
+  Explicit in-sample exploration of a new study uses already open dates only.
+  Record observed ranges. Preserve the protective default and all prior holdouts.
+- **Run.** Resolve the named price dataset once per ordinary Discovery run.
+  Preview is optional. Check any supplied plan ID strictly. Keep live object,
+  time, scope and revocation checks. Deterministic expressions reuse the
+  plan without a separate timed grant per parameter set. Models that learn
+  parameters still require a bounded training window.
+- **Read results.** Check ownership, result integrity and current viewing terms
+  against saved records. Separate source verification and recomputation from
+  ordinary display. Viewing consumes no market rows or validation samples.
 
 For the daily route see [mode B](../contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b).
 The general observed Build workflow below retains its own contract.
