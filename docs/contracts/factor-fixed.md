@@ -245,6 +245,45 @@ factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
   or cached grant. Revocation, expiry, changed evidence and mismatches
   block reuse. No Formal Validation, Shadow or #273 acceptance implied.
 
+### Matched momentum and trend comparison (#393)
+
+On the same authorized frozen Development, pin a second built-in
+`etf_trend` study with exactly the momentum study's `days`. For a same-window
+20-day comparison, use the existing commands and add only the comparison
+study to the fit authorization (not to computation):
+
+```bash
+trend=$(factor start --scope builtin --factor etf_trend --parameters '{"days":20}' | get study_id)
+fit=$(factor authorize-etf-fit "${pin[@]}" --research-grant "$research_grant" \
+  --symbol "$symbol" --fit-session "$fit_session" --expires-at "$expiry" \
+  --personal-research --diagnostics --compare-study "$trend" | get grant_id)
+receipt=$(factor study-etf "${pin[@]}" --grant "$fit" | get receipt_id)
+factor study-etf "${pin[@]}" --grant "$fit" --verify "$receipt"
+```
+
+Synthetic fixtures omit `--personal-research`. The second pinned definition
+must be the built-in trend (same lookback); other names, mismatched windows,
+or substituted definitions are rejected before quote payload access. The fit
+pins both definitions, calculation and execution IDs. It uses one authorized
+projection for unadjusted close and suspension status, and no extra field or
+access. A `days` change still requires an independent fit grant.
+Momentum is C(D)/C(D−N)−1; trend is C(D)/mean(C(D−N+1)…C(D))−1.
+The larger causal lookback sets required warmup. A date is included for a
+horizon only if **both** signals are valid and the same close label has matured.
+The shared `matched` and `hold_mean` apply to both signals. `trend` contains
+its own positive/nonpositive counts, conditional means, and zero-cash
+`timing_mean`; `direction_disagreement` counts matched windows with different
+strictly-positive signal classifications. Momentum statistics retain their
+existing keys; neither signal reads labels to set its rule. Missing trend
+signals are counted in `losses` after the primary signal check and before the
+exit-status check, so exclusions are not double counted. Global per-signal
+losses are observational diagnostics only. The paired receipt has a distinct
+schema and both series fingerprints; earlier single-factor schemas and their
+verification remain unchanged. `--diagnostics` uses the existing correlation,
+non-overlap, rolling and moving-block diagnostics for each on that same cohort.
+This compares descriptive raw-price event windows, not cumulative strategy
+returns, executable opens, dividends, or an independent validation.
+
 ### Single-ETF time-series diagnostics
 
 To add diagnostics, explicitly request `--diagnostics` on

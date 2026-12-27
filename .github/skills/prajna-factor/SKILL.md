@@ -60,6 +60,11 @@ on an already authorized frozen Development projection. Use
 Package, download or new split. Report matched 1/5/20-session close
 statistics, warmup, losses and overlap; never describe them as fills
 or account returns. Leave executable opening labels missing.
+For [matched momentum and trend](../../../docs/contracts/factor-fixed.md#matched-momentum-and-trend-comparison-393),
+pin the existing built-in trend with the same `days` and add `--compare-study`
+to the momentum fit authorization. Both share one authorized projection and
+matured cohort; report each timing mean and direction disagreement. The
+paired receipt remains descriptive and uses the same `study-etf --verify`.
 For [time-series diagnostics](../../../docs/contracts/factor-fixed.md#single-etf-time-series-diagnostics),
 authorize separately with `--diagnostics` and a fixed rolling policy.
 Report Pearson/Spearman, usable pairs, non-overlap and block uncertainty;
