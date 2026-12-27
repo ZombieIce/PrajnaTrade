@@ -1,6 +1,7 @@
 """Private descriptive fit from a frozen Development projection, without a strategy."""
 
 from collections import Counter
+from math import isfinite
 from statistics import fmean
 
 from prajna_core.contracts.schema import digest, sha256_text
@@ -10,6 +11,7 @@ from prajna_core.factor import fixed
 from prajna_core.factor.alignment import Cell
 from prajna_core.factor.definitions import BUILTINS
 from prajna_core.factor.etf_diagnostics import describe, diagnostic_policy
+from prajna_core.factor.etf_study_events import event_signals
 from prajna_core.factor.expression import evaluate_projected_closes
 from prajna_core.factor.label_returns import LabelWindow
 from prajna_core.factor.registry import resume_study
@@ -20,7 +22,28 @@ _HORIZONS = (1, 5, 20)
 _FIELDS = ["etf_close", "suspended"]
 
 
-def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnostics=None, compare_study=None):
+def _study_rule(name, threshold, spacing):
+    if name == "etf_volatility":
+        if threshold is None or not isfinite(threshold) or threshold < 0:
+            raise ValueError("Volatility requires a finite nonnegative predeclared split threshold")
+        if spacing is not None:
+            raise ValueError("Event spacing requires the pinned ETF breakout study")
+        return {"signal_rule": {"rule": "above", "threshold": threshold}}
+    if threshold is not None:
+        raise ValueError("A split threshold is supported only for volatility")
+    if name == "etf_breakout":
+        spacing = 5 if spacing is None else spacing
+        if type(spacing) is not int or not 1 <= spacing <= 252:
+            raise ValueError("Expected 1..252 sessions for minimum ETF event spacing")
+        return {"signal_rule": {"rule": "price_breakout"},
+                "event_policy": {"min_spacing_sessions": spacing, "trigger": "observed_false_to_true_with_no_gap"}}
+    if spacing is not None:
+        raise ValueError("Event spacing requires the pinned ETF breakout study")
+    return {}
+
+
+def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnostics=None, compare_study=None,
+          threshold=None, spacing=None):
     meta = view.metadata
     selected, days = meta["selection"], meta["dev_calendar"]
     if (meta["purpose"] != "historical_discovery" or meta["clock"] != observed_signal_clock()
@@ -30,13 +53,17 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
         raise ValueError("Expected a single authorized ETF and a historical Development fit session")
     study = resume_study(roots, args.study)
     resolved = study["resolution"]
-    if (resolved["namespace"] != "builtin" or resolved["factor"] != "etf_momentum"
-            or resolved["version"] != digest(BUILTINS["etf_momentum"])):
-        raise ValueError("Expected the pinned built-in etf_momentum study")
+    name = resolved["factor"]
+    if (resolved["namespace"] != "builtin" or name not in {"etf_momentum", "etf_breakout", "etf_volatility"}
+            or resolved["version"] != digest(BUILTINS[name])):
+        raise ValueError("Expected a pinned built-in close-only ETF study")
+    rule = _study_rule(name, threshold, spacing)
     _, history, execution = fixed.calculation_plan(roots, study, None)
     companion = None
     paired = {}
     if compare_study is not None:
+        if name != "etf_momentum":
+            raise ValueError("Only the pinned momentum study accepts a trend comparison")
         trend = resume_study(roots, compare_study)
         companion = trend["resolution"]
         if (companion["namespace"] != "builtin" or companion["factor"] != "etf_trend"
@@ -50,10 +77,10 @@ def _plan(roots, args, view, *, research, symbol, end, expiry, personal, diagnos
     warmup = meta["warmup"][-(history - 1):]
     selection = {"symbols": [symbol], "fields": _FIELDS, "start": warmup[0] if warmup else days[0], "end": end}
     versioned = {} if diagnostics is None else {"diagnostics_policy": diagnostics}
+    family = "etf-momentum-trend" if companion is not None else name.replace("_", "-")
     return {
-        "scope": "fixed_etf_discovery", "schema": ("etf-momentum-trend-fit-v2" if diagnostics else "etf-momentum-trend-fit-v1")
-        if companion is not None else ("etf-momentum-fit-v2" if diagnostics else "etf-momentum-fit-v1"),
-        "purpose": "descriptive_close_fit", **versioned, **paired,
+        "scope": "fixed_etf_discovery", "schema": f"{family}-fit-v{2 if diagnostics else 1}",
+        "purpose": "descriptive_close_fit", **versioned, **paired, **rule,
         "decision_input": False, "decision_ready": False,
         "formal_validation_eligible": False, "shadow_eligible": False, "price_basis": "unadjusted",
         "workspace_ref": owner_workspace_reference(roots), "research_grant": research, "expires_at": expiry,
@@ -80,7 +107,8 @@ def authorize(roots, args):
     with _access(roots, args, args.research_grant, args.expires_at, args.personal_research) as view:
         grant, _, _ = _plan(roots, args, view, research=args.research_grant, symbol=args.symbol,
                          end=args.fit_session, expiry=args.expires_at, personal=args.personal_research,
-                         diagnostics=diagnostics, compare_study=args.compare_study)
+                         diagnostics=diagnostics, compare_study=args.compare_study,
+                         threshold=args.split_threshold, spacing=args.event_spacing)
         key = fixed.record(roots, "etf_fits", grant, checkpoint=view.checkpoint)
         return {**grant, "grant_id": key, "status": "authorized"}
 
@@ -112,38 +140,50 @@ def _series(projection, resolved, companion=None):
     return decisions[start:], cells[start:], status[start:], paired
 
 
-def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None):
+def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
+            rule=None, events=None):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
     positive, nonpositive, pairs = [], [], []
     trend_positive, trend_nonpositive, trend_pairs = [], [], []
     disagreement = 0
-    losses = Counter()
-    last = None
-    overlapping = 0
+    losses, event_losses = Counter(), Counter()
+    event_values = []
+    last = event_last = None
+    overlapping = event_overlapping = 0
+
+    def reject(index, reason):
+        losses[reason] += 1
+        if events is not None and index in events:
+            event_losses[reason] += 1
     for index, row in enumerate(decisions):
         exit_index = index + horizon
         if exit_index >= total:
-            losses["clipped"] += 1
+            reject(index, "clipped")
         elif exit_index >= len(decisions):
-            losses["pending"] += 1
+            reject(index, "pending")
         elif row["reason"]:
-            losses["signal:" + row["reason"]] += 1
+            reject(index, "signal:" + row["reason"])
         elif companion is not None and companion[index]["reason"]:
-            losses["trend:" + companion[index]["reason"]] += 1
+            reject(index, "trend:" + companion[index]["reason"])
         elif status[exit_index] != "observed":
-            losses["exit:" + status[exit_index]] += 1
+            reject(index, "exit:" + status[exit_index])
         else:
             # Same statistical close path as labels: no opening-status inference.
             window = LabelWindow(cells[index], cells[exit_index], "tradable", "tradable")
             outcome = window.measure({"metrics": ["raw"]}, [], None, None)["raw"]
             if outcome["reason"]:
-                losses[outcome["reason"]] += 1
+                reject(index, outcome["reason"])
                 continue
             if not available_by(outcome["mature_at"], fit_at):
-                losses["pending"] += 1
+                reject(index, "pending")
                 continue
-            sample = positive if row["value"] > 0 else nonpositive
-            sample.append(outcome["value"])
+            selected = (row["value"] is True if rule and rule["rule"] == "price_breakout"
+                        else row["value"] > (rule["threshold"] if rule else 0))
+            (positive if selected else nonpositive).append(outcome["value"])
+            if events is not None and index in events:
+                event_values.append(outcome["value"])
+                event_overlapping += int(event_last is not None and index < event_last)
+                event_last = exit_index
             if diagnostics is not None:
                 pairs.append((index, row["value"], outcome["value"]))
             if companion is not None:
@@ -169,13 +209,23 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
                                         diagnostics)} if diagnostics is not None else {}),
         },
     }
+    hold = fmean(positive + nonpositive) if matched else None
+    yes, no = ("selected", "other") if rule else ("positive", "nonpositive")
+    groups = {yes: len(positive), no: len(nonpositive),
+              f"{yes}_mean": fmean(positive) if positive else None,
+              f"{no}_mean": fmean(nonpositive) if nonpositive else None}
+    event_report = {}
+    if events is not None:
+        average = fmean(event_values) if event_values else None
+        event_report = {"price_events": {"paired": len(event_values), "mean": average,
+                                        "always_hold_mean": hold, "overlapping": event_overlapping,
+                                        "losses": dict(event_losses),
+                                        "event_minus_always_hold": average - hold if event_values else None}}
     return {
-        **study, **paired,
+        **study, **paired, **event_report,
         "kind": "statistical", "path": "close_close",
-        "sessions": horizon, "matched": matched, "positive": len(positive), "nonpositive": len(nonpositive),
-        "positive_mean": fmean(positive) if positive else None,
-        "nonpositive_mean": fmean(nonpositive) if nonpositive else None,
-        "hold_mean": fmean(positive + nonpositive) if matched else None,
+        "sessions": horizon, "matched": matched, **groups,
+        "hold_mean": hold,
         "timing_mean": fmean(positive + [0.0] * len(nonpositive)) if matched else None,
         "overlapping": overlapping, "pending": losses.pop("pending", 0), "clipped": losses.pop("clipped", 0),
         "losses": dict(losses),
@@ -191,13 +241,16 @@ def evaluate(roots, args):
         raise ValueError("ETF fit authorization mismatch")
     research, expiry, personal = saved["research_grant"], saved["expires_at"], saved["data_kind"] == "real"
     diagnostics = None
-    if saved["schema"] in ("etf-momentum-fit-v2", "etf-momentum-trend-fit-v2"):
+    if saved["schema"] in ("etf-momentum-fit-v2", "etf-momentum-trend-fit-v2",
+                            "etf-breakout-fit-v2", "etf-volatility-fit-v2"):
         policy = saved["diagnostics_policy"]
         diagnostics = diagnostic_policy(policy["rolling_sessions"], policy["rolling_min_pairs"])
     with _access(roots, args, research, expiry, personal) as view:
         grant, resolved, companion = _plan(roots, args, view, research=research, symbol=saved["symbol"],
                                 end=saved["fit_session"], expiry=expiry, personal=personal, diagnostics=diagnostics,
-                                            compare_study=saved.get("paired_study", {}).get("study_id"))
+                                            compare_study=saved.get("paired_study", {}).get("study_id"),
+                                            threshold=saved.get("signal_rule", {}).get("threshold"),
+                                            spacing=saved.get("event_policy", {}).get("min_spacing_sessions"))
         if digest(grant) != args.grant:
             raise ValueError("ETF fit authorization no longer matches this projection")
         projection = view.observations(**grant["selection"])
@@ -205,7 +258,12 @@ def evaluate(roots, args):
         total = len(view.metadata["dev_calendar"])
         fit_at = package_instant(grant["fit_at"], "fit_at")
         lookback = grant["parameters"]["days"]
-        horizons = [_window(h, decisions, cells, status, total, fit_at, diagnostics, lookback, trend) for h in _HORIZONS]
+        rule = grant.get("signal_rule")
+        events, ignores = None, {}
+        if "event_policy" in grant:
+            events, ignores = event_signals(decisions, grant["event_policy"]["min_spacing_sessions"])
+        horizons = [_window(h, decisions, cells, status, total, fit_at, diagnostics, lookback, trend,
+                            rule=rule, events=events) for h in _HORIZONS]
         result = {
             **grant, "schema": grant["schema"].replace("-fit-", "-report-"),
             "grant_id": args.grant,
@@ -218,8 +276,11 @@ def evaluate(roots, args):
             **({"trend_series_id": digest(trend),
                 "trend_signal_losses": dict(Counter(r["reason"] for r in trend if r["reason"]))}
                if trend is not None else {}),
+            **({"price_event_signals": {"selected_on_decision_axis": len(events), "ignored": ignores}}
+               if events is not None else {}),
             "comparison": ("matched_close_windows: positive_momentum_and_trend_each_else_cash_zero_vs_always_hold"
-                           if trend is not None else "matched_close_windows: positive_momentum_else_cash_zero_vs_always_hold"),
+                           if trend is not None else "matched_close_windows: selected_signal_else_cash_zero_vs_always_hold"
+                           if rule else "matched_close_windows: positive_momentum_else_cash_zero_vs_always_hold"),
             "limitations": ["descriptive_only", "overlapping_windows_not_independent", "not_executable",
                             "no_costs_or_dividends", "not_proof_of_original_release_or_significance"],
             "horizons": horizons,

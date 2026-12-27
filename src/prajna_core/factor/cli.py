@@ -119,6 +119,8 @@ def main(argv=None):
             for name in ("research-grant", "symbol", "fit-session", "expires-at"):
                 etf.add_argument("--" + name, required=True)
             etf.add_argument("--compare-study", help="Pinned built-in etf_trend study at the same days")
+            etf.add_argument("--event-spacing", type=int, help="Minimum spacing between confirmed breakout events")
+            etf.add_argument("--split-threshold", type=float, help="Predeclared volatility threshold as a daily ratio")
             etf.add_argument("--diagnostics", action="store_true",
                              help="Bind private single-ETF time-series diagnostics to this fit")
             etf.add_argument("--rolling-sessions", type=int)
