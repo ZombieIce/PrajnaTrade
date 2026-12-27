@@ -5,7 +5,7 @@ import json
 
 from prajna_core.data.calendar_preview import unique_sample_keys
 from prajna_core.data.cli import SingleSourceOption
-from prajna_core.factor import etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
+from prajna_core.factor import etf_multi_collection, etf_multi_study, etf_study, fixed, fixed_fit, native_fit, native_fixed
 from prajna_core.factor.alignment import align_sample
 from prajna_core.factor.expression import expression_preview, preview_coverage
 from prajna_core.factor.labels import label_preview
@@ -71,6 +71,8 @@ def _run(args):
     if args.command == "labels":
         return label_preview(_object(args.request))
     roots = resolve_workspace(args.workspace)
+    if args.command == "etf-multi-collection":
+        return etf_multi_collection.operate(roots, args)
     if args.command == "authorize-etf-multi-fit":
         return etf_multi_study.authorize(roots, args)
     if args.command == "study-etf-multi":
@@ -117,6 +119,13 @@ def _run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="prajna-factor")
     commands = parser.add_subparsers(dest="command", required=True)
+    collection = commands.add_parser("etf-multi-collection", allow_abbrev=False)
+    collection.register("action", None, SingleSourceOption)
+    collection.add_argument("--workspace")
+    collection.add_argument("--collection-action", choices=("list", "save", "remove", "rate"), required=True)
+    collection.add_argument("--receipt")
+    collection.add_argument("--evaluation", choices=("pending", "observing", "candidate", "adopted", "archived"))
+    collection.add_argument("--reason")
     for action in ("authorize-etf-multi-fit", "study-etf-multi", "study-etf-multi-batch", "read-etf-multi"):
         multi = commands.add_parser(action, allow_abbrev=False)
         multi.register("action", None, SingleSourceOption)
@@ -137,6 +146,7 @@ def main(argv=None):
             multi.add_argument("--personal-research", action="store_true")
             multi.add_argument("--event-spacing", type=int)
             multi.add_argument("--split-threshold", type=float)
+            multi.add_argument("--volume-grant")
         else:
             multi.add_argument("--grant", required=True)
     for action in ("authorize-etf-fit", "study-etf"):

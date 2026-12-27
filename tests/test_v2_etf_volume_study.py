@@ -122,6 +122,18 @@ def test_mock_personal_volume_reuses_partition_without_altering_price_cut(daily_
     assert audit["first_complete_window"]["denominator_units"] == 203
     assert audit["first_complete_window"]["expression_ratio"] == 0
     assert factor(*run, "--verify", result["receipt_id"]) == result
+    narrow = grant(price_fields, SESSIONS[8])
+    with no_payload(monkeypatch):
+        multi = factor("authorize-etf-multi-fit", *req, "--research-grant", narrow,
+                       "--volume-grant", volume, "--personal-research",
+                       "--expires-at", "2089-01-01T00:00:00Z")
+    seen.clear()
+    multi_report = factor("study-etf-multi", *req, "--grant", multi["grant_id"])
+    assert len(seen) == 18
+    assert multi_report["coverage"]["513300"]["volume_audit"] == audit
+    assert multi_report["horizons"][0]["assets"]["513300"]["hold_mean"] == result["horizons"][0]["hold_mean"]
+    with no_payload(monkeypatch):
+        assert factor("read-etf-multi", "--receipt", multi_report["receipt_id"]) == multi_report
     second_volume = grant(fields, SESSIONS[8])
     second_fit = authorize(factor, (*req, "--personal-research"), second_volume, end=SESSIONS[8])
     data("revoke-etf-research", "--research-grant", volume)

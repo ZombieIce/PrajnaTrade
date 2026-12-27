@@ -129,6 +129,16 @@ def test_narrow_current_grant_reuses_immutable_dev_cycle_only(tmp_path, capsys, 
     with no_payload(monkeypatch):
         for row in batch["reports"]:
             assert factor("read-etf-multi", "--receipt", row["receipt_id"]) == row
+    with no_payload(monkeypatch):
+        def collection(action, *opts):
+            return factor("etf-multi-collection", "--collection-action", action, *opts)
+        selected = ("--receipt", report["receipt_id"])
+        assert collection("save", *selected)["entry"]["favorite"]
+        assert collection("rate", *selected, "--evaluation", "observing", "--reason", "Manual review")["entry"]["favorite"]
+        assert collection("list")["entries"][0]["evaluation"] == "observing"
+        assert not collection("remove", *selected)["entry"]["favorite"]
+        assert collection("list")["entries"][0]["evaluation"] == "observing"
+        assert factor("read-etf-multi", "--receipt", report["receipt_id"]) == report
     invoke("revoke-etf-research", "--research-grant", old)
     with no_payload(monkeypatch), pytest.raises(ValueError):
         with view(current):

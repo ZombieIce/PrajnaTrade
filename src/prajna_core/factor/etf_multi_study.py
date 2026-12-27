@@ -55,16 +55,20 @@ def _binding(roots, args, view, research, expiry, personal):
     factor = definition["factor"]
     if (meta["data_kind"] != ("real" if personal else "synthetic")
             or meta["clock"] != observed_signal_clock()
-            or definition["namespace"] != "builtin" or factor not in {"etf_momentum", "etf_trend", "etf_breakout", "etf_volatility"}
+            or definition["namespace"] != "builtin" or factor not in {"etf_momentum", "etf_trend", "etf_breakout", "etf_volatility", "etf_price_volume"}
             or definition["version"] != digest(BUILTINS[factor])):
         raise ValueError("Expected a pinned close-only ETF study on the authorized Development axis")
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     selection = meta["selection"]
     if set(inputs) | {"suspended"} != set(selection["fields"]):
         raise ValueError("ETF factor fields differ from the narrow grant")
+    volume_grant = getattr(args, "volume_grant", None)
+    if bool(volume_grant) != (factor == "etf_price_volume"):
+        raise ValueError("Volume studies require the independent current stored-volume grant")
     rule = _study_rule(factor, getattr(args, "split_threshold", None), getattr(args, "event_spacing", None))
     return {
         **rule,
+        **({"volume_grant": volume_grant} if volume_grant else {}),
         "schema": "etf-multi-fit-v1", "scope": "fixed_etf_discovery",
         "workspace_ref": owner_workspace_reference(roots), "study_id": args.study,
         "name": args.name, "cycle_id": args.cycle, "research_grant": research,
@@ -81,12 +85,19 @@ def _binding(roots, args, view, research, expiry, personal):
     }, definition
 
 
-def _access(roots, args, research, expiry, personal):
+def _access(roots, args, research, expiry, personal, volume_grant=None):
     from prajna_core.data.daily_package import package_instant
     from prajna_core.data.etf_research_cycles import narrow_native_etf_discovery
     from prajna_core.factor import fixed
 
     fixed.live(expiry)
+    if volume_grant is not None:
+        if not personal:
+            raise ValueError("Stored ETF volume grant requires explicit personal research")
+        from prajna_core.data.etf_volume_projection import narrow_native_etf_volume_discovery
+
+        return narrow_native_etf_volume_discovery(roots, args.name, args.cycle, research, volume_grant,
+                                                  consumer_deadline=package_instant(expiry, "expires_at"))
     return narrow_native_etf_discovery(roots, args.name, args.cycle, research,
                                        consumer_deadline=package_instant(expiry, "expires_at"),
                                        allow_real_prices=personal)
@@ -95,7 +106,7 @@ def _access(roots, args, research, expiry, personal):
 def authorize(roots, args):
     from prajna_core.factor import fixed
 
-    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research) as view:
+    with _access(roots, args, args.research_grant, args.expires_at, args.personal_research, args.volume_grant) as view:
         binding, _ = _binding(roots, args, view, args.research_grant, args.expires_at, args.personal_research)
         return {**binding, "status": "authorized",
                 "grant_id": fixed.record(roots, "etf_multi_fits", binding, checkpoint=view.checkpoint)}
@@ -105,7 +116,7 @@ def _calculate_report(binding, definition, projection, key):
     from collections import Counter
 
     from prajna_core.data.daily_package import package_instant
-    from prajna_core.factor.etf_study import _series
+    from prajna_core.factor.etf_study import _series, _volume_audit
     from prajna_core.factor.etf_study_events import event_signals
 
     series, coverage, event_map = {}, {}, {}
@@ -123,6 +134,8 @@ def _calculate_report(binding, definition, projection, key):
             "field_rows": dict(Counter(r["field"] for r in local["observations"])),
             "signal_series_id": digest(decisions),
         }
+        if binding["factor"] == "etf_price_volume":
+            coverage[symbol]["volume_audit"] = _volume_audit(local, decisions, binding["parameters"]["days"])
         if "event_policy" in binding:
             events, ignored = event_signals(decisions, binding["event_policy"]["min_spacing_sessions"])
             event_map[symbol] = events
@@ -150,17 +163,18 @@ def _evaluate_many(roots, args, keys):
         fixed.check_workspace(roots, bound)
         if (args.name, args.cycle) != (bound["name"], bound["cycle_id"]):
             raise ValueError("ETF multi-fit authorization mismatch")
-    if any(any(item[k] != saved[0][k] for k in ("research_grant", "expires_at", "data_kind", "selection"))
+    if any(any(item.get(k) != saved[0].get(k) for k in ("research_grant", "expires_at", "data_kind", "selection", "volume_grant"))
            for item in saved):
         raise ValueError("ETF batch requires identical live projection authorization")
     research, expiry, personal = saved[0]["research_grant"], saved[0]["expires_at"], saved[0]["data_kind"] == "real"
-    with _access(roots, args, research, expiry, personal) as view:
+    with _access(roots, args, research, expiry, personal, saved[0].get("volume_grant")) as view:
         plans = []
         for key, bound in zip(keys, saved, strict=True):
             request = Namespace(study=bound["study_id"], name=args.name, cycle=args.cycle,
                                 split_threshold=bound.get("signal_rule", {}).get("threshold")
                                 if bound["factor"] == "etf_volatility" else None,
-                                event_spacing=bound.get("event_policy", {}).get("min_spacing_sessions"))
+                                event_spacing=bound.get("event_policy", {}).get("min_spacing_sessions"),
+                                volume_grant=bound.get("volume_grant"))
             binding, definition = _binding(roots, request, view, research, expiry, personal)
             if digest(binding) != key:
                 raise ValueError("ETF multi-fit authorization changed")
