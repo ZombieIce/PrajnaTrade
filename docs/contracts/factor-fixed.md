@@ -436,3 +436,43 @@ not a significance or trading decision. Reproducibility uses the stored
 policy and the same installed, locked toolchain and frozen projection.
 `study-etf --verify` independently recomputes before comparing the sealed
 receipt. Neither diagnostics nor verification grants additional data rights.
+
+## Multi-ETF descriptive cohorts (#394)
+
+Use an independently issued, live historical close/status research grant over
+exactly the original same-owner frozen Development calendar (including its
+original warmup, if any). The original cycle, Build, historical grant and
+projection reference are immutable provenance; an expired grant is never a
+current read credential, and a revoked grant fails. The narrow reader validates
+the original version, source, calendar, projection fingerprint and protection
+before reading the live scope. The original Development metadata may be
+reverified; only the current narrow fields and dates are materialized.
+
+Pin a built-in study using `start`. Authorize with `authorize-etf-multi-fit
+--study ID --name CYCLE_NAME --cycle CYCLE_ID --research-grant PRICE_GRANT
+--expires-at TIME --personal-research`. For breakout and volatility, bind
+`--event-spacing 5` or `--split-threshold 0.005`, respectively. Volume needs an
+independent live `--volume-grant` for the same original basket, dates and source,
+with close/volume/status; each actual volume partition must authenticate exactly
+one member. The existing single-symbol volume path remains unchanged.
+
+`study-etf-multi --study ID --name CYCLE_NAME --cycle CYCLE_ID --grant FIT_ID`
+computes a descriptive receipt; `study-etf-multi-batch --name CYCLE_NAME
+--cycle CYCLE_ID --grants FIT_ID ...` shares a single read when all live scope
+identities and expirations agree. It does not rerun existing saved receipts to
+display them. Each factor and horizon intersects exact (signal, exit) dates
+across the selected members, keeping original slots, maturity and losses. Each
+ETF has its own unconditional close-close baseline. Breakout confirmed events
+and ordinary breakout states are separate. The fixed volatility threshold may
+yield an empty high or low group; counts are zero but means are null. Correlation
+is per-ETF time series, never cross-sectional IC or an executable backtest.
+Different factors or lookbacks may have different cohorts.
+
+`read-etf-multi --receipt REPORT_ID` verifies the stored owner-local receipt and
+returns the same descriptive output without price reads or recalculation.
+This read-only replay is not independent recomputation. Use
+`etf-multi-collection --collection-action save|remove|list|rate` (mutations
+take `--receipt REPORT_ID`; rate also takes `--evaluation pending|observing|
+candidate|adopted|archived --reason TEXT`). Collection and manual evaluation
+are separate, and removal never deletes the receipt or evaluation. These commands
+provide no eligibility for Validation, Shadow or trade decisions.

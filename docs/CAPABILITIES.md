@@ -186,6 +186,8 @@ M1③ 的安装定位、回执复读和外部 Python 策略已做**合成工程�
 
 这是单标的时间序列诊断。它不提供账户净值、开盘可成交证明或股票截面 ICIR。更多因子族、真实成交量补证、跨资产截面报告与全套增量缓存应分别按已合入证据更新。
 
+- **多 ETF 独立描述性对照（#394）**：固定同一原开发期和当前窄授权，按每因子每期限精确交集比较三只 ETF；共享读取、私有结果复读和收藏/人工评价。参见[契约](contracts/factor-fixed.md#multi-etf-descriptive-cohorts-394)。只给原价描述性诊断，不建立账户业绩或实盘资格。旧单标的报告保持独立。
+
 ## 7. 验证、跟踪与复盘
 
 **命名 ETF 首版跟踪选用日线延迟 B。** [#460](https://github.com/ZombieIce/PrajnaTrade/pull/460) 已合入同版合成演练。先核对 [B 的独立账户与时钟](contracts/named-real-forward-data.md#delayed-daily-simulation-mode-b)。数据更新归 Prajna Data，Shadow 只消费已发布数据。下表的通用观测 Build、原时点 A 和命名 B 各有范围。A 的 09:30、15:31 及 18:00 日检不作为 B 的触发条件。真实来源、全窗按版复用、真实验证、准入、账户、调度与实际新增日仍须分别核证。

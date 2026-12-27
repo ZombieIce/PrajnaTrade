@@ -123,3 +123,11 @@ issues a grant; `evaluate-fixed` returns the computed value or missing
 reason. Keep the original context, expiry and L3 **仅探索** ceiling.
 Training proxies need separate registered synthetic opening evidence,
 `authorize-fit` and `fit-fixed`. Never use their results as decision fields.
+
+For [multi-ETF descriptive cohorts](../../../docs/contracts/factor-fixed.md#multi-etf-descriptive-cohorts-394),
+use the exact frozen Development bounds and independently live narrow close/status
+grant, not an expired broad grant. Pin and authorize each factor, use
+`study-etf-multi-batch` for shared identical projections, `read-etf-multi` for
+zero-price-read saved receipt access, and `etf-multi-collection` for reversible
+favorites and explicit manual evaluation. Distinguish same-horizon intersections
+from across-factor cohorts; no automatic promotion or trading inference.
