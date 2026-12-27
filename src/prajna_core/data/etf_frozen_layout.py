@@ -85,11 +85,15 @@ def shared_columns(data, candidates, target, selection, days, checkpoint):
     """Resolve only direct, committed references in the already authenticated cycle index."""
     parent = candidates[0]
     lake = market_lake(data)
-    for row in candidates:
+    # Prefer the longest continuous suffix. A tie keeps the direct parent first.
+    start = min(days)
+    for row in sorted(candidates, key=lambda r: max(start, r["warmup"][0])):
+        first = row["warmup"][0]
         recorded = row["projection_reference"]["selection"]
         if (not set(selection["symbols"]) <= set(recorded["symbols"])
                 or not set(selection["fields"]) <= set(recorded["fields"])
-                or not days <= set(row["warmup"] + row["development"])):
+                or first > selection["end"]
+                or not {d for d in days if d >= first} <= set(row["warmup"] + row["development"])):
             continue
         checkpoint()
         if _reference(lake, row, "etf_frozen_commits") is None:

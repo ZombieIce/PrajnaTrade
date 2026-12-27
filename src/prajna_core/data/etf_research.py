@@ -362,11 +362,14 @@ def _run(roots, args, view, meta, selection, binding, plan, package):
     if "dividend_evidence" in plan:
         projection["dividend_evidence"] = evidence
     view.checkpoint()
-    scoped = ("dataset_id" in binding and plan.get("data_layout") in {"frozen_columns", "member_file", "daily_partitions"}
+    scoped = ("dataset_id" in binding and plan.get("data_layout") in {
+                  "frozen_columns", "member_file", "daily_partitions",
+                  "member_file+frozen_columns", "daily_partitions+frozen_columns",
+              }
               and "dividend_evidence" not in plan
               and not plan.get("requested_validation_evidence") and not args.template
               and "requirements.txt" not in package.sources and view.can_scope_decisions()
-              and (plan["data_layout"] != "frozen_columns" or bool(view.layout_proof())))
+              and ("frozen_columns" not in plan["data_layout"] or bool(view.layout_proof())))
     if scoped:
         attempt = _attempt(roots, args, plan, package, projection, view.decision_checkpoint,
                            decision_scope=view.decision_scope)

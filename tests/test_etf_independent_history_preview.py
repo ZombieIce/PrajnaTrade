@@ -39,7 +39,8 @@ def _fixture_days():
 
 
 @contextmanager
-def _scoped_projection_reads(data, parent_version, symbol, selected_days, compact, monkeypatch, *, frozen=None):
+def _scoped_projection_reads(data, parent_version, symbol, selected_days, compact, monkeypatch, *,
+                             frozen=None, earlier=()):
     release = read_pack_receipt(data, parent_version)
     lake = data / "market_data"
     partitions = set()
@@ -48,17 +49,20 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
         header = read_daily_version_header(data, version)
         if any(code[3:] == symbol for code in header["acquisition"]["plan"]["codes"]):
             partitions.update(part["sha256"] for part in header["partitions"]
-                              if part["table"] == "daily" and part["date"] in selected_days)
-    for pin in (frozen or release.get("member_indexes", {})).values():
+                              if part["table"] == "daily" and part["date"] in (earlier or selected_days))
+    pins = dict.fromkeys((frozen or release.get("member_indexes", {})).values(), selected_days)
+    if earlier and compact:
+        pins.update(dict.fromkeys(release["member_indexes"].values(), earlier))
+    for pin, allowed_days in pins.items():
         index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
         path = lake / "etf_members" / index["file"][:2] / (index["file"] + ".parquet")
         info = path.stat()
         spans = {(index["footer"], index["size"])} if index["symbol"] == symbol else set()
         if index["symbol"] == symbol:
             spans.update(tuple(index["locations"][day][field][:2])
-                         for day in selected_days for field in ("close", "available_at"))
+                         for day in allowed_days for field in ("close", "available_at"))
         members[info.st_dev, info.st_ino] = sorted(spans)
-    read = {"partitions": set(), "member": 0}
+    read = {"partitions": set(), "member": 0, "files": set()}
     original_open, original_pread = Path.open, os.pread
 
     def guard_open(path, *args, **kwargs):
@@ -84,12 +88,36 @@ def _scoped_projection_reads(data, parent_version, symbol, selected_days, compac
                     break
             assert position == end, "unexpected original member bytes"
             read["member"] += 1
+            read["files"].add((stat.st_dev, stat.st_ino))
         return original_pread(fd, size, offset)
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", guard_open)
         patch.setattr(os, "pread", guard_pread)
         yield read, partitions
+
+
+def _check_earlier_prefix(roots, parent, view, days, monkeypatch):
+    """Check one price column on both sides of the actual frozen file boundary."""
+    selection = dict(symbols=["510880"], fields=["etf_close"], start=days[6], end=days[7])
+    pins = dict(view._layout.indexes)
+    with _scoped_projection_reads(roots.data, parent, "510880", {days[7]}, True, monkeypatch,
+                                  frozen=pins, earlier={days[6]}) as (reads, _):
+        expected = view.portfolio_projection(expected_layout="member_file+frozen_columns", **selection)
+        assert len(reads["files"]) == 2 and not reads["partitions"]
+        assert view.member_observations(**selection) == expected["observations"]
+    assert [row["session"] for row in expected["observations"]] == days[6:8]
+    # Exercise the same admitted daily archive as a pre-member publication.
+    with monkeypatch.context() as patch:
+        patch.setattr(etf_personal_dataset, "_independent_original_pins", lambda *_: None)
+        with _scoped_projection_reads(roots.data, parent, "510880", {days[7]}, False, monkeypatch,
+                                      frozen=pins, earlier={days[6]}) as (reads, allowed):
+            assert view.portfolio_layout() == "daily_partitions+frozen_columns"
+            with pytest.raises(ValueError, match="layout changed"):
+                view.portfolio_projection(expected_layout="member_file+frozen_columns", **selection)
+            assert not reads["files"] and not reads["partitions"]
+            assert view.portfolio_projection(**selection) == expected
+            assert len(reads["files"]) == 1 and reads["partitions"] == allowed and len(allowed) == 1
 
 
 @pytest.mark.parametrize("compact", [False, True], ids=("dated", "member"))
@@ -304,7 +332,9 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
         target = data_report(workspace, capsys, *options, "--confirm", plan["preview_id"])
         provider = organize_for_reader(roots, five, monkeypatch, "five-register", first, end)
         with etf_personal_dataset.open_price_portfolio(roots, "four-new", preview=False) as view:
-            assert view.portfolio_layout() == "member_file"  # Earlier warmup outside both shorter freezes.
+            assert view.portfolio_layout() == "member_file+frozen_columns"
+            _check_earlier_prefix(roots, parent, view, days, monkeypatch)
+
             def changed_receipt(data, version):
                 other = read_pack_receipt(data, version)
                 other["plan"]["date_view"]["parents"] = ["f" * 64]
@@ -341,6 +371,8 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
             moved = tmp_path / "missing-link"
             link.rename(moved)
             try:
+                with pytest.raises(ValueError), no_payload(monkeypatch):
+                    view.portfolio_projection()
                 with pytest.raises(ValueError), no_payload(monkeypatch):
                     scoped.portfolio_projection()
             finally:

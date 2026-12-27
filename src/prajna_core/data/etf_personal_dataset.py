@@ -1193,7 +1193,7 @@ class PersonalDatasetView:
     def _with_shared_columns(self):
         from prajna_core.data.etf_frozen_layout import shared_columns
 
-        if self._layout is not None or not self._column_candidates:
+        if not self._column_candidates:
             return self
         days = set(self._record["warmup"] + self._record["development"])
         owner, layout = shared_columns(self._source.request.roots.data, self._column_candidates,
@@ -1377,33 +1377,51 @@ class PersonalDatasetView:
                 report = {**report, "coverage_status": status}
         return {**report, "member_indexes": pins, "read_layout": kind}
 
+    def _portfolio_parts(self, objects):
+        """Assign entire admitted requests before opening either physical source."""
+        report = self._member_report()
+        if self._column_owner is None:
+            return ((report, objects),)
+        first = self._column_owner["warmup"][0]
+        if first <= self._selection["start"]:
+            return ((report, objects),)
+        earlier, columns = {}, {}
+        for key, fields in objects.items():
+            (earlier if key[1] < first else columns)[key] = fields
+        return ((self._member_report(original=True), earlier), (report, columns))
+
+    @staticmethod
+    def _layout_name(parts):
+        return "+".join(report["read_layout"] if report else "daily_partitions" for report, _ in parts)
+
     def portfolio_layout(self):
         """Report the current data path without opening any price bytes."""
-        from prajna_core.data.etf_members import check_member_targets
+        from prajna_core.data.etf_members import check_member_ranges, check_member_targets
 
         self.checkpoint()
-        report = self._member_report()
-        if report is None:
-            return "daily_partitions"
-        if self._column_owner is not None:
-            from prajna_core.data.etf_members import check_member_ranges
-
-            check_member_ranges(self._source.request.roots.data, report["member_indexes"],
-                                self._frozen_facts[2], self.checkpoint)
-        else:
-            check_member_targets(self._source.request.roots.data, report["member_indexes"],
-                                 self._selection["symbols"], self.checkpoint)
-        return report["read_layout"]
+        data = self._source.request.roots.data
+        parts = self._portfolio_parts(self._frozen_facts[2] if self._column_owner else None)
+        for report, requests in parts:
+            if report is None:
+                continue
+            if self._column_owner is not None:
+                check_member_ranges(data, report["member_indexes"], requests, self.checkpoint)
+            else:
+                check_member_targets(data, report["member_indexes"], self._selection["symbols"], self.checkpoint)
+        return self._layout_name(parts)
 
     def member_observations(self, **selection):
         """Trusted operator API for a single-file source, scoped by this live view."""
         from prajna_core.data.etf_members import materialize
 
         _, (_, _, objects) = self._plan(**selection)
-        report = self._member_report()
-        if report is None:
+        parts = self._portfolio_parts(objects)
+        if any(report is None and portion for report, portion in parts):
             raise DatasetIntakeError("No published member files for this source")
-        rows = materialize(self._source.request.roots.data, report, objects, self.checkpoint)
+        rows = []
+        for report, portion in parts:
+            if portion:
+                rows.extend(materialize(self._source.request.roots.data, report, portion, self.checkpoint))
         if self._frozen_facts is not None:
             _detach_member_rows(rows)
         return rows
@@ -1423,18 +1441,21 @@ class PersonalDatasetView:
         data = self._source.request.roots.data
         independent_member = (self._source.request.independent_history is not None
                               and any(member_source(header) for header in self._source.headers.values()))
-        report = self._member_report() if prefer_members or independent_member else None
-        actual = report["read_layout"] if report else "daily_partitions"
-        if expected_layout is not None and actual != expected_layout:
+        parts = self._portfolio_parts(objects) if prefer_members or independent_member else ((None, objects),)
+        if expected_layout is not None and self._layout_name(parts) != expected_layout:
             raise DatasetIntakeError("The selected ETF layout changed after preview")
         bound = self.can_scope_decisions()
-        if report is None:
-            values = materialize_native_etf_cells(data, objects, self.checkpoint,
-                                                  r["data_kind"], discovery_cached_header=True)
-        else:
-            values = materialize(data, report, objects, self.checkpoint)
+        values = []
+        for report, portion in parts:
+            if not portion:
+                continue
+            if report is None:
+                values.extend(materialize_native_etf_cells(data, portion, self.checkpoint,
+                                                            r["data_kind"], discovery_cached_header=True))
+            else:
+                values.extend(materialize(data, report, portion, self.checkpoint))
         self.checkpoint()
-        if report is None:
+        if any(report is None for report, _ in parts):
             values.sort(key=lambda item: (item["session"], item["symbol"], item["field"]))
         if bound:
             _detach_member_rows(values)

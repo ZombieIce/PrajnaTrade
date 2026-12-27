@@ -92,7 +92,10 @@ reference after comparing the original authorized observations to the
 committed files. Never replace conflicting or damaged objects.
 
 Preview and run report `data_layout` as `daily_partitions`, `member_file`
-or `frozen_columns`. A changed layout invalidates the preview. Without
+or `frozen_columns`. When an independent price selection starts earlier than
+the committed columns, the plan reports `daily_partitions+frozen_columns` or
+`member_file+frozen_columns` in chronological order. A changed layout
+invalidates the preview. Without
 a binding or independent commitment, complete legacy archives retain their
 original read path. Member-only sources always require their member files.
 A subset may reuse the exact parent files under its inherited cut.
@@ -139,13 +142,16 @@ preview and its confirmation with the returned source version, original
 `--warmup 120` and original `--discovery-end` to freeze that independent dataset.
 Price-only Discovery can use committed columns of the original parent or
 another basket derived directly from it. Data checks the existing freeze
-index, owner, handoff versions, shard and field references. All requested
-members, fields, warmup and scored sessions must fit in one verified layout.
+index, owner, handoff versions, shard and field references. The chosen
+layout must cover all requested members and fields for a continuous suffix
+of the target warmup and scored sessions. Prefer the longest covered suffix,
+with the direct parent first on ties. Before opening price data, assign any
+earlier days to their original authorized partitions or member ranges.
+When no suffix qualifies, use only the original path.
 The target retains its own Build, calendar, coverage, observation hashes,
 capture clocks and current permissions. A narrower selection checks its own
-coverage including halts. A missing earlier session keeps the entire selection
-on its original authorized read path. A conflicting binding, missing selected
-range or damaged committed object stops the read. Discovery never writes a
+coverage including halts. A conflicting binding, missing selected range or
+damaged committed object stops the read. Discovery never writes a
 layout or prepares a new archive.
 
 Preview and execution admit the target separately. Each storage read keeps
