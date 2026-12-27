@@ -9,7 +9,7 @@
 <article><h2>显式报告 / 参数并列对照</h2><label for="compare-report">对照已有报告（可选）</label><select id="compare-report" onchange="compareReports()"></select><div id="comparison"></div></article><article><h2>时间序列诊断与滚动稳定性</h2><div id="diagnostics"></div></article>
 <article><h2>数据覆盖与限制</h2><div id="coverage"></div></article>
 <article><h2>收藏与人工评价</h2><p class="muted small">收藏保存当前报告与期限的指针；由本地启动器打开后与研究助手读取同一份收藏。关闭再启动仍能找到原报告和期限；取消不删除报告或人工评价。</p>
-<div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div><p><label for="strategy-target">交给 Discovery 的已有策略</label><select id="strategy-target"><option value="">选择策略</option></select></p><button id="handoff" onclick="handoffFavorite()" disabled>交接当前收藏</button><p id="handoff-status" aria-live="polite"></p></div><div class="metric">
+<div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div><p><label for="strategy-target">交给 Discovery 的已有策略</label><select id="strategy-target" onchange="E('handoff-status').textContent=''"><option value="">选择策略</option></select></p><button id="handoff" onclick="handoffFavorite()" disabled>交接当前收藏</button><p id="handoff-status" aria-live="polite"></p></div><div class="metric">
 <label for="evaluation">人工评价</label><select id="evaluation"><option value="pending">待研究</option><option value="observing">观察中</option><option value="candidate">合格候选</option><option value="adopted">已采用</option><option value="archived">已归档</option></select><p><label for="reason">理由</label><textarea id="reason" rows="3" maxlength="1000" style="width:100%" placeholder="记录人工判断，非自动打分"></textarea></p><button id="eval-save" onclick="saveEvaluation()">保存评价</button><p id="eval-status" aria-live="polite"></p></div></div><p id="storage-status" class="small muted" aria-live="polite"></p></article>
 <footer id="meta"></footer></main><script id="report" type="application/json">DATA_PLACEHOLDER</script><script id="comparisons" type="application/json">COMPARISON_PLACEHOLDER</script><script>
 const reports=JSON.parse(document.getElementById('report').textContent);
@@ -112,8 +112,8 @@ async function handoffFavorite(){
  try{const q=await fetch(collectionUrl,{method:'POST',headers:{'Content-Type':'application/json','X-Board':boardToken},body:JSON.stringify({action:'handoff',receipt:id,horizon:h,strategy})});
  const result=await q.json();
  if(!q.ok){const reasons={favorite_unavailable:'收藏或保存期限已变更',strategy_unavailable:'所选策略不再可用',pinned_definition_or_dependencies_unavailable:'固定定义版本或依赖不可用（不会换最新版）'};throw Error(reasons[result.reason]||'请求未通过校验');}
- if(r.receipt_id===id&&horizon===h)E('handoff-status').textContent='已交接 '+result.factor+' · '+Object.entries(result.parameters).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ')+' → '+result.strategy_id+'；固定版本 '+result.version.slice(0,12)+'。Discovery 决策仍需独立授权，未修改策略配置或启动交易。';
- }catch(e){if(r.receipt_id===id&&horizon===h)E('handoff-status').textContent='交接未完成：'+(e.message||'请检查本机服务')+'。';}
+ if(r.receipt_id===id&&horizon===h&&E('strategy-target').value===strategy)E('handoff-status').textContent='已交接 '+result.factor+' · '+Object.entries(result.parameters).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ')+' → '+result.strategy_id+'；固定版本 '+result.version.slice(0,12)+'。Discovery 决策仍需独立授权，未修改策略配置或启动交易。';
+ }catch(e){if(r.receipt_id===id&&horizon===h&&E('strategy-target').value===strategy)E('handoff-status').textContent='交接未完成：'+(e.message||'请检查本机服务')+'。';}
  finally{busy=false;renderCollection();}
 }
 switchReport(r.receipt_id);refreshCollection();loadStrategies();

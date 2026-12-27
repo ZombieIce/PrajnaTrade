@@ -1,10 +1,12 @@
 """Actual synthetic datasets for the saved-result chooser and exact handoff."""
 import json
 import os
+import shutil
 from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 from cli_helpers import data_report
 from test_v2_etf_field_evidence import FUNDS
 from test_v2_native_etf_cycle_plan import synthetic_release
@@ -19,7 +21,12 @@ pytestmark = pytest.mark.usefixtures("isolated_market_roots")
 
 def test_two_independent_dataset_choices(tmp_path, capsys, factor):
     strategy(tmp_path)
-    (tmp_path / "PrajnaStrategies").chmod(0o700)
+    strategies = tmp_path / "PrajnaStrategies"
+    strategies.chmod(0o700)
+    second = strategies / "demo_other"
+    shutil.copytree(strategies / "demo_template", second)
+    manifest = second / "manifest.yaml"
+    manifest.write_text(yaml.safe_dump({**yaml.safe_load(manifest.read_text()), "strategy_id": "demo_other"}))
     definition = factor("resolve", "--scope", "builtin", "--factor", "etf_momentum")["definition"]
     registered = factor("register", "--factor", "etf_ux_means", "--definition",
                         json.dumps({**definition, "formula": "rolling_mean(etf_close, 5) / rolling_mean(etf_close, days) - 1",
