@@ -180,7 +180,7 @@ def _volume_audit(projection, decisions, lookback):
 
 
 def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
-            rule=None, events=None):
+            rule=None, events=None, cohort=None, matched_dates=None):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
     positive, nonpositive, pairs = [], [], []
     trend_positive, trend_nonpositive, trend_pairs = [], [], []
@@ -216,6 +216,12 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
             if not available_by(outcome["mature_at"], fit_at):
                 reject(index, "pending")
                 continue
+            dates = (row["session"], decisions[exit_index]["session"])
+            if cohort is not None and dates not in cohort:
+                reject(index, "other_asset_unavailable")
+                continue
+            if matched_dates is not None:
+                matched_dates.add(dates)
             selected = (row["value"] is True if rule and rule["rule"] == "price_breakout"
                         else row["value"] > (rule["threshold"] if rule else 0))
             (positive if selected else nonpositive).append(outcome["value"])
