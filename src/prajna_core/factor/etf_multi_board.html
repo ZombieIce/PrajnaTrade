@@ -26,7 +26,7 @@ const E=id=>document.getElementById(id), pct=x=>x==null?'—':(x*100).toFixed(4)
 const table=(head,rows)=>'<table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map((x,i)=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
 E('factor-buttons').innerHTML=reports.map(x=>`<button id="f${x.receipt_id}" style="margin-right:8px;margin-top:8px" onclick="switchReport('${x.receipt_id}')">${esc(label(x))}</button>`).join('');
 function switchReport(id){
- const found=reports.find(x=>x.receipt_id===id);if(!found)return;r=found;symbols=r.selection.symbols;
+ const found=reports.find(x=>x.receipt_id===id);if(!found)return;r=found;symbols=r.selection.symbols;E('handoff-status').textContent='';
  reports.forEach(x=>E('f'+x.receipt_id).setAttribute('aria-pressed',x.receipt_id===id));
  E('period').textContent=label(r)+' ｜ 计分 '+(r.score_window?.start||r.coverage[symbols[0]].first_session||r.selection.start)+' 至 '+(r.score_window?.end||r.coverage[symbols[0]].last_session||r.selection.end)+' ｜ 实际读取 '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 信号预热缺口 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
  E('compare-report').innerHTML='<option value="">不对照</option>'+reports.filter(x=>x.receipt_id!==id).map(x=>`<option value="${x.receipt_id}">${esc(label(x))}</option>`).join('');
@@ -41,7 +41,7 @@ function graph(w){
   let line=method=>{let pts=[],part=[];q.forEach((o,i)=>{let v=o[method].value;if(v==null){if(part.length)pts.push(part);part=[]}else part.push(x(i).toFixed(1)+','+y(v).toFixed(1));});if(part.length)pts.push(part);return pts.map(a=>'<polyline points="'+a.join(' ')+'" fill="none" stroke="'+(method==='pearson'?'#126c68':'#b55e37')+'" stroke-width="1.7"/>').join('')};
   return '<svg viewBox="0 0 740 220" role="img" aria-label="60日滚动 Pearson 与 Spearman"><line x1="30" x2="710" y1="110" y2="110" stroke="#a3ada9"/><text x="2" y="20" font-size="12">+1</text><text x="12" y="114" font-size="12">0</text><text x="2" y="200" font-size="12">−1</text>'+line('pearson')+line('spearman')+'</svg>';
 }
-function show(h){let a=r.horizons.find(x=>x.sessions===h);if(!a)return;horizon=h;r.horizons.forEach(x=>E('h'+x.sessions).setAttribute('aria-pressed',x.sessions===h));
+function show(h){let a=r.horizons.find(x=>x.sessions===h);if(!a)return;if(horizon!==h)E('handoff-status').textContent='';horizon=h;r.horizons.forEach(x=>E('h'+x.sessions).setAttribute('aria-pressed',x.sessions===h));
  E('cohort').textContent=(a.matched===0?'无共同成熟配对，不能判断。':'')+'共同成熟配对 '+a.matched+' ｜ 首信号 '+(a.first_signal||'—')+' ｜ 最末退出 '+(a.last_exit||'—');
  E('summary').innerHTML=table(['ETF','共同','各自有效','选中/其他','选中均值','其他均值','择时','恒持','差(bp)'],symbols.map(s=>{let w=a.assets[s];return[s,w.matched,w.local_matched,w.positive==null&&w.selected==null?'—':(w.positive??w.selected)+'/'+(w.nonpositive??w.other),pct(w.positive_mean??w.selected_mean),pct(w.nonpositive_mean??w.other_mean),pct(w.timing_mean),pct(w.hold_mean),'<span class="'+cls(w.timing_minus_hold)+'">'+bp(w.timing_minus_hold)+'</span>']}));
  E('diagnostics').innerHTML=symbols.map(s=>{let w=a.assets[s],d=w.diagnostics, p=d.full.pearson.value, k=d.full.spearman.value, ci=m=>d.uncertainty[m].interval?.map(num).join(' ~ ')||'—';return '<details><summary><b>'+s+'</b>　Pearson '+num(p)+'　Spearman '+num(k)+'</summary><p>95% 移动块区间：Pearson '+ci('pearson')+'；Spearman '+ci('spearman')+'。60 日滚动正值占比 '+pct(d.rolling.pearson_positive_fraction)+' / '+pct(d.rolling.spearman_positive_fraction)+'；非重叠配对 '+d.nonoverlap.pairs+'；相邻窗口重叠 '+w.overlapping+'。</p>'+graph(w)+'<small><span style="color:#126c68">Pearson</span> / <span style="color:#b55e37">Spearman</span>；按退出日，缺口保留。</small>'+ (w.price_events?'<p>确认事件 '+w.price_events.paired+'，事件均值 '+pct(w.price_events.mean)+'；事件减恒持 '+bp(w.price_events.event_minus_always_hold)+' bp（普通持续突破状态另计）。</p>':'')+'<p class="small">样本损失：'+losses(w)+'</p></details>'}).join('');
@@ -112,8 +112,8 @@ async function handoffFavorite(){
  try{const q=await fetch(collectionUrl,{method:'POST',headers:{'Content-Type':'application/json','X-Board':boardToken},body:JSON.stringify({action:'handoff',receipt:id,horizon:h,strategy})});
  const result=await q.json();
  if(!q.ok){const reasons={favorite_unavailable:'收藏或保存期限已变更',strategy_unavailable:'所选策略不再可用',pinned_definition_or_dependencies_unavailable:'固定定义版本或依赖不可用（不会换最新版）'};throw Error(reasons[result.reason]||'请求未通过校验');}
- E('handoff-status').textContent='已交接 '+result.factor+' · '+Object.entries(result.parameters).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ')+' → '+result.strategy_id+'；固定版本 '+result.version.slice(0,12)+'。Discovery 决策仍需独立授权，未修改策略配置或启动交易。';
- }catch(e){E('handoff-status').textContent='交接未完成：'+(e.message||'请检查本机服务')+'。';}
+ if(r.receipt_id===id&&horizon===h)E('handoff-status').textContent='已交接 '+result.factor+' · '+Object.entries(result.parameters).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ')+' → '+result.strategy_id+'；固定版本 '+result.version.slice(0,12)+'。Discovery 决策仍需独立授权，未修改策略配置或启动交易。';
+ }catch(e){if(r.receipt_id===id&&horizon===h)E('handoff-status').textContent='交接未完成：'+(e.message||'请检查本机服务')+'。';}
  finally{busy=false;renderCollection();}
 }
 switchReport(r.receipt_id);refreshCollection();loadStrategies();

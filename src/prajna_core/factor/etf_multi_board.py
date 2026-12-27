@@ -106,13 +106,14 @@ def dataset_chooser(groups, *, prefix=""):
         symbols = " / ".join(sorted(group["symbols"]))
         windows = "；".join(f"{first} 至 {last}" for first, last in sorted(group["windows"]))
         label = f"{names} · {kind} · {symbols} · {windows}"
-        detail = f'版本 {group["version_id"]} · 冻结 {group["frozen_id"]}'
-        if group["build_id"]:
-            detail += f' · 构建 {group["build_id"]}'
-        if group["dev_snapshot_id"]:
-            detail += f' · 开发快照 {group["dev_snapshot_id"]}'
-        detail += f' · {len(group["receipts"])} 份报告'
-        cards.append(f'<article><a href="{escape(prefix + path)}">{escape(label)}</a><p>{escape(detail)}</p></article>')
+        fields = [("版本", group["version_id"]), ("冻结", group["frozen_id"]),
+                  ("构建", group["build_id"]), ("开发快照", group["dev_snapshot_id"])]
+        fields = [(name, value) for name, value in fields if value]
+        detail = " · ".join(f"{name} {value[:12]}" for name, value in fields)
+        identifiers = " · ".join(f"{name} {value}" for name, value in fields)
+        cards.append(f'<article><a href="{escape(prefix + path)}">{escape(label)}</a>'
+                     f'<p>{escape(detail)} · {len(group["receipts"])} 份报告</p>'
+                     f'<details><summary>查看完整版本标识</summary><p>{escape(identifiers)}</p></details></article>')
     return ('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选择 ETF 数据集</title>'
             '<style>body{font:16px system-ui;max-width:960px;margin:3em auto;color:#162d31;background:#f5f7f3}'
             'article{padding:20px;background:white;margin:12px 0;border-radius:12px;overflow-wrap:anywhere}'

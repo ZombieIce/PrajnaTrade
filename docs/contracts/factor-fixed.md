@@ -495,7 +495,8 @@ favorite jumps to its saved factor and horizon without recomputing. With
 multiple frozen datasets, the landing page lists their names, members,
 scoring intervals, source type, versions, frozen identities, Builds and
 Development snapshots (distinct sibling Builds stay separate even when
-their frozen calendar/source version is the same). The user
+their frozen calendar/source version is the same). Identifiers are shortened
+by default; the exact full values are available under the optional details. The user
 selects a group and can return to the chooser; only its reports and
 collection entries are served on that group route. One group opens directly.
 The offline HTML fallback is deliberately read-only; the local launch
