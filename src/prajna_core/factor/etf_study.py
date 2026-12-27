@@ -121,7 +121,7 @@ def authorize(roots, args):
         return {**grant, "grant_id": key, "status": "authorized"}
 
 
-def _series(projection, resolved, companion=None):
+def _series(projection, resolved, companion=None, *, inputs=None, upstream=None):
     # #227 already admits each field at that session's own cutoff. Never compact gaps.
     sessions = projection["warmup"] + projection["dev_calendar"]
     rows = {(row["session"], row["field"]): row for row in projection["observations"]}
@@ -142,10 +142,10 @@ def _series(projection, resolved, companion=None):
             lag_seconds=None, value=price, reason=None,
         ) if state == "observed" else None)
     closes = [c.value if c else None for c in cells]
-    fields = {"etf_close": closes}
-    if "etf_volume" in resolved["definition"]["inputs"]:
-        fields["etf_volume"] = [rows.get((day, "etf_volume"), {}).get("value") for day in sessions]
-    decisions = evaluate_projected_asset(resolved, sessions, fields, status)
+    inputs = resolved["definition"]["inputs"] if inputs is None else inputs
+    fields = {field: closes if field == "etf_close" else
+              [rows.get((day, field), {}).get("value") for day in sessions] for field in inputs}
+    decisions = evaluate_projected_asset(resolved, sessions, fields, status, upstream=upstream)
     start = len(projection["warmup"])
     paired = None if companion is None else evaluate_projected_closes(companion, sessions, closes, status)[start:]
     return decisions[start:], cells[start:], status[start:], paired
@@ -180,9 +180,9 @@ def _volume_audit(projection, decisions, lookback):
 
 
 def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookback, companion=None, *,
-            rule=None, events=None, cohort=None, matched_dates=None):
+            rule=None, events=None, cohort=None, matched_dates=None, association_only=False):
     """Matched event windows. No same-close fill, compounding or portfolio inference."""
-    positive, nonpositive, pairs = [], [], []
+    positive, nonpositive, pairs, unconditional = [], [], [], []
     trend_positive, trend_nonpositive, trend_pairs = [], [], []
     disagreement = 0
     losses, event_losses = Counter(), Counter()
@@ -204,6 +204,8 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
             reject(index, "signal:" + row["reason"])
         elif companion is not None and companion[index]["reason"]:
             reject(index, "trend:" + companion[index]["reason"])
+        elif status[index] != "observed":
+            reject(index, "signal:" + status[index])
         elif status[exit_index] != "observed":
             reject(index, "exit:" + status[exit_index])
         else:
@@ -222,9 +224,11 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
                 continue
             if matched_dates is not None:
                 matched_dates.add(dates)
-            selected = (row["value"] is True if rule and rule["rule"] == "price_breakout"
-                        else row["value"] > (rule["threshold"] if rule else 0))
-            (positive if selected else nonpositive).append(outcome["value"])
+            unconditional.append(outcome["value"])
+            if not association_only:
+                selected = (row["value"] is True if rule and rule["rule"] == "price_breakout"
+                            else row["value"] > (rule["threshold"] if rule else 0))
+                (positive if selected else nonpositive).append(outcome["value"])
             if events is not None and index in events:
                 event_values.append(outcome["value"])
                 event_overlapping += int(event_last is not None and index < event_last)
@@ -239,7 +243,7 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
                     trend_pairs.append((index, trend, outcome["value"]))
             overlapping += int(last is not None and index < last)
             last = exit_index
-    matched = len(positive) + len(nonpositive)
+    matched = len(unconditional)
     study = {} if diagnostics is None else {
         "diagnostics": describe(pairs, [row["session"] for row in decisions], horizon, lookback, diagnostics),
     }
@@ -254,11 +258,13 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
                                         diagnostics)} if diagnostics is not None else {}),
         },
     }
-    hold = fmean(positive + nonpositive) if matched else None
+    hold = fmean(unconditional) if association_only and matched else fmean(positive + nonpositive) if matched else None
     yes, no = ("selected", "other") if rule else ("positive", "nonpositive")
     groups = {yes: len(positive), no: len(nonpositive),
               f"{yes}_mean": fmean(positive) if positive else None,
               f"{no}_mean": fmean(nonpositive) if nonpositive else None}
+    if association_only:
+        groups = {}
     event_report = {}
     if events is not None:
         average = fmean(event_values) if event_values else None
@@ -271,7 +277,7 @@ def _window(horizon, decisions, cells, status, total, fit_at, diagnostics, lookb
         "kind": "statistical", "path": "close_close",
         "sessions": horizon, "matched": matched, **groups,
         "hold_mean": hold,
-        "timing_mean": fmean(positive + [0.0] * len(nonpositive)) if matched else None,
+        "timing_mean": fmean(positive + [0.0] * len(nonpositive)) if matched and not association_only else None,
         "overlapping": overlapping, "pending": losses.pop("pending", 0), "clipped": losses.pop("clipped", 0),
         "losses": dict(losses),
     }

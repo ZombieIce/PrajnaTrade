@@ -144,10 +144,10 @@ def _evaluate(plan, sample, status):
             for day, (value, reason) in zip(sample["sessions"], columns[plan["root"]], strict=True)]
 
 
-def evaluate_projected_asset(resolution, sessions, fields, status):
+def evaluate_projected_asset(resolution, sessions, fields, status, *, upstream=None):
     """Use the same causal evaluator on exactly the authorized native input columns."""
-    plan = expression_preview(resolution)["plan"]
-    if fields.keys() != resolution["definition"]["inputs"].keys():
+    plan = expression_preview(resolution, upstream=upstream)["plan"]
+    if fields.keys() != plan.get("inputs", resolution["definition"]["inputs"]).keys():
         raise ValueError("Expected exact projected expression inputs")
     return _evaluate(plan, {"sessions": sessions, "fields": fields}, status)
 

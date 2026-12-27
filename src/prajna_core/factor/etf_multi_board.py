@@ -12,6 +12,8 @@ from prajna_core.factor import etf_multi_collection, etf_multi_study
 from prajna_core.factor.storage import checked_file
 
 _VIEW_KEYS = ("factor", "parameters", "selection", "coverage", "horizons", "version_id", "frozen_id", "receipt_id")
+_VIEW_OPTIONAL = ("evaluation_mode", "factor_namespace", "factor_formula", "factor_display_name",
+                  "factor_version", "history", "signal_rule", "event_policy")
 _TOKEN = "__PRAJNA_COLLECTION_TOKEN__"
 
 
@@ -21,10 +23,10 @@ def render_reports(reports):
     if not reports or len({r["receipt_id"] for r in reports}) != len(reports):
         raise ValueError("Expected distinct saved ETF receipts")
     first = reports[0]
-    if any(r["data_kind"] != first["data_kind"] or r["selection"]["symbols"] != first["selection"]["symbols"]
+    if any(r["data_kind"] != first["data_kind"]
            or r["frozen_id"] != first["frozen_id"] or r["version_id"] != first["version_id"] for r in reports):
-        raise ValueError("A factor board must share the same frozen basket and source")
-    data = [{key: r[key] for key in _VIEW_KEYS} for r in reports]
+        raise ValueError("A factor board must share the same frozen source; each report keeps its own selected basket")
+    data = [{key: r[key] for key in (*_VIEW_KEYS, *_VIEW_OPTIONAL) if key in r} for r in reports]
     html = Path(__file__).with_name("etf_multi_board.html").read_text(encoding="utf-8")
     if first["data_kind"] == "synthetic":
         html = html.replace("真实原始收盘价", "合成测试样例（非真实行情）")
@@ -47,7 +49,7 @@ def checked_page(roots, path, receipts):
     if len(html) > 16_000_000 or html.count(_TOKEN) != 1:
         raise ValueError("Expected one local ETF collection token placeholder")
     match = re.search(r'<script id="report" type="application/json">(.*?)</script>', html, re.DOTALL)
-    expected = [{key: report[key] for key in _VIEW_KEYS} for report in reports]
+    expected = [{key: report[key] for key in (*_VIEW_KEYS, *_VIEW_OPTIONAL) if key in report} for report in reports]
     if not match or json.loads(match[1]) != expected:
         raise ValueError("Page does not match the selected owner-local reports")
     return html
@@ -136,8 +138,17 @@ def local_server(roots, page, receipts, *, port=0):
 
 
 def serve(roots, args):
-    page = render(roots, args.receipts)
-    server, address = local_server(roots, page, args.receipts, port=args.port)
+    receipts = args.receipts
+    if not receipts:
+        reports = etf_multi_study.list_reports(roots)
+        if not reports:
+            raise ValueError("No saved ETF research reports")
+        groups = {(r["data_kind"], r["version_id"], r["frozen_id"]) for r in reports}
+        if len(groups) != 1:
+            raise ValueError("Multiple frozen datasets: select saved reports from one dataset")
+        receipts = [r["receipt_id"] for r in reports]
+    page = render(roots, receipts)
+    server, address = local_server(roots, page, receipts, port=args.port)
     with server:
         print(f"本机因子看板 http://{address}/ · Ctrl+C 关闭", flush=True)
         if args.open_browser:

@@ -2,28 +2,37 @@
 <title>三只 ETF · 因子同窗对照</title><style>
 :root{--ink:#162d31;--soft:#617474;--accent:#126c68;--paper:#f5f7f3;--line:#dbe4df}*{box-sizing:border-box}body{margin:0;background:var(--paper);font:15px/1.62 system-ui,sans-serif;color:var(--ink)}main{max-width:1060px;margin:auto;padding:32px 18px 60px}h1{font-size:clamp(24px,3.5vw,38px);line-height:1.15;margin:.3em 0}h2{font-size:20px;margin:0 0 12px}small,.muted{color:var(--soft)}article{background:#fff;border:1px solid var(--line);border-radius:15px;padding:22px;margin-top:18px;box-shadow:0 4px 20px #1a302207}aside{background:#fff7e4;color:#775522;border-radius:10px;padding:12px 16px;margin-top:16px}button{font:inherit;background:white;border:1px solid var(--line);border-radius:7px;padding:8px 16px;cursor:pointer}button[aria-pressed="true"]{color:white;background:var(--accent);border-color:var(--accent)}button:focus-visible{outline:3px solid #f6b145}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px 12px}th:first-child,td:first-child{text-align:left}th{color:var(--soft);font-weight:550}.scroll{overflow:auto}.good{background:#d6ebe5;color:#135c4f}.bad{background:#fae8de;color:#914526}.neutral{background:#edf0e8;color:#56615c}.small{font-size:13px}.panel{display:grid;grid-template-columns:1fr 1fr;gap:16px}.metric{border:1px solid var(--line);padding:12px;border-radius:10px}.metric strong{font-size:25px;color:var(--accent)}details{padding:10px 0;border-top:1px solid var(--line);cursor:pointer}svg{width:100%;height:auto;background:#f7f9f6;border-radius:8px}footer{padding:12px 0;font-size:12px;color:var(--soft)}@media(max-width:650px){main{padding:20px 10px}article{padding:14px}.panel{grid-template-columns:1fr}th,td{padding:8px}}
 </style></head><body><main>
-<small>个人研究 · PrajnaTrade #394 · 冻结开发期</small><h1>三只 ETF：因子研究对照</h1>
+<small>个人研究 · PrajnaTrade #394 · 冻结开发期</small><h1>ETF 因子研究对照</h1>
 <div id="factor-buttons"></div><p id="period" class="muted"></p><aside>真实原始收盘价，非含息、非成交、非正式 Validation。未来窗口重叠，描述性结果不是独立证据，也不能直接解释成策略净值。每个因子、每个期限仅对比三只 ETF 共同有效的信号日和退出日。因子之间样本可能不同，不直接排名；空组和不足样本显示“—”。</aside>
 <article><h2>择时减恒持（基点）</h2><p class="muted small">绿色为正，橙色为负，空值不替换成零。</p><div class="scroll" id="heat"></div></article>
 <article><h2>共同有效样本</h2><div id="buttons" aria-label="未来期限"></div><p id="cohort"></p><div class="scroll" id="summary"></div></article>
-<article><h2>时间序列诊断与滚动稳定性</h2><div id="diagnostics"></div></article>
+<article><h2>显式报告 / 参数并列对照</h2><label for="compare-report">对照已有报告（可选）</label><select id="compare-report" onchange="compareReports()"></select><div id="comparison"></div></article><article><h2>时间序列诊断与滚动稳定性</h2><div id="diagnostics"></div></article>
 <article><h2>数据覆盖与限制</h2><div id="coverage"></div></article>
 <article><h2>收藏与人工评价</h2><p class="muted small">收藏保存当前报告与期限的指针；由本地启动器打开后与研究助手读取同一份收藏。关闭再启动仍能找到原报告和期限；取消不删除报告或人工评价。</p>
 <div class="panel"><div class="metric"><button id="favorite-toggle" onclick="toggleFavorite()">☆ 收藏当前视图</button><p id="favorite-status" aria-live="polite"></p><div id="favorites"></div></div><div class="metric">
 <label for="evaluation">人工评价</label><select id="evaluation"><option value="pending">待研究</option><option value="observing">观察中</option><option value="candidate">合格候选</option><option value="adopted">已采用</option><option value="archived">已归档</option></select><p><label for="reason">理由</label><textarea id="reason" rows="3" maxlength="1000" style="width:100%" placeholder="记录人工判断，非自动打分"></textarea></p><button id="eval-save" onclick="saveEvaluation()">保存评价</button><p id="eval-status" aria-live="polite"></p></div></div><p id="storage-status" class="small muted" aria-live="polite"></p></article>
 <footer id="meta"></footer></main><script id="report" type="application/json">DATA_PLACEHOLDER</script><script>
 const reports=JSON.parse(document.getElementById('report').textContent);
-let r=reports[0];let horizon=20;const symbols=r.selection.symbols;
-const names={etf_momentum:'动量',etf_trend:'趋势',etf_breakout:'价格突破',etf_volatility:'波动率',etf_price_volume:'量价'};
-const definitions={etf_momentum:'20日收盘动量 >0；否则现金零',etf_trend:'收盘 / 20日均价 −1 >0；否则现金零',etf_breakout:'严格突破前20日最高收盘；确认事件为 false→true 且最少间隔5日，普通状态另列',etf_volatility:'20日收益率总体标准差 >0.5%；否则低组。高低组信息不是交易建议',etf_price_volume:'20日成交量加权日收益 >0；否则现金零'};
+let r=reports[0];let horizon=20;let symbols=r.selection.symbols;
+const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
+const params=x=>Object.entries(x.parameters||{}).map(([k,v])=>k+'='+JSON.stringify(v)).join(', ');
+const label=x=>(x.factor_display_name||x.factor)+(params(x)?' · '+params(x):'')+' · '+x.receipt_id.slice(0,7);
+function definition(x){
+ const rule=x.signal_rule;let mode=x.evaluation_mode==='association'?'仅关联诊断，不定义选中或择时':rule?.rule==='above'?'显式阈值 > '+rule.threshold:rule?.rule==='price_breakout'?'突破事件与状态分列':'原回执声明规则';
+ return (x.factor_formula?x.factor_formula+' ｜ ':'')+mode;
+}
 const E=id=>document.getElementById(id), pct=x=>x==null?'—':(x*100).toFixed(4)+'%', bp=x=>x==null?'—':(x*10000).toFixed(2), num=x=>x==null?'—':x.toFixed(4), cls=x=>x==null?'neutral':x>0?'good':x<0?'bad':'neutral';
 const table=(head,rows)=>'<table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map((x,i)=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
-E('factor-buttons').innerHTML=reports.map(x=>`<button id="f${x.factor}" style="margin-right:8px;margin-top:8px" onclick="switchFactor('${x.factor}')">${names[x.factor]}</button>`).join('');
-function switchFactor(f){r=reports.find(x=>x.factor===f);reports.forEach(x=>E('f'+x.factor).setAttribute('aria-pressed',x.factor===f));
-E('period').textContent=r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 预热 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definitions[f];
+E('factor-buttons').innerHTML=reports.map(x=>`<button id="f${x.receipt_id}" style="margin-right:8px;margin-top:8px" onclick="switchReport('${x.receipt_id}')">${esc(label(x))}</button>`).join('');
+function switchReport(id){
+ const found=reports.find(x=>x.receipt_id===id);if(!found)return;r=found;symbols=r.selection.symbols;
+ reports.forEach(x=>E('f'+x.receipt_id).setAttribute('aria-pressed',x.receipt_id===id));
+ E('period').textContent=label(r)+' ｜ '+r.selection.start+' 至 '+r.selection.end+' ｜ '+symbols.join(' / ')+' ｜ 预热 '+Math.max(...symbols.map(s=>r.coverage[s].signal_losses.warmup||0))+' 个交易日 ｜ '+definition(r);
+ E('compare-report').innerHTML='<option value="">不对照</option>'+reports.filter(x=>x.receipt_id!==id).map(x=>`<option value="${x.receipt_id}">${esc(label(x))}</option>`).join('');
+
 E('heat').innerHTML=table(['ETF',...r.horizons.map(h=>h.sessions+' 日')],symbols.map(s=>[s,...r.horizons.map(h=>'<button class="'+cls(h.assets[s].timing_minus_hold)+'" onclick="show('+h.sessions+')">'+bp(h.assets[s].timing_minus_hold)+'</button>')]));
 E('buttons').innerHTML=r.horizons.map(h=>'<button style="margin-right:8px" id="h'+h.sessions+'" onclick="show('+h.sessions+')">'+h.sessions+' 日</button>').join('');
-updateCoverage();show(20);}
+updateCoverage();show(r.horizons.find(x=>x.sessions===20)?.sessions??r.horizons[0].sessions);}
 
 function losses(w){return Object.entries({...w.losses,clipped:w.clipped,pending:w.pending}).filter(([k,v])=>v).map(([k,v])=>({other_asset_unavailable:'其他 ETF 无配对',clipped:'期限超界',pending:'未成熟','signal:warmup':'预热不足','signal:missing':'信号缺失','exit:missing':'退出价缺失'}[k]||k)+': '+v).join('；')||'无'}
 function graph(w){
@@ -31,15 +40,24 @@ function graph(w){
   let line=method=>{let pts=[],part=[];q.forEach((o,i)=>{let v=o[method].value;if(v==null){if(part.length)pts.push(part);part=[]}else part.push(x(i).toFixed(1)+','+y(v).toFixed(1));});if(part.length)pts.push(part);return pts.map(a=>'<polyline points="'+a.join(' ')+'" fill="none" stroke="'+(method==='pearson'?'#126c68':'#b55e37')+'" stroke-width="1.7"/>').join('')};
   return '<svg viewBox="0 0 740 220" role="img" aria-label="60日滚动 Pearson 与 Spearman"><line x1="30" x2="710" y1="110" y2="110" stroke="#a3ada9"/><text x="2" y="20" font-size="12">+1</text><text x="12" y="114" font-size="12">0</text><text x="2" y="200" font-size="12">−1</text>'+line('pearson')+line('spearman')+'</svg>';
 }
-function show(h){horizon=h;let a=r.horizons.find(x=>x.sessions===h);r.horizons.forEach(x=>E('h'+x.sessions).setAttribute('aria-pressed',x.sessions===h));
+function show(h){let a=r.horizons.find(x=>x.sessions===h);if(!a)return;horizon=h;r.horizons.forEach(x=>E('h'+x.sessions).setAttribute('aria-pressed',x.sessions===h));
  E('cohort').textContent=(a.matched===0?'无共同成熟配对，不能判断。':'')+'共同成熟配对 '+a.matched+' ｜ 首信号 '+(a.first_signal||'—')+' ｜ 最末退出 '+(a.last_exit||'—');
- E('summary').innerHTML=table(['ETF','共同','各自有效','选中/其他','选中均值','其他均值','择时','恒持','差(bp)'],symbols.map(s=>{let w=a.assets[s];return[s,w.matched,w.local_matched,(w.positive??w.selected)+'/'+(w.nonpositive??w.other),pct(w.positive_mean??w.selected_mean),pct(w.nonpositive_mean??w.other_mean),pct(w.timing_mean),pct(w.hold_mean),'<span class="'+cls(w.timing_minus_hold)+'">'+bp(w.timing_minus_hold)+'</span>']}));
+ E('summary').innerHTML=table(['ETF','共同','各自有效','选中/其他','选中均值','其他均值','择时','恒持','差(bp)'],symbols.map(s=>{let w=a.assets[s];return[s,w.matched,w.local_matched,w.positive==null&&w.selected==null?'—':(w.positive??w.selected)+'/'+(w.nonpositive??w.other),pct(w.positive_mean??w.selected_mean),pct(w.nonpositive_mean??w.other_mean),pct(w.timing_mean),pct(w.hold_mean),'<span class="'+cls(w.timing_minus_hold)+'">'+bp(w.timing_minus_hold)+'</span>']}));
  E('diagnostics').innerHTML=symbols.map(s=>{let w=a.assets[s],d=w.diagnostics, p=d.full.pearson.value, k=d.full.spearman.value, ci=m=>d.uncertainty[m].interval?.map(num).join(' ~ ')||'—';return '<details><summary><b>'+s+'</b>　Pearson '+num(p)+'　Spearman '+num(k)+'</summary><p>95% 移动块区间：Pearson '+ci('pearson')+'；Spearman '+ci('spearman')+'。60 日滚动正值占比 '+pct(d.rolling.pearson_positive_fraction)+' / '+pct(d.rolling.spearman_positive_fraction)+'；非重叠配对 '+d.nonoverlap.pairs+'；相邻窗口重叠 '+w.overlapping+'。</p>'+graph(w)+'<small><span style="color:#126c68">Pearson</span> / <span style="color:#b55e37">Spearman</span>；按退出日，缺口保留。</small>'+ (w.price_events?'<p>确认事件 '+w.price_events.paired+'，事件均值 '+pct(w.price_events.mean)+'；事件减恒持 '+bp(w.price_events.event_minus_always_hold)+' bp（普通持续突破状态另计）。</p>':'')+'<p class="small">样本损失：'+losses(w)+'</p></details>'}).join('');
-  renderCollection();
+  renderCollection();compareReports();
 }
 function updateCoverage(){E('coverage').innerHTML=table(['ETF','开发日','收盘字段','状态字段','有效报价','缺失/停牌'],symbols.map(s=>{let c=r.coverage[s];return[s,c.development_sessions,c.field_rows.etf_close||0,c.field_rows.suspended||0,c.quote_status.observed||0,(c.quote_status.missing||0)+' / '+(c.quote_status.suspended||0)]}));
-if(r.factor==='etf_price_volume')E('coverage').innerHTML+=table(['ETF','成交量齐全','缺失','零量','单位'],symbols.map(s=>{let a=r.coverage[s].volume_audit;return[s,a.volume_present,a.volume_missing_or_excluded,a.volume_zero,a.unit]}));
+if(symbols.every(s=>r.coverage[s].volume_audit))E('coverage').innerHTML+=table(['ETF','成交量齐全','缺失','零量','单位'],symbols.map(s=>{let a=r.coverage[s].volume_audit;return[s,a.volume_present,a.volume_missing_or_excluded,a.volume_zero,a.unit]}));
 E('meta').textContent='原数据版本 '+r.version_id.slice(0,12)+' · 冻结 '+r.frozen_id.slice(0,12)+' · 回执 '+r.receipt_id.slice(0,12)+' · 本页仅加载已保存的研究汇总，不联网。';}
+function compareReports(){
+ const other=reports.find(x=>x.receipt_id===E('compare-report').value);
+ const a=r.horizons.find(x=>x.sessions===horizon),b=other?.horizons.find(x=>x.sessions===horizon);
+ if(!other||!a||!b){E('comparison').textContent=other?'此期限暂无对照结果。':'选择另一个已保存报告可查看参数和各自样本。';return;}
+ const equal=!!a.cohort_id&&a.cohort_id===b.cohort_id&&r.selection.symbols.join()===other.selection.symbols.join();
+ const note=equal?'共同配对身份相同。':'不同窗口 / 成员或未证明共同配对，以下仅并列各自统计，不能作为同窗差值或排名。';
+ const rows=symbols.filter(s=>b.assets[s]).map(s=>{const x=a.assets[s],y=b.assets[s];return[s,x.matched,y.matched,num(x.diagnostics.full.pearson.value),num(y.diagnostics.full.pearson.value),bp(x.timing_minus_hold),bp(y.timing_minus_hold)]});
+ E('comparison').innerHTML='<p>'+esc(label(r))+' vs '+esc(label(other))+' ｜ '+note+'</p>'+table(['ETF','当前配对','对照配对','当前 Pearson','对照 Pearson','当前差(bp)','对照差(bp)'],rows);
+}
 const boardToken='__PRAJNA_COLLECTION_TOKEN__';
 const online=location.protocol==='http:'&&location.hostname==='127.0.0.1';
 let collectionState=[], collectionReady=false, collectionError='', busy=false;
@@ -48,7 +66,7 @@ function renderCollection(){
  const entry=entryFor(), selected=!!entry?.favorite;
  E('favorite-toggle').textContent=selected?'★ 取消收藏':'☆ 收藏当前视图';
  E('favorite-toggle').setAttribute('aria-pressed',selected); E('favorite-toggle').disabled=!collectionReady||busy; E('eval-save').disabled=!collectionReady||busy;
- E('favorites').innerHTML=collectionState.filter(x=>x.favorite&&reports.some(a=>a.receipt_id===x.receipt.receipt_id)).map(x=>{const a=reports.find(a=>a.receipt_id===x.receipt.receipt_id),h=[1,5,20].includes(x.favorite_horizon)?x.favorite_horizon:20;return `<button style="margin:4px" onclick="openFavorite('${a.receipt_id}',${h})">${names[a.factor]} · ${h} 日</button>`}).join('')||'<small>暂无收藏</small>';
+ E('favorites').innerHTML=collectionState.filter(x=>x.favorite&&reports.some(a=>a.receipt_id===x.receipt.receipt_id)).map(x=>{const a=reports.find(a=>a.receipt_id===x.receipt.receipt_id),h=a.horizons.some(w=>w.sessions===x.favorite_horizon)?x.favorite_horizon:a.horizons.at(-1).sessions;return `<button style="margin:4px" onclick="openFavorite('${a.receipt_id}',${h})">${esc(label(a))} · ${h} 日</button>`}).join('')||'<small>暂无收藏</small>';
  E('evaluation').value=entry?.evaluation||'pending';E('reason').value=entry?.reason||'';
  E('favorite-status').textContent=selected?'当前报告已收藏。':'当前报告未收藏。';
  E('eval-status').textContent=entry?.reason?'已保存人工评价。':'尚无人工评价。';
@@ -68,7 +86,7 @@ async function changeCollection(request){
  finally{busy=false;renderCollection();}
 }
 function toggleFavorite(){const e=entryFor();changeCollection(e?.favorite?{action:'remove',receipt:r.receipt_id}:{action:'save',receipt:r.receipt_id,horizon:horizon});}
-function openFavorite(receipt,h){const found=reports.find(x=>x.receipt_id===receipt);if(!found||![1,5,20].includes(h))return;switchFactor(found.factor);show(h);}
+function openFavorite(receipt,h){const found=reports.find(x=>x.receipt_id===receipt);if(!found||!found.horizons.some(w=>w.sessions===h))return;switchReport(found.receipt_id);show(h);}
 function saveEvaluation(){const status=E('evaluation').value,reason=E('reason').value.trim();if(!['pending','observing','candidate','adopted','archived'].includes(status)||!reason||reason.length>1000){E('eval-status').textContent='请输入评价理由（1–1000字）。';return;}changeCollection({action:'rate',receipt:r.receipt_id,evaluation:status,reason:reason});}
-switchFactor(r.factor);refreshCollection();
+switchReport(r.receipt_id);refreshCollection();
 </script></body></html>

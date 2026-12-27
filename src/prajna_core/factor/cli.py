@@ -132,7 +132,7 @@ def main(argv=None):
     board = commands.add_parser("etf-multi-board", allow_abbrev=False)
     board.register("action", None, SingleSourceOption)
     board.add_argument("--workspace")
-    board.add_argument("--receipts", nargs="+", required=True)
+    board.add_argument("--receipts", nargs="+")
     board.add_argument("--port", type=int, default=0)
     board.add_argument("--open-browser", action="store_true")
     for action in ("authorize-etf-multi-fit", "study-etf-multi", "study-etf-multi-batch", "read-etf-multi"):

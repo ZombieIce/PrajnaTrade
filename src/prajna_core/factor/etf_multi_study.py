@@ -4,7 +4,7 @@ from prajna_core.contracts.schema import digest
 from prajna_core.factor.etf_study import _window
 
 
-def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20), rule=None, event_map=None):
+def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20), rule=None, event_map=None, association_only=False):
     """Intersect mature (signal, exit) date pairs separately per horizon.
 
     Each asset's own slot axis and original signal/label validity remain intact.
@@ -19,18 +19,18 @@ def common_windows(series, *, fit_at, lookback, diagnostics, horizons=(1, 5, 20)
         for symbol, (decisions, cells, status) in series.items():
             dates = set()
             _window(horizon, decisions, cells, status, len(decisions), fit_at, None, lookback,
-                    matched_dates=dates, rule=rule)
+                    matched_dates=dates, rule=rule, association_only=association_only)
             eligible[symbol] = dates
         cohort = set.intersection(*eligible.values())
         rows = {}
         for symbol, (decisions, cells, status) in series.items():
             report = _window(horizon, decisions, cells, status, len(decisions), fit_at, diagnostics,
                              lookback, cohort=cohort, rule=rule,
-                             events=event_map[symbol] if event_map is not None else None)
+                             events=event_map[symbol] if event_map is not None else None, association_only=association_only)
             if report["matched"] != len(cohort):
                 raise ValueError("ETF comparison did not preserve the common mature date pairs")
             rows[symbol] = {**report, "local_matched": len(eligible[symbol]),
-                            "timing_minus_hold": (report["timing_mean"] - report["hold_mean"] if cohort else None)}
+                            "timing_minus_hold": (report["timing_mean"] - report["hold_mean"] if cohort and not association_only else None)}
         ordered = sorted(cohort)
         result.append({"sessions": horizon, "matched": len(cohort),
                        "first_signal": ordered[0][0] if ordered else None,
@@ -53,21 +53,44 @@ def _binding(roots, args, view, research, expiry, personal):
     study = resume_study(roots, args.study)
     definition = study["resolution"]
     factor = definition["factor"]
+    spec = definition["definition"]
     if (meta["data_kind"] != ("real" if personal else "synthetic")
             or meta["clock"] != observed_signal_clock()
-            or definition["namespace"] != "builtin" or factor not in {"etf_momentum", "etf_trend", "etf_breakout", "etf_volatility", "etf_price_volume"}
-            or definition["version"] != digest(BUILTINS[factor])):
-        raise ValueError("Expected a pinned close-only ETF study on the authorized Development axis")
+            or definition["namespace"] not in {"builtin", "workspace"}
+            or spec["kind"] != "expression" or spec["output"]["shape"] != "Asset"
+            or spec["output"]["type"] not in {"number", "integer", "boolean"}):
+        raise ValueError("Expected a pinned causal Asset expression on the authorized Development axis")
     inputs, history, execution = fixed.calculation_plan(roots, study, None)
     selection = meta["selection"]
-    if set(inputs) | {"suspended"} != set(selection["fields"]):
+    if set(inputs) | {"etf_close", "suspended"} != set(selection["fields"]):
         raise ValueError("ETF factor fields differ from the narrow grant")
     volume_grant = getattr(args, "volume_grant", None)
-    if bool(volume_grant) != (factor == "etf_price_volume"):
+    if bool(volume_grant) != ("etf_volume" in inputs):
         raise ValueError("Volume studies require the independent current stored-volume grant")
-    rule = _study_rule(factor, getattr(args, "split_threshold", None), getattr(args, "event_spacing", None))
+    # Preserve the five existing declared research policies, not a calculation whitelist.
+    special = (definition["namespace"] == "builtin" and factor in
+               {"etf_momentum", "etf_trend", "etf_breakout", "etf_volatility", "etf_price_volume"}
+               and definition["version"] == digest(BUILTINS[factor]))
+    threshold, spacing = getattr(args, "split_threshold", None), getattr(args, "event_spacing", None)
+    if special:
+        rule = _study_rule(factor, threshold, spacing)
+        evaluation = {}
+    else:
+        from math import isfinite
+
+        if spacing is not None or (threshold is not None and
+                                    (not isfinite(threshold) or spec["output"]["type"] == "boolean")):
+            raise ValueError("Expected explicit finite numeric threshold or association-only evaluation")
+        rule = {"signal_rule": {"rule": "above", "threshold": threshold}} if threshold is not None else {}
+        evaluation = {"evaluation_mode": "threshold" if rule else "association",
+                      "factor_namespace": definition["namespace"], "factor_formula": spec["formula"],
+                      "factor_display_name": spec.get("display_name", factor),
+                      "factor_inputs": inputs, "upstream_pins": [
+                          {"factor": pin["factor"], "version": pin["version"],
+                           "calculation_id": pin["calculation_id"]} for pin in study.get("upstream", [])]}
+
     return {
-        **rule,
+        **rule, **evaluation,
         **({"volume_grant": volume_grant} if volume_grant else {}),
         "schema": "etf-multi-fit-v1", "scope": "fixed_etf_discovery",
         "workspace_ref": owner_workspace_reference(roots), "study_id": args.study,
@@ -82,7 +105,7 @@ def _binding(roots, args, view, research, expiry, personal):
         "windows": [1, 5, 20], "diagnostics_policy": diagnostic_policy(60, 20),
         "decision_ready": False, "formal_validation_eligible": False, "shadow_eligible": False,
         **view.evidence(),
-    }, definition
+    }, study
 
 
 def _access(roots, args, research, expiry, personal, volume_grant=None):
@@ -112,18 +135,20 @@ def authorize(roots, args):
                 "grant_id": fixed.record(roots, "etf_multi_fits", binding, checkpoint=view.checkpoint)}
 
 
-def _calculate_report(binding, definition, projection, key):
+def _calculate_report(binding, study, projection, key):
     from collections import Counter
 
     from prajna_core.data.daily_package import package_instant
     from prajna_core.factor.etf_study import _series, _volume_audit
     from prajna_core.factor.etf_study_events import event_signals
 
+    definition = study["resolution"]
     series, coverage, event_map = {}, {}, {}
     for symbol in binding["selection"]["symbols"]:
         local = {**projection, **{name: [r for r in projection[name] if r["symbol"] == symbol]
                                   for name in ("observations", "gaps")}}
-        decisions, cells, status, _ = _series(local, definition)
+        decisions, cells, status, _ = _series(local, definition,
+            inputs=binding.get("factor_inputs"), upstream=study.get("upstream"))
         series[symbol] = (decisions, cells, status)
         coverage[symbol] = {
             "development_sessions": len(decisions),
@@ -134,7 +159,7 @@ def _calculate_report(binding, definition, projection, key):
             "field_rows": dict(Counter(r["field"] for r in local["observations"])),
             "signal_series_id": digest(decisions),
         }
-        if binding["factor"] == "etf_price_volume":
+        if binding["factor"] == "etf_price_volume" and "evaluation_mode" not in binding:
             coverage[symbol]["volume_audit"] = _volume_audit(local, decisions, binding["parameters"]["days"])
         if "event_policy" in binding:
             events, ignored = event_signals(decisions, binding["event_policy"]["min_spacing_sessions"])
@@ -145,8 +170,9 @@ def _calculate_report(binding, definition, projection, key):
               "contains_l3_evidence": any(r["grade"] == "L3" for r in projection["observations"]),
               "limitations": ["descriptive_only", "overlapping_windows", "not_executable", "no_costs_or_dividends"],
               "horizons": common_windows(series, fit_at=package_instant(binding["fit_at"], "fit_at"),
-                lookback=binding["parameters"]["days"], diagnostics=binding["diagnostics_policy"],
-                rule=binding.get("signal_rule"), event_map=event_map or None)}
+                lookback=max(1, binding["history"] - 1) if "evaluation_mode" in binding else binding["parameters"]["days"],
+                diagnostics=binding["diagnostics_policy"], rule=binding.get("signal_rule"),
+                event_map=event_map or None, association_only=binding.get("evaluation_mode") == "association")}
     if not any(h["matched"] for h in result["horizons"]):
         result["status"] = "insufficient_sample"
     return result
@@ -172,7 +198,7 @@ def _evaluate_many(roots, args, keys):
         for key, bound in zip(keys, saved, strict=True):
             request = Namespace(study=bound["study_id"], name=args.name, cycle=args.cycle,
                                 split_threshold=bound.get("signal_rule", {}).get("threshold")
-                                if bound["factor"] == "etf_volatility" else None,
+                                if bound["factor"] == "etf_volatility" or bound.get("evaluation_mode") == "threshold" else None,
                                 event_spacing=bound.get("event_policy", {}).get("min_spacing_sessions"),
                                 volume_grant=bound.get("volume_grant"))
             binding, definition = _binding(roots, request, view, research, expiry, personal)
@@ -212,3 +238,20 @@ def read(roots, args):
     if result["schema"] != "etf-multi-report-v1":
         raise ValueError("Expected ETF multi-study receipt")
     return {**result, "receipt_id": args.receipt}
+
+def list_reports(roots):
+    """Discover saved owner-local results without loading any market observations."""
+    import re
+    from argparse import Namespace
+    from prajna_core.factor.storage import checked_file, study_archive
+
+    base = study_archive(roots) / "etf_multi_receipts"
+    if not base.exists():
+        return []
+    result = []
+    for path in sorted(base.iterdir()):
+        if not re.fullmatch(r"[0-9a-f]{64}", path.name):
+            continue
+        checked_file(path)
+        result.append(read(roots, Namespace(receipt=path.name)))
+    return result
