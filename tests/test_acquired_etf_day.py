@@ -399,7 +399,13 @@ def test_incremental_registered_references_no_republication(case, monkeypatch, c
     path = market_lake(roots.data) / market_key("daily_parquet", entry["acquired"]["status"])
     replacement = path.with_name("replacement")
     replacement.write_bytes(path.read_bytes())
+    # Check mode and identity independently of the runner's umask.
+    replacement.chmod(0o644)
     replacement.replace(path)
+    with pytest.raises(ValueError, match="Unsafe independent delayed daily packet"):
+        publish(case, series.FORWARD)
+    assert not facts_reads and not writes
+    path.chmod(0o600)
     with pytest.raises(ValueError, match="physical"):
         publish(case, series.FORWARD)
     assert not facts_reads and not writes
