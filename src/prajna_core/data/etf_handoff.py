@@ -696,15 +696,26 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
     return plan["versions"]
 
 
-def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE):
+def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE, price_bindings=None):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
     stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    bind_links = None
+    if price_bindings is not None and "member_indexes" not in stored:
+        from prajna_core.data.etf_members import layout
+
+        plan = stored["plan"]
+        parents = plan.get("date_view", {}).get("parents", [version])
+        if len(parents) == 1 and layout(roots.data, parents[0]) is not None:
+            lake = market_lake(roots.data)
+            for key in {version, parents[0]}:
+                price_bindings["pack_receipts", key] = _object_binding(lake, "pack_receipts", key)
+            bind_links = _bind_price_plan(lake, plan, price_bindings)
     if "date_view" in stored["plan"]:
         if purpose != FIELD_EVIDENCE_PURPOSE:
             raise ETFHandoffError("Expected the exact bundled ETF fixture handoff")
-        return _read_date_view_headers(roots, stored, before_read)
-    return _read_recorded_headers(roots, stored, before_read, purpose=purpose)
+        return _read_date_view_headers(roots, stored, before_read, bind_links=bind_links)
+    return _read_recorded_headers(roots, stored, before_read, purpose=purpose, bind_links=bind_links)
 
 
 def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE,
@@ -727,7 +738,8 @@ def _read_recorded_headers(roots, stored, before_read, *, purpose=FIELD_EVIDENCE
     pins = []
     for v in plan["versions"]:
         before_read()
-        pins.append(_preflight(roots, v, plan, direct_binding=True, bind_links=bind_links))
+        bind = bind_links.get(v) if bind_links is not None else None
+        pins.append(_preflight(roots, v, plan, direct_binding=True, bind_links=bind))
     pins.sort()
     if _personal(plan) and (stored["exchange_sessions"] != _personal_sessions(pins, plan["interval"])
                             or stored["quarantined"] != _view_findings(pins, plan["interval"], "quarantined")
@@ -778,12 +790,12 @@ def _date_view_checkpoint(roots, owner, before_read, *, allow_previous=False):
     return checkpoint
 
 
-def _date_view_parent(roots, key, checkpoint):
+def _date_view_parent(roots, key, checkpoint, bind_links):
     try:
         original = read_pack_receipt(roots.data, key)
         if "date_view" in original["plan"] or not _personal(original["plan"]):
             raise ETFHandoffError("Not an original fully verified personal handoff")
-        return _read_recorded_headers(roots, original, checkpoint)
+        return _read_recorded_headers(roots, original, checkpoint, bind_links=bind_links)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         raise ETFHandoffError(f"Cannot verify ETF date-view parent {key}; restore the original custody") from None
 
@@ -792,7 +804,7 @@ def _overlaps(left, right):
     return left["start"] <= right["end"] and right["start"] <= left["end"]
 
 
-def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False, original_out=None):
+def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_previous=False, bind_links=None):
     """Verify prior custody metadata only. Never check current raw package integrity here."""
     parents = _date_view_parents(sources)
     if (selected["data_kind"], selected["archive_reference"]) != ("real", PERSONAL_ARCHIVE):
@@ -803,9 +815,7 @@ def _derive_date_view(roots, selected, sources, owner, before_read, *, allow_pre
     members, closures, outside_objects = {}, set(), set()
     for key in parents:
         checkpoint()
-        original, headers, receipts = _date_view_parent(roots, key, checkpoint)
-        if original_out is not None:
-            original_out[key] = original, headers, receipts
+        original, headers, receipts = _date_view_parent(roots, key, checkpoint, bind_links)
         parent_plan = original["plan"]
         refs = {r["version_id"]: r for r in parent_plan["field_references"]}
         summaries = {r["version_id"]: r for r in original["field_evidence"]}
@@ -896,16 +906,26 @@ def _object_binding(lake, group, key):
         raise
 
 
+def _bind_price_plan(lake, plan, bindings):
+    """Keep only the selected dependencies when the full parent is verified."""
+    def bind(group, key):
+        identity = _object_binding(lake, group, key)
+        if bindings.setdefault((group, key), identity) != identity:
+            raise ETFHandoffError("Changed admitted ETF source object")
+
+    for ref in plan["field_references"]:
+        bind("daily_versions", ref["version_id"])
+        bind("pack_receipts", ref["receipt_id"])
+    for key in plan.get("closed_calendar_refs", ()):
+        bind("pack_receipts", key)
+    return dict.fromkeys(plan["versions"], bind)
+
+
 def read_migrated_view(roots, version, parent, current):
     """Admit only the exact shards named by a sealed single-parent date view."""
     lake = market_lake(roots.data)
-    bindings = {}
-
-    def bind(group, key):
-        bindings[group, key] = _object_binding(lake, group, key)
-
     current()
-    bind("pack_receipts", version)
+    bindings = {("pack_receipts", version): _object_binding(lake, "pack_receipts", version)}
     child = read_pack_receipt(roots.data, version)
     plan = child["plan"]
     view = plan["date_view"]
@@ -914,7 +934,7 @@ def read_migrated_view(roots, version, parent, current):
         raise ETFHandoffError("Expected the exact personal ETF date view")
     check_date_view_owner(roots, view["owner"])
     current()
-    bind("pack_receipts", parent)
+    bindings["pack_receipts", parent] = _object_binding(lake, "pack_receipts", parent)
     original = read_pack_receipt(roots.data, parent)
     base = original["plan"]
     if ("date_view" in base or not _personal(base) or base["interval"] != plan["interval"]
@@ -928,12 +948,8 @@ def read_migrated_view(roots, version, parent, current):
     refs = {row["version_id"]: row for row in base["field_references"]}
     if selected != child["shards"] or any(refs.get(r["version_id"]) != r for r in plan["field_references"]):
         raise ETFHandoffError("Changed original ETF shard selection")
-    for ref in plan["field_references"]:
-        bind("daily_versions", ref["version_id"])
-        bind("pack_receipts", ref["receipt_id"])
-    for key in plan.get("closed_calendar_refs", ()):
-        bind("pack_receipts", key)
-    result = _read_recorded_headers(roots, child, current, date_view=view, bind_links=bind)
+    bind_links = _bind_price_plan(lake, plan, bindings)
+    result = _read_recorded_headers(roots, child, current, date_view=view, bind_links=bind_links)
     current()
     pins = tuple(bindings.items())
     check_view_bindings(roots, pins, result[1], plan)
@@ -956,23 +972,21 @@ def check_view_bindings(roots, bindings, headers, plan):
 
 
 def read_independent_headers(roots, version, parent, before_read):
-    """Return the original already authenticated by the exact one-parent date view."""
+    """Require the exact one-parent date view before deriving its headers."""
     before_read()
     stored = read_pack_receipt(roots.data, version)
     if stored["plan"].get("date_view", {}).get("parents") != [parent]:
         raise ETFHandoffError("Independent ETF history requires the exact direct parent")
-    originals = {}
-    child = _read_date_view_headers(roots, stored, before_read, original_out=originals)
-    return child, originals[parent]
+    return _read_date_view_headers(roots, stored, before_read)
 
 
-def _read_date_view_headers(roots, stored, before_read, *, original_out=None):
+def _read_date_view_headers(roots, stored, before_read, *, bind_links=None):
     plan = stored["plan"]
     view = plan["date_view"]
     selected = _selection(plan["etf_symbols"], **plan["interval"], expected_data_kind=plan["data_kind"],
                                   archive_reference=plan["archive_reference"])
     report, headers, receipts = _derive_date_view(roots, selected, view["parents"], view["owner"], before_read,
-                                                 allow_previous=True, original_out=original_out)
+                                                 allow_previous=True, bind_links=bind_links)
     if digest(report) != digest(stored):
         raise ETFHandoffError("ETF date view no longer matches its exact approved custody")
     return report, headers, receipts

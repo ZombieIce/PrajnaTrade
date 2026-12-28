@@ -101,6 +101,8 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     plan = intake(six, "plum", "--preview", *args)
     intake(six, "plum", "--offline", *args, "--confirm-independent-history", plan["preview_id"])
     freeze("plum")
+    intake(six[:2], "pair", "--offline", "--version", parent)
+    freeze("pair")
     organize_for_reader(roots, parent_symbols, monkeypatch, "orchard", days[0], days[-1])
     with datasets.open_price_portfolio(roots, "plum", preview=False) as view:
         original_order = list(view._source.receipts)
@@ -169,7 +171,21 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
         assert direct.portfolio_layout() == "member_file"
     with datasets.open_price_portfolio(roots, "orchard", preview=False) as direct:
         assert direct.portfolio_layout() == "member_file"
+        parent_build = direct._record["build_id"]
         reject_at_publication(tmp_path / "trial" / "direct", direct.check_admitted_inputs, next(iter(paths)))
+    for name in ("orchard", "pair"):
+        with datasets.open_price_portfolio(roots, name, preview=False) as ordinary:
+            assert ordinary.portfolio_layout() == "member_file"
+            ordinary.check_admitted_inputs()
+            active = {h["acquisition"]["request_id"] for h in ordinary._source.headers.values()}
+            assert {key for (group, key), _ in ordinary._source.view_bindings
+                    if group == "daily_acquisition_commits"} == active
+            request = next(iter(ordinary._source.headers.values()))["acquisition"]["request_id"]
+            link = lake / "daily_acquisition_commits" / request[:2] / request
+            reject_at_publication(tmp_path / "trial" / name, ordinary.check_admitted_inputs, link)
+        with datasets.open_price_portfolio(roots, name, preview=False) as ordinary:
+            reject_at_publication(tmp_path / "trial" / (name + "_build"), ordinary.check_admitted_inputs,
+                                  lake / "daily_builds" / parent_build[:2] / parent_build)
     assert not seen
     for first, baseline in zip((0, 8), expected, strict=True):
         seen.clear()
