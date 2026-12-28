@@ -652,7 +652,8 @@ def run_partition_strategy(
                     if is_executable_open(
                         row, open_cutoff, data_kind=data_kind,
                         execution_rule_version=execution_rule_version,
-                    ) and not (daily_stock_selection and (row.get("personal_open_feature_gap") or unresolved_actions[symbol]))
+                    ) and not (daily_stock_selection and (row.get("personal_open_feature_gap") or row.get("personal_open_reference_late")
+                                                      or unresolved_actions[symbol]))
                     else None
                 )
                 for symbol in symbols

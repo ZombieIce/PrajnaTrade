@@ -447,6 +447,8 @@ def match_open_lot_day(
     unfilled_reasons: dict[str, str] = {
         symbol: ((raw_bars.get((day, symbol)) or {})["personal_open_feature_gap"][0]
                  if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_open_feature_gap")
+                 else "opening_price_reference_after_cutoff"
+                 if order_scope is not None and (raw_bars.get((day, symbol)) or {}).get("personal_open_reference_late")
                  else classify_unfilled_reason(raw_bars.get((day, symbol))))
         for symbol in required
         if open_prices.get(symbol) is None

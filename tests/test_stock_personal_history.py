@@ -142,7 +142,7 @@ def test_historical_suspension_bridge_only_recovers_following_sessions(tmp_path)
 
 def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=False, unexplained_ex=False,
                  explicit_halt_time=None, risk_restricted=True, risk_close="10", explicit_ex_time=None,
-                 risk_quote_time=None, late_dividend_time=None):
+                 risk_quote_time=None, late_dividend_time=None, ex_reference=9.8, ex_open="10"):
     days = ["2024-07-08", "2024-07-09", "2024-07-10", "2024-07-11", "2024-07-12", "2024-07-15"]
     add, query, manifest = request(tmp_path / "incoming", days)
     manifest["data_kind"] = "real"
@@ -164,7 +164,7 @@ def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=F
             ({"date": day, "status": "suspended", **({"available_at": day + explicit_halt_time} if explicit_halt_time else {})}
              if day in suspended else
             {"date": day, "status": "trading", "risk_warning": day in risk,
-             "price_reference": 9.8 if day in ex else 10, "previous_close": 10,
+             "price_reference": ex_reference if day in ex else 10, "previous_close": 10,
              **({"available_at": day + explicit_ex_time} if day in ex and explicit_ex_time else {})}) for day in days
         ]}, q, available="2026-07-21T10:00:00+08:00")
         if risk_quote_time and symbol == symbols[2]:
@@ -179,8 +179,9 @@ def _mixed_build(tmp_path, *, restrictions=True, missing_held=False, empty_day=F
         else:
             add(f"quotes-{symbol}", "price_archive", "baostock-day-v1", {
                 "error_code": "0", "fields": fields, "rows": [
-                    [day, f"sh.{symbol}", "10", risk_close if day in risk else "10", "10", risk_close if day in risk else "10",
-                     "10000", "9.8" if day in ex else "10", "3", "1", "1" if day in risk else "0"]
+                    [day, f"sh.{symbol}", ex_open if day in ex else "10",
+                     ex_open if day in ex else risk_close if day in risk else "10", "10", risk_close if day in risk else "10",
+                     "10000", str(ex_reference) if day in ex else "10", "3", "1", "1" if day in risk else "0"]
                     for day in days if day not in suspended | missing
                 ],
             }, q, available="2026-07-21T10:00:00+08:00")
@@ -424,14 +425,38 @@ def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
         return [{key: value for key, value in fill.items() if key != "open_evidence"}
                 for fill in report["fills"] if fill["date"] == day]
 
-    assert economics(normal, d2) == economics(late, d2)
+    # The explicitly late reference cannot qualify that name's price band.
+    # Two alternative late references cannot change that opening's matching.
+    other_late, _, _ = run(tmp_path / "late-rights-alternative", unexplained_ex=True,
+                           explicit_ex_time="T15:31:00+08:00", ex_reference=9.9)
+    assert economics(late, d2) == economics(other_late, d2)
+    assert {fill["symbol"] for fill in economics(late, d2)} == {"600001"}
+    assert [f for f in economics(normal, d2) if f["symbol"] == "600001"] == economics(late, d2)
     assert late["equity_curve"][2]["nav"] is None
-    assert late["equity_curve"][2]["decision_valuation"]["nav"] == normal["equity_curve"][2]["decision_valuation"]["nav"]
+    assert late["equity_curve"][2]["decision_valuation"]["nav"] is not None
     assert late["equity_curve"][2]["holdings"][affected]["market_value"] is None
+    band_a, _, _ = run(tmp_path / "late-band-a", unexplained_ex=True, explicit_ex_time="T15:31:00+08:00",
+                        ex_reference=9.8, ex_open="10.78")
+    band_b, _, _ = run(tmp_path / "late-band-b", unexplained_ex=True, explicit_ex_time="T15:31:00+08:00",
+                        ex_reference=9.9, ex_open="10.78")
+    assert economics(band_a, d2) == economics(band_b, d2)
+    assert all(f["symbol"] != affected for f in economics(band_a, d2))
+    same_late, _, _ = run(tmp_path / "late-same-ref", unexplained_ex=True, explicit_ex_time="T15:31:00+08:00",
+                           ex_reference=10)
+    same_early, _, _ = run(tmp_path / "early-same-ref", unexplained_ex=True, explicit_ex_time="T08:30:00+08:00",
+                            ex_reference=10)
+    assert economics(same_early, d2) == economics(normal, d2)
+    assert all(f["symbol"] != affected for f in economics(same_late, d2))
+    for result in (late, other_late, band_a, band_b, same_late):
+        attempt = next(row for row in result["order_attempts"] if row["date"] == d2)
+        assert {"symbol": affected, "reason": "opening_price_reference_after_cutoff"} in [
+            {key: item[key] for key in ("symbol", "reason")} for item in attempt["unfilled"]]
+        assert not attempt["batch_complete"]
 
     before, days, affected = run(tmp_path / "late-event-a", late_dividend_time="T15:31:00+08:00")
     after, _, _ = run(tmp_path / "late-event-b", late_dividend_time="T16:00:00+08:00")
     intraday, _, _ = run(tmp_path / "intraday-event", late_dividend_time="T10:00:00+08:00")
+    midnight, _, _ = run(tmp_path / "end-of-day-event", late_dividend_time="T23:59:30+08:00")
     d3 = days[3]
     assert economics(intraday, d3) == economics(before, d3)
     assert intraday["equity_curve"][3]["decision_valuation"]["nav"] is None
@@ -441,6 +466,9 @@ def test_late_rights_and_dividend_disputes_do_not_change_earlier_open(tmp_path):
     assert before["equity_curve"][3]["decision_valuation"] == after["equity_curve"][3]["decision_valuation"]
     assert before["equity_curve"][3]["nav"] is None and after["equity_curve"][3]["nav"] is None
     assert before["equity_curve"][3]["holdings"][affected]["market_value"] is None
+    assert economics(before, d3) == economics(midnight, d3)
+    assert before["equity_curve"][3]["decision_valuation"] == midnight["equity_curve"][3]["decision_valuation"]
+    assert midnight["equity_curve"][3]["nav"] is None
 
 
 def test_late_close_mark_does_not_leak_into_daily_decision_equity(tmp_path):

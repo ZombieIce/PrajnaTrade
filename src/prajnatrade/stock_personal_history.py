@@ -1,5 +1,7 @@
 """A non-published personal historical view of one verified stock Data build."""
 
+from datetime import datetime, time
+
 from prajnatrade.asset_class import ETF, asset_class
 from prajnatrade.data_replay import cash_events_from_facts, derive_stock_series
 from prajnatrade.market_replay import (
@@ -9,6 +11,7 @@ from prajnatrade.market_replay import (
     personal_risk_warning_marks,
     personal_suspension_bridge,
 )
+from prajnatrade.trading_status import CN_TZ
 
 PERSONAL_HISTORY = "personal_stock_daily_history_v1"
 
@@ -54,8 +57,13 @@ def personal_history_rows(manifest: dict, rows: dict, market_evidence: dict) -> 
         # The original archival fields remain intact in the returned view.
         derived_inputs.append({**row, "available_at": close, "close_available_at": close})
         assumed += 1
-    bars = [{**row, "personal_history_assumption": PERSONAL_HISTORY, "personal_reference_release_at": release}
-            if (release := personal_reference_release_at(row, sources, status_rows)) else row for row in bars]
+    for index, row in enumerate(bars):
+        release = personal_reference_release_at(row, sources, status_rows)
+        if release is not None:
+            opening = datetime.combine(datetime.fromisoformat(row["date"]).date(), time(9, 30), tzinfo=CN_TZ)
+            bars[index] = {**row, "personal_history_assumption": PERSONAL_HISTORY,
+                           "personal_reference_release_at": release,
+                           "personal_open_reference_late": datetime.fromisoformat(release) > opening}
     _, ex_terms = cash_events_from_facts(rows["dividend_facts"])
     shares = [row for row in rows["corporate_actions"] if row["type"] == "share_adjustment"]
     replayed = derive_stock_series(derived_inputs, ex_terms, shares)

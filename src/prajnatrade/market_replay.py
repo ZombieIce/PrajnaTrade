@@ -467,7 +467,9 @@ def personal_suspension_bridge(row: dict, evidence: dict[str, dict], status_rows
 
 def personal_reference_release_at(row: dict, evidence: dict, status_rows: dict) -> str | None:
     """An explicitly timestamped, reconciled reference, not a daily price's receipt."""
-    reference = row.get("ex_right_reference")
+    if row.get("price_limits") is None:
+        return None
+    reference = row.get("ex_right_reference") or row.get("previous_close")
     if reference is None:
         return None
     timestamps = []

@@ -12,6 +12,7 @@ from prajnatrade.decision_window import (
     normalize_decision_policy,
 )
 from prajnatrade.market_replay import verified_session_ranges
+from prajnatrade.stock_dividends import dividend_cutoff
 from prajnatrade.valuation import (
     availability_timestamp,
     available_by,
@@ -118,11 +119,10 @@ def personal_feature_gap_reasons(manifest: dict, rows: dict, policy: dict) -> di
     sessions = sorted(row["date"] for row in rows["calendar"])
     by_key = {_session_key(row): row for row in rows["raw_bars"]}
     reasons = defaultdict(lambda: defaultdict(set))
-    eod_policy = {**policy, "signal_cutoff": "23:59"}
-    for phase, phase_policy in (("personal_feature_gap", policy), ("personal_close_feature_gap", eod_policy)):
-        cash = dividend_gaps(rows["dividend_facts"], sessions, phase_policy)
+    for phase, end_of_day in (("personal_feature_gap", False), ("personal_close_feature_gap", True)):
+        cash = dividend_gaps(rows["dividend_facts"], sessions, policy, end_of_day=end_of_day)
         gaps = _market_and_cash_gaps(manifest, cash)
-        gaps.extend(_observation_gaps(manifest, rows, phase_policy, gaps, personal_history=True))
+        gaps.extend(_observation_gaps(manifest, rows, policy, gaps, personal_history=True))
         for gap in gaps:
             if "feature" not in gap["impacts"]:
                 continue
@@ -138,7 +138,7 @@ def personal_feature_gap_reasons(manifest: dict, rows: dict, policy: dict) -> di
             if release is None:
                 continue
             index = bisect_left(sessions, max(gap["date"], release.astimezone(CN_TZ).date().isoformat()))
-            if index < len(sessions) and release > decision_cutoff(sessions[index], phase_policy):
+            if index < len(sessions) and release > dividend_cutoff(sessions[index], policy, end_of_day=end_of_day):
                 index += 1
             if index == len(sessions):
                 continue
@@ -212,7 +212,7 @@ def _daily_personal_scope(manifest, rows, gaps, verified, warmup_sessions):
             else:
                 excluded[symbol] = sorted(set(reasons[day, symbol])) or ["missing_qualified_observation"]
             if (row.get("trading_status") in ("trading", "partial_halt") and valid_price(row.get("open"))
-                    and valid_price(row.get("volume"))):
+                    and valid_price(row.get("volume")) and not row.get("personal_open_reference_late")):
                 execution.append(symbol)
             if ((row.get("trading_status") in ("trading", "partial_halt") and valid_price(row.get("close"))
                  and close_available(row, cutoff, manifest["data_kind"], personal_history=True))
