@@ -88,6 +88,19 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     real_open, real_pread = os.open, os.pread
     seen, spans = Counter(), {}
     checked = []
+    reads = Counter()
+    path_open = Path.open
+
+    def count_metadata(target):
+        group = target.parent.parent.name
+        if group in {"daily_versions", "pack_receipts"}:
+            reads[group, target.name] += 1
+
+    def track(target, *args, **kwargs):
+        count_metadata(target)
+        return path_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track)
     read_headers = etf_handoff._read_recorded_headers
 
     def headers(*args, **kwargs):
@@ -96,6 +109,7 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
 
     def guard(path, flags, *args, **kw):
         target = Path(path)
+        count_metadata(target)
         assert target.parent.parent.name not in {"daily_parquet", "daily_sources", "daily_clocks"}
         if target.parent.parent.name == "etf_members":
             assert target in paths, "opened a superseded or unselected member"
@@ -120,6 +134,7 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     for first, baseline in zip((0, 8), expected, strict=True):
         seen.clear()
         checked.clear()
+        reads.clear()
         for path, index in paths.items():
             info = path.stat()
             allowed = {index["footer"]: index["size"]}
@@ -129,13 +144,21 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
                     allowed[left] = right
             spans[info.st_dev, info.st_ino] = allowed
         with no_payload(monkeypatch), datasets.open_price_portfolio(roots, "plum", preview=False) as view:
+            refs = view._source.stored["plan"]["field_references"]
+            assert len(refs) == len(six)
+            expected_reads = Counter(("daily_versions", ref["version_id"]) for ref in refs)
+            expected_reads.update(("pack_receipts", ref["receipt_id"]) for ref in refs)
+            expected_reads.update(("pack_receipts", key) for key in (parent, view._record["version_id"]))
+            assert reads == expected_reads
             window = view.for_scoring(days[first + 120], days[134])
             assert window.portfolio_layout() == "member_file"
             assert not seen
             assert window.portfolio_projection(expected_layout="member_file") == baseline
             assert seen == Counter(paths.keys())
             assert all(not pending for pending in spans.values())
+            window.check_admitted_inputs()
             assert len(checked) == 1
+            assert reads == expected_reads
             with pytest.raises(ValueError):
                 window.portfolio_projection(end=days[135])
     seen.clear()
@@ -159,20 +182,41 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
             view.portfolio_projection(expected_layout="frozen_columns")
         with pytest.raises(ValueError):
             view.portfolio_projection(symbols=["159985"])
-        ref = view._source.original_parent.stored["plan"]["field_references"][0]
+        ref = view._source.stored["plan"]["field_references"][0]
         version, receipt = ref["version_id"], ref["receipt_id"]
-        for target in (lake / "daily_versions" / version[:2] / version,
-                       lake / "pack_receipts" / receipt[:2] / receipt,
-                       lake / "pack_receipts" / parent[:2] / parent,
-                       lake / "etf_layout_links" / parent[:2] / parent,
-                       lake / "etf_indexes" / pins[six[0]][:2] / pins[six[0]]):
+        child = view._record["version_id"]
+        request_id = view._source.headers[version]["acquisition"]["request_id"]
+        witness = lake / "daily_acquisition_commits" / request_id[:2] / request_id
+        moved = witness.with_suffix(".absent")
+        witness.rename(moved)
+        try:
+            with pytest.raises((ValueError, OSError)):
+                view.check_admitted_inputs()
+        finally:
+            moved.rename(witness)
+    for target in (lake / "daily_versions" / version[:2] / version,
+                   lake / "pack_receipts" / receipt[:2] / receipt,
+                   lake / "pack_receipts" / parent[:2] / parent,
+                   lake / "pack_receipts" / child[:2] / child,
+                   lake / "daily_acquisitions" / request_id[:2] / request_id,
+                   lake / "etf_layout_links" / parent[:2] / parent,
+                   lake / "etf_indexes" / pins[six[0]][:2] / pins[six[0]]):
+        # Reopen after each repair. A prior identity change must not mask a later fault.
+        with no_payload(monkeypatch), datasets.open_price_portfolio(roots, "plum", preview=False) as view:
+            assert view.portfolio_layout() == "member_file"
             raw = target.read_bytes()
             try:
                 target.write_bytes(b"x" * len(raw))
                 with pytest.raises((ValueError, OSError)):
                     view.portfolio_layout()
+                if target.parent.parent.name in {"daily_versions", "pack_receipts", "daily_acquisitions"}:
+                    with pytest.raises((ValueError, OSError)):
+                        view.check_admitted_inputs()
             finally:
                 target.write_bytes(raw)
+            if target.parent.parent.name in {"daily_versions", "pack_receipts"}:
+                with pytest.raises(ValueError, match="Changed admitted"):
+                    view.check_admitted_inputs()
         assert not seen
     data_report(ws, capsys, "etf-dataset", "--name", "orchard", "--withdraw-source")
     with pytest.raises(ValueError), datasets.open_price_portfolio(roots, "plum", preview=False):

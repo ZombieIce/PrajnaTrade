@@ -225,7 +225,24 @@ has no authority to read protected price data.
 Confirmation records only a new source. Use the normal `etf-dataset --name NAME`
 preview and its confirmation with the returned source version, original
 `--warmup 120` and original `--discovery-end` to freeze that independent dataset.
-Price-only Discovery can use committed columns of the original parent or
+
+For price-only Discovery a completed migration of the direct parent takes
+precedence over Development columns for every scoring window. The locked
+reader checks the sealed parent and child handoffs and their exact shard
+references. It reads the child basket's version headers and field receipts
+once for its frozen calendar, observation times and field permissions.
+This does not read bars for the parent basket. The complete intake audit of
+unselected historical copies belongs to publication, update and deep review.
+
+The reader verifies installation ancestry around the metadata batch, while
+checking the active owner, private roots, source controls and deadlines within
+it. Layout, projection and publication recheck both freezes and Builds, current
+acquisition links and physical bindings of the admitted evidence. A missing or
+changed dependency stops the operation. The requested warmup and scoring
+range still constrain every price read. No admission survives the command.
+
+Only when the parent has no migration commitment can price-only Discovery
+use committed columns of the original parent or
 another basket derived directly from it. Data checks the existing freeze
 index, owner, handoff versions, shard and field references. The chosen
 layout must cover all requested members and fields for a continuous suffix
