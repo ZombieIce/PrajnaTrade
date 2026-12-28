@@ -20,7 +20,8 @@ from prajna_core.shadow.dashboard_replay import observation_allocations
 
 @pytest.mark.usefixtures("isolated_market_roots")
 @pytest.mark.parametrize("platform", [True], indirect=True)
-def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfers, platform, monkeypatch, request):
+@pytest.mark.parametrize("migrated", [False, True], ids=["new", "converted"])
+def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfers, platform, monkeypatch, request, migrated):
     ws, journal = tmp_path / "managed", tmp_path / "sample"
     journal.mkdir(mode=0o700)
     assert initialize(ws, platform).returncode == 0
@@ -32,12 +33,32 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
         return history(ws, capsys, "--execute", "--dataset", "watch", "--personal-research",
                        "--symbols", *symbols, start=start, end=end)
 
-    first = publish("2026-11-27")
+    with monkeypatch.context() as old:
+        if migrated:
+            from test_v2_etf_history import legacy_daily
+
+            from prajna_core.data import etf_handoff
+
+            legacy_daily(old)
+            archive = etf_handoff.archive_pack_receipt
+
+            def old_receipt(root, row):
+                row.pop("member_indexes", None)
+                return archive(root, row)
+
+            old.setattr(etf_members, "publish", lambda *a, **kw: {})
+            old.setattr(etf_handoff, "archive_pack_receipt", old_receipt)
+        first = publish("2026-11-27")
     version = first["etf_handoff_version"]
     opts = ("etf-dataset", "--name", "watch", "--warmup", "2", "--explore")
     preview = data_report(ws, capsys, *opts)
     frozen = data_report(ws, capsys, *opts, "--confirm", preview["preview_id"])
     assert frozen["source_version_id"] == version
+    if migrated:
+        result = history(ws, capsys, "--offline", "--organize-source", "--version", version,
+                         "--dataset", "watch", "--personal-research", "--symbols", *symbols,
+                         start=start, end="2026-11-27")
+        assert result["etf_handoff_version"] == version and result["requests"] == 0
     calls, opens, seen = [], [], []
     read = etf_members._read_member
 
@@ -104,6 +125,9 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
                               "--personal-research", "--dataset", "watch", "--score-start", "2026-11-25",
                               "--compare", "--execute"])
         out = capsys.readouterr().out
+        if migrated and family == "etf_price_volume":
+            assert result == 2 and not opens
+            continue
         assert result == 0, out
         comparison = json.loads(out)
         assert comparison["comparison"]["version_id"] == version and len(comparison["reports"]) == 2

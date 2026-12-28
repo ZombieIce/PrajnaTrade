@@ -1598,7 +1598,10 @@ class PersonalDatasetView:
         r = self._record
         data = self._source.request.roots.data
         compact = any(member_source(self._source.headers[v]) for v in {key[0] for key in objects})
-        parts = self._portfolio_parts(objects) if prefer_members or compact else ((None, objects),)
+        if prefer_members or compact:
+            parts = self._portfolio_parts(objects)
+        else:
+            parts = ((self._member_report(original=True), objects),)
         if expected_layout is not None and self._layout_name(parts) != expected_layout:
             raise DatasetIntakeError("The selected ETF layout changed after preview")
         if (prefer_members and set(selected["symbols"]) < set(self._selection["symbols"])
@@ -2252,22 +2255,20 @@ def _validation_projection(roots, view, reference, binding, checkpoint):
            for issue in row.get("session_issues", ())):
         raise DatasetIntakeError("Validation ETF evidence incomplete: missing quote, status or share-event terms")
     requests, fingerprints = selected_native_etf_partitions(admitted, source.headers, source.receipts)
-    compact = {v for v in {key[0] for key in requests} if member_source(source.headers[v])}
-    dated = {key: fields for key, fields in requests.items() if key[0] not in compact}
     checkpoint()
-    rows = []
-    if dated:
-        require_retained_parquet_refs(roots.data, (fingerprints[key] for key in dated))
-        checkpoint()
-        rows.extend(materialize_native_etf_cells(roots.data, dated, checkpoint, kind, validation=True))
-    if compact:
+    report = view._member_report(original=True, checkpoint=checkpoint) if kind == "real" else None
+    if report is not None:
         from prajna_core.data.etf_members import materialize
 
-        report = view._member_report(original=True, checkpoint=checkpoint)
-        if report is None or report["read_layout"] != "member_file":
+        if report["read_layout"] != "member_file":
             raise DatasetIntakeError("Missing original ETF Validation supply indexes")
-        members = {key: fields for key, fields in requests.items() if key[0] in compact}
-        rows.extend(materialize(roots.data, report, members, checkpoint))
+        rows = materialize(roots.data, report, requests, checkpoint)
+    else:
+        if any(member_source(source.headers[v]) for v, _, _ in requests):
+            raise DatasetIntakeError("Missing original ETF Validation supply indexes")
+        require_retained_parquet_refs(roots.data, fingerprints.values())
+        checkpoint()
+        rows = materialize_native_etf_cells(roots.data, requests, checkpoint, kind, validation=True)
     values = [{**row, "restriction": "ordinary_validation_price_proxy_only"} if row["grade"] == "L3" else row
               for row in rows]
     events = share_events(reference["symbols"], days, data_kind=kind)
@@ -2363,6 +2364,65 @@ def withdraw_personal_dataset_source(roots, name, *, source_version=None):
             _write(origin_path, {**origin, "withdrawals": sorted([*origin["withdrawals"], key])})
             _write(path, body)
         return {"scope": "personal_etf_source_withdrawal_v1", "status": "completed", "dataset_name": name}
+
+def _matching_original_indexes(source):
+    """Indexes are hints only. The target archive must independently prove all contents."""
+    from prajna_core.data.etf_handoff import member_inputs
+    from prajna_core.data.etf_members import layout
+
+    data = source.request.roots.data
+    wanted = {symbol: member_inputs(source.stored, symbol) for symbol in source.request.symbols}
+    pins = {}
+    for _, row in _source_rows(source.request):
+        if (row["interval"] != source.body["interval"] or row.get("independent_history")
+                or row["source_version_id"] == source.body["source_version_id"]):
+            continue
+        selected = wanted.keys() & set(row["symbols"]) - pins.keys()
+        if not selected:
+            continue
+        source.checkpoint()
+        version = row["source_version_id"]
+        report = read_pack_receipt(data, version)
+        if "date_view" in report["plan"]:
+            continue
+        same = {s for s in selected if member_inputs(report, s) == wanted[s]}
+        if same:
+            existing = report.get("member_indexes") or layout(data, version)
+            if existing is not None:
+                pins.update({s: existing[s] for s in same})
+    return pins
+
+
+def organize_named_source(roots, name, version, symbols, dates):
+    """Archive-owner maintenance. Never return observations or project a protected study."""
+    from prajna_core.data.etf_handoff import read_etf_handoff
+    from prajna_core.data.etf_members import organize_locked
+
+    require_no_personal_dataset_lease()
+    name = normalize_personal_dataset_name(name)
+    version = sha256_text(version, "ETF archive version")
+    lake = market_lake(roots.data)
+    with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
+        record = _frozen_parent(shared_native_cycle_records(lake), version)
+        if record["dataset_name"] != name:
+            raise DatasetIntakeError("Expected the exact original ETF archive name")
+        source = _load_source(roots, name, version=version, key=record["source_id"])
+        request = source.request
+        if (request.data_kind != "real" or request.independent_history or "date_view" in source.stored["plan"]
+                or request.dates != dates or tuple(selected_etf_symbols(symbols)) != request.symbols
+                or source.stored.get("coverage_status") != "complete"):
+            raise DatasetIntakeError("Expected the complete original ETF archive and interval")
+        members = {}
+        read_etf_handoff(roots, version, symbols=list(request.symbols), start=dates.start, end=dates.end,
+                         expected_data_kind="real", archive_reference=PERSONAL_ARCHIVE,
+                         evidence_purpose=source.stored["plan"]["evidence_purpose"],
+                         before_read=source.checkpoint, legacy_members=members)
+        if "member_indexes" not in source.stored:
+            organize_locked(roots.data, version, members, source.checkpoint, lambda: _matching_original_indexes(source))
+        source.checkpoint()
+        return {"scope": "etf_history_v1", "status": "recorded", "requests": 0, "transfers": [],
+                "etf_handoff_version": version, "dataset_id": record["dataset_id"], "layout": "member_file"}
+
 
 def organize_named_history(roots, name, symbols, dates):
     """Re-use an existing verified frozen intake without acquiring or changing its cut."""
@@ -2460,16 +2520,30 @@ def open_sample_history(roots, name, symbols, *, expected=None):
             source = updated
         if protected.intersection(days):
             raise DatasetIntakeError("Sample history includes protected sessions")
-        if any(item.stored.get("coverage_status") != "complete" or "member_indexes" not in item.stored
-               or not all(member_source(h) for h in item.headers.values()) for item, _ in additions):
-            raise DatasetIntakeError("Expected complete personal ETF member publications")
+        from prajna_core.data.etf_members import layout
+
+        migrated = {}
+        approved = []
+        for item, dates in additions:
+            if item.stored.get("coverage_status") != "complete":
+                raise DatasetIntakeError("Expected complete personal ETF member publications")
+            if "member_indexes" not in item.stored:
+                identity = item.body["source_version_id"]
+                pins = layout(roots.data, identity)
+                if not pins or set(pins) != set(item.request.symbols):
+                    raise DatasetIntakeError("Expected complete personal ETF member publications")
+                migrated[identity] = pins
+                item = replace(item, stored={**item.stored, "member_indexes": pins})
+            approved.append((item, tuple(dates)))
+        approved = tuple(approved)
 
         def current():
             view.checkpoint()
             for item, _ in additions[1:]:
                 item.checkpoint()
-
-        approved = tuple((item, tuple(dates)) for item, dates in additions)
+            for identity, pins in migrated.items():
+                if layout(roots.data, identity) != pins:
+                    raise DatasetIntakeError("Changed ETF sample source layout")
 
         def read(item, sessions, guard):
             from prajna_core.data.etf_members import materialize

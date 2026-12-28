@@ -39,7 +39,7 @@ from prajna_core.workspace.upgrade import safe_directory
 
 # A prefix is not authority to copy or remove a user's files.
 _OBJECTS = frozenset({
-    "etf_frozen_commits", "etf_frozen_links", "etf_layout_links", "etf_layouts", "etf_members", "etf_indexes", "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
+    "etf_frozen_commits", "etf_frozen_links", "etf_layout_commits", "etf_layout_links", "etf_layouts", "etf_members", "etf_indexes", "daily_sources", "daily_versions", "daily_parquet", "daily_builds",
     "daily_rejections", "daily_projections", "daily_clocks", "pack_receipts", "universe_sources",
 }) | ACQUISITION_BINDINGS
 
@@ -118,7 +118,7 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
                 files[key] = fingerprint
             elif path.name == fingerprint and path.parent.name == fingerprint[:2]:
                 files[key] = fingerprint
-            elif (group.name in ACQUISITION_BINDINGS | {"etf_layout_links", "etf_frozen_links", "etf_frozen_commits"} and re.fullmatch("[0-9a-f]{64}", path.name)
+            elif (group.name in ACQUISITION_BINDINGS | {"etf_layout_commits", "etf_layout_links", "etf_frozen_links", "etf_frozen_commits"} and re.fullmatch("[0-9a-f]{64}", path.name)
                   and path.parent.name == path.name[:2]):
                 files[key] = fingerprint
             else:
@@ -211,6 +211,10 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
 
     for key in files:
         group = key.parts[0]
+        if group == "etf_layout_commits":
+            if files.get(Path("etf_layout_links", key.parent.name, key.name)) != files[key]:
+                raise ValueError("Missing committed ETF source layout")
+            continue
         if group == "etf_frozen_commits":
             if files.get(Path("etf_frozen_links", key.parent.name, key.name)) != files[key]:
                 raise ValueError("Missing committed ETF layout")

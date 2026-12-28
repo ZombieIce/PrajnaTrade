@@ -90,6 +90,36 @@ No file is recreated or copied. Missing files never signal a format change.
 The general metadata-only date view remains unchanged. Full consumer acceptance
 is pending before changing the writer policy. Twenty-day blocks remain historical evidence.
 
+### Offline organization of the original archive
+
+An operator maintaining one exact original personal history runs the Data
+command below. This is a one-time storage operation. Researchers keep using
+the existing dataset name and the original split.
+
+```sh
+prajna-data etf-history --offline --organize-source --personal-research --dataset NAME --version ORIGINAL --symbols CODE... --start START --end END
+```
+
+Use the complete registered archive selection. The original local archive
+permission, source registration, current field receipts and independent
+source custody remain required. A child selection cannot stand in for its
+parent. No data is downloaded or returned. Data compares the signed inputs
+and the retained normalized rows with each original partition. It reopens
+each proposed member to compare all dates, prices, volume, amount, nulls,
+suspensions and observation clocks before publishing the source link.
+A second reference detects a missing link. Repeating maintenance can
+restore that missing link after verifying the original version and all
+retained member data. A conflicting link or damaged file blocks the operation.
+A retry after staging can reuse the immutable objects. Keep the original
+evidence and pre-maintenance backup for recovery.
+
+A matching version, interval and field receipt set can supply an existing
+index only after comparison against the target's verified rows. Native
+member releases are checked in place. Development and independent Validation
+continue to select their own allowed fields and dates. An archived volume
+value cannot confer volume access. The independent supply comes from the
+original version, never a narrower Development publication.
+
 ### Offline organization of one existing named freeze
 
 For an explicitly authorized upgrade, the operator can issue the following
@@ -100,7 +130,7 @@ prajna-data etf-history --offline --personal-research --dataset NAME --symbols C
 ```
 
 This form without a version requires one existing named freeze. It does not
-register a new dataset. With an explicit parent version the command still
+register a new dataset. With an explicit parent version and no maintenance flag the command still
 derives a strict subset. Pinned history replay without a dataset stays read-only.
 
 The [locked writer](../../native/layout430/README.md) groups column chunks

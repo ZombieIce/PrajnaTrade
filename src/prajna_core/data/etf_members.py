@@ -109,8 +109,12 @@ def contiguous_members(data, pins, checkpoint):
 
 def write_frozen_member(lake, symbol, days, checkpoint):
     """Publish one contiguous immutable member under the caller's existing writer lock."""
+    return _write_member(lake, symbol, days, checkpoint, column_layout=True)
+
+
+def _write_member(lake, symbol, days, checkpoint, *, column_layout):
     checkpoint()
-    raw, index = _encode(symbol, days, column_layout=True)
+    raw, index = _encode(symbol, days, column_layout=column_layout)
     encoded = canonical_json(index).encode("ascii")
     pin = _hash(encoded)
     checkpoint()
@@ -344,37 +348,73 @@ def _materialize(data, report, objects, check, read):
     return sorted(values, key=lambda row: (row["session"], row["symbol"], row["field"]))
 
 
+def _layout_id(lake, group, version):
+    from prajna_core.data.local_evidence import read_local_packet
+
+    link = _object(lake, _key(group, version))
+    if not os.path.lexists(link):
+        return None
+    return read_local_packet(link, "ETF layout binding", limit=64).decode("ascii")
+
+
+def _layout_indexes(lake, version, key):
+    body = json.loads(_checked(lake, "etf_layouts", key))
+    if body["source"] != version or body["schema"] != "etf_member_layout_v1" or not body["member_indexes"]:
+        raise ValueError("Wrong ETF layout source")
+    return body["member_indexes"]
+
+
 def layout(data, version):
     """Resolve only the exact, immutable legacy publication. No inventory scan."""
     lake = market_lake(data)
-    link = _object(lake, _key("etf_layout_links", version))
-    if not link.exists():
-        return None
-    from prajna_core.data.local_evidence import read_local_packet
-
-    key = read_local_packet(link, "ETF layout binding", limit=64).decode("ascii")
-    body = json.loads(_checked(lake, "etf_layouts", key))
-    if body["source"] != version or body["schema"] != "etf_member_layout_v1":
-        raise ValueError("Wrong ETF layout source")
-    return body["member_indexes"]
+    key = _layout_id(lake, "etf_layout_links", version)
+    committed = _layout_id(lake, "etf_layout_commits", version)
+    if committed is not None and key != committed:
+        raise ValueError("Missing or conflicting committed ETF source layout")
+    return _layout_indexes(lake, version, key) if key is not None else None
 
 
 def organize(data, version, members, checkpoint):
     """Commit the binding last. Existing bytes must match even after an interrupted write."""
     lake = market_lake(data)
+    with legacy_v1.writer_lock(lake):
+        organize_locked(data, version, members, checkpoint, dict)
+
+
+def organize_locked(data, version, members, checkpoint, reusable):
+    """Data maintenance under the existing lake writer lock. Verify every row before linking."""
+    from prajna_core.data.etf_layout_component import supported_target
+
+    lake = market_lake(data)
     checkpoint()
-    existing = layout(data, version)
-    if existing is not None:
-        verify_members(data, existing, members, checkpoint)
+    link = _layout_id(lake, "etf_layout_links", version)
+    committed = _layout_id(lake, "etf_layout_commits", version)
+    if link is not None and committed is not None and link != committed:
+        raise ValueError("Conflicting ETF source commitment")
+    if link is not None or committed is not None:
+        key = link if link is not None else committed
+        existing = _layout_indexes(lake, version, key)
+        verify_members(data, existing, members, checkpoint, for_publication=True)
+        if link is None or committed is None:
+            group = "etf_layout_links" if link is None else "etf_layout_commits"
+            checkpoint()
+            _archive(lake, _key(group, version), key.encode("ascii"))
         return
-    pins = publish(data, members)
+    pins = dict(reusable())
+    if not pins.keys() <= members.keys():
+        raise ValueError("Unexpected ETF members")
+    for symbol, days in sorted(members.items()):
+        if symbol not in pins:
+            pins[symbol] = _write_member(lake, symbol, days, checkpoint, column_layout=supported_target())
+    verify_members(data, pins, members, checkpoint, for_publication=True)
     body = {"source": version, "schema": "etf_member_layout_v1", "member_indexes": pins}
     raw = canonical_json(body).encode("ascii")
     key = _hash(raw)
     checkpoint()
-    with legacy_v1.writer_lock(lake):
-        _archive(lake, _key("etf_layouts", key), raw)
-        _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
+    _archive(lake, _key("etf_layouts", key), raw)
+    checkpoint()
+    _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
+    _archive(lake, _key("etf_layout_commits", version), key.encode("ascii"))
 
 
 def verify_members(data, pins, members, checkpoint=None, *, for_publication=False):
