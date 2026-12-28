@@ -101,8 +101,11 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     plan = intake(six, "plum", "--preview", *args)
     intake(six, "plum", "--offline", *args, "--confirm-independent-history", plan["preview_id"])
     freeze("plum")
-    intake(six[:2], "pair", "--offline", "--version", parent)
+    pair = intake(six[:2], "pair", "--offline", "--version", parent)
     freeze("pair")
+    alias = intake(six[:2], "pear", "--offline", "--version", parent)
+    assert pair["etf_handoff_version"] == alias["etf_handoff_version"]
+    freeze("pear")
     organize_for_reader(roots, parent_symbols, monkeypatch, "orchard", days[0], days[-1])
     with datasets.open_price_portfolio(roots, "plum", preview=False) as view:
         original_order = list(view._source.receipts)
@@ -173,7 +176,7 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
         assert direct.portfolio_layout() == "member_file"
         parent_build = direct._record["build_id"]
         reject_at_publication(tmp_path / "trial" / "direct", direct.check_admitted_inputs, next(iter(paths)))
-    for name in ("orchard", "pair"):
+    for name in ("orchard", "pair", "pear"):
         with datasets.open_price_portfolio(roots, name, preview=False) as ordinary:
             assert ordinary.portfolio_layout() == "member_file"
             ordinary.check_admitted_inputs()
@@ -186,6 +189,28 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
         with datasets.open_price_portfolio(roots, name, preview=False) as ordinary:
             reject_at_publication(tmp_path / "trial" / (name + "_build"), ordinary.check_admitted_inputs,
                                   lake / "daily_builds" / parent_build[:2] / parent_build)
+    # A valid read must not attest a replacement installed immediately afterwards.
+    receipt = lake / "pack_receipts" / parent[:2] / parent
+    saved_receipt = receipt.with_suffix(".original")
+    read = etf_handoff.read_pack_receipt
+
+    def replace_after_read(data, version, **kw):
+        result = read(data, version, **kw)
+        if version == parent and not saved_receipt.exists():
+            receipt.rename(saved_receipt)
+            receipt.write_bytes(b"changed")
+        return result
+
+    try:
+        with monkeypatch.context() as changed:
+            changed.setattr(etf_handoff, "read_pack_receipt", replace_after_read)
+            with pytest.raises((ValueError, OSError)):
+                with datasets.open_price_portfolio(roots, "orchard", preview=False) as direct:
+                    direct.check_admitted_inputs()
+            assert saved_receipt.exists()
+    finally:
+        if saved_receipt.exists():
+            saved_receipt.replace(receipt)
     assert not seen
     for first, baseline in zip((0, 8), expected, strict=True):
         seen.clear()

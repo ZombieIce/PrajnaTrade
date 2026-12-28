@@ -1614,9 +1614,11 @@ class PersonalDatasetView:
                 _check_registered_build(source.original_parent, parent)
             else:
                 _report_source(replace(source.request, name=parent["dataset_name"]), parent, shared)
-        record = _frozen_parent(shared, source.body["source_version_id"])
-        if digest(record) != source.freeze_digest:
+        # Two named subsets can legitimately share a handoff version.
+        matches = [r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE and r["source_id"] == source.key]
+        if len(matches) != 1 or digest(matches[0]) != source.freeze_digest:
             raise DatasetIntakeError("ETF child freeze changed")
+        record = matches[0]
         _check_frozen_scope(roots, source, record, shared)
         _check_registered_build(source, record)
         check_view_bindings(roots, source.view_bindings, source.headers, source.stored["plan"])

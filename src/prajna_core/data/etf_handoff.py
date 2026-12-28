@@ -699,7 +699,13 @@ def preflight_etf_increment(roots, version, *, through, additions, as_of, **scop
 def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVIDENCE_PURPOSE, price_bindings=None):
     """Authenticated operator metadata only. Never recompose an unsplit payload."""
     before_read()
-    stored = read_pack_receipt(roots.data, sha256_text(version, "ETF field handoff"))
+    version = sha256_text(version, "ETF field handoff")
+    if price_bindings is not None:
+        lake = market_lake(roots.data)
+        receipt_pin = _object_binding(lake, "pack_receipts", version)
+        stored = read_pack_receipt(roots.data, version, pin=receipt_pin)
+    else:
+        stored = read_pack_receipt(roots.data, version)
     bind_links = None
     if price_bindings is not None and "member_indexes" not in stored:
         from prajna_core.data.etf_members import layout
@@ -707,9 +713,9 @@ def read_field_handoff_headers(roots, version, before_read, *, purpose=FIELD_EVI
         plan = stored["plan"]
         parents = plan.get("date_view", {}).get("parents", [version])
         if len(parents) == 1 and layout(roots.data, parents[0]) is not None:
-            lake = market_lake(roots.data)
-            for key in {version, parents[0]}:
-                price_bindings["pack_receipts", key] = _object_binding(lake, "pack_receipts", key)
+            price_bindings["pack_receipts", version] = receipt_pin
+            if parents[0] != version:
+                price_bindings["pack_receipts", parents[0]] = _object_binding(lake, "pack_receipts", parents[0])
             bind_links = _bind_price_plan(lake, plan, price_bindings)
     if "date_view" in stored["plan"]:
         if purpose != FIELD_EVIDENCE_PURPOSE:
