@@ -52,6 +52,8 @@ def add_options(command, once):
     command.add_argument("--dataset", action=once, metavar="NAME",
                          help="Pin a new source. Offline with exact symbols and dates organizes the existing frozen dataset. Add --version to derive a strict parent subset")
     command.add_argument("--version", action=once, help="Exact published ETF history (offline); with --dataset, the frozen parent source")
+    command.add_argument("--organize-source", action="store_true",
+                         help="Data maintenance only. Offline, verify and organize one original archive version")
     command.add_argument("--independent-history", action="store_true",
                          help="Metadata-only preview of independent history within an exact frozen parent")
     command.add_argument("--effective-start", action=once,
@@ -135,6 +137,13 @@ def history(roots, args):
         confirmation = getattr(args, "confirm_independent_history", None)
         if (effective_start is not None or confirmation is not None) and not getattr(args, "independent_history", False):
             raise HistoryError("Independent ETF history options require the independent entry")
+        if getattr(args, "organize_source", False):
+            from prajna_core.data.etf_personal_dataset import organize_named_source
+
+            if (args.mode != "offline" or not args.personal_research or not args.dataset or not args.version
+                    or not args.symbols or args.replay_precision is not None or args.independent_history):
+                raise HistoryError("Expected the exact original offline personal ETF archive selection")
+            return organize_named_source(roots, args.dataset, args.version, args.symbols, DateRange(args.start, args.end))
         if getattr(args, "independent_history", False):
             from prajna_core.data.etf_personal_dataset import (
                 DatasetIntakeError,

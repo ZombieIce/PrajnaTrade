@@ -339,9 +339,7 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
     roots = resolve_workspace(workspace)
     with _scoped_projection_reads(roots.data, parent, "510880", set(days[7:9]), compact, monkeypatch) as (reads, allowed):
         with etf_personal_dataset.open_personal_discovery(roots, "five-register", version_id=child_cut["dataset_id"]) as view:
-            # Only the explicit legacy fixture retains both daily partitions and a member file.
-            # The normal research portfolio chooses members, but the verified generic projection
-            # may still read native dated partitions when the source is not compact.
+            # Both paths must use the member once a bound original is available.
             assert view.portfolio_layout() == "member_file"
             project = view.portfolio_projection if compact else view.observations
             projection = project(symbols=["510880"], fields=["etf_close"], start=days[7], end=days[8])
@@ -368,7 +366,15 @@ def test_independent_history_preview_reuses_only_authorized_metadata(tmp_path, c
                     with parent_path.open("r+b") as f:
                         f.write(raw)
             assert parent_path.read_bytes() == raw
-        assert reads["member"] > 0 if compact else reads["partitions"] == allowed and len(allowed) == 2
+        assert reads["member"] > 0 and not reads["partitions"]
+        if not compact:
+            # A pre-organization archive still has exactly two authorized daily objects.
+            with monkeypatch.context() as patch:
+                patch.setattr(etf_personal_dataset, "_independent_original_pins", lambda *_: None)
+                with etf_personal_dataset.open_personal_discovery(roots, "five-register") as prior:
+                    assert prior.observations(symbols=["510880"], fields=["etf_close"],
+                                              start=days[7], end=days[8]) == projection
+            assert reads["partitions"] == allowed and len(allowed) == 2
     if not compact:
         proposal = preview("four-new", four)
         chosen = preview("four-new", four, "--confirm-independent-history", proposal["preview_id"], mode="--offline")

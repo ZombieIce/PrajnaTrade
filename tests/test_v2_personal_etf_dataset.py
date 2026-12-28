@@ -355,17 +355,6 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
 
     source = read_pack_receipt(roots.data, acquisition["etf_handoff_version"])
     pins = source.get("member_indexes")
-    if legacy:
-        assert not pins
-        version = acquisition["etf_handoff_version"]
-        frozen = {p: p.read_bytes() for base in (ws / ".prajna/etf-datasets", roots.data / "market_data/daily_cycles")
-                  for p in base.rglob("*") if p.is_file()}
-        assert frozen
-        assert acquire() == {**acquisition, "requests": 0, "transfers": []}
-        assert len(transfers) == 13
-        assert all(p.read_bytes() == body for p, body in frozen.items())
-        assert read_pack_receipt(roots.data, version) == source
-        pins = etf_members.layout(roots.data, version)
     dates = {"2024-04-15", "2024-04-16", *dev}
     allowed = {part["sha256"] for version in source["plan"]["versions"]
                for part in read_daily_version_header(roots.data, version)["partitions"]
@@ -379,10 +368,28 @@ def test_frozen_personal_dataset_issues_only_development_and_checks_source_withd
             opened.add(path.name)
         return original_open(path, *args, **kwargs)
 
+    if legacy:
+        assert not pins
+        with monkeypatch.context() as guard, open_personal_discovery(roots, "十三只") as old:
+            guard.setattr(Path, "open", only_development)
+            original_projection = old.observations()
+        assert opened == allowed
+        opened.clear()
+        version = acquisition["etf_handoff_version"]
+        frozen = {p: p.read_bytes() for base in (ws / ".prajna/etf-datasets", roots.data / "market_data/daily_cycles")
+                  for p in base.rglob("*") if p.is_file()}
+        assert frozen
+        assert acquire() == {**acquisition, "requests": 0, "transfers": []}
+        assert len(transfers) == 13
+        assert all(p.read_bytes() == body for p, body in frozen.items())
+        assert read_pack_receipt(roots.data, version) == source
+        pins = etf_members.layout(roots.data, version)
     with monkeypatch.context() as patch, open_personal_discovery(roots, "十三只", version_id=actual["dataset_id"]) as view:
         patch.setattr(Path, "open", only_development)
         projection = view.observations()
-        assert opened == (allowed if legacy else set())
+        assert not opened
+        if legacy:
+            assert projection == original_projection
         assert view.member_observations() == projection["observations"]
         narrowed = view.for_scoring(dev[-2], dev[-1])
         reference = narrowed.observations()
