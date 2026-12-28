@@ -19,7 +19,28 @@ from test_workspace_setup import platform as platform
 from prajna_core.contracts.data import DateRange
 from prajna_core.data import etf_handoff, etf_history, etf_members
 from prajna_core.data import etf_personal_dataset as datasets
+from prajna_core.data.etf_threshold_reports import seal_trial
 from prajna_core.workspace.roots import resolve_workspace
+
+
+def reject_at_publication(path, check, target):
+    """Change a dependency only after staging, at the last storage checkpoint."""
+    saved = target.with_suffix(".missing")
+    assert target.is_file()
+
+    def publish():
+        if list(path.parent.glob(".pending-etf-*")):
+            target.rename(saved)
+        check()
+
+    try:
+        with pytest.raises((ValueError, OSError)):
+            seal_trial(path, {}, {}, publish, schema="test")
+        assert saved.is_file()
+        assert not path.exists() and not list(path.parent.iterdir())
+    finally:
+        if saved.exists():
+            saved.rename(target)
 
 
 @pytest.mark.parametrize("platform", [True], indirect=True)
@@ -146,6 +167,9 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
     monkeypatch.setattr(etf_handoff, "_read_recorded_headers", headers)
     with datasets.open_price_portfolio(roots, "orchard", preview=True) as direct:
         assert direct.portfolio_layout() == "member_file"
+    with datasets.open_price_portfolio(roots, "orchard", preview=False) as direct:
+        assert direct.portfolio_layout() == "member_file"
+        reject_at_publication(tmp_path / "trial" / "direct", direct.check_admitted_inputs, next(iter(paths)))
     assert not seen
     for first, baseline in zip((0, 8), expected, strict=True):
         seen.clear()
@@ -179,6 +203,10 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
             assert reads == expected_reads
             with pytest.raises(ValueError):
                 window.portfolio_projection(end=days[135])
+            pin = pins[six[0]]
+            target = lake / "etf_indexes" / pin[:2] / pin if first else next(iter(paths))
+            reject_at_publication(tmp_path / "trial" / str(first), window.check_admitted_inputs, target)
+            assert seen == Counter(paths.keys())
     seen.clear()
     with no_payload(monkeypatch), datasets.open_price_portfolio(roots, "plum", preview=False) as view:
         assert view.portfolio_layout() == "member_file"
@@ -241,3 +269,46 @@ def test_migrated_parent_precedes_development_columns(tmp_path, capsys, platform
         pytest.fail("opened a revoked original")
     assert not seen
     assert len(transfers) == 13
+
+
+@pytest.mark.parametrize("platform", [True], indirect=True)
+@pytest.mark.usefixtures("isolated_market_roots")
+def test_precision_predecessor_keeps_the_admitted_witnesses(tmp_path, capsys, platform, transfers, monkeypatch):
+    from test_v2_etf_history import END, START
+
+    from prajna_core.data import acquisition
+    from prajna_core.data.market_versions import read_daily_version_header, read_pack_receipt
+
+    ws = tmp_path / "managed"
+    assert initialize(ws, platform).returncode == 0
+    roots = resolve_workspace(ws)
+
+    def rounding(packet):
+        if table := packet["bars"].get("sh.511260"):
+            row = table["rows"][0]
+            row[2:6], row[7:9] = ["2.0005"] * 4, ["1000", "2000"]
+
+    transfers.amend = rounding
+    legacy_daily(monkeypatch)
+    normalize = acquisition.normalize_sdk
+    with monkeypatch.context() as old:
+        old.setattr(acquisition, "normalize_sdk", lambda *a, **kw: normalize(*a, **(kw | {"precision": False})))
+        first = history(ws, capsys, "--execute", "--personal-research", code=3)["etf_handoff_version"]
+    parent = history(ws, capsys, "--offline", "--personal-research", "--replay-precision", first)["etf_handoff_version"]
+    child = etf_handoff.publish_frozen_subset_reference(roots, ["511260"], DateRange(START, END), parent, lambda: None)
+    plan = read_pack_receipt(roots.data, child)["plan"]
+    version, = plan["versions"]
+    prior = read_daily_version_header(roots.data, version)["acquisition"]["precision_replay_of"]
+    request = read_daily_version_header(roots.data, prior)["acquisition"]["request_id"]
+    lake = roots.data / "market_data"
+    link = lake / "daily_acquisition_commits" / request[:2] / request
+    assert (lake / "daily_acquisitions" / request[:2] / request).is_file()
+
+    def admit():
+        (_, headers, _), _, bindings = etf_handoff.read_migrated_view(roots, child, parent, lambda: None)
+        return lambda: etf_handoff.check_view_bindings(roots, bindings, headers, plan)
+
+    reject_at_publication(tmp_path / "trial" / "lost", admit(), link)
+    link.unlink()
+    check = admit()  # A fresh admission with one original witness is valid.
+    check()

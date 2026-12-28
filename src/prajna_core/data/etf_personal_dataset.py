@@ -1414,6 +1414,7 @@ class PersonalDatasetView:
     _layout: "FrozenLayout | None" = None
     _column_candidates: tuple = ()
     _column_owner: dict | None = None
+    _member_bindings: dict = data_field(default_factory=dict, init=False, compare=False, repr=False)
 
     def _with_shared_columns(self):
         from prajna_core.data.etf_frozen_layout import shared_columns
@@ -1591,9 +1592,15 @@ class PersonalDatasetView:
     def check_admitted_inputs(self):
         """Recheck dependencies of a migrated price run, including before atomic publication."""
         source = self._source
+        if self._member_bindings:
+            from prajna_core.data.etf_members import check_member_bindings
+
+            self.checkpoint()
+            check_member_bindings(source.request.roots.data, self._member_bindings)
+        elif source.view_bindings is not None:
+            self.checkpoint()
         if source.view_bindings is None:
             return
-        self.checkpoint()
         original = source.original_parent
         original.checkpoint()
         roots = source.request.roots
@@ -1709,15 +1716,17 @@ class PersonalDatasetView:
 
         self.checkpoint()
         data = self._source.request.roots.data
+        bindings = self._member_bindings if self._source.original_layout else None
         check_ranges = self._column_owner is not None or self._source.original_layout is not None
         parts = self._portfolio_parts(self._frozen_facts[2] if check_ranges and self._frozen_facts else None)
         for report, requests in parts:
             if report is None:
                 continue
             if requests is not None:
-                check_member_ranges(data, report["member_indexes"], requests, self.checkpoint)
+                check_member_ranges(data, report["member_indexes"], requests, self.checkpoint, bindings=bindings)
             else:
-                check_member_targets(data, report["member_indexes"], self._selection["symbols"], self.checkpoint)
+                check_member_targets(data, report["member_indexes"], self._selection["symbols"], self.checkpoint,
+                                     bindings=bindings)
         return self._layout_name(parts)
 
     def member_observations(self, **selection):
@@ -1766,6 +1775,8 @@ class PersonalDatasetView:
             if report is None:
                 values.extend(materialize_native_etf_cells(data, portion, self.checkpoint,
                                                             r["data_kind"], discovery_cached_header=True))
+            elif prefer_members and self._source.original_layout:
+                values.extend(materialize(data, report, portion, self.checkpoint, bindings=self._member_bindings))
             else:
                 values.extend(materialize(data, report, portion, self.checkpoint))
         self.checkpoint()

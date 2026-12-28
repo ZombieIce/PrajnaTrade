@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from functools import partial
 from hashlib import sha256
 
 import pyarrow as pa
@@ -13,6 +14,7 @@ import pyarrow.parquet as pq
 from prajna_core.adapters import legacy_v1
 from prajna_core.contracts.schema import canonical_json, digest, sha256_text
 from prajna_core.data.daily_package import package_instant
+from prajna_core.data.market_objects import file_identity, read_pinned_market_object
 from prajna_core.data.market_versions import (
     MarketObjectIntegrityError,
     market_lake,
@@ -123,19 +125,44 @@ def _write_member(lake, symbol, days, checkpoint, *, column_layout):
     return pin
 
 
-def check_member_targets(data, pins, symbols, checkpoint):
+def _bind(bindings, key, info):
+    identity = file_identity(info)
+    if bindings.setdefault(key, identity) != identity:
+        raise MarketObjectIntegrityError("Changed admitted ETF member or index")
+    return identity
+
+
+def check_member_bindings(data, bindings):
+    """Check this view's physical dependencies without reopening indexes or price data."""
+    lake = market_lake(data)
+    for key, identity in bindings.items():
+        if file_identity(_object(lake, key).lstat()) != identity:
+            raise MarketObjectIntegrityError("Changed admitted ETF member or index")
+
+
+def _member_index(lake, pin, bindings):
+    if bindings is None:
+        return json.loads(_checked(lake, "etf_indexes", pin))
+    key = _key("etf_indexes", pin)
+    identity = _bind(bindings, key, _object(lake, key).lstat())
+    return json.loads(read_pinned_market_object(lake, "etf_indexes", pin, identity))
+
+
+def check_member_targets(data, pins, symbols, checkpoint, *, bindings=None):
     """Preflight every selected physical target before opening the first price range."""
     lake = market_lake(data)
     for symbol in symbols:
         checkpoint()
-        index = json.loads(_checked(lake, "etf_indexes", pins[symbol]))
+        index = _member_index(lake, pins[symbol], bindings)
         path = _object(lake, _file(index))
         info = path.lstat()
         if index["symbol"] != symbol or info.st_nlink != 1 or info.st_size != index["size"]:
             raise MarketObjectIntegrityError("Invalid ETF member target")
+        if bindings is not None:
+            _bind(bindings, _file(index), info)
 
 
-def check_member_ranges(data, pins, objects, checkpoint):
+def check_member_ranges(data, pins, objects, checkpoint, *, bindings=None):
     """Verify all admitted day/column ranges in the pinned member index, without opening the member body."""
     lake = market_lake(data)
     wanted = defaultdict(lambda: defaultdict(set))
@@ -143,10 +170,10 @@ def check_member_ranges(data, pins, objects, checkpoint):
         clock = "status_available_at" if table == "status" else "available_at"
         for symbol, columns in members.items():
             wanted[symbol][day].update((*columns, clock))
-    check_member_targets(data, pins, wanted, checkpoint)
+    check_member_targets(data, pins, wanted, checkpoint, bindings=bindings)
     for symbol, sessions in wanted.items():
         checkpoint()
-        index = json.loads(_checked(lake, "etf_indexes", pins[symbol]))
+        index = _member_index(lake, pins[symbol], bindings)
         footer, size = index["footer"], index["size"]
         if not 4 <= footer < size:
             raise MarketObjectIntegrityError("Invalid ETF member footer boundary")
@@ -218,22 +245,22 @@ def _disable_readahead(fd):
         raise ValueError("Cannot disable ETF member read-ahead")
 
 
-def _read_member(data, report, symbol, requested, check):
+def _read_member(data, report, symbol, requested, check, *, bindings=None):
     """Only called with the frozen view's admitted cell map."""
     check()
     if report.get("coverage_status") != "complete":
         raise ValueError("No verified ETF member")
-    return _read_columns(data, report, symbol, requested, check)
+    return _read_columns(data, report, symbol, requested, check, bindings=bindings)
 
 
-def _read_columns(data, report, symbol, requested, check):
+def _read_columns(data, report, symbol, requested, check, *, bindings=None):
     sessions = sorted(requested)
     pin = report.get("member_indexes", {}).get(symbol)
     if not pin:
         raise ValueError("No verified ETF member")
     lake = market_lake(data)
     try:
-        index = json.loads(_checked(lake, "etf_indexes", pin))
+        index = _member_index(lake, pin, bindings)
     except ValueError as exc:
         raise MarketObjectIntegrityError("Missing or damaged ETF member index") from exc
     locations = index["locations"]
@@ -251,6 +278,8 @@ def _read_columns(data, report, symbol, requested, check):
     with stream:
         fd = stream.fileno()
         initial = os.fstat(fd)
+        if bindings is not None:
+            _bind(bindings, _file(index), initial)
         if initial != path.lstat() or initial.st_size != index["size"] or initial.st_nlink != 1:
             raise MarketObjectIntegrityError("Changed ETF object")
 
@@ -291,9 +320,10 @@ def _read_columns(data, report, symbol, requested, check):
     return result
 
 
-def materialize(data, report, objects, check):
+def materialize(data, report, objects, check, *, bindings=None):
     """Read only admitted columns, including their capture clocks. No fallback on corruption."""
-    return _materialize(data, report, objects, check, _read_member)
+    read = _read_member if bindings is None else partial(_read_member, bindings=bindings)
+    return _materialize(data, report, objects, check, read)
 
 
 def materialize_research(data, report, objects, check):

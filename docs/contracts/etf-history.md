@@ -238,7 +238,12 @@ The reader verifies installation ancestry around the metadata batch, while
 checking the active owner, private roots, source controls and deadlines within
 it. Layout, projection and publication recheck both freezes and Builds, current
 acquisition links and physical bindings of the admitted evidence. A missing or
-changed dependency stops the operation. The requested warmup and scoring
+changed dependency stops the operation. Preflight and projection bind the
+selected member files and indexes. Publication checks their identities again
+without reading prices or decoding indexes. For precision corrections, this
+includes the predecessor header, receipt and acquisition witnesses. A source
+admitted with a single witness remains valid, but a pair losing a witness
+during the run is rejected. The requested warmup and scoring
 range still constrain every price read. No admission survives the command.
 
 Only when the parent has no migration commitment can price-only Discovery

@@ -205,6 +205,13 @@ def _preflight(roots, version, selection, *, direct_binding=False, header_pin=No
     elif acquired_version_id(roots.data, bound["request_id"]) != version:
         raise ETFHandoffError("ETF acquisition does not match the native plan, grant and version")
     if parent is not None:
+        if bind_links is not None:
+            # A precision replay uses the same plan and grant as its predecessor.
+            # Bind both witnesses before verifying the legacy one-or-two link rule.
+            bind_links("daily_versions", parent)
+            bind_links("pack_receipts", bound["precision_parent_receipt"])
+            for group in ACQUISITION_BINDINGS:
+                bind_links(group, acquisition_request(plan, grant))
         _preflight(roots, verify_precision_parent(roots.data, meta), selection, direct_binding=direct_binding)
     return _Pin(interval.start, interval.end, version, symbols, meta)
 
@@ -942,7 +949,7 @@ def check_view_bindings(roots, bindings, headers, plan):
     for key, header in headers.items():
         acquisition = header["acquisition"]
         if acquisition.get("precision_replay_of") is not None:
-            # This extra lineage is not covered by the date-view bindings.
+            # Also recheck predecessor evidence and its current use conditions.
             _preflight(roots, key, plan, direct_binding=True)
         else:
             _check_acquisition_links(roots.data, acquisition["request_id"], key)
