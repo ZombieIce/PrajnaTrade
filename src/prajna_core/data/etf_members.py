@@ -348,10 +348,10 @@ def _materialize(data, report, objects, check, read):
     return sorted(values, key=lambda row: (row["session"], row["symbol"], row["field"]))
 
 
-def _layout_id(lake, group, version):
+def _layout_id(lake, group, version, *, suffix=""):
     from prajna_core.data.local_evidence import read_local_packet
 
-    link = _object(lake, _key(group, version))
+    link = _object(lake, _key(group, version) + suffix)
     if not os.path.lexists(link):
         return None
     return read_local_packet(link, "ETF layout binding", limit=64).decode("ascii")
@@ -359,8 +359,8 @@ def _layout_id(lake, group, version):
 
 def _layout_body(lake, version, key):
     body = json.loads(_checked(lake, "etf_layouts", key))
-    if (body["source"] != version or body["schema"] not in ("etf_member_layout_v1", "etf_member_layout_v2")
-            or not body["member_indexes"]):
+    if (body["source"] != version or body["schema"] != "etf_member_layout_v1" or not body["member_indexes"]
+            or "commit_required" in body and body["commit_required"] is not True):
         raise ValueError("Wrong ETF layout source")
     return body
 
@@ -370,14 +370,16 @@ def layout(data, version):
     lake = market_lake(data)
     key = _layout_id(lake, "etf_layout_links", version)
     committed = _layout_id(lake, "etf_layout_commits", version)
-    if committed is not None and key != committed:
-        raise ValueError("Missing or conflicting committed ETF source layout")
     if key is None:
-        return None
+        if committed is None:
+            return None
+        if _layout_id(lake, "etf_layout_links", version, suffix=".pending") == committed:
+            _layout_body(lake, version, committed)
+            return None  # Even a previous release cannot see a staged link.
+        raise ValueError("Missing committed ETF source layout")
     body = _layout_body(lake, version, key)
-    if body["schema"] == "etf_member_layout_v2" and committed is None:
-        # Staging a layout cannot publish it. Only the final immutable commit switches reads.
-        return None
+    if (committed is not None or body.get("commit_required")) and key != committed:
+        raise ValueError("Missing or conflicting committed ETF source layout")
     return body["member_indexes"]
 
 
@@ -389,12 +391,16 @@ def organize(data, version, members, checkpoint):
     if existing is not None:
         verify_members(data, existing, members, checkpoint)
         return
+    if _layout_id(lake, "etf_layout_links", version, suffix=".pending") is not None:
+        raise ValueError("Resume the interrupted named ETF archive maintenance")
     pins = publish(data, members)
     body = {"source": version, "schema": "etf_member_layout_v1", "member_indexes": pins}
     raw = canonical_json(body).encode("ascii")
     key = _hash(raw)
     checkpoint()
     with legacy_v1.writer_lock(lake):
+        if _layout_id(lake, "etf_layout_links", version, suffix=".pending") is not None:
+            raise ValueError("Resume the interrupted named ETF archive maintenance")
         _archive(lake, _key("etf_layouts", key), raw)
         _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
 
@@ -407,16 +413,23 @@ def organize_locked(data, version, members, checkpoint, reusable):
     checkpoint()
     link = _layout_id(lake, "etf_layout_links", version)
     committed = _layout_id(lake, "etf_layout_commits", version)
-    if link is not None and committed is not None and link != committed:
+    pending = _layout_id(lake, "etf_layout_links", version, suffix=".pending")
+    known = {key for key in (link, committed, pending) if key is not None}
+    if len(known) > 1 or (pending is not None and link is not None):
         raise ValueError("Conflicting ETF source commitment")
-    if link is not None or committed is not None:
-        key = link if link is not None else committed
+    if known:
+        key, = known
         existing = _layout_body(lake, version, key)["member_indexes"]
         verify_members(data, existing, members, checkpoint, for_publication=True)
-        if link is None or committed is None:
-            group = "etf_layout_links" if link is None else "etf_layout_commits"
+        if committed is None:
             checkpoint()
-            _archive(lake, _key(group, version), key.encode("ascii"))
+            _archive(lake, _key("etf_layout_commits", version), key.encode("ascii"))
+        if pending is not None:
+            _finish_layout(lake, version, key, checkpoint)
+        elif link is None:
+            # Restore a missing link only after a fresh full comparison.
+            checkpoint()
+            _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
         return
     pins = dict(reusable())
     if not pins.keys() <= members.keys():
@@ -425,15 +438,27 @@ def organize_locked(data, version, members, checkpoint, reusable):
         if symbol not in pins:
             pins[symbol] = _write_member(lake, symbol, days, checkpoint, column_layout=supported_target())
     verify_members(data, pins, members, checkpoint, for_publication=True)
-    body = {"source": version, "schema": "etf_member_layout_v2", "member_indexes": pins}
+    body = {"source": version, "schema": "etf_member_layout_v1", "member_indexes": pins, "commit_required": True}
     raw = canonical_json(body).encode("ascii")
     key = _hash(raw)
     checkpoint()
     _archive(lake, _key("etf_layouts", key), raw)
     checkpoint()
-    _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
+    _archive(lake, _key("etf_layout_links", version) + ".pending", key.encode("ascii"))
     checkpoint()
     _archive(lake, _key("etf_layout_commits", version), key.encode("ascii"))
+    _finish_layout(lake, version, key, checkpoint)
+
+
+def _finish_layout(lake, version, key, checkpoint):
+    """Switch one checked version under its exclusive writer lock, with no ambiguous gap."""
+    checkpoint()
+    if (_layout_id(lake, "etf_layout_commits", version) != key
+            or _layout_id(lake, "etf_layout_links", version, suffix=".pending") != key
+            or _layout_id(lake, "etf_layout_links", version) is not None):
+        raise ValueError("Changed ETF layout commitment")
+    target = _key("etf_layout_links", version)
+    _object(lake, target + ".pending").rename(_object(lake, target))
 
 
 def verify_members(data, pins, members, checkpoint=None, *, for_publication=False):

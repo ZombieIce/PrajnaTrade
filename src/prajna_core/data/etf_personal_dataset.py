@@ -2415,6 +2415,27 @@ def _matching_original_indexes(source):
     return pins
 
 
+def _sample_append_sessions(source, updated):
+    if (updated.request.symbols != source.request.symbols
+            or updated.request.dates.start != source.request.dates.start
+            or updated.request.dates.end <= source.request.dates.end):
+        raise DatasetIntakeError("Expected the same sample with a later archive end")
+    previous = source.stored["plan"]["field_references"]
+    plan = updated.stored["plan"]
+    if ("date_view" in plan or updated.request.independent_history or updated.body["purpose"] != source.body["purpose"]
+            or not all(ref in plan["field_references"] for ref in previous)):
+        raise DatasetIntakeError("Sample history is not an exact append")
+    available = scoped_sessions(checked_calendar(updated.stored, updated.headers), _initial_selection(updated))
+    # Previously closed dates cannot acquire new observations. A
+    # certified weekend extension advances only the calendar boundary.
+    # Compare full calendars. Prelisting days can precede the frozen
+    # common price anchor and must never enter the read window.
+    prefix = [d for d in available if d <= source.request.dates.end]
+    if prefix != source.stored["exchange_sessions"]:
+        raise DatasetIntakeError("Sample calendar changed")
+    return available
+
+
 def organize_named_source(roots, name, version, symbols, dates):
     """Archive-owner maintenance. Never return observations or project a protected study."""
     from prajna_core.data.etf_handoff import read_etf_handoff
@@ -2426,12 +2447,30 @@ def organize_named_source(roots, name, version, symbols, dates):
     lake = market_lake(roots.data)
     with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
         shared = shared_native_cycle_records(lake)
-        record = _frozen_parent(shared, version)
-        if record["dataset_name"] != name:
-            raise DatasetIntakeError("Expected the exact original ETF archive name")
-        source = _load_source(roots, name, version=version, key=record["source_id"])
-        _check_frozen_scope(roots, source, record, shared)
-        _check_registered_build(source, record)
+        records = [r for r in shared if r.get("scope") == PERSONAL_DATASET_CYCLE and r["dataset_name"] == name]
+        if len(records) != 1:
+            raise DatasetIntakeError("Expected one original ETF freeze")
+        record, = records
+        first = _load_source(roots, name, version=record["version_id"], key=record["source_id"])
+        _check_frozen_scope(roots, first, record, shared)
+        _check_registered_build(first, record)
+        source = first
+        identity = {"dataset_id": record["dataset_id"]}
+        if version != record["version_id"]:
+            if (not record.get("in_sample") or record["validation"] or first.request.independent_history
+                    or "date_view" in first.stored["plan"]):
+                raise DatasetIntakeError("Expected the exact frozen ETF source version")
+            source = _load_source(roots, name, version=version)
+            available = _sample_append_sessions(first, source)
+            if protected_sessions(shared + daily_records(lake)).intersection(available):
+                raise DatasetIntakeError("Sample history includes protected sessions")
+            identity = {"sample_origin_dataset_id": record["dataset_id"]}
+
+        def checkpoint():
+            if first is not source:
+                first.checkpoint()
+            source.checkpoint()
+
         request = source.request
         if (request.data_kind != "real" or request.independent_history or "date_view" in source.stored["plan"]
                 or request.dates != dates or tuple(selected_etf_symbols(symbols)) != request.symbols
@@ -2441,12 +2480,12 @@ def organize_named_source(roots, name, version, symbols, dates):
         read_etf_handoff(roots, version, symbols=list(request.symbols), start=dates.start, end=dates.end,
                          expected_data_kind="real", archive_reference=PERSONAL_ARCHIVE,
                          evidence_purpose=source.stored["plan"]["evidence_purpose"],
-                         before_read=source.checkpoint, legacy_members=members)
+                         before_read=checkpoint, legacy_members=members)
         if "member_indexes" not in source.stored:
-            organize_locked(roots.data, version, members, source.checkpoint, lambda: _matching_original_indexes(source))
-        source.checkpoint()
+            organize_locked(roots.data, version, members, checkpoint, lambda: _matching_original_indexes(source))
+        checkpoint()
         return {"scope": "etf_history_v1", "status": "recorded", "requests": 0, "transfers": [],
-                "etf_handoff_version": version, "dataset_id": record["dataset_id"], "layout": "member_file"}
+                "etf_handoff_version": version, **identity, "layout": "member_file"}
 
 
 def organize_named_history(roots, name, symbols, dates):
@@ -2525,19 +2564,7 @@ def open_sample_history(roots, name, symbols, *, expected=None):
             if source.request.dates.end[:7] > month:
                 break
             updated = _load_source(roots, name, key=key)
-            previous = source.stored["plan"]["field_references"]
-            plan = updated.stored["plan"]
-            if ("date_view" in plan or updated.request.independent_history or updated.body["purpose"] != first.body["purpose"]
-                    or not all(ref in plan["field_references"] for ref in previous)):
-                raise DatasetIntakeError("Sample history is not an exact append")
-            available = scoped_sessions(checked_calendar(updated.stored, updated.headers), _initial_selection(updated))
-            # Previously closed dates cannot acquire new observations. A
-            # certified weekend extension advances only the calendar boundary.
-            # Compare full calendars. Prelisting days can precede the frozen
-            # common price anchor and must never enter the read window.
-            prefix = [d for d in available if d <= source.request.dates.end]
-            if prefix != source.stored["exchange_sessions"]:
-                raise DatasetIntakeError("Sample calendar changed")
+            available = _sample_append_sessions(source, updated)
             new = [d for d in available if d > source.request.dates.end and d[:7] == month]
             if new:
                 additions.append((updated, new))

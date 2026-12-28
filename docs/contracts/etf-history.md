@@ -107,12 +107,14 @@ parent. No data is downloaded or returned. Data compares the signed inputs
 and the retained normalized rows with each original partition. It reopens
 each proposed member to compare all dates, prices, volume, amount, nulls,
 suspensions and observation clocks before publishing the source link.
-A v2 link alone is staged. The atomic commit selects it after all checks.
-An interruption between those writes retains the old selection. Existing
-v1 links retain their original meaning. A commit without a matching link
-blocks access. Repeating maintenance can
-restore that missing link after verifying the original version and all
-retained member data. A conflicting link or damaged file blocks the operation.
+The writer first stages a hidden pending link and records the matching
+commitment. It activates the link by renaming it under the owner lock.
+An interruption before that rename leaves the old selection in place.
+The member layout remains readable by the preceding release. A new
+publication marks its commitment as required. Loss of either reference
+blocks the current reader. Repeating maintenance can restore a missing
+reference after verifying the original version and all retained member
+data. A conflicting link or damaged file blocks the operation.
 A retry after staging can reuse the immutable objects. Keep the original
 evidence and pre-maintenance backup for recovery.
 
@@ -122,6 +124,12 @@ member releases are checked in place. Development and independent Validation
 continue to select their own allowed fields and dates. An archived volume
 value cannot confer volume access. The independent supply comes from the
 original version, never a narrower Development publication.
+
+An explicitly in-sample price series may also have registered appends
+without a second freeze. Data checks the same name, original source, exact
+members, start, purpose, preserved field receipts and calendar prefix.
+An append names its sample origin separately. It grants no new scoring
+authority. Corrections cannot be presented as a continuation.
 
 The existing storage backup includes the numbered cycle records and personal
 freeze pins, Build and source receipts. Restore verifies the expected snapshot

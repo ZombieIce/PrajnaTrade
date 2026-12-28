@@ -18,6 +18,24 @@ from prajna_core.shadow import cli, dashboard
 from prajna_core.shadow.dashboard_replay import observation_allocations
 
 
+def publish_old(publish, end, monkeypatch):
+    from test_v2_etf_history import legacy_daily
+
+    from prajna_core.data import etf_handoff
+
+    archive = etf_handoff.archive_pack_receipt
+
+    def old_receipt(root, row):
+        row.pop("member_indexes", None)
+        return archive(root, row)
+
+    with monkeypatch.context() as old:
+        legacy_daily(old)
+        old.setattr(etf_members, "publish", lambda *a, **kw: {})
+        old.setattr(etf_handoff, "archive_pack_receipt", old_receipt)
+        return publish(end)
+
+
 @pytest.mark.usefixtures("isolated_market_roots")
 @pytest.mark.parametrize("platform", [True], indirect=True)
 @pytest.mark.parametrize("migrated", [False, True], ids=["new", "converted"])
@@ -33,22 +51,7 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
         return history(ws, capsys, "--execute", "--dataset", "watch", "--personal-research",
                        "--symbols", *symbols, start=start, end=end)
 
-    with monkeypatch.context() as old:
-        if migrated:
-            from test_v2_etf_history import legacy_daily
-
-            from prajna_core.data import etf_handoff
-
-            legacy_daily(old)
-            archive = etf_handoff.archive_pack_receipt
-
-            def old_receipt(root, row):
-                row.pop("member_indexes", None)
-                return archive(root, row)
-
-            old.setattr(etf_members, "publish", lambda *a, **kw: {})
-            old.setattr(etf_handoff, "archive_pack_receipt", old_receipt)
-        first = publish("2026-11-27")
+    first = publish_old(publish, "2026-11-27", monkeypatch) if migrated else publish("2026-11-27")
     version = first["etf_handoff_version"]
     opts = ("etf-dataset", "--name", "watch", "--warmup", "2", "--explore")
     preview = data_report(ws, capsys, *opts)
@@ -215,7 +218,10 @@ def test_sample_reads_only_signed_closes_and_continues(tmp_path, capsys, transfe
 
 @pytest.mark.usefixtures("isolated_market_roots")
 @pytest.mark.parametrize("platform", [True], indirect=True)
-def test_sample_append_keeps_prelisting_calendar_outside_the_price_window(tmp_path, capsys, transfers, platform):
+@pytest.mark.parametrize("old_append", [True, False])
+def test_sample_append_keeps_prelisting_calendar_outside_the_price_window(
+    tmp_path, capsys, transfers, platform, monkeypatch, old_append,
+):
     from prajna_core.data.etf_personal_dataset import open_sample_history
     from prajna_core.workspace.roots import resolve_workspace
 
@@ -228,12 +234,46 @@ def test_sample_append_keeps_prelisting_calendar_outside_the_price_window(tmp_pa
         return history(ws, capsys, "--execute", "--dataset", "listed", "--personal-research",
                        "--symbols", *symbols, start="2026-11-19", end=end)
 
-    publish("2026-11-27")
+    if old_append:
+        initial = publish_old(publish, "2026-11-27", monkeypatch)
+    else:
+        publish("2026-11-27")
     opts = ("etf-dataset", "--name", "listed", "--warmup", "2", "--explore")
     preview = data_report(ws, capsys, *opts)
     assert preview["warmup"]["start"] == "2026-11-20"
-    data_report(ws, capsys, *opts, "--confirm", preview["preview_id"])
-    publish("2026-12-01")
+    frozen = data_report(ws, capsys, *opts, "--confirm", preview["preview_id"])
+    if old_append:
+        extension = publish_old(publish, "2026-12-01", monkeypatch)
+        from dataclasses import replace
+
+        from prajna_core.data import etf_personal_dataset as personal
+
+        count = len(transfers)
+        load_source = personal._load_source
+
+        def changed(*args, **kw):
+            source = load_source(*args, **kw)
+            if source.body["source_version_id"] == extension["etf_handoff_version"]:
+                plan = {**source.stored["plan"], "field_references": []}
+                return replace(source, stored={**source.stored, "plan": plan})
+            return source
+
+        with monkeypatch.context() as altered:
+            altered.setattr(personal, "_load_source", changed)
+            history(ws, capsys, "--offline", "--personal-research", "--organize-source",
+                    "--dataset", "listed", "--symbols", *symbols, "--version", extension["etf_handoff_version"],
+                    start="2026-11-19", end="2026-12-01", code=2)
+            assert not list((ws / "PrajnaData/market_data/etf_layout_links").glob("*/*"))
+        for packet, end in [(initial, "2026-11-27"), (extension, "2026-12-01")]:
+            result = history(ws, capsys, "--offline", "--personal-research", "--organize-source",
+                             "--dataset", "listed", "--symbols", *symbols, "--version", packet["etf_handoff_version"],
+                             start="2026-11-19", end=end)
+            assert result["requests"] == 0 and result["etf_handoff_version"] == packet["etf_handoff_version"]
+        assert len(transfers) == count
+        assert result["sample_origin_dataset_id"] == frozen["dataset_id"] and "dataset_id" not in result
+        monkeypatch.setattr(market_versions, "_partition_rows", lambda *a, **kw: pytest.fail("daily read"))
+    else:
+        publish("2026-12-01")
     with open_sample_history(resolve_workspace(ws), "listed", symbols) as (_, _, ranges, check, read):
         (first, days), (second, extension) = ranges
         assert days[0] == "2026-11-20" and extension == ("2026-11-30",)

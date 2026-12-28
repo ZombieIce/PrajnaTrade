@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
 import pyarrow.parquet as pq
 import pytest
@@ -102,15 +103,18 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     assert etf_members.layout(roots.data, versions["wide"]) is None
     staged = {p: p.stat().st_mtime_ns for p in (lake / "etf_members").glob("*/*")}
     assert len(staged) == 3
-    def interrupt_commit(root, key, raw):
-        if key.startswith("etf_layout_commits/"):
-            raise OSError("interrupted after link")
-        archive_object(root, key, raw)
+    rename = Path.rename
+
+    def interrupt_commit(path, target):
+        if path.name.endswith(".pending") and path.parent.parent.name == "etf_layout_links":
+            raise OSError("interrupted before activating link")
+        return rename(path, target)
 
     with monkeypatch.context() as failed:
-        failed.setattr(etf_members, "_archive", interrupt_commit)
+        failed.setattr(Path, "rename", interrupt_commit)
         organize("wide", code=2)
     assert etf_members.layout(roots.data, versions["wide"]) is None
+    assert not (lake / "etf_layout_links" / versions["wide"][:2] / versions["wide"]).exists()
     with open_personal_discovery(roots, "wide") as view:
         assert view.portfolio_projection() == before["wide"]
     result = organize("wide")
@@ -182,7 +186,21 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     restored = backup_and_restore("new")
     assert etf_members.layout(restored, versions["wide"]) == pins
     assert etf_members.layout(old_root, versions["wide"]) is None
+    commit = lake / "etf_layout_commits" / key[:2] / key
+    actual = commit.rename(tmp_path / "lost-commit")
+    with monkeypatch.context() as lost:
+        lost.setattr(market_versions, "_partition_rows", no_partition)
+        lost.setattr(named_authority_reader, "reserved_named_binding", lambda *args: binding)
+        with pytest.raises(ValueError, match="commit"):
+            with open_personal_discovery(roots, "wide") as view:
+                view.observations()
+        with pytest.raises(ValueError, match="commit"):
+            with read_personal_validation_projection(roots, object()):
+                pytest.fail("missing migration commitment")
+    assert organize("wide") == result and commit.read_bytes() == actual.read_bytes()
     target = link.read_bytes()
+    active = json.loads((lake / "etf_layouts" / target.decode()[:2] / target.decode()).read_bytes())
+    assert active["schema"] == "etf_member_layout_v1" and active["commit_required"] is True
     link.rename(tmp_path / "lost-link")
     with pytest.raises(ValueError, match="committed"):
         with open_personal_discovery(roots, "wide") as view:
