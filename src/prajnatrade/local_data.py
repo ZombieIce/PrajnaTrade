@@ -267,7 +267,9 @@ def _check_links(rows: Iterable[dict], evidence_ids: set[str]) -> None:
             raise ValueError(f"Missing archived evidence for {row.get('symbol', 'calendar')} {row['date']}.")
 
 
-def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
+def _load_build(
+    root: Path, path: Path, build_id: str, *, market_evidence: dict | None = None,
+) -> tuple[dict, dict]:
     try:
         manifest = json.loads((path / "manifest.json").read_bytes())
     except FileNotFoundError as error:
@@ -283,7 +285,9 @@ def _load_build(root: Path, path: Path, build_id: str) -> tuple[dict, dict]:
             key: value for key, value in item.items() if key != "id"
         }):
             raise ValueError(f"Build {build_id} has invalid raw evidence metadata.")
-        _checked_bytes(root / archive_path, sha, f"raw evidence {sha}")
+        raw_evidence = _checked_bytes(root / archive_path, sha, f"raw evidence {sha}")
+        if market_evidence is not None and item["kind"] in ("price_archive", "trading_status"):
+            market_evidence[item["id"]] = json.loads(raw_evidence)
         if (original := item.get("original")) is not None:
             original_sha = original["sha256"]
             original_path = _archive_path(original_sha)
@@ -1199,22 +1203,28 @@ def sync_pool(root: Path, pool_path: Path, start: str | None = None, through: st
     }
 
 
-def _resolve_build(root: Path, build_id: str | None) -> tuple[dict, dict]:
+def _resolve_build(root: Path, build_id: str | None, *, market_evidence: dict | None = None) -> tuple[dict, dict]:
     if build_id is None:
         try:
             build_id = (root / "current").read_text(encoding="utf-8").strip()
         except FileNotFoundError as error:
             raise ValueError("No current data build. Run data sync first.") from error
-    return _load_build(root, _build_path(root, build_id), build_id)
+    return _load_build(root, _build_path(root, build_id), build_id, market_evidence=market_evidence)
+
+
+def read_verified_build(root: Path, build_id: str | None, *, market_evidence: dict | None = None) -> tuple[dict, dict]:
+    """Pin an immutable local build; optionally retain already verified market source bytes as JSON."""
+    return _resolve_build(_store(root), build_id, market_evidence=market_evidence)
 
 
 def verify(
     root: Path, build_id: str | None = None, *,
-    warmup_sessions: int = 0, signal_cutoff: str | None = None,
+    warmup_sessions: int = 0, signal_cutoff: str | None = None, personal_history: bool = False,
 ) -> dict:
     """Pin and verify a build and report the archived evidence and coverage."""
-    manifest, rows = _resolve_build(_store(root), build_id)
-    return {
+    market_evidence = {} if personal_history else None
+    manifest, rows = read_verified_build(root, build_id, market_evidence=market_evidence)
+    report = {
         "status": "verified", **manifest,
         "stock_research_coverage": research_coverage(manifest, rows, warmup_sessions, signal_cutoff),
         "tables": {
@@ -1222,6 +1232,18 @@ def verify(
             for kind, descriptor in manifest["tables"].items()
         },
     }
+    if personal_history:
+        from prajnatrade.stock_personal_history import PERSONAL_HISTORY, personal_history_rows
+
+        research, assumed = personal_history_rows(manifest, rows, market_evidence)
+        report["personal_stock_research_coverage"] = {
+            **research_coverage(manifest, research, warmup_sessions, signal_cutoff, personal_history=True),
+            "scope": PERSONAL_HISTORY, "historical_availability_verified": False,
+            "assumed_price_sessions": assumed,
+            "assumed_suspension_bridges": sum("personal_suspension_bridge_at" in row for row in research["raw_bars"]),
+            "formal_validation_eligible": False,
+        }
+    return report
 
 
 def export_snapshot(root: Path, path: Path, build_id: str | None = None) -> dict:

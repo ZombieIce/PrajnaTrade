@@ -58,6 +58,48 @@ returned session. Use `close_available_at` for dates with a different
 verified time. The retrospective actual open also depends on the price
 source, including when opening trading resumes after a halt.
 
+## Personal historical stock research
+
+For an already authorized, locally archived stock build, the same read-only
+verification entry may additionally report the personal research view:
+
+```bash
+prajnatrade data verify --data-root "$data_root" --build-id "$build_id" --personal-history
+```
+
+`stock_research_coverage` is unchanged: it uses the original availability
+and receipt evidence. `personal_stock_research_coverage` is a separate
+retrospective use of verified daily prices. It can treat a known dated daily
+close from a native date-only response collected on a later date as usable
+after that session closes when no original publication time is supplied.
+The original receipt and availability fields are not changed. Explicitly
+late releases, conflicts, missing prices, unsupported trading rules and
+later corrections retain their original restrictions. This is an assumption
+about historical research, not proof of availability at the time or of
+an executable opening quote. ETF research retains its existing clock and path.
+
+A verified, date-only whole-session suspension collected later can bridge
+the personal derived series from its last prior valid close. No price or
+trade is inferred on the suspended day, no actual status timestamp is
+changed, and a known late notice or conflict remains a gap. Corporate-action
+and dividend event evidence still uses its original timing and existing
+accounting. The report counts price assumptions and suspension bridges
+separately. A common range is the intersection for the selected fixed list,
+not historical membership or independent proof of an index's composition.
+
+For local Python research, `prajnatrade.stock_personal_history.replay_personal_stock_history`
+accepts the same pinned Data root/build, selected symbols, session start/end,
+warmup and existing strategy callable. It uses the existing after-close
+observation selection, stock lot matching and valuation loop; only the
+selected interval and symbols are passed to the strategy and account loop.
+An engineering replay is not a formal strategy experiment. The returned
+result is marked personal history, does not provide a sealed Snapshot or
+formal Discovery receipt, and cannot qualify Validation or Shadow. The
+legacy build reader still verifies all original archive/table hashes on
+opening; narrowing the research window reduces consumption, not the
+physical reads required for this legacy integrity check. No source download,
+re-cleaning, registration or data copy is performed by this read path.
+
 ## Reading the report
 
 `quality.price_band_decisions` records the dated exchange rule, price tick,

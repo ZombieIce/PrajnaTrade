@@ -295,6 +295,12 @@ def normalize_dividends(
         _dividend_observation(item, data_kind, security_class)
         for item in evidence if item.metadata["kind"] == "dividend_announcement"
     ]
+    actions, ex_terms = cash_events_from_facts(facts, security_class=security_class)
+    return facts, actions, ex_terms
+
+
+def cash_events_from_facts(facts: list[dict], *, security_class: str = "A_share") -> tuple[list[dict], list[CashEvent]]:
+    """Reuse the same time-qualified economics for a verified research view."""
     actions, ex_terms = [], []
     for (symbol, event_id), group in sorted(_dividend_events(facts).items()):
         for ex_date in sorted(_reported_ex_dates(group)):
@@ -308,7 +314,7 @@ def normalize_dividends(
             if (action := _cash_action(symbol, event_id, group, ex_date, security_class)) is not None:
                 actions.append(action)
             break
-    return facts, actions, ex_terms
+    return actions, ex_terms
 
 
 def normalize_shares(evidence: list[Evidence]) -> list[dict]:

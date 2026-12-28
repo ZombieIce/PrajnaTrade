@@ -104,7 +104,7 @@ from prajnatrade.trading_status import (
 from prajnatrade.trading_status import (
     valuation_policy_version as valuation_policy_version,
 )
-from prajnatrade.valuation import CarryState, value_carry_forward_session
+from prajnatrade.valuation import CarryState, close_available, value_carry_forward_session
 
 _CN_TZ = CN_TZ  # backward-compatible private alias
 _TARGET_WEIGHTS = {symbol: 1.0 / len(ETF_SYMBOLS) for symbol in ETF_SYMBOLS}
@@ -269,6 +269,7 @@ def run_partition_strategy(
     schema_version: int | None = None,
     stock_pool: Mapping[str, Any] | None = None,
     opening_account: dict[str, Any] | None = None,
+    personal_history: bool = False,
 ) -> dict[str, Any]:
     """Run a strategy over one sealed partition with formal accounting.
 
@@ -292,9 +293,17 @@ def run_partition_strategy(
     if not isinstance(partition_name, str) or not partition_name.strip():
         raise ValueError("partition_name must be a nonempty string.")
     symbols = ETF_SYMBOLS
+    if personal_history:
+        if (partition_name != "personal-history" or stock_pool is None or asset_class(stock_pool) == ETF
+                or decision_policy is None or opening_account is not None
+                or prior_history is not None or valuation_policy_version != STRICT_CLOSE_VALUATION
+                or execution_rule_version != ACTUAL_OPEN_LOT_RULES):
+            raise ValueError("Personal stock history requires a separate after-close retrospective replay.")
+    elif partition_name == "personal-history":
+        raise ValueError("Personal stock history requires an explicit research view.")
     if stock_pool is not None:
         if (
-            partition_name != "discovery"
+            partition_name not in ({"personal-history"} if personal_history else {"discovery"})
             or data_kind not in {"synthetic", "real"}
             or execution_rule_version != ACTUAL_OPEN_LOT_RULES
             or stock_pool["execution_policy"] != execution_rule_version
@@ -792,6 +801,7 @@ def run_partition_strategy(
                 data_kind=data_kind,
                 schema_version=resolved_schema_version,
                 symbols=symbols,
+                personal_history=personal_history,
             )
         if stock_lots is not None:
             nav_point.update(stock_lots.evidence())
@@ -832,6 +842,7 @@ def run_partition_strategy(
                 data_kind=data_kind,
                 schema_version=resolved_schema_version,
                 symbols=symbols,
+                personal_history=personal_history,
             )
             if day_index == 0:
                 first_scored_open = {
@@ -1153,6 +1164,8 @@ def run_partition_strategy(
     return {
         "snapshot_id": snapshot_id,
         "partition_name": partition_name,
+        **({"historical_availability_verified": False, "formal_validation_eligible": False,
+            "assessment_kind": "personal_stock_daily_history"} if personal_history else {}),
         "partition_content_hash": partition_content_hash,
         "start_date": sessions[0],
         "end_date": sessions[-1],
@@ -2184,6 +2197,7 @@ def _valuation(
     data_kind: str = "synthetic",
     schema_version: int | None = None,
     symbols: Sequence[str] = ETF_SYMBOLS,
+    personal_history: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     holdings = {}
     gaps = []
@@ -2207,7 +2221,8 @@ def _valuation(
             row is None
             or not markable
             or not _valid_price(close)
-            or not _close_available(row, close_cutoff, data_kind)
+            or not (close_available(row, close_cutoff, data_kind, personal_history=True)
+                    if personal_history else _close_available(row, close_cutoff, data_kind))
         ):
             valid = False
             gap = {

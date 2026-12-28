@@ -18,6 +18,7 @@ from prajnatrade.trading_status import (
     halt_conflicts_with_trade,
 )
 from prajnatrade.valuation import (
+    availability_timestamp,
     available_by,
     classify_no_trade_for_valuation,
     close_available,
@@ -110,6 +111,7 @@ def _check_symbol_observation(
     drv: Mapping[str, Any] | None,
     cutoff: datetime,
     data_kind: str,
+    *, personal_history: bool = False,
 ) -> str | None:
     """Return None when ``(day, symbol)`` has a timely trusted close & derived observation, else a reason."""
     if raw is None:
@@ -128,20 +130,20 @@ def _check_symbol_observation(
         return f"non_trading_status:{status}"
     if not valid_price(raw.get("close")):
         return "partial_halt_missing_close" if status == "partial_halt" else "missing_close"
-    if not close_available(raw, cutoff, data_kind):
+    if not close_available(raw, cutoff, data_kind, personal_history=personal_history):
         ts_field = (
             "close_available_at"
             if data_kind == "real" or raw.get("close_available_at") is not None
             else "available_at"
         )
-        available_at = parse_instant(raw.get(ts_field))
+        available_at = parse_instant(availability_timestamp(raw, ts_field, personal_history=personal_history))
         if available_at is not None and available_at > cutoff:
             return "close_after_cutoff"
         return "missing_close_availability"
     if drv is None or not valid_price(drv.get("value")):
         return "missing_derived_value"
-    if not available_by(drv, cutoff):
-        available_at = parse_instant(drv.get("available_at"))
+    if not available_by(drv, cutoff, personal_history=personal_history):
+        available_at = parse_instant(availability_timestamp(drv, "available_at", personal_history=personal_history))
         if available_at is not None and available_at > cutoff:
             return "derived_after_cutoff"
         return "missing_derived_availability"
@@ -153,6 +155,7 @@ def _observation_source(
     drv: Mapping[str, Any],
     *,
     data_kind: str,
+    personal_history: bool = False,
 ) -> dict[str, Any]:
     raw_ts = None
     trading_status = None
@@ -176,6 +179,10 @@ def _observation_source(
         **({"open_source_evidence_id": open_source_id} if open_source_id else {}),
         "derived_available_at": drv.get("available_at"),
         "derived_availability_evidence": drv.get("availability_evidence"),
+        **({"personal_close_available_at": raw.get("personal_close_available_at") if raw else None,
+            "personal_derived_available_at": drv.get("personal_available_at"),
+            "personal_history_assumption": (raw or {}).get("personal_history_assumption") or drv.get("personal_history_assumption")}
+           if personal_history else {}),
     }
 
 
@@ -233,6 +240,7 @@ def select_common_observations(
     data_kind: str = "synthetic",
     schema_version: int | None = None,
     symbols: Sequence[str] = ETF_SYMBOLS,
+    personal_history: bool = False,
 ) -> dict[str, Any]:
     """Select common valid close observations up to ``decision_date`` at ``decision_cutoff``."""
     cutoff = decision_cutoff(decision_date, policy)
@@ -271,7 +279,7 @@ def select_common_observations(
                 }
             )
             continue
-        reason = _check_symbol_observation(decision_date, raw, drv, cutoff, data_kind)
+        reason = _check_symbol_observation(decision_date, raw, drv, cutoff, data_kind, personal_history=personal_history)
         if reason is not None:
             pause_symbols.append(symbol)
             pause_reasons.append({"symbol": symbol, "reason": reason})
@@ -321,9 +329,9 @@ def select_common_observations(
             raw = raw_bars.get((day, symbol))
             drv = derived.get((day, symbol))
             if has_raw_scope or day in raw_bar_dates:
-                reason = _check_symbol_observation(day, raw, drv, cutoff, data_kind)
+                reason = _check_symbol_observation(day, raw, drv, cutoff, data_kind, personal_history=personal_history)
             else:
-                if drv is None or not valid_price(drv.get("value")) or not available_by(drv, cutoff):
+                if drv is None or not valid_price(drv.get("value")) or not available_by(drv, cutoff, personal_history=personal_history):
                     reason = "missing_prior_derived"
                 else:
                     reason = None
@@ -332,7 +340,7 @@ def select_common_observations(
             else:
                 assert drv is not None
                 values[symbol] = float(drv["value"])
-                sources[symbol] = _observation_source(raw, drv, data_kind=data_kind)
+                sources[symbol] = _observation_source(raw, drv, data_kind=data_kind, personal_history=personal_history)
         if not failed:
             valid_indices.append(len(panel))
         panel.append((day, values, sources, sorted(failed)))

@@ -1212,3 +1212,7 @@ installed and `uv` available. Never point these commands at a research workspace
   run, a skip, or a collection-only run is not proof either acceptance ran.
   Record the matching host, actual command and result separately. No changes to
   standard CI selectors, macOS isolation assignment or receipt allowlists.
+
+### Personal historical stock research
+
+`tests/test_stock_personal_history.py` uses invented daily response records. It checks the original strict coverage versus the separate personal after-close view, explicit late observations, pre-close refusal, missing prices, full-day suspension bridge with explicit-late status contrast, the same verified account loop and future-opening-price perturbation, and refusal to seal a personal projection. Run with the existing stock coverage/snapshot suites. No live provider or account is used.

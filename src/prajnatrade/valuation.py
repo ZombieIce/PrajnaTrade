@@ -35,12 +35,21 @@ def instant_by(value: object, cutoff: datetime) -> bool:
     return parsed is not None and parsed <= cutoff
 
 
-def available_by(row: Mapping[str, Any], cutoff: datetime) -> bool:
+def availability_timestamp(row: Mapping[str, Any], field: str, *, personal_history: bool = False) -> Any:
+    """Keep actual archive clocks unless explicitly reading a personal research view."""
+    if personal_history:
+        key = f"personal_{field}"
+        if key in row:
+            return row[key]
+    return row.get(field)
+
+
+def available_by(row: Mapping[str, Any], cutoff: datetime, *, personal_history: bool = False) -> bool:
     """Return whether ``row`` has non-empty availability_evidence and available_at <= cutoff."""
     evidence = row.get("availability_evidence")
     if not isinstance(evidence, str) or not evidence.strip():
         return False
-    return instant_by(row.get("available_at"), cutoff)
+    return instant_by(availability_timestamp(row, "available_at", personal_history=personal_history), cutoff)
 
 
 def valid_price(value: object) -> bool:
@@ -53,18 +62,19 @@ def valid_price(value: object) -> bool:
     )
 
 
-def close_available(row: Mapping[str, Any], cutoff: datetime, data_kind: str) -> bool:
+def close_available(row: Mapping[str, Any], cutoff: datetime, data_kind: str, *, personal_history: bool = False) -> bool:
     """Return whether the row's close price is available by ``cutoff``."""
+    stamp = availability_timestamp(row, "close_available_at", personal_history=personal_history)
     if data_kind == "real":
-        return instant_by(row.get("close_available_at"), cutoff)
+        return instant_by(stamp, cutoff)
     if row.get("close_available_at") is not None:
         evidence = row.get("availability_evidence")
         return (
             isinstance(evidence, str)
             and bool(evidence.strip())
-            and instant_by(row.get("close_available_at"), cutoff)
+            and instant_by(stamp, cutoff)
         )
-    return available_by(row, cutoff)
+    return available_by(row, cutoff, personal_history=personal_history)
 
 
 def close_source_evidence(row: Mapping[str, Any], *, data_kind: str) -> dict[str, Any]:
