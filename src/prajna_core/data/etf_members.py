@@ -357,11 +357,12 @@ def _layout_id(lake, group, version):
     return read_local_packet(link, "ETF layout binding", limit=64).decode("ascii")
 
 
-def _layout_indexes(lake, version, key):
+def _layout_body(lake, version, key):
     body = json.loads(_checked(lake, "etf_layouts", key))
-    if body["source"] != version or body["schema"] != "etf_member_layout_v1" or not body["member_indexes"]:
+    if (body["source"] != version or body["schema"] not in ("etf_member_layout_v1", "etf_member_layout_v2")
+            or not body["member_indexes"]):
         raise ValueError("Wrong ETF layout source")
-    return body["member_indexes"]
+    return body
 
 
 def layout(data, version):
@@ -371,14 +372,31 @@ def layout(data, version):
     committed = _layout_id(lake, "etf_layout_commits", version)
     if committed is not None and key != committed:
         raise ValueError("Missing or conflicting committed ETF source layout")
-    return _layout_indexes(lake, version, key) if key is not None else None
+    if key is None:
+        return None
+    body = _layout_body(lake, version, key)
+    if body["schema"] == "etf_member_layout_v2" and committed is None:
+        # Staging a layout cannot publish it. Only the final immutable commit switches reads.
+        return None
+    return body["member_indexes"]
 
 
 def organize(data, version, members, checkpoint):
     """Commit the binding last. Existing bytes must match even after an interrupted write."""
     lake = market_lake(data)
+    checkpoint()
+    existing = layout(data, version)
+    if existing is not None:
+        verify_members(data, existing, members, checkpoint)
+        return
+    pins = publish(data, members)
+    body = {"source": version, "schema": "etf_member_layout_v1", "member_indexes": pins}
+    raw = canonical_json(body).encode("ascii")
+    key = _hash(raw)
+    checkpoint()
     with legacy_v1.writer_lock(lake):
-        organize_locked(data, version, members, checkpoint, dict)
+        _archive(lake, _key("etf_layouts", key), raw)
+        _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
 
 
 def organize_locked(data, version, members, checkpoint, reusable):
@@ -393,7 +411,7 @@ def organize_locked(data, version, members, checkpoint, reusable):
         raise ValueError("Conflicting ETF source commitment")
     if link is not None or committed is not None:
         key = link if link is not None else committed
-        existing = _layout_indexes(lake, version, key)
+        existing = _layout_body(lake, version, key)["member_indexes"]
         verify_members(data, existing, members, checkpoint, for_publication=True)
         if link is None or committed is None:
             group = "etf_layout_links" if link is None else "etf_layout_commits"
@@ -407,13 +425,14 @@ def organize_locked(data, version, members, checkpoint, reusable):
         if symbol not in pins:
             pins[symbol] = _write_member(lake, symbol, days, checkpoint, column_layout=supported_target())
     verify_members(data, pins, members, checkpoint, for_publication=True)
-    body = {"source": version, "schema": "etf_member_layout_v1", "member_indexes": pins}
+    body = {"source": version, "schema": "etf_member_layout_v2", "member_indexes": pins}
     raw = canonical_json(body).encode("ascii")
     key = _hash(raw)
     checkpoint()
     _archive(lake, _key("etf_layouts", key), raw)
     checkpoint()
     _archive(lake, _key("etf_layout_links", version), key.encode("ascii"))
+    checkpoint()
     _archive(lake, _key("etf_layout_commits", version), key.encode("ascii"))
 
 

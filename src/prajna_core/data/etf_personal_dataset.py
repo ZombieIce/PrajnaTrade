@@ -542,6 +542,22 @@ class _PinnedSource(_RegisteredSource):
     deadline: datetime | None
     run: _RunReadContext | None = None
     parent_freeze_digest: str | None = None
+    original_layout: tuple | None = None
+
+    def bind_original_layout(self):
+        """Pin a migrated source at admission, including the exact parent of a date view."""
+        from prajna_core.data.etf_members import layout
+
+        if "member_indexes" in self.stored:
+            return self
+        parents = self.stored["plan"].get("date_view", {}).get("parents", [self.body["source_version_id"]])
+        if len(parents) != 1:
+            return self
+        version, = parents
+        pins = layout(self.request.roots.data, version)
+        if pins is None:
+            return self
+        return replace(self, original_layout=(version, tuple(sorted(pins.items()))))
 
     def check_rights(self):
         require_current_evidence(self.deadline)
@@ -571,6 +587,12 @@ class _PinnedSource(_RegisteredSource):
         self.check_registration()
 
     def check_registration(self):
+        if self.original_layout is not None:
+            from prajna_core.data.etf_members import layout
+
+            version, pins = self.original_layout
+            if layout(self.request.roots.data, version) != dict(pins):
+                raise DatasetIntakeError("Changed original ETF source layout")
         path = _source_path(self.request, self.key)
         raw = read_local_packet(path, "dataset source", limit=16384)
         if self.run is not None and raw == self.run.source_bytes:
@@ -1716,7 +1738,7 @@ def _open_record(roots, anchor, record, shared, live, price_action):
             raise DatasetIntakeError("Invalid independent ETF history binding")
         parent = _source_path(anchor, independent.get("parent_source_id")).name if independent is not None else None
         controls = bind_controls(path.parent, path.name, parent)
-    source = _load_source(roots, anchor.name, key=record["source_id"])
+    source = _load_source(roots, anchor.name, key=record["source_id"]).bind_original_layout()
     if controls is not None:
         observed = observe_frozen_layout(roots.data, record)
         if observed is not None and observed.committed:
@@ -2377,7 +2399,7 @@ def _matching_original_indexes(source):
         if (row["interval"] != source.body["interval"] or row.get("independent_history")
                 or row["source_version_id"] == source.body["source_version_id"]):
             continue
-        selected = wanted.keys() & set(row["symbols"]) - pins.keys()
+        selected = (wanted.keys() & set(row["symbols"])) - pins.keys()
         if not selected:
             continue
         source.checkpoint()
@@ -2403,10 +2425,13 @@ def organize_named_source(roots, name, version, symbols, dates):
     version = sha256_text(version, "ETF archive version")
     lake = market_lake(roots.data)
     with _intake_lock(lake), legacy_v1.writer_lock(lake), workspace_state_lock(roots):
-        record = _frozen_parent(shared_native_cycle_records(lake), version)
+        shared = shared_native_cycle_records(lake)
+        record = _frozen_parent(shared, version)
         if record["dataset_name"] != name:
             raise DatasetIntakeError("Expected the exact original ETF archive name")
         source = _load_source(roots, name, version=version, key=record["source_id"])
+        _check_frozen_scope(roots, source, record, shared)
+        _check_registered_build(source, record)
         request = source.request
         if (request.data_kind != "real" or request.independent_history or "date_view" in source.stored["plan"]
                 or request.dates != dates or tuple(selected_etf_symbols(symbols)) != request.symbols

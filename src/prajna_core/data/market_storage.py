@@ -18,6 +18,7 @@ from prajna_core.data.etf_evidence_refs import evidence_plan, verify_precision_p
 from prajna_core.data.market_versions import (
     ACQUISITION_BINDINGS,
     ETF_BUILD_SCHEMA,
+    ETF_DATASET_BUILD_SCHEMA,
     ETF_RESEARCH_BUILD_SCHEMA,
     MarketObjectPathError,
     acquisition_link,
@@ -31,6 +32,11 @@ from prajna_core.data.market_versions import (
     validate_market_file,
     validate_market_path,
     verify_etf_source,
+)
+from prajna_core.data.native_cycle_guard import (
+    PERSONAL_DATASET_CYCLE,
+    shared_native_cycle_records,
+    verify_archived_personal_cycles,
 )
 from prajna_core.data.research_cycles import read_cycle_index
 from prajna_core.workspace.roots import WorkspaceRoots, contains_root
@@ -99,6 +105,8 @@ def _inventory(lake: Path) -> tuple[dict[Path, str], dict[Path, str]]:
             if os.path.lexists(native):
                 _verify_directory(native)
                 dirs.append(native)
+                for pin in native.glob("personal-*.pin"):
+                    files[pin.relative_to(lake)] = _fingerprint(pin)
             for index in dirs:
                 for record in index.glob("*.json"):
                     # Only the numbered append-only index is managed.
@@ -145,7 +153,7 @@ def _clean(lake: Path, duplicates: dict[Path, str]) -> None:
         scratch.unlink()
 
 
-def _verify_member_publication(root, receipt):
+def _verify_member_publication(root, receipt, *, migrated=None):
     """Validate committed member-only and mixed handoffs against their retained inputs."""
     from prajna_core.data.etf_members import collect, verify_members
 
@@ -153,15 +161,28 @@ def _verify_member_publication(root, receipt):
     if "date_view" in plan:
         return
     headers = [read_daily_version_header(root, version) for version in plan["versions"]]
-    if not any(member_source(header) for header in headers):
+    if migrated is None and not any(member_source(header) for header in headers):
         return
     members = {}
     for header in headers:
         collect(members, verify_etf_source(root, header), plan)
-    verify_members(root, receipt["member_indexes"], members)
+    verify_members(root, receipt["member_indexes"] if migrated is None else migrated, members)
 
 
-def _references(root: Path, files: dict[Path, str]) -> dict:
+def _verify_named_cycle(root, record, require):
+    build = read_build_manifest(root, require("daily_builds", record["build_id"]))
+    projection = record["projection_reference"]
+    if (record["status"] != "recorded" or build["schema"] != ETF_DATASET_BUILD_SCHEMA
+            or build["version_id"] != require("pack_receipts", record["version_id"])
+            or build["source_id"] != record["source_id"] or build["owner"] != record["workspace_ref"]
+            or build["data_kind"] != record["data_kind"] or projection["selection"] != build["selection"]
+            or digest(projection) != record["dev_snapshot_id"] or projection["build_id"] != record["build_id"]
+            or projection["warmup"] != record["warmup"] or projection["dev_calendar"] != record["development"]
+            or projection["frozen_id"] != record["frozen_id"]):
+        raise ValueError("Invalid named ETF freeze evidence")
+
+
+def _references(root: Path, files: dict[Path, str], *, restoring=False) -> dict:
     def require(group: str, fingerprint: str) -> str:
         sha256_text(fingerprint, group)
         if Path(group, fingerprint[:2], fingerprint) not in files:
@@ -182,7 +203,18 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
         }
     # Preserve native references in storage copies, without adding private
     # native cycle IDs or held-out metadata to the legacy operator report.
-    for record in read_cycle_index(root / "market_data" / "daily_cycles" / "native-etf"):
+    lake = root / "market_data"
+    if restoring:
+        # A verified snapshot has no live workspace or entitlement of its own.
+        directory = lake / "daily_cycles" / "native-etf"
+        records = read_cycle_index(directory)
+        verify_archived_personal_cycles(directory, records)
+    else:
+        records = shared_native_cycle_records(lake)
+    for record in records:
+        if record["scope"] == PERSONAL_DATASET_CYCLE:
+            _verify_named_cycle(root, record, require)
+            continue
         if record["scope"] != "native_etf_daily_cycle_v1" or record["status"] != "recorded":
             raise ValueError("Invalid native ETF cycle evidence")
         require("daily_builds", record["authorization"]["build_id"])
@@ -234,9 +266,12 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
 
             require("pack_receipts", key.name)
             pins = layout(root, key.name)
-            if not pins or "member_indexes" in read_pack_receipt(root, key.name):
+            receipt = read_pack_receipt(root, key.name)
+            if (not pins or "member_indexes" in receipt or receipt["scope"] != FIELD_HANDOFF_SCOPE
+                    or "date_view" in receipt["plan"]):
                 raise ValueError("Unexpected legacy ETF layout")
             require_members(pins)
+            _verify_member_publication(root, receipt, migrated=pins)
             continue
         if group in ACQUISITION_BINDINGS and re.fullmatch("[0-9a-f]{64}", key.name):
             bind(key.name, acquisition_link(root, group, key.name))
@@ -282,6 +317,8 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
                         or evidence_plan(plan, plan["evidence_purpose"], refs) != plan):
                     raise ValueError("Invalid synthetic ETF field handoff reference plan")
                 _verify_member_publication(root, receipt)
+                for parent in plan.get("date_view", {}).get("parents", []):
+                    require("pack_receipts", parent)
                 for calendar in plan.get("closed_calendar_refs", []):
                     require("pack_receipts", calendar)
                 for ref in refs:
@@ -336,8 +373,13 @@ def _references(root: Path, files: dict[Path, str]) -> dict:
             receipts[key.name] = sorted(require("daily_versions", item) for item in ids)
         elif key.parts[0] == "daily_builds":
             build = read_build_manifest(root, key.name)
-            group = "pack_receipts" if build["schema"] in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA) else "daily_versions"
+            etf = build["schema"] in (ETF_BUILD_SCHEMA, ETF_RESEARCH_BUILD_SCHEMA, ETF_DATASET_BUILD_SCHEMA)
+            group = "pack_receipts" if etf else "daily_versions"
             builds[key.name] = require(group, build["version_id"])
+            if build["schema"] == ETF_DATASET_BUILD_SCHEMA:
+                field = read_pack_receipt(root, build["version_id"])
+                if field["scope"] != FIELD_HANDOFF_SCOPE or field["plan_id"] != build["evidence_plan_id"]:
+                    raise ValueError("Missing named ETF Build evidence")
             if build["schema"] == ETF_RESEARCH_BUILD_SCHEMA:
                 field = read_pack_receipt(root, build["version_id"])
                 if (field["scope"] != FIELD_HANDOFF_SCOPE or field["plan_id"] != build["evidence_plan_id"]
@@ -472,7 +514,7 @@ def market_storage(roots: WorkspaceRoots, operation: str, target: Path | None = 
         if expected is not None and snapshot != expected:
             raise ValueError("Backup snapshot SHA-256 mismatch")
         try:
-            references = _references(source, files)
+            references = _references(source, files, restoring=operation == "restore")
         except (KeyError, TypeError, AttributeError, RecursionError) as error:
             raise ValueError("Malformed market evidence; restore the original snapshot") from error
         report = {

@@ -1,7 +1,10 @@
 """Full-archive maintenance uses only invented inputs. No research grant is added."""
 
 import json
+import os
+from contextlib import contextmanager
 
+import pyarrow.parquet as pq
 import pytest
 from cli_helpers import data_report
 from test_personal_etf_shared_cut import CUT, END
@@ -25,6 +28,14 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     roots = resolve_workspace(ws)
     lake = roots.data / "market_data"
     invented_basket_history(transfers)
+    generate = transfers.amend
+
+    def with_halt(packet):
+        generate(packet)
+        if item := packet["bars"].get("sh.511260"):
+            item["rows"][5][2:] = ["", "", "", "", "9", "0", "0", "3", "0"]
+
+    transfers.amend = with_halt
     names = {"wide": ["511260", "513300", "518880"], "narrow": ["511260", "518880"]}
     versions, before = {}, {}
 
@@ -55,6 +66,28 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     def organize(name, *, version=None, code=0):
         return intake(name, "--offline", "--organize-source", "--version", version or versions[name], code=code)
 
+    def backup_and_restore(tag):
+        backup, restored = tmp_path / (tag + "-backup"), tmp_path / (tag + "-restored")
+        snapshot = data_report(ws, capsys, "storage", "backup", "--to", backup)
+        # The isolated recovery root cannot inherit the live workspace's grants.
+        recovery = tmp_path / (tag + "-recovery")
+        recovery.mkdir()
+        info = data_report(recovery, capsys, "storage", "restore", "--from", backup,
+                           "--data-root", restored, "--sha256", snapshot["snapshot_sha256"])
+        assert info["workspace_changed"] is False and info["snapshot_sha256"] == snapshot["snapshot_sha256"]
+        assert not (restored / ".prajna").exists()
+        for group in ("daily_cycles", "daily_builds", "pack_receipts", "etf_layout_commits", "etf_layout_links"):
+            for path in (lake / group).rglob("*"):
+                if path.is_file():
+                    assert (restored / "market_data" / path.relative_to(lake)).read_bytes() == path.read_bytes()
+        return restored
+
+    old_root = backup_and_restore("old")
+    for pattern in ("daily_cycles/native-etf/personal-*.pin", "daily_builds/*/*"):
+        original = next(lake.glob(pattern))
+        lost = original.rename(tmp_path / "unavailable")
+        data_report(ws, capsys, "storage", "space", code=2)
+        lost.rename(original)
     assert not list((lake / "etf_members").glob("*/*"))
     archive_object = etf_members._archive
 
@@ -69,6 +102,17 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     assert etf_members.layout(roots.data, versions["wide"]) is None
     staged = {p: p.stat().st_mtime_ns for p in (lake / "etf_members").glob("*/*")}
     assert len(staged) == 3
+    def interrupt_commit(root, key, raw):
+        if key.startswith("etf_layout_commits/"):
+            raise OSError("interrupted after link")
+        archive_object(root, key, raw)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(etf_members, "_archive", interrupt_commit)
+        organize("wide", code=2)
+    assert etf_members.layout(roots.data, versions["wide"]) is None
+    with open_personal_discovery(roots, "wide") as view:
+        assert view.portfolio_projection() == before["wide"]
     result = organize("wide")
     assert all(p.stat().st_mtime_ns == recorded for p, recorded in staged.items())
     assert result["requests"] == 0 and result["etf_handoff_version"] == versions["wide"]
@@ -77,6 +121,7 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     for pin in pins.values():
         index = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())
         assert max(index["locations"]) == END
+    verify_rows(lake, pins)
     stamps = {p: p.stat().st_mtime_ns for group in ("etf_members", "etf_indexes")
               for p in (lake / group).glob("*/*")}
     monkeypatch.setattr(etf_members, "_encode", lambda *_a, **_kw: pytest.fail("duplicate encoding"))
@@ -96,6 +141,8 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
     def no_partition(*args, **kw):
         pytest.fail("legacy body read after archive migration")
 
+    key = versions["wide"]
+    link = lake / "etf_layout_links" / key[:2] / key
     with monkeypatch.context() as scoped:
         scoped.setattr(market_versions, "_partition_rows", no_partition)
         with open_personal_discovery(roots, "wide") as view:
@@ -116,8 +163,25 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
             check()
             assert projection["dev_calendar"] == ref["validation"]
             assert {r["session"] for r in projection["observations"]} == set(binding["warmup"] + ref["validation"])
-    key = versions["wide"]
-    link = lake / "etf_layout_links" / key[:2] / key
+        pread, reads = os.pread, []
+
+        def lose_link(fd, size, offset):
+            reads.append((offset, size))
+            part = pread(fd, size, offset)
+            if len(reads) == 1:
+                assert size + offset == os.fstat(fd).st_size
+                link.rename(tmp_path / "during-read")
+            return part
+
+        scoped.setattr(os, "pread", lose_link)
+        with pytest.raises(ValueError, match="committed|source layout"):
+            with read_personal_validation_projection(roots, object()):
+                pytest.fail("missing link after footer allowed publication")
+        assert len(reads) == 1
+        (tmp_path / "during-read").rename(link)
+    restored = backup_and_restore("new")
+    assert etf_members.layout(restored, versions["wide"]) == pins
+    assert etf_members.layout(old_root, versions["wide"]) is None
     target = link.read_bytes()
     link.rename(tmp_path / "lost-link")
     with pytest.raises(ValueError, match="committed"):
@@ -125,5 +189,66 @@ def test_exact_originals_reuse_complete_members(tmp_path, capsys, transfers, pla
             view.portfolio_projection()
     assert organize("wide") == result and link.read_bytes() == target
     link.write_bytes(b"0" * 64)
+    data_report(ws, capsys, "storage", "space", code=2)
     organize("wide", code=2)
     assert link.read_bytes() == b"0" * 64
+
+
+def verify_rows(lake, pins):
+    old, seen = {}, set()
+    for path in (lake / "daily_versions").glob("*/*"):
+        version = json.loads(path.read_bytes())
+        units = version["units"]
+        for field in ("open", "high", "low", "close", "previous_close"):
+            assert units["etf_" + field] == "CNY/unit"
+        assert units["etf_amount"] == "CNY" and units["etf_volume"] == "units"
+        for part in version["partitions"]:
+            if part["table"] in ("daily", "status"):
+                key = part["sha256"]
+                for row in pq.ParquetFile(lake / "daily_parquet" / key[:2] / key).read().to_pylist():
+                    old.setdefault((row["symbol"], row["date"]), {})[part["table"]] = row
+    fields = ("open", "high", "low", "close", "previous_close", "volume", "amount", "available_at")
+    halts = 0
+    for symbol, pin in pins.items():
+        key = json.loads((lake / "etf_indexes" / pin[:2] / pin).read_bytes())["file"]
+        for row in pq.ParquetFile(lake / "etf_members" / key[:2] / (key + ".parquet")).read().to_pylist():
+            identity = symbol, row["session"]
+            assert identity not in seen and row["symbol"] == symbol
+            seen.add(identity)
+            pair = old[identity]
+            assert row["suspended"] == pair["status"]["suspended"]
+            assert row["status_available_at"] == pair["status"]["available_at"]
+            for field in fields:
+                expected = pair.get("daily", {}).get(field)
+                assert type(row[field]) is type(expected) and row[field] == expected
+            if row["suspended"]:
+                halts += 1
+                assert all(row[field] is None for field in fields)
+            else:
+                assert all(row[field] is not None for field in fields)
+    assert seen == old.keys() and halts == 1
+
+
+def test_legacy_organize_checks_before_writer(tmp_path, monkeypatch):
+    from prajna_core.adapters import legacy_v1
+
+    (tmp_path / "market_data").mkdir(mode=0o700)
+    held = False
+
+    @contextmanager
+    def writer(lake):
+        nonlocal held
+        assert not held, "recursive exclusive lock"
+        held = True
+        try:
+            yield
+        finally:
+            held = False
+
+    def checkpoint():
+        with writer(tmp_path):
+            raise ValueError("authorization withdrawn")
+
+    monkeypatch.setattr(legacy_v1, "writer_lock", writer)
+    with pytest.raises(ValueError, match="authorization withdrawn"):
+        etf_members.organize(tmp_path, "a" * 64, {}, checkpoint)

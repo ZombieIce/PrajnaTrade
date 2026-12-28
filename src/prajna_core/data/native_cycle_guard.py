@@ -84,6 +84,22 @@ def shared_native_cycle_records(lake: Path, *, before_read=None, confirming=None
         before_read()
     origin = personal_dataset_origin_record(lake)
     commitment = origin["freeze"] if origin is not None else None
+    personal = [record for record in records if record.get("scope") == PERSONAL_DATASET_CYCLE]
+    if commitment is None and personal:
+        raise CycleProtectionError("Cannot verify personal ETF freeze protection")
+    if commitment is not None:
+        if (not personal or personal[-1]["cycle_id"] != commitment["cycle_id"]
+                or personal[-1]["split_confirmation"] != commitment["confirmation"]
+                or (commitment["state"] == "pending" and confirming != commitment["confirmation"])):
+            # The independent origin commitment survives a partial restore
+            # of the market index. Never reinterpret missing data as fresh.
+            raise CycleProtectionError("Cannot verify personal ETF freeze protection")
+    verify_archived_personal_cycles(directory, records, before_read=before_read)
+    return records
+
+
+def verify_archived_personal_cycles(directory, records, *, before_read=None):
+    """Check only the archive pins and cycle family. Never grant access to a restored copy."""
     pins = {}
     for path in directory.glob("personal-*.pin"):
         if before_read is not None:
@@ -94,22 +110,12 @@ def shared_native_cycle_records(lake: Path, *, before_read=None, confirming=None
             raise CycleProtectionError("Cannot verify personal ETF freeze protection")
         pins[pin["cycle_id"]] = sha256_text(pin["confirmation"], "ETF cut confirmation")
     personal = [record for record in records if record.get("scope") == PERSONAL_DATASET_CYCLE]
-    if commitment is None and (personal or pins):
-        raise CycleProtectionError("Cannot verify personal ETF freeze protection")
-    if commitment is not None:
-        if (not personal or personal[-1]["cycle_id"] != commitment["cycle_id"]
-                or personal[-1]["split_confirmation"] != commitment["confirmation"]
-                or (commitment["state"] == "pending" and confirming != commitment["confirmation"])):
-            # The independent origin commitment survives a partial restore
-            # of the market index. Never reinterpret missing data as fresh.
-            raise CycleProtectionError("Cannot verify personal ETF freeze protection")
     _verify_personal_family(personal)
     for record in personal:
         if pins.pop(record["cycle_id"], None) != record["split_confirmation"]:
             raise CycleProtectionError("Cannot verify personal ETF freeze protection")
     if pins:
         raise CycleProtectionError("Cannot verify personal ETF freeze protection")
-    return records
 
 
 def append_personal_dataset_cycle(lake, records, body, *, before_write):

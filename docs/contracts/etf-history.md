@@ -107,7 +107,10 @@ parent. No data is downloaded or returned. Data compares the signed inputs
 and the retained normalized rows with each original partition. It reopens
 each proposed member to compare all dates, prices, volume, amount, nulls,
 suspensions and observation clocks before publishing the source link.
-A second reference detects a missing link. Repeating maintenance can
+A v2 link alone is staged. The atomic commit selects it after all checks.
+An interruption between those writes retains the old selection. Existing
+v1 links retain their original meaning. A commit without a matching link
+blocks access. Repeating maintenance can
 restore that missing link after verifying the original version and all
 retained member data. A conflicting link or damaged file blocks the operation.
 A retry after staging can reuse the immutable objects. Keep the original
@@ -119,6 +122,13 @@ member releases are checked in place. Development and independent Validation
 continue to select their own allowed fields and dates. An archived volume
 value cannot confer volume access. The independent supply comes from the
 original version, never a narrower Development publication.
+
+The existing storage backup includes the numbered cycle records and personal
+freeze pins, Build and source receipts. Restore verifies the expected snapshot
+digest, references and member data in a new archive. This recovery copy
+does not contain the workspace registration, grants, reports or account.
+Do not swap the managed directory with a restored copy. The original
+workspace checks the physical lake identity. Keep it intact during recovery.
 
 ### Offline organization of one existing named freeze
 
